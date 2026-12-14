@@ -3329,6 +3329,7 @@ dependencies = [
  "libc",
  "minisign",
  "minisign-verify",
+ "rein-port-forward",
  "serde",
  "serde_json",
  "sha2",
@@ -3342,6 +3343,10 @@ dependencies = [
  "tauri-utils",
  "ureq",
 ]
+
+[[package]]
+name = "rein-port-forward"
+version = "2.6.0"
 
 [[package]]
 name = "reqwest"

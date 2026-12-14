@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This machine's load warnings changed after the client's `Hello`
+    /// (ADR-140), on the `hosts` topic: a level moved, or which agents are
+    /// the heaviest. Not replayed; a reconnecting client reads the state from
+    /// its new `Hello`. A client that does not know this frame ignores it.
+    HostLoadChanged {
+        /// The whole state, as `Hello` would say it now.
+        load: crate::HostLoad,
+    },
     /// This computer's colour changed after the client's `Hello` (ADR-150),
     /// on the `hosts` topic. Not replayed; a reconnecting client reads it
     /// from its new `Hello`. A client that does not know this frame ignores
@@ -162,6 +170,14 @@ pub enum ServerFrame {
         /// The latest state of the run.
         event: crate::import::ImportEvent,
     },
+    /// This machine's Thread groups switch changed (ADR-145), on the
+    /// `threads` topic, so every device lists its threads in or out of their
+    /// groups at once. Not replayed; a reconnecting client reads it from its
+    /// new `Hello`. A client that does not know this frame ignores it.
+    ThreadGroupsChanged {
+        /// Whether Thread groups is on now.
+        enabled: bool,
+    },
     /// An ephemeral clone progress frame, outside the durable log.
     ///
     /// A reconnecting client asks again with
@@ -178,6 +194,20 @@ pub enum ServerFrame {
     ProjectActionEvent {
         /// The run's latest state.
         event: crate::ProjectActionEvent,
+    },
+    /// The dev servers of the thread this connection watches changed
+    /// (ADR-158). Not replayed: a reconnecting client watches again.
+    LocalServersChanged {
+        /// The new list.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel this connection opened closed (ADR-158). Its stream id is
+    /// not reused on the connection.
+    TunnelClosed {
+        /// The tunnel's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::local_servers::TunnelCloseReason,
     },
 }
 
@@ -391,6 +421,26 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// Whether the daemon answers `LocalServers` requests and accepts
+        /// `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
+        /// daemon omits it (`false`); a client then says the computer needs an
+        /// update instead of sending a request it cannot parse.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_servers: bool,
+        /// This machine's load warnings (ADR-140); later changes come as
+        /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+        /// that predates them omits it, and answers no `ForceStopAgent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_load: Option<crate::HostLoad>,
+        /// This machine's Thread groups switch (ADR-145), from a daemon that
+        /// answers `SetThreadGroup`, `RenameThreadGroup` and
+        /// `UngroupThreads`. An older daemon omits it: its threads have no
+        /// groups and cannot join one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_groups: Option<bool>,
         /// The name this computer goes by on every device (ADR-141): the one a
         /// person gave it, or else its host name. Present from a daemon that
         /// answers `SetComputerName`; an older daemon omits it, and a client
@@ -1416,6 +1466,11 @@ pub enum ResponseBody {
         /// The path to post to, absent when the task has no webhook URL.
         path: Option<String>,
     },
+    /// Answer to `RenameThreadGroup` and `UngroupThreads` (ADR-145).
+    ThreadGroupChanged {
+        /// How many of this computer's threads changed.
+        threads: u32,
+    },
     /// A thread row after the owner renamed it.
     ThreadRenamed {
         /// The thread with its new title.
@@ -1487,6 +1542,26 @@ pub enum ResponseBody {
     },
     /// A request with no payload completed successfully.
     Ack,
+    /// One thread's dev servers, answering `LocalServers` `watch` (ADR-158).
+    LocalServers {
+        /// The list as this connection sees it.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel is connected to its server, answering `LocalServers`
+    /// `open_tunnel` (ADR-158). Bytes travel as `tunnel_data` binary frames
+    /// on `stream_id`.
+    TunnelOpened {
+        /// The binary stream id for this tunnel, unique on the connection.
+        stream_id: u32,
+    },
+    /// The preview tunnel setting (ADR-158).
+    PreviewTunnelSettings {
+        /// The setting.
+        settings: crate::local_servers::PreviewTunnelSettings,
+        /// Whether this connection may change it.
+        #[serde(default = "editable_by_default")]
+        editable: bool,
+    },
 }
 
 /// A protocol-level failure.
@@ -1586,6 +1661,11 @@ pub enum ProtoErrorCode {
 /// client without a protocol break (ADR-003).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ThreadUpserted` is the most common event, so boxing it would add an allocation \
+              to nearly every event; its rarely-set parts are already boxed"
+)]
 pub enum Event {
     /// The thread projection changed; upsert the row.
     ThreadUpserted(ThreadSummary),

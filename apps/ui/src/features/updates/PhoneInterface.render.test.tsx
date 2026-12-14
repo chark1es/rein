@@ -3,13 +3,15 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import type { OtaBridge, OtaStatus } from "@/lib/platform/phoneOta";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
 
 import { interfaceStatusLine, PhoneInterfaceRows } from "./PhoneInterface";
 import { resetPhoneOtaForTests, startPhoneOta } from "./phoneOtaStore";
+
+await ensureNamespaces(["settings"]);
 
 function status(overrides: Partial<OtaStatus> = {}): OtaStatus {
   return {

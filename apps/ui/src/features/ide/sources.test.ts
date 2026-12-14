@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-
 import type { FsDiffCommitList, FsDiffFiles } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   againstForScope,
@@ -12,6 +12,8 @@ import {
   resolvedAgainst,
   sourceDescription,
 } from "./sources";
+
+await ensureNamespaces(["ide"]);
 
 describe("diff sources", () => {
   it("turns each scope into the daemon's DiffAgainst", () => {

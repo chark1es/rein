@@ -2,7 +2,7 @@ import { PlayIcon } from "lucide-react";
 import { Suspense, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
-import { lazyPane, PaneLoadBoundary } from "@/components/shell/lazyPanes";
+import { lazyPane, PANE_NAMESPACES, PaneLoadBoundary } from "@/components/shell/lazyPanes";
 import { Menu, MenuContent, MenuNote, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { ProjectConfigView, ThreadSummary } from "@/gen";
@@ -14,7 +14,10 @@ import { loadProjectConfig, useProjectConfig } from "./store";
  * of its own; it is asked for once a thread with a `rein.json` shows.
  */
 const loadItems = () => import("@/features/threads/ThreadExtrasDialogs");
-const rows = lazyPane(() => loadItems().then((module) => module?.ProjectActionsItems));
+const rows = lazyPane(
+  () => loadItems().then((module) => module?.ProjectActionsItems),
+  PANE_NAMESPACES.threadExtras,
+);
 
 /**
  * The menu's rows, once their code is in. While it arrives the menu says it

@@ -35,17 +35,19 @@ import {
 } from "@/features/notifications/channel";
 import {
   type DeviceAlertsState,
-  deviceAvailabilityNote,
   deviceLiveUpdatesEnabled,
   deviceLiveUpdatesSupported,
   deviceLiveUpdatesUsable,
-  deviceStatusLine,
-  deviceToggleUsable,
   disableDeviceAlerts,
   enableDeviceAlerts,
   readDeviceAlerts,
   setDeviceLiveUpdates,
 } from "@/features/notifications/devicePush";
+import {
+  deviceAvailabilityNote,
+  deviceStatusLine,
+  deviceToggleUsable,
+} from "@/features/notifications/devicePushLabels";
 import {
   type GlanceSupport,
   glanceLiveActivityEnabled,
@@ -101,6 +103,7 @@ import {
   useActiveLocale,
   useLocalePreference,
 } from "@/lib/i18n";
+import { commandGroupName, commandName, rebind } from "@/lib/keybindingLabels";
 import {
   bindingAfterReset,
   bindingFor,
@@ -110,13 +113,10 @@ import {
   type CommandSpec,
   chordFromEvent,
   chordText,
-  commandGroupName,
-  commandName,
   defaultTakenBy,
   formatChord,
   isApplePlatform,
   isCustomized,
-  rebind,
   resetAllBindings,
   resetBinding,
   shortcutText,

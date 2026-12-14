@@ -10,7 +10,7 @@ import {
   PreviewPanel,
 } from "@/features/preview/PreviewPanel";
 import type { FsDiff, FsDiffFiles, ThreadId, ThreadSummary } from "@/gen";
-import { i18n, setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 
 import { DiffView } from "./DiffView";
 import { languageLabel } from "./language";
@@ -25,6 +25,8 @@ import { describeSource, diffSourceHint, diffSourceName } from "./sources";
 import { TabStrip } from "./TabStrip";
 import { createTab } from "./tabs";
 import type { SearchState } from "./useIdeSession";
+
+await ensureNamespaces(["ide", "preview"]);
 
 const thread = "th_1" as ThreadId;
 

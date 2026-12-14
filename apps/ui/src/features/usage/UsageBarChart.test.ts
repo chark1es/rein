@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { nearestIndex, niceScale, stackTotals } from "./UsageBarChart";
+
+await ensureNamespaces(["usage"]);
 
 describe("usage bar chart", () => {
   it("selects the bar under the pointer and clamps at the edges", () => {

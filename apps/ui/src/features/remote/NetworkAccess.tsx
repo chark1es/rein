@@ -40,14 +40,8 @@ import {
   setNetworkAccess,
   useNetworkAccess,
 } from "./networkAccessStore";
-import {
-  DEFAULT_PAIR_SCOPES,
-  SCOPE_OPTIONS,
-  scopeLabel,
-  scopeSub,
-  scopesLabel,
-  toggleScope,
-} from "./pairingScopes";
+import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
+import { DEFAULT_PAIR_SCOPES, SCOPE_OPTIONS, toggleScope } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { shellKind, useRemote } from "./remoteStore";
 

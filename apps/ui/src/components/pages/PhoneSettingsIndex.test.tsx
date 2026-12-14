@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({ memory: { supported: false } }));
 
@@ -14,6 +15,8 @@ import "@/lib/i18n";
 import { navigate } from "@/lib/store/appStore";
 
 import { PhoneSettingsIndex } from "./PhoneSettingsIndex";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(() => {
   cleanup();

@@ -414,11 +414,15 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
                 | ServerFrame::ProjectActionEvent { .. }
+                | ServerFrame::LocalServersChanged { .. }
+                | ServerFrame::TunnelClosed { .. }
+                | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }
@@ -543,6 +547,7 @@ async fn create_in_workspace(
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -669,6 +674,28 @@ async fn rejects_missing_and_wrong_tokens() {
     header_client.hello().await;
 
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hello_says_this_machines_load() {
+    // Every new daemon reports its load (ADR-140), so a client knows it can
+    // show the notice and offer Stop.
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    match client.hello().await {
+        ResponseBody::Hello { host_load, .. } => {
+            assert!(host_load.is_some(), "this daemon reports its load");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    // A thread this daemon does not have is refused, not silently ignored.
+    let missing = client
+        .request(ClientRequest::ForceStopAgent {
+            thread_id: rein_protocol::ThreadId::new("thr_missing"),
+            agent_id: None,
+        })
+        .await;
+    assert!(missing.is_err(), "{missing:?}");
 }
 
 #[tokio::test]
@@ -2209,6 +2236,7 @@ fn start_request(host: HostId, prompt: &str, start_id: &str) -> ClientRequest {
         start_from_origin: false,
         chat: false,
         start_id: Some(start_id.into()),
+        group: None,
     }
 }
 
@@ -2485,6 +2513,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("a folder that is not a repository has no worktree");
@@ -2507,6 +2536,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -2622,6 +2652,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create a thread in a worktree")
@@ -2840,6 +2871,7 @@ async fn a_named_branch_checked_out_elsewhere_is_refused() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("a branch already checked out cannot be reused");
@@ -2897,6 +2929,7 @@ async fn a_worktree_for_another_host_is_refused_before_anything_is_created() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("another host's thread is not this daemon's");
@@ -4125,6 +4158,7 @@ async fn a_thread_without_a_chosen_model_is_refused() {
         start_from_origin: false,
         chat: false,
         start_id: None,
+        group: None,
     };
     for model in ["", "   ", "\t\n"] {
         let error = client
@@ -5291,6 +5325,7 @@ async fn an_edit_tool_call_reaches_the_client_with_its_diffstat() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -5358,6 +5393,7 @@ async fn turn_completed_carries_the_turns_change_set() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -5422,6 +5458,7 @@ async fn thread_summary_names_the_workspace_branch() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -6910,6 +6947,7 @@ async fn opening_a_pr_from_a_thread_links_it() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");

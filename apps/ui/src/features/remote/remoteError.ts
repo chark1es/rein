@@ -48,52 +48,52 @@ export function remoteErrorText(error: RemoteError): string {
     case "sent":
       return error.text;
     case "noSignInWindow":
-      return i18n.t("settings:connect.errors.noSignInWindow");
+      return i18n.t("shell:remoteErrors.connect.noSignInWindow");
     case "callbackState":
-      return i18n.t("settings:connect.errors.callbackState");
+      return i18n.t("shell:remoteErrors.connect.callbackState");
     case "signInDenied":
-      return i18n.t("settings:connect.errors.denied");
+      return i18n.t("shell:remoteErrors.connect.denied");
     case "signInExpired":
-      return i18n.t("settings:connect.errors.expired");
+      return i18n.t("shell:remoteErrors.connect.expired");
     case "revokedDuringSignIn":
-      return i18n.t("settings:connect.errors.revokedDuringSignIn");
+      return i18n.t("shell:remoteErrors.connect.revokedDuringSignIn");
     case "deviceRemoved":
-      return i18n.t("settings:connect.errors.deviceRemoved");
+      return i18n.t("shell:remoteErrors.connect.deviceRemoved");
     case "sessionEnded":
-      return i18n.t("settings:connect.errors.sessionEnded");
+      return i18n.t("shell:remoteErrors.connect.sessionEnded");
     case "signInNotSaved":
-      return i18n.t("settings:connect.errors.signInNotSaved");
+      return i18n.t("shell:remoteErrors.connect.signInNotSaved");
     case "removeDeviceRefused":
-      return i18n.t("settings:devices.errors.removeRefused");
+      return i18n.t("shell:remoteErrors.removeDeviceRefused");
     case "noNoiseKey":
       return i18n.t("sidebar:hosts.errors.noNoiseKey", {
         name: error.params.name,
         command: "reind login",
       });
     case "notPairingLink":
-      return i18n.t("pairing:errors.notPairingLink");
+      return i18n.t("shell:pairingErrors.notPairingLink");
     case "notPairingLinkOrCode":
-      return i18n.t("pairing:add.errors.notPairingLink");
+      return i18n.t("shell:pairingLinkErrors.notPairingLink");
     case "pairingExpired":
-      return i18n.t("pairing:errors.expired");
+      return i18n.t("shell:pairingErrors.expired");
     case "signInToScan":
       // The hosted app has no scanner: the link was opened, not scanned.
       return i18n.t(
-        isHostedWeb() ? "pairing:errors.signInToScanWeb" : "pairing:errors.signInToScan",
+        isHostedWeb() ? "shell:pairingErrors.signInToScanWeb" : "shell:pairingErrors.signInToScan",
       );
     case "signInToType":
-      return i18n.t("pairing:errors.signInToType");
+      return i18n.t("shell:pairingErrors.signInToType");
     case "otherConnect":
-      return i18n.t("pairing:errors.otherConnect", { url: error.params.url });
+      return i18n.t("shell:pairingErrors.otherConnect", { url: error.params.url });
     case "notApproved":
-      return i18n.t("pairing:errors.notApproved", { name: error.params.name });
+      return i18n.t("shell:pairingErrors.notApproved", { name: error.params.name });
     case "codesDiffer":
-      return i18n.t("pairing:errors.codesDiffer");
+      return i18n.t("shell:pairingErrors.codesDiffer");
     case "deleteSignedOut":
-      return i18n.t("settings:account.delete.signedOut");
+      return i18n.t("shell:remoteErrors.deleteSignedOut");
     case "connectStatus":
       // An HTTP status is a code, not an amount: no digit grouping.
-      return i18n.t("settings:connect.errors.status", { status: String(error.params.status) });
+      return i18n.t("shell:remoteErrors.connect.status", { status: String(error.params.status) });
     case "demoMode":
       return i18n.t("shell:demo.unavailable");
   }
@@ -106,7 +106,7 @@ export function remoteErrorText(error: RemoteError): string {
  */
 export function signedInErrorText(error: RemoteError, connectUrl: string): string {
   if (error.kind === "signInNotSaved") return remoteErrorText(error);
-  return i18n.t("settings:hosts.cantReach", { target: connectUrl });
+  return i18n.t("shell:remoteErrors.cantReach", { target: connectUrl });
 }
 
 /** A failure the client raises itself; it carries its kind to the store. */

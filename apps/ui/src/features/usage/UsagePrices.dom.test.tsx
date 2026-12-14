@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   state: {
@@ -22,6 +23,10 @@ vi.mock("./usageStore", () => ({
 }));
 
 const { checkRow, dollarsText, parseDollars, UsagePricesDialog } = await import("./UsagePrices");
+
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
+});
 
 const saved: UsagePrices = {
   overrides: {

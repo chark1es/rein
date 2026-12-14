@@ -3522,6 +3522,7 @@ mod tests {
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(

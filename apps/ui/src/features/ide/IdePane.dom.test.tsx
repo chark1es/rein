@@ -6,7 +6,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type {
   FsDiff,
   FsDiffFiles,
@@ -19,6 +19,7 @@ import type {
   TurnId,
 } from "@/gen";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state = {
@@ -186,6 +187,9 @@ import { expectSkeletonLoad } from "@/test/loading";
 import { IdePane } from "./IdePane";
 import { listReviewComments, resetReviewComments } from "./reviewComments";
 import { sourceDescription } from "./sources";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.ide);
 
 const thread = "th_1" as ThreadId;
 const turn = "turn_1" as TurnId;

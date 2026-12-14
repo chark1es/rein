@@ -21,6 +21,7 @@ import { sameFolder } from "@/lib/paths";
 import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
+import { ThreadGroupDialogs } from "./ThreadGroupDialogs";
 
 // The rein.json review, the project actions menu's rows and what rein says
 // about a run (ADR-147) are thread extras too: they load in this chunk, the
@@ -46,6 +47,7 @@ export function ThreadExtrasDialogs() {
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
       {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
+      <ThreadGroupDialogs />
     </>
   );
 }

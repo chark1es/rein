@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, Project, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 type Slice = {
   hosts: Record<string, HostSummary>;
@@ -33,6 +34,24 @@ const mock = vi.hoisted(() => ({
   openAddProject: vi.fn(),
   closeNewThreadChooser: vi.fn(),
 }));
+
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+// The draft's group is groups.ts's to carry (its own tests); here a move is
+// the store's, with nothing to carry.
+vi.mock("@/features/threads/groups", async () => {
+  const store = await import("@/lib/store/appStore");
+  return {
+    draftGroupTo: () => ({}),
+    moveDraftTo: (place: Parameters<typeof store.openNewThreadOn>[0], extra = {}) =>
+      store.openNewThreadOn(place, extra),
+    moveDraftToChat: () => store.openNewChat(() => ({})),
+    moveDraftAfterAdd:
+      () =>
+      ({ host, workspace, machine }: { host: string; workspace: string; machine: string | null }) =>
+        store.openNewThreadOn({ machine: machine ?? "local", host, workspace }, {}),
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: (state: typeof mock.state) =>
@@ -95,6 +114,8 @@ vi.mock("@/features/projects/store", async (importOriginal) => {
 
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { ProjectChooser } from "./ProjectChooser";
+
+await ensureNamespaces(["commands", "dialogs"]);
 
 function host(hostId: string, name: string): HostSummary {
   return {
@@ -244,7 +265,7 @@ describe("new thread chooser", () => {
     expect(mock.openAddProject).toHaveBeenCalled();
     // Nothing opens from here: the add's own computer and project are
     // carried to `closeAddProject`, tested with the store (ADR-134).
-    expect(pendingAdd()).toEqual({ added: null });
+    expect(pendingAdd()).toEqual({ added: null, continueInto: expect.any(Function) });
     expect(mock.openNewThread).not.toHaveBeenCalled();
     expect(mock.openNewThreadOn).not.toHaveBeenCalled();
     clearPendingAdd();

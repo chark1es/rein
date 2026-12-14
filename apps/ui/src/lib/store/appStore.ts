@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
+import {
+  forgetHostLoad,
+  noteHostLoad,
+  noteHostLoadConnection,
+  wireHostLoad,
+} from "@/features/hostLoad/hostLoadStore";
 import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
@@ -9,6 +15,7 @@ import {
   writeActiveRemote,
 } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
+import { copyDraft } from "@/features/threads/draftGroupDrop";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
   ActivePlacement,
@@ -30,6 +37,7 @@ import type {
   RewoundPrompt,
   RuntimeMode,
   SelfUpdate,
+  ThreadGroup,
   ThreadId,
   ThreadOrderKey,
   ThreadSummary,
@@ -82,7 +90,9 @@ import {
   type ThreadUndoPlan,
   type ThreadUndoStep,
   UNDO_WINDOW_MS,
+  type UndoClaim,
   type UndoEntry,
+  type UndoKind,
   type UndoThreadState,
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
@@ -125,6 +135,16 @@ export type Theme = "light" | "dark" | "system";
 
 export type UiView = "thread" | "ide";
 export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat";
+
+/** A dev server's page in the Preview tab (ADR-158). */
+export type ServerPreview = {
+  port: number;
+  /** What the frame loads: `http://localhost:<port>/` on the same computer, the
+   * shell's forward (`http://127.0.0.1:<local>/`) otherwise. */
+  url: string;
+  /** `tunnel` when the page comes through a forward; `demo` in demo mode. */
+  via: "local" | "tunnel" | "demo";
+};
 
 export type ThreadFilterState = {
   host: HostId | null;
@@ -180,7 +200,11 @@ export type UiState = {
   /** The file the IDE editor currently shows, for the panel tree's selection. */
   ideActivePath: string | null;
   /** The HTML file the Preview tab shows, scoped to its thread. */
-  preview: { threadId: ThreadId; path: string } | null;
+  /**
+   * The open preview: a workspace file, or a dev server's page when `server`
+   * is set (then `path` is its label, `localhost:<port>`, ADR-158).
+   */
+  preview: { threadId: ThreadId; path: string; server?: ServerPreview } | null;
   /** The preview is open full-width in the main area instead of the panel. */
   previewExpanded: boolean;
   /**
@@ -357,6 +381,11 @@ export type AppState = {
    */
   continueAfterRestart: boolean | null;
   /**
+   * The connected daemon's Thread groups switch (`hello.thread_groups`,
+   * ADR-145): `null` for an older daemon, whose threads have no groups.
+   */
+  threadGroups: boolean | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -420,6 +449,7 @@ export const SLICE_KEYS = [
   "daemonTimezone",
   "threadLifecycle",
   "continueAfterRestart",
+  "threadGroups",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -501,6 +531,7 @@ function createInitialState(): AppState {
     daemonTimezone: null,
     threadLifecycle: 1,
     continueAfterRestart: null,
+    threadGroups: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -978,6 +1009,13 @@ export type NewThreadTarget = (
    * on the draft it opens; a caller may leave it out and let the host say.
    */
   machine?: MachineKey;
+  /** **New thread in group** (ADR-145): the group the thread joins when it starts. */
+  group?: ThreadGroup;
+  /**
+   * The group a draft moved here from a computer that lists groups, on one
+   * that does not: it starts outside it, and says so.
+   */
+  groupSkipped?: ThreadGroup;
 };
 
 /**
@@ -1019,7 +1057,8 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
   // Placing a draft is a choice of computer (ADR-134), made now; the start
   // screen's own draft is not the person's choice.
   const chosen = preset.auto !== true;
-  let target: NewThreadTarget = { ...preset };
+  // A copy keeps the person's choice to start outside the draft's group (ADR-145).
+  let target: NewThreadTarget = copyDraft(preset);
   const open = {
     newThreadOpen: true,
     newThreadChooserOpen: false,
@@ -1098,10 +1137,12 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group" | "groupSkipped"> = {},
 ): boolean {
   const rest = {
     machine: place.machine,
+    ...(extra.group ? { group: extra.group } : {}),
+    ...(extra.groupSkipped ? { groupSkipped: extra.groupSkipped } : {}),
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
@@ -1135,7 +1176,10 @@ export function chatPlaces(state: AppState = getState()): NewThreadPlace[] {
  * while it is online, ADR-115), with every other connected computer offered
  * in the draft.
  */
-export function openNewChat(): boolean {
+export function openNewChat(
+  /** What the draft takes along to the computer it opens on (its group, ADR-145). */
+  carried?: (machine: MachineKey) => Pick<NewThreadTarget, "group" | "groupSkipped">,
+): boolean {
   const state = getState();
   const places = chatPlaces(state);
   const preferred = defaultNewThreadMachine(
@@ -1145,7 +1189,7 @@ export function openNewChat(): boolean {
   );
   const place = places.find((candidate) => candidate.machine === preferred) ?? places[0];
   if (!place) return false;
-  return openNewThreadOn(place, { places });
+  return openNewThreadOn(place, { places, ...carried?.(place.machine) });
 }
 
 export function closeNewThreadChooser(): void {
@@ -1177,7 +1221,8 @@ export function openAddProject(): void {
 /**
  * Closes Add project. An add made to start a thread ("Add project…" in the
  * chooser) continues into its draft on the computer it was added on, through
- * `openNewThread`; otherwise what the dialog's computer choice closed
+ * the move the chooser decided (`moveDraftAfterAdd`, which keeps the draft's
+ * group, ADR-145); otherwise what the dialog's computer choice closed
  * underneath opens again.
  */
 export function closeAddProject(): void {
@@ -1187,10 +1232,10 @@ export function closeAddProject(): void {
     clearPendingAdd(waiting);
     if (waiting.added) {
       forgetParked();
-      openNewThread({
+      waiting.continueInto({
         host: waiting.added.host,
         workspace: waiting.added.path,
-        ...(waiting.machine ? { machine: waiting.machine } : {}),
+        machine: waiting.machine ?? null,
       });
       return;
     }
@@ -1350,12 +1395,23 @@ export function setPanelTab(panelTab: PanelTab): void {
 export const PREVIEW_EVENT = "rein:preview";
 
 /**
+ * Points the open server page at a new address, without moving the panel: a
+ * Reload that had to start the page's forward again (ADR-158).
+ */
+export function updateServerPreview(threadId: ThreadId, path: string, server: ServerPreview): void {
+  const state = getState();
+  const current = state.ui.preview;
+  if (!current?.server || current.threadId !== threadId || current.path !== path) return;
+  setState({ ...state, ui: { ...state.ui, preview: { ...current, server } } });
+}
+
+/**
  * Opens one HTML file in the Preview tab.
  *
  * The Files action and an `.html` link in an agent message both come here. A
  * phone hears the event and opens its panel sheet instead.
  */
-export function openPreview(path: string, threadId?: ThreadId): void {
+export function openPreview(path: string, threadId?: ThreadId, server?: ServerPreview): void {
   const state = getState();
   // A link in a PR body or another page is not about the selected thread.
   if (!threadId && state.ui.route.kind !== "thread") return;
@@ -1370,7 +1426,7 @@ export function openPreview(path: string, threadId?: ThreadId): void {
     ...state,
     ui: {
       ...state.ui,
-      preview: { threadId: target, path },
+      preview: server ? { threadId: target, path, server } : { threadId: target, path },
       previewExpanded: false,
       layout,
     },
@@ -1779,6 +1835,13 @@ export function onConnectionReady(listener: (ready: ConnectionReady) => void): (
   return () => readyListeners.delete(listener);
 }
 
+/** The current client's completed handshake, if it has already finished one. */
+export function currentConnectionReady(): ConnectionReady | null {
+  if (!frontReady) return null;
+  const reached = client ? machineIdOf(clientKeys.get(client) ?? null) : null;
+  return { machineId: reached, daemonMachineId: frontReady.daemonMachineId };
+}
+
 const machineReadyListeners = new Set<(key: MachineKey) => void>();
 
 /**
@@ -1885,6 +1948,11 @@ export function startConnection(): void {
 
 /** Each client's computer. */
 const clientKeys = new WeakMap<ReinClient, MachineKey>();
+
+/** The computer `app` was made for, whether or not it is still connected. */
+export function clientMachineKey(app: ReinClient): MachineKey | null {
+  return clientKeys.get(app) ?? null;
+}
 
 /**
  * The connected computer `app` is the client of, or null when it is no
@@ -2100,6 +2168,10 @@ function wireClient(app: ReinClient): void {
   app.followThreads(() => followedThreadIdsOf(app));
 
   app.onStatus((connection) => {
+    // An unreachable computer's load is not shown and offers no Stop while
+    // it retries; what an offline one said is stale (ADR-140).
+    noteHostLoadConnection(app, connection.status === "online");
+    if (connection.status === "offline") forgetHostLoad(app);
     if (app !== client) {
       patchBackground(app, () => ({ connection }));
       const key = clientKeys.get(app);
@@ -2115,6 +2187,9 @@ function wireClient(app: ReinClient): void {
       forgetRefusedHost(app);
     }
   });
+
+  // Each computer's load warnings (ADR-140), kept by computer.
+  wireHostLoad(app, () => machineOfClient(app));
 
   // The daemon learnt of a release after its hello (ADR-138): what that
   // computer can update to is kept current, wherever it is.
@@ -2133,6 +2208,20 @@ function wireClient(app: ReinClient): void {
     setState({ ...state, selfUpdate: next(state.selfUpdate), selfUpdateAt: at });
   });
 
+  // Thread groups was turned on or off on that computer (ADR-145): its rows
+  // list in or out of their groups at once, on every device.
+  app.onThreadGroupsChanged((enabled) => {
+    if (app !== client) {
+      patchBackground(app, (slice) =>
+        slice.threadGroups === null ? null : { threadGroups: enabled },
+      );
+      return;
+    }
+    const state = getState();
+    if (state.threadGroups !== null && state.threadGroups !== enabled) {
+      setState({ ...state, threadGroups: enabled });
+    }
+  });
   // Another device changed this computer's colour (ADR-150).
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
@@ -2158,8 +2247,10 @@ function wireClient(app: ReinClient): void {
 
   app.onReady((info) => {
     // A replay for the features bound to the front (`focusMachine`): this
-    // connection already answered, and its list is already here.
+    // connection already answered, and its list is already here. Its load
+    // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
+    noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     // The connection follows the set its subscribe named, or every thread
     // until it is told otherwise.
     if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));
@@ -2244,6 +2335,7 @@ function readyFields(
     daemonTimezone: info.daemonTimezone || null,
     threadLifecycle: info.threadLifecycle,
     continueAfterRestart: info.continueAfterRestart ?? null,
+    threadGroups: info.threadGroups ?? null,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -2327,7 +2419,7 @@ export async function setMachineColor(
   color: MachineColor | null,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const app = clientFor(key);
-  if (!app) return { ok: false, error: i18n.t("settings:appearance.machineColors.offline") };
+  if (!app) return { ok: false, error: i18n.t("shell:machineColors.offline") };
   try {
     const response = await app.request({
       type: "set_machine_appearance",
@@ -3043,7 +3135,10 @@ function afterFrontMove(before: AppState, key: MachineKey, park: boolean): void 
     newThreadPreset.auto !== true &&
     before.focus !== null
   ) {
-    parked = { draft: { ...newThreadPreset, machine: newThreadPreset.machine ?? before.focus } };
+    // A copy keeps the person's choice to start outside the draft's group (ADR-145).
+    parked = {
+      draft: copyDraft(newThreadPreset, { machine: newThreadPreset.machine ?? before.focus }),
+    };
   }
 }
 
@@ -4230,6 +4325,28 @@ export function startIdsSupported(state: AppState = getState()): boolean {
   return state.threadLifecycle >= 5;
 }
 
+/**
+ * The one identity an Undo claim has for a thread: its computer and that
+ * computer's own id. A merged-list id is plain for the computer in front and
+ * scoped for another, so the same thread can arrive either way (a row's own
+ * menu, or Unpin group, which scopes every member); claiming and dropping by
+ * this identity makes both name one claim.
+ */
+function undoIdentity(id: string, state: AppState = getState()): string {
+  const { key, threadId } = threadTarget(id, state);
+  return idOn(key, threadId);
+}
+
+/** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
+export function claimThreadUndo(kind: UndoKind, id: string): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id));
+}
+
+/** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */
+function dropThreadUndo(kind: UndoKind, id: string): void {
+  invalidateUndo(kind, undoIdentity(id));
+}
+
 /** The thread as an Undo plan reads it, from its summary before the action. */
 function undoState(summary: ThreadSummary | undefined): UndoThreadState | null {
   if (!summary) return null;
@@ -4253,9 +4370,9 @@ async function sendPin(
   sectionKeys?: ThreadOrderKey[],
 ): Promise<boolean> {
   // Pinning clears the snooze, so an older settle or snooze Undo would fight it.
-  invalidateUndo("pin", threadId);
-  invalidateUndo("settle", threadId);
-  invalidateUndo("snooze", threadId);
+  dropThreadUndo("pin", threadId);
+  dropThreadUndo("settle", threadId);
+  dropThreadUndo("snooze", threadId);
   if (!threadLifecycleSupported()) {
     return runThreadAction(threadId, "pin", {
       type: "set_thread_tab",
@@ -4287,7 +4404,7 @@ async function sendUnsettle(
   restoreUnsettledAt?: string | null,
   placement?: ActivePlacement,
 ): Promise<boolean> {
-  invalidateUndo("settle", threadId);
+  dropThreadUndo("settle", threadId);
   if (!threadLifecycleSupported()) {
     return runThreadAction(threadId, "unsettle", {
       type: "set_thread_tab",
@@ -4324,7 +4441,7 @@ function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean>
     case "unsettle":
       return sendUnsettle(threadId, step.restoreUnsettledAt);
     case "unsnooze":
-      invalidateUndo("snooze", threadId);
+      dropThreadUndo("snooze", threadId);
       return sendSnooze(threadId, null);
     case "pin":
       return sendPin(threadId, step.orderKey);
@@ -4340,7 +4457,7 @@ function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean>
       return sendSnooze(threadId, step.snoozedUntil);
     case "legacyMove":
       if (step.pinned) return sendPin(threadId);
-      invalidateUndo("settle", threadId);
+      dropThreadUndo("settle", threadId);
       return runThreadAction(threadId, "unsettle", {
         type: "set_thread_tab",
         thread_id: threadId,
@@ -4367,8 +4484,47 @@ export async function unpinThread(
   threadId: ThreadId,
   placement?: ActivePlacement,
 ): Promise<boolean> {
+  const { ok, undo } = await sendUnpin(threadId, placement);
+  if (undo) showUndoNotice(undo);
+  return ok;
+}
+
+/**
+ * Unpins several threads (Unpin group, ADR-145) and offers one Undo for all
+ * of them once they are done, as `settleThreads` does. Resolves to the
+ * threads the daemon unpinned.
+ */
+export async function unpinThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
+  const { unpinned, undos } = await unpinThreadsQuietly(threadIds);
+  showUndoNotices(undos);
+  return unpinned;
+}
+
+/**
+ * `unpinThreads` without the notice: the threads unpinned and the Undo for
+ * each, for a caller that offers one Undo for more than these (Unpin group
+ * also undoes the unpins still waiting for an offline computer).
+ */
+export async function unpinThreadsQuietly(
+  threadIds: readonly ThreadId[],
+): Promise<{ unpinned: Set<ThreadId>; undos: UndoEntry[] }> {
+  const undos: UndoEntry[] = [];
+  const unpinned = new Set<ThreadId>();
+  for (const threadId of threadIds) {
+    const { ok, undo } = await sendUnpin(threadId);
+    if (ok) unpinned.add(threadId);
+    if (undo) undos.push(undo);
+  }
+  return { unpinned, undos };
+}
+
+/** Unpins one thread; on success, the Undo entry that pins it back. */
+async function sendUnpin(
+  threadId: ThreadId,
+  placement?: ActivePlacement,
+): Promise<{ ok: boolean; undo: UndoEntry | null }> {
   const plan = planThreadUndo("unpin", undoState(summaryOf(threadId)));
-  const claim = beginUndoClaim("pin", threadId);
+  const claim = claimThreadUndo("pin", threadId);
   const ok = threadLifecycleSupported()
     ? await runThreadAction(threadId, "unpin", {
         type: "unpin_thread",
@@ -4382,11 +4538,10 @@ export async function unpinThread(
         pinned: false,
       });
   if (ok && claim.isCurrent()) {
-    showUndoNotice({ action: "unpinned", claim, undo: undoWith(threadId, plan) });
-  } else {
-    claim.finish();
+    return { ok, undo: { action: "unpinned", claim, undo: undoWith(threadId, plan) } };
   }
-  return ok;
+  claim.finish();
+  return { ok, undo: null };
 }
 
 /** Unpins from a menu: asks first when this device wants a confirmation. */
@@ -4436,9 +4591,9 @@ export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set
 async function sendSettle(threadId: ThreadId): Promise<{ ok: boolean; undo: UndoEntry | null }> {
   const plan = planThreadUndo("settle", undoState(summaryOf(threadId)));
   // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
-  invalidateUndo("pin", threadId);
-  invalidateUndo("snooze", threadId);
-  const claim = beginUndoClaim("settle", threadId);
+  dropThreadUndo("pin", threadId);
+  dropThreadUndo("snooze", threadId);
+  const claim = claimThreadUndo("settle", threadId);
   const ok = threadLifecycleSupported()
     ? await runThreadAction(threadId, "settle", { type: "settle_thread", thread_id: threadId })
     : await runThreadAction(threadId, "settle", {
@@ -4469,7 +4624,7 @@ export function toggleSettle(threadId: ThreadId): void {
 
 /** Snoozes a thread until `until` and offers Undo. */
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
-  const claim = beginUndoClaim("snooze", threadId);
+  const claim = claimThreadUndo("snooze", threadId);
   const ok = await sendSnooze(threadId, until);
   if (ok) {
     showUndoNotice({
@@ -4488,7 +4643,7 @@ export async function wakeThread(
   threadId: ThreadId,
   placement?: ActivePlacement,
 ): Promise<boolean> {
-  invalidateUndo("snooze", threadId);
+  dropThreadUndo("snooze", threadId);
   return sendSnooze(threadId, null, placement);
 }
 
@@ -5469,11 +5624,11 @@ function refusalToast(
   pushToast({
     variant: "error",
     title: host
-      ? i18n.t("composer:toasts.sendFailed.title", { host })
-      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+      ? i18n.t("shell:composerToasts.sendFailed.title", { host })
+      : i18n.t("shell:composerToasts.sendFailed.titleAnyHost"),
     description: draftInComposer
-      ? i18n.t("composer:toasts.sendFailed.description", { message: proto.message })
-      : i18n.t("composer:toasts.sendFailed.kept", { message: proto.message }),
+      ? i18n.t("shell:composerToasts.sendFailed.description", { message: proto.message })
+      : i18n.t("shell:composerToasts.sendFailed.kept", { message: proto.message }),
   });
 }
 
@@ -5512,10 +5667,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
         if (!report(entry, "queued")) {
           pushToast({
             variant: "error",
-            title: i18n.t("composer:toasts.notSent.title"),
+            title: i18n.t("shell:composerToasts.notSent.title"),
             description: host
-              ? i18n.t("composer:toasts.notSent.description", { host })
-              : i18n.t("composer:toasts.notSent.descriptionAnyHost"),
+              ? i18n.t("shell:composerToasts.notSent.description", { host })
+              : i18n.t("shell:composerToasts.notSent.descriptionAnyHost"),
           });
         }
         keepUnsent(entry, uncertain ? "uncertain" : "gaveUp");
@@ -5560,10 +5715,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
             const host = hostLabel(machine, threadId);
             pushToast({
               variant: "info",
-              title: i18n.t("composer:toasts.unrecorded.title"),
+              title: i18n.t("shell:composerToasts.unrecorded.title"),
               description: host
-                ? i18n.t("composer:toasts.unrecorded.description", { host })
-                : i18n.t("composer:toasts.unrecorded.descriptionAnyHost"),
+                ? i18n.t("shell:composerToasts.unrecorded.description", { host })
+                : i18n.t("shell:composerToasts.unrecorded.descriptionAnyHost"),
             });
           }
           // A queued message has no transcript item yet: the durable queue row
@@ -5588,10 +5743,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
           const composer = report(entry, "unclear");
           pushToast({
             variant: "info",
-            title: i18n.t("composer:toasts.unclear.title"),
+            title: i18n.t("shell:composerToasts.unclear.title"),
             description: composer
-              ? i18n.t("composer:toasts.unclear.draft", { message: attempt.proto.message })
-              : i18n.t("composer:toasts.unclear.queue", { message: attempt.proto.message }),
+              ? i18n.t("shell:composerToasts.unclear.draft", { message: attempt.proto.message })
+              : i18n.t("shell:composerToasts.unclear.queue", { message: attempt.proto.message }),
           });
           break;
         }
@@ -5647,11 +5802,11 @@ function outboxFullToast(
   pushToast({
     variant: "error",
     title: host
-      ? i18n.t("composer:toasts.sendFailed.title", { host })
-      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+      ? i18n.t("shell:composerToasts.sendFailed.title", { host })
+      : i18n.t("shell:composerToasts.sendFailed.titleAnyHost"),
     description: draftInComposer
-      ? i18n.t("composer:toasts.outboxFull")
-      : i18n.t("composer:toasts.outboxFullRetry"),
+      ? i18n.t("shell:composerToasts.outboxFull")
+      : i18n.t("shell:composerToasts.outboxFullRetry"),
   });
 }
 
@@ -5990,12 +6145,12 @@ async function runQueueAction(
       unclear
         ? {
             variant: "info",
-            title: i18n.t("composer:toasts.unclear.title"),
-            description: i18n.t("composer:toasts.unclear.queue", { message: proto.message }),
+            title: i18n.t("shell:composerToasts.unclear.title"),
+            description: i18n.t("shell:composerToasts.unclear.queue", { message: proto.message }),
           }
         : {
             variant: "error",
-            title: i18n.t(`composer:toasts.queueFailed.${verb}`),
+            title: i18n.t(`shell:composerToasts.queueFailed.${verb}`),
             description: proto.message,
           },
     );
@@ -6216,6 +6371,8 @@ export type CreateThreadInput = {
   startFromOrigin?: boolean;
   /** A chat: no project; the daemon makes its folder and ignores `workspacePath`. */
   chat?: boolean;
+  /** The thread group the thread starts in (ADR-145, **New thread in group**). */
+  group?: ThreadGroup;
   /**
    * The computer the start is for (ADR-134): a draft's own, captured with
    * its text. `create_thread` is sent on that computer's client, never on
@@ -6651,6 +6808,7 @@ async function runStart(
           ...(input.startFromOrigin ? { start_from_origin: true } : {}),
           ...(input.chat ? { chat: true } : {}),
           ...(startId ? { start_id: startId } : {}),
+          ...(input.group ? { group: input.group } : {}),
         },
         input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );

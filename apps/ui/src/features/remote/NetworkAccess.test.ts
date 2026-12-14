@@ -1,8 +1,8 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { PairScope } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 const host = vi.hoisted(() => ({
@@ -46,6 +46,8 @@ import {
   resetNetworkAccessStoreForTests,
   setNetworkAccess,
 } from "./networkAccessStore";
+
+await ensureNamespaces(["settings"]);
 
 const OFFER = {
   type: "direct_pairing_offer" as const,

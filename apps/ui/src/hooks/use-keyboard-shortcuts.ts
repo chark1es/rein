@@ -127,8 +127,8 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "appearance.reset":
       resetAppearance();
       pushToast({
-        title: i18n.t("settings:appearance.resetToast.title"),
-        description: i18n.t("settings:appearance.resetToast.body"),
+        title: i18n.t("shell:appearanceReset.title"),
+        description: i18n.t("shell:appearanceReset.body"),
         variant: "info",
       });
       return true;

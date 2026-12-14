@@ -1,8 +1,8 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { RelayLinkStatus } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
@@ -14,6 +14,8 @@ vi.mock("@/lib/store/appStore", () => ({
 import { ReinRequestError } from "@/lib/client/errors";
 import type { ComputerSignInPhase } from "./computerSignIn";
 import { isUnsupported, loadRelayStatus, RelayLinkView } from "./RelayLinkRow";
+
+await ensureNamespaces(["settings"]);
 
 const NOW = Date.parse("2026-12-06T14:30:00Z");
 

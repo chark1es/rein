@@ -101,7 +101,7 @@ function issueUrl(issue: ThreadIssue): string {
 export function ThreadPullRequestBadge({ threadId }: { threadId: string }) {
   const { pulls, reload } = useThreadPullRequests(threadId, resolveApi);
   const { issues, reload: reloadIssues } = useThreadIssues(threadId, resolveIssueApi);
-  const { t } = useTranslation("pullRequests");
+  const { t } = useTranslation(["pullRequests", "issues"]);
   const [busy, setBusy] = useState<string | null>(null);
 
   if (pulls.length === 0 && issues.length === 0) return null;
@@ -177,7 +177,7 @@ export function LinkedPullRequestsMenu({
   onUnwatch: (pull: ThreadPullRequest) => void;
   onUnlinkIssue?: (issue: ThreadIssue) => void;
 }) {
-  const { t } = useTranslation("pullRequests");
+  const { t } = useTranslation(["pullRequests", "issues"]);
   const primary = pulls[0];
   const primaryIssue = issues[0];
   if (!primary && !primaryIssue) return null;

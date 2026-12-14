@@ -18,6 +18,28 @@ All notable changes to rein are recorded here. The format follows
   lines runs each line in turn, so `npm ci` on one line and `npm run build` on the next both run.
   **Settings → Projects** shows each project's file and lets a project or the computer override its
   settings. See [docs/project-config.md](docs/project-config.md).
+- **See a dev server running on another computer, from any device.** When the agent or a terminal
+  in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
+  `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
+  through a local forward on the desktop and phone apps, which carry the page over the same
+  encrypted connection (hot reload included). The phone's button reads **Open on this device**.
+  The hosted web app lists the servers and says to open them in the desktop or phone app. Each
+  computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
+  opening a server from another device needs terminal access. The computer checks that the port
+  still belongs to the thread right before each connection, and reaches it only on the address
+  the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
+  brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
+  looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+- **A notice when a computer runs short.** When one of your computers is low on memory or disk
+  space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
+  and names the computer. It lists the agents using the most, with a **Stop** that ends one to
+  free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
+  until tomorrow; a worse problem shows again. A message queued behind a stopped agent runs
+  once, on a fresh agent (with the conversation, for a harness that cannot resume one), and Stop
+  only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
+  every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
+  your other programs when memory runs out. See docs/load-warnings.md.
+
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
@@ -25,6 +47,16 @@ All notable changes to rein are recorded here. The format follows
   keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
+- **Thread groups (Labs).** Turn on **Settings → Labs → Thread groups** for a computer to keep
+  threads with a shared goal together in the sidebar, across projects and computers, as in T3
+  Code. Add a thread from its menu, the palette or by dragging it onto a group; take it out the
+  same way. A group's heading folds away and then says its most urgent status, and its menu
+  renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
+  A group whose threads are all settled is no longer offered. Each computer has its own switch,
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back and has sent its
+  up-to-date list; an ungroup delivered late leaves threads added to the group since, and a
+  late pin skips a thread that left the group. Unpin group offers one Undo for the whole group.
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
@@ -49,6 +81,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP
+  servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
+  `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background
+  watchers and non-startup translation namespaces now load on demand with skeletons and idle
+  preloading, cutting the startup bundle from 896.4 KB to 448.3 KB gzip (−50.0%). `bundle:check`
+  now enforces a 520 KB gzip startup budget, verifies emitted module IDs against lazy-only modules,
+  guards startup code against non-startup i18n namespaces, and checks that every lazy screen awaits
+  each namespace its code reads, so no screen shows a raw key on its first render. A dialog whose
+  code is already loaded opens at once, and focus returns to whatever opened a dialog when it closes
+  ([docs/performance.md](docs/performance.md)).
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
   and "or start without a project" sits under it. When the sentence does not fit, it stacks. The

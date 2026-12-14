@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, Project, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 type Slice = {
   hosts: Record<string, HostSummary>;
@@ -33,6 +34,24 @@ const mock = vi.hoisted(() => ({
   openAddProject: vi.fn(),
   closeNewThreadChooser: vi.fn(),
 }));
+
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+// The draft's group is groups.ts's to carry (its own tests); here a move is
+// the store's, with nothing to carry.
+vi.mock("@/features/threads/groups", async () => {
+  const store = await import("@/lib/store/appStore");
+  return {
+    draftGroupTo: () => ({}),
+    moveDraftTo: (place: Parameters<typeof store.openNewThreadOn>[0], extra = {}) =>
+      store.openNewThreadOn(place, extra),
+    moveDraftToChat: () => store.openNewChat(() => ({})),
+    moveDraftAfterAdd:
+      () =>
+      ({ host, workspace, machine }: { host: string; workspace: string; machine: string | null }) =>
+        store.openNewThreadOn({ machine: machine ?? "local", host, workspace }, {}),
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: (state: typeof mock.state) =>
@@ -100,6 +119,8 @@ import {
   PhoneDraftHero,
   useDockTransition,
 } from "./DraftHero";
+
+await ensureNamespaces(["commands", "dialogs"]);
 
 function host(hostId: string, name: string): HostSummary {
   return {

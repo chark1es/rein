@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ClientRequest, HostUpdateEvent, MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION } from "@/lib/client/client";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
@@ -116,6 +116,8 @@ import {
   updateMachine,
 } from "./hostUpdateStore";
 import { confirmText, confirmTitle } from "./hostUpdateText";
+
+await ensureNamespaces(["settings"]);
 
 const updatable: SelfUpdate = {
   method: "daemon",

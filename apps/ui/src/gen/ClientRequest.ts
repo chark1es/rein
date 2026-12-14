@@ -23,6 +23,7 @@ import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
+import type { LocalServersRequest } from "./LocalServersRequest";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpRequest } from "./McpRequest";
 import type { McpServerInput } from "./McpServerInput";
@@ -52,6 +53,7 @@ import type { TextGeneratorDraft } from "./TextGeneratorDraft";
 import type { TextGeneratorId } from "./TextGeneratorId";
 import type { TextGeneratorPatch } from "./TextGeneratorPatch";
 import type { ThreadFilter } from "./ThreadFilter";
+import type { ThreadGroup } from "./ThreadGroup";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadLifecycleSettings } from "./ThreadLifecycleSettings";
 import type { ThreadOrderKey } from "./ThreadOrderKey";
@@ -197,7 +199,13 @@ chat?: boolean,
  * The created thread's summary carries it back as
  * [`crate::ThreadSummary::start_id`].
  */
-start_id?: string, } | { "type": "fork_thread", 
+start_id?: string, 
+/**
+ * The thread group the new thread starts in (ADR-145, **New thread
+ * in group**). Ignored while this computer's Thread groups switch is
+ * off; an older daemon ignores it too.
+ */
+group?: ThreadGroup, } | { "type": "fork_thread", 
 /**
  * Thread to copy.
  */
@@ -305,7 +313,19 @@ enabled: boolean, } | { "type": "interrupt",
 /**
  * Thread whose turn should stop.
  */
-thread_id: ThreadId, } | { "type": "respond_approval", 
+thread_id: ThreadId, } | { "type": "force_stop_agent", 
+/**
+ * Thread whose agent should stop.
+ */
+thread_id: ThreadId, 
+/**
+ * The agent the person chose: its [`crate::LoadAgent::agent_id`].
+ * When another agent has replaced it on the thread since, nothing is
+ * stopped and the request is refused as a conflict ("that agent
+ * already ended"). Absent from older clients, which stop whichever
+ * agent the thread runs now.
+ */
+agent_id?: string, } | { "type": "respond_approval", 
 /**
  * Thread raising the hand.
  */
@@ -491,6 +511,46 @@ turn_id: TurnId, } | { "type": "set_thread_continue_after_restart",
 thread_id: ThreadId, 
 /**
  * Continue on its own, when the machine's setting allows it.
+ */
+enabled: boolean, } | { "type": "set_thread_group", 
+/**
+ * Thread to change.
+ */
+thread_id: ThreadId, 
+/**
+ * The group to join, or `None` to leave its group.
+ */
+group: ThreadGroup | null, } | { "type": "rename_thread_group", 
+/**
+ * The group, with its new name and when it was set.
+ */
+group: ThreadGroup, } | { "type": "ungroup_threads", 
+/**
+ * The group to dissolve here.
+ */
+group_id: string, 
+/**
+ * Only threads that joined the group at or before this time leave
+ * it (a join time this computer set). A device that delivers an
+ * ungroup late, after the computer was offline, sends the newest
+ * join time it saw, so a thread that joined since stays. Absent:
+ * every thread here leaves.
+ */
+joined_before?: string, } | { "type": "pin_group_member", 
+/**
+ * Thread to pin or unpin.
+ */
+thread_id: ThreadId, 
+/**
+ * The group the thread must still be in.
+ */
+group_id: string, 
+/**
+ * `true` to pin, `false` to unpin.
+ */
+pinned: boolean, } | { "type": "set_thread_groups_enabled", 
+/**
+ * New value.
  */
 enabled: boolean, } | { "type": "visit_thread", 
 /**
@@ -2421,7 +2481,11 @@ host: HostId,
 /**
  * Only this thread's runs.
  */
-thread_id: ThreadId | null, } | { "type": "set_machine_appearance", 
+thread_id: ThreadId | null, } | { "type": "local_servers", 
+/**
+ * The operation.
+ */
+request: LocalServersRequest, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */

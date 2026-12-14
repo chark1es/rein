@@ -171,7 +171,7 @@ function matrixRows(server: McpServerView): MatrixRow[] {
       note: !enabled
         ? i18n.t("common:off")
         : server.status === "waiting"
-          ? i18n.t("library:mcp.status.waiting")
+          ? i18n.t("sidebar:mcpStatus.waiting")
           : server.tool_count > 0
             ? i18n.t("library:mcp.tools", { count: server.tool_count })
             : i18n.t("library:mcp.where.ready"),
@@ -578,12 +578,12 @@ function ServerList({
   const error = useMcp((state) => state.error);
   const errorAction = useMcp((state) => state.errorAction);
   const isPhone = useIsPhone();
-  const { t } = useTranslation(["library", "settings", "common"]);
+  const { t } = useTranslation(["library", "sidebar", "common"]);
   return (
-    <main className="q-main" aria-label={t("settings:nav.mcpServers")}>
+    <main className="q-main" aria-label={t("sidebar:settingsNav.mcpServers")}>
       {isPhone ? (
         <PhoneLargeTitle
-          title={t("settings:nav.mcpServers")}
+          title={t("sidebar:settingsNav.mcpServers")}
           back={<PhoneSettingsBack />}
           summary={t("mcp.summary", { count: servers.length })}
           actions={
@@ -591,7 +591,7 @@ function ServerList({
               <PhoneNavButton label={t("mcp.import")} onClick={onImport}>
                 <UploadIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </PhoneNavButton>
-              <PhoneNavButton label={t("settings:nav.addMcp")} onClick={onAdd}>
+              <PhoneNavButton label={t("sidebar:settingsNav.addMcp")} onClick={onAdd}>
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </PhoneNavButton>
             </>
@@ -603,7 +603,7 @@ function ServerList({
           {isPhone ? null : (
             <div className="mb-5 flex flex-wrap items-start gap-3">
               <div className="grow basis-0">
-                <h1 className="text-xl font-semibold">{t("settings:nav.mcpServers")}</h1>
+                <h1 className="text-xl font-semibold">{t("sidebar:settingsNav.mcpServers")}</h1>
                 <div className="q-muted mt-1">{t("mcp.summary", { count: servers.length })}</div>
               </div>
               <Button variant="secondary" onClick={onImport}>

@@ -2,6 +2,7 @@
 
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: vi.fn() }),
@@ -17,6 +18,8 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { SourceControlSettings, sourceControlSummary } from "./SourceControlSettings";
+
+await ensureNamespaces(["issues", "pullRequests", "settings"]);
 
 afterEach(cleanup);
 

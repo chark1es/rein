@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store, visitThread } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
@@ -41,6 +41,8 @@ import {
   useSideChatAsk,
   visibleSideChat,
 } from "./sideChatStore";
+
+await ensureNamespaces(["composer", "ide"]);
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {

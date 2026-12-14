@@ -140,17 +140,24 @@ export async function loadLifecycleSettings(): Promise<void> {
 
 /** Saves a change; the daemon answers with what it stored, which the page then shows. */
 export async function saveLifecycleSettings(
-  patch: Partial<ThreadLifecycleSettings>,
+  patch: Partial<Omit<ThreadLifecycleSettings, "thread_groups">>,
   failure: "autoSettle" | "snooze" = "autoSettle",
 ): Promise<boolean> {
   const current = state.settings;
   if (!current) return false;
   const next: ThreadLifecycleSettings = { ...current, ...patch };
   update({ saving: true, error: null, settings: next });
+  // The Thread groups switch is never sent here: it has a request of its own
+  // (Settings → Labs), and the daemon keeps the stored value when it is left
+  // out, so a copy read earlier, or on another computer, cannot undo it
+  // (ADR-145). Nor is the switch in the answer applied: another computer
+  // may be in front by the time it arrives, and the switch's own request,
+  // the hello and the switch's broadcast already keep each computer's copy.
+  const { thread_groups: _groups, ...withoutGroups } = next;
   try {
     const response = await getClient().request({
       type: "set_thread_lifecycle_settings",
-      settings: next,
+      settings: withoutGroups,
     });
     if (response.type === "thread_lifecycle_settings") {
       update({ saving: false, settings: response.settings });
@@ -166,8 +173,8 @@ export async function saveLifecycleSettings(
       variant: "error",
       title:
         failure === "snooze"
-          ? i18n.t("settings:threads.snooze.failed")
-          : i18n.t("settings:threads.autoSettle.failed"),
+          ? i18n.t("shell:threadActions.snoozeSettingsFailed")
+          : i18n.t("shell:threadActions.autoSettleSettingsFailed"),
       description: errorWords(proto).message,
     });
     return false;

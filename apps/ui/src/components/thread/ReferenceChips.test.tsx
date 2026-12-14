@@ -2,11 +2,14 @@
 
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 // The app sets up translations in main.tsx; a component test loads them itself.
 import "@/lib/i18n";
 
 import { ReferenceChips } from "./ReferenceChips";
+
+await ensureNamespaces(["composer"]);
 
 afterEach(() => {
   cleanup();

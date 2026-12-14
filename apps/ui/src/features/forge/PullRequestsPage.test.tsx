@@ -2,8 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ClientRequest, ForgeChecks, ForgeRepoRef, ResponseBody } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -175,6 +176,9 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { PullRequestsPage } from "./PullRequestsPage";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.pullRequests);
 
 beforeEach(() => {
   window.history.replaceState(

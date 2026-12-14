@@ -2,7 +2,6 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
   notificationChannel,
   resetBrowserNotificationsForTests,
@@ -10,8 +9,19 @@ import {
 import type { ConnectClient } from "@/features/remote/connect";
 import { remoteStore } from "@/features/remote/remoteStore";
 import { setConnectClient } from "@/features/remote/session";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { SettingsPage } from "./SettingsPage";
+
+await ensureNamespaces([
+  "commands",
+  "composer",
+  "dialogs",
+  "issues",
+  "memory",
+  "pullRequests",
+  "settings",
+]);
 
 const ANDROID_USER_AGENT =
   "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36";

@@ -88,5 +88,7 @@ without leaving rein. This page describes what it shows and how it keeps the pag
   (below 84 is unsupported, unreadable is unknown), and by the panel tests for Android with and
   without document-start support, for desktop, for unknown, and for Reload clearing the notice. It
   cannot be verified on an old WebView in CI.
-- Not supported yet: MCP Apps rendering, a headless browser, and proxying a page's own development
-  server. A page that needs a dev server must use absolute `https:` URLs for its assets.
+- A thread's own dev servers are listed in the same tab under **Servers** and open there, on any
+  device, through the preview tunnel; see [dev-servers.md](dev-servers.md). An HTML file is still
+  read from the workspace and never served by them.
+- Not supported yet: MCP Apps rendering and a headless browser.

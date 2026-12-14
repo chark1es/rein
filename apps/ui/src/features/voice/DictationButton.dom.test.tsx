@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -20,6 +21,8 @@ vi.mock("@/lib/store/appStore", () => ({
 import { DICTATE_EVENT, DictationButton } from "./DictationButton";
 import { resetHostDictationForTests } from "./dictationStore";
 import { resetDictationPreferenceForTests, setDictationPreference } from "./engine";
+
+await ensureNamespaces(["composer"]);
 
 type Handler = ((event: never) => void) | null;
 

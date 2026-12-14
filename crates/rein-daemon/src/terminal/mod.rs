@@ -449,6 +449,20 @@ impl TerminalManager {
         true
     }
 
+    /// The shell process of every running terminal opened from a thread,
+    /// for the thread's dev-server list (ADR-158).
+    pub fn thread_processes(&self) -> Vec<(ThreadId, TerminalId, u32)> {
+        lock(&self.sessions)
+            .values()
+            .filter_map(|session| {
+                let info = session.info();
+                let thread_id = info.thread_id?;
+                let pid = session.running_shell_pid()?;
+                Some((thread_id, info.terminal_id, pid))
+            })
+            .collect()
+    }
+
     /// Lists terminals, optionally filtered to one thread.
     pub fn list(&self, thread_id: Option<&ThreadId>) -> Vec<TerminalInfo> {
         let sessions = lock(&self.sessions);

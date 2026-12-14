@@ -1,0 +1,206 @@
+/*
+ * The load notice (ADR-140). Loaded with LoadNotice.tsx, never at startup.
+ * Calm: the update capsule's surface, a warm icon for the problem, and no
+ * accent; the person's one action, Stop, is a secondary button.
+ */
+
+.q-load {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  margin: 0 8px 8px;
+  border-radius: 8px;
+  background: var(--fill);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+  overflow: hidden;
+}
+.q-load-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 4px 8px 10px;
+}
+.q-load-ic {
+  display: inline-flex;
+  flex: none;
+  padding-top: 1px;
+  color: var(--warn);
+}
+.q-load.severe .q-load-ic {
+  color: var(--danger);
+}
+.q-load-text {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.q-load-title {
+  font-weight: 500;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-load-fact {
+  white-space: nowrap;
+}
+.q-load-sub {
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.q-load-head .q-ibtn {
+  flex: none;
+  margin-top: -3px;
+}
+.q-load-toggle svg {
+  transition: transform var(--duration-micro, 120ms) var(--ease-enter, ease-out);
+}
+.q-load-toggle svg.open {
+  transform: rotate(180deg);
+}
+.q-load-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 8px 8px 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.q-load-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.q-load-machine {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.q-load-machine-name {
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-load-machine-facts {
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+.q-load-caption {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fg-3);
+}
+.q-load-agents {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-load-agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+}
+.q-load-agent-title {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+  cursor: pointer;
+  border-radius: 4px;
+}
+@media (hover: hover) {
+  .q-load-agent-title:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--line-2);
+    text-underline-offset: 3px;
+  }
+}
+.q-load-agent-title:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-load-agent-amount {
+  flex: none;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.q-load-stop {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.q-load-hint {
+  margin: 0;
+  color: var(--fg-3);
+}
+
+/* The phone's pill: a footer under the inbox's list, never over its rows. */
+.q-load-pill-row {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 8px 16px 12px;
+}
+.q-load-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  box-shadow:
+    0 1px 2px oklch(0.2 0.01 260 / 0.06),
+    0 10px 28px -10px oklch(0.2 0.01 260 / 0.22);
+  font-size: 14px;
+  line-height: 18px;
+  color: var(--fg);
+  touch-action: pan-y;
+  cursor: pointer;
+}
+.q-load-pill-ic {
+  flex: none;
+  color: var(--warn);
+}
+.q-load-pill.severe .q-load-pill-ic {
+  color: var(--danger);
+}
+.q-load-pill-title {
+  flex: none;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.q-load-pill-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-3);
+}
+.q-load-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.q-load-block + .q-load-block {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.q-load-hint:only-child {
+  display: none;
+}

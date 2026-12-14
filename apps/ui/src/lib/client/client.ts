@@ -4,6 +4,7 @@ import type {
   DeviceInfo,
   Event,
   HarnessUpdateEvent,
+  HostLoad,
   HostUpdateEvent,
   MachineAppearance,
   ProtoErrorCode,
@@ -12,6 +13,7 @@ import type {
   ServerFrame,
   TerminalExitNotice,
   TransportStatus,
+  TunnelCloseReason,
 } from "@/gen";
 
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
@@ -28,6 +30,7 @@ import {
   emitHarnessModelsFrame,
   emitHarnessSetupFrame,
   emitImportFrame,
+  emitLocalServersFrame,
   emitProjectActionFrame,
   emitProjectCloneFrame,
   emitProxyFrame,
@@ -90,6 +93,8 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+/** Requests only a daemon that reports `hello.local_servers` understands (ADR-158). */
+const LOCAL_SERVER_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["local_servers"]);
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
 const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "regenerate_thread_title",
@@ -559,6 +564,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                   : T extends
                                         | "get_thread_lifecycle_settings"
                                         | "set_thread_lifecycle_settings"
+                                        | "set_thread_groups_enabled"
                                     ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                                     : T extends "terminal_shells"
                                       ? Extract<ResponseBody, { type: "terminal_shells" }>
@@ -857,6 +863,7 @@ export class ReinClient {
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
+  private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -864,6 +871,9 @@ export class ReinClient {
    * older hello then overrides. `undefined` while no push came.
    */
   private heldAvailable: { version: string | null } | undefined;
+  /** The machine's load warnings, newest first said (ADR-140). */
+  private hostLoadNow: HostLoad | null = null;
+  private readonly hostLoadListeners = new Set<(load: HostLoad) => void>();
   private holdingAvailable = false;
   private readonly appearanceListeners = new Set<(appearance: MachineAppearance) => void>();
   /** A colour push held for the ready, like `heldAvailable` (ADR-150). */
@@ -1024,6 +1034,15 @@ export class ReinClient {
   /** Whether the daemon reads `rein.json` (`hello.project_config`, ADR-147). */
   private projectConfigSupported = false;
   private promptEnhancementSupported = false;
+  /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
+  private localServersSupported = false;
+  private readonly tunnelClosedListeners = new Set<
+    (closed: { streamId: number; reason: TunnelCloseReason }) => void
+  >();
+  /** A socket that finished its hello is open; its daemon connection lives. */
+  private sessionLive = false;
+  private readonly sessionEndListeners = new Set<() => void>();
+  private readonly stopListeners = new Set<() => void>();
   /** Whether the daemon stores a computer colour (ADR-150). */
   private machineAppearanceSupported = false;
   private snapshot: ConnectionSnapshot;
@@ -1088,6 +1107,8 @@ export class ReinClient {
 
   stop(): void {
     this.stopped = true;
+    this.endSession();
+    for (const listener of [...this.stopListeners]) listener();
     this.handshaken = false;
     this.removeWakeListeners();
     this.clearReconnect();
@@ -1182,6 +1203,24 @@ export class ReinClient {
   onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
     this.availableListeners.add(listener);
     return () => this.availableListeners.delete(listener);
+  }
+
+  /**
+   * This connection's machine's load warnings changed after its hello
+   * (ADR-140). An older daemon never sends it.
+   */
+  onHostLoad(listener: (load: HostLoad) => void): () => void {
+    this.hostLoadListeners.add(listener);
+    return () => this.hostLoadListeners.delete(listener);
+  }
+
+  /**
+   * This machine's Thread groups switch changed after its hello (ADR-145),
+   * from this device or another. An older daemon never sends it.
+   */
+  onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
+    this.threadGroupsListeners.add(listener);
+    return () => this.threadGroupsListeners.delete(listener);
   }
 
   /**
@@ -1300,6 +1339,59 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached lists a thread's dev servers and opens
+   * preview tunnels (ADR-158). `false` before the first hello and for an
+   * older daemon.
+   */
+  get localServers(): boolean {
+    return this.localServersSupported;
+  }
+
+  /**
+   * Whether this client reaches its daemon over the plain loopback socket:
+   * the daemon runs on this computer, so its servers open as `localhost`.
+   */
+  get sameComputer(): boolean {
+    return this.options.transportLabel === "direct";
+  }
+
+  /** Whether this client talks to the demo's mock daemon, not a real one. */
+  get isMock(): boolean {
+    return this.options.transportLabel === "mock";
+  }
+
+  /**
+   * The daemon connection behind this client ended: its socket closed, a new
+   * one replaced it, or the client stopped. Whatever lived on that connection
+   * (preview tunnels, ADR-158) is gone. A `degraded` path that keeps its
+   * encrypted session is not an end: the daemon still holds the connection.
+   */
+  onSessionEnd(listener: () => void): () => void {
+    this.sessionEndListeners.add(listener);
+    return () => this.sessionEndListeners.delete(listener);
+  }
+
+  /** The client was stopped for good (its computer was removed or replaced). */
+  onStop(listener: () => void): () => void {
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private endSession(): void {
+    if (!this.sessionLive) return;
+    this.sessionLive = false;
+    for (const listener of [...this.sessionEndListeners]) listener();
+  }
+
+  /** A preview tunnel this client opened closed (ADR-158). */
+  onTunnelClosed(
+    listener: (closed: { streamId: number; reason: TunnelCloseReason }) => void,
+  ): () => void {
+    this.tunnelClosedListeners.add(listener);
+    return () => this.tunnelClosedListeners.delete(listener);
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
    * subscribe replay) to finish instead of racing it, and an idempotent
    * request that is cut off by a dropped connection is sent again after each
@@ -1345,6 +1437,9 @@ export class ReinClient {
     }
     if (PROJECT_CONFIG_REQUESTS.has(body.type) && !this.projectConfigSupported) {
       throw new ReinRequestError(clientProto("unsupported", "projectConfigUnsupported"));
+    }
+    if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
     }
     // Checked after the handshake, so a colour picked while a slow hello was
     // still on its way never reaches a daemon that cannot store it.
@@ -1484,6 +1579,8 @@ export class ReinClient {
 
   private openSocket(): void {
     if (this.stopped || this.fatal) return;
+    // A new socket is a new daemon connection: the old one's state is gone.
+    this.endSession();
 
     this.socketOpen = false;
     this.transportDegraded = false;
@@ -1574,6 +1671,8 @@ export class ReinClient {
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.projectConfigSupported = hello.project_config ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.localServersSupported = hello.local_servers ?? false;
+      this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
       const reconnected = this.everReady;
@@ -1664,6 +1763,7 @@ export class ReinClient {
         // replays the same range. Reads and lists still work meanwhile.
       } finally {
         this.handshaken = true;
+        this.sessionLive = true;
         this.settleHandshakeWaiters(null);
         this.lastInboundAt = Date.now();
         this.scheduleLiveness();
@@ -1677,11 +1777,14 @@ export class ReinClient {
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
+        threadGroups: hello.thread_groups ?? null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
         serverVersion: hello.server_version,
         selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
+        // A push that came after the hello is newer than it.
+        hostLoad: this.hostLoadNow,
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1953,6 +2056,21 @@ export class ReinClient {
       return;
     }
 
+    // The machine's load warnings changed (ADR-140); a reconnect's hello
+    // says them again, so nothing is replayed.
+    if (frame.kind === "host_load_changed") {
+      this.hostLoadNow = frame.load;
+      for (const listener of this.hostLoadListeners) listener(frame.load);
+      return;
+    }
+
+    // Thread groups was turned on or off on this machine (ADR-145); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "thread_groups_changed") {
+      for (const listener of this.threadGroupsListeners) listener(frame.enabled);
+      return;
+    }
+
     // This computer's colour changed after its hello (ADR-150); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "machine_appearance") {
@@ -1996,6 +2114,18 @@ export class ReinClient {
     // of replaying this.
     if (frame.kind === "project_action_event") {
       emitProjectActionFrame(this, frame.event);
+      return;
+    }
+    // Dev servers of the thread this client watches, and its tunnels'
+    // closes (ADR-158); neither is replayed.
+    if (frame.kind === "local_servers_changed") {
+      emitLocalServersFrame(this, frame.view);
+      return;
+    }
+    if (frame.kind === "tunnel_closed") {
+      for (const listener of [...this.tunnelClosedListeners]) {
+        listener({ streamId: frame.stream_id, reason: frame.reason });
+      }
       return;
     }
 
@@ -2093,6 +2223,7 @@ export class ReinClient {
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
+    this.endSession();
     this.socketOpen = false;
     this.transportDegraded = false;
     this.transport = null;
