@@ -170,7 +170,11 @@ vi.mock("@/lib/client/fsWatch", () => ({
 // The shell and the CodeMirror surface are other features' business.
 vi.mock("@/components/shell/Sidebar", () => ({ SidebarReveal: () => null }));
 vi.mock("@/components/thread/ThreadHeader", () => ({ ViewCluster: () => null }));
-vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
+vi.mock("@/features/terminal/TerminalPanel", () => ({
+  TerminalPanel: ({ hidden }: { hidden: boolean }) => (
+    <div data-testid="terminal-panel" data-hidden={hidden} />
+  ),
+}));
 vi.mock("./CodeEditor", () => ({
   CodeEditor: (props: { path: string; revealLine?: number | null }) => {
     mock.editor = { path: props.path, revealLine: props.revealLine };
@@ -529,6 +533,24 @@ async function openDiff() {
     expect(within(diffLines()).getByRole("button", { name: /Line 1: anew/ })).toBeTruthy(),
   );
 }
+
+describe("the terminal panel", () => {
+  it("mounts when something opens the terminal through the store", async () => {
+    // A project action's "Show output" queues its terminal and opens the
+    // panel through the layout; the IDE's own toggle was never used.
+    mock.state.ui.layout = { ...mock.state.ui.layout, terminalOpen: false };
+    await mount();
+    expect(screen.queryByTestId("terminal-panel")).toBeNull();
+    act(() => {
+      mock.state.ui.layout = { ...mock.state.ui.layout, terminalOpen: true };
+      mock.notify();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("terminal-panel").getAttribute("data-hidden")).toBe("false"),
+    );
+    mock.state.ui.layout = { ...mock.state.ui.layout, terminalOpen: false };
+  });
+});
 
 describe("a file reference opened before the workspace is ready (ADR-128)", () => {
   it("ends with that file active at the requested line", async () => {

@@ -609,17 +609,20 @@ impl Session {
             }
             session.finish();
         });
-        if let Err(error) = spawned {
-            tracing::warn!(terminal_id = %self.id, %error, "could not start PTY reader");
-            self.finish();
-            return;
-        }
-        #[cfg(windows)]
-        match process {
-            Some(process) => self.start_exit_watcher(process),
-            None => {
-                tracing::warn!(terminal_id = %self.id, "no process handle to watch for the shell's exit");
+        match spawned {
+            Err(error) => {
+                tracing::warn!(terminal_id = %self.id, %error, "could not start PTY reader");
+                self.finish();
             }
+            #[cfg(windows)]
+            Ok(_) => match process {
+                Some(process) => self.start_exit_watcher(process),
+                None => {
+                    tracing::warn!(terminal_id = %self.id, "no process handle to watch for the shell's exit");
+                }
+            },
+            #[cfg(not(windows))]
+            Ok(_) => {}
         }
     }
 

@@ -3,10 +3,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectActionRun, ProjectConfigView, ThreadSummary } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 import { installPopupStubs } from "@/test/popups";
 
 const requests: Array<{ type: string } & Record<string, unknown>> = [];
 let view: ProjectConfigView;
+/** What `run_project_action` throws instead of running, when set. */
+let runError: ReinRequestError | null = null;
+/** Where the app is: the thread's own view, or elsewhere (Settings). */
+let route: { kind: string; threadId?: string } = { kind: "thread", threadId: "thread_1" };
 
 const client = {
   projectConfig: true,
@@ -16,13 +21,22 @@ const client = {
       case "get_project_config":
         return { type: "project_config", view };
       case "set_project_config_trust":
+        if (body.hash === null) {
+          // Withdrawing forgets every approved content, whatever the file holds.
+          const { has_approvals: _kept, ...rest } = view;
+          view = view.present ? { ...rest, trust: "untrusted" } : rest;
+          return { type: "project_config", view };
+        }
         // The daemon approves only the content the person was shown.
         if (body.hash !== view.hash) throw new Error("changed");
-        view = { ...view, trust: "trusted" };
+        view = { ...view, trust: "trusted", has_approvals: true };
         return { type: "project_config", view };
+      case "get_project_config_defaults":
+        return { type: "project_config_defaults", defaults: {} };
       case "list_project_action_runs":
         return { type: "project_action_runs", runs: [] };
       case "run_project_action":
+        if (runError) throw runError;
         return {
           type: "project_action_run",
           run: {
@@ -66,20 +80,31 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
       selector({
         connection: { status: connection },
         hosts: { host_1: { name: "atlas" } },
+        localHostId: "host_1",
         ui: { selectedThreadId: "thread_1" },
         threads: {},
       }),
-    getState: () => ({ ui: { selectedThreadId: "thread_1" }, threads: {} }),
+    getState: () => ({ ui: { selectedThreadId: "thread_1", route }, threads: {} }),
     openThread: vi.fn(),
     setLayout: vi.fn(),
   };
 });
 
+vi.mock("../projects/store", () => ({
+  useProjects: <T,>(selector: (state: unknown) => T) =>
+    selector({
+      loaded: true,
+      projects: [{ id: "p1", host: "host_1", path: "/work", name: "work", git: true }],
+    }),
+}));
+
 import { emitProjectActionFrame, setFrameFront } from "@/lib/client/frames";
+import { openThread } from "@/lib/store/appStore";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
+import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
-import { resetProjectConfigForTests } from "./store";
+import { resetProjectConfigForTests, runProjectAction, showRunOutput } from "./store";
 
 const summary = {
   thread_id: "thread_1",
@@ -129,6 +154,9 @@ beforeEach(() => {
   toasts.length = 0;
   dismissed.length = 0;
   connection = "online";
+  runError = null;
+  route = { kind: "thread", threadId: "thread_1" };
+  vi.mocked(openThread).mockClear();
   resetProjectConfigForTests();
   resetTerminalAttachesForTests();
 });
@@ -291,5 +319,88 @@ describe("project actions", () => {
     });
     expect(dismissed).toHaveLength(2);
     expect(toasts[3]?.title).toBe("Clean didn't run on settle: rein.json isn't approved");
+  });
+  it("opens the run's thread from Settings to show its output", () => {
+    const run: ProjectActionRun = {
+      run_id: "run_5",
+      host: "host_1",
+      thread_id: "thread_1",
+      action: "Clean",
+      command: "cargo clean",
+      trigger: "settle",
+      cwd: "/work",
+      terminal_id: "term_5",
+      started_at: "2026-01-01T00:00:00Z",
+    };
+    // Settings keeps the last selected thread but shows no terminal panel.
+    route = { kind: "placeholder" };
+    showRunOutput(run);
+    expect(openThread).toHaveBeenCalledWith("thread_1");
+    expect(hasQueuedTerminal("thread_1")).toBe(true);
+
+    // In the thread itself, or the IDE on it, the panel takes it in place.
+    vi.mocked(openThread).mockClear();
+    resetTerminalAttachesForTests();
+    route = { kind: "ide" };
+    showRunOutput(run);
+    expect(openThread).not.toHaveBeenCalled();
+    expect(hasQueuedTerminal("thread_1")).toBe(true);
+  });
+
+  it("keeps a scope refusal's own words instead of asking to approve again", async () => {
+    view = { ...file(), trust: "trusted", has_approvals: true };
+    runError = new ReinRequestError({
+      code: "forbidden",
+      message: "This pairing can't open terminals",
+      hint: "Pair again with terminal access",
+    });
+    render(<ProjectConfigReviewDialog />);
+    await runProjectAction("thread_1", view, view.config?.actions[0] as never);
+    expect(toasts.at(-1)).toMatchObject({
+      title: "This pairing can't open terminals",
+      description: "Pair again with terminal access",
+    });
+    expect(screen.queryByRole("dialog", { name: "Review rein.json" })).toBeNull();
+
+    // Approval really withdrawn elsewhere: the refresh shows it, so review.
+    toasts.length = 0;
+    runError = new ReinRequestError({
+      code: "forbidden",
+      message: "rein.json is not approved on this computer",
+      hint: null,
+    });
+    const shown = view;
+    view = { ...file(), trust: "untrusted" };
+    await runProjectAction("thread_1", shown, shown.config?.actions[0] as never);
+    expect(await screen.findByRole("dialog", { name: "Review rein.json" })).toBeTruthy();
+    expect(toasts).toHaveLength(0);
+  });
+
+  it("offers to withdraw an older approval after the file changed", async () => {
+    view = { ...file(), hash: "def456", trust: "changed", has_approvals: true };
+    render(<ProjectConfigSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Withdraw approval" }));
+    await waitFor(() =>
+      expect(requests.find((r) => r.type === "set_project_config_trust")).toMatchObject({
+        path: "/work",
+        hash: null,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Withdraw approval" })).toBeNull());
+  });
+
+  it("offers to withdraw an older approval after the file went", async () => {
+    const { trust: _trust, config: _config, hash: _hash, ...rest } = file();
+    view = { ...rest, present: false, has_approvals: true };
+    render(<ProjectConfigSettings />);
+    expect(
+      await screen.findByText("No rein.json · An earlier version is still approved"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw approval" }));
+    await waitFor(() =>
+      expect(requests.some((r) => r.type === "set_project_config_trust" && r.hash === null)).toBe(
+        true,
+      ),
+    );
   });
 });
