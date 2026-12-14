@@ -27,6 +27,7 @@ import {
   emitHarnessModelsFrame,
   emitHarnessSetupFrame,
   emitImportFrame,
+  emitProjectActionFrame,
   emitProjectCloneFrame,
   emitProxyFrame,
   emitScheduleFrame,
@@ -77,6 +78,17 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** Requests only a daemon that reports `hello.project_config` understands (ADR-147). */
+const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "get_project_config",
+  "set_project_config_trust",
+  "set_project_config_overrides",
+  "get_project_config_defaults",
+  "set_project_config_defaults",
+  "run_project_action",
+  "list_project_action_runs",
+]);
+
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
 const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "regenerate_thread_title",
@@ -504,48 +516,59 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
           | "memory_deleted";
       }
     >
-  : T extends "list_harness_commands"
-    ? Extract<ResponseBody, { type: "harness_commands" }>
-    : T extends "list_worktrees"
-      ? Extract<ResponseBody, { type: "worktrees" }>
-      : T extends "clear_worktrees"
-        ? Extract<ResponseBody, { type: "worktrees_cleared" }>
-        : T extends "switch_thread_harness"
-          ? Extract<ResponseBody, { type: "thread_switched" }>
-          : T extends "get_worktree_settings" | "set_worktree_settings"
-            ? Extract<ResponseBody, { type: "worktree_settings" }>
-            : T extends "rewind_plan"
-              ? Extract<ResponseBody, { type: "rewind_plan" }>
-              : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
-                ? Extract<ResponseBody, { type: "rewind_settings" }>
-                : T extends "get_git_settings" | "set_git_fork_prs_enabled"
-                  ? Extract<ResponseBody, { type: "git_settings" }>
-                  : T extends "get_account_limits_settings" | "set_account_limits_settings"
-                    ? Extract<ResponseBody, { type: "account_limits_settings" }>
-                    : T extends "get_usage_prices" | "set_usage_prices" | "set_hidden_usage_models"
-                      ? Extract<ResponseBody, { type: "usage_prices" }>
-                      : T extends "set_usage_model_merges"
-                        ? Extract<ResponseBody, { type: "usage_model_merges" }>
-                        : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
-                          ? Extract<ResponseBody, { type: "agent_alert_settings" }>
-                          : T extends
-                                | "get_thread_lifecycle_settings"
-                                | "set_thread_lifecycle_settings"
-                            ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                            : T extends "terminal_shells"
-                              ? Extract<ResponseBody, { type: "terminal_shells" }>
-                              : T extends "get_relay_status"
-                                ? Extract<ResponseBody, { type: "relay_status" }>
-                                : T extends "start_connect_sign_in"
-                                  ? Extract<ResponseBody, { type: "connect_sign_in" }>
+  : T extends "get_project_config" | "set_project_config_trust" | "set_project_config_overrides"
+    ? Extract<ResponseBody, { type: "project_config" }>
+    : T extends "get_project_config_defaults" | "set_project_config_defaults"
+      ? Extract<ResponseBody, { type: "project_config_defaults" }>
+      : T extends "run_project_action"
+        ? Extract<ResponseBody, { type: "project_action_run" }>
+        : T extends "list_project_action_runs"
+          ? Extract<ResponseBody, { type: "project_action_runs" }>
+          : T extends "list_harness_commands"
+            ? Extract<ResponseBody, { type: "harness_commands" }>
+            : T extends "list_worktrees"
+              ? Extract<ResponseBody, { type: "worktrees" }>
+              : T extends "clear_worktrees"
+                ? Extract<ResponseBody, { type: "worktrees_cleared" }>
+                : T extends "switch_thread_harness"
+                  ? Extract<ResponseBody, { type: "thread_switched" }>
+                  : T extends "get_worktree_settings" | "set_worktree_settings"
+                    ? Extract<ResponseBody, { type: "worktree_settings" }>
+                    : T extends "rewind_plan"
+                      ? Extract<ResponseBody, { type: "rewind_plan" }>
+                      : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
+                        ? Extract<ResponseBody, { type: "rewind_settings" }>
+                        : T extends "get_git_settings" | "set_git_fork_prs_enabled"
+                          ? Extract<ResponseBody, { type: "git_settings" }>
+                          : T extends "get_account_limits_settings" | "set_account_limits_settings"
+                            ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                            : T extends
+                                  | "get_usage_prices"
+                                  | "set_usage_prices"
+                                  | "set_hidden_usage_models"
+                              ? Extract<ResponseBody, { type: "usage_prices" }>
+                              : T extends "set_usage_model_merges"
+                                ? Extract<ResponseBody, { type: "usage_model_merges" }>
+                                : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
+                                  ? Extract<ResponseBody, { type: "agent_alert_settings" }>
                                   : T extends
-                                        | "prepare_host_update"
-                                        | "commit_host_update"
-                                        | "cancel_host_update"
-                                    ? Extract<ResponseBody, { type: "host_update" }>
-                                    : T extends "enhance_prompt"
-                                      ? Extract<ResponseBody, { type: "prompt_enhanced" }>
-                                      : ResponseOfRest<T>;
+                                        | "get_thread_lifecycle_settings"
+                                        | "set_thread_lifecycle_settings"
+                                    ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
+                                    : T extends "terminal_shells"
+                                      ? Extract<ResponseBody, { type: "terminal_shells" }>
+                                      : T extends "get_relay_status"
+                                        ? Extract<ResponseBody, { type: "relay_status" }>
+                                        : T extends "start_connect_sign_in"
+                                          ? Extract<ResponseBody, { type: "connect_sign_in" }>
+                                          : T extends
+                                                | "prepare_host_update"
+                                                | "commit_host_update"
+                                                | "cancel_host_update"
+                                            ? Extract<ResponseBody, { type: "host_update" }>
+                                            : T extends "enhance_prompt"
+                                              ? Extract<ResponseBody, { type: "prompt_enhanced" }>
+                                              : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -988,6 +1011,8 @@ export class ReinClient {
   private followedThreads: (() => readonly string[]) | null = null;
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
+  /** Whether the daemon reads `rein.json` (`hello.project_config`, ADR-147). */
+  private projectConfigSupported = false;
   private promptEnhancementSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
@@ -1246,6 +1271,14 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached reads `rein.json` and runs its actions
+   * (ADR-147). `false` before the first hello and for an older daemon.
+   */
+  get projectConfig(): boolean {
+    return this.projectConfigSupported;
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
    * subscribe replay) to finish instead of racing it, and an idempotent
    * request that is cut off by a dropped connection is sent again after each
@@ -1288,6 +1321,9 @@ export class ReinClient {
     }
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
+    }
+    if (PROJECT_CONFIG_REQUESTS.has(body.type) && !this.projectConfigSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "projectConfigUnsupported"));
     }
     for (;;) {
       try {
@@ -1509,6 +1545,7 @@ export class ReinClient {
       this.connectSignInSupported = hello.connect_sign_in ?? false;
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
+      this.projectConfigSupported = hello.project_config ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
 
       const reconnected = this.everReady;
@@ -1907,6 +1944,13 @@ export class ReinClient {
     // instead of replaying this.
     if (frame.kind === "project_clone_event") {
       emitProjectCloneFrame(this, frame.event);
+      return;
+    }
+
+    // A rein.json action's run; a reconnecting client lists the runs instead
+    // of replaying this.
+    if (frame.kind === "project_action_event") {
+      emitProjectActionFrame(this, frame.event);
       return;
     }
 

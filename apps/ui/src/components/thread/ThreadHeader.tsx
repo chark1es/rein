@@ -33,6 +33,10 @@ import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadPullRequestBadge } from "@/features/forge/ThreadPullRequestBadge";
 import { GitActions } from "@/features/git-actions/GitActions";
+import {
+  ProjectActionsMenu,
+  ProjectActionsSection,
+} from "@/features/projectConfig/ProjectActionsMenu";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -222,6 +226,7 @@ export function ThreadHeader({
             </MenuItem>
           )}
         </MenuGroup>
+        {isPhone ? <ProjectActionsSection summary={summary} /> : null}
         <ToolCallModeMenu threadId={summary.thread_id} />
         <MenuSeparator />
         <MenuItem
@@ -382,6 +387,7 @@ export function ThreadHeader({
           </Tip>
         ) : null}
 
+        <ProjectActionsMenu summary={summary} />
         {threadMenu}
         <span className="q-vsep" />
         <ViewCluster terminalOpen={terminalOpen} onToggleTerminal={onToggleTerminal} />

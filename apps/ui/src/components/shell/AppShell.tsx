@@ -39,6 +39,7 @@ import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
@@ -231,6 +232,7 @@ function ShellLayout() {
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
         <ThreadExtrasDialogs />
+        <ProjectConfigReviewDialog />
       </div>
     );
   }
@@ -331,6 +333,7 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      <ProjectConfigReviewDialog />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       <WindowControls />
     </div>

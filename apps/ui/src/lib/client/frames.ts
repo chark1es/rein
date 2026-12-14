@@ -4,6 +4,7 @@ import type {
   HarnessSetupEvent,
   HarnessUpdateEvent,
   ImportEvent,
+  ProjectActionEvent,
   ProjectCloneEvent,
   ProxyEvent,
   ScheduleEvent,
@@ -92,6 +93,8 @@ const schedule = frameChannel<ScheduleEvent>();
 const importRun = frameChannel<ImportEvent>({ everyComputer: true });
 const projectClone = frameChannel<ProjectCloneEvent>({ everyComputer: true });
 const harnessModels = frameChannel<HarnessModelCatalog>();
+// A rein.json action's run (ADR-147): the thread view in front shows it.
+const projectAction = frameChannel<ProjectActionEvent>();
 
 export const onUsageFrame = usage.on;
 export const emitUsageFrame = usage.emit;
@@ -121,3 +124,7 @@ export const emitProjectCloneFrame = projectClone.emit;
 
 export const onHarnessModelsFrame = harnessModels.on;
 export const emitHarnessModelsFrame = harnessModels.emit;
+
+/** A `rein.json` action started, ended or was skipped (ADR-147). */
+export const onProjectActionFrame = projectAction.on;
+export const emitProjectActionFrame = projectAction.emit;

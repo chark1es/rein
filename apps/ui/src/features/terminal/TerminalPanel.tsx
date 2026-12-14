@@ -22,6 +22,7 @@ import { machineSeed } from "@/lib/entities";
 import { ariaKeyShortcut, bindingFor, chordText, useKeybindingsVersion } from "@/lib/keybindings";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
 import { focusControlsHint, registerTerminalControls } from "./focus-controls";
 import { shellName, shortPath } from "./names";
 import { TerminalView } from "./TerminalView";
@@ -40,6 +41,8 @@ type Tab = {
   osc: string | null;
   /** Opening failed, so no executable will ever be reported. */
   failed: boolean;
+  /** A terminal the daemon already opened (a project action), to attach to. */
+  attach?: string;
 };
 
 /**
@@ -96,6 +99,33 @@ export function TerminalPanel({
   const { shells, refresh: refreshShells } = useTerminalShells(client, host);
   const defaultShell = shells?.find((shell) => shell.default);
   const others = shells?.filter((shell) => !shell.default) ?? [];
+  const queued = useQueuedTerminalCount(threadId);
+
+  // Terminals the daemon opened for this thread (a project action) join as
+  // tabs of their own, labelled with the action, and the newest is shown.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `queued` is the trigger
+  useEffect(() => {
+    const attaches = takeTerminalAttaches(threadId);
+    if (attaches.length === 0) return;
+    const added: Tab[] = attaches.map((attach) => {
+      nextKey.current += 1;
+      return {
+        key: `tab-${nextKey.current}`,
+        name: attach.label,
+        shell: null,
+        spawned: null,
+        osc: null,
+        failed: false,
+        attach: attach.terminalId,
+      };
+    });
+    setTabs((current) => [
+      ...current.filter((tab) => !attaches.some((attach) => attach.terminalId === tab.attach)),
+      ...added,
+    ]);
+    const last = added.at(-1);
+    if (last) setActiveKey(last.key);
+  }, [threadId, queued]);
 
   useEffect(() => {
     if (searchOpen && !hidden) searchRef.current?.focus();
@@ -203,6 +233,11 @@ export function TerminalPanel({
   );
 
   const closeTab = (key: string) => {
+    // A borrowed terminal outlives its view, so closing its tab closes it.
+    const attached = tabs.find((tab) => tab.key === key)?.attach;
+    if (attached) {
+      void client.request({ type: "terminal_close", terminal_id: attached }).catch(() => undefined);
+    }
     setTabs((current) => {
       const index = current.findIndex((tab) => tab.key === key);
       const next = current.filter((tab) => tab.key !== key);
@@ -527,6 +562,7 @@ export function TerminalPanel({
                     host={host}
                     cwd={cwd}
                     shell={tab.shell}
+                    attachTo={tab.attach ?? null}
                     active={active && !hidden}
                     onDimensions={(next) => {
                       if (active) setDimensions(next);

@@ -37,7 +37,8 @@
       "account": "アカウントとリレー",
       "access": "共有とアクセス",
       "memory": "メモリ",
-      "voice": "音声"
+      "voice": "音声",
+      "projects": "プロジェクト"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",
@@ -1627,6 +1628,47 @@
       "approval": "承認待ち",
       "attention": "対応待ち",
       "working": "実行中"
+    }
+  },
+  "projectConfig": {
+    "title": "プロジェクト",
+    "lead": "リポジトリに rein.json を含めると、アクション、ワークツリー設定、アイコンを共有できます。各設定は最初に見つかった値を使います: このプロジェクト、このコンピューター、rein.json、rein の既定値の順です。",
+    "offline": "接続するとこのコンピューターのプロジェクトが表示されます。",
+    "unsupported": "rein.json を使うには {{computer}} の rein を更新してください。",
+    "computer": "{{computer}} 上",
+    "computerHint": "プロジェクト側で設定しない限り、このコンピューターのすべてのプロジェクトに適用されます。",
+    "computerInherit": "各プロジェクトの rein.json に従う",
+    "empty": "このコンピューターにはまだプロジェクトがありません。",
+    "review": "確認",
+    "status": {
+      "none": "rein.json なし",
+      "unreadable": "読み取れません",
+      "trusted_one": "承認済み · {{count}} 件のアクション",
+      "trusted_other": "承認済み · {{count}} 件のアクション",
+      "changed": "承認後に変更あり",
+      "untrusted": "未承認"
+    },
+    "baseBranch": {
+      "label": "ベースブランチ",
+      "fromFile": "{{branch}}（rein.json より）",
+      "remoteDefault": "リモートの既定ブランチ"
+    },
+    "uses": "{{value}} を使用（{{source}}）",
+    "usesDefault": "{{value}} を使用",
+    "inherit": "継承: {{value}}（{{source}}）",
+    "inheritDefault": "継承: {{value}}",
+    "source": {
+      "project": "このプロジェクト",
+      "computer": "このコンピューター",
+      "file": "rein.json",
+      "default": "rein の既定値"
+    },
+    "submodules": {
+      "label": "サブモジュール",
+      "hint": "新しいワークツリーでのサブモジュールのチェックアウト方法。",
+      "recursive": "すべてのサブモジュール",
+      "top_level": "最上位のみ",
+      "none": "なし"
     }
   }
 }

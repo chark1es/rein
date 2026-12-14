@@ -41,7 +41,8 @@
       "account": "Cuenta y relay",
       "access": "Compartir y acceso",
       "memory": "Memoria",
-      "voice": "Voz"
+      "voice": "Voz",
+      "projects": "Proyectos"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
@@ -1683,6 +1684,47 @@
       "approval": "Requiere aprobación",
       "attention": "Te necesita",
       "working": "Trabajando"
+    }
+  },
+  "projectConfig": {
+    "title": "Proyectos",
+    "lead": "Un repositorio puede incluir un rein.json con acciones, ajustes de worktree y un icono. Cada ajuste usa el primer valor que encuentra: este proyecto, esta computadora, rein.json y, por último, el valor predeterminado de rein.",
+    "offline": "Conéctate para ver los proyectos de esta computadora.",
+    "unsupported": "Actualiza rein en {{computer}} para usar rein.json.",
+    "computer": "En {{computer}}",
+    "computerHint": "Se aplica a todos los proyectos de esta computadora salvo que el proyecto tenga el suyo.",
+    "computerInherit": "Usar el rein.json de cada proyecto",
+    "empty": "Aún no hay proyectos en esta computadora.",
+    "review": "Revisar",
+    "status": {
+      "none": "Sin rein.json",
+      "unreadable": "No se puede leer",
+      "trusted_one": "Aprobado · {{count}} acción",
+      "trusted_other": "Aprobado · {{count}} acciones",
+      "changed": "Cambió desde la aprobación",
+      "untrusted": "No aprobado"
+    },
+    "baseBranch": {
+      "label": "Rama base",
+      "fromFile": "{{branch}} (de rein.json)",
+      "remoteDefault": "la rama predeterminada del remoto"
+    },
+    "uses": "Usa {{value}}, de {{source}}",
+    "usesDefault": "Usa {{value}}",
+    "inherit": "Heredar: {{value}}, de {{source}}",
+    "inheritDefault": "Heredar: {{value}}",
+    "source": {
+      "project": "este proyecto",
+      "computer": "esta computadora",
+      "file": "rein.json",
+      "default": "el valor predeterminado de rein"
+    },
+    "submodules": {
+      "label": "Submódulos",
+      "hint": "Cómo los nuevos worktrees obtienen los submódulos.",
+      "recursive": "Todos los submódulos",
+      "top_level": "Solo el nivel superior",
+      "none": "Ninguno"
     }
   }
 }
