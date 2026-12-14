@@ -43,6 +43,9 @@
   color: var(--fg);
   overflow-wrap: anywhere;
 }
+.q-load-fact {
+  white-space: nowrap;
+}
 .q-load-sub {
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;

@@ -105,7 +105,10 @@ describe("SidebarLoadNotice", () => {
     });
     act(() => setHostLoad("local", shortMemory));
     render(<SidebarLoadNotice />);
-    expect(screen.getByText(/atlas · 700\s?MB of memory left/)).toBeTruthy();
+    expect(screen.getByText("atlas")).toBeTruthy();
+    // Each fact is one piece, so a line never breaks inside "700 MB".
+    const fact = screen.getByText(/· 700\s?MB of memory left/);
+    expect(fact.className).toBe("q-load-fact");
   });
 
   it("hides for an hour on this device, and a worse level shows again", async () => {

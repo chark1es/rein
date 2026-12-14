@@ -150,19 +150,32 @@ function useWords() {
 }
 
 /** The computers' names and each one's facts, for the line under the title. */
-function useSubline(shown: Shown): string {
+function useSubline(shown: Shown): string[] {
   const { t, facts } = useWords();
   const machines = useApp((state) => state.machines);
   const name = (key: MachineKey) => machineName(key, machines[key]?.name);
   if (shown.targets.length === 1) {
     const [target] = shown.targets;
-    if (!target) return "";
+    if (!target) return [];
     const parts = facts(target.load, target.kinds);
-    return [shown.named ? name(target.machine) : null, ...parts].filter(Boolean).join(" · ");
+    return [shown.named ? name(target.machine) : null, ...parts].filter((part): part is string =>
+      Boolean(part),
+    );
   }
-  return t("load.onComputers", {
-    computers: formatList(shown.targets.map((target) => name(target.machine))),
-  });
+  return [
+    t("load.onComputers", {
+      computers: formatList(shown.targets.map((target) => name(target.machine))),
+    }),
+  ];
+}
+
+/** The facts under the title; a line breaks between them, never inside one ("7 GB"). */
+function Facts({ parts }: { parts: readonly string[] }) {
+  return parts.map((part, index) => (
+    <span key={part} className="q-load-fact">
+      {index > 0 ? ` · ${part}` : part}
+    </span>
+  ));
 }
 
 /** One target's agents, with the thread each runs, worst first. */
@@ -329,7 +342,11 @@ function SidebarNoticeBody({ shown }: { shown: Shown }) {
         </span>
         <span className="q-load-text">
           <span className="q-load-title">{titleOf(shown.title.kind, shown.title.level)}</span>
-          {subline ? <span className="q-load-sub">{subline}</span> : null}
+          {subline.length > 0 ? (
+            <span className="q-load-sub">
+              <Facts parts={subline} />
+            </span>
+          ) : null}
         </span>
         {details ? (
           <button
@@ -417,7 +434,7 @@ function PhonePillBody({ shown }: { shown: Shown }) {
           aria-haspopup="dialog"
           aria-label={t("load.pillLabel", {
             title: titleOf(shown.title.kind, shown.title.level),
-            details: subline,
+            details: subline.join(" · "),
           })}
           onClick={() => {
             if (Math.abs(offset) < 6) setOpen(true);
@@ -429,14 +446,20 @@ function PhonePillBody({ shown }: { shown: Shown }) {
         >
           <Icon className="q-icon s14 q-load-pill-ic" strokeWidth={1.5} aria-hidden />
           <span className="q-load-pill-title">{titleOf(shown.title.kind, shown.title.level)}</span>
-          {subline ? <span className="q-load-pill-sub">{subline}</span> : null}
+          {subline.length > 0 ? (
+            <span className="q-load-pill-sub">{subline.join(" · ")}</span>
+          ) : null}
         </button>
       </div>
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent>
           <SheetHeader className="flex-col gap-1">
             <SheetTitle>{titleOf(shown.title.kind, shown.title.level)}</SheetTitle>
-            {subline ? <SheetDescription>{subline}</SheetDescription> : null}
+            {subline.length > 0 ? (
+              <SheetDescription>
+                <Facts parts={subline} />
+              </SheetDescription>
+            ) : null}
           </SheetHeader>
           <SheetBody>
             {shown.targets.map((target) => (
