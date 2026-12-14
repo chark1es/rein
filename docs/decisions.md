@@ -10712,3 +10712,87 @@ make the app change colour as the person moves between threads.
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
+
+## ADR-151: Secret references are read at start, and secret cards deliver to owner-only files
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** Every credential rein used had to be pasted into it: MCP server tokens and ACP agent
+keys sat in the keychain as values, and an agent that needed a one-off secret (a deploy token, a
+sign-in) could only ask in chat, where the value stayed in the transcript, the journal, the
+relay's encrypted cache and every device's saved threads. T3 Code reads 1Password references and
+lets an agent ask for a secret in a private card.
+
+### Decision
+
+**A reference is a value that starts with `op://`.** In an MCP server's environment or headers and
+in an ACP agent's environment, such a value is checked against 1Password's reference grammar when
+it is saved and stored as written, in the same place a value would be. The daemon reads it with
+`op --cache=false read --no-newline` when the process that needs it starts: the hub's upstream
+factory resolves a server's environment or headers right before it spawns or connects (not when
+the registry is loaded, which would run `op` for every server at every reload), and the thread
+manager resolves an ACP agent's snapshot after its fingerprint is taken, so the stored fingerprint
+names the reference, not the value. The value goes to the child and into a short in-memory cache
+(ten minutes; two for a failure, so a server retrying its start with backoff does not raise a new
+1Password prompt each time), never to disk, the journal, a log or the protocol. `op` runs with the
+daemon's environment, so the 1Password app, a service account (`OP_SERVICE_ACCOUNT_TOKEN`) and
+Connect (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) work as 1Password documents them; both set at once
+is refused. Errors are classified from `op`'s output and worded by rein (not signed in, not found,
+not approved, unreachable, timed out after 45 seconds), naming the reference and never echoing
+what `op` printed. `GetSecretsStatus` (view) reports whether `op` is installed and signed in
+without reading a secret; `CheckSecretReference` (admin) reads one reference and returns only
+whether it worked.
+
+We chose a value prefix over T3's per-field source picker and provider list: rein's secret inputs
+are free-form name/value rows, `op` already selects an account (`OP_ACCOUNT`), and a reference
+then works everywhere a value does, including sync between computers, where each computer reads it
+with its own `op`.
+
+**A secret card is a tool call that waits.** `request_secret` is a built-in tool for sessions rein
+runs (not for outside agents). It journals `SecretRequested` (label, reason, link, fields, expiry:
+what the agent wrote) on the running turn and waits for the person's answer, the deadline, the
+turn's end or the call being dropped. The answer, `AnswerSecretRequest` (approve scope, like an
+approval), carries the values over the end-to-end encrypted client connection. The daemon checks
+them (one non-empty value per field, at most 64 KiB) and writes each to a new `0600` file with a
+random name in `<data_dir>/secret-files/` (`0700`), created new and renamed into place, before it
+wakes the agent; a failure leaves the card waiting, and an agent that stopped meanwhile gets
+nothing and the files are deleted. The agent receives the paths. `SecretRequestResolved` records
+only how the card ended (saved, declined, cancelled, timed out). `SecretValues` has a `Debug` that
+prints field names only. Files last 24 hours.
+
+We deliver only files. T3 Code's default is a one-use reference that its own tools redeem; rein has
+no tool that takes one, so it would be an answer nothing can use.
+
+**A delivered value is redacted while its file lives.** The daemon's one redactor (which already
+cleans thread titles and outside agents' reads) holds the live values and replaces them with
+`[redacted]` in every transcript event a turn commits, before the journal or any client sees it:
+streamed text, finished messages, and tool calls' summary, input and output. The daemon reads live
+files back at start, so redaction survives a restart. Values under four characters are not
+redacted, and a value streamed back across two text chunks is caught only in the finished message.
+
+**Nothing else may print one.** The daemon's log filter keeps `tungstenite` and
+`tokio_tungstenite` at `info` whatever level it runs at, because their `debug` and `trace` output
+prints whole WebSocket frames, which would include an answer (and any other request) verbatim.
+
+**A card is a raised hand.** Phone alerts treat `SecretRequested` as a question and
+`SecretRequestResolved` as its answer, so a card raises "needs input" with the thread's title and
+never the card's text. Guest links do not receive card events. A client folds a card into its turn
+and closes a still-waiting card when the turn completes, which also covers a daemon restart.
+
+**The UI loads on demand.** The card and Settings → Secrets are one lazy chunk with their own
+styles and their own `secrets` namespace, whose English also loads on demand. The chunk imports no
+vendor module that the startup bundle shares with other lazy screens (it draws its icons as inline
+SVG, compiles JSX to `React.createElement` and reads words through rein's i18n module), because
+rolldown splits any such shared module into a startup chunk of its own. Startup grows by about
+half a kilobyte.
+
+### Consequences
+
+- The protocol gains `GetSecretsStatus`, `CheckSecretReference`, `AnswerSecretRequest`, two
+  responses, two events and `hello.secrets`; an older client ignores the events and an older daemon
+  is told apart by the hello flag.
+- `ToolDefinition` carries `_meta`, so `request_secret` asks Claude Code to keep it loaded.
+- Agents inherit the daemon's 1Password environment, as in T3 Code; docs/secrets.md says to grant a
+  service account only the vaults agents may read.
+- A thread shows a pending card where the agent asked. Typed values live only in the card's own
+  component state.
