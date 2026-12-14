@@ -65,7 +65,7 @@ import {
   setThreadContinueAfterRestart,
   snoozeThread,
   threadArrangeSupported,
-  threadLifecycleSupported,
+  threadLifecycleFor,
   unsettleThread,
   useApp,
   wakeThread,
@@ -98,7 +98,9 @@ export function ThreadMenuItems({
 }) {
   const { t } = useTranslation("sidebar");
   const now = useNow();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
+  // The thread's own computer decides, as on its row: another computer's
+  // daemon may be older or newer than the one in front.
+  const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
   const arrange = useApp((state) => threadArrangeSupported(state));
   // A subagent's child is never continued on its own: its parent decides.
   const restarts = useApp((state) => restartContinueSupported(state)) && !thread.parent_thread_id;

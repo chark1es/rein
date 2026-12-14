@@ -43,7 +43,7 @@ import { absoluteTime, tokensPerSecond } from "@/lib/format";
 import { projectAbbreviation, projectName } from "@/lib/grouping";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
-import { isSettled, isSnoozed, isUnread, isWorking } from "@/lib/inbox";
+import { isSettled, isSnoozed, isUnread, isWorking, routeThreadId } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
 import { threadLifecycleFor, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
@@ -274,6 +274,11 @@ export function ThreadRow({
   // answer changes.
   const picked = useThreadPicked(thread.thread_id);
   const selecting = useSelecting();
+  // The thread on screen, not the row the list remembers: on the phone's
+  // Inbox no thread is open, though one row stays remembered.
+  const onScreen = useApp(
+    (state) => routeThreadId(state.ui.route, state.ui.selectedThreadId) === thread.thread_id,
+  );
   const selectMode = useSelectMode();
   const bulkMenu = useThreadInBulk(thread.thread_id);
   const status = statusFor(thread, host?.online ?? false);
@@ -379,7 +384,7 @@ export function ThreadRow({
           // While a selection exists, selected means picked; the open row is
           // then the current one, as a listbox with several selected says it.
           aria-selected={selecting ? picked : selected}
-          aria-current={selecting && selected ? "true" : undefined}
+          aria-current={selecting && onScreen ? "true" : undefined}
           tabIndex={tabStop ? 0 : -1}
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"

@@ -224,7 +224,7 @@ export function PhoneSelectBar() {
   // selection of running threads never reads Un-settle.
   const settle: BulkThreadAction =
     plan.settle.length === 0 && plan.unsettle.length > 0 ? "unsettle" : "settle";
-  const pin: BulkThreadAction = plan.pin.length > 0 ? "pin" : "unpin";
+  const pin: BulkThreadAction = plan.pin.length === 0 && plan.unpin.length > 0 ? "unpin" : "pin";
   const wake = plan.snooze.length === 0 && plan.wake.length > 0;
   return (
     <div className="q-ph-tabbar q-ph-selbar" role="toolbar" aria-label={t("select.bar")}>

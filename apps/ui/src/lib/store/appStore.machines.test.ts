@@ -1528,6 +1528,125 @@ describe("every computer at once (ADR-115)", () => {
       );
     });
 
+    it("moves past every picked thread when the open one is among them", async () => {
+      const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      const { planBulk } = await import("@/lib/threadBulk");
+      addDesktopThread();
+      store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
+      store.openThread("t_1");
+      const selection = await import("@/features/threads/selection");
+      // The first Cmd-click takes in the open thread with the clicked one.
+      selection.toggleThreadPicked("t_2");
+      expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", "t_2"]);
+      // The settled projections come later, as a daemon's own frames do.
+      actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
+      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
+      // The next unpicked row is the laptop's t_1: it comes to the front, so
+      // its route reads "t_1" too, and only its computer tells the two apart.
+      await vi.waitFor(() => expect(store.getState().focus).toBe(LAPTOP));
+      const route = store.getState().ui.route;
+      expect(route).toEqual({ kind: "thread", threadId: "t_1" });
+      expect(settled).not.toContain(store.fixedThreadId("t_1"));
+      expect(store.fixedThreadId("t_1")).toBe(laptopT1);
+    });
+
+    it.each([
+      ["settle", "unsettle_thread"],
+      ["unpin", "pin_thread"],
+      ["snooze", null],
+    ] as const)(
+      "undoes a single %s on its own computer after another comes to the front",
+      async (kind, undoType) => {
+        const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+        const local = clientNamed("local");
+        const laptop = clientNamed("laptop");
+        if (kind === "unpin") {
+          store.upsertThreadOn("local", {
+            ...thread("t_1", "host_desk", "On the desktop"),
+            pinned: true,
+            pin_order_key: "c",
+            section: "pinned",
+          } as ThreadSummary);
+        }
+        if (kind === "settle") expect(await store.settleThread("t_1")).toBe(true);
+        if (kind === "unpin") expect(await store.unpinThread("t_1")).toBe(true);
+        if (kind === "snooze") {
+          expect(
+            await store.snoozeThread("t_1", new Date(Date.now() + 3_600_000).toISOString()),
+          ).toBe(true);
+        }
+        await settle();
+        const before = local.requests.length;
+        laptop.requests.length = 0;
+        store.focusMachine(LAPTOP);
+        expect(undoLatestThreadAction()).toBe(true);
+        await settle();
+        await settle();
+        const undone = local.requests.slice(before).filter((body) => body.thread_id === "t_1");
+        expect(undone.length).toBeGreaterThan(0);
+        if (undoType) expect(undone.map((body) => body.type)).toContain(undoType);
+        expect(laptop.requests.filter((body) => body.thread_id !== undefined)).toEqual([]);
+      },
+    );
+
+    it("undoes a batch on an older computer by its own requests, and on a current one by its own", async () => {
+      const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
+      await store.runBulkThreadAction("settle", ["t_1", laptopT1]);
+      await settle();
+      store.focusMachine(LAPTOP);
+      expect(undoLatestThreadAction()).toBe(true);
+      await settle();
+      await settle();
+      expect(sent(local, "unsettle_thread")).toEqual([
+        expect.objectContaining({ type: "unsettle_thread", thread_id: "t_1" }),
+      ]);
+      expect(sent(laptop, "unsettle_thread")).toEqual([]);
+      // The older laptop gets its tab back, the one it had before.
+      const tabs = sent(laptop, "set_thread_tab");
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1]).toEqual(
+        expect.objectContaining({ type: "set_thread_tab", thread_id: "t_1", tab: "working" }),
+      );
+    });
+
+    it("offers a row's lifecycle items by its own computer's daemon, whichever is in front", async () => {
+      const { act, cleanup, fireEvent, render, screen, createElement } = await ui();
+      const menu = await import("@/components/ui/menu");
+      const { ThreadMenuItems } = await import("@/components/inbox/ThreadMenu");
+      const laptopRow = { ...thread("t_1", "host_laptop", "On the laptop"), thread_id: laptopT1 };
+      const openFor = async () => {
+        render(
+          createElement(
+            menu.Menu,
+            null,
+            createElement(menu.MenuTrigger, null, "More"),
+            createElement(
+              menu.MenuContent,
+              null,
+              createElement(ThreadMenuItems, { thread: laptopRow, shortcuts: false }),
+            ),
+          ),
+        );
+        await act(async () => {
+          fireEvent.click(screen.getByText("More"));
+        });
+      };
+      // A current desktop in front, an older laptop: no Auto-settle for its row.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
+      await openFor();
+      expect(screen.queryByText("Auto-settle behavior")).toBeNull();
+      cleanup();
+      // An older desktop in front, a current laptop: its row offers it.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 3 }));
+      store.patchMachine("local", () => ({ threadLifecycle: 1 }));
+      await openFor();
+      expect(screen.queryByText("Auto-settle behavior")).not.toBeNull();
+      cleanup();
+    });
+
     it("asks once before a bulk Unpin, keeps the selection on Cancel, and undoes all of it", async () => {
       const {
         act,

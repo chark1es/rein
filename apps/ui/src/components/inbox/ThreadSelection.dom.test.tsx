@@ -344,6 +344,39 @@ describe("the phone's Select mode (ADR-146)", () => {
     expect(screen.queryByRole("button", { name: /Un-settle/ })).toBeNull();
   });
 
+  it("calls no row current on the phone's Inbox, where the remembered row is not open", async () => {
+    const state = getState();
+    store.setState({
+      ...state,
+      ui: { ...state.ui, route: { kind: "inbox" }, selectedThreadId: "a1" },
+    });
+    renderList("phone", "a1");
+    await act(async () => {
+      fireEvent.contextMenu(option("a2"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Select" }));
+    });
+    expect(picked()).toEqual(["a2"]);
+    expect(option("a1").hasAttribute("aria-current")).toBe(false);
+    expect(option("a2").hasAttribute("aria-current")).toBe(false);
+  });
+
+  it("keeps Pin, disabled, on the bar once every row is unpicked", async () => {
+    renderList("phone");
+    await act(async () => {
+      fireEvent.contextMenu(option("a1"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Select" }));
+    });
+    fireEvent.click(option("a1"));
+    expect(picked()).toEqual([]);
+    const pin = screen.getByRole("button", { name: "Pin" }) as HTMLButtonElement;
+    expect(pin.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Unpin" })).toBeNull();
+  });
+
   it("names Snooze with how many it applies to", async () => {
     // A guest message waits on a1, so only a2 can be snoozed now.
     patchThreads({ a1: { pending_guest_requests: 1 } });
