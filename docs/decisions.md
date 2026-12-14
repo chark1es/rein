@@ -10739,8 +10739,11 @@ origin, never the app's) and has no top-navigation grant.
   client stops, when the page reloads or takes an interface update (the view calls
   `forward_stop_all` once at startup), or when the app quits. A forward opened in the app retires
   once no view shows its page; one handed to the system browser stays until its server is gone or
-  the tunnel is off. Reload on a server page opens it again through a live forward, starting one
-  if the old one stopped. Its page sockets close only when the daemon session ends, not when the
+  the tunnel is off. A server page opens it through a live forward before it loads, both when it
+  mounts (the phone sheet reopens, a tab or thread comes back) and on Reload, starting one if the
+  old one stopped, so a frame never loads a retired local port that the shell may have handed to
+  another forward. A turned-off tunnel stops the forwards but keeps the count of views that show
+  each page. Its page sockets close only when the daemon session ends, not when the
   path is degraded.
 - The servers list, the page view and the forward code load on first use, not with the app.
 - The phone compiles native code from outside `apps/mobile` (the forward IPC by `#[path]` and
