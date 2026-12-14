@@ -613,6 +613,32 @@ async fn the_parent_chooses_the_target_and_the_child_inherits_its_permissions() 
     assert_eq!(meta.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(meta.runtime_mode, RuntimeMode::FullAccess);
 
+    // A follow-up takes the parent's mode as it is now, not the first run's:
+    // a supervised parent never resumes its child at full access.
+    let id = subagent_id(&spawned);
+    daemon
+        .subagents
+        .wait(&id, std::time::Duration::from_secs(10))
+        .await
+        .expect("the first run");
+    daemon
+        .manager
+        .set_thread_runtime_mode(&parent, RuntimeMode::ApprovalRequired)
+        .await
+        .expect("supervise the parent");
+    daemon
+        .subagents
+        .follow_up(&id, "again", None)
+        .await
+        .expect("follow up");
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+    daemon
+        .manager
+        .set_thread_runtime_mode(&parent, RuntimeMode::FullAccess)
+        .await
+        .expect("full access again");
+
     // A target the harness does not list is refused with what it does list.
     let error = |arguments: Value| {
         let hub = &hub;
@@ -750,6 +776,30 @@ async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
         .count();
     assert_eq!(finishes, 2, "one finish per run");
 
+    // Something else now at the worktree's path is not the child's checkout:
+    // the follow-up is refused and the folder is left exactly as it is.
+    std::fs::create_dir_all(&worktree).expect("a stranger's folder");
+    std::fs::write(worktree.join("keep.txt"), "not yours").expect("keep");
+    let refused = hub
+        .rpc(
+            "tools/call",
+            json!({"name": "rein__follow_up_subagent", "arguments": {
+                "subagent_id": id, "message": "one more"
+            }}),
+        )
+        .await;
+    assert!(
+        refused
+            .to_string()
+            .contains("is not the subagent's worktree"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("keep.txt")).expect("kept"),
+        "not yours"
+    );
+    std::fs::remove_dir_all(&worktree).expect("tidy");
+
     // A subagent that is still working takes no follow-up.
     let waiting = hub
         .spawn(json!({"task": "ask first", "harness": "opencode"}))
@@ -844,6 +894,74 @@ fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarne
         },
     ];
     FakeHarness::with_session_scripts(vec![first, second]).with_kind(HarnessKind::Codex)
+}
+
+/// A follow-up's result is that run's own: an answer of nothing when the
+/// run said nothing, and only the run's usage, never the run before's.
+#[tokio::test]
+async fn a_follow_up_result_is_only_that_runs() {
+    let first = vec![
+        HarnessEvent::TextDelta {
+            text: "first answer".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Usage::default()
+            },
+        },
+    ];
+    let quiet = vec![HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Usage::default()
+        },
+    }];
+    let daemon = boot_with_catalog(catalog_with_child(
+        FakeHarness::with_session_scripts(vec![first, quiet]).with_kind(HarnessKind::Codex),
+    ))
+    .await;
+    let repo = git_repo();
+    let parent = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &parent);
+    let id = subagent_id(
+        &hub.spawn(json!({"task": "answer", "harness": "codex"}))
+            .await,
+    );
+    let done = daemon
+        .subagents
+        .wait(&id, Duration::from_secs(10))
+        .await
+        .expect("first run");
+    let result = done.result.expect("a result");
+    assert_eq!(result.text, "first answer");
+
+    daemon
+        .subagents
+        .follow_up(&id, "now only use tools", None)
+        .await
+        .expect("follow up");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        let view = daemon.subagents.get(&id).await.expect("record");
+        if view.is_terminal() {
+            break view;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{view:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let result = again.result.expect("a result");
+    assert_eq!(result.text, "", "the run said nothing: {result:?}");
+    assert!(
+        result.usage.input_tokens < 100 && result.usage.output_tokens < 50,
+        "only the follow-up's usage: {:?}",
+        result.usage
+    );
+    daemon.stop().await;
 }
 
 async fn parent_usage(

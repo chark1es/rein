@@ -406,6 +406,16 @@ const COMPACTION_BATCHES: usize = 25;
 /// At the 250 ms tick that is every 4 seconds.
 const QUIET_RECHECK_TICKS: u64 = 16;
 
+/// The prefix of a grant family another computer of the account vouched for
+/// (ADR-157). Such a family is never one of this computer's sign-ins: it is
+/// live only while [`ThreadManager::open_peer_grant`] holds it open.
+pub const PEER_GRANT_PREFIX: &str = "peer:";
+
+/// Whether `family` is a grant family another computer vouched for.
+pub fn is_peer_grant_family(family: &str) -> bool {
+    family.starts_with(PEER_GRANT_PREFIX)
+}
+
 /// Answers whether an outside grant's token family is still live.
 ///
 /// The daemon installs its OAuth store behind this trait, so the thread manager
@@ -1084,6 +1094,11 @@ struct Inner {
     settle_hooks_after_restart: AtomicBool,
     /// Checks an outside grant's token family before work it asked for runs.
     grant_authority: std::sync::OnceLock<Arc<dyn GrantAuthority>>,
+    /// Grant families another of the account's computers vouched for, open
+    /// only while the run it sent is going (ADR-157). This computer cannot
+    /// check the other computer's sign-ins, so work under a closed one (a
+    /// resume, a restart's continuation, a queued prompt) is refused.
+    peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
     /// Threads with a title generation attempt in flight, so a duplicate
@@ -3694,6 +3709,9 @@ impl Inner {
     fn grant_allows(&self, grant: Option<&WorkGrant>) -> bool {
         match grant {
             None => true,
+            Some(grant) if is_peer_grant_family(&grant.family) => {
+                self.peer_grant_open(&grant.family)
+            }
             Some(grant) => self
                 .grant_authority
                 .get()
@@ -3708,12 +3726,22 @@ impl Inner {
     fn grant_admit(&self, grant: Option<&WorkGrant>) -> Option<Option<GrantWrite>> {
         match grant {
             None => Some(None),
+            Some(grant) if is_peer_grant_family(&grant.family) => self
+                .peer_grant_open(&grant.family)
+                .then(|| Some(GrantWrite::untracked())),
             Some(grant) => self
                 .grant_authority
                 .get()
                 .and_then(|authority| authority.begin_delivery(&grant.family))
                 .map(Some),
         }
+    }
+
+    fn peer_grant_open(&self, family: &str) -> bool {
+        self.peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(family)
     }
 
     /// Marks a claim's steer write as in flight.
@@ -5523,6 +5551,7 @@ impl ThreadManager {
             pull_request_refresh: std::sync::Mutex::new(None),
             settle_hooks_after_restart: AtomicBool::new(true),
             grant_authority: std::sync::OnceLock::new(),
+            peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
             title_settled: tokio::sync::Notify::new(),
@@ -6035,6 +6064,28 @@ impl ThreadManager {
     /// Names the authority every outside grant is re-checked against.
     pub fn set_grant_authority(&self, authority: Arc<dyn GrantAuthority>) {
         let _ = self.inner.grant_authority.set(authority);
+    }
+
+    /// Opens a grant family another computer of the account vouched for
+    /// (ADR-157): work under it may run until [`Self::close_peer_grant`].
+    /// `family` must start with [`PEER_GRANT_PREFIX`].
+    pub fn open_peer_grant(&self, family: &str) {
+        debug_assert!(is_peer_grant_family(family));
+        self.inner
+            .peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(family.to_owned());
+    }
+
+    /// Closes a family [`Self::open_peer_grant`] opened: anything later
+    /// under it is refused, as a revoked grant's work is.
+    pub fn close_peer_grant(&self, family: &str) {
+        self.inner
+            .peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(family);
     }
 
     /// Names the redactor a new thread's title is cleaned with.

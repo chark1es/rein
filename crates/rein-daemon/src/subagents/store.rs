@@ -50,6 +50,10 @@ pub struct StoredRecord {
     /// began it after the record was created.
     #[serde(default)]
     pub run_since_ms: Option<i64>,
+    /// The child thread's last journal sequence before its current run (a
+    /// follow-up): the run's answer and usage are read after it.
+    #[serde(default)]
+    pub run_from_seq: Option<u64>,
 }
 
 impl StoredRecord {
@@ -222,6 +226,7 @@ mod tests {
                 stop_owed: false,
                 token_base: 0,
                 run_since_ms: None,
+                run_from_seq: None,
             })
             .await
             .expect("upsert");

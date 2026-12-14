@@ -59,8 +59,15 @@ pub struct RemoteSpawn {
     pub context: SubagentContext,
     /// The caps the caller asked for; this computer fills the rest.
     pub budget: SubagentBudget,
-    /// The mode the parent's turn runs in. This computer caps it.
+    /// The mode the parent's turn runs in now: the parent thread's mode,
+    /// held to that turn's grant ceiling. The child inherits it, held only
+    /// to this computer's own limit when one is set.
     pub runtime_mode: RuntimeMode,
+    /// The outside grant the parent's turn ran under, when one did. The
+    /// parent checked it was live just before sending; this computer cannot
+    /// check it again, so work under it runs only while this run lasts.
+    #[serde(default)]
+    pub grant: Option<RemoteGrant>,
     /// The parent's reasoning effort.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -118,6 +125,14 @@ pub struct RemoteNested {
     pub subagents: Vec<SubagentView>,
 }
 
+/// The outside grant a parent's turn ran under, by the client it names.
+/// Its token family stays on the parent's computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGrant {
+    /// The grant's public client id.
+    pub client_id: String,
+}
+
 /// A follow-up message for a finished child.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteFollowUp {
@@ -125,6 +140,12 @@ pub struct RemoteFollowUp {
     pub subagent_id: SubagentId,
     /// The message its thread receives.
     pub message: String,
+    /// The mode the calling turn runs in now (see [`RemoteSpawn`]): the new
+    /// run inherits it, never the mode an earlier run had.
+    pub runtime_mode: RuntimeMode,
+    /// The outside grant the calling turn ran under, when one did.
+    #[serde(default)]
+    pub grant: Option<RemoteGrant>,
 }
 
 /// A subagent nested in a child to stop.

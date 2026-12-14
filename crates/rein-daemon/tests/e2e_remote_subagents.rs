@@ -909,6 +909,99 @@ async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
     b.stop().await;
 }
 
+/// A follow-up takes the parent's mode as it is for the calling turn, never
+/// the mode an earlier run had: a supervised turn never resumes a child that
+/// once ran with full access at full access (ADR-157).
+#[tokio::test]
+async fn a_remote_follow_up_takes_the_parents_mode_now() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "first"))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    wait_for(&b.subagents, &id, "the first run", |view| {
+        view.is_terminal()
+    })
+    .await;
+    let mode_there = || async {
+        a.manager
+            .thread_meta(&child)
+            .await
+            .expect("the child on Studio")
+            .runtime_mode
+    };
+    assert_eq!(mode_there().await, RuntimeMode::FullAccess);
+
+    b.manager
+        .set_thread_runtime_mode(&parent, RuntimeMode::ApprovalRequired)
+        .await
+        .expect("supervise the parent");
+    b.subagents
+        .follow_up(&id, "again", None)
+        .await
+        .expect("follow up");
+    wait_for(&b.subagents, &id, "the follow-up", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(mode_there().await, RuntimeMode::ApprovalRequired);
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Work a revoked sign-in asked for never leaves this computer: the other
+/// computer cannot check this one's grants, so they are checked here.
+#[tokio::test]
+async fn a_revoked_grant_sends_nothing_to_another_computer() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let revoked = rein_mcp::provider::ToolAdmission {
+        turn_id: None,
+        grant: Some(rein_protocol::WorkGrant {
+            client_id: "client".into(),
+            family: "no-such-family".into(),
+            ceiling: None,
+        }),
+    };
+    let error = b
+        .subagents
+        .spawn_admitted(
+            spawn_on(&parent, "Studio", HarnessKind::Codex, "x"),
+            revoked.clone(),
+        )
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("revoked"), "{error}");
+    assert!(a.subagents.list(None, true).await.is_empty());
+
+    let view = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "y"))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    wait_for(&b.subagents, &id, "the first run", |view| {
+        view.is_terminal()
+    })
+    .await;
+    let error = b
+        .subagents
+        .follow_up(&id, "again", Some(revoked))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("revoked"), "{error}");
+
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn stopping_a_remote_child_stops_it_there() {
     let (a, b, _a_dir, _b_dir) = pair().await;

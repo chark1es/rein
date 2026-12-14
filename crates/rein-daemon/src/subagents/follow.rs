@@ -30,9 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::wire::{
-    self, Incoming, RemoteApprovals, RemoteFollowUp, RemoteNested, RemoteRespond, RemoteSpawn,
-    RemoteState, RemoteStopNested, RemoteWatch, RemoteWatched, RemoteWorkspace, SubagentRef,
-    WireError,
+    self, Incoming, RemoteApprovals, RemoteFollowUp, RemoteGrant, RemoteNested, RemoteRespond,
+    RemoteSpawn, RemoteState, RemoteStopNested, RemoteWatch, RemoteWatched, RemoteWorkspace,
+    SubagentRef, WireError,
 };
 use super::{Inner, Record, SubagentError, child_model, child_options, compose_prompt, short_id};
 use crate::journal::ThreadMeta;
@@ -212,6 +212,14 @@ impl super::SubagentManager {
             .map(|peer| (peer.name, peer.host, peer.online))
             .collect()
     }
+}
+
+/// The grant identity a request to another computer carries: the client,
+/// never the token family, which stays on this computer.
+fn remote_grant(grant: Option<&rein_protocol::WorkGrant>) -> Option<RemoteGrant> {
+    grant.map(|grant| RemoteGrant {
+        client_id: grant.client_id.clone(),
+    })
 }
 
 /// Whether the link to a record's computer must stay up for it.
@@ -408,10 +416,14 @@ impl Inner {
         // workspace, and travel as text: the other computer never opens a
         // path from this one.
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
-        let ceiling = admission.grant.as_ref().and_then(|grant| grant.ceiling);
-        let runtime_mode = ceiling.map_or(parent.runtime_mode, |ceiling| {
-            parent.runtime_mode.clamped_to(ceiling)
-        });
+        // The child inherits this turn's mode. The other computer cannot
+        // check this computer's sign-ins, so a grant is checked here, last
+        // thing before it is sent, and only its client travels.
+        if !self.threads.grant_allows(admission.grant.as_ref()) {
+            return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
+        }
+        let runtime_mode = super::inherited_mode(parent.runtime_mode, admission.grant.as_ref());
+        let grant = remote_grant(admission.grant.as_ref());
         let workspace = self
             .workspace_hints(&parent.workspace_path, request.workspace.clone())
             .await;
@@ -472,6 +484,8 @@ impl Inner {
                     stop_owed: false,
                     token_base: 0,
                     run_since: None,
+                    run_grant: None,
+                    run_from: None,
                 },
             );
         }
@@ -488,6 +502,7 @@ impl Inner {
             context: request.context,
             budget: request.budget,
             runtime_mode,
+            grant,
             reasoning_effort,
             fast,
             chosen,
@@ -657,6 +672,7 @@ impl Inner {
         self: &Arc<Self>,
         id: &SubagentId,
         message: String,
+        authority: super::followup::RunAuthority,
     ) -> Result<SubagentView, SubagentError> {
         let (host, name, previous) = {
             let mut records = self.records.lock().await;
@@ -698,6 +714,8 @@ impl Inner {
         let params = serde_json::to_value(RemoteFollowUp {
             subagent_id: id.clone(),
             message,
+            runtime_mode: authority.mode,
+            grant: remote_grant(authority.grant.as_ref()),
         })
         .map_err(|error| SubagentError::Internal(error.to_string()))?;
         let outcome = self.call(&host, "follow_up", params, CALL_TIMEOUT).await;

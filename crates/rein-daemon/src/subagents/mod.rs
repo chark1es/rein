@@ -233,6 +233,13 @@ struct Record {
     /// When the current run began (Unix ms), when a follow-up began it after
     /// the record was created. Restores the run's clock after a restart.
     run_since: Option<i64>,
+    /// The grant family another computer vouched for this run (ADR-157),
+    /// open while the run lasts. Never stored: after a restart this
+    /// computer cannot vouch for it, so later work under it is refused.
+    run_grant: Option<String>,
+    /// The child thread's last journal sequence before the current run,
+    /// when a follow-up began it: the run's answer and usage come after it.
+    run_from: Option<u64>,
 }
 
 impl Record {
@@ -266,6 +273,7 @@ impl Record {
             stop_owed: self.stop_owed,
             token_base: self.token_base,
             run_since_ms: self.run_since,
+            run_from_seq: self.run_from,
         }
     }
 }
@@ -653,6 +661,8 @@ impl Inner {
                 stop_owed: stored.stop_owed,
                 token_base: stored.token_base,
                 run_since: stored.run_since_ms,
+                run_grant: None,
+                run_from: stored.run_from_seq,
             };
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
@@ -673,7 +683,7 @@ impl Inner {
                     record.view.agent_state = AgentState::Scheduled;
                 } else {
                     let child = record.view.child_thread_id.clone();
-                    let mut result = self.collect_result(child.as_ref()).await;
+                    let mut result = self.collect_result(child.as_ref(), record.run_from).await;
                     result.error = Some(
                         "the daemon restarted while the subagent was running; the child thread kept its transcript"
                             .into(),
@@ -800,7 +810,8 @@ impl Inner {
             SubagentIsolation::Worktree => {
                 let workspace = PathBuf::from(&parent.workspace_path);
                 let branch = format!("rein/sa-{}", short_id(subagent_id.as_str()));
-                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str());
+                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
+                    .map_err(SubagentError::Invalid)?;
                 // Every probe and `git worktree add` shells out and blocks, so
                 // they run off the async runtime.
                 let workspace_text = parent.workspace_path.clone();
@@ -895,6 +906,8 @@ impl Inner {
                     stop_owed: false,
                     token_base: 0,
                     run_since: None,
+                    run_grant: None,
+                    run_from: None,
                 },
             );
         }
@@ -907,9 +920,7 @@ impl Inner {
         // not a way out from under a supervised grant, and the child's first
         // dispatch re-checks the family like any other work that starts later.
         let ceiling = grant.as_ref().and_then(|grant| grant.ceiling);
-        let runtime_mode = ceiling.map_or(parent.runtime_mode, |ceiling| {
-            parent.runtime_mode.clamped_to(ceiling)
-        });
+        let runtime_mode = inherited_mode(parent.runtime_mode, grant.as_ref());
         let created = self
             .threads
             .create_thread_for_work(
@@ -944,11 +955,11 @@ impl Inner {
                 let _ = self.store.remove(subagent_id.as_str()).await;
                 if let Some(record) = record
                     && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
+                    && let Some(branch) = record.view.branch
                 {
-                    let branch = record.view.branch;
                     // Shells out to git; keep it off the runtime.
                     let _ = tokio::task::spawn_blocking(move || {
-                        worktree::remove(&repo, &worktree, branch.as_deref());
+                        worktree::remove(&repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -1184,13 +1195,23 @@ impl Inner {
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;
                 };
-                {
+                let vouched = {
                     let mut records = self.records.lock().await;
-                    if let Some(record) = records.get_mut(&id) {
-                        record.turns_completed = record.turns_completed.saturating_add(1);
-                        record.view.progress.turns_completed = record.turns_completed;
+                    match records.get_mut(&id) {
+                        Some(record) => {
+                            record.turns_completed = record.turns_completed.saturating_add(1);
+                            record.view.progress.turns_completed = record.turns_completed;
+                            record.run_grant.take()
+                        }
+                        None => None,
                     }
-                }
+                };
+                // The run another computer vouched for is over: nothing after
+                // it may run under that computer's grant here (ADR-157).
+                let vouched = vouched.is_some_and(|family| {
+                    self.threads.close_peer_grant(&family);
+                    true
+                });
                 self.refresh_tokens_for(&id).await;
                 // A turn that ends because a usage limit fired is not the end
                 // of the child: the thread's auto-resume schedule will start a
@@ -1205,6 +1226,19 @@ impl Inner {
                     .thread_summary(&thread_id)
                     .await
                     .is_some_and(|summary| summary.agent_state == AgentState::Scheduled);
+                if scheduled && vouched {
+                    // Its resume would be refused at delivery; say why now
+                    // rather than leave the parent waiting on it.
+                    {
+                        let mut records = self.records.lock().await;
+                        if let Some(record) = records.get_mut(&id) {
+                            record.last_error = Some(PEER_GRANT_PAUSED.into());
+                        }
+                    }
+                    self.persist_id(&id).await;
+                    self.finalize(&id, TurnStatus::Failed).await;
+                    return;
+                }
                 if scheduled {
                     self.update_state(&id, SubagentState::Scheduled, AgentState::Scheduled)
                         .await;
@@ -1369,7 +1403,7 @@ impl Inner {
 
     /// Folds a terminal turn into a result and cleans up the workspace.
     async fn finalize(&self, id: &str, status: TurnStatus) {
-        let (view, repo, worktree, parent, should_finalize) = {
+        let (view, repo, worktree, parent, run_from, should_finalize) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id) else {
                 return;
@@ -1378,11 +1412,15 @@ impl Inner {
                 return;
             }
             record.finalizing = true;
+            if let Some(family) = record.run_grant.take() {
+                self.threads.close_peer_grant(&family);
+            }
             (
                 record.view.clone(),
                 record.repo.clone(),
                 record.worktree.clone(),
                 record.view.parent_thread_id.clone(),
+                record.run_from,
                 true,
             )
         };
@@ -1408,20 +1446,27 @@ impl Inner {
             }
         };
 
-        let mut result = self.collect_result(view.child_thread_id.as_ref()).await;
+        let mut result = self
+            .collect_result(view.child_thread_id.as_ref(), run_from)
+            .await;
         if let Some(repo) = &repo
             && let Some(worktree) = &worktree
+            && let Some(branch) = &view.branch
         {
             let delete_branch = matches!(
                 state,
                 SubagentState::Cancelled | SubagentState::BudgetExceeded
             );
-            let (repo, worktree) = (repo.clone(), worktree.clone());
-            let branch = delete_branch.then(|| view.branch.clone()).flatten();
-            // Both shell out to git; keep them off the runtime.
+            let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
+            // Both shell out to git; keep them off the runtime. Only the
+            // child's registered checkout is read and removed.
             result.files_changed = tokio::task::spawn_blocking(move || {
-                let changes = worktree::changes(&worktree);
-                worktree::remove(&repo, &worktree, branch.as_deref());
+                let changes = if worktree::registered(&repo, &worktree, &branch) {
+                    worktree::changes(&worktree)
+                } else {
+                    Vec::new()
+                };
+                worktree::remove(&repo, &worktree, &branch, delete_branch);
                 changes
             })
             .await
@@ -1489,19 +1534,38 @@ impl Inner {
         self.persist_id(id).await;
     }
 
-    async fn collect_result(&self, child: Option<&ThreadId>) -> SubagentResult {
+    /// The child's answer and usage for its current run: the whole thread's
+    /// for the first run, only what came after `run_from` for a follow-up's,
+    /// so a run that only used tools answers with nothing rather than the
+    /// run before's text.
+    async fn collect_result(
+        &self,
+        child: Option<&ThreadId>,
+        run_from: Option<u64>,
+    ) -> SubagentResult {
         let Some(child) = child else {
             return SubagentResult::default();
         };
-        let Ok(snapshot) = self.threads.get_thread(child, 0).await else {
+        let Ok(snapshot) = self.threads.get_thread(child, run_from.unwrap_or(0)).await else {
             return SubagentResult::default();
         };
-        let mut result = SubagentResult {
-            usage: snapshot.summary.usage.clone(),
-            ..SubagentResult::default()
+        let usage = match run_from {
+            None => snapshot.summary.usage.clone(),
+            Some(_) => {
+                let mut usage = rein_protocol::Usage::default();
+                for wire in &snapshot.events {
+                    if let Event::TurnCompleted { usage: turn, .. } = &wire.event {
+                        usage.merge(turn);
+                    }
+                }
+                usage
+            }
         };
-        result.text = latest_reply(snapshot.events.into_iter().map(|event| event.event));
-        result
+        SubagentResult {
+            usage,
+            text: latest_reply(snapshot.events.into_iter().map(|event| event.event)),
+            ..SubagentResult::default()
+        }
     }
 }
 
@@ -1542,6 +1606,41 @@ fn latest_reply(events: impl IntoIterator<Item = Event>) -> String {
             .join("\n\n"),
     }
 }
+
+/// The mode a child runs in for one of its parent's turns: the parent
+/// thread's mode now, held to that turn's grant ceiling (ADR-157). Every run
+/// takes it afresh, a follow-up's too, so a child never keeps a mode its
+/// parent no longer has.
+fn inherited_mode(
+    parent_mode: rein_protocol::RuntimeMode,
+    grant: Option<&rein_protocol::WorkGrant>,
+) -> rein_protocol::RuntimeMode {
+    match grant.and_then(|grant| grant.ceiling) {
+        Some(ceiling) => parent_mode.clamped_to(ceiling),
+        None => parent_mode,
+    }
+}
+
+/// A new grant family for one run a peer computer vouched for (ADR-157).
+fn peer_grant_family(origin: &RemoteOrigin, subagent: &SubagentId) -> String {
+    format!(
+        "{}{}:{}:{}",
+        crate::threads::PEER_GRANT_PREFIX,
+        origin.machine,
+        subagent,
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// The refusal for work whose grant was revoked before it was sent.
+const REVOKED_GRANT: &str = "the sign-in that asked for this work was revoked, so nothing was \
+     sent; sign in again and retry";
+
+/// Why a child another computer asked for stops at a usage limit instead of
+/// resuming by itself.
+const PEER_GRANT_PAUSED: &str = "paused on a usage limit; this computer cannot re-check the \
+     other computer's sign-in that asked for the work, so it does not resume it by itself. \
+     Follow it up from the parent once the limit resets";
 
 /// Whether a new child at `depth` fits the daemon's nesting policy.
 fn depth_allowed(depth: u32, max_depth: u32) -> bool {
@@ -1651,12 +1750,11 @@ fn compose_prompt(
 }
 
 fn short_id(id: &str) -> String {
-    id.rsplit_once('_')
-        .map(|(_, suffix)| suffix)
-        .unwrap_or(id)
-        .chars()
-        .take(8)
-        .collect()
+    // The random end of the uuid, never its start: a v7 uuid starts with
+    // the time, so two children made in the same minute would share it.
+    let suffix = id.rsplit_once('_').map_or(id, |(_, suffix)| suffix);
+    let hex: Vec<char> = suffix.chars().filter(char::is_ascii_hexdigit).collect();
+    hex[hex.len().saturating_sub(12)..].iter().collect()
 }
 
 /// The model a child runs.
@@ -1926,6 +2024,13 @@ mod tests {
     #[test]
     fn short_ids_come_from_the_uuid_suffix() {
         assert_eq!(short_id("sa_0192ab"), "0192ab");
+        assert_eq!(
+            short_id("sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b"),
+            "2c3d4e5f6a7b"
+        );
+        // Two ids made in the same instant differ in their short form.
+        let (first, second) = (SubagentId::new_uuid_v7(), SubagentId::new_uuid_v7());
+        assert_ne!(short_id(first.as_str()), short_id(second.as_str()));
     }
 
     #[test]

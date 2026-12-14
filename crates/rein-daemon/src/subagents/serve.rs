@@ -6,9 +6,12 @@
 //! is registered as, never anything it says. Everything that decides what the
 //! child may do is decided here: the harness must be installed here, the
 //! nesting depth and the budgets are this daemon's, the folder is one of this
-//! computer's projects or a new folder, and the mode is capped. The child is an
-//! ordinary thread on this computer, so its approvals ask on its own thread as
-//! well as on the parent's card.
+//! computer's projects or a new folder. The child runs in its parent's mode for
+//! the turn that asked, on every run (a follow-up's too), held only to this
+//! computer's own limit if one is set; a grant that turn ran under is honoured
+//! for that run alone, since this computer cannot check it again. The child is
+//! an ordinary thread on this computer, so its approvals ask on its own thread
+//! as well as on the parent's card.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -371,13 +374,32 @@ async fn answer(
             let RemoteFollowUp {
                 subagent_id,
                 message,
+                runtime_mode,
+                grant,
             } = decode(params)?;
             manager.inner.ensure_owned(origin, &subagent_id).await?;
             let message = super::followup::follow_up_text(&message)?;
-            let view = manager
+            // The new run takes the calling turn's mode, held to this
+            // computer's limit, on this run as on the first.
+            let mode = peer_mode(runtime_mode, manager.inner.options.peer_mode_ceiling);
+            let grant = manager
                 .inner
-                .follow_up_here(&subagent_id, message, None)
-                .await?;
+                .vouch(origin, &subagent_id, grant.as_ref(), mode);
+            let family = grant.as_ref().map(|grant| grant.family.clone());
+            let authority = super::followup::RunAuthority { mode, grant };
+            let followed = manager
+                .inner
+                .follow_up_here(&subagent_id, message, authority)
+                .await;
+            let view = match followed {
+                Ok(view) => view,
+                Err(error) => {
+                    if let Some(family) = family {
+                        manager.inner.threads.close_peer_grant(&family);
+                    }
+                    return Err(error);
+                }
+            };
             watched.lock().await.follow(&view);
             to_value(&manager.inner.state_for_peer(origin, &subagent_id).await?)?
         }
@@ -449,6 +471,27 @@ enum Folder {
 }
 
 impl Inner {
+    /// Opens a grant family for one run `origin` vouched for: the grant its
+    /// turn ran under, which this computer cannot check (ADR-157). Work under
+    /// it runs only until the run's turn ends; nothing later (a resume, a
+    /// restart's continuation) runs under it here.
+    fn vouch(
+        &self,
+        origin: &RemoteOrigin,
+        subagent: &SubagentId,
+        grant: Option<&wire::RemoteGrant>,
+        mode: RuntimeMode,
+    ) -> Option<rein_protocol::WorkGrant> {
+        let grant = grant?;
+        let family = super::peer_grant_family(origin, subagent);
+        self.threads.open_peer_grant(&family);
+        Some(rein_protocol::WorkGrant {
+            client_id: grant.client_id.clone(),
+            family,
+            ceiling: Some(mode),
+        })
+    }
+
     /// Whether the record `id` is a child `origin` asked for.
     pub(super) async fn owned_by(&self, id: &SubagentId, origin: &RemoteOrigin) -> bool {
         let records = self.records.lock().await;
@@ -566,6 +609,9 @@ impl Inner {
         origin: &RemoteOrigin,
         spawn: RemoteSpawn,
     ) -> Result<RemoteState, SubagentError> {
+        // The id names this computer's records and folders: only a canonical
+        // one is taken from another computer.
+        worktree::canonical_id(spawn.subagent_id.as_str()).map_err(SubagentError::Invalid)?;
         // The same request again (a reply lost on a dropped link) answers
         // with the child it already started.
         let existing = {
@@ -630,6 +676,8 @@ impl Inner {
         .await?;
         let folder = self.peer_folder(&spawn.workspace).await?;
         let budget = resolve_budget(&spawn.budget, &self.options.default_budget);
+        // The parent's mode for the turn that asked, held to this computer's
+        // limit when its owner set one.
         let runtime_mode = peer_mode(spawn.runtime_mode, self.options.peer_mode_ceiling);
         let subagent_id = spawn.subagent_id.clone();
         let child_thread_id = ThreadId::new_uuid_v7();
@@ -651,7 +699,8 @@ impl Inner {
             (Folder::Project(path), SubagentIsolation::Worktree) => {
                 let workspace = path.clone();
                 let branch = format!("rein/sa-{}", short_id(subagent_id.as_str()));
-                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str());
+                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
+                    .map_err(SubagentError::Invalid)?;
                 let (create_branch, create_dest) = (branch.clone(), dest.clone());
                 let repo = tokio::task::spawn_blocking(move || {
                     if !worktree::is_git_repo(&workspace) {
@@ -689,6 +738,8 @@ impl Inner {
                 shared_with_parent: false,
             },
         };
+        let grant = self.vouch(origin, &subagent_id, spawn.grant.as_ref(), runtime_mode);
+        let family = grant.as_ref().map(|grant| grant.family.clone());
         let view = SubagentView {
             subagent_id: subagent_id.clone(),
             parent_thread_id: spawn.parent_thread_id.clone(),
@@ -734,6 +785,8 @@ impl Inner {
                     stop_owed: false,
                     token_base: 0,
                     run_since: None,
+                    run_grant: family.clone(),
+                    run_from: None,
                 },
             );
         }
@@ -770,20 +823,23 @@ impl Inner {
                     start_id: None,
                 },
                 Some(runtime_mode),
-                None,
+                grant,
             )
             .await;
         let created = match created {
             Ok(created) => created,
             Err(error) => {
+                if let Some(family) = &family {
+                    self.threads.close_peer_grant(family);
+                }
                 let record = self.records.lock().await.remove(subagent_id.as_str());
                 let _ = self.store.remove(subagent_id.as_str()).await;
                 if let Some(record) = record
                     && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
+                    && let Some(branch) = record.view.branch
                 {
-                    let branch = record.view.branch;
                     let _ = tokio::task::spawn_blocking(move || {
-                        worktree::remove(&repo, &worktree, branch.as_deref());
+                        worktree::remove(&repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -903,10 +959,20 @@ impl Inner {
                 }
             }
         }
-        if let Some(relative) = workspace.home_relative.as_deref() {
+        // Plain folder names only: a part that is `..`, a drive or holds a
+        // separator of either platform is not followed at all.
+        let plain = |part: &str| {
+            !matches!(part, "." | "..") && !part.contains(['\\', ':']) && !part.is_empty()
+        };
+        if let Some(relative) = workspace.home_relative.as_deref().filter(|relative| {
+            relative
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .all(plain)
+        }) {
             let here = relative
                 .split('/')
-                .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+                .filter(|part| !part.is_empty())
                 .fold(projects.home().to_path_buf(), |path, part| path.join(part));
             if let Some(project) = listed
                 .iter()
@@ -944,8 +1010,23 @@ mod tests {
         data: &Path,
         home: &Path,
     ) -> (SubagentManager, Arc<crate::projects::ProjectService>) {
-        let catalog: Arc<dyn HarnessCatalog> =
-            Arc::new(crate::harnesses::StaticHarnessCatalog::new());
+        manager_with(
+            data,
+            home,
+            crate::harnesses::StaticHarnessCatalog::new(),
+            super::super::SubagentOptions::default(),
+        )
+        .await
+    }
+
+    /// A supervisor that runs `catalog`'s harnesses, with `options`.
+    async fn manager_with(
+        data: &Path,
+        home: &Path,
+        catalog: crate::harnesses::StaticHarnessCatalog,
+        options: super::super::SubagentOptions,
+    ) -> (SubagentManager, Arc<crate::projects::ProjectService>) {
+        let catalog: Arc<dyn HarnessCatalog> = Arc::new(catalog);
         let threads = Arc::new(
             crate::threads::ThreadManager::open(
                 Arc::new(
@@ -961,14 +1042,9 @@ mod tests {
             .await
             .expect("threads"),
         );
-        let manager = SubagentManager::in_memory(
-            threads,
-            catalog,
-            data.to_path_buf(),
-            super::super::SubagentOptions::default(),
-        )
-        .await
-        .expect("subagents");
+        let manager = SubagentManager::in_memory(threads, catalog, data.to_path_buf(), options)
+            .await
+            .expect("subagents");
         let projects = Arc::new(
             crate::projects::ProjectService::open_with_home(
                 data,
@@ -1143,6 +1219,8 @@ mod tests {
                 stop_owed: false,
                 token_base: 0,
                 run_since: None,
+                run_grant: None,
+                run_from: None,
             },
         );
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());
@@ -1165,6 +1243,180 @@ mod tests {
                 .await,
             Err(SubagentError::NotFound(_))
         ));
+    }
+
+    fn laptop() -> RemoteOrigin {
+        RemoteOrigin {
+            machine: rein_protocol::HostId::new("host_laptop"),
+            machine_name: "Laptop".into(),
+        }
+    }
+
+    /// A peer's request for a Claude child in the project `workspace`.
+    fn peer_spawn(workspace: &str, isolation: SubagentIsolation) -> RemoteSpawn {
+        RemoteSpawn {
+            subagent_id: SubagentId::new_uuid_v7(),
+            parent_thread_id: ThreadId::new("th_parent_on_laptop"),
+            task: "reply".into(),
+            prompt: "reply".into(),
+            harness: rein_protocol::HarnessKind::ClaudeCode,
+            model: "default".into(),
+            isolation,
+            context: Default::default(),
+            budget: Default::default(),
+            runtime_mode: RuntimeMode::FullAccess,
+            grant: None,
+            reasoning_effort: None,
+            fast: false,
+            chosen: Default::default(),
+            parent_depth: 0,
+            workspace: RemoteWorkspace {
+                requested: Some(workspace.into()),
+                ..RemoteWorkspace::default()
+            },
+        }
+    }
+
+    /// A supervisor running a fake Claude, with one project, `api`, in a
+    /// fresh home.
+    async fn peer_host(
+        options: super::super::SubagentOptions,
+    ) -> (
+        SubagentManager,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+    ) {
+        let data = tempfile::tempdir().expect("data");
+        let home = tempfile::tempdir().expect("home");
+        let project = home.path().join("api");
+        std::fs::create_dir_all(&project).expect("project");
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        catalog.register(Arc::new(rein_harness::FakeHarness::new()));
+        let (manager, projects) = manager_with(data.path(), home.path(), catalog, options).await;
+        projects
+            .add(
+                rein_protocol::ProjectSource::Existing {
+                    path: project.display().to_string(),
+                },
+                Some("api".into()),
+            )
+            .await
+            .expect("add project");
+        manager.start();
+        (manager, data, home, project)
+    }
+
+    /// A grant the parent's turn ran under is honoured for the run it sent,
+    /// and closed when that run's turn ends: this computer cannot check it,
+    /// so nothing later (a resume, a restart's continuation) runs under it.
+    #[tokio::test]
+    async fn a_vouched_grant_lasts_only_for_the_run_it_was_sent_with() {
+        let (manager, _data, _home, _project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
+        spawn.grant = Some(wire::RemoteGrant {
+            client_id: "client".into(),
+        });
+        let id = spawn.subagent_id.clone();
+        let state = manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("spawn");
+        let family = manager
+            .inner
+            .records
+            .lock()
+            .await
+            .get(id.as_str())
+            .and_then(|record| record.run_grant.clone());
+        let view = manager
+            .wait(&id, Duration::from_secs(10))
+            .await
+            .expect("wait");
+        // The run itself was let through under the vouched grant.
+        assert_eq!(view.state, SubagentState::Completed, "{view:?}");
+        assert!(state.view.child_thread_id.is_some());
+        let grant = rein_protocol::WorkGrant {
+            client_id: "client".into(),
+            family: family.expect("the run held a grant family"),
+            ceiling: None,
+        };
+        assert!(crate::threads::is_peer_grant_family(&grant.family));
+        assert!(
+            !manager.inner.threads.grant_allows(Some(&grant)),
+            "the family closed with the run"
+        );
+    }
+
+    /// A peer's id names folders here, so a malformed one is refused before
+    /// anything is made.
+    #[tokio::test]
+    async fn a_peer_id_that_is_not_canonical_is_refused() {
+        let (manager, data, _home, _project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        for id in ["../../escape", "sa_../../escape", "sa_1", "sa_C:\\x"] {
+            let mut spawn = peer_spawn("api", SubagentIsolation::Worktree);
+            spawn.subagent_id = SubagentId::new(id);
+            let error = manager
+                .inner
+                .spawn_for_peer(&laptop(), spawn)
+                .await
+                .expect_err("refused");
+            assert!(matches!(error, SubagentError::Invalid(_)), "{id}: {error}");
+        }
+        assert!(manager.list(None, true).await.is_empty());
+        assert!(!data.path().join("subagents").exists());
+        assert!(!data.path().join("escape").exists());
+    }
+
+    /// Two isolated children started together in one repository each get a
+    /// branch of their own.
+    #[tokio::test]
+    async fn two_remote_worktree_children_start_together_in_one_repository() {
+        let (manager, _data, _home, project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        git(&project, &["init", "-q"]);
+        git(&project, &["config", "user.email", "t@rein.invalid"]);
+        git(&project, &["config", "user.name", "t"]);
+        std::fs::write(project.join("README.md"), "x\n").expect("readme");
+        git(&project, &["add", "README.md"]);
+        git(&project, &["commit", "-q", "-m", "init"]);
+        let origin = laptop();
+        let (first, second) = tokio::join!(
+            manager
+                .inner
+                .spawn_for_peer(&origin, peer_spawn("api", SubagentIsolation::Worktree)),
+            manager
+                .inner
+                .spawn_for_peer(&origin, peer_spawn("api", SubagentIsolation::Worktree)),
+        );
+        let (first, second) = (first.expect("first"), second.expect("second"));
+        assert_ne!(first.view.branch, second.view.branch);
+        assert_ne!(first.view.workspace_path, second.view.workspace_path);
+    }
+
+    #[tokio::test]
+    async fn a_peer_child_is_held_to_this_computers_limit() {
+        let (manager, _data, _home, _project) = peer_host(super::super::SubagentOptions {
+            peer_mode_ceiling: Some(RuntimeMode::AutoAcceptEdits),
+            ..super::super::SubagentOptions::default()
+        })
+        .await;
+        let state = manager
+            .inner
+            .spawn_for_peer(&laptop(), peer_spawn("api", SubagentIsolation::Shared))
+            .await
+            .expect("spawn");
+        let child = state.view.child_thread_id.expect("child");
+        let meta = manager
+            .inner
+            .threads
+            .thread_meta(&child)
+            .await
+            .expect("child");
+        assert_eq!(meta.runtime_mode, RuntimeMode::AutoAcceptEdits);
     }
 
     #[test]
