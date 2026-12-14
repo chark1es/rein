@@ -577,6 +577,156 @@ async fn an_owner_sharing_another_server_under_the_name_stops_the_old_apps() {
     assert!(fresh.starts_with("remote:host_owner/maps#") && !fresh.ends_with("#g2"));
 }
 
+/// The input for the fixture under another name.
+fn fixture_named(name: &str) -> McpServerInput {
+    let mut input = fixture_input(None);
+    input.name = name.into();
+    input
+}
+
+fn is_off(result: Result<impl std::fmt::Debug, HubError>) -> bool {
+    matches!(result, Err(HubError::AppsOff(_)))
+}
+
+#[tokio::test]
+async fn a_shared_servers_apps_switch_follows_the_share_not_its_alias() {
+    // GPT review round 4: a share's switch is saved under its owner and its
+    // name there. A server added here under the share's name moves the share
+    // to an alias; the switch moves with the share, and the server that took
+    // the name keeps its own.
+    let hub = hub().await;
+    let scope = thread_scope("thr_alias");
+    let owner = HostId::new("host_owner");
+    assert!(
+        hub.register_shared(
+            "charts",
+            owner.clone(),
+            "charts",
+            Some("g1".into()),
+            Arc::new(NoTunnel),
+        )
+        .await
+    );
+    let old = McpAppRef {
+        server: "charts".into(),
+        server_id: hub.server_identity("charts").await,
+        tool: "chart".into(),
+        resource_uri: "ui://charts/chart.html".into(),
+        arguments: json!({}),
+        result: json!({}),
+    };
+    hub.set_apps_enabled("charts", false).await.unwrap();
+    assert!(is_off(hub.read_app_document(&scope, &old, 0, None).await));
+
+    // A server named "charts" is added here, and the peer binds its share
+    // again under an alias, the way mcp_peers does on the next grant update.
+    hub.upsert(fixture_named("charts")).await.unwrap();
+    assert!(hub.unregister_remote("charts").await);
+    assert!(
+        hub.register_shared(
+            "charts-a",
+            owner.clone(),
+            "charts",
+            Some("g1".into()),
+            Arc::new(NoTunnel),
+        )
+        .await
+    );
+
+    // The share's apps stay off under its alias.
+    match hub.read_app_document(&scope, &old, 0, None).await {
+        Err(HubError::AppsOff(name)) => assert_eq!(name, "charts-a"),
+        other => panic!("expected the apps-off refusal, got {other:?}"),
+    }
+    assert!(is_off(
+        hub.call_app_tool(&scope, &old, "chart", json!({})).await
+    ));
+    assert!(!hub.apps_enabled("charts-a").await);
+    // The server that took the name keeps its own switch, on.
+    assert!(hub.apps_enabled("charts").await);
+    let views = hub.list_servers().await.unwrap();
+    let view = |name: &str| views.iter().find(|view| view.name == name).unwrap();
+    assert!(view("charts").apps_enabled);
+    assert!(!view("charts-a").apps_enabled);
+    let local = McpAppRef {
+        server: "charts".into(),
+        server_id: hub.server_identity("charts").await,
+        tool: "chart".into(),
+        resource_uri: "ui://fixture/chart.html".into(),
+        arguments: json!({}),
+        result: json!({}),
+    };
+    assert!(hub.read_app_document(&scope, &local, 0, None).await.is_ok());
+
+    // Turning the share's apps on again works under the alias, and turning
+    // the local server's off leaves the share alone.
+    assert!(
+        hub.set_apps_enabled("charts-a", true)
+            .await
+            .unwrap()
+            .apps_enabled
+    );
+    let replay = hub.read_app_document(&scope, &old, 0, None).await;
+    assert!(
+        !matches!(replay, Err(HubError::AppsOff(_)) | Err(HubError::AppGone(_))),
+        "{replay:?}"
+    );
+    hub.set_apps_enabled("charts", false).await.unwrap();
+    assert!(hub.apps_enabled("charts-a").await);
+    assert!(is_off(
+        hub.read_app_document(&scope, &local, 0, None).await
+    ));
+    let replay = hub.read_app_document(&scope, &old, 0, None).await;
+    assert!(!matches!(replay, Err(HubError::AppsOff(_))), "{replay:?}");
+}
+
+#[tokio::test]
+async fn a_share_under_a_disabled_local_name_stays_out_of_discovery() {
+    // Until the next grant update moves it to an alias, a share can still
+    // be bound under the name of a server added here. When that server is
+    // off for the thread's harness, the share must not bring the name, and
+    // the local server's tools behind it, back.
+    let hub = hub().await;
+    let scope = thread_scope("thr_shadow");
+    assert!(
+        hub.register_shared(
+            "charts",
+            HostId::new("host_owner"),
+            "charts",
+            Some("g1".into()),
+            Arc::new(NoTunnel),
+        )
+        .await
+    );
+    let mut input = fixture_named("charts");
+    input
+        .enabled
+        .set_harness(HarnessKind::ClaudeCode, false);
+    hub.upsert(input).await.unwrap();
+
+    let visible = hub.visible_records(&scope).await.unwrap();
+    assert!(
+        !visible.iter().any(|record| record.name == "charts"),
+        "{:?}",
+        visible.iter().map(|record| &record.name).collect::<Vec<_>>()
+    );
+    let tools = hub.resolved_tools(&scope).await.unwrap();
+    assert!(!tools.iter().any(|tool| tool.server == "charts"));
+    // Another harness the server is on for still sees it.
+    let codex = McpScope::harness(
+        HarnessKind::Codex,
+        HostId::new("host_a"),
+        Some(ThreadId::new("thr_shadow")),
+    );
+    assert!(
+        hub.visible_records(&codex)
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| record.name == "charts")
+    );
+}
+
 #[tokio::test]
 async fn after_a_rename_the_switch_under_the_new_name_turns_the_app_off() {
     // ADR-149: the app keeps its server across a rename, and the apps switch
@@ -795,17 +945,17 @@ impl rein_mcp::registry::RegistryStore for SlowRegistry {
     ) -> Result<(), rein_mcp::registry::RegistryError> {
         self.0.remove_shares_for(server_id).await
     }
-    async fn apps_disabled(
+    async fn apps_off(
         &self,
     ) -> Result<std::collections::BTreeSet<String>, rein_mcp::registry::RegistryError> {
-        self.0.apps_disabled().await
+        self.0.apps_off().await
     }
-    async fn set_apps_disabled(
+    async fn set_apps_off(
         &self,
-        name: &str,
-        disabled: bool,
+        key: &str,
+        off: bool,
     ) -> Result<(), rein_mcp::registry::RegistryError> {
-        self.0.set_apps_disabled(name, disabled).await
+        self.0.set_apps_off(key, off).await
     }
 }
 

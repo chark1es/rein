@@ -264,13 +264,16 @@ pub trait RegistryStore: Send + Sync {
     /// Removes every grant for a server.
     async fn remove_shares_for(&self, server_id: &str) -> Result<(), RegistryError>;
 
-    /// Names of the servers whose MCP Apps are off on this computer
-    /// (ADR-149). Kept apart from the synced definition: it is a choice
-    /// about this computer's threads.
-    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError>;
+    /// The switch keys of the servers whose MCP Apps are off on this
+    /// computer (ADR-149): `local:<server id>` for a server configured here,
+    /// `remote:<computer>/<name there>` for another computer's share, never
+    /// a name or alias here. Kept apart from the synced definition: it is a
+    /// choice about this computer's threads.
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError>;
 
-    /// Turns one server's MCP Apps on or off on this computer.
-    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError>;
+    /// Turns the MCP Apps of the server with switch key `key` on or off on
+    /// this computer.
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError>;
 }
 
 /// A registry failure.
@@ -295,7 +298,7 @@ pub enum RegistryError {
 pub struct MemoryRegistry {
     servers: Mutex<BTreeMap<String, ServerRecord>>,
     shares: Mutex<Vec<ShareRecord>>,
-    apps_disabled: Mutex<BTreeSet<String>>,
+    apps_off: Mutex<BTreeSet<String>>,
 }
 
 impl MemoryRegistry {
@@ -423,23 +426,23 @@ impl RegistryStore for MemoryRegistry {
         Ok(())
     }
 
-    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError> {
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError> {
         Ok(self
-            .apps_disabled
+            .apps_off
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone())
     }
 
-    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError> {
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError> {
         let mut set = self
-            .apps_disabled
+            .apps_off
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if disabled {
-            set.insert(name.to_owned());
+        if off {
+            set.insert(key.to_owned());
         } else {
-            set.remove(name);
+            set.remove(key);
         }
         Ok(())
     }
@@ -541,9 +544,15 @@ impl SqliteRegistry {
                 .execute(&self.pool)
                 .await?;
         }
-        // Servers whose MCP Apps are off on this computer (ADR-149).
+        // Servers whose MCP Apps are off on this computer (ADR-149), by
+        // switch key. Unreleased builds kept them by name, which a share's
+        // alias here could pass to another server; those rows are dropped
+        // (every switch starts on again) rather than guessed at.
+        sqlx::query("DROP TABLE IF EXISTS mcp_apps_disabled")
+            .execute(&self.pool)
+            .await?;
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS mcp_apps_disabled (name TEXT PRIMARY KEY NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS mcp_apps_off (server_key TEXT PRIMARY KEY NOT NULL)",
         )
         .execute(&self.pool)
         .await?;
@@ -725,25 +734,25 @@ impl RegistryStore for SqliteRegistry {
         Ok(())
     }
 
-    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError> {
-        let rows = sqlx::query("SELECT name FROM mcp_apps_disabled")
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError> {
+        let rows = sqlx::query("SELECT server_key FROM mcp_apps_off")
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
             .map(|row| {
-                row.try_get::<String, _>("name")
+                row.try_get::<String, _>("server_key")
                     .map_err(RegistryError::from)
             })
             .collect()
     }
 
-    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError> {
-        let query = if disabled {
-            "INSERT OR IGNORE INTO mcp_apps_disabled (name) VALUES (?)"
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError> {
+        let query = if off {
+            "INSERT OR IGNORE INTO mcp_apps_off (server_key) VALUES (?)"
         } else {
-            "DELETE FROM mcp_apps_disabled WHERE name = ?"
+            "DELETE FROM mcp_apps_off WHERE server_key = ?"
         };
-        sqlx::query(query).bind(name).execute(&self.pool).await?;
+        sqlx::query(query).bind(key).execute(&self.pool).await?;
         Ok(())
     }
 }
@@ -785,17 +794,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apps_switch_persists_per_name_in_sqlite() {
+    async fn apps_switch_persists_per_key_in_sqlite() {
         let registry = SqliteRegistry::open_memory().await.unwrap();
-        assert!(registry.apps_disabled().await.unwrap().is_empty());
-        registry.set_apps_disabled("chart", true).await.unwrap();
-        registry.set_apps_disabled("chart", true).await.unwrap();
+        assert!(registry.apps_off().await.unwrap().is_empty());
+        let key = "remote:host_b/chart";
+        registry.set_apps_off(key, true).await.unwrap();
+        registry.set_apps_off(key, true).await.unwrap();
         assert_eq!(
-            registry.apps_disabled().await.unwrap(),
-            BTreeSet::from(["chart".to_owned()])
+            registry.apps_off().await.unwrap(),
+            BTreeSet::from([key.to_owned()])
         );
-        registry.set_apps_disabled("chart", false).await.unwrap();
-        assert!(registry.apps_disabled().await.unwrap().is_empty());
+        registry.set_apps_off(key, false).await.unwrap();
+        assert!(registry.apps_off().await.unwrap().is_empty());
     }
 
     #[tokio::test]

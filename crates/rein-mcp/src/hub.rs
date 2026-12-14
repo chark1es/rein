@@ -246,6 +246,21 @@ fn remote_identity_of(machine: &HostId, remote: &str, revision: &str) -> String 
     format!("remote:{machine}/{remote}#{revision}")
 }
 
+/// The key a local server's MCP Apps switch is saved under (ADR-149): its
+/// registry id, so a rename keeps the switch and a server added later under
+/// the name starts with apps on.
+fn local_switch(record: &ServerRecord) -> String {
+    format!("local:{}", record.id)
+}
+
+/// The key a shared server's MCP Apps switch is saved under (ADR-149): the
+/// computer that owns it and its name there. Never the alias it is bound
+/// under here, which another server may take, nor the revision, so the
+/// switch outlasts a rebind and a new upstream on the owner.
+fn remote_switch(machine: &HostId, remote: &str) -> String {
+    format!("remote:{machine}/{remote}")
+}
+
 /// The revision part of an identity.
 fn identity_revision(identity: &str) -> Option<&str> {
     identity
@@ -665,9 +680,11 @@ impl McpHub {
         }
         self.registry.remove_shares_for(&record.id).await?;
         self.registry.remove(&record.id).await?;
-        // The apps switch is this computer's choice about this server; a new
-        // server added later under the same name starts with apps on.
-        self.registry.set_apps_disabled(&record.name, false).await?;
+        // The apps switch is this computer's choice about this server; it
+        // goes with it (one added later has another id, so starts on).
+        self.registry
+            .set_apps_off(&local_switch(record), false)
+            .await?;
         self.app_documents.forget_server(&local_identity(record));
         // Every grant for the server is gone; so is every card waiting on one.
         self.invalidate_approvals(&ApprovalFilter::server(record.name.clone()));
@@ -1537,10 +1554,12 @@ impl McpHub {
 
     /// Every server the scope may see, honouring the enable matrix.
     pub async fn visible_records(&self, scope: &McpScope) -> Result<Vec<ServerRecord>, HubError> {
-        let mut records: Vec<ServerRecord> = self
-            .registry
-            .list()
-            .await?
+        let all = self.registry.list().await?;
+        // A server here holds its name whether or not this scope may use it:
+        // a share still bound under that name (until the next grant update
+        // moves it to an alias) never stands in for a disabled one.
+        let local: BTreeSet<String> = all.iter().map(|record| record.name.clone()).collect();
+        let mut records: Vec<ServerRecord> = all
             .into_iter()
             .filter(|record| {
                 record.enabled.is_enabled(scope.harness, &scope.machine)
@@ -1561,7 +1580,7 @@ impl McpHub {
                 .collect()
         };
         for (name, machine) in remotes {
-            if records.iter().any(|record| record.name == name) || !scope.permits_server(&name) {
+            if local.contains(&name) || !scope.permits_server(&name) {
                 continue;
             }
             records.push(ServerRecord::new(
@@ -1738,10 +1757,36 @@ impl McpHub {
         result
     }
 
-    /// Whether a server's MCP Apps render on this computer (ADR-149).
+    /// The key the MCP Apps switch of the server reached under `name` is
+    /// saved under ([`local_switch`], [`remote_switch`]). A local record
+    /// wins over a remote binding of the same name, as it does when tools
+    /// are resolved.
+    async fn apps_switch(&self, name: &str) -> Result<Option<String>, HubError> {
+        if let Some(record) = self.registry.get(name).await? {
+            return Ok(Some(local_switch(&record)));
+        }
+        Ok(self
+            .remote_owner(name)
+            .map(|(machine, remote)| remote_switch(&machine, &remote)))
+    }
+
+    /// Whether the switch saved under `key` lets apps render.
+    async fn switch_on(&self, key: &str) -> bool {
+        match self.registry.apps_off().await {
+            Ok(off) => !off.contains(key),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the MCP Apps switches");
+                true
+            }
+        }
+    }
+
+    /// Whether the MCP Apps of the server reached under `server` render on
+    /// this computer (ADR-149).
     pub async fn apps_enabled(&self, server: &str) -> bool {
-        match self.registry.apps_disabled().await {
-            Ok(disabled) => !disabled.contains(server),
+        match self.apps_switch(server).await {
+            Ok(Some(key)) => self.switch_on(&key).await,
+            Ok(None) => true,
             Err(error) => {
                 tracing::warn!(%error, "could not read the MCP Apps switches");
                 true
@@ -1756,11 +1801,10 @@ impl McpHub {
         enabled: bool,
     ) -> Result<McpServerView, HubError> {
         let name = names::normalise_server_name(name);
-        let known = self.registry.get(&name).await?.is_some() || self.is_remote(&name);
-        if !known {
+        let Some(key) = self.apps_switch(&name).await? else {
             return Err(HubError::NotFound(name));
-        }
-        self.registry.set_apps_disabled(&name, !enabled).await?;
+        };
+        self.registry.set_apps_off(&key, !enabled).await?;
         let identity = self.server_identity(&name).await;
         if !enabled && let Some(identity) = &identity {
             self.app_documents.forget_server(identity);
@@ -1873,7 +1917,9 @@ impl McpHub {
     /// and added again under the name is another id and does not inherit it.
     /// A shared server must still be bound from the same computer under the
     /// same name there, under any alias here. The thread's scope must still
-    /// reach the server, and its apps must be on under the name it has now.
+    /// reach the server, and its own apps switch must be on: the one saved
+    /// under its id, or under its owner and name there, never under the name
+    /// or alias it has here now, which another server may have taken.
     ///
     /// The upstream revision is not trusted from here: every request the app
     /// then makes carries it, and the upstream that serves it refuses it
@@ -1894,7 +1940,9 @@ impl McpHub {
         let Some(revision) = identity_revision(identity) else {
             return Err(gone());
         };
-        let name = if let Some(owner) = identity.strip_prefix("remote:") {
+        // The switch is looked up by the server's own key, never by the
+        // name it is reached under now, which a share's alias may pass on.
+        let (name, switch) = if let Some(owner) = identity.strip_prefix("remote:") {
             let owner = owner.rsplit_once('#').map_or(owner, |(owner, _)| owner);
             let bound = self
                 .remotes
@@ -1903,18 +1951,23 @@ impl McpHub {
                 .iter()
                 .find(|(_, binding)| format!("{}/{}", binding.machine, binding.remote) == owner)
                 .map(|(name, _)| name.clone());
-            match bound {
+            let name = match bound {
                 Some(name) if !matches!(self.registry.get(&name).await, Ok(Some(_))) => Some(name),
                 _ => None,
-            }
+            };
+            (name, format!("remote:{owner}"))
         } else {
             let id = identity.rsplit_once('#').map_or(identity, |(id, _)| id);
-            self.registry
+            let record = self
+                .registry
                 .list()
                 .await?
                 .into_iter()
-                .find(|record| record.id == id)
-                .map(|record| record.name)
+                .find(|record| record.id == id);
+            (
+                record.as_ref().map(|record| record.name.clone()),
+                record.as_ref().map_or_else(String::new, local_switch),
+            )
         };
         let Some(name) = name else {
             return Err(gone());
@@ -1932,7 +1985,7 @@ impl McpHub {
                 "this thread cannot reach \"{name}\""
             )));
         }
-        if !self.apps_enabled(&name).await {
+        if !self.switch_on(&switch).await {
             return Err(HubError::AppsOff(name));
         }
         Ok(AppServer {
