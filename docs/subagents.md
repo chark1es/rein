@@ -65,6 +65,8 @@ protocol envelope `ClientRequest::Subagent`:
 - `GetSubagent { subagent_id }`
 - `CancelSubagent { subagent_id }`
 - `SpawnSubagent { request }` — the Delegate button
+- `StopNativeSubagent { thread_id, task_id }` — stop one of the harness's own
+- `GetNativeSubagentTranscript { thread_id, task_id, … }` — read one's transcript
 
 Live progress arrives as `SubagentUpdated`; the parent's journal receives a
 durable `Delegated` item when the child is created and `SubagentFinished` when
@@ -97,23 +99,59 @@ answers for them:
   sends Claude's `stop_task`; the subagent's open prompts are withdrawn and its
   row reads Stopped.
 
+## Codex's and OpenCode's own subagents (ADR-156)
+
+Codex (`spawn_agent`, a child thread) and OpenCode (the `subagent` tool, a child
+session) run subagents inside the same server process. Their child's events
+arrive on the parent's stream; the adapters keep them out of the parent's turn
+and report each child as a native subagent: title, model, status, nesting,
+activity, tool calls, tokens and its last reply as the report. A child's
+permission asks on the parent's card, naming it. Stop interrupts the child's
+own turn. ACP agents have no standard subagent, so none are shown for them.
+
+## Questions and plans (ADR-156)
+
+Claude's `AskUserQuestion` is a question card: each question with its
+suggestions as buttons and a field for your own words. A single question with
+choices is answered by one tap; Skip lets Claude carry on without an answer.
+`ExitPlanMode` is a plan card showing the plan; **Approve plan** lets Claude
+start (in the thread's own mode, accept-edits or full access included), and
+**Keep planning** sends your optional feedback back. A subagent's question or
+plan asks on the parent's card, naming the subagent.
+
 ## The Subagents tab
 
-The tab lists every subagent of the thread, rein's children and Claude's own,
-as one list, the way T3 Code's panel does:
+The tab lists every subagent of the thread, rein's children and the harness's
+own, as one list, the way T3 Code's panel does:
 
 - running and waiting subagents on top, newest first, nested under the
-  subagent that launched them; a subagent waiting on an approval is marked and
-  counted in the tab's badge;
+  subagent that launched them (up to three levels of indent); a subagent
+  waiting on an approval is marked and counted in the tab's badge;
 - finished ones (done, failed, stopped) folded under **Finished · N**, closed
   by default;
-- each row shows its status, model, elapsed time and current activity;
-  selecting one shows its details: for rein's children the budget, workspace
-  and **Open thread**; for Claude's the task, final report and **Stop**.
+- each row shows its status, model, elapsed time (ticking while it runs, fixed
+  once it ends) and current activity; hovering or focusing it shows a card with
+  its task, model, status, elapsed time, tokens, what it is doing and its
+  report; a live row has a Stop action;
+- selecting a row shows its details: for rein's children the budget, workspace
+  and **Open thread**; for the harness's own the task, final report,
+  **Open transcript** and **Stop**.
+
+**Open transcript** shows what the subagent did, read-only, in place of the
+list: its task, messages and tool calls, following it while it works. rein
+reads it from the harness's own record on the thread's computer (Claude's
+subagent transcript, Codex's child rollout), so it is there after a reload too.
+OpenCode keeps no such record.
+
+When a session ends, or the daemon restarts, while one of its subagents is
+still marked working, the daemon writes it as stopped.
 
 In the conversation each subagent has one line where it was launched (a Claude
-subagent's line stands in for its `Agent` tool call). **Open** shows its row in
-the tab. The phone sheet lists the same rows without the tree.
+subagent's line stands in for its `Agent` tool call). Hovering it shows the same
+card; **Open** opens a harness subagent's transcript, or rein's child's row.
+The phone sheet lists the same rows without the tree, with **Open transcript**.
+Workflow members are not grouped yet: rein has no workflows until ADR-152
+lands, and the tab will group a workflow's members then.
 
 ## Identity and visibility
 

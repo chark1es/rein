@@ -10330,6 +10330,8 @@ page is the same at phone width; the existing group heading and row styles alrea
 ## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 
 **Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
+Amended by [ADR-156](#adr-156-every-harness-subagent-is-tracked-opened-and-asked-for-like-t3-code)
+(the prompt-only tools are on; transcripts, Codex and OpenCode subagents, hover cards).
 
 **Problem.** A thread asked Claude to "have an Opus subagent make" a page. The subagent's `Write`
 came back at once as `claude did not have permission to use Write: Claude requested permissions to
@@ -10423,3 +10425,105 @@ tab.
   rows; they are not yet rows of the tab).
 - The stdio protocol is undocumented outside the SDK. It is the one the SDK and T3 Code depend
   on; the adapter tests pin the frames this ADR lists.
+
+## ADR-156: Every harness subagent is tracked, opened and asked for like T3 Code
+
+**Status:** Accepted (2026-12-13). Amends ADR-155 and ADR-005.
+
+**Problem.** ADR-155 left gaps against T3 Code: a Claude subagent's own work could not be opened;
+Codex's and OpenCode's subagents never became rows; Claude's `AskUserQuestion` and plan tools were
+switched off; rows had no hover details or stop; and a subagent the session left "running" was only
+corrected by the UI.
+
+**What the harnesses do** (real CLI probes, logs in the implementer's cache):
+
+- **Claude Code 2.1.346.** Each subagent's transcript is written as it works to
+  `<config>/projects/<project>/<session>/subagents/agent-<agent id>.jsonl` (with a `.meta.json`),
+  in the stream's own `assistant` / `user` frame shape, and is kept after the session ends. T3 Code
+  reads the same file through the SDK's `getSubagentMessages`. The live stream only carries a
+  subagent's tool calls; its text needs `--forward-subagent-text`.
+  `AskUserQuestion` asks over `can_use_tool` with `{questions: [{question, header, options:
+  [{label, description}], multiSelect}]}`; the answer is `allow` with `updatedInput` plus
+  `answers: {<question text>: "<answer>"}`, and a free-text answer is taken verbatim.
+  `ExitPlanMode` asks with `{plan, planFilePath}`: `allow` moves the CLI to `default`, and
+  `allow` with `updatedPermissions: [{type: "setMode", mode, destination: "session"}]` moves it to
+  that mode; `deny` with a message keeps it planning and the model revises. `EnterPlanMode` does
+  not ask at all; the CLI reports `system` `status` `permissionMode: "plan"`.
+- **Codex 0.177.3.** `spawn_agent` shows on the parent as a `subAgentActivity` item (`kind:
+  "started"`, `agentThreadId`, `agentPath`, `model`), `kind: "completed"` / `"interrupted"` when the
+  child's turn ends; `wait` and the other collaboration tools are `collabAgentToolCall` items with
+  `agentsStates`. The child thread's own notifications (`turn/*`, `item/*`, deltas, token usage)
+  arrive on the same stdout tagged with the child's `threadId`; rein fed them to the parent's
+  parser, so a child's reply and its `turn/completed` leaked into the parent's turn. The child's
+  rollout (`sessions/YYYY/MM/DD/rollout-*-<thread id>.jsonl`) holds its `item_completed` events;
+  its task prompt is encrypted there.
+- **OpenCode 2.5.1.** The `subagent` tool starts a child session: `session.created` with
+  `parentID`, `experimental.job.updated` `{kind: "subagent", childSessionID, status, title,
+  agent}`, the launch's `session.tool.progress` naming the child, and the child's own events on the
+  same event stream. The parser adopted every `sessionID` it saw, so a subagent could take over the
+  thread's session id. OpenCode keeps no transcript file rein can read.
+- **ACP** has no standard subagent notion; nothing to map.
+
+### Decision
+
+**Claude's `AskUserQuestion` and plan tools are on.** `--disallowedTools` is gone.
+`AskUserQuestion` becomes a `question` card: `ApprovalRequested` (harness and wire) gains
+`questions: Vec<ApprovalQuestion>` (`id` = the question text the answer is keyed by, `header`,
+`question`, `options` with descriptions, `multi_select`; left out when empty). The card shows each
+question with its suggestions as buttons and a field for the person's own words; a lone
+single-choice question is answered by one tap. The answer rides the existing `option_id`: a JSON
+object from question id to answer (a list for a multiple choice, joined as Claude joins it), or
+plain text for every question (Codex's request for input keeps working that way). Skip denies it
+and Claude carries on. `ExitPlanMode` becomes a `plan` card that renders the plan's Markdown, with
+**Approve plan** and **Keep planning** plus optional feedback, which goes back in the deny
+message. Approving hands the session back to the thread's own mode through `setMode` (accept-edits
+or full access; plan and approval-required let the CLI's `default` stand). `EnterPlanMode` is
+allowed, as T3 Code allows it, and the thread's mode does not change, as in T3 Code; the next
+prompt puts the thread's mode back when Claude is in plan mode and the thread is not (or the other
+way round). A subagent asking any of these asks on the parent's card, naming it.
+
+**A harness subagent's transcript opens read-only, from the harness's own record.**
+`SubagentRequest::GetNativeSubagentTranscript { thread_id, task_id, harness?, session_id?,
+started_at? }` (View scope) answers `NativeSubagentTranscript { entries: [{item, at}], found,
+truncated }`. The daemon reads, on the thread's computer, Claude's subagent transcript (found by
+session, by the working folder's project, or by the session in any project) through the same
+stream parser, or the Codex child rollout's `item_completed` events. Only ids of letters, digits,
+`-` and `_` are looked up; at most 16 MiB from the end and 600 entries are read. `NativeSubagent`
+gains `harness` and `session_id` so a subagent from an earlier session is still found. The Subagents
+tab opens it in place of the list (T3's side thread), from a row's **Open transcript** and from the
+conversation line's **Open**, using the thread's message and `ToolCard` rendering; it is read again
+every 1.5 s while the subagent works and stays readable after a reload. The phone sheet does the
+same. A file is the robust source: it is live, survives restarts, and needs no extra stream flag;
+the stream-only alternative would have needed `--forward-subagent-text` and journaling every child
+frame in the parent's log.
+
+**Codex and OpenCode subagents are native subagents too.** Each adapter routes a child's
+notifications away from the parent's parser into a tracker that reports `NativeSubagent` views:
+title (Codex's `agentPath`, OpenCode's description), prompt where the stream has it, model, status,
+nesting, activity, tool calls, tokens and the final reply as the report. A child's approval asks on
+the parent's card naming it (OpenCode's reply goes to the child session). Stop interrupts the
+child's turn (Codex `turn/interrupt` on the child thread, OpenCode `/session/<child>/interrupt`).
+Codex transcripts come from the child's rollout; OpenCode has none, and the tab says so.
+
+**Rows behave like T3 Code's.** Each row has a hover card (task, model and harness, status,
+elapsed, tokens and tool calls, what it is doing now, the report) on the row and the conversation
+line, a Stop action on live rows (shown on hover, on keyboard focus and always on touch; one stop
+at a time), indentation that grows to three levels, and list semantics for the live and finished
+groups.
+
+**The daemon writes the final record of an orphaned subagent.** It keeps each thread's working
+native subagents in memory; when the session that ran them is cleared (exit, crash, switch) each
+is written as `stopped` with its finish time in the thread's next append. After a daemon restart,
+a thread whose turn was interrupted reads its journal for subagents still marked working and writes
+them stopped with the interruption.
+
+### Consequences
+
+- Claude threads now get question and plan cards where before those tools did not exist.
+- Codex and OpenCode threads no longer mix a subagent's output into the parent's turn.
+- Left out: workflow groups (T3's workflow rows; rein has no workflows until
+  `chark1es/t3g-workflows`, ADR-152, lands, and the tab will group workflow members then);
+  OpenCode transcripts; a Codex subagent's task text (encrypted in its rollout); per-question
+  previews from T3's question form; opening a transcript in the main pane (rein shows it in the tab).
+- A Claude or Codex version that moves its transcript files shows "no transcript" rather than
+  failing; the adapter tests pin the shapes probed here.
