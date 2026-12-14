@@ -10,7 +10,8 @@ decision record is ADR-139 in [decisions.md](decisions.md).
 
 - A server is a TCP port that a process **descended from the thread's harness session or from one
   of its terminals** listens on, on loopback (`127.0.0.1`, `::1`) or on every interface (`0.0.0.0`,
-  `::`). Each row reads `localhost:<port>`, the process name (`node`, `python3`) and whether the
+  `::`). A server bound to another `127.x.x.x` address is left out, because the tunnel dials only
+  `127.0.0.1` and `::1`. Each row reads `localhost:<port>`, the process name (`node`, `python3`) and whether the
   agent or a terminal started it.
 - The harness process's own ports are left out (OpenCode's server, for example): they belong to
   the harness, not to the work. A server bound to one LAN address only is left out too, because it
@@ -38,22 +39,36 @@ decision record is ADR-139 in [decisions.md](decisions.md).
 - The page runs on its own origin (`localhost:<port>` or `127.0.0.1:<forward>`), never the app's:
   it cannot read rein, its storage or its cookies, and it cannot navigate the app's window. It
   keeps its own storage and scripts, as a dev server needs.
-- A forward lasts until the server leaves the list, the tunnel is turned off, or the app quits. It
+- A forward lasts until its server is gone (the list drops it, or the computer refuses a tunnel
+  to it), the tunnel is turned off, the computer is removed from the app, the app's page reloads
+  or takes an interface update, or the app quits. That holds whether or not the Preview tab is
+  open, so a page you opened in your browser keeps working after the panel closes. A forward
   outlives a dropped connection: the page's next request opens a new tunnel on the new
-  connection. Any program on your device can connect to a forward's port while it is open, the
-  same as with `ssh -L`.
+  connection, and a connection that is only degraded (same encrypted session, path coming back)
+  keeps its open sockets. Any program on your device can connect to a forward's port while it is
+  open, the same as with `ssh -L`.
 
 ## The preview tunnel
 
-- A tunnel is one TCP connection the daemon opens to `127.0.0.1` (then `::1`) **on a port the
-  thread's list names**. The client names a thread and a port, never a host, so the tunnel is not
-  a general proxy: a port the thread did not start, another thread's port and any other address
-  are refused before anything is dialled.
+- A tunnel is one TCP connection the daemon opens **to a port the thread's list names**, on the
+  loopback address the thread's own socket listens on: `127.0.0.1` for an IPv4 server, `::1` for
+  an IPv6 one, never "the other family first". The client names a thread and a port, never a
+  host, so the tunnel is not a general proxy: a port the thread did not start, another thread's
+  port and any other address are refused before anything is dialled.
+- **Ownership is checked right before each dial.** The daemon trusts its list only while a panel
+  watches the thread and the last scan worked and is under four seconds old; otherwise it scans
+  again first. A scan that fails or times out refuses the tunnel, so a port another process took
+  since the list was read is never reached. The Preview tab keeps watching while one of the
+  thread's server pages is open.
+- A connection holds at most 64 tunnels, counting the ones still opening; an open waiting for a
+  scan or a dial ends as soon as the setting is turned off or the connection closes.
 - Bytes travel as `tunnel_data` binary frames inside the same end-to-end encrypted connection as
   everything else (direct or through the relay; see [transport.md](transport.md)). Each direction
   has a 256 KiB credit window acknowledged with `tunnel_ack` frames, so a slow phone slows the
-  page instead of filling the daemon's memory. HTTP, WebSockets (hot reload) and TLS all pass
-  through unchanged, because the tunnel carries raw bytes.
+  page instead of filling the daemon's memory. A client that breaks the protocol loses the tunnel:
+  bytes past its window, more than 1,024 frames waiting for a server that does not read, anything
+  after its end-of-stream, or an ack for bytes it was never sent. HTTP, WebSockets (hot reload)
+  and TLS all pass through unchanged, because the tunnel carries raw bytes.
 - **Settings → Sharing & access → Preview tunnel**, on each computer, is on by default. Off
   refuses new tunnels and closes open ones at once; the list on other devices says it is off.
   Pages on the same computer still open, because they need no tunnel. The setting is stored in
@@ -63,6 +78,13 @@ decision record is ADR-139 in [decisions.md](decisions.md).
   needs `terminal`, because it is a TCP connection into the computer, as a terminal is; a device
   paired without it sees the list and a note saying why it can't open them. Changing the setting
   needs `admin`.
+
+## The phone
+
+The panel sheet always has a **Preview** segment. With nothing open it shows the thread's servers,
+or why there are none to show: nothing running, the tunnel turned off on that computer, or a
+computer that needs a newer rein. An open file or server page has a button back to the list.
+Android's app bridge carries bytes as JSON; the phone's forward accepts that as well as raw bytes.
 
 ## Older computers
 

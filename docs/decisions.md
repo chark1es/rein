@@ -10361,13 +10361,24 @@ computer instead. `tunnel_closed` reports a tunnel's end. Watch and open run off
 request loop, since they wait on a scan or a dial.
 
 **A tunnel is raw bytes over the existing connection, to a listed port only.** `open_tunnel` names
-a thread and a port, never a host. The daemon refuses a port that the thread's current list (or one
-fresh scan) does not name, then dials `127.0.0.1`, then `::1`. Bytes travel as two new binary kinds,
+a thread and a port, never a host. Ownership is checked right before the dial against a *current*
+answer: the snapshot counts only while a connection watches (so the scanner keeps it fresh), its
+last scan succeeded, and that scan started under four seconds ago (two intervals); otherwise the
+daemon scans first, and a scan that fails or times out refuses the tunnel. A snapshot nobody keeps
+current is never enough, because another thread or process may have taken the port since.
+Discovery keeps each socket's bind (`127.0.0.1`, `::1`, `0.0.0.0` or `::`), and the dialler tries
+only the loopback address of the thread's own sockets' family (exact binds before wildcards), so a
+thread on `::1` is never reached through whatever holds `127.0.0.1` on the same port. Sockets on
+other `127.x.x.x` addresses are not listed: the dialler could not reach them. An open reserves its
+place under the 64-tunnel cap before it waits, and gives up when the setting turns off or the
+connection closes, so no dial starts after either. Bytes travel as two new binary kinds,
 `tunnel_data` (7; an empty payload is a half-close) and `tunnel_ack` (8; `seq` is the running total
 consumed), each direction with a 256 KiB window. The daemon sends the server's bytes only after
 the client's first ack, which proves the client has the stream id, so nothing arrives before its
-stream. A client past its window loses the tunnel. Stream ids belong to the connection, and the
-`terminal` scope is checked on every frame, not only on open.
+stream. A client loses the tunnel for bytes past its window, more than 1,024 frames queued for a
+server that does not read, a second end-of-stream or data after it, or an ack past the bytes it
+was sent. Stream ids belong to the connection, and the `terminal` scope is checked on every frame,
+not only on open.
 
 **Who may do what.** Listing needs `view`. A tunnel needs `terminal`: it is a TCP connection into
 the computer, and a device that may type into a shell could reach the same port with `curl`
@@ -10386,8 +10397,9 @@ watch every tunnel follows, and tells watchers their availability changed.
 - Desktop and phone apps: a **local forward**. `rein-port-forward`, a dependency-free crate both
   Tauri shells use by path, listens on `127.0.0.1:<free port>`; the view carries each accepted
   connection through its own tunnel (`features/servers/tunnelForward.ts`). Events reach the view by
-  a long-polled `forward_next` answered with raw bytes; the server's bytes go back as a raw
-  `forward_write` body. The shell's reader runs at most one window past the credit the daemon's
+  a long-polled `forward_next` answered with raw bytes; the server's bytes go back in a
+  `forward_write` body, raw on the desktop and iOS and a JSON byte array on Android, whose IPC
+  carries only JSON (base64 text is accepted too; both bounded). The shell's reader runs at most one window past the credit the daemon's
   acks grant, so the page waits instead of the app buffering. The phone's button reads **Open on
   this device** and shows the page in its panel sheet. The shells' CSP allows frames from
   `http://127.0.0.1:*` and `http://localhost:*`.
@@ -10406,11 +10418,19 @@ origin, never the app's) and has no top-navigation grant.
 - A thread's dev server can be checked from a phone or a second computer without exposing a port
   to the network; the relay sees only encrypted frames.
 - While a forward is open, any program on the device can connect to its port, as with `ssh -L`.
-  Forwards end when the server leaves the list, the tunnel is turned off, or the app quits.
+  A forward is tracked apart from any list on screen and ends when its server leaves the list or
+  the computer refuses a tunnel to it, when the tunnel is turned off (a watched view says so, or a
+  tunnel closes as `turned_off`), when its client stops, when the page reloads or takes an
+  interface update (the view calls `forward_stop_all` once at startup), or when the app quits.
+  Its page sockets close only when the daemon session ends, not when the path is degraded.
+- The phone compiles native code from outside `apps/mobile` (the forward IPC by `#[path]` and
+  `rein-port-forward` by path), so both count toward the OTA fingerprint (ADR-120), and
+  `ota-fingerprint.mjs --self-test` in CI fails when such a source is not counted.
 - A server that re-parents itself away from the thread (a daemonised `setsid`) is not listed. On
   Windows a recycled parent pid could attribute an unrelated process to a thread; the list is
   advisory and the tunnel is gated by the `terminal` scope, so this widens nothing.
-- The UI's Preview tab gains a Servers list and a page view; the phone shows the Preview segment
-  while the thread has servers.
+- The UI's Preview tab gains a Servers list and a page view; the phone's panel sheet always has a
+  Preview segment, which shows the servers or why there are none, and a way back from an open file
+  or page.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.

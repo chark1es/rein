@@ -14,8 +14,10 @@ All notable changes to rein are recorded here. The format follows
   encrypted connection (hot reload included). The phone's button reads **Open on this device**.
   The hosted web app lists the servers and says to open them in the desktop or phone app. Each
   computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
-  opening a server from another device needs terminal access. Set `REIN_PORT_DISCOVERY=0` on a
-  computer to stop it looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+  opening a server from another device needs terminal access. The computer checks that the port
+  still belongs to the thread right before each connection, and reaches it only on the address
+  the thread's server listens on. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it looking for
+  servers. See [docs/dev-servers.md](docs/dev-servers.md).
 
 ## 2.6.0 — 2026-12-12
 
