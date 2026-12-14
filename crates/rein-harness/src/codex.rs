@@ -1232,6 +1232,7 @@ fn spawn_stdout_reader(
                                 }
                             }
                         }
+                        forget_withdrawn_approvals(&approvals, &events);
                         if publish(&events_tx, &interrupt_requested, &mut events).await {
                             return;
                         }
@@ -1259,6 +1260,7 @@ fn spawn_stdout_reader(
                     state.last_turn = parser.last_turn().cloned();
                 }
                 forget_finished_turn_approvals(&approvals, &events);
+                forget_withdrawn_approvals(&approvals, &events);
                 if publish(&events_tx, &interrupt_requested, &mut events).await {
                     return;
                 }
@@ -1283,6 +1285,15 @@ fn forget_finished_turn_approvals(approvals: &Approvals, events: &[HarnessEvent]
         .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
     {
         lock(approvals).clear();
+    }
+}
+
+/// Drops the approvals a stopped or finished subagent was still asking.
+fn forget_withdrawn_approvals(approvals: &Approvals, events: &[HarnessEvent]) {
+    for event in events {
+        if let HarnessEvent::ApprovalWithdrawn { approval_id } = event {
+            lock(approvals).remove(approval_id);
+        }
     }
 }
 

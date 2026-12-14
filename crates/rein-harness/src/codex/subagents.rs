@@ -399,9 +399,25 @@ impl CodexSubagentTracker {
             return Vec::new();
         };
         child.waiting = 0;
+        // Whatever it was still asking is withdrawn with it; its siblings'
+        // questions stay.
+        let mut withdrawn: Vec<String> = self
+            .approvals
+            .iter()
+            .filter(|(_, asker)| asker.as_str() == thread)
+            .map(|(approval_id, _)| approval_id.clone())
+            .collect();
+        withdrawn.sort();
+        for approval_id in &withdrawn {
+            self.approvals.remove(approval_id);
+        }
+        let mut out: Vec<HarnessEvent> = withdrawn
+            .into_iter()
+            .map(|approval_id| HarnessEvent::ApprovalWithdrawn { approval_id })
+            .collect();
         let report = child.last_reply.as_deref().map(shorten);
         let Some(view) = child.view.as_mut() else {
-            return Vec::new();
+            return out;
         };
         let before = view.clone();
         // A stop or a failure is the final word over a completion.
@@ -415,10 +431,10 @@ impl CodexSubagentTracker {
             view.summary = report;
         }
         view.activity = None;
-        if *view == before {
-            return Vec::new();
+        if *view != before {
+            out.push(event(view));
         }
-        vec![event(view)]
+        out
     }
 
     fn prune(&mut self) {
@@ -613,5 +629,35 @@ mod tests {
             matches!(running, HarnessEvent::NativeSubagent { subagent } if subagent.status == NativeSubagentStatus::Running)
         );
         assert!(tracker.note_answered("appr-1").is_none());
+    }
+
+    /// A child stopped while it asks takes its questions with it; a
+    /// sibling's stay open.
+    #[test]
+    fn a_stopped_subagent_withdraws_only_its_own_approvals() {
+        const SIBLING: &str = "sibling-thread";
+        let mut tracker = CodexSubagentTracker::default();
+        tracker.route(Some(OWN), &started(), at());
+        let sibling = json!({"method":"item/completed","params":{"threadId":OWN,"item":{"type":"subAgentActivity","id":"call_2","kind":"started","agentThreadId":SIBLING,"agentPath":"/root/other"}}});
+        tracker.route(Some(OWN), &sibling, at());
+        tracker.note_asked(CHILD, "appr-1");
+        tracker.note_asked(SIBLING, "appr-2");
+        let stop = json!({"method":"turn/completed","params":{"threadId":CHILD,"turn":{"id":"turn-c","status":"interrupted"}}});
+        let Route::Child(events) = tracker.route(Some(OWN), &stop, at()) else {
+            panic!("the child's frame");
+        };
+        let withdrawn: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, ["appr-1"]);
+        assert!(tracker.note_answered("appr-1").is_none());
+        assert!(
+            tracker.note_answered("appr-2").is_some(),
+            "the sibling still asks"
+        );
     }
 }

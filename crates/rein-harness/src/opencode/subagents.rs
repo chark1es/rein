@@ -462,9 +462,25 @@ impl OpenCodeSubagentTracker {
             return Vec::new();
         };
         child.waiting = 0;
+        // Whatever it was still asking is withdrawn with it; its siblings'
+        // questions stay.
+        let mut withdrawn: Vec<String> = self
+            .approvals
+            .iter()
+            .filter(|(_, asker)| asker.as_str() == session)
+            .map(|(approval_id, _)| approval_id.clone())
+            .collect();
+        withdrawn.sort();
+        for approval_id in &withdrawn {
+            self.approvals.remove(approval_id);
+        }
+        let mut out: Vec<HarnessEvent> = withdrawn
+            .into_iter()
+            .map(|approval_id| HarnessEvent::ApprovalWithdrawn { approval_id })
+            .collect();
         let report = child.last_reply.as_deref().map(shorten);
         let Some(view) = child.view.as_mut() else {
-            return Vec::new();
+            return out;
         };
         let before = view.clone();
         if !(view.status.is_terminal() && status == NativeSubagentStatus::Completed) {
@@ -477,10 +493,10 @@ impl OpenCodeSubagentTracker {
             view.summary = report;
         }
         view.activity = None;
-        if *view == before {
-            return Vec::new();
+        if *view != before {
+            out.push(event(view));
         }
-        vec![event(view)]
+        out
     }
 
     fn prune(&mut self) {
@@ -624,6 +640,37 @@ mod tests {
         );
         let shell = json!({"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"sh_1","sessionID":OWN,"status":"running"}}});
         assert!(parent(tracker.route(Some(OWN), &shell, at())).is_empty());
+    }
+
+    /// A child stopped while it asks takes its questions with it; a
+    /// sibling's stay open.
+    #[test]
+    fn a_stopped_subagent_withdraws_only_its_own_approvals() {
+        const SIBLING: &str = "ses_sibling";
+        let mut tracker = OpenCodeSubagentTracker::default();
+        for session in [CHILD, SIBLING] {
+            tracker.route(
+                Some(OWN),
+                &json!({"type":"session.created","data":{"sessionID":session,"parentID":OWN}}),
+                at(),
+            );
+        }
+        tracker.note_asked(CHILD, "per_1");
+        tracker.note_asked(SIBLING, "per_2");
+        let stopped = json!({"type":"session.execution.interrupted","data":{"sessionID":CHILD}});
+        let Route::Child { events, .. } = tracker.route(Some(OWN), &stopped, at()) else {
+            panic!("the child's event");
+        };
+        let withdrawn: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, ["per_1"]);
+        assert_eq!(tracker.approval_session("per_1"), None);
+        assert_eq!(tracker.approval_session("per_2"), Some(SIBLING));
     }
 
     #[test]
