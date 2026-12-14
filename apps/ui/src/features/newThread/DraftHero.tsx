@@ -11,9 +11,8 @@ import {
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { shortPath } from "@/features/projects/store";
 import { openNewThread } from "@/lib/store/appStore";
-import { splitThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
-import { useProjectChooser } from "./ProjectChooser";
+import { type ChooserTarget, useProjectChooser } from "./ProjectChooser";
 
 /**
  * Stands where the project goes in "What should we build in {{project}}?",
@@ -34,8 +33,8 @@ export function useBuildInParts(): { before: string; after: string } {
 /** What the draft starts in: a project, a chat (no project), or nothing chosen yet. */
 export type DraftHeroMode = "project" | "chat" | "choose";
 
-/** The project the draft is in, for the picker to mark. */
-export type DraftHeroTarget = { host: string; workspace?: string | undefined } | null;
+/** The project the draft is in (its computer, host and folder), for the picker to mark. */
+export type DraftHeroTarget = ChooserTarget | null;
 
 /**
  * The draft's heading above the composer, after T3 Code's draft hero:
@@ -236,18 +235,9 @@ function DraftProjectList({
   onClose: () => void;
 }) {
   const { t } = useTranslation("dialogs");
-  const { rows, choose, query, setQuery, controller, onKeyDown, manyHosts, where, home } =
-    useProjectChooser(true, onClose);
-  const shown = rows.filter((row) => row.kind !== "chat");
-  const selected = chat
-    ? undefined
-    : shown.find(
-        (row) =>
-          row.kind === "project" &&
-          target?.workspace !== undefined &&
-          splitThreadId(row.project.host).threadId === target.host &&
-          row.project.path === target.workspace,
-      );
+  const { rows, rowOf, choose, query, setQuery, controller, onKeyDown, manyHosts, where, home } =
+    useProjectChooser(true, onClose, { chat: false });
+  const selected = chat ? undefined : rowOf(target);
   const initial = selected?.value;
   // The list opens on the draft's own project, like T3's selected row.
   useEffect(() => {
@@ -271,7 +261,7 @@ function DraftProjectList({
       />
       <CommandEmpty className="py-4">{t("newThread.chooser.empty")}</CommandEmpty>
       <CommandList aria-label={t("newThread.chooser.title")} className="p-1">
-        {shown.map((row) =>
+        {rows.map((row) =>
           row.kind === "project" ? (
             <CommandItem
               key={row.value}

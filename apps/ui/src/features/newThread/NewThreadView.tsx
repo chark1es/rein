@@ -1770,7 +1770,11 @@ export function NewThreadView() {
               <DraftHero
                 mode={hero.mode}
                 projectName={hero.projectName}
-                target={chat || !preset ? null : { host: preset.host, workspace: preset.workspace }}
+                target={
+                  chat || !preset
+                    ? null
+                    : { machine: preset.machine, host: preset.host, workspace: preset.workspace }
+                }
                 onStartWithoutProject={startWithoutProject}
               />
             </div>

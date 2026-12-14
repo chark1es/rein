@@ -134,12 +134,24 @@ export function ProjectChooser() {
   );
 }
 
+/** A draft's project, as the draft names it: its computer, that computer's host, the folder. */
+export type ChooserTarget = {
+  machine?: string | undefined;
+  host: string;
+  workspace?: string | undefined;
+};
+
 /**
  * The chooser's rows and actions, shared by the "New thread in…" dialog and
  * the draft heading's inline project picker. `onClose` runs on Escape and
- * after a choice.
+ * after a choice. `chat: false` leaves out the "No project" row (the draft
+ * heading offers it as its own line), so the keys walk only the rows shown.
  */
-export function useProjectChooser(open: boolean, onClose: () => void) {
+export function useProjectChooser(
+  open: boolean,
+  onClose: () => void,
+  options: { chat?: boolean } = {},
+) {
   const { t } = useTranslation(["dialogs", "commands"]);
   const route = useApp((state) => state.ui.route);
   const focus = useApp((state) => state.focus);
@@ -190,12 +202,28 @@ export function useProjectChooser(open: boolean, onClose: () => void) {
       ? machineName(machineOf(host), machines[machineOf(host)]?.name)
       : (hosts[host]?.name ?? host);
   const manyHosts = many || new Set(entries.map((entry) => entry.host)).size > 1;
-  const rows = chooserRows(entries, query, {
+  const listed = chooserRows(entries, query, {
     chat: t("newThread.chooser.noProject"),
     chatKeywords: [t("newThread.chooser.noProjectHint"), "chat"],
     add: t("newThread.chooser.addProject"),
     addKeywords: [t("newThread.chooser.addProjectHint"), "clone", "folder"],
   });
+  const rows = options.chat === false ? listed.filter((row) => row.kind !== "chat") : listed;
+  /**
+   * The row of a draft's project. Two computers can have the same host id and
+   * folder, so the computer is part of the match, as it is of a row's key.
+   */
+  const rowOf = (target: ChooserTarget | null): ChooserRow | undefined => {
+    if (!target || target.workspace === undefined) return undefined;
+    const machine = target.machine ?? focus ?? LOCAL_MACHINE;
+    return rows.find(
+      (row) =>
+        row.kind === "project" &&
+        machineOf(row.project.host) === machine &&
+        splitThreadId(row.project.host).threadId === target.host &&
+        row.project.path === target.workspace,
+    );
+  };
 
   // "Add project…" (here or on the inbox start screen) continues into a new
   // thread when the Add project dialog closes, in the project that add named
@@ -253,6 +281,7 @@ export function useProjectChooser(open: boolean, onClose: () => void) {
   };
   return {
     rows,
+    rowOf,
     choose,
     query,
     setQuery,

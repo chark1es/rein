@@ -141,6 +141,23 @@ function widths(rest: number, sizes: Record<string, number>) {
   });
 }
 
+/** Opens the heading's picker for the project named `name`. */
+async function openPicker(name: string): Promise<HTMLElement> {
+  const trigger = screen.getByRole("button", { name: `Change project (${name})` });
+  await act(async () => {
+    fireEvent.pointerDown(trigger);
+    fireEvent.click(trigger);
+  });
+  return screen.findByRole("listbox", { name: "New thread in…" });
+}
+
+/** The option the search field points at, by its text. */
+function active(): string | null {
+  const input = screen.getByRole("combobox");
+  const id = input.getAttribute("aria-activedescendant");
+  return id ? (document.getElementById(id)?.textContent ?? null) : null;
+}
+
 beforeEach(() => {
   cleanup();
   mock.state.hosts = { host_local: host("host_local", "atlas") };
@@ -237,6 +254,71 @@ describe("DraftHero", () => {
     );
     await act(async () => {});
     expect(screen.queryByRole("listbox", { name: "New thread in…" })).toBeNull();
+  });
+  it("marks the draft's own computer's project when two computers share a host id and folder", async () => {
+    // The Mac and the studio both call their daemon's host `host_local` and
+    // both have ~/code/api; the studio's is newer, so it sorts first.
+    mock.state.focus = "local";
+    mock.state.machines = { local: { name: "Mac" }, "machine:m2": { name: "Studio" } };
+    mock.projects = [
+      { ...project("p_api", "/home/me/code/api"), created_at: "2026-10-01T00:00:00Z" },
+    ];
+    mock.state.elsewhere = {
+      "machine:m2": {
+        hosts: { host_local: host("host_local", "studio") },
+        localHostId: "host_local",
+        threads: {},
+      },
+    };
+    mock.elsewhereProjects = {
+      "machine:m2": [
+        { ...project("p_api2", "/home/me/code/api"), created_at: "2026-12-01T00:00:00Z" },
+      ],
+    };
+    render(
+      <DraftHero
+        mode="project"
+        projectName="api"
+        target={{ machine: "local", host: "host_local", workspace: "/home/me/code/api" }}
+      />,
+    );
+    await openPicker("api");
+    expect(active()).toContain("Mac");
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    await act(async () => {});
+    expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+      { machine: "local", host: "host_local", workspace: "/home/me/code/api" },
+      expect.anything(),
+    );
+  });
+
+  it("walks only the rows it shows with the arrow keys, Home and End", async () => {
+    render(
+      <DraftHero
+        mode="project"
+        projectName="web"
+        target={{ host: "host_local", workspace: "/home/me/code/web" }}
+      />,
+    );
+    await openPicker("web");
+    const input = screen.getByRole("combobox");
+    fireEvent.keyDown(input, { key: "Home" });
+    expect(active()).toBe("api");
+    // Next is web: the hidden "No project" row is not in the way.
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(active()).toBe("web");
+    fireEvent.keyDown(input, { key: "End" });
+    expect(active()).toBe("Add project…");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(active()).toBe("web");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(active()).toBe("api");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+      expect.objectContaining({ workspace: "/home/me/code/api" }),
+      expect.anything(),
+    );
   });
 });
 
