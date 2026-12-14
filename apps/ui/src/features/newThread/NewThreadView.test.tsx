@@ -250,6 +250,19 @@ const CLAUDE = native("claude_code", [
 ]);
 const CODEX = native("codex", [listed("model-c", "Model C", true), listed("model-d")]);
 
+/** The Local / New worktree menu's trigger, when the draft offers it. */
+function workspaceTrigger(): HTMLElement | null {
+  return screen.queryByRole("button", { name: /^Where the agent works:/ });
+}
+
+/** Opens the Local / New worktree menu and picks New worktree. */
+async function chooseWorktree(): Promise<void> {
+  const trigger = workspaceTrigger();
+  if (!trigger) throw new Error("the draft offers a worktree");
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /New worktree/ }));
+}
+
 function textarea(): HTMLTextAreaElement {
   return document.getElementById("new-thread-task") as HTMLTextAreaElement;
 }
@@ -1974,22 +1987,22 @@ describe("NewThreadView drafts", () => {
 
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
 
     // A folder that is not a repository has no worktree to make.
     mock.projects = [{ host: "host_a", path: "/home/you/code", git: false }];
     view.rerender(<NewThreadView />);
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
     expect(screen.getByText("Runs in ~/code.")).toBeTruthy();
 
     mock.projects = [{ host: "host_a", path: "/home/you/code", git: true }];
     view.rerender(<NewThreadView />);
-    expect(screen.getByRole("radio", { name: "New worktree" })).toBeTruthy();
+    expect(workspaceTrigger()).toBeTruthy();
 
     // A project on another machine is not this thread's.
     mock.projects = [{ host: "host_b", path: "/home/you/code", git: true }];
     view.rerender(<NewThreadView />);
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
   });
 
   it("starts a new worktree from origin by default, with a daemon-named branch", async () => {
@@ -2003,7 +2016,7 @@ describe("NewThreadView drafts", () => {
     // Local is the default: the thread runs in the project's own checkout,
     // which needs no sentence spelling out its path.
     expect(screen.queryByText(/Works in your checkout/)).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     // No branch field: the daemon names the worktree's branch.
     expect(screen.queryByRole("textbox", { name: /branch/i })).toBeNull();
     const origin = screen.getByRole("switch", {
@@ -2036,7 +2049,7 @@ describe("NewThreadView drafts", () => {
 
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     fireEvent.click(
       screen.getByRole("switch", { name: "Start the worktree from the remote's default branch" }),
     );
@@ -2052,7 +2065,7 @@ describe("NewThreadView drafts", () => {
     view.unmount();
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     expect(
       screen
         .getByRole("switch", { name: "Start the worktree from the remote's default branch" })
@@ -2090,7 +2103,7 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     fireEvent.change(textarea(), { target: { value: "build it" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
 
@@ -2117,8 +2130,11 @@ describe("NewThreadView drafts", () => {
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(screen.getByRole("heading", { level: 1, name: "What should we work on?" })).toBeTruthy();
+    // One project picker: the heading's. The header only names the draft,
+    // as T3 Code's does, and the home view has nothing to close.
     expect(screen.getAllByRole("button", { name: /Change project/ })).toHaveLength(1);
-    expect(screen.queryByText("New chat")).toBeNull();
+    expect(screen.getByRole("heading", { level: 2, name: "New chat" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close new thread" })).toBeNull();
   });
 
   it("starts a chat with no folder and no branch controls", async () => {
@@ -2131,7 +2147,7 @@ describe("NewThreadView drafts", () => {
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(screen.getByRole("heading", { name: "New chat" })).toBeTruthy();
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
     expect(screen.getByText("Runs in a new folder.")).toBeTruthy();
 
     fireEvent.change(textarea(), { target: { value: "plan a trip" } });
@@ -2159,11 +2175,8 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.change(textarea(), { target: { value: "api work" } });
 
-    // The header's project button reopens the chooser.
-    const header = document.querySelector("header");
-    if (!header) throw new Error("the draft has a header");
-    fireEvent.click(within(header).getByRole("button", { name: /Change project/ }));
-    expect(mock.openNewThread).toHaveBeenCalledWith();
+    // The project is picked in the heading, which names it.
+    expect(screen.getByRole("button", { name: /Change project/ })).toBeTruthy();
 
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "~/code/web" };
     view.rerender(<NewThreadView />);
@@ -2836,19 +2849,15 @@ describe("NewThreadView drafts", () => {
     it("toggles Local and New worktree with the workspace mode chord on a git project", async () => {
       mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
       await ready();
-      const where = screen.getByRole("radiogroup", { name: /Where/ });
-      const checked = () =>
-        within(where)
-          .getAllByRole("radio")
-          .find((radio) => radio.getAttribute("aria-checked") === "true")?.textContent;
-      expect(checked()).toBe("Local");
+      const checked = () => workspaceTrigger()?.getAttribute("aria-label");
+      expect(checked()).toBe("Where the agent works: Local");
       // What the shortcut dispatcher sends for Cmd/Ctrl+Shift+X.
       let handled = false;
       act(() => {
         handled = requestComposerPicker("workspaceMode");
       });
       expect(handled).toBe(true);
-      expect(checked()).toBe("New worktree");
+      expect(checked()).toBe("Where the agent works: New worktree");
     });
 
     it("leaves the chord alone where there is nothing to switch", async () => {

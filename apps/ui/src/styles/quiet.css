@@ -4902,7 +4902,7 @@ dl.q-tool-io-in {
   visibility: hidden;
   pointer-events: none;
 }
-.q-hero-measure > span {
+.q-hero-measure-in {
   display: flex;
   width: max-content;
   align-items: baseline;

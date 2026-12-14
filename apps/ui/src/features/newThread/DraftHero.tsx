@@ -139,7 +139,7 @@ export function DraftHeroProjectHeading({
   return (
     <div ref={containerRef} className="q-hero-head" data-inline={fitsInline}>
       <span aria-hidden className="q-hero-measure">
-        <span ref={inlineRef}>
+        <span ref={inlineRef} className="q-hero-measure-in">
           <span>{buildIn}</span>
           <span>
             <span className="font-medium">{projectName}</span>
@@ -200,7 +200,12 @@ export function DraftProjectPicker({
     );
   }
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    // Rendered on the page's body, not inside the heading it opens from.
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      container={typeof document === "undefined" ? null : document.body}
+    >
       <PopoverTrigger
         className={className}
         aria-label={ariaLabel}
