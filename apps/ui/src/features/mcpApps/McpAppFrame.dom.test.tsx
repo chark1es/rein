@@ -202,7 +202,7 @@ describe("the approval bar", () => {
     // Nothing cut: the decisive end of the arguments is there.
     expect(container.textContent).toContain("DELETE ALL");
     const [cancel, allow] = [
-      ...container.querySelectorAll<HTMLButtonElement>(".q-app-ask-b button"),
+      ...container.querySelectorAll<HTMLButtonElement>(".q-mcp-app-ask-b button"),
     ];
     expect(allow?.disabled).toBe(true);
     expect(cancel?.disabled).toBe(true);
@@ -215,10 +215,10 @@ describe("the approval bar", () => {
     act(() => allow?.click());
     expect(resolve).toHaveBeenCalledWith(true);
     // A long one can be shown whole on a small screen.
-    const more = container.querySelector<HTMLButtonElement>(".q-app-ask-more");
+    const more = container.querySelector<HTMLButtonElement>(".q-mcp-app-ask-more");
     expect(more?.textContent).toBe("Show all");
     act(() => more?.click());
-    expect(container.querySelector(".q-app-ask-d.expanded")).not.toBeNull();
+    expect(container.querySelector(".q-mcp-app-ask-d.expanded")).not.toBeNull();
   });
 
   it("sits under the frame, so asking never moves the app", () => {

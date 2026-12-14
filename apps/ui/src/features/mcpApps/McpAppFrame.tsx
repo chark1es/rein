@@ -344,7 +344,7 @@ export default function McpAppFrame({
 
   let body: ReactNode;
   if (state.kind === "loading") {
-    body = <p className="q-app-note">{t("mcpApp.loading", { server })}</p>;
+    body = <p className="q-mcp-app-note">{t("mcpApp.loading", { server })}</p>;
   } else if (state.kind === "failed") {
     const error = state.error;
     const text =
@@ -354,10 +354,10 @@ export default function McpAppFrame({
           ? t("mcpApp.offline", { server })
           : t("mcpApp.failed", { server });
     body = (
-      <div className="q-app-note" role="alert">
+      <div className="q-mcp-app-note" role="alert">
         <span>{text}</span>
         {error instanceof AppRequestError && error.kind === "refused" ? (
-          <span className="q-app-detail">{error.message}</span>
+          <span className="q-mcp-app-detail">{error.message}</span>
         ) : null}
         <button type="button" className="q-btn ghost" onClick={() => setAttempt((n) => n + 1)}>
           {t("mcpApp.retry")}
@@ -366,7 +366,7 @@ export default function McpAppFrame({
     );
   } else if (state.kind === "stopped") {
     body = (
-      <div className="q-app-note">
+      <div className="q-mcp-app-note">
         <span>{t("mcpApp.stopped", { server })}</span>
         <button type="button" className="q-btn ghost" onClick={() => setAttempt((n) => n + 1)}>
           {t("mcpApp.show")}
@@ -375,10 +375,10 @@ export default function McpAppFrame({
     );
   } else if (state.kind === "off") {
     // Turned off on the thread's computer: a quiet line, nothing to retry.
-    body = <p className="q-app-note">{t("mcpApp.off", { server })}</p>;
+    body = <p className="q-mcp-app-note">{t("mcpApp.off", { server })}</p>;
   } else if (state.kind === "blocked") {
     body = (
-      <div className="q-app-note" role="alert">
+      <div className="q-mcp-app-note" role="alert">
         <span>
           {state.device ? t("mcpApp.deviceWebView") : t("mcpApp.scriptsBlocked", { server })}
         </span>
@@ -392,7 +392,7 @@ export default function McpAppFrame({
       <iframe
         key={loader ? `loader-${attempt}` : `frame-${attempt}`}
         ref={frame}
-        className="q-app-frame"
+        className="q-mcp-app-frame"
         title={t("mcpApp.title", { server })}
         sandbox={APP_SANDBOX}
         allow={appAllowAttribute(state.doc.permissions) || undefined}
@@ -406,7 +406,7 @@ export default function McpAppFrame({
   return (
     <div
       ref={box}
-      className={cn("q-app", state.kind === "ready" && state.doc.prefersBorder && "bordered")}
+      className={cn("q-mcp-app", state.kind === "ready" && state.doc.prefersBorder && "bordered")}
       data-mcp-app={server}
     >
       {body}
@@ -445,13 +445,13 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
   const detail = ask.kind === "tool" ? ask.args : ask.kind === "message" ? ask.text : null;
   const long = detail !== null && (detail.length > 240 || detail.split("\n").length > 6);
   return (
-    <div className="q-app-ask" aria-live="polite" data-armed={armed || undefined}>
-      <div className="q-app-ask-t">
+    <div className="q-mcp-app-ask" aria-live="polite" data-armed={armed || undefined}>
+      <div className="q-mcp-app-ask-t">
         <span>{question}</span>
         {detail !== null ? (
           // A scrolling region the keyboard can reach and read.
           <section
-            className={cn("q-app-ask-d", expanded && "expanded")}
+            className={cn("q-mcp-app-ask-d", expanded && "expanded")}
             // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolled region must be reachable by keyboard
             tabIndex={0}
             aria-label={ask.kind === "tool" ? t("mcpApp.arguments") : t("mcpApp.message")}
@@ -460,12 +460,16 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
           </section>
         ) : null}
         {long ? (
-          <button type="button" className="q-app-ask-more" onClick={() => setExpanded((v) => !v)}>
+          <button
+            type="button"
+            className="q-mcp-app-ask-more"
+            onClick={() => setExpanded((v) => !v)}
+          >
             {expanded ? t("mcpApp.showLess") : t("mcpApp.showAll")}
           </button>
         ) : null}
       </div>
-      <div className="q-app-ask-b">
+      <div className="q-mcp-app-ask-b">
         <button
           type="button"
           className="q-btn secondary"

@@ -104,6 +104,15 @@ describe("the frame", () => {
   });
 });
 
+describe("its class names", () => {
+  it("never reuse the app shell's `.q-app`, a full-height flex row", () => {
+    for (const file of ["./McpAppFrame.tsx", "./McpAppSlot.tsx", "../../styles/mcpApps.css"]) {
+      const source = readFileSync(new URL(file, import.meta.url), "utf8");
+      expect(source, file).not.toMatch(/(^|[\s".])q-app(?![-\w])/m);
+    }
+  });
+});
+
 describe("the lazy boundary", () => {
   it("loads the frame only for a call that carries an app", () => {
     const slot = readFileSync(new URL("./McpAppSlot.tsx", import.meta.url), "utf8");

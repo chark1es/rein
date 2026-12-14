@@ -13,7 +13,7 @@ const McpAppFrame = lazy(() => import("./McpAppFrame"));
 export function McpAppSlot({ threadId, toolCall }: { threadId: string; toolCall: ToolCall }) {
   if (!toolCall.mcp_app) return null;
   return (
-    <Suspense fallback={<div className="q-app" aria-hidden />}>
+    <Suspense fallback={<div className="q-mcp-app" aria-hidden />}>
       <McpAppFrame threadId={threadId} toolCall={toolCall} />
     </Suspense>
   );
