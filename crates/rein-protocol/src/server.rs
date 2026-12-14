@@ -1015,6 +1015,28 @@ pub enum ResponseBody {
         /// Flattened result.
         result: crate::mcp::McpTestCallResult,
     },
+    /// One part of an MCP App's document (ADR-149).
+    McpAppDocument {
+        /// The part and what the document declares.
+        document: crate::mcp::McpAppDocument,
+    },
+    /// What an app may do with one tool (ADR-149).
+    McpAppTool {
+        /// Callability and read-only hint.
+        info: crate::mcp::McpAppToolInfo,
+    },
+    /// An app's tool call result, as the MCP `CallToolResult` (ADR-149).
+    McpAppToolResult {
+        /// `CallToolResult` JSON.
+        #[ts(type = "unknown")]
+        result: serde_json::Value,
+    },
+    /// An app's resource read, as the MCP `resources/read` contents (ADR-149).
+    McpAppResource {
+        /// `contents` array.
+        #[ts(type = "unknown[]")]
+        contents: Vec<serde_json::Value>,
+    },
     /// Remote tool calls waiting for the owner's decision (ADR-037).
     McpApprovals {
         /// Pending requests, oldest first.

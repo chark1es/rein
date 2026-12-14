@@ -12,7 +12,7 @@
 //! ADR-012, so this is a storage-layout choice rather than a second system of
 //! record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -180,6 +180,14 @@ pub trait RegistryStore: Send + Sync {
 
     /// Removes every grant for a server.
     async fn remove_shares_for(&self, server_id: &str) -> Result<(), RegistryError>;
+
+    /// Names of the servers whose MCP Apps are off on this computer
+    /// (ADR-149). Kept apart from the synced definition: it is a choice
+    /// about this computer's threads.
+    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError>;
+
+    /// Turns one server's MCP Apps on or off on this computer.
+    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError>;
 }
 
 /// A registry failure.
@@ -204,6 +212,7 @@ pub enum RegistryError {
 pub struct MemoryRegistry {
     servers: Mutex<BTreeMap<String, ServerRecord>>,
     shares: Mutex<Vec<ShareRecord>>,
+    apps_disabled: Mutex<BTreeSet<String>>,
 }
 
 impl MemoryRegistry {
@@ -318,6 +327,27 @@ impl RegistryStore for MemoryRegistry {
             .retain(|share| share.server_id != server_id);
         Ok(())
     }
+
+    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError> {
+        Ok(self
+            .apps_disabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
+    }
+
+    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError> {
+        let mut set = self
+            .apps_disabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if disabled {
+            set.insert(name.to_owned());
+        } else {
+            set.remove(name);
+        }
+        Ok(())
+    }
 }
 
 /// SQLite-backed registry.
@@ -379,6 +409,12 @@ impl SqliteRegistry {
                 created_at TEXT NOT NULL,\
                 PRIMARY KEY (server_id, machine)\
             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        // Servers whose MCP Apps are off on this computer (ADR-149).
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS mcp_apps_disabled (name TEXT PRIMARY KEY NOT NULL)",
         )
         .execute(&self.pool)
         .await?;
@@ -557,6 +593,28 @@ impl RegistryStore for SqliteRegistry {
             .await?;
         Ok(())
     }
+
+    async fn apps_disabled(&self) -> Result<BTreeSet<String>, RegistryError> {
+        let rows = sqlx::query("SELECT name FROM mcp_apps_disabled")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                row.try_get::<String, _>("name")
+                    .map_err(RegistryError::from)
+            })
+            .collect()
+    }
+
+    async fn set_apps_disabled(&self, name: &str, disabled: bool) -> Result<(), RegistryError> {
+        let query = if disabled {
+            "INSERT OR IGNORE INTO mcp_apps_disabled (name) VALUES (?)"
+        } else {
+            "DELETE FROM mcp_apps_disabled WHERE name = ?"
+        };
+        sqlx::query(query).bind(name).execute(&self.pool).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +651,20 @@ mod tests {
         let json = serde_json::to_string(&loaded).unwrap();
         assert!(!json.contains("ghp_"));
         assert!(json.contains("mcp/srv/env/TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn apps_switch_persists_per_name_in_sqlite() {
+        let registry = SqliteRegistry::open_memory().await.unwrap();
+        assert!(registry.apps_disabled().await.unwrap().is_empty());
+        registry.set_apps_disabled("chart", true).await.unwrap();
+        registry.set_apps_disabled("chart", true).await.unwrap();
+        assert_eq!(
+            registry.apps_disabled().await.unwrap(),
+            BTreeSet::from(["chart".to_owned()])
+        );
+        registry.set_apps_disabled("chart", false).await.unwrap();
+        assert!(registry.apps_disabled().await.unwrap().is_empty());
     }
 
     #[tokio::test]

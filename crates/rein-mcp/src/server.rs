@@ -444,8 +444,11 @@ async fn handle_request(
         "logging/setLevel" => Ok(json!({})),
         "tools/list" => {
             let tools = state.hub.resolved_tools(&scope).await.map_err(hub_error)?;
+            // A tool only its MCP App may call (`visibility: ["app"]`) is not
+            // the model's to see (ADR-149).
+            let harness = matches!(scope.caller, rein_protocol::McpCaller::Harness { .. });
             Ok(json!({
-                "tools": tools.into_iter().map(|tool| {
+                "tools": tools.into_iter().filter(|tool| !harness || crate::apps::visible_to_model(&tool.definition)).map(|tool| {
                     let mut definition = serde_json::to_value(&tool.definition).unwrap_or_else(|_| json!({}));
                     definition["name"] = Value::String(tool.qualified);
                     definition

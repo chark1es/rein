@@ -2873,7 +2873,12 @@ impl ClientRequest {
             Self::Mcp { request } => match request {
                 crate::mcp::McpRequest::ListServers
                 | crate::mcp::McpRequest::ListTools { .. }
-                | crate::mcp::McpRequest::PendingApprovals => View,
+                | crate::mcp::McpRequest::PendingApprovals
+                | crate::mcp::McpRequest::ReadAppDocument { .. }
+                | crate::mcp::McpRequest::GetAppTool { .. }
+                | crate::mcp::McpRequest::ReadAppResource { .. } => View,
+                // An app's tool call acts for the thread, like a message.
+                crate::mcp::McpRequest::CallAppTool { .. } => Approve,
                 // Answering a remote call is the owner's approval, not an
                 // administrative reconfiguration.
                 crate::mcp::McpRequest::RespondApproval { .. } => Approve,

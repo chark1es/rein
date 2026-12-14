@@ -406,6 +406,7 @@ impl ToolProvider for EchoProvider {
                     "version": self.version,
                 })),
                 is_error: false,
+                meta: None,
             }),
             other => Err(ToolError::protocol(
                 crate::jsonrpc::METHOD_NOT_FOUND,

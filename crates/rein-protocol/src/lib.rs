@@ -134,12 +134,12 @@ pub use import::{
 };
 pub use issues::*;
 pub use mcp::{
-    AgentToolSettings, McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle,
-    McpImportCandidate, McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest,
-    McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval,
-    McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput,
-    McpTransportView, OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn,
-    OutsideAgentView,
+    AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
+    McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
+    McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest, McpSecretInput,
+    McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy,
+    McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
