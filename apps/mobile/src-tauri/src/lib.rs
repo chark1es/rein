@@ -29,6 +29,9 @@ use tauri::plugin::PluginHandle;
 
 mod device_info;
 mod ota;
+/// Local forwards for preview tunnels (ADR-139), the same code as the desktop's.
+#[path = "../../../desktop/src-tauri/src/port_forward.rs"]
+mod port_forward;
 mod preview;
 
 use std::sync::Arc;
@@ -691,6 +694,7 @@ pub fn run() {
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .manage(preview::PreviewStore::default())
+        .manage(port_forward::Forwards::default())
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
             use tauri::Manager as _;
             let store = context.app_handle().state::<preview::PreviewStore>();
@@ -780,6 +784,13 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            port_forward::forward_listen,
+            port_forward::forward_next,
+            port_forward::forward_write,
+            port_forward::forward_credit,
+            port_forward::forward_eof,
+            port_forward::forward_close,
+            port_forward::forward_stop,
             secret_get,
             secret_set,
             secret_delete,

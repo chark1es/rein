@@ -3293,6 +3293,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "rein-port-forward",
  "semver",
  "serde",
  "serde_json",
@@ -3310,6 +3311,10 @@ dependencies = [
  "tokio",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rein-port-forward"
+version = "2.6.0"
 
 [[package]]
 name = "reqwest"

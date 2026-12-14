@@ -23,6 +23,8 @@ tauri-utils = { version = "2.10.2", features = ["build"] }
 base64 = "0.23.1"
 flate2 = "1.1.11"
 getrandom = "0.3.4"
+# Local forwards for preview tunnels (ADR-139).
+rein-port-forward = { path = "../../../crates/rein-port-forward" }
 minisign-verify = "0.3.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
