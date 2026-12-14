@@ -256,6 +256,38 @@ async fn start_http_upstream(name: &'static str) -> String {
     format!("http://{address}/mcp")
 }
 
+/// [`start_http_upstream`] that also counts the `tools/call` requests it is
+/// sent.
+async fn start_counting_upstream(
+    name: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/mcp",
+        post(move |body: String| {
+            let counted = Arc::clone(&counted);
+            async move {
+                if serde_json::from_str::<Value>(&body)
+                    .is_ok_and(|value| value["method"] == "tools/call")
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                http_mcp(name, &body).await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let address = listener.local_addr().expect("upstream address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/mcp"), calls)
+}
+
 async fn http_mcp(name: &str, body: &str) -> Response {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -909,6 +941,25 @@ async fn tunnel_rig(
     claimed_machine: Option<&str>,
     claimed_device: Option<&str>,
 ) -> TunnelRig {
+    let upstream = start_http_upstream("owner").await;
+    tunnel_rig_to(
+        registry,
+        policy,
+        claimed_machine,
+        claimed_device,
+        upstream,
+    )
+    .await
+}
+
+/// [`tunnel_rig`] with the shared server at `upstream`.
+async fn tunnel_rig_to(
+    registry: impl FnOnce(&DeviceRegistry, &HostId, [u8; 32]),
+    policy: McpSharePolicy,
+    claimed_machine: Option<&str>,
+    claimed_device: Option<&str>,
+    upstream: String,
+) -> TunnelRig {
     let a_identity = DeviceIdentity::generate().expect("A identity");
     let b_identity = DeviceIdentity::generate().expect("B identity");
     let b_key = b_identity.public().noise_public;
@@ -919,7 +970,6 @@ async fn tunnel_rig(
     let devices = Arc::new(DeviceRegistry::in_memory());
     registry(&devices, &b_host, b_key);
     let a = boot_with_devices(Some(Arc::clone(&a_secure)), Some(devices)).await;
-    let upstream = start_http_upstream("owner").await;
     let mut client = Client::connect(&a).await;
     client.hello().await;
     client
@@ -960,6 +1010,82 @@ async fn list_tools_over(rig: &TunnelRig) -> Result<Value, String> {
         .request("tools/list", json!({}), Duration::from_secs(5))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn the_owner_refuses_a_stale_app_tool_call_without_reaching_the_upstream() {
+    // GPT review round 4: the owner checks the revision an app's tools/call
+    // names itself (ADR-149), not only the listing before it. The call goes
+    // straight through the tunnel, under a policy that permits it.
+    use std::sync::atomic::Ordering;
+    let (upstream, calls) = start_counting_upstream("owner").await;
+    let rig = tunnel_rig_to(
+        |devices, host, key| {
+            devices
+                .register_host(host.clone(), key, Some("dev_b".into()))
+                .expect("persist");
+        },
+        McpSharePolicy::default(),
+        None,
+        None,
+        upstream.clone(),
+    )
+    .await;
+    let hub = rig.a.mcp.hub();
+    let shown = hub
+        .upstream_revision("local")
+        .await
+        .expect("the owner runs the server");
+    // The owner gives the server another endpoint; the app was shown by the
+    // one before.
+    let mut moved = http_server(upstream);
+    if let McpTransportInput::Http { headers, .. } = &mut moved.transport {
+        headers.push(McpSecretInput {
+            name: "X-Tenant".into(),
+            value: Some("two".into()),
+        });
+    }
+    let mut client = Client::connect(&rig.a).await;
+    client.hello().await;
+    client
+        .mcp(McpRequest::Upsert { input: moved })
+        .await
+        .expect("edit on A");
+    let current = hub
+        .upstream_revision("local")
+        .await
+        .expect("the owner runs the server");
+    assert_ne!(current, shown);
+
+    let session = rig.tunnel.open("local").await.expect("open tunnel");
+    let call = |revision: String| {
+        let session = Arc::clone(&session);
+        async move {
+            session
+                .request(
+                    "tools/call",
+                    json!({
+                        "name": "echo",
+                        "arguments": {"message": "from the app"},
+                        rein_mcp::apps::PEER_REVISION_PARAM: revision,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+        }
+    };
+    match call(shown).await {
+        Err(rein_mcp::upstream::UpstreamError::Rpc(error)) => {
+            assert_eq!(error.code, rein_mcp::apps::APP_GONE_CODE, "{error:?}");
+        }
+        other => panic!("expected the app-gone refusal, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the upstream never ran it");
+
+    let called = call(current).await.expect("the current revision runs");
+    assert_eq!(called["content"][0]["text"], "owner:from the app");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rig.a.stop().await;
 }
 
 /// Opens the grants handshake on the rig's `/secure-mcp` with the rig's key and
