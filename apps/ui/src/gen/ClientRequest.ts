@@ -2337,7 +2337,87 @@ submission_id?: string, } | { "type": "session_import_status",
 /**
  * Host to ask.
  */
-host: HostId, } | { "type": "set_machine_appearance", 
+host: HostId, } | { "type": "get_project_config", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, } | { "type": "set_project_config_trust", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, 
+/**
+ * The SHA-256 the person approved; `None` withdraws approval.
+ */
+hash: string | null, } | { "type": "set_project_config_overrides", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, 
+/**
+ * The new overrides; `None` fields inherit.
+ */
+overrides: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
+/**
+ * Host to ask.
+ */
+host: HostId, } | { "type": "set_project_config_defaults", 
+/**
+ * Host to change.
+ */
+host: HostId, 
+/**
+ * The new settings; `None` fields inherit from the file.
+ */
+defaults: ProjectConfigDefaults, } | { "type": "run_project_action", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path: the thread's workspace.
+ */
+path: string, 
+/**
+ * The thread the terminal belongs to.
+ */
+thread_id: ThreadId | null, 
+/**
+ * The action's name.
+ */
+action: string, 
+/**
+ * The file content the person saw.
+ */
+hash: string, 
+/**
+ * Initial terminal columns.
+ */
+cols: number, 
+/**
+ * Initial terminal rows.
+ */
+rows: number, } | { "type": "list_project_action_runs", 
+/**
+ * Host to ask.
+ */
+host: HostId, 
+/**
+ * Only this thread's runs.
+ */
+thread_id: ThreadId | null, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */

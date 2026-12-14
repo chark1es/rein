@@ -53,6 +53,13 @@ warnings: Array<ProjectConfigWarning>,
  */
 trust?: ProjectConfigTrust, 
 /**
+ * Whether this computer keeps any approval for the project, whatever the
+ * file holds now: an older approved content still runs in a worktree
+ * that has it, so it can be withdrawn even when the file changed or is
+ * gone. Older daemons leave it out.
+ */
+has_approvals?: boolean, 
+/**
  * The project's overrides on this computer.
  */
 overrides: ProjectConfigOverrides, 

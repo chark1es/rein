@@ -237,7 +237,7 @@ pub struct ProjectConfigView {
     /// that has it, so it can be withdrawn even when the file changed or is
     /// gone. Older daemons leave it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional)]
+    #[ts(optional, as = "Option<bool>")]
     pub has_approvals: bool,
     /// The project's overrides on this computer.
     pub overrides: ProjectConfigOverrides,
