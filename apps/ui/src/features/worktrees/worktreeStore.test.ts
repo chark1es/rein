@@ -20,7 +20,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: () => undefined,
 }));
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import {
   captureClear,
@@ -45,6 +45,8 @@ import {
   worktreePage,
   worktreeSubline,
 } from "./worktreeStore";
+
+await ensureNamespaces(["settings"]);
 
 const request = harness.clientA.request;
 const clientA = harness.clientA as unknown as ReinClient;

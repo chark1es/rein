@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { blake3Hex } from "./blake3";
 import {
-  blake3Hex,
   chunkBytes,
   MAX_ATTACHMENT_BYTES,
   pastedTextName,

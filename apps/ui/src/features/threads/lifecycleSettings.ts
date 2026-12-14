@@ -173,8 +173,8 @@ export async function saveLifecycleSettings(
       variant: "error",
       title:
         failure === "snooze"
-          ? i18n.t("settings:threads.snooze.failed")
-          : i18n.t("settings:threads.autoSettle.failed"),
+          ? i18n.t("shell:threadActions.snoozeSettingsFailed")
+          : i18n.t("shell:threadActions.autoSettleSettingsFailed"),
       description: errorWords(proto).message,
     });
     return false;

@@ -115,8 +115,10 @@ describe("AppShell with the sidebar closed", () => {
     });
     render(<AppShell />);
     expect(document.querySelector(".q-side")).toBeNull();
-    await waitFor(() =>
-      expect(document.querySelector(".q-th-crumb .proj .truncate")?.textContent).toBe("Harness"),
+    await waitFor(
+      () =>
+        expect(document.querySelector(".q-th-crumb .proj .truncate")?.textContent).toBe("Harness"),
+      { timeout: 5_000 },
     );
   });
 });

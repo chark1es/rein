@@ -7,8 +7,8 @@ import type { Attachment } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { saveBlob } from "./download";
-import { ImageViewer } from "./ImageViewer";
 import { attachmentKey } from "./keys";
+import { LazyImageViewer } from "./LazyMedia";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
 
@@ -179,7 +179,7 @@ export function MessageAttachments({
       ) : null}
 
       {open !== null && viewable[open] ? (
-        <ImageViewer
+        <LazyImageViewer
           images={viewable}
           index={open}
           onIndexChange={setOpen}

@@ -9,7 +9,7 @@ import type {
   AccountLimitsReport,
   LimitWindow,
 } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const NOW = Date.parse("2026-03-10T12:00:00Z");
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -218,7 +218,8 @@ const report: AccountLimitsReport = {
   ],
 };
 
-beforeAll(() => {
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
   Element.prototype.hasPointerCapture ??= () => false;
   Element.prototype.scrollIntoView ??= () => undefined;
   Object.defineProperty(window, "matchMedia", {

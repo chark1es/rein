@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -42,6 +43,8 @@ vi.mock("../attachments/upload", () => {
 });
 
 import { type DictationCallbacks, microphoneFailure, startDictation } from "./session";
+
+await ensureNamespaces(["composer"]);
 
 class FakeTrack {
   stopped = false;

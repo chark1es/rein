@@ -304,6 +304,49 @@ export function RestartSettings() {
   );
 }
 
+/**
+ * Settings → Threads → Suggestions (ADR-143): the computer's **Suggest next
+ * prompt**. The daemon asks the harness for the suggestion, so the switch is
+ * per computer; a daemon that predates it sends no value and the group says to
+ * update rein there.
+ */
+export function SuggestionSettings() {
+  const { t } = useTranslation("settings");
+  const supported = useApp((state) => threadLifecycleSupported(state));
+  const { settings, saving } = useLifecycleSettings();
+  // The auto-settle group above loads the settings both groups share and
+  // shows their loading and error states.
+  if (!supported || !settings) return null;
+  if (settings.suggest_next_prompt === undefined) {
+    return (
+      <div className="q-group">
+        <h2>{t("threads.suggestions.title")}</h2>
+        <p className="q-field-note">{t("threads.suggestions.updateDaemon")}</p>
+      </div>
+    );
+  }
+  const enabled = settings.suggest_next_prompt;
+  return (
+    <div className="q-group">
+      <h2>{t("threads.suggestions.title")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("threads.suggestions.suggest")}</div>
+          <div className="s">{t("threads.suggestions.suggestHint")}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            checked={enabled}
+            aria-label={t("threads.suggestions.suggest")}
+            disabled={saving}
+            onCheckedChange={() => void saveLifecycleSettings({ suggest_next_prompt: !enabled })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Settings → Threads → Sidebar: this device's choices, as T3 keeps them per device. */
 export function SidebarThreadSettings() {
   const { t } = useTranslation("settings");

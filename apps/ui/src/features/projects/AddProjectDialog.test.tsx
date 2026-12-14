@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectClone } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -185,6 +186,8 @@ import {
   pendingAdd,
 } from "@/features/newThread/continueAfterAdd";
 import { AddProjectDialog, joinPath, useFolderBrowser } from "./AddProjectDialog";
+
+await ensureNamespaces(["dialogs"]);
 
 afterEach(() => {
   cleanup();

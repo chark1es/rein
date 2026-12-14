@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, Project, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 type Slice = {
   hosts: Record<string, HostSummary>;
@@ -113,6 +114,8 @@ vi.mock("@/features/projects/store", async (importOriginal) => {
 
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { ProjectChooser } from "./ProjectChooser";
+
+await ensureNamespaces(["commands", "dialogs"]);
 
 function host(hostId: string, name: string): HostSummary {
   return {

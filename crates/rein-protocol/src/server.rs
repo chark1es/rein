@@ -1571,6 +1571,11 @@ pub enum ProtoErrorCode {
 /// client without a protocol break (ADR-003).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ThreadUpserted` is the most common event, so boxing it would add an allocation \
+              to nearly every event; its rarely-set parts are already boxed"
+)]
 pub enum Event {
     /// The thread projection changed; upsert the row.
     ThreadUpserted(ThreadSummary),

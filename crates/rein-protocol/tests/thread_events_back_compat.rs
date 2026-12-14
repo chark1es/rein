@@ -152,12 +152,16 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
             // The same for the Thread groups switch (ADR-145): a save from a
             // client that predates it never turns it off.
             thread_groups: None,
+            suggest_next_prompt: None,
             ..Default::default()
         }
     );
     assert_eq!(empty.auto_settle_after_days, Some(7));
     assert!(empty.settle_on_merge);
     assert!(!empty.keep_pull_requests);
+    // A save from before suggested prompts (ADR-143) leaves the switch out;
+    // never stored still reads as on.
+    assert!(empty.suggests_next_prompt());
 
     let never: rein_protocol::ThreadLifecycleSettings =
         serde_json::from_value(serde_json::json!({ "auto_settle_after_days": null })).unwrap();

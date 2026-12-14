@@ -304,7 +304,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "settings", "thread", "sidebar"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "thread", "sidebar"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -1453,7 +1453,7 @@ export function NewThreadView() {
         ]),
       ];
       const disabledHint = !agent.installed
-        ? t("settings:harnesses.acp.notInstalledOption", { name: agent.name })
+        ? t("composer:picker.notInstalled", { name: agent.name })
         : agentCannotChat(agent)
           ? t("newThread.agentFixedNoChat")
           : undefined;

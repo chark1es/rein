@@ -2,10 +2,12 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-
 import type { FsDiff } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { FileDiff } from "./FileDiff";
+
+await ensureNamespaces(["ide"]);
 
 function diff(before: string | null, after: string | null): FsDiff {
   return {

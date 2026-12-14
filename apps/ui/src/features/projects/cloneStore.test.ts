@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectClone } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -85,6 +86,8 @@ import {
   saveManagedRoot,
   startClone,
 } from "./cloneStore";
+
+await ensureNamespaces(["dialogs"]);
 
 function clone(patch: Partial<ProjectClone> = {}): ProjectClone {
   return {

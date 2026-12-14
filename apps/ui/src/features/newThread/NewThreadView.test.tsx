@@ -2,7 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state: {
@@ -245,6 +247,9 @@ import { installPopupStubs } from "@/test/popups";
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.newThreadView);
 
 function host(hostId: string, name: string): HostSummary {
   return {

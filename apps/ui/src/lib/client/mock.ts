@@ -1041,7 +1041,11 @@ function buildThreads(scenario: string): Map<string, MockThread> {
             : {}),
         }
       : thread;
-    map.set(thread.thread_id, { summary, events: historyFor(summary), wire: [] });
+    map.set(thread.thread_id, {
+      summary: withMockSuggestion(summary),
+      events: historyFor(summary),
+      wire: [],
+    });
   }
   return map;
 }
@@ -1093,6 +1097,28 @@ const MOCK_GROUPS: Record<string, ReturnType<typeof mockMember>> = {
 const MOCK_GROUP_PINS = new Set(["thr_h"]);
 
 const DEMO_THREAD_IDS = new Set(["thr_a", "thr_h", "thr_j", "thr_l", "thr_p"]);
+
+/**
+ * What the demo's harnesses predict next after a finished turn (ADR-143):
+ * the follow-ups a person would plausibly type, one per finished thread.
+ */
+const MOCK_SUGGESTIONS: Record<string, string> = {
+  thr_h: "Run the terminal tests on Windows too",
+  thr_j:
+    "Add a test that replays an old DPoP proof after the nonce rotates, and check that both the desktop and the phone refuse it",
+};
+const MOCK_FOLLOW_UPS = [
+  "Run the full test suite",
+  "Commit this and open a pull request",
+  "Add a test for the edge case you mentioned",
+];
+
+/** A finished Claude Code or Codex thread's suggested next prompt, as a daemon would offer it. */
+function withMockSuggestion(thread: ThreadSummary): ThreadSummary {
+  const text = MOCK_SUGGESTIONS[thread.thread_id];
+  if (!text || thread.agent_state !== "done") return thread;
+  return { ...thread, suggested_prompt: { text, turn_id: `turn_${thread.thread_id}_last` } };
+}
 const DEMO_PROJECT: Project = {
   id: "prj_demo",
   host: "atlas",
@@ -2336,6 +2362,7 @@ class MockDaemon {
     auto_settle_after_days: 7,
     settle_on_merge: true,
     keep_pull_requests: false,
+    suggest_next_prompt: true,
     snooze_presets: [
       { kind: "after", minutes: 60 },
       { kind: "after", minutes: 180 },
@@ -2967,6 +2994,11 @@ class MockDaemon {
           return;
         }
         const turnId = uid("turn");
+        // Whatever the person sends answers the suggestion (ADR-143).
+        if (entry.summary.suggested_prompt) {
+          const { suggested_prompt: _answered, ...rest } = entry.summary;
+          entry.summary = rest;
+        }
         if (workingAgentState(entry.summary.agent_state)) {
           // A turn is running: the message waits in the durable queue.
           const message: QueuedMessage = {
@@ -3087,8 +3119,20 @@ class MockDaemon {
           snooze_presets:
             body.settings.snooze_presets ?? this.lifecycleSettings.snooze_presets ?? [],
           thread_groups: body.settings.thread_groups ?? groupsBefore,
+          // A save that leaves it out (an older client) keeps the stored value.
+          suggest_next_prompt:
+            body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
         };
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
+        // Turning suggestions off takes every offered one down (ADR-143).
+        if (!this.lifecycleSettings.suggest_next_prompt) {
+          for (const [threadId, entry] of this.threads) {
+            if (!entry.summary.suggested_prompt) continue;
+            const { suggested_prompt: _off, ...rest } = entry.summary;
+            entry.summary = rest;
+            this.emit(threadId, { type: "thread_upserted", ...entry.summary });
+          }
+        }
         if (this.lifecycleSettings.thread_groups !== groupsBefore) {
           this.handlers.onMessage(
             wire({
@@ -6330,6 +6374,16 @@ class MockDaemon {
               usage: addUsage(finished.usage, usage(8_400, 1_900, 24_000, 14_000)),
               context_tokens: contextAt(reply.length),
               context_fill_percent: mockContextFill(contextAt(reply.length), contextWindow),
+              // Claude Code and Codex predict the next message (ADR-143).
+              ...(this.lifecycleSettings.suggest_next_prompt !== false &&
+              (finished.harness === "claude_code" || finished.harness === "codex")
+                ? {
+                    suggested_prompt: {
+                      text: MOCK_FOLLOW_UPS[prompt.length % MOCK_FOLLOW_UPS.length] ?? "",
+                      turn_id: turnId,
+                    },
+                  }
+                : {}),
             };
             this.emit(threadId, { type: "thread_upserted", ...thread.summary });
             this.promoteMockQueue(threadId);

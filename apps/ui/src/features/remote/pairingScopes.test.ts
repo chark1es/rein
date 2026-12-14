@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
-
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { scopeSub, scopesLabel } from "./pairingScopeLabels";
 import {
   formatShortCode,
   isCompleteShortCode,
   maskShortCode,
   orderedScopes,
-  scopeSub,
-  scopesLabel,
   toggleScope,
 } from "./pairingScopes";
+
+await ensureNamespaces(["settings"]);
 
 describe("pairing scopes", () => {
   it("always holds view and keeps a stable order", () => {

@@ -268,6 +268,17 @@ pub struct ThreadLifecycleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_groups: Option<bool>,
+    /// Suggest next prompt (ADR-143, T3 Code's setting of the same name):
+    /// after a Claude Code or Codex turn completes, the harness predicts the
+    /// person's next message and the empty composer offers it. On by default.
+    /// The daemon always answers with it; an older daemon omits it, and a
+    /// client then hides the switch. A save that leaves it out (a client
+    /// from before it) keeps the stored value, like `snooze_presets`, so it
+    /// never turns suggestions back on after someone turned them off; a
+    /// settings file from before it reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggest_next_prompt: Option<bool>,
 }
 
 impl Default for ThreadLifecycleSettings {
@@ -279,6 +290,7 @@ impl Default for ThreadLifecycleSettings {
             snooze_presets: Some(default_snooze_presets()),
             continue_after_restart: true,
             thread_groups: Some(false),
+            suggest_next_prompt: Some(true),
         }
     }
 }
@@ -319,6 +331,11 @@ impl ThreadLifecycleSettings {
         self.snooze_presets
             .clone()
             .unwrap_or_else(default_snooze_presets)
+    }
+
+    /// Whether **Suggest next prompt** is on; never stored means on.
+    pub fn suggests_next_prompt(&self) -> bool {
+        self.suggest_next_prompt.unwrap_or(true)
     }
 }
 
@@ -1029,6 +1046,19 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<ThreadGroupRef>")]
     pub group: Option<Box<ThreadGroupRef>>,
+    /// The harness's prediction of the person's next message (ADR-143).
+    ///
+    /// Set after a Claude Code or Codex turn completes while the machine's
+    /// **Suggest next prompt** is on; cleared when the next turn starts (a
+    /// send, a queued message, a turn the harness starts itself), on a rewind
+    /// and on a harness switch. Daemon memory: a restart drops it. An older
+    /// daemon never sends it.
+    ///
+    /// Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+    /// event) stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<SuggestedPrompt>")]
+    pub suggested_prompt: Option<Box<SuggestedPrompt>>,
 }
 
 /// Longest thread group id, in bytes (ADR-145).
@@ -1129,6 +1159,16 @@ impl ThreadGroupRef {
             named_at: self.named_at,
         }
     }
+}
+
+/// A predicted next message the empty composer offers (ADR-143).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SuggestedPrompt {
+    /// The predicted message, as the person would type it.
+    pub text: String,
+    /// The completed turn it was predicted after. A client keys a dismissal
+    /// by it, so dismissing one suggestion never hides the next.
+    pub turn_id: crate::ids::TurnId,
 }
 
 /// A thread row's linked pull request and its last read state (ADR-112).
@@ -1707,6 +1747,7 @@ mod tests {
             restart_interrupted: None,
             continue_after_restart: true,
             group: None,
+            suggested_prompt: None,
         }
     }
 

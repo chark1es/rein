@@ -2,10 +2,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
-import { rebind, resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { rebind } from "@/lib/keybindingLabels";
+import { resetAllBindings, resetBinding } from "@/lib/keybindings";
 import { getState, store } from "@/lib/store/appStore";
 import { ShortcutsDialog } from "./ShortcutsDialog";
+
+await ensureNamespaces(["commands", "settings"]);
 
 function renderDialog() {
   store.setState({ ...getState(), ui: { ...getState().ui, shortcutsOpen: true } });

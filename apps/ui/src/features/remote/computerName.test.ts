@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
 import type { ConnectDevice, MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { AppState } from "@/lib/store/appStore";
 import {
   COMPUTER_NAME_MAX,
@@ -18,6 +18,8 @@ import {
   renameRoute,
 } from "./computerName";
 import { applyComputerName, refresh, refreshMachines, remoteStore } from "./remoteStore";
+
+await ensureNamespaces(["settings"]);
 
 const initial = remoteStore.getState();
 

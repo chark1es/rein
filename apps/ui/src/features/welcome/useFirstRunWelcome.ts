@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-import { attachedToLocalDaemon } from "@/features/remote/computerSignIn";
+import { attachedToLocalDaemon } from "@/features/remote/localDaemon";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { markWelcomeSeen, shouldOpenWelcome, WELCOME_ROUTE, welcomeSeen } from "./welcome";
 

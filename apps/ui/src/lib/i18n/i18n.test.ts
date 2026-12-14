@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   activeLocale,
+  englishResources,
+  ensureNamespaces,
   formatAge,
   formatClock,
   formatClockUnit,
@@ -14,6 +16,7 @@ import {
   localePreference,
   matchLocale,
   prepareI18n,
+  STARTUP_NAMESPACES,
   setLocalePreference,
   systemLocale,
 } from "./index";
@@ -62,16 +65,68 @@ describe("matching a language tag", () => {
   });
 });
 
+describe("lazy namespaces", () => {
+  it("bundles only the four startup English namespaces eagerly", () => {
+    expect(Object.keys(englishResources).sort()).toEqual([...STARTUP_NAMESPACES].sort());
+  });
+
+  it("translates boot-path device names and remote/pairing errors in all four locales with only startup namespaces", async () => {
+    const { browserDeviceName } = await import("@/features/remote/deviceName");
+    const { remoteErrorText } = await import("@/features/remote/remoteError");
+    const ua =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
+
+    expect(i18n.hasResourceBundle("en", "settings")).toBe(false);
+    expect(i18n.hasResourceBundle("en", "pairing")).toBe(false);
+
+    for (const locale of ["en", "es", "ja", "zh-CN"] as const) {
+      await setLocalePreference(locale);
+      const device = browserDeviceName(ua);
+      expect(device, locale).toContain("Chrome");
+      expect(device, locale).toContain("Windows");
+      expect(device, locale).not.toContain("autoName");
+
+      const linkErr = remoteErrorText({ kind: "otherConnect", params: { url: "https://r.test" } });
+      expect(linkErr, locale).toContain("https://r.test");
+      expect(linkErr, locale).not.toContain("otherConnect");
+
+      const signInErr = remoteErrorText({ kind: "signInExpired" });
+      expect(signInErr, locale).not.toContain("signInExpired");
+      expect(signInErr, locale).not.toContain("connect.errors");
+
+      const navLabel = i18n.t("sidebar:settingsNav.sections.hosts");
+      expect(navLabel, locale).not.toContain("settingsNav");
+    }
+
+    // None of the boot-path lookups should have pulled in settings or pairing.
+    expect(i18n.hasResourceBundle("en", "settings")).toBe(false);
+    expect(i18n.hasResourceBundle("en", "pairing")).toBe(false);
+  });
+
+  it("loads a lazy namespace from a cold catalogue and reloads it on language switch", async () => {
+    // Without global test preloading, non-startup namespaces start unloaded.
+    expect(i18n.hasResourceBundle("en", "usage")).toBe(false);
+    expect(i18n.hasResourceBundle("ja", "usage")).toBe(false);
+
+    await ensureNamespaces(["usage", "pullRequests"]);
+    expect(i18n.t("usage:title")).toBe("Usage");
+
+    await setLocalePreference("ja");
+    expect(i18n.t("usage:title")).toBe("使用量");
+    expect(i18n.t("usage:title", { lng: "en" })).toBe("Usage");
+  });
+});
+
 describe("switching the language", () => {
   it("applies at once, sets <html lang> and remembers the choice", async () => {
     await setLocalePreference("ja");
     expect(activeLocale()).toBe("ja");
-    expect(i18n.t("settings:page.label")).toBe("設定");
+    expect(i18n.t("sidebar:footer.settings")).toBe("設定");
     expect(document.documentElement.lang).toBe("ja");
     expect(window.localStorage.getItem("rein.locale")).toBe("ja");
 
     await setLocalePreference("zh-CN");
-    expect(i18n.t("settings:page.label")).toBe("设置");
+    expect(i18n.t("sidebar:footer.settings")).toBe("设置");
     expect(document.documentElement.lang).toBe("zh-CN");
   });
 
@@ -120,7 +175,11 @@ describe("missing translations", () => {
 });
 
 describe("plurals and formatting", () => {
-  it("uses each language's plural rules", () => {
+  it("uses each language's plural rules", async () => {
+    await ensureNamespaces(["settings"]);
+    await setLocalePreference("es");
+    await setLocalePreference("ja");
+    await setLocalePreference("en");
     expect(i18n.t("settings:resume.observed", { count: 1 })).toBe("1 limit observed");
     expect(i18n.t("settings:resume.observed", { count: 3 })).toBe("3 limits observed");
     expect(i18n.t("settings:resume.observed", { count: 1, lng: "es" })).toBe("1 límite observado");
@@ -209,7 +268,9 @@ describe("plurals and formatting", () => {
     expect(formatClockUnit(450, "millisecond")).toBe("450毫秒");
   });
 
-  it("says how many threads need you in each language's plural", () => {
+  it("says how many threads need you in each language's plural", async () => {
+    await setLocalePreference("es");
+    await setLocalePreference("en");
     expect(i18n.t("sidebar:showNeedsYou", { count: 1 })).toBe("Show sidebar. 1 thread needs you");
     expect(i18n.t("sidebar:showNeedsYou", { count: 3 })).toBe("Show sidebar. 3 threads need you");
     expect(i18n.t("sidebar:showNeedsYou", { count: 1, lng: "es" })).toBe(

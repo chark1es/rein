@@ -163,7 +163,9 @@
       "moveMenu": "在 @ 或 / 菜单中移动",
       "insert": "插入高亮的项",
       "closeMenu": "关闭 @ 或 / 菜单",
-      "closeDialog": "关闭弹窗或返回"
+      "closeDialog": "关闭弹窗或返回",
+      "acceptSuggestion": "使用建议的提示词",
+      "dismissSuggestion": "忽略建议的提示词"
     }
   }
 }

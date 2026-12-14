@@ -69,14 +69,12 @@ import { computerOfRow, entryHolds, entryLastSeen, groupDevices } from "./device
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
+import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
 import {
   DEFAULT_PAIR_SCOPES,
   formatShortCode,
   orderedScopes,
   SCOPE_OPTIONS,
-  scopeLabel,
-  scopeSub,
-  scopesLabel,
   toggleScope,
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
@@ -456,7 +454,7 @@ export function MachineRows({
  * opens it with the pairing code showing.
  */
 export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolean }) {
-  const { t } = useTranslation(["settings", "common", "sidebar"]);
+  const { t } = useTranslation(["settings", "common", "sidebar", "shell"]);
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection);
   const phase = useRemote((state) => state.phase);
@@ -558,7 +556,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
                   ? t("hosts.connectedTo", { machine: active.machineName })
                   : connection.status === "connecting"
                     ? t("hosts.connectingTo", { machine: active.machineName })
-                    : t("hosts.cantReach", { target: active.machineName })}
+                    : t("shell:remoteErrors.cantReach", { target: active.machineName })}
               </div>
               <div className="s">
                 {connection.status === "online"

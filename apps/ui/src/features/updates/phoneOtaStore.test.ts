@@ -76,6 +76,28 @@ describe("phone interface updates", () => {
     expect(bridge.markHealthy).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for the core thread chunk to resolve before confirming OTA probation", async () => {
+    const bridge = fakeBridge(() => otaStatus());
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const boot = startPhoneOta(bridge, () => readyPromise);
+    await flush();
+    expect(bridge.markHealthy).not.toHaveBeenCalled();
+
+    resolveReady();
+    await boot;
+    expect(bridge.markHealthy).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the OTA bundle on probation when the core thread chunk fails to load", async () => {
+    const bridge = fakeBridge(() => otaStatus());
+    await startPhoneOta(bridge, () => Promise.reject(new Error("chunk evaluation failed")));
+    expect(bridge.markHealthy).not.toHaveBeenCalled();
+    expect(bridge.status).toHaveBeenCalledTimes(1);
+  });
+
   it("announces each staged update once, also across reloads", async () => {
     let current = otaStatus({ pending: staged("1800000000-abcdef123456") });
     const bridge = fakeBridge(() => current);

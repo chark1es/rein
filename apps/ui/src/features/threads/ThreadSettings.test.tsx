@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadLifecycleSettings } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   request: vi.fn(),
@@ -39,7 +39,10 @@ import {
   GroupByProjectSetting,
   RestartSettings,
   SidebarThreadSettings,
+  SuggestionSettings,
 } from "./ThreadSettings";
+
+await ensureNamespaces(["settings"]);
 
 let stored: ThreadLifecycleSettings;
 
@@ -244,6 +247,40 @@ describe("per-device thread settings", () => {
     expect(clampAutoSettleDays(91)).toBeNull();
     expect(clampAutoSettleDays(2.4)).toBe(2);
     expect(clampAutoSettleDays(Number.NaN)).toBeNull();
+  });
+});
+
+describe("Settings → Threads → Suggestions", () => {
+  it("asks for a newer daemon when the connected one has no suggestions", async () => {
+    render(
+      <>
+        <AutoSettleSettings />
+        <SuggestionSettings />
+      </>,
+    );
+    expect(
+      await screen.findByText("Update rein on this computer to get suggested prompts."),
+    ).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "Suggest next prompt" })).toBeNull();
+  });
+
+  it("shows the computer's switch and saves turning it off", async () => {
+    stored = { ...stored, suggest_next_prompt: true };
+    render(
+      <>
+        <AutoSettleSettings />
+        <SuggestionSettings />
+      </>,
+    );
+    const toggle = await screen.findByRole("switch", { name: "Suggest next prompt" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    // The note says which harness versions suggest.
+    expect(screen.getByText(/Claude Code 2\.1\.341 or Codex 0\.165/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await waitFor(() => expect(sent().at(-1)?.suggest_next_prompt).toBe(false));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
 });
 

@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
+
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-
 import { closeThreadFind, openThreadFind, revealToolForFind } from "@/features/threadFind/store";
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
 import { TurnBlock } from "./TurnBlock";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const summary = {
   thread_id: "thread_find",

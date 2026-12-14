@@ -2,10 +2,13 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import "@/lib/i18n";
 import { DeleteAccountButton } from "./DeleteAccount";
 import type { AccountDeletion } from "./remoteStore";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(cleanup);
 
