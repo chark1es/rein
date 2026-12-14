@@ -30,6 +30,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP
+  servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
+  `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background
+  watchers and non-startup translation namespaces now load on demand with skeletons and idle
+  preloading, cutting the startup bundle from 896.4 KB to 445.5 KB gzip (−50.3%). `bundle:check`
+  now also refuses heavy lazy-only modules in startup chunks ([docs/performance.md](docs/performance.md)).
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
   and "or start without a project" sits under it. When the sentence does not fit, it stacks. The

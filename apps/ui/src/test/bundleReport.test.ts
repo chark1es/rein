@@ -77,4 +77,23 @@ describe("bundle-report", () => {
     expect(result.status).toBe(1);
     expect(result.err).toContain("no module script");
   });
+
+  it("fails when a forbidden heavy module leaks into a startup chunk", () => {
+    const dist = build("/");
+    writeFileSync(join(dist, "assets", "vendor-def.js"), 'export const x = "cm-content";\n');
+    const result = report(dist);
+    expect(result.status).toBe(1);
+    expect(result.err).toContain("codemirror");
+    expect(result.err).toContain("assets/vendor-def.js");
+  });
+
+  it("allows forbidden markers inside lazily loaded chunks outside index.html", () => {
+    const dist = build("/");
+    writeFileSync(
+      join(dist, "assets", "lazy-ide.js"),
+      'export const x = "cm-content xterm-viewport gfmTable CLIProxyAPI";\n',
+    );
+    const result = report(dist);
+    expect(result.status).toBe(0);
+  });
 });

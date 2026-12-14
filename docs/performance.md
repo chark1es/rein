@@ -24,7 +24,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget and `forbiddenInStartup` guard in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, a forbidden heavy module leaks into a startup chunk, or the report could not find the files it names. |
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
@@ -56,12 +56,30 @@ otherwise load it lazily (see below).
   that close every block; finished blocks render once. Code in the block still being written is
   highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row
   scrolled back into view is coloured at once.
-- **Large screens load on first use.** The editor (CodeMirror), the terminal (xterm), the Usage page
-  and the diff grammars are split out of the startup bundle (`components/shell/lazyPanes.tsx`,
-  `features/ide/highlightGrammar.ts`). While one loads it shows a skeleton of its shape. If its
-  code does not arrive (offline, or a deploy renamed it while the window was open), the page
-  reloads once (`lib/platform/staleChunks.ts`); after that the screen says it did not load and
-  offers Retry, and the rest of the app keeps working.
+- **Large screens, dialogs and non-startup translations load on first use.** Everything not needed
+  to paint the app shell and thread list is split out of the startup bundle
+  (`components/shell/lazyPanes.tsx`, `components/shell/lazyDialogs.tsx`,
+  `features/attachments/LazyMedia.tsx`, `components/thread/ForgeMarkdown.tsx`, `bootWatchers.ts`,
+  `features/ide/highlightGrammar.ts`):
+  - Pages and panels: IDE (CodeMirror), Terminal (xterm), Usage, Settings, Pull requests, Issues,
+    MCP servers, Skills, Memory, Pairing / Add computer / Approve computer, Welcome, Right panel
+    (Changes, Files tree, Preview, Subagents, Side chat) and `ForgeMarkdown` (`rehype-raw` /
+    `parse5`).
+  - Conversation and draft views: `ThreadPane` and `NewThreadView` load with skeletons matching
+    their own loading state and preload automatically once the shell is idle (or when `InboxStart`
+    mounts), so navigating never flashes blank.
+  - Dialogs, sheets and media overlays: Command palette, New thread chooser, Shortcuts, Add
+    project, Custom snooze, Arrange threads, Link PR, Guest share, Rewind, Rename thread /
+    computer, Git actions, Phone sheets, `ImageViewer`, `ImageAnnotator` and the BLAKE3 upload
+    hasher (`@noble/hashes`).
+  - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `thread`)
+    ship in the startup bundle; all other namespaces load in parallel with the lazy pane or dialog
+    that uses them (`ensureNamespaces` in `lib/i18n/index.ts`), and non-English locales fetch only
+    the active namespaces.
+  - While a screen loads it shows a skeleton of its shape. If its code does not arrive (offline, or
+    a deploy renamed it while the window was open), the page reloads once
+    (`lib/platform/staleChunks.ts`); after that the screen says it did not load and offers Retry,
+    and the rest of the app keeps working.
 - **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow
   live events (`OPEN_LOGS_MAX`); threads read ahead on hover are capped separately at 6
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
@@ -89,10 +107,36 @@ otherwise load it lazily (see below).
   when they change; and summaries a newer one replaced are compacted (ADR-124). The tick checks a
   settled, idle thread every 4 seconds instead of four times a second.
 
+## Keeping the startup bundle small
+
+Follow these rules whenever you add a screen, dialog, viewer, library or translation namespace so
+first paint stays fast across desktop, phone and `/app/`:
+
+1. **Every new page or secondary panel goes through `lazyPanes.tsx`.** Export a wrapper backed by
+   `lazyPane(loader, namespaces)` with a skeleton matching its shape (never a blank fallback) and
+   a `PaneLoadBoundary`.
+2. **Every dialog, sheet or modal overlay goes through `lazyDialogs.tsx` (or a feature-local lazy
+   wrapper).** Subscribe to the open flag in the tiny wrapper and return `null` while closed so
+   the dialog's code and `@ui-sdk` primitives stay out of startup.
+3. **Keep tiny helpers out of heavy modules.** Never import a 10-line helper from a large page or
+   feature file (for example, `gitBadge` from `useIdeSession.ts`, `openMemory` from `MemoryPage.tsx`,
+   or `previewPathFromLink` from `htmlPreview.ts`): static imports pull the whole file and its
+   dependencies back into startup. Put shared routes and predicates in small leaf modules.
+4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
+   `apps/ui/scripts/bundle-budget.json` lists `forbiddenInStartup` markers checked on every
+   `bun run --cwd apps/ui bundle:check` run (CodeMirror, xterm, Shiki, `parse5`, `react-markdown`,
+   `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator`,
+   non-startup locale JSONs and `lib/client/mock.ts`).
+5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
+   Declare any other namespace on the `lazyPane(..., [...namespaces])` call that uses it so the
+   JSON chunk downloads in parallel with the component chunk.
+6. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
+   after `startConnection()` belong in `apps/ui/src/bootWatchers.ts`, not statically in `App.tsx`.
+
 ## Measured on this change
 
-Numbers from ADR-114, on a desktop (Node 24, jsdom for the UI). The phone's WebView is slower in
-absolute terms; the ratios hold.
+Numbers from ADR-114, on a desktop (Node 24, jsdom for the UI), plus the startup bundle diet. The
+phone's WebView is slower in absolute terms; the ratios hold.
 
 | | Before | After |
 | --- | --- | --- |
@@ -101,7 +145,8 @@ absolute terms; the ratios hold.
 | Sidebar redraws while 20 tokens stream | 20 | 0 |
 | Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
-| Startup bundle (gzip) | 1,100.6 KB | 843.7 KB |
+| Startup bundle (gzip, ADR-114) | 1,100.6 KB | 843.7 KB |
+| Startup bundle (gzip, startup bundle diet) | 896.4 KB | 445.5 KB |
 
 Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
 each; the status repository has an `origin`):

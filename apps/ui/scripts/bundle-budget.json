@@ -1,4 +1,81 @@
 {
-  "$comment": "What index.html loads before the app draws, gzip. 843.7 KB when set (ADR-114); raise only with a reason in the same change.",
-  "startupGzipBytes": 921600
+  "$comment": "What index.html loads before the app draws, gzip. Budget stays at 900 KB (ADR-114); startup sits at ~445 KB gzip after lazy-loading secondary screens, dialogs, thread/draft views, forge HTML sanitization and non-startup locale namespaces. forbiddenInStartup keeps heavy modules from sneaking back into startup chunks.",
+  "startupGzipBytes": 921600,
+  "forbiddenInStartup": [
+    {
+      "id": "codemirror",
+      "pattern": "cm-content",
+      "reason": "CodeMirror belongs in the lazy IDE / diff chunks"
+    },
+    {
+      "id": "xterm",
+      "pattern": "xterm-viewport",
+      "reason": "xterm belongs in the lazy TerminalPanel chunk"
+    },
+    {
+      "id": "shiki",
+      "pattern": "shiki-themes",
+      "reason": "Shiki syntax highlighting loads on demand when a code block settles"
+    },
+    {
+      "id": "parse5",
+      "pattern": "frameset",
+      "reason": "rehype-raw/parse5 belongs in ForgeMarkdown for Pull requests and Issues"
+    },
+    {
+      "id": "react-markdown",
+      "pattern": "gfmTable",
+      "reason": "Markdown rendering belongs in the lazy ThreadPane / ForgeMarkdown chunks"
+    },
+    {
+      "id": "qrcode-generator",
+      "pattern": "Alphanumeric",
+      "reason": "QR code generation belongs in the lazy pairing / Settings chunks"
+    },
+    {
+      "id": "@tanstack/react-virtual",
+      "pattern": "scrollMargin",
+      "reason": "Stream virtualization belongs in the lazy ThreadPane / IdePane chunks"
+    },
+    {
+      "id": "@ui-sdk/core/tree",
+      "pattern": "aria-level",
+      "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
+    },
+    {
+      "id": "ImageAnnotator",
+      "pattern": "ImageAnnotator",
+      "reason": "Image annotation canvas belongs in its own lazy chunk"
+    },
+    {
+      "id": "i18n:en/settings",
+      "pattern": "CLIProxyAPI",
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "i18n:en/dialogs",
+      "pattern": "Clone repository",
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "i18n:en/pullRequests",
+      "pattern": "Re-run failed",
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "i18n:en/usage",
+      "pattern": "auto-resume",
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "i18n:en/memory",
+      "pattern": "Cross-harness memory",
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "lib/client/mock",
+      "pattern": "Fix flaky auth test",
+      "reason": "Demo/mock daemon fixtures must stay in their dynamic chunk"
+    }
+  ]
 }

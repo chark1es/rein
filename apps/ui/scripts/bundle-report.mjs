@@ -103,7 +103,13 @@ for (const url of urls) {
     continue;
   }
   const bytes = readFileSync(asset.file);
-  rows.push({ url, path: asset.relative, raw: bytes.length, gzip: gzipSync(bytes).length });
+  rows.push({
+    url,
+    path: asset.relative,
+    raw: bytes.length,
+    gzip: gzipSync(bytes).length,
+    text: asset.relative.endsWith(".js") ? bytes.toString("utf8") : "",
+  });
 }
 if (errors.length > 0) {
   fail(`Could not measure the startup bundle:\n  ${errors.join("\n  ")}`);
@@ -128,6 +134,23 @@ if (total.gzip > limit) {
   fail(
     `Startup bundle is ${kb(total.gzip)} gzip, over its budget of ${kb(limit)}. ` +
       "Load the new code lazily, or raise scripts/bundle-budget.json in the same change and say why.",
+  );
+}
+
+const forbidden = Array.isArray(budget.forbiddenInStartup) ? budget.forbiddenInStartup : [];
+const leaks = [];
+for (const rule of forbidden) {
+  for (const row of rows) {
+    if (row.text && row.text.includes(rule.pattern)) {
+      leaks.push(`${rule.id} found in ${row.path} (${rule.reason})`);
+    }
+  }
+}
+if (leaks.length > 0) {
+  fail(
+    "Heavy or lazy-only modules leaked into the startup bundle:\n" +
+      `  ${leaks.join("\n  ")}\n` +
+      "Move the import behind a lazy boundary in lazyPanes.tsx or lazyDialogs.tsx (docs/performance.md).",
   );
 }
 console.log(`Within the startup budget of ${kb(limit)} gzip.`);
