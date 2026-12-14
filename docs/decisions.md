@@ -10874,6 +10874,134 @@ so, and joins again if it moves back. The phone can start a thread in a group.
 - The sync reads every connected computer's list on each change, which is the merged list the
   sidebar already builds.
 
+## ADR-147: rein.json project actions run only content this computer approved
+
+**Status:** Accepted (2026-12-13).
+
+**Problem.** T3 Code lets a repository check in `t3.json`: named actions (setup, dev, test,
+cleanup), worktree defaults and an icon, with actions run from a menu, when a worktree is created
+and when a thread settles. rein had nothing like it: every person retyped the same commands in a
+terminal, and a new worktree started without its dependencies. A checked-in command file is also
+someone else's code, and in rein an agent can edit the repository, so whatever runs on its own must
+be what the person agreed to, not what the branch says now.
+
+### Decision
+
+**The file.** `rein.json` at the folder's root (the project, or a thread's worktree): `icon`,
+`worktree { baseBranch, submodules, setup }` and up to 50 `scripts`
+(`name, command, icon, runOnWorktreeCreate, runOnSettle, stopOnSettle, previewUrl`). The schema is
+`docs/rein.schema.json`. The daemon parses it leniently (`project_config::parse`): unknown fields,
+wrong types, broken and duplicate actions are skipped with a warning naming the JSON path; only a
+non-object or a file over 256 KB is refused whole. It is read through the same inside-the-folder
+resolution as the IDE (`fs::paths::resolve_inside`), so a `rein.json` or icon that links outside the
+folder is not read. The icon is inlined as a `data:` URL only when it is an image (SVG by name and
+`<svg`, other formats by their bytes) of at most 64 KB.
+
+**Approval is by content, per project, per computer.** `<data_dir>/project-config.json` keeps the
+last four approved SHA-256s per project key (newest first; a first-version `trusted_hash` is read
+into the list). More than one, so the main checkout and a worktree on a branch whose file differs
+do not undo each other's approval; withdrawing forgets them all. The key is the folder's place in its repository's main checkout,
+so every worktree of a repository shares its project's approval and overrides. `rein.json` itself
+is read from disk on every use, never cached, so any change is seen at once:
+
+- `SetProjectConfigTrust` carries the hash the client showed; the daemon reads the file again and
+  refuses (`conflict`) when the content is no longer that, so an approval can only name what the
+  person saw. `None` withdraws it. It needs the admin scope.
+- `RunProjectAction` carries the hash the client showed and runs only when that is the file's
+  current content **and** the approved one (`conflict` / `forbidden` otherwise). It needs the
+  terminal scope, like opening a terminal.
+- Automatic runs need the file's current content to be the approved one. A worktree branch whose
+  agent edited `rein.json` therefore runs nothing until the person reviews it again. A refused
+  automatic run is recorded as skipped (`untrusted`) so the client can say what did not happen.
+- **One gate, right before every spawn** (`ProjectActions::launch_approved`): a manual run, each
+  setup command and each settle command reads the folder again, and starts only when the project
+  is the same and the content is still the one the run or batch was approved as, and that content
+  is still approved. A file edited or an approval withdrawn while an earlier command runs, or while
+  a settle waits for the daemon-wide queue, stops every later command. The command passed to the
+  shell is the one just read, so nothing between the check and the spawn reads the file.
+- A command or action name with invisible or reordering characters (C0/C1 controls other than
+  tab and line breaks, U+2028/2029, Unicode Cf: bidi overrides and isolates, zero-width
+  characters, the BOM, tag characters) is skipped with a warning: the review shows exactly what
+  runs.
+
+Manual runs need approval too (T3 asks the person to import a file's scripts before they run), so
+one rule covers every path and there is no "it was only a click" exception for a command the menu
+showed in a truncated line.
+
+**Requests are scoped to folders the daemon already serves.** Every project-config request names a
+folder, which must pass `FsService::workspace`: a registered project or a thread's workspace. A
+paired device cannot point the daemon at an arbitrary folder to read a file or run commands from it.
+A manual run for a thread must be in that thread's workspace.
+
+**Runs are terminals.** `ProjectActions` opens a daemon terminal with the host's default shell
+running the command once (`-l -c` for POSIX shells so the person's profile sets `PATH`; PowerShell
+`-Command` on Windows; `launch`). `cmd.exe` cannot take the command as an argument: the PTY builds
+the Windows command line with MSVCRT quoting (`\"`), which `cmd.exe` does not read, so
+`node "a b.js"` would break. The command travels in the `REIN_ACTION` variable and the arguments are
+`/d /v:off /s /c %REIN_ACTION%`, which contain no space or quote and so are never re-quoted;
+`cmd.exe` expands the variable once and parses the text exactly as typed. A `%NAME%` inside the
+command is not expanded a second time (documented). Output is therefore viewable
+from every client through the existing terminal protocol (ADR-007); the client attaches to the
+run's terminal instead of opening one. Sessions gained an exit watch, which the runner awaits, and
+a keep-after-exit flag: a failed run's terminal is reaped like a running one (an hour without a
+viewer), a successful one after the usual minute (ADR-123). A settle action that times out is
+stopped with `TerminalManager::stop`, which ends the shell as a close does but keeps the session,
+its viewers and its output, so **Show output** still attaches. A client showing a run's terminal it
+did not open sends `TerminalDetach` when its last view of it goes (a thread switch): the
+connection's viewer is removed and the command keeps running, so the terminal is reaped once nobody
+views it and an old viewport no longer sizes it. An older daemon answers with an error the client
+ignores. Runs are announced by a transient `project_action_event` frame and listed by
+`ListProjectActionRuns` for a client that reconnects; runs still going are kept apart from the
+bounded history of 200 finished ones, so a long-running dev server is never dropped from the
+`stopOnSettle` scan or loses its exit. Each run carries its project and file hash, so a client
+says once that one unapproved file's commands were skipped across many threads. Nothing is
+journaled.
+
+**Hooks.**
+
+- `runOnWorktreeCreate`: a new `WorktreeHook` on the thread manager fires after a thread a person
+  started (no parent, no subagent, no outside grant, as T3 skips agent-initiated worktrees) adopted
+  its new checkout. It runs in its own task, actions in file order, each after the previous ends;
+  the first turn never waits (T3's `async: false` is not supported).
+- `runOnSettle` and `stopOnSettle`: `SettleHook` gained `settled_now`, called only for a settle
+  that just happened (by hand or by the sweep), never for the restart catch-up that `settled`
+  also covers, so a restart does not run cleanup again. `settled_now` only spawns the work and
+  returns: closing terminals, reading the thread, the git probe and the file read all happen in
+  that task, so a slow checkout never delays a settle or the auto-settle sweep. Settle actions run
+  for the same threads as setup (`ThreadManager::settle_actions_workspace`: no parent, no subagent,
+  a worktree rein made at the person's request, which an outside grant's thread never has), so a
+  parent and its shared subagents run cleanup once, and an isolated subagent's discarded checkout
+  never runs it. Only in a linked worktree (never a main checkout, as T3), one action at a time
+  across the daemon, each stopped after 10 minutes and recorded as `timed_out`. The settle has
+  already been stored when the hook runs, so a failing action never blocks or undoes it.
+
+**Settings resolve per setting: project override, computer, file, default** (T3's order). Two
+settings map cleanly to rein: the base branch (project, file, default: there is no meaningful
+computer-wide branch name) and submodule checkout (all four tiers). `WorktreeCreator` resolves them
+for the workspace at create time (`ProjectWorktreeOptions`). A base branch changes where a branch
+rein makes starts: `<remote>/<branch>` fetched with From origin, the local branch otherwise (which
+must exist). Computer settings live in the same file, not in `WorktreeSettings`, so an older client
+saving Settings → Worktrees cannot wipe them.
+
+**Clients.** `hello.project_config` gates the requests; an older daemon gets "update rein on that
+computer" without the request being sent. A client reads a folder's file again on first use, each
+time the thread showing it becomes active, when the phone's thread menu opens and after a
+reconnect, so a file added or changed since is never hidden by a cached answer; a read that a newer
+answer (an approval) overtook is dropped. The thread header has a ▷ menu (the phone shows the same
+rows at the top of the ⋯ menu), the review dialog shows every command in full with what runs on its
+own, and Settings → Projects shows each project's status, overrides and computer settings with the
+source of each value.
+
+### Consequences
+
+- A repository can share setup and cleanup safely: nothing runs on a computer until someone there
+  read it, and any later change asks again.
+- The approval proves the content, not the commands' effects; the review says the commands run with
+  the person's account.
+- Not supported yet: T3's `iconPath`, `defaultThreadEnvMode`, sparse checkout, multi-repo fields,
+  `async: false`, opening `previewUrl`, per-computer local actions, per-action keybindings, and the
+  icon in the sidebar.
+
 ## ADR-149: MCP Apps render inline through the hub; math in replies loads lazily
 
 **Status:** Accepted (2026-12-14).
@@ -11169,3 +11297,131 @@ make the app change colour as the person moves between threads.
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
+
+## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
+
+**Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).
+
+**Problem.** "Viewing a dev server from another device." An agent that starts `npm run dev` on a
+desktop or a server leaves a page on `localhost:5173` of that computer, which no other device can
+reach: the Preview tab rendered workspace HTML files only, and the daemon knew nothing about the
+ports its threads opened. T3 Code lists such ports per thread, forwards them to the desktop and
+opens them on the phone; rein needed the same in its own terms: a Rust daemon, one typed protocol,
+clients that are views, and an end-to-end encrypted connection that may run through the relay.
+
+### Decision
+
+**The daemon discovers ports per thread, and only while someone looks.**
+`local_servers::LocalServerService` walks the process tree from each live harness session's
+process (`HarnessSession::process_id`, recorded with the session's generation when it goes live)
+and each running terminal's shell, and lists the loopback or every-interface TCP listeners those
+descendants own. The harness process's own ports are left out; a terminal's shell is kept, since
+`exec` replaces it with the server. Linux reads `/proc`, macOS runs `ps` and `lsof` (bounded, and
+only for the owned pids), Windows calls `GetExtendedTcpTable` and a Toolhelp snapshot; the parsers
+are pure and tested with fixtures on every platform, and each platform has a real-listener test
+(Windows runs in the Windows CI job). The scanner sleeps until a connection watches a thread, then
+scans every two seconds and publishes a new snapshot only when an answer changed.
+`REIN_PORT_DISCOVERY=0` turns it off.
+
+**The protocol is additive.** `ClientRequest::LocalServers { request }` carries `watch`,
+`unwatch`, `open_tunnel`, `close_tunnel`, `get_settings` and `set_tunnel_enabled`. A connection
+follows up to 32 threads at once (the panel's, and each thread whose forwarded page is still in
+use). A watch answers with the thread's `LocalServersView` and pushes `local_servers_changed` until
+that thread is unwatched or watched again, or the connection ends; `watch` with no thread ends
+them all. An ended watch still answers its request. `hello.local_servers` says a daemon
+understands all of this; a client never sends it to one that does not and says to update that
+computer instead. `tunnel_closed` reports a tunnel's end. Watch and open run off the connection's
+request loop, since they wait on a scan or a dial.
+
+**A tunnel is raw bytes over the existing connection, to a listed port only.** `open_tunnel` names
+a thread and a port, never a host. Ownership is checked right before the dial against a *current*
+answer: a positive answer about this exact thread and port counts when the last scan succeeded
+and started under four seconds ago (two intervals), whether or not a connection watches, so a burst
+of page connections waits for one scan, not one each. Otherwise the daemon scans first, and a scan
+that fails or times out refuses the tunnel. An older answer is never enough, because another thread
+or process may have taken the port since.
+Discovery keeps each socket's bind (`127.0.0.1`, `::1`, `0.0.0.0` or `::`), and the dialler tries
+only the loopback address of the thread's own sockets' family (exact binds before wildcards), so a
+thread on `::1` is never reached through whatever holds `127.0.0.1` on the same port. Sockets on
+other `127.x.x.x` addresses are not listed: the dialler could not reach them. An open reserves its
+place under the 64-tunnel cap before it waits, and gives up when the setting turns off or the
+connection's socket closes, so no dial starts after either. The socket's end is signalled
+explicitly when the read loop stops, not inferred from the outbound queue closing: the
+connection's writer drains that queue after the socket ends, and a pending open holds one of its
+senders. Bytes travel as two new binary kinds,
+`tunnel_data` (7; an empty payload is a half-close) and `tunnel_ack` (8; `seq` is the running total
+consumed), each direction with a 256 KiB window. The daemon sends the server's bytes only after
+the client's first ack, which proves the client has the stream id, so nothing arrives before its
+stream. A client loses the tunnel for bytes past its window, more than 1,024 frames queued for a
+server that does not read, a second end-of-stream or data after it, or an ack past the bytes it
+was sent. Stream ids belong to the connection, and the `terminal` scope is checked on every frame,
+not only on open.
+
+**Who may do what.** Listing needs `view`. A tunnel needs `terminal`: it is a TCP connection into
+the computer, and a device that may type into a shell could reach the same port with `curl`
+anyway, so the per-thread list is what keeps the tunnel from being an open proxy, and the scope is
+what decides who gets one. View-only devices see the list and a note saying why they cannot open
+it. The **Preview tunnel** setting needs `admin` to change.
+
+**The computer decides with one switch.** Settings → Sharing & access → **Preview tunnel**, per
+computer, on by default (`preview-tunnel.json`; a file that exists but cannot be read is off, since
+the tunnel reaches into the machine). Off refuses new tunnels, closes every open one through a
+watch every tunnel follows, and tells watchers their availability changed.
+
+**Each client opens a page the way it can.**
+
+- Same computer (the plain loopback socket): `http://localhost:<port>/` in the Preview tab.
+- Desktop and phone apps: a **local forward**. `rein-port-forward`, a dependency-free crate both
+  Tauri shells use by path, listens on `127.0.0.1:<free port>`; the view carries each accepted
+  connection through its own tunnel (`features/servers/tunnelForward.ts`). Events reach the view by
+  a long-polled `forward_next` answered with raw bytes; the server's bytes go back in a
+  `forward_write` body, raw on the desktop and iOS and a JSON byte array on Android, whose IPC
+  carries only JSON (base64 text is accepted too; both bounded). The shell's reader runs at most one window past the credit the daemon's
+  acks grant, so the page waits instead of the app buffering. The phone's button reads **Open on
+  this device** and shows the page in its panel sheet. The shells' CSP allows frames from
+  `http://127.0.0.1:*` and `http://localhost:*`.
+- Hosted web app: **no tunnel, a plain message.** A service worker could rewrite a page's fetches,
+  but not its WebSockets (hot reload), not absolute `localhost` URLs a dev server writes into its
+  own pages, and not a page opened in another tab; it would work for some servers and fail
+  confusingly for most. The list shows the servers and says to open the thread in the desktop or
+  phone app.
+- Demo mode lists two demo servers and draws a demo page; nothing is tunnelled.
+
+The page frame keeps the server's own origin (`allow-same-origin` there means the server's
+origin, never the app's) and has no top-navigation grant.
+
+### Consequences
+
+- A thread's dev server can be checked from a phone or a second computer without exposing a port
+  to the network; the relay sees only encrypted frames.
+- While a forward is open, any program on the device can connect to its port, as with `ssh -L`.
+  A forward is tracked apart from any list on screen and holds its own watch of its thread, so it
+  hears its server and the tunnel with no panel open and with another computer in front. Its life
+  follows what lasts, never one sample: a port missing from the list, or a `forbidden` refusal,
+  starts a ten-second grace, and the forward stops only if the port is still not listed when it
+  ends, so a dev server that restarts on save keeps its page. It stops at once when the computer
+  says the tunnel is turned off or not permitted (or a tunnel closes as `turned_off`), when its
+  client stops, when the page reloads or takes an interface update (the view calls
+  `forward_stop_all` once at startup), or when the app quits. A forward opened in the app retires
+  once no view shows its page; one handed to the system browser stays until its server is gone or
+  the tunnel is off. A server page opens it through a live forward before it loads, both when it
+  mounts (the phone sheet reopens, a tab or thread comes back) and on Reload, starting one if the
+  old one stopped, so a frame never loads a retired local port that the shell may have handed to
+  another forward. A turned-off tunnel stops the forwards but keeps the count of views that show
+  each page. Its page sockets close only when the daemon session ends, not when the
+  path is degraded.
+- The servers list (with its styles), the page view and the forward code load on first use, not
+  with the app. The Preview tab and the expanded preview load through `lazyPane` with the right
+  panel and `PreviewPanel` in `lazyPanes.tsx` (ADR-114), whose `PANE_NAMESPACES` lists name the
+  namespaces the servers list and page read, so the startup bundle stays under its budget.
+- The phone compiles native code from outside `apps/mobile` (the forward IPC by `#[path]` and
+  `rein-port-forward` by path), so both count toward the OTA fingerprint (ADR-120), and
+  `ota-fingerprint.mjs --self-test` in CI fails when such a source is not counted.
+- A server that re-parents itself away from the thread (a daemonised `setsid`) is not listed. On
+  Windows a recycled parent pid could attribute an unrelated process to a thread; the list is
+  advisory and the tunnel is gated by the `terminal` scope, so this widens nothing.
+- The UI's Preview tab gains a Servers list and a page view; the phone's panel sheet always has a
+  Preview segment, which shows the servers or why there are none, and a way back from an open file
+  or page.
+- The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
+  forward plumbing in the view.

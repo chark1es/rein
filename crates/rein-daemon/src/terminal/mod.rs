@@ -58,6 +58,9 @@ pub struct OpenSpec {
     pub shell: Option<String>,
     /// Extra shell arguments.
     pub args: Vec<String>,
+    /// Extra environment for the shell, set after rein's own (a project
+    /// action passes its command this way to `cmd.exe`, ADR-147).
+    pub env: Vec<(String, String)>,
     /// Initial columns.
     pub cols: u16,
     /// Initial rows.
@@ -260,7 +263,7 @@ impl TerminalManager {
         let cols = clamp_cols(spec.cols);
         let rows = clamp_rows(spec.rows);
 
-        let spawned = spawn_shell(&shell, &spec.args, &cwd, cols, rows).await?;
+        let spawned = spawn_shell(&shell, &spec.args, &spec.env, &cwd, cols, rows).await?;
         let stream_id = session::next_stream_id(&self.next_stream);
         let id = TerminalId::new_uuid_v7();
         let session = Arc::new(Session::new(
@@ -407,6 +410,59 @@ impl TerminalManager {
         Ok(())
     }
 
+    /// The exit of `terminal_id` once published, for a project action
+    /// waiting on its command (ADR-147). `None` for an unknown terminal.
+    pub fn exit_watch(
+        &self,
+        terminal_id: &TerminalId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<rein_protocol::TerminalExit>>> {
+        self.session(terminal_id)
+            .ok()
+            .map(|session| session.exit_watch())
+    }
+
+    /// Whether `terminal_id` is still open, so a client can attach to it. A
+    /// closed or reaped terminal is gone from the moment it is removed,
+    /// before its shell is ended.
+    pub fn contains(&self, terminal_id: &TerminalId) -> bool {
+        lock(&self.sessions).contains_key(terminal_id)
+    }
+
+    /// Keeps `terminal_id` after it exits as long as a running terminal, so
+    /// a failed action's output stays reachable. Returns whether it exists.
+    pub fn keep_after_exit(&self, terminal_id: &TerminalId) -> bool {
+        self.session(terminal_id)
+            .map(|session| session.keep_after_exit())
+            .is_ok()
+    }
+
+    /// Ends `terminal_id`'s shell the way [`Self::close`] does, but keeps the
+    /// terminal, its viewers and its output, as long as a running one: a
+    /// project action rein stopped for running too long can still be read
+    /// (ADR-147). Returns whether it exists.
+    pub async fn stop(&self, terminal_id: &TerminalId) -> bool {
+        let Ok(session) = self.session(terminal_id) else {
+            return false;
+        };
+        session.keep_after_exit();
+        session.kill_with_grace().await;
+        true
+    }
+
+    /// The shell process of every running terminal opened from a thread,
+    /// for the thread's dev-server list (ADR-158).
+    pub fn thread_processes(&self) -> Vec<(ThreadId, TerminalId, u32)> {
+        lock(&self.sessions)
+            .values()
+            .filter_map(|session| {
+                let info = session.info();
+                let thread_id = info.thread_id?;
+                let pid = session.running_shell_pid()?;
+                Some((thread_id, info.terminal_id, pid))
+            })
+            .collect()
+    }
+
     /// Lists terminals, optionally filtered to one thread.
     pub fn list(&self, thread_id: Option<&ThreadId>) -> Vec<TerminalInfo> {
         let sessions = lock(&self.sessions);
@@ -451,7 +507,7 @@ impl TerminalManager {
     /// it is removed, so one a client attached to meanwhile is kept.
     pub async fn reap_unviewed(&self, now: std::time::Instant) -> usize {
         let unviewed = |session: &Session| {
-            let grace = if session.is_alive() {
+            let grace = if session.is_alive() || session.kept_after_exit() {
                 UNVIEWED_TERMINAL_GRACE
             } else {
                 EXITED_TERMINAL_GRACE
@@ -501,6 +557,19 @@ impl TerminalManager {
         })
     }
 
+    /// Removes one connection's viewer from one terminal and leaves the
+    /// terminal running (a client stopped showing a project action's
+    /// terminal, ADR-147). Once nobody views it, it is closed after its grace
+    /// period like any other.
+    pub fn detach(
+        &self,
+        terminal_id: &TerminalId,
+        viewer_id: ViewerId,
+    ) -> Result<(), TerminalError> {
+        self.session(terminal_id)?.remove_viewer(viewer_id);
+        Ok(())
+    }
+
     /// Removes every viewer belonging to one connection (socket closed).
     pub fn detach_viewer(&self, viewer_id: ViewerId) {
         let sessions: Vec<Arc<Session>> = lock(&self.sessions).values().cloned().collect();
@@ -540,12 +609,14 @@ struct SpawnedPty {
 async fn spawn_shell(
     shell: &str,
     args: &[String],
+    env: &[(String, String)],
     cwd: &str,
     cols: u16,
     rows: u16,
 ) -> Result<SpawnedPty, TerminalError> {
     let shell = shell.to_owned();
     let args = args.to_vec();
+    let env = env.to_vec();
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
         let size = PtySize {
@@ -565,6 +636,9 @@ async fn spawn_shell(
         command.cwd(&cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        for (key, value) in &env {
+            command.env(key, value);
+        }
 
         let child = pair
             .slave

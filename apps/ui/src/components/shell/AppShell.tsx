@@ -27,6 +27,7 @@ import {
   NewThreadView,
   PairingPage,
   PreviewPanel,
+  ProjectConfigReviewDialog,
   PullRequestsPage,
   preloadPanes,
   RightPanel,
@@ -255,6 +256,7 @@ function ShellLayout() {
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
         <ThreadExtrasDialogs />
+        <ProjectConfigReviewDialog />
       </div>
     );
   }
@@ -283,6 +285,7 @@ function ShellLayout() {
       key={`${thread.thread_id}:${preview.path}`}
       thread={thread}
       path={preview.path}
+      server={preview.server ?? null}
       variant="full"
     />
   ) : ide ? (
@@ -355,6 +358,7 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      <ProjectConfigReviewDialog />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       <WindowControls />
     </div>

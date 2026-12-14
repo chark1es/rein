@@ -61,6 +61,7 @@ import {
   setNotificationSetting,
   useNotificationSettings,
 } from "@/features/notifications/settings";
+import { ProjectConfigSettings } from "@/features/projectConfig/ProjectConfigSettings";
 import { ProxySettings } from "@/features/proxy/ProxySettings";
 import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
@@ -1112,6 +1113,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   ),
   harnesses: HarnessSettings,
   worktrees: WorktreeSettings,
+  projects: ProjectConfigSettings,
   schedules: SchedulesSettings,
   resume: AutoResumeSettings,
   forges: ForgeSettings,

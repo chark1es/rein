@@ -92,5 +92,7 @@ without leaving rein. This page describes what it shows and how it keeps the pag
   `srcdoc` in the browser build) with a stricter policy of their own: only the origins the app
   declared, and no network when it declared none. They render inline in the thread, not in this
   tab; see [mcp.md](mcp.md#mcp-apps) and ADR-149.
-- Not supported yet: a headless browser, and proxying a page's own development server. A page
-  that needs a dev server must use absolute `https:` URLs for its assets.
+- A thread's own dev servers are listed in the same tab under **Servers** and open there, on any
+  device, through the preview tunnel; see [dev-servers.md](dev-servers.md). An HTML file is still
+  read from the workspace and never served by them.
+- Not supported yet: a headless browser.

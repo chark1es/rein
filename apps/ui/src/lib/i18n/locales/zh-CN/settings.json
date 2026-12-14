@@ -1545,6 +1545,14 @@
       "outsideOffHint": "所有授权都已撤销，所有等待中的登录请求都已丢弃。",
       "outsideOnFailed": "无法开启外部智能体。",
       "outsideOffFailed": "无法关闭外部智能体。"
+    },
+    "previewTunnel": {
+      "title": "预览隧道",
+      "hint": "让你的其他设备通过同一条加密连接打开这台电脑上线程启动的开发服务器。设备需要终端权限才能使用。",
+      "label": "预览隧道",
+      "on": "开启：其他设备可以打开这台电脑的开发服务器。",
+      "off": "关闭：开发服务器只能在这台电脑上打开。",
+      "adminOnly": "只有拥有管理权限的设备可以更改此项。"
     }
   },
   "hostUpdate": {
@@ -1648,5 +1656,47 @@
     "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
     "offline": "连接到主机以查看和更改其语音输入设置。",
     "loadFailed": "无法读取主机的语音输入设置。"
+  },
+  "projectConfig": {
+    "title": "项目",
+    "lead": "仓库可以提交一个 rein.json，包含操作、工作树设置和图标。每项设置使用找到的第一个值：此项目、此电脑、rein.json，然后是 rein 的默认值。",
+    "offline": "连接后即可查看此电脑的项目。",
+    "unsupported": "请在 {{computer}} 上更新 rein 以使用 rein.json。",
+    "computer": "在 {{computer}} 上",
+    "computerHint": "适用于此电脑上的所有项目，除非项目单独设置。",
+    "computerInherit": "使用各项目的 rein.json",
+    "empty": "此电脑上还没有项目。",
+    "review": "检查",
+    "status": {
+      "none": "没有 rein.json",
+      "unreadable": "无法读取",
+      "trusted_other": "已批准 · {{count}} 个操作",
+      "changed": "批准后已更改",
+      "untrusted": "未批准",
+      "olderApproved": "较早的版本仍处于已批准状态"
+    },
+    "baseBranch": {
+      "label": "基础分支",
+      "fromFile": "{{branch}}（来自 rein.json）",
+      "remoteDefault": "远程的默认分支"
+    },
+    "uses": "使用 {{value}}，来自{{source}}",
+    "usesDefault": "使用 {{value}}",
+    "inherit": "继承：{{value}}，来自{{source}}",
+    "inheritDefault": "继承：{{value}}",
+    "source": {
+      "project": "此项目",
+      "computer": "此电脑",
+      "file": "rein.json",
+      "default": "rein 的默认值"
+    },
+    "submodules": {
+      "label": "子模块",
+      "hint": "新工作树如何检出子模块。",
+      "recursive": "所有子模块",
+      "top_level": "仅顶层",
+      "none": "不检出"
+    },
+    "withdraw": "撤销批准"
   }
 }

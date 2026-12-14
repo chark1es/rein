@@ -256,6 +256,21 @@ impl Default for ThreadManagerOptions {
 pub trait SettleHook: Send + Sync {
     /// The thread is Settled now; end anything scoped to it.
     async fn settled(&self, thread_id: &ThreadId);
+
+    /// The thread settled just now, by the person or the sweep, and not on a
+    /// restart's catch-up: work that must happen once per settle (a
+    /// `runOnSettle` action, ADR-147) starts here. Called after
+    /// [`Self::settled`]; must not wait for that work.
+    async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
+}
+
+/// Told when rein created a new worktree for a thread a person started
+/// (ADR-147: `runOnWorktreeCreate` actions).
+#[async_trait::async_trait]
+pub trait WorktreeHook: Send + Sync {
+    /// `thread_id` was created in the new worktree `worktree`. Runs in its
+    /// own task; the thread's first turn does not wait for it.
+    async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 }
 
 /// What the auto-settle sweep needs to know about a thread's pull requests.
@@ -1043,6 +1058,10 @@ struct Inner {
     /// appends to let through first, and the message.
     append_failure: std::sync::Mutex<Option<(usize, String)>>,
     threads: Mutex<HashMap<String, ThreadHandle>>,
+    /// The harness process each live session runs as, with the session's
+    /// generation, for the thread's dev-server list (ADR-158). An entry whose
+    /// session has gone is dropped the next time it is read.
+    session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, u32)>>,
     /// Client start id → the thread it created, for every thread that has one.
     ///
     /// Filled from the journal at restore and by each create, so a start a
@@ -1097,6 +1116,8 @@ struct Inner {
     advertised_commands: std::sync::Mutex<AdvertisedCommands>,
     /// Told when a thread settles (guest links, pull-request watches).
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
+    /// Told when a person's thread gets a new worktree (ADR-147).
+    worktree_hook: std::sync::OnceLock<Arc<dyn WorktreeHook>>,
     /// The machine's auto-settle settings (ADR-056).
     lifecycle_settings:
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
@@ -5532,6 +5553,7 @@ impl ThreadManager {
             append_failure: std::sync::Mutex::new(None),
             emit_lock: Arc::new(Mutex::new(())),
             threads: Mutex::new(HashMap::new()),
+            session_processes: std::sync::Mutex::new(HashMap::new()),
             start_index: std::sync::Mutex::new(HashMap::new()),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -5551,6 +5573,7 @@ impl ThreadManager {
             learned_windows: std::sync::Mutex::new(HashMap::new()),
             advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
+            worktree_hook: std::sync::OnceLock::new(),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
                     rein_protocol::ThreadLifecycleSettings::default(),
@@ -5898,6 +5921,12 @@ impl ThreadManager {
             .push(hook);
     }
 
+    /// Installs the hook told when a person's thread gets a new worktree;
+    /// later calls are ignored.
+    pub fn set_worktree_hook(&self, hook: Arc<dyn WorktreeHook>) {
+        let _ = self.inner.worktree_hook.set(hook);
+    }
+
     /// Names the authority every outside grant is re-checked against.
     pub fn set_grant_authority(&self, authority: Arc<dyn GrantAuthority>) {
         let _ = self.inner.grant_authority.set(authority);
@@ -6211,6 +6240,29 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await.ok()?;
         let record = handle.lock().await;
         Some(record.summary(&self.inner.options.settings, self.now()))
+    }
+
+    /// The workspace of `thread_id` when it is a person's own top-level
+    /// thread that rein started in a linked worktree: the threads whose
+    /// worktree runs `rein.json`'s setup, and so the only ones that run its
+    /// settle actions (ADR-147). A subagent (shared or isolated), an outside
+    /// agent's thread (never given a worktree), a chat and a thread opened in
+    /// a checkout rein did not make give `None`. In memory only: no git probe.
+    pub async fn settle_actions_workspace(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<std::path::PathBuf> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let meta = &record.meta;
+        let person_started = meta.parent_thread_id.is_none() && meta.subagent_id.is_none();
+        let in_new_worktree = meta
+            .worktree
+            .as_ref()
+            .is_some_and(rein_protocol::WorktreeRequest::is_requested)
+            && record.linked_worktree;
+        (person_started && in_new_worktree && !meta.chat)
+            .then(|| std::path::PathBuf::from(&meta.workspace_path))
     }
 
     /// Marks or clears background tasks the thread's agent waits on
@@ -6603,6 +6655,12 @@ impl ThreadManager {
         &self.inner.boot_id
     }
 
+    /// The harness process of every thread whose session is live, for the
+    /// dev-server list (ADR-158).
+    pub async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
+        self.inner.session_processes().await
+    }
+
     /// The journal's random id, which `Hello` reports so a client's saved
     /// threads never outlive the journal they came from (ADR-094).
     pub async fn journal_id(&self) -> Option<String> {
@@ -6625,6 +6683,12 @@ impl ThreadManager {
             .head()
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))
+    }
+
+    /// Runs one placement tick now (tests outside this module).
+    #[cfg(all(test, unix))]
+    pub(crate) async fn tick_now(&self) {
+        self.inner.tick().await;
     }
 
     /// Starts the background placement ticker.
@@ -6835,6 +6899,10 @@ impl ThreadManager {
         // new branch back, while a named branch that was already there stays.
         // The admission is held until this call has adopted or rolled back the
         // checkout, so shutdown can wait for that outcome instead of taking it.
+        // Only a thread a person started runs `rein.json`'s worktree setup
+        // (ADR-147); a subagent's or an outside agent's never does.
+        let person_started =
+            request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -7064,8 +7132,21 @@ impl ThreadManager {
         // an adopted thread or a rollback, never a create between the two.
         #[cfg(test)]
         worktree_keep_pause::before_keep(thread_id.as_str()).await;
+        let new_worktree = worktree_guard
+            .0
+            .as_ref()
+            .map(|created| created.path.clone());
         worktree_guard.keep();
         drop(worktree_admission.take());
+        if person_started
+            && let Some(worktree) = new_worktree
+            && let Some(hook) = self.inner.worktree_hook.get().cloned()
+        {
+            let thread_id = thread_id.clone();
+            tokio::spawn(async move {
+                hook.worktree_created(&thread_id, &worktree).await;
+            });
+        }
         if let Some(folder) = chat_folder {
             folder.keep();
         }
@@ -11348,7 +11429,7 @@ impl ThreadManager {
             self.inner.end_watches(thread_id);
             summary
         };
-        self.inner.fire_settle_hooks(thread_id).await;
+        self.inner.fire_settle_hooks(thread_id, true).await;
         Ok(summary)
     }
 
@@ -14096,6 +14177,61 @@ impl Inner {
         })
     }
 
+    /// The harness process of every thread whose session is live (ADR-158).
+    ///
+    /// An entry is checked against its thread's slot: one whose session ended
+    /// or was replaced is dropped, so a recycled process id never names a
+    /// thread. A record that is busy right now keeps its entry; the next read
+    /// checks it.
+    async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
+        let entries: Vec<(ThreadId, (u64, u32))> = self
+            .session_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(thread, entry)| (thread.clone(), *entry))
+            .collect();
+        let handles = self.threads.lock().await;
+        let mut live = Vec::with_capacity(entries.len());
+        let mut gone = Vec::new();
+        for (thread_id, (generation, pid)) in entries {
+            let Some(handle) = handles.get(thread_id.as_str()) else {
+                gone.push((thread_id, generation));
+                continue;
+            };
+            let current = match handle.try_lock() {
+                Ok(record) => match &record.session {
+                    SessionSlot::Live {
+                        generation: current,
+                        ..
+                    } => Some(*current == generation),
+                    SessionSlot::None | SessionSlot::Starting(_) => Some(false),
+                },
+                Err(_) => None,
+            };
+            if current == Some(false) {
+                gone.push((thread_id, generation));
+            } else {
+                live.push((thread_id, pid));
+            }
+        }
+        drop(handles);
+        if !gone.is_empty() {
+            let mut processes = self
+                .session_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (thread_id, generation) in gone {
+                // Only the entry that was checked: a session that started
+                // since has a newer generation and stays.
+                if processes.get(&thread_id).map(|entry| entry.0) == Some(generation) {
+                    processes.remove(&thread_id);
+                }
+            }
+        }
+        live
+    }
+
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
         self.threads
             .lock()
@@ -16356,6 +16492,12 @@ impl Inner {
                 grant: turn.grant().cloned(),
                 process,
             };
+            if let Some(pid) = process.as_ref().map(|process| process.pid) {
+                self.session_processes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(thread_id.clone(), (generation, pid));
+            }
             record.native_memory = native_memory.take();
             // A new session that names a catalogue replaces the last one; a
             // session that names none leaves it alone, because the harness and
@@ -21395,16 +21537,22 @@ impl Inner {
             .store(true, Ordering::Relaxed);
     }
 
-    /// Tells every settle hook that `thread_id` settled.
-    async fn fire_settle_hooks(&self, thread_id: &ThreadId) {
+    /// Tells every settle hook that `thread_id` settled. `fresh` is a settle
+    /// that just happened, as opposed to a restart's catch-up.
+    async fn fire_settle_hooks(&self, thread_id: &ThreadId, fresh: bool) {
         self.end_settled_session(thread_id).await;
         let hooks: Vec<Arc<dyn SettleHook>> = self
             .settle_hooks
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        for hook in hooks {
+        for hook in &hooks {
             hook.settled(thread_id).await;
+        }
+        if fresh {
+            for hook in hooks {
+                hook.settled_now(thread_id).await;
+            }
         }
     }
 
@@ -21864,7 +22012,7 @@ impl Inner {
             };
             if settled {
                 settled_ids.insert(thread_id.as_str().to_owned());
-                self.fire_settle_hooks(&thread_id).await;
+                self.fire_settle_hooks(&thread_id, true).await;
             }
         }
         self.refresh_pull_requests(refresh);
@@ -22258,7 +22406,7 @@ impl Inner {
         }
 
         for thread_id in settled {
-            self.fire_settle_hooks(&thread_id).await;
+            self.fire_settle_hooks(&thread_id, false).await;
         }
 
         self.sweep_settlement_if_due().await;

@@ -269,6 +269,9 @@ impl Client {
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::ProjectActionEvent { .. }
+                | ServerFrame::LocalServersChanged { .. }
+                | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }

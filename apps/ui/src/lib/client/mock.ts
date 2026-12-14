@@ -38,6 +38,7 @@ import type {
   LimitStatus,
   LimitsReport,
   LimitWindow,
+  LocalServersRequest,
   MachineAppearance,
   MachineColor,
   McpImportPreview,
@@ -114,6 +115,7 @@ import {
   demoAppToolCall,
 } from "./mockMcpApps";
 import { MockMemory } from "./mockMemory";
+import { MockProjectConfig } from "./mockProjectConfig";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -1099,6 +1101,8 @@ function buildThreads(scenario: string): Map<string, MockThread> {
   return map;
 }
 
+/** Demo threads that run dev servers (ADR-158). */
+const DEMO_SERVER_THREADS = new Set(["thr_a", "thr_b"]);
 /**
  * `?scenario=groups` (ADR-145): Thread groups is on, and a few threads are in
  * groups, one of them spanning atlas and orion (`&computers=1` connects each
@@ -2496,6 +2500,7 @@ class MockDaemon {
   private syncEmitted = false;
   private readonly forge = new MockForge();
   private readonly memory = new MockMemory();
+  private readonly projectConfig = new MockProjectConfig();
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -2841,6 +2846,77 @@ class MockDaemon {
     return head;
   }
 
+  /** Demo mode's preview tunnel switch (ADR-158). */
+  private previewTunnelEnabled = true;
+
+  /**
+   * A thread's dev servers in demo mode (ADR-158): a Vite app the agent
+   * started and an API run from a terminal. Demo pages are drawn by the app
+   * itself; nothing is tunnelled.
+   */
+  private handleLocalServers(id: number, request: LocalServersRequest): void {
+    switch (request.type) {
+      case "watch": {
+        if (!request.thread_id) {
+          this.ok(id, { type: "ack" });
+          return;
+        }
+        // Only the demo's web work runs dev servers; the other threads show
+        // the empty list, as most threads would.
+        const running = DEMO_SERVER_THREADS.has(request.thread_id);
+        this.ok(id, {
+          type: "local_servers",
+          view: {
+            thread_id: request.thread_id,
+            servers: running
+              ? [
+                  {
+                    port: 5173,
+                    all_interfaces: false,
+                    process_name: "node",
+                    pid: 48213,
+                    source: { kind: "agent" },
+                  },
+                  {
+                    port: 8787,
+                    all_interfaces: true,
+                    process_name: "python3",
+                    pid: 48377,
+                    source: { kind: "terminal", terminal_id: "term_demo" },
+                  },
+                ]
+              : [],
+            discovery: "on",
+            tunnel: this.previewTunnelEnabled ? "available" : "turned_off",
+          },
+        });
+        return;
+      }
+      case "open_tunnel":
+        this.err(id, "unsupported", "The demo has no dev servers to reach.", "");
+        return;
+      case "unwatch":
+      case "close_tunnel":
+        this.ok(id, { type: "ack" });
+        return;
+      case "get_settings":
+        this.ok(id, {
+          type: "preview_tunnel_settings",
+          settings: { enabled: this.previewTunnelEnabled },
+          editable: true,
+        });
+        return;
+      case "set_tunnel_enabled":
+        this.previewTunnelEnabled = request.enabled;
+        this.ok(id, {
+          type: "preview_tunnel_settings",
+          settings: { enabled: this.previewTunnelEnabled },
+          editable: true,
+        });
+        return;
+    }
+  }
+
   private handle(frame: ClientFrame): void {
     const { body } = frame;
     if (
@@ -2875,8 +2951,10 @@ class MockDaemon {
           usage_prices: true,
           usage_hidden_models: true,
           prompt_enhancement: true,
+          project_config: true,
           memory: true,
           usage_model_merges: true,
+          local_servers: true,
           thread_groups: this.lifecycleSettings.thread_groups === true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
@@ -3858,7 +3936,8 @@ class MockDaemon {
         this.ok(frame.id, { type: "ack" });
         return;
       }
-      case "terminal_ack": {
+      case "terminal_ack":
+      case "terminal_detach": {
         this.ok(frame.id, { type: "ack" });
         return;
       }
@@ -3876,6 +3955,9 @@ class MockDaemon {
         this.handlers.onMessage(wire({ kind: "terminal_event", event: notice }));
         return;
       }
+      case "local_servers":
+        this.handleLocalServers(frame.id, body.request);
+        return;
       case "memory":
         this.memory.handle(body.request, {
           ok: (response) => this.ok(frame.id, response),
@@ -4508,6 +4590,101 @@ class MockDaemon {
       case "list_project_clones":
         this.ok(frame.id, { type: "project_clones", clones: [...this.clones.values()] });
         return;
+      case "get_project_config":
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      case "set_project_config_trust": {
+        if (this.projectConfig.trust(body.path, body.hash) === "changed") {
+          this.err(
+            frame.id,
+            "conflict",
+            "rein.json changed since you reviewed it",
+            "Review the file again before approving it",
+          );
+          return;
+        }
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      }
+      case "set_project_config_overrides":
+        this.projectConfig.setOverrides(body.path, body.overrides);
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      case "get_project_config_defaults":
+        this.ok(frame.id, {
+          type: "project_config_defaults",
+          defaults: this.projectConfig.getDefaults(),
+        });
+        return;
+      case "set_project_config_defaults":
+        this.projectConfig.setDefaults(body.defaults);
+        this.ok(frame.id, { type: "project_config_defaults", defaults: body.defaults });
+        return;
+      case "list_project_action_runs":
+        this.ok(frame.id, {
+          type: "project_action_runs",
+          runs: this.projectConfig.list(body.thread_id),
+        });
+        return;
+      case "run_project_action": {
+        const found = this.projectConfig.action(body.path, body.action, body.hash);
+        if ("refused" in found) {
+          const words = {
+            forbidden: [
+              "rein.json is not approved on this computer",
+              "Review its commands and approve the file first",
+            ],
+            conflict: ["rein.json changed since you last saw it", "Review the file again"],
+            not_found: [
+              `rein.json has no action named ${body.action}`,
+              "Open the actions menu again",
+            ],
+          }[found.refused];
+          this.err(frame.id, found.refused, words[0] ?? "", words[1] ?? null);
+          return;
+        }
+        this.nextTerminal += 1;
+        this.nextStream += 1;
+        const action = found.action;
+        const info: TerminalInfo = {
+          terminal_id: `term_mock_${this.nextTerminal}`,
+          stream_id: this.nextStream,
+          thread_id: body.thread_id,
+          host: body.host,
+          cwd: body.path,
+          shell: "/bin/zsh",
+          cols: body.cols,
+          rows: body.rows,
+          alive: true,
+          viewers: 0,
+          exit: null,
+        };
+        const terminal: MockTerminal = { info, seq: 0, scrollback: "", line: "" };
+        terminal.scrollback = `${this.prompt(terminal)}${action.command}\r\n${this.projectConfig.output(action.command)}`;
+        this.terminals.set(info.terminal_id, terminal);
+        const run = this.projectConfig.record({
+          host: body.host,
+          ...(body.thread_id ? { thread_id: body.thread_id } : {}),
+          action: action.name,
+          command: action.command,
+          trigger: "manual",
+          cwd: body.path,
+          terminal_id: info.terminal_id,
+          started_at: iso(),
+          ...(action.preview_url ? { preview_url: action.preview_url } : {}),
+        });
+        this.ok(frame.id, { type: "project_action_run", run });
+        return;
+      }
       case "get_project_settings":
         this.ok(frame.id, { type: "project_settings", settings: this.projectSettings() });
         return;

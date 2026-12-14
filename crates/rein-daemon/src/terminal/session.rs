@@ -21,7 +21,7 @@ use rein_protocol::{
     TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::server::Outbound;
 
@@ -43,6 +43,11 @@ const HANGUP_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a job's TERM handler may take before its group is killed.
 const TERM_GRACE: Duration = Duration::from_millis(150);
+
+/// How long a Windows console may take to flush its last output after the
+/// shell exits before the exit is published anyway.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CONSOLE_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// One viewer of one terminal.
 pub type ViewerId = u64;
@@ -409,6 +414,16 @@ pub struct Session {
     /// Since when no viewer is attached, or `None` while one is. A terminal
     /// nobody views is closed after a grace period (ADR-123).
     unviewed_since: Mutex<Option<Instant>>,
+    /// The published exit, for a waiter that is not a viewer (a project
+    /// action, ADR-147).
+    exited: watch::Sender<Option<TerminalExit>>,
+    /// Keep the terminal after its shell exits as long as a running one
+    /// (a failed project action's output stays reachable, ADR-147).
+    keep_exited: AtomicBool,
+    /// Finds the cursor-position query a Windows console sends when it
+    /// starts (see [`Session::answer_startup_cursor_query`]).
+    #[cfg(windows)]
+    startup_cursor_query: Mutex<StartupCursorQuery>,
 }
 
 struct Screen {
@@ -472,6 +487,10 @@ impl Session {
             signals: Arc::new(SystemSignals),
             alive: AtomicBool::new(true),
             unviewed_since: Mutex::new(Some(Instant::now())),
+            exited: watch::Sender::new(None),
+            keep_exited: AtomicBool::new(false),
+            #[cfg(windows)]
+            startup_cursor_query: Mutex::new(StartupCursorQuery::default()),
         }
     }
 
@@ -499,6 +518,14 @@ impl Session {
             cols: screen.vt.cols(),
             rows: screen.vt.rows(),
         }
+    }
+
+    /// The shell's pid while it has not exited (ADR-158).
+    pub fn running_shell_pid(&self) -> Option<u32> {
+        if lock(&self.exit).is_some() {
+            return None;
+        }
+        self.shell_pid.and_then(|pid| u32::try_from(pid).ok())
     }
 
     /// Current metadata.
@@ -531,13 +558,51 @@ impl Session {
                 data: data.to_vec(),
             })
         };
+        #[cfg(windows)]
+        self.answer_startup_cursor_query(data);
         // `Err` only means no viewer is attached right now; the grid already
         // has the bytes, so the next attach gets them in a snapshot.
         let _ = self.output.send(chunk);
     }
 
+    /// Answers the cursor-position query a Windows console sends when it
+    /// starts, while no viewer is attached.
+    ///
+    /// portable-pty opens every ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`,
+    /// so the console asks for the cursor (`ESC [ 6 n`) before it shows any
+    /// output and waits for the reply. An attached viewer's terminal answers
+    /// it; a terminal nobody views (a project action started by setup or
+    /// settle, ADR-147) would otherwise wait forever. Only the first query is
+    /// answered here, and only with no viewer attached, under the same writer
+    /// lock viewer input takes, so a viewer and the daemon never both answer.
+    #[cfg(windows)]
+    fn answer_startup_cursor_query(&self, data: &[u8]) {
+        if !lock(&self.startup_cursor_query).feed(data) {
+            return;
+        }
+        let (col, row) = lock(&self.screen).vt.cursor();
+        let mut writer = lock(&self.writer);
+        if !lock(&self.viewers).is_empty() {
+            return;
+        }
+        if let Some(writer) = writer.as_mut() {
+            let reply = cursor_report(col, row);
+            if writer
+                .write_all(reply.as_bytes())
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                tracing::debug!(terminal_id = %self.id, "could not answer the console's cursor query");
+            }
+        }
+    }
+
     /// Spawns the blocking reader thread for this session.
     pub fn start_reader(self: &Arc<Self>, mut reader: Box<dyn Read + Send>) {
+        // Taken before the reader starts: its `finish` may hold the child
+        // lock inside `wait()`.
+        #[cfg(windows)]
+        let process = self.process_handle();
         let session = Arc::clone(self);
         let name = format!("rein-pty-{}", session.stream_id);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
@@ -552,10 +617,80 @@ impl Session {
             }
             session.finish();
         });
-        if let Err(error) = spawned {
-            tracing::warn!(terminal_id = %self.id, %error, "could not start PTY reader");
-            self.finish();
+        match spawned {
+            Err(error) => {
+                tracing::warn!(terminal_id = %self.id, %error, "could not start PTY reader");
+                self.finish();
+            }
+            #[cfg(windows)]
+            Ok(_) => match process {
+                Some(process) => self.start_exit_watcher(process),
+                None => {
+                    tracing::warn!(terminal_id = %self.id, "no process handle to watch for the shell's exit");
+                }
+            },
+            #[cfg(not(windows))]
+            Ok(_) => {}
         }
+    }
+
+    /// A duplicate of the shell's process handle (Windows).
+    ///
+    /// The child owns the original and lives as long as this session; the
+    /// duplicate lets a wait run without the child lock.
+    #[cfg(windows)]
+    fn process_handle(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::BorrowedHandle;
+        let raw = lock(&self.child).as_raw_handle()?;
+        unsafe { BorrowedHandle::borrow_raw(raw) }
+            .try_clone_to_owned()
+            .ok()
+    }
+
+    /// Watches the shell's process on Windows, apart from the output pipe.
+    ///
+    /// A ConPTY keeps its output pipe open after the shell exits, so the
+    /// reader never reaches EOF on its own and an exit published only there
+    /// would wait for a viewer or a close. This thread waits on a duplicate
+    /// of the shell's process handle, keeps the exit status, then closes the
+    /// console: the console flushes what the shell wrote last, the reader
+    /// drains it and reaches EOF, and [`Session::finish`] publishes the exit
+    /// after the last byte. A console that does not close its pipe within
+    /// [`CONSOLE_DRAIN_LIMIT`] gets its exit published anyway.
+    #[cfg(windows)]
+    fn start_exit_watcher(self: &Arc<Self>, handle: std::os::windows::io::OwnedHandle) {
+        let session = Arc::clone(self);
+        let name = format!("rein-pty-exit-{}", session.stream_id);
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            let status = wait_for_process(&handle);
+            session.shell_exited(status);
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(terminal_id = %self.id, %error, "could not watch the shell's exit");
+        }
+    }
+
+    /// The shell exited (Windows): keep its status, close the console so the
+    /// reader drains the rest, and publish the exit.
+    #[cfg(windows)]
+    fn shell_exited(&self, status: Option<portable_pty::ExitStatus>) {
+        {
+            let _reap = lock(&self.reap);
+            if lock(&self.exit).is_some() {
+                return;
+            }
+            if let Some(status) = status {
+                lock(&self.reaped_status).get_or_insert(status);
+            }
+        }
+        self.close_pty();
+        let deadline = Instant::now() + CONSOLE_DRAIN_LIMIT;
+        while self.is_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A no-op once the reader has finished; otherwise it publishes the
+        // status kept above.
+        self.finish();
     }
 
     /// Reaps the child, records the exit status and tells attached viewers.
@@ -690,6 +825,7 @@ impl Session {
         if self.exit_notified.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
             thread_id: self.thread_id.clone(),
@@ -912,6 +1048,21 @@ impl Session {
     pub fn unviewed_for(&self, now: Instant) -> Option<Duration> {
         let _viewers = lock(&self.viewers);
         lock(&self.unviewed_since).map(|since| now.saturating_duration_since(since))
+    }
+
+    /// Resolves with the shell's exit once it is published.
+    pub fn exit_watch(&self) -> watch::Receiver<Option<TerminalExit>> {
+        self.exited.subscribe()
+    }
+
+    /// Keeps the terminal after its shell exits as long as a running one.
+    pub fn keep_after_exit(&self) {
+        self.keep_exited.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the terminal stays as long as a running one after it exits.
+    pub fn kept_after_exit(&self) -> bool {
+        self.keep_exited.load(Ordering::SeqCst)
     }
 
     /// Whether the child is still running.
@@ -1149,6 +1300,69 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+/// Waits for a Windows process to exit and reads its exit code.
+#[cfg(windows)]
+fn wait_for_process(
+    handle: &std::os::windows::io::OwnedHandle,
+) -> Option<portable_pty::ExitStatus> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    let raw = handle.as_raw_handle() as HANDLE;
+    if unsafe { WaitForSingleObject(raw, INFINITE) } != WAIT_OBJECT_0 {
+        return None;
+    }
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(raw, &mut code) } == 0 {
+        return None;
+    }
+    Some(portable_pty::ExitStatus::with_exit_code(code))
+}
+
+/// Finds the first cursor-position query (`ESC [ 6 n`) in a terminal's
+/// output, even when it is split across chunks.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct StartupCursorQuery {
+    /// Whether the query was already seen.
+    seen: bool,
+    /// The end of the previous chunk, for a query split across chunks.
+    tail: Vec<u8>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl StartupCursorQuery {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+
+    /// Returns `true` exactly once: for the chunk that completes the first
+    /// query.
+    fn feed(&mut self, data: &[u8]) -> bool {
+        if self.seen {
+            return false;
+        }
+        let mut joined = std::mem::take(&mut self.tail);
+        joined.extend_from_slice(data);
+        if joined
+            .windows(Self::QUERY.len())
+            .any(|window| window == Self::QUERY)
+        {
+            self.seen = true;
+            return true;
+        }
+        let keep = joined.len().min(Self::QUERY.len() - 1);
+        self.tail = joined.split_off(joined.len() - keep);
+        false
+    }
+}
+
+/// The reply to a cursor-position query for a zero-based `(column, row)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cursor_report(col: u16, row: u16) -> String {
+    format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1)
 }
 
 /// Builds the published exit record from a reaped status.
@@ -2369,6 +2583,75 @@ mod tests {
             );
         }
         (Mutex::new(map), Mutex::new(AnsweredQueries::default()))
+    }
+
+    #[test]
+    fn the_first_cursor_query_is_found_once_even_when_split() {
+        let mut query = StartupCursorQuery::default();
+        assert!(!query.feed(b"hello"));
+        assert!(!query.feed(b"\x1b["));
+        assert!(query.feed(b"6n rest"), "a query split across chunks");
+        assert!(!query.feed(b"\x1b[6n"), "only the first query");
+
+        let mut query = StartupCursorQuery::default();
+        assert!(query.feed(b"\x1b[?25l\x1b[6n"));
+        let mut query = StartupCursorQuery::default();
+        assert!(!query.feed(b"\x1b[61m"), "another sequence");
+        assert!(query.tail.len() < StartupCursorQuery::QUERY.len());
+    }
+
+    #[test]
+    fn the_cursor_report_is_one_based() {
+        assert_eq!(cursor_report(0, 0), "\x1b[1;1R");
+        assert_eq!(cursor_report(9, 4), "\x1b[5;10R");
+    }
+
+    /// A Windows console nobody views still reports its exit and keeps its
+    /// last output: the exit watcher closes the console once the shell ends,
+    /// and the daemon answers the console's startup cursor query.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unviewed_windows_console_reports_its_exit() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut command = portable_pty::CommandBuilder::new("cmd.exe");
+        command.args(["/d", "/c", "echo rein-done& exit /b 3"]);
+        let child = pty.slave.spawn_command(command).expect("spawn child");
+        drop(pty.slave);
+        let reader = pty.master.try_clone_reader().expect("pty reader");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let session = Arc::new(Session::new(
+            TerminalId::new("term_windows_unviewed"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "C:\\".into(),
+            "cmd.exe".into(),
+            80,
+            24,
+            pty.master,
+            child,
+            writer,
+        ));
+        session.start_reader(reader);
+        let mut exit = session.exit_watch();
+        let exit = tokio::time::timeout(Duration::from_secs(20), exit.wait_for(Option::is_some))
+            .await
+            .expect("an unviewed console reports its exit")
+            .expect("exit watch")
+            .clone()
+            .expect("exit");
+        assert_eq!(exit.status, 3);
+        assert!(
+            session.snapshot().ansi.contains("rein-done"),
+            "the last output is drained before the exit"
+        );
     }
 
     #[test]

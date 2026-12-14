@@ -1,0 +1,132 @@
+/* rein.json review and settings (ADR-147). Tokens only; see DESIGN.md. */
+
+.q-pc-path {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.q-pc-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+}
+
+.q-pc-warning {
+  display: flex;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 17px;
+}
+.q-pc-warning .q-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.q-pc-actions {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.q-pc-action {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+.q-pc-action + .q-pc-action {
+  border-top: 1px solid var(--line);
+}
+.q-pc-action > .q-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-2);
+}
+.q-pc-action-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.q-pc-action-name {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-pc-command {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 17px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-pc-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+}
+
+.q-pc-ignored {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+}
+.q-pc-ignored code {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.q-pc-hash {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.q-pc-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.q-pc-status.warn {
+  color: var(--warn);
+}
+.q-pc-status.danger {
+  color: var(--danger);
+}
+.q-pc-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  object-fit: contain;
+}

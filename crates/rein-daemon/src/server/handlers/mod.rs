@@ -26,10 +26,12 @@ pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
+pub(super) mod local_servers;
 pub(super) mod machine_appearance;
 pub(super) mod mcp;
 pub(super) mod memory;
 pub(super) mod network_access;
+pub(super) mod project_config;
 pub(super) mod projects;
 pub(super) mod proxy;
 pub(super) mod relay_status;
@@ -109,6 +111,7 @@ declare_services! {
     AcpAgents => acp_agents,
     Worktrees => worktrees,
     Projects => projects,
+    ProjectConfig => project_config,
     NetworkAccess => network_access,
     RelayStatus => relay_status,
     ConnectSignIn => connect_sign_in,
@@ -120,6 +123,7 @@ declare_services! {
     ThreadLifecycle => thread_lifecycle,
     ThreadExtras => thread_extras,
     Hosts => hosts,
+    LocalServers => local_servers,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
 }

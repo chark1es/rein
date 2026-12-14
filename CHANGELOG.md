@@ -7,6 +7,29 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test
+  and cleanup commands, worktree defaults (base branch, submodules) and an icon in `rein.json`.
+  Run an action from the ▷ menu in the thread header (on a phone, at the top of the ⋯ menu); its
+  output opens in a terminal. A setup action runs when rein creates a worktree for your thread, and
+  cleanup runs in a thread's worktree when it settles. Nothing runs until you review the file's
+  commands and approve that exact content on that computer; if the file changes, even while an
+  earlier command runs, rein asks again before the next one starts. Commands work as written on
+  Windows `cmd.exe`, quotes included, and finish there with nobody watching; a command of several
+  lines runs each line in turn, so `npm ci` on one line and `npm run build` on the next both run.
+  **Settings → Projects** shows each project's file and lets a project or the computer override its
+  settings. See [docs/project-config.md](docs/project-config.md).
+- **See a dev server running on another computer, from any device.** When the agent or a terminal
+  in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
+  `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
+  through a local forward on the desktop and phone apps, which carry the page over the same
+  encrypted connection (hot reload included). The phone's button reads **Open on this device**.
+  The hosted web app lists the servers and says to open them in the desktop or phone app. Each
+  computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
+  opening a server from another device needs terminal access. The computer checks that the port
+  still belongs to the thread right before each connection, and reaches it only on the address
+  the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
+  brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
+  looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
 - **MCP Apps in threads.** A tool that comes with an MCP App now shows it under the tool call, on
   the desktop, the phone and the web app, also through rein-connect. The app runs sandboxed with
   only the network it declared, can call only its own server's tools as far as the thread could,
@@ -19,8 +42,7 @@ All notable changes to rein are recorded here. The format follows
   even after a rename. See [docs/mcp.md](docs/mcp.md#mcp-apps).
 - **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
   "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text (`$A[i][j]$` is still
-  math), and copying keeps
-  the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
+  math), and copying keeps the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
   quotes too. Turn it off in Settings → Appearance to see the TeX as written. It loads only
   when a reply has math.
 - **A notice when a computer runs short.** When one of your computers is low on memory or disk

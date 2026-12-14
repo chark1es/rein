@@ -7,13 +7,16 @@ import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
 import type { HostLoad } from "./HostLoad";
 import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
+import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
+import type { ProjectActionEvent } from "./ProjectActionEvent";
 import type { ProjectCloneEvent } from "./ProjectCloneEvent";
 import type { ProtoError } from "./ProtoError";
 import type { ProxyEvent } from "./ProxyEvent";
 import type { ResponseBody } from "./ResponseBody";
 import type { ScheduleEvent } from "./ScheduleEvent";
 import type { TerminalExitNotice } from "./TerminalExitNotice";
+import type { TunnelCloseReason } from "./TunnelCloseReason";
 import type { UsageStreamEvent } from "./UsageStreamEvent";
 
 /**
@@ -102,4 +105,20 @@ enabled: boolean, } | { "kind": "project_clone_event",
 /**
  * The clone's latest state.
  */
-event: ProjectCloneEvent, };
+event: ProjectCloneEvent, } | { "kind": "project_action_event", 
+/**
+ * The run's latest state.
+ */
+event: ProjectActionEvent, } | { "kind": "local_servers_changed", 
+/**
+ * The new list.
+ */
+view: LocalServersView, } | { "kind": "tunnel_closed", 
+/**
+ * The tunnel's stream id.
+ */
+stream_id: number, 
+/**
+ * Why.
+ */
+reason: TunnelCloseReason, };

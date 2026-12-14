@@ -69,6 +69,7 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
+import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpAppDocument } from "./McpAppDocument";
 import type { McpAppToolInfo } from "./McpAppToolInfo";
@@ -94,8 +95,12 @@ import type { OutsideAgentView } from "./OutsideAgentView";
 import type { PairScope } from "./PairScope";
 import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
+import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
+import type { ProjectActionRun } from "./ProjectActionRun";
 import type { ProjectClone } from "./ProjectClone";
+import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
+import type { ProjectConfigView } from "./ProjectConfigView";
 import type { ProjectSettings } from "./ProjectSettings";
 import type { ProxyFailoverChoice } from "./ProxyFailoverChoice";
 import type { ProxyLimits } from "./ProxyLimits";
@@ -292,6 +297,12 @@ connect_sign_in?: boolean,
  */
 thread_extras?: boolean, 
 /**
+ * Whether the daemon reads `rein.json` and answers the project
+ * config requests (ADR-147). An older daemon omits it (`false`), so
+ * a client says to update that computer instead of asking.
+ */
+project_config?: boolean, 
+/**
  * Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
  */
 prompt_enhancement?: boolean, 
@@ -337,6 +348,13 @@ thread_watch?: boolean,
  * reads the list again, as it always did.
  */
 daemon_boot_id?: string, 
+/**
+ * Whether the daemon answers `LocalServers` requests and accepts
+ * `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
+ * daemon omits it (`false`); a client then says the computer needs an
+ * update instead of sending a request it cannot parse.
+ */
+local_servers?: boolean, 
 /**
  * This machine's load warnings (ADR-140); later changes come as
  * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
@@ -1230,7 +1248,23 @@ clones: Array<ProjectClone>, } | { "type": "project_settings",
 /**
  * The settings.
  */
-settings: ProjectSettings, } | { "type": "directories", 
+settings: ProjectSettings, } | { "type": "project_config", 
+/**
+ * The view.
+ */
+view: ProjectConfigView, } | { "type": "project_config_defaults", 
+/**
+ * The settings.
+ */
+defaults: ProjectConfigDefaults, } | { "type": "project_action_run", 
+/**
+ * The run.
+ */
+run: ProjectActionRun, } | { "type": "project_action_runs", 
+/**
+ * The runs.
+ */
+runs: Array<ProjectActionRun>, } | { "type": "directories", 
 /**
  * The listing.
  */
@@ -1346,4 +1380,20 @@ name: string,
 /**
  * Whether a person named it; `false` when `name` is the host name.
  */
-custom: boolean, } | { "type": "ack" };
+custom: boolean, } | { "type": "ack" } | { "type": "local_servers", 
+/**
+ * The list as this connection sees it.
+ */
+view: LocalServersView, } | { "type": "tunnel_opened", 
+/**
+ * The binary stream id for this tunnel, unique on the connection.
+ */
+stream_id: number, } | { "type": "preview_tunnel_settings", 
+/**
+ * The setting.
+ */
+settings: PreviewTunnelSettings, 
+/**
+ * Whether this connection may change it.
+ */
+editable: boolean, };
