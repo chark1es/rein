@@ -32,6 +32,7 @@ mod acp_agent;
 mod appearance;
 mod binary;
 mod blob;
+pub mod browser;
 mod client;
 mod common;
 pub mod computer_name;
@@ -81,6 +82,10 @@ pub use binary::{
 pub use blob::{
     AGENT_DISPLAY_INSTRUCTIONS, Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage,
     MessageImageUnavailable, UploadState, UploadTicket,
+};
+pub use browser::{
+    BrowserAgentSettings, BrowserCallError, BrowserCallResult, BrowserOp, BrowserRequest,
+    MAX_BROWSER_IMAGE, MAX_BROWSER_TEXT,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{

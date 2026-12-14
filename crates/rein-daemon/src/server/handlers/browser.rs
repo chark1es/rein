@@ -1,0 +1,79 @@
+//! The agent browser's setting, and desktop apps hosting agents' tabs
+//! (ADR-148). The calls themselves go out from the hub's tool provider
+//! (`crate::browser_agent`) on the hosting connection's own queue.
+
+use rein_protocol::{BrowserRequest, ClientRequest, PairScope, ProtoError, ResponseBody};
+use tokio::task::JoinHandle;
+
+use crate::server::Connection;
+
+/// Requests owned by this service.
+pub(super) fn matches(request: &ClientRequest) -> bool {
+    matches!(request, ClientRequest::Browser { .. })
+}
+
+pub(super) async fn handle(
+    conn: &Connection,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let ClientRequest::Browser { request } = request else {
+        return Err(crate::server::not_implemented(&request));
+    };
+    let service = &conn.state.browser_agent;
+    match request {
+        BrowserRequest::GetSettings => Ok(ResponseBody::BrowserSettings {
+            settings: service.settings(),
+            editable: crate::remote::authorize_scope(
+                &conn.state.devices,
+                &conn.origin,
+                PairScope::Admin,
+            )
+            .is_ok(),
+        }),
+        BrowserRequest::SetAgentAccess { enabled } => {
+            let settings = service.set_enabled(enabled).map_err(|error| {
+                ProtoError::new(
+                    rein_protocol::ProtoErrorCode::Internal,
+                    format!("the agent browser setting could not be saved: {error}"),
+                    "Check that rein can write its data folder, then try again",
+                )
+            })?;
+            conn.audit(
+                "browser_agent.set",
+                None,
+                None,
+                serde_json::json!({ "enabled": enabled }),
+            );
+            Ok(ResponseBody::BrowserSettings {
+                settings,
+                editable: true,
+            })
+        }
+        BrowserRequest::Host { enabled } => {
+            if enabled {
+                if !service.enabled() {
+                    return Err(ProtoError::new(
+                        rein_protocol::ProtoErrorCode::InvalidRequest,
+                        "agent browser access is off on this computer",
+                        "Turn it on in Settings → Labs → Agent browser access",
+                    ));
+                }
+                service.host(conn.browser_connection, conn.tx.clone());
+            } else {
+                service.unhost(conn.browser_connection);
+            }
+            Ok(ResponseBody::Ack)
+        }
+        BrowserRequest::Reply { call_id, result } => {
+            // A reply nobody waits for (it timed out, or another connection's
+            // call) is dropped; the client has nothing to do about it.
+            service.reply(conn.browser_connection, call_id, result);
+            Ok(ResponseBody::Ack)
+        }
+    }
+}
+
+/// Nothing to forward per connection: calls go out from the tool provider.
+pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
+    tokio::spawn(async {})
+}

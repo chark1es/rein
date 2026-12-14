@@ -538,6 +538,7 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            browser_connection: 0,
         };
 
         // Drop the handler while the claim is in flight, the way a closed
@@ -699,6 +700,7 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            browser_connection: 0,
         };
 
         let error = handle(

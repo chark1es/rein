@@ -2710,6 +2710,12 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::local_servers::LocalServersRequest,
     },
+    /// Agents using the built-in browser (ADR-148). Only a daemon whose
+    /// `hello` reports `browser_agent` understands it.
+    Browser {
+        /// The operation.
+        request: crate::browser::BrowserRequest,
+    },
     /// Sets this computer's colour (ADR-150), or clears it with `None`.
     ///
     /// Answered with [`crate::ResponseBody::MachineAppearance`]; every
@@ -2994,6 +3000,7 @@ impl ClientRequest {
             },
             Self::Memory { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
+            Self::Browser { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. } => View,

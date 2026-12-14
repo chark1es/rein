@@ -162,6 +162,8 @@ pub struct AppState {
     pub uptime: Arc<crate::uptime::UptimeTracker>,
     /// Dev servers threads started, and the preview tunnel setting (ADR-158).
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
+    /// Agents using the built-in browser of a desktop app (ADR-148).
+    pub browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1133,6 +1135,8 @@ struct Connection {
     /// The preview tunnels this connection opened and the thread whose
     /// dev servers it follows (ADR-158).
     local_servers: Arc<crate::local_servers::ConnectionServers>,
+    /// This connection's id for hosting agents' browser tabs (ADR-148).
+    browser_connection: u64,
 }
 
 impl Connection {
@@ -1598,6 +1602,7 @@ where
     // Holds `admin` while this device does, so a sign-in it starts can tell
     // when it lost it.
     let setup_client = handlers::harness_setup::setup_client(&state.devices, &origin);
+    let state_browser_connection = state.browser_agent.connection_id();
     let mut connection = Connection {
         state,
         hello_done: false,
@@ -1616,6 +1621,7 @@ where
         thread_watch: Arc::default(),
         setup_client,
         local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+        browser_connection: state_browser_connection,
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1665,6 +1671,11 @@ where
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
+    // A host that went away fails the calls waiting on it (ADR-148).
+    connection
+        .state
+        .browser_agent
+        .unhost(connection.browser_connection);
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection
@@ -2049,6 +2060,7 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
+                            browser_agent: true,
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
@@ -4383,6 +4395,7 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            browser_connection: state.browser_agent.connection_id(),
         };
         (connection, rx)
     }

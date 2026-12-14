@@ -183,6 +183,7 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: client,
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            browser_connection: 0,
         };
         (connection, rx)
     }

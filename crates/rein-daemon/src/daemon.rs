@@ -931,6 +931,17 @@ impl DaemonBuilder {
         outside.set_memory(Arc::clone(&memory));
         memory.start();
 
+        // Agents using a desktop app's built-in browser (ADR-148): the tools
+        // list only while Labs → Agent browser access is on.
+        let browser_agent =
+            crate::browser_agent::BrowserAgentService::new(self.config.data_dir.clone());
+        mcp.hub()
+            .register_provider(Arc::new(crate::browser_agent::BrowserToolsProvider::new(
+                Arc::clone(&browser_agent),
+                Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )));
+
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
         let subagents = Arc::new(
@@ -1095,6 +1106,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            browser_agent,
         })
     }
 }
@@ -1153,6 +1165,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Agents using a desktop app's built-in browser (ADR-148).
+    browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
 }
@@ -1501,6 +1515,7 @@ impl Daemon {
                 service.start();
                 service
             },
+            browser_agent: Arc::clone(&self.browser_agent),
         };
 
         // The network listener serves a restricted router: liveness and the
