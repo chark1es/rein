@@ -87,6 +87,7 @@
     "describeFirst": "请先描述任务。",
     "chatTitle": "新聊天",
     "close": "关闭新对话",
+    "back": "返回",
     "changeProject": "更换项目",
     "changeProjectNamed": "更换项目（{{name}}）",
     "chooseProject": "选择项目",

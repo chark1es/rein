@@ -87,6 +87,7 @@
     "describeFirst": "先にタスクを説明してください。",
     "chatTitle": "新しいチャット",
     "close": "新しいスレッドを閉じる",
+    "back": "戻る",
     "changeProject": "プロジェクトを変更",
     "changeProjectNamed": "プロジェクトを変更（{{name}}）",
     "chooseProject": "プロジェクトを選択",

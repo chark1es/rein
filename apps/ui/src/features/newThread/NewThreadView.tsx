@@ -1719,7 +1719,9 @@ export function NewThreadView() {
             onClick={closeNewThread}
           >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {t("thread:header.inbox")}
+            {/* Names the screen it returns to: the inbox, or (over a
+                thread) just Back. */}
+            {onStartScreen ? t("thread:header.inbox") : t("newThread.back")}
           </button>
           <span className="ttl">{title}</span>
           <span className="q-ph-nav-actions" />

@@ -89,6 +89,7 @@
     "describeFirst": "Describe the task first.",
     "chatTitle": "New chat",
     "close": "Close new thread",
+    "back": "Back",
     "changeProject": "Change project",
     "changeProjectNamed": "Change project ({{name}})",
     "chooseProject": "Choose a project",

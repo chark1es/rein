@@ -2298,6 +2298,24 @@ describe("NewThreadView drafts", () => {
     expect(mock.closeNewThread).toHaveBeenCalled();
   });
 
+  it("names the screen a phone's back button returns to", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.phone = true;
+    mock.state.ui.route = { kind: "inbox" };
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("button", { name: "Close new thread" }).textContent).toBe("Inbox");
+    view.unmount();
+
+    // Over a thread it goes back to that thread, not the inbox.
+    mock.state.ui.route = { kind: "thread" };
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("button", { name: "Close new thread" }).textContent).toBe("Back");
+  });
+
   it("drops the heading on a short phone and puts the project and computer over the composer", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
