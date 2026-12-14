@@ -44,6 +44,7 @@ import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 
 /**
  * The connection while it is coming up and nothing is wrong yet (ADR-092):
@@ -289,6 +290,7 @@ export function PhoneInbox() {
             }
           />
         )}
+        {noComputer ? null : <PhoneLoadGate />}
         <div className="h-4" />
       </div>
     </>

@@ -805,6 +805,15 @@ pub trait HarnessSession: Send {
         None
     }
 
+    /// The harness process's id, which on Unix also leads its process group.
+    ///
+    /// The daemon reads it once, as the session goes live, to attribute
+    /// memory and CPU to the thread and to raise the process's OOM score
+    /// (ADR-140). Adapters without a process of their own keep the default.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
     /// The harness-native session id, once the harness reported it.
     ///
     /// Adapters that cannot report one keep the default (`None`); the daemon

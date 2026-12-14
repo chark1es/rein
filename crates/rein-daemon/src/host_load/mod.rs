@@ -1,0 +1,510 @@
+//! This machine's load warnings (ADR-140).
+//!
+//! A sampler reads the machine every [`SAMPLE_INTERVAL`]: available memory,
+//! free disk on the volumes rein keeps data and projects on, and CPU load
+//! per core. [`levels`] grades each with hysteresis. While memory or CPU is
+//! short it also reads the process table and sums each live thread's harness
+//! tree ([`agents`]), so the warning can name the heaviest agents.
+//!
+//! `Hello` reads the current state, and each connection forwards a change
+//! as `HostLoadChanged` on the `hosts` topic. A change of
+//! level is sent at once; a change only in the figures or the agents named
+//! waits at least [`DETAIL_GAP`] after the last one, so a loaded machine
+//! does not stream updates.
+
+pub(crate) mod agents;
+pub(crate) mod levels;
+pub(crate) mod oom;
+pub(crate) mod system;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use rein_protocol::{HostLoad, LoadKind, LoadLevel};
+use tokio::sync::broadcast;
+
+use self::agents::{CpuMemory, Proc, Root};
+use self::levels::{Grader, Sample};
+
+/// How often the machine is read.
+pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long one read may take (a stuck network volume) before that sample
+/// is skipped.
+const SAMPLE_DEADLINE: Duration = Duration::from_secs(10);
+/// How often the list of volumes (the data folder and every project) is
+/// read again.
+const PATHS_REFRESH: Duration = Duration::from_secs(60);
+/// The least time between two updates that change no level.
+pub(crate) const DETAIL_GAP: Duration = Duration::from_secs(30);
+/// The most volumes checked, so a machine with hundreds of projects does
+/// not stat them all every few seconds.
+const MAX_PATHS: usize = 32;
+
+/// The live threads' harness processes.
+#[async_trait]
+pub(crate) trait AgentSource: Send + Sync {
+    /// Every live session's harness process, with its thread.
+    async fn live_agents(&self) -> Vec<Root>;
+}
+
+/// Where rein keeps data and projects.
+#[async_trait]
+pub(crate) trait VolumeSource: Send + Sync {
+    /// Folders whose volumes count: the data folder, the managed projects
+    /// folder and every project.
+    async fn paths(&self) -> Vec<PathBuf>;
+}
+
+/// Reads the machine; the real one is [`system`], tests give their own.
+pub(crate) trait Probe: Send + Sync {
+    fn sample(&self, paths: &[PathBuf]) -> Sample;
+    fn process_table(&self) -> Option<Vec<Proc>>;
+}
+
+/// The machine this daemon runs on.
+struct SystemProbe {
+    reader: Mutex<system::SystemReader>,
+}
+
+impl Probe for SystemProbe {
+    fn sample(&self, paths: &[PathBuf]) -> Sample {
+        self.reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sample(paths)
+    }
+
+    fn process_table(&self) -> Option<Vec<Proc>> {
+        system::process_table()
+    }
+}
+
+/// The data folder, the managed root and every registered project.
+pub(crate) struct ProjectVolumes {
+    /// The daemon's data folder.
+    pub data_dir: PathBuf,
+    /// The projects, and the folder new ones are cloned into.
+    pub projects: Arc<crate::projects::ProjectService>,
+}
+
+#[async_trait]
+impl VolumeSource for ProjectVolumes {
+    async fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.data_dir.clone(), self.projects.managed_root()];
+        for project in self.projects.list().await {
+            paths.push(PathBuf::from(project.path));
+        }
+        paths.dedup();
+        paths.truncate(MAX_PATHS);
+        paths
+    }
+}
+
+/// The current load state and the task that keeps it current.
+pub struct HostLoadService {
+    current: Mutex<HostLoad>,
+    changes: broadcast::Sender<HostLoad>,
+}
+
+impl Default for HostLoadService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostLoadService {
+    /// A service with a calm state and no sampler yet.
+    pub fn new() -> Self {
+        Self {
+            current: Mutex::new(HostLoad::default()),
+            changes: broadcast::channel(16).0,
+        }
+    }
+
+    /// The state now, as `Hello` says it.
+    pub fn current(&self) -> HostLoad {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Every change from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<HostLoad> {
+        self.changes.subscribe()
+    }
+
+    /// Lowers the daemon's OOM score where allowed, then samples this
+    /// machine until the daemon stops.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        agents: Arc<dyn AgentSource>,
+        volumes: Arc<dyn VolumeSource>,
+    ) -> tokio::task::JoinHandle<()> {
+        match oom::protect_daemon() {
+            oom::DaemonProtection::Lowered => {
+                tracing::info!(
+                    adj = oom::DAEMON_SCORE_ADJ,
+                    "the OOM killer picks agents before this daemon"
+                );
+            }
+            oom::DaemonProtection::NotAllowed => {
+                tracing::info!(
+                    "this daemon may not lower its own OOM score; agents are raised instead"
+                );
+            }
+            oom::DaemonProtection::Unavailable => {}
+        }
+        let probe: Arc<dyn Probe> = Arc::new(SystemProbe {
+            reader: Mutex::new(system::SystemReader::default()),
+        });
+        let service = Arc::clone(self);
+        tokio::spawn(async move { service.run(probe, agents, volumes).await })
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        probe: Arc<dyn Probe>,
+        agents: Arc<dyn AgentSource>,
+        volumes: Arc<dyn VolumeSource>,
+    ) {
+        let mut sampler = Sampler::new(probe, agents, volumes);
+        let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Some(load) = sampler.tick().await {
+                self.publish(load);
+            }
+        }
+    }
+
+    fn publish(&self, load: HostLoad) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == load {
+            return;
+        }
+        *current = load.clone();
+        // Sent under the lock, so changes go out in the order they were made.
+        let _ = self.changes.send(load);
+    }
+}
+
+/// One machine's sampling state from tick to tick.
+pub(crate) struct Sampler {
+    probe: Arc<dyn Probe>,
+    agents: Arc<dyn AgentSource>,
+    volumes: Arc<dyn VolumeSource>,
+    paths: Vec<PathBuf>,
+    paths_at: Option<Instant>,
+    grader: Grader,
+    cpu: Arc<Mutex<CpuMemory>>,
+    /// What was last published, and when.
+    published: HostLoad,
+    published_at: Option<Instant>,
+    /// Set while a read that overran its deadline still runs: the next one
+    /// waits for it instead of piling up blocked threads.
+    stuck: Option<tokio::task::JoinHandle<()>>,
+    started: Instant,
+}
+
+impl Sampler {
+    pub(crate) fn new(
+        probe: Arc<dyn Probe>,
+        agents: Arc<dyn AgentSource>,
+        volumes: Arc<dyn VolumeSource>,
+    ) -> Self {
+        Self {
+            probe,
+            agents,
+            volumes,
+            paths: Vec::new(),
+            paths_at: None,
+            grader: Grader::default(),
+            cpu: Arc::new(Mutex::new(CpuMemory::default())),
+            published: HostLoad::default(),
+            published_at: None,
+            stuck: None,
+            started: Instant::now(),
+        }
+    }
+
+    /// Reads the machine once; returns the state to publish, if it changed
+    /// enough to send.
+    pub(crate) async fn tick(&mut self) -> Option<HostLoad> {
+        if let Some(stuck) = &self.stuck {
+            if !stuck.is_finished() {
+                return None;
+            }
+            self.stuck = None;
+        }
+        if self
+            .paths_at
+            .is_none_or(|at| at.elapsed() >= PATHS_REFRESH)
+        {
+            self.paths = self.volumes.paths().await;
+            self.paths_at = Some(Instant::now());
+        }
+        let probe = Arc::clone(&self.probe);
+        let paths = self.paths.clone();
+        let sample = self
+            .blocking(move || probe.sample(&paths))
+            .await?;
+        self.grader.step(&sample, chrono::Utc::now());
+
+        let memory = self.grader.level(LoadKind::Memory);
+        let cpu = self.grader.level(LoadKind::Cpu);
+        let disk = self.grader.level(LoadKind::Disk);
+        let agents = if memory > LoadLevel::None || cpu > LoadLevel::None {
+            self.heaviest(cpu > memory).await
+        } else {
+            // Rates start over the next time the table is read.
+            self.cpu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            Vec::new()
+        };
+        let load = HostLoad {
+            memory,
+            disk,
+            cpu,
+            since: self.grader.episodes(),
+            memory_available_bytes: (memory > LoadLevel::None)
+                .then_some(sample.memory_available)
+                .flatten()
+                .map(agents::round_coarsely),
+            disk_free_bytes: (disk > LoadLevel::None)
+                .then(|| sample.volumes.iter().map(|volume| volume.free).min())
+                .flatten()
+                .map(agents::round_coarsely),
+            agents,
+        };
+        self.decide(load)
+    }
+
+    /// Whether `load` is sent now: a level change at once, anything else
+    /// only [`DETAIL_GAP`] after the last update.
+    fn decide(&mut self, load: HostLoad) -> Option<HostLoad> {
+        if load == self.published {
+            return None;
+        }
+        let levels_changed = LoadKind::ALL
+            .iter()
+            .any(|kind| load.level(*kind) != self.published.level(*kind));
+        let gap_passed = self
+            .published_at
+            .is_none_or(|at| at.elapsed() >= DETAIL_GAP);
+        if !levels_changed && !gap_passed {
+            return None;
+        }
+        self.published = load.clone();
+        self.published_at = Some(Instant::now());
+        Some(load)
+    }
+
+    /// The heaviest agents now, by CPU when that is the worse shortage and
+    /// a rate exists, else by memory.
+    async fn heaviest(&mut self, by_cpu: bool) -> Vec<rein_protocol::LoadAgent> {
+        let roots = self.agents.live_agents().await;
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let probe = Arc::clone(&self.probe);
+        let cpu = Arc::clone(&self.cpu);
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let usage = self
+            .blocking(move || {
+                let table = probe.process_table()?;
+                let mut cpu = cpu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                Some(agents::attribute(&table, &roots, &mut cpu, now_ms))
+            })
+            .await
+            .flatten()
+            .unwrap_or_default();
+        let has_rate = usage.iter().any(|usage| usage.cpu_cores.is_some());
+        agents::heaviest(&usage, by_cpu && has_rate)
+    }
+
+    /// Runs `work` on a blocking thread, giving up on it (this tick only)
+    /// after [`SAMPLE_DEADLINE`].
+    async fn blocking<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = sender.send(work());
+        });
+        match tokio::time::timeout(SAMPLE_DEADLINE, receiver).await {
+            Ok(Ok(value)) => Some(value),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                tracing::warn!("reading this machine's load took too long; skipping a sample");
+                self.stuck = Some(task);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rein_protocol::{HarnessKind, ThreadId};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    struct FakeProbe {
+        sample: Mutex<Sample>,
+        table: Mutex<Vec<Proc>>,
+        table_reads: Mutex<u32>,
+    }
+
+    impl Probe for FakeProbe {
+        fn sample(&self, _paths: &[PathBuf]) -> Sample {
+            self.sample.lock().unwrap().clone()
+        }
+
+        fn process_table(&self) -> Option<Vec<Proc>> {
+            *self.table_reads.lock().unwrap() += 1;
+            Some(self.table.lock().unwrap().clone())
+        }
+    }
+
+    struct FakeAgents(Vec<Root>);
+
+    #[async_trait]
+    impl AgentSource for FakeAgents {
+        async fn live_agents(&self) -> Vec<Root> {
+            self.0.clone()
+        }
+    }
+
+    struct NoVolumes;
+
+    #[async_trait]
+    impl VolumeSource for NoVolumes {
+        async fn paths(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    fn proc(pid: u32, ppid: u32, rss: u64) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            start: 1,
+            rss_bytes: rss,
+            cpu_ms: 0,
+        }
+    }
+
+    fn memory(available: u64) -> Sample {
+        Sample {
+            memory_available: Some(available),
+            memory_total: Some(16 * GIB),
+            ..Sample::default()
+        }
+    }
+
+    fn sampler(probe: &Arc<FakeProbe>) -> Sampler {
+        Sampler::new(
+            Arc::clone(probe) as Arc<dyn Probe>,
+            Arc::new(FakeAgents(vec![
+                Root {
+                    thread_id: ThreadId::new("t_small"),
+                    harness: HarnessKind::Codex,
+                    pid: 10,
+                },
+                Root {
+                    thread_id: ThreadId::new("t_big"),
+                    harness: HarnessKind::ClaudeCode,
+                    pid: 20,
+                },
+            ])),
+            Arc::new(NoVolumes),
+        )
+    }
+
+    fn fake(sample: Sample) -> Arc<FakeProbe> {
+        Arc::new(FakeProbe {
+            sample: Mutex::new(sample),
+            table: Mutex::new(vec![
+                proc(10, 1, 200 * MIB),
+                proc(20, 1, 3 * GIB),
+                proc(21, 20, GIB),
+            ]),
+            table_reads: Mutex::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_calm_machine_publishes_nothing_and_reads_no_process_table() {
+        let probe = fake(memory(8 * GIB));
+        let mut sampler = sampler(&probe);
+        for _ in 0..10 {
+            assert_eq!(sampler.tick().await, None);
+        }
+        assert_eq!(*probe.table_reads.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn short_memory_names_the_heaviest_agents_with_their_whole_tree() {
+        let probe = fake(memory(500 * MIB));
+        let mut sampler = sampler(&probe);
+        // The first sample is not enough on its own.
+        assert_eq!(sampler.tick().await, None);
+        let load = sampler.tick().await.expect("a level change");
+        assert_eq!(load.memory, LoadLevel::Severe);
+        assert!(load.since.memory.is_some());
+        assert_eq!(load.memory_available_bytes, Some(500 * MIB));
+        let named: Vec<(&str, u64)> = load
+            .agents
+            .iter()
+            .map(|agent| (agent.thread_id.as_str(), agent.memory_bytes))
+            .collect();
+        assert_eq!(named, [("t_big", 4 * GIB), ("t_small", 200 * MIB)]);
+    }
+
+    #[tokio::test]
+    async fn figures_alone_wait_for_the_gap_but_a_level_change_does_not() {
+        let probe = fake(memory(500 * MIB));
+        let mut sampler = sampler(&probe);
+        sampler.tick().await;
+        let first = sampler.tick().await.expect("severe");
+        // The heavy agent grows: same level, so nothing is sent yet.
+        probe.table.lock().unwrap()[2].rss_bytes = 4 * GIB;
+        assert_eq!(sampler.tick().await, None);
+        // Memory recovers: three calm samples, then the change goes at once.
+        *probe.sample.lock().unwrap() = memory(8 * GIB);
+        assert_eq!(sampler.tick().await, None);
+        assert_eq!(sampler.tick().await, None);
+        let calm = sampler.tick().await.expect("calm again");
+        assert_eq!(calm.memory, LoadLevel::None);
+        assert!(calm.agents.is_empty());
+        assert_ne!(calm, first);
+    }
+
+    #[tokio::test]
+    async fn the_service_forwards_each_published_state() {
+        let service = HostLoadService::new();
+        let mut changes = service.subscribe();
+        let load = HostLoad {
+            disk: LoadLevel::Elevated,
+            ..HostLoad::default()
+        };
+        service.publish(load.clone());
+        assert_eq!(changes.try_recv().expect("a change"), load);
+        // The same state again is not a change.
+        service.publish(load.clone());
+        assert!(changes.try_recv().is_err());
+        assert_eq!(service.current(), load);
+    }
+}

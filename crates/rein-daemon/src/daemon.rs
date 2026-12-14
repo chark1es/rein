@@ -1411,6 +1411,15 @@ impl Daemon {
         );
         self.alerts.start().await;
         let uptime = Arc::new(crate::uptime::UptimeTracker::open(&config.data_dir));
+        // This machine's load warnings (ADR-140): sampled until the daemon stops.
+        let host_load = Arc::new(crate::host_load::HostLoadService::new());
+        host_load.start(
+            Arc::new(ManagerAgents(Arc::clone(&self.manager))),
+            Arc::new(crate::host_load::ProjectVolumes {
+                data_dir: config.data_dir.clone(),
+                projects: Arc::clone(&self.projects),
+            }),
+        );
         let state = AppState {
             manager: Arc::clone(&self.manager),
             subagents: Arc::clone(&self.subagents),
@@ -1449,6 +1458,7 @@ impl Daemon {
             harness_commands: Arc::clone(&self.harness_commands),
             account_limits: Arc::clone(&self.account_limits),
             host_updates: Arc::clone(&self.host_updates),
+            host_load,
             acp_agents: Arc::clone(&self.acp_agents),
             projects: Arc::clone(&self.projects),
             import: Arc::clone(&self.import),
@@ -2362,5 +2372,15 @@ mod tests {
             Some(extra.0)
         );
         assert_eq!(outside_serving_socket(&[bound("192.168.1.5:47800")]), None);
+    }
+}
+
+/// The thread manager as the load sampler's list of agents (ADR-140).
+struct ManagerAgents(Arc<ThreadManager>);
+
+#[async_trait::async_trait]
+impl crate::host_load::AgentSource for ManagerAgents {
+    async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
+        self.0.live_agents().await
     }
 }

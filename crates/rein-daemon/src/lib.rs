@@ -57,6 +57,7 @@ pub mod harness_models;
 pub mod harness_setup;
 pub mod harness_versions;
 pub mod harnesses;
+pub mod host_load;
 pub mod host_update;
 pub mod hosts;
 pub mod import;

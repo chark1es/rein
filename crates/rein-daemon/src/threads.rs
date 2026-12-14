@@ -1528,6 +1528,39 @@ struct AgentFacts {
 /// requests while a harness accepts input.
 type SharedSession = Arc<Mutex<Box<dyn HarnessSession>>>;
 
+/// How long a force stop waits for the Stop, and then for the turn to end,
+/// before it ends the agent's processes itself (ADR-140).
+const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// A live session's harness process (ADR-140).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgentProcess {
+    pid: u32,
+    /// Its start time where the platform says it cheaply (Linux), so a
+    /// force stop never signals a later process that reused the pid.
+    start: Option<u64>,
+}
+
+impl AgentProcess {
+    /// The process `pid`, just started: the kernel picks it after the agents
+    /// (where allowed) and its start time is noted.
+    fn live(pid: u32) -> Self {
+        crate::host_load::oom::expose_agent(pid);
+        Self {
+            pid,
+            start: crate::host_load::system::start_time(pid),
+        }
+    }
+
+    /// Whether `pid` still names this process.
+    fn still_running(&self) -> bool {
+        match self.start {
+            Some(start) => crate::host_load::system::start_time(self.pid) == Some(start),
+            None => true,
+        }
+    }
+}
+
 /// One journaled message with the ids a handoff needs to leave prompts out.
 struct HistoryMessage {
     /// The turn it was journaled under.
@@ -1977,6 +2010,10 @@ enum SessionSlot {
         /// after the capped turn settled still arms a resume that belongs to
         /// the same grant, and that resume is refused if the grant is revoked.
         grant: Option<WorkGrant>,
+        /// The harness process, read once as the session went live: what the
+        /// load sampler attributes memory and CPU to, and what a force stop
+        /// ends when the turn does not (ADR-140).
+        process: Option<AgentProcess>,
     },
 }
 
@@ -4550,6 +4587,7 @@ impl ThreadRecord {
             applied_limit_reset,
             ceiling,
             grant,
+            process,
         } = std::mem::replace(&mut self.session, SessionSlot::None)
         else {
             return;
@@ -4562,6 +4600,7 @@ impl ThreadRecord {
                 applied_limit_reset,
                 ceiling,
                 grant,
+                process,
             };
             return;
         }
@@ -10341,6 +10380,95 @@ impl ThreadManager {
         result
     }
 
+    /// Every live session's harness process, with its thread (ADR-140).
+    pub(crate) async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
+        let handles: Vec<ThreadHandle> = {
+            let threads = self.inner.threads.lock().await;
+            threads.values().cloned().collect()
+        };
+        let mut agents = Vec::new();
+        for handle in handles {
+            let record = handle.lock().await;
+            if let SessionSlot::Live {
+                process: Some(process),
+                ..
+            } = &record.session
+            {
+                agents.push(crate::host_load::agents::Root {
+                    thread_id: record.meta.thread_id.clone(),
+                    harness: record.meta.harness,
+                    pid: process.pid,
+                });
+            }
+        }
+        agents
+    }
+
+    /// Force-stops a thread's agent to free its machine (ADR-140).
+    ///
+    /// A running turn is stopped as Stop does, and given a few seconds to
+    /// end; the session is then retired, which ends the harness and every
+    /// process it started, and the next message starts a fresh one. A turn
+    /// that does not end in time has its harness's process tree killed: the
+    /// session's own exit handling then ends the turn. A thread with no
+    /// live agent has nothing to stop, and that is not an error.
+    pub async fn force_stop_agent(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let (running, generation) = {
+            let record = handle.lock().await;
+            (
+                record.active.is_some(),
+                match &record.session {
+                    SessionSlot::Live { generation, .. } => Some(*generation),
+                    SessionSlot::None | SessionSlot::Starting(_) => None,
+                },
+            )
+        };
+        if running {
+            // A Stop that waits on a wedged session must not hold this one.
+            match tokio::time::timeout(FORCE_STOP_GRACE, self.interrupt(thread_id)).await {
+                Ok(Ok(())) | Err(_) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%thread_id, %error, "force stop: the turn's stop was refused");
+                }
+            }
+            let deadline = tokio::time::Instant::now() + FORCE_STOP_GRACE;
+            while handle.lock().await.active.is_some() && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        let mut record = handle.lock().await;
+        if record.active.is_none() {
+            // The turn ended (or none ran): retire the session the way an idle
+            // one is, so the next start waits for this process to be gone.
+            let retired = record.retire_idle_session(generation);
+            drop(record);
+            if let Some((session, done)) = retired {
+                self.inner
+                    .retire_in_background(thread_id.clone(), session, done);
+            }
+            return Ok(());
+        }
+        // The turn did not end: end its harness's processes. Still under the
+        // record lock, so the slot still names the session the pid belongs to.
+        if let SessionSlot::Live {
+            generation: current,
+            process: Some(process),
+            ..
+        } = &record.session
+            && *current == generation
+            && process.still_running()
+        {
+            tracing::info!(%thread_id, pid = process.pid, "force stop: ending the agent's processes");
+            crate::host_load::system::end_process_tree(process.pid);
+        }
+        Ok(())
+    }
+
     /// Interrupts the running turn.
     ///
     /// Stop targets one turn, never "whatever is running now". The turn's
@@ -15741,6 +15869,7 @@ impl Inner {
         let stream = session.events();
         let health = session.transport_health();
         let controls = session.controls();
+        let process = session.process_id().map(AgentProcess::live);
         let session: SharedSession = Arc::new(Mutex::new(session));
         // No settings lock here: it is not what keeps a value the person picked
         // while the harness was booting. The only write below that could undo
@@ -15770,6 +15899,7 @@ impl Inner {
                 applied_limit_reset: None,
                 ceiling: turn.ceiling(),
                 grant: turn.grant().cloned(),
+                process,
             };
             record.native_memory = native_memory.take();
             // A new session that names a catalogue replaces the last one; a

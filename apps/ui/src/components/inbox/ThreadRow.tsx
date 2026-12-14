@@ -35,6 +35,7 @@ import { threadMenuModel } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
+import { RowLoadMark } from "@/features/hostLoad/RowLoadMark";
 
 /** A row's part in a drag or a range action (`useThreadDrag`). */
 export type RowDrag = {
@@ -369,6 +370,7 @@ export function ThreadRow({
                   aria-label={t("row.pinned")}
                 />
               ) : null}
+              <RowLoadMark rowId={thread.thread_id} />
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
             <span className="q-row-l2">

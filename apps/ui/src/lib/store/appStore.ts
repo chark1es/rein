@@ -10,6 +10,7 @@ import {
 } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { getThreadSettings } from "@/features/threads/settings";
+import { wireHostLoad } from "@/features/hostLoad/hostLoadStore";
 import type {
   ActivePlacement,
   ApprovalDecision,
@@ -2091,6 +2092,9 @@ function wireClient(app: ReinClient): void {
       forgetRefusedHost(app);
     }
   });
+
+  // Each computer's load warnings (ADR-140), kept by computer.
+  wireHostLoad(app, () => machineOfClient(app));
 
   // The daemon learnt of a release after its hello (ADR-138): what that
   // computer can update to is kept current, wherever it is.

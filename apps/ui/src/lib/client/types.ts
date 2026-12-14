@@ -2,6 +2,7 @@ import type {
   DeviceInfo,
   Event,
   HostId,
+  HostLoad,
   HostSummary,
   ProtoError,
   SelfUpdate,
@@ -92,6 +93,12 @@ export type ReadyInfo = {
    * be updated from elsewhere.
    */
   selfUpdate: SelfUpdate | null;
+  /**
+   * The machine's load warnings (ADR-140): its `hello`'s, or a newer
+   * `host_load_changed` that came before this ready. `null` from an older
+   * daemon, which reports none and cannot force-stop an agent.
+   */
+  hostLoad?: HostLoad | null;
   deviceId: string;
   /**
    * The connect machine the daemon owns, when it is signed in.
