@@ -777,7 +777,15 @@ export function NewThreadView() {
       window.setTimeout(() => {
         const active = document.activeElement;
         if (active === box) return;
-        if (active && active !== document.body && active.closest("[data-testid=new-thread-view]"))
+        // Inside the draft, a field or the heading's picker keeps the cursor
+        // (the person, or "or start without a project", put it there). A
+        // button the closing chooser handed focus back to does not.
+        if (
+          active instanceof HTMLElement &&
+          active.closest("[data-testid=new-thread-view]") &&
+          (active.isContentEditable ||
+            active.matches("input, textarea, select, [data-draft-project-trigger]"))
+        )
           return;
         // A field the person is already typing in elsewhere keeps the cursor.
         if (editableOutsideDraft()) return;

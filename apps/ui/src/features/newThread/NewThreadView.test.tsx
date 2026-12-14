@@ -2503,6 +2503,22 @@ describe("NewThreadView drafts", () => {
     expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
   });
 
+  it("puts the cursor in the task box on a phone even when the chooser handed it to the back button", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadChooserOpen = true;
+    mock.phone = true;
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    // The full-screen chooser closes and returns focus to the nav bar.
+    act(() => screen.getByRole("button", { name: "Back" }).focus());
+
+    mock.state.ui.newThreadChooserOpen = false;
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(document.activeElement).toBe(textarea()));
+  });
+
   it("leaves the cursor in a field the person is typing in elsewhere", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
