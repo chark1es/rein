@@ -542,3 +542,199 @@ async fn a_suggestion_is_never_journalled() {
     assert!(summary.suggested_prompt.is_none());
     reopened.shutdown().await;
 }
+
+/// A manager over `catalog` with a real attachment store, and one attachment
+/// already uploaded to it (a text file: an image upload must decode).
+async fn manager_with_upload(
+    catalog: StaticHarnessCatalog,
+    host: HostId,
+    dir: &std::path::Path,
+) -> (ThreadManager, AttachmentId) {
+    let store = Arc::new(
+        crate::blobs::BlobStore::open(
+            dir.join("blobs"),
+            dir.join("attachments"),
+            1024 * 1024,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("store"),
+    );
+    let bytes = b"the header overlaps the menu";
+    let upload = store
+        .begin_upload(
+            crate::blobs::UploadOwner::Local,
+            "layout-notes.txt",
+            bytes.len() as u64,
+            None,
+        )
+        .expect("upload");
+    store
+        .append_chunk(crate::blobs::UploadOwner::Local, upload.stream_id, 0, bytes)
+        .expect("chunk");
+    let blob = store
+        .commit_upload(
+            crate::blobs::UploadOwner::Local,
+            &upload.upload_id,
+            blake3::hash(bytes).to_hex().as_str(),
+        )
+        .await
+        .expect("commit");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = ThreadManager::open(
+        journal,
+        Arc::new(catalog),
+        host,
+        ThreadManagerOptions {
+            tick_interval: Duration::from_secs(3600),
+            ..ThreadManagerOptions::default()
+        },
+        Some(store as Arc<dyn AttachmentResolver>),
+    )
+    .await
+    .expect("manager");
+    (manager, blob.id)
+}
+
+/// The last message the harness took is what a repeat is measured against,
+/// a steer included: a steer with a file followed by a prediction of
+/// the same words would send them without the file.
+#[tokio::test]
+async fn a_repeat_of_a_steer_with_attachments_is_dropped() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = tempfile::tempdir().expect("store dir");
+    // The turn keeps running until the test completes it.
+    let (codex, injector) = FakeHarness::with_events(vec![HarnessEvent::TextDelta {
+        text: "working".into(),
+    }])
+    .with_kind(HarnessKind::Codex)
+    .with_event_injector();
+    let host = HostId::new("host_suggestions");
+    let (manager, image) = manager_with_upload(
+        StaticHarnessCatalog::with(Arc::new(codex)),
+        host.clone(),
+        dir.path(),
+    )
+    .await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(NewThread {
+            harness: HarnessKind::Codex,
+            ..new_thread(host, workspace.path(), "tidy the page")
+        })
+        .await
+        .expect("create");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            next_event(&mut events).await.event,
+            Event::MessageDelta { .. }
+        ) {}
+    })
+    .await
+    .expect("the turn is running");
+    manager
+        .send_message_with(
+            &created.thread_id,
+            "Fix this layout".into(),
+            vec![image],
+            SendMode::Steer,
+            Some(created.turn_id.clone()),
+        )
+        .await
+        .expect("steer");
+    injector
+        .send(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        })
+        .await;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    predict(&manager, &injector, "fix this layout").await;
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert!(
+        handle.lock().await.suggested_prompt.is_none(),
+        "the steer's words without its file are not offered"
+    );
+    predict(&manager, &injector, "now run the tests").await;
+    assert_eq!(
+        handle
+            .lock()
+            .await
+            .suggested_prompt
+            .as_ref()
+            .map(|suggestion| suggestion.text.as_str()),
+        Some("now run the tests")
+    );
+    manager.shutdown().await;
+}
+
+/// A repeat is measured against the person's own words, not the prompt
+/// rein wrote: after a harness switch the first prompt carries the earlier
+/// conversation in front of it.
+#[tokio::test]
+async fn a_repeat_of_a_prefixed_prompt_with_attachments_is_dropped() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = tempfile::tempdir().expect("store dir");
+    let host = HostId::new("host_suggestions");
+    let claude = FakeHarness::new().with_kind(HarnessKind::ClaudeCode);
+    let (codex, injector) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_event_injector();
+    let (codex, prompts) = codex.with_sent_prompts();
+    let (manager, image) = manager_with_upload(
+        StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex)),
+        host.clone(),
+        dir.path(),
+    )
+    .await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(NewThread {
+            harness: HarnessKind::ClaudeCode,
+            ..new_thread(host, workspace.path(), "first")
+        })
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .switch_thread_harness(
+            &created.thread_id,
+            crate::provider_switch::SwitchRequest {
+                harness: HarnessKind::Codex,
+                agent_id: None,
+                model: "next-model".into(),
+            },
+        )
+        .await
+        .expect("switch to Codex");
+    manager
+        .send_message(&created.thread_id, "Look at this".into(), vec![image])
+        .await
+        .expect("send");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let sent = prompts.get();
+    let written = sent.last().expect("Codex got the prompt");
+    assert!(
+        written.ends_with("Look at this") && written != "Look at this",
+        "the prompt went out behind the handoff: {written:?}"
+    );
+
+    predict(&manager, &injector, "look at this").await;
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert!(
+        handle.lock().await.suggested_prompt.is_none(),
+        "the person's words without the file are not offered"
+    );
+    predict(&manager, &injector, "now run the tests").await;
+    assert!(handle.lock().await.suggested_prompt.is_some());
+    manager.shutdown().await;
+}

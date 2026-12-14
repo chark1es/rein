@@ -504,9 +504,6 @@ struct SharedState {
     /// How many prompts rein has written, so the stdout task can tell its
     /// parser a turn of rein's is open before that turn's output arrives.
     prompts_sent: u64,
-    /// The last prompt written, when it carried attachments: a suggestion
-    /// that repeats it is dropped (ADR-143).
-    attachment_prompt: Option<String>,
 }
 
 impl SharedState {
@@ -523,7 +520,6 @@ impl SharedState {
             last_chain_uuid: None,
             control_closed: false,
             prompts_sent: 0,
-            attachment_prompt: None,
         }
     }
 }
@@ -708,8 +704,6 @@ impl ClaudeCodeSession {
             // the write returns, and it must not read as a turn Claude
             // started by itself.
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
-            state.attachment_prompt =
-                crate::prompt_suggestions::attachment_prompt(&input.text, attachments.len());
         }
         self.write_frame(frame).await?;
         self.interrupt_requested.store(false, Ordering::SeqCst);
@@ -992,23 +986,6 @@ fn spawn_stdout_reader(
             }
 
             carry.on_events(&mut events, &interrupt_requested, parser.queued_prompts());
-            // The parser only offers a suggestion while no prompt waits, so
-            // the last prompt written is the one the turn answered.
-            if events
-                .iter()
-                .any(|event| matches!(event, HarnessEvent::PromptSuggestion { .. }))
-            {
-                let prompt = lock(&shared).attachment_prompt.clone();
-                events.retain(|event| match event {
-                    HarnessEvent::PromptSuggestion { text, .. } => {
-                        !crate::prompt_suggestions::repeats_attachment_prompt(
-                            prompt.as_deref(),
-                            text,
-                        )
-                    }
-                    _ => true,
-                });
-            }
 
             for event in events {
                 if events_tx.send(event).await.is_err() {

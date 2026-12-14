@@ -10567,8 +10567,10 @@ uncached to another model.
   The reply carries the turn it was asked after, and the daemon offers it only while that is
   still the thread's latest completed turn (matched through the provider turn ids it records,
   as T3 Code matches its run id), so a late reply never lands on a newer turn.
-- Both adapters drop a suggestion that repeats a prompt which carried attachments (T3 Code's
-  `repeatsAttachmentPrompt`): taking it fills in only the words, without the files.
+- The daemon drops a suggestion that repeats the last message the harness took (a prompt or a
+  steer) when that message carried attachments (T3 Code's `repeatsAttachmentPrompt`): taking it
+  fills in only the words, without the files. It compares the person's own words, before rein
+  puts a memory block or a handoff in front of them, so it covers both harnesses the same way.
 - Other harnesses don't suggest. Old CLIs start as before, without suggestions, and Settings says
   which versions are needed.
 

@@ -1855,6 +1855,12 @@ struct ThreadRecord {
     /// starts, on a rewind and on a harness switch. Published on the summary
     /// but never journalled (see `journal::stored_event_json`).
     suggested_prompt: Option<rein_protocol::SuggestedPrompt>,
+    /// The person's own words in the last message the harness took (a
+    /// turn's prompt or a steer), when it carried attachments; `None` after
+    /// one without. A suggestion that repeats them is not offered: taking it
+    /// would send the words without the files (ADR-143). The text is the one
+    /// the person wrote, before any memory or handoff block. Memory only.
+    attachment_prompt: Option<String>,
     /// Whether a message waits in the queue, as the last commit left it.
     /// The session's suggestion gate reads it without the record lock, so
     /// Codex spends no request on a suggestion the queued message answers
@@ -6877,6 +6883,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
@@ -7160,6 +7167,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
@@ -7717,6 +7725,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
@@ -8940,6 +8949,10 @@ impl ThreadManager {
                     // The message is in the running turn: record it as a user item
                     // of that turn. It is never also queued.
                     let mut record = handle.lock().await;
+                    record.attachment_prompt = rein_harness::prompt_suggestions::attachment_prompt(
+                        &text,
+                        harness_attachments.len(),
+                    );
                     // The text is in the turn now. A rewind that saw the claim
                     // in flight may have queued the same row; it is delivered
                     // once, not twice.
@@ -9865,6 +9878,10 @@ impl ThreadManager {
                 }
             }
             let mut record = handle.lock().await;
+            record.attachment_prompt = rein_harness::prompt_suggestions::attachment_prompt(
+                &message.message.text,
+                message.message.attachments.len(),
+            );
             // The adapter took the text. Its claim stays `sending` until the
             // transcript row is durable: a daemon that stops before the row
             // lands recovers the text as a **May have been delivered** row
@@ -14409,7 +14426,9 @@ impl Inner {
     /// was turned off or the account got close to its limit since the harness
     /// was asked, or it was predicted after a turn that is no longer the
     /// thread's latest (a late Codex sample, `sampled_turn` being the
-    /// provider's turn id; T3 Code checks its run id the same way).
+    /// provider's turn id; T3 Code checks its run id the same way). A
+    /// suggestion that only repeats the last message sent with attachments
+    /// is dropped too (T3 Code's `repeatsAttachmentPrompt`).
     fn offer_prompt_suggestion(
         &self,
         record: &mut ThreadRecord,
@@ -14434,6 +14453,12 @@ impl Inner {
         ) else {
             return false;
         };
+        if rein_harness::prompt_suggestions::repeats_attachment_prompt(
+            record.attachment_prompt.as_deref(),
+            &text,
+        ) {
+            return false;
+        }
         if let Some(sampled) = sampled_turn {
             let latest = record
                 .meta
@@ -14648,6 +14673,7 @@ impl Inner {
                 waits: crate::thread_waits::ThreadWaits::default(),
                 title_generating: false,
                 suggested_prompt: None,
+                attachment_prompt: None,
                 queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
                 pull_request: None,
@@ -17389,6 +17415,7 @@ impl Inner {
         // when it was read for the session this prompt is about to reach
         // and passed the check above.
         let mut input = dispatch.input();
+        let attachments = input.attachments.len();
         if let Some(prepared) = &memory {
             input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
         }
@@ -17397,6 +17424,13 @@ impl Inner {
         drop(guard);
         match sent {
             Ok(()) => {
+                // Remembered as the person wrote it: the memory block and a
+                // handoff are rein's, never part of what a suggestion repeats.
+                handle.lock().await.attachment_prompt =
+                    rein_harness::prompt_suggestions::attachment_prompt(
+                        &dispatch.original_text(),
+                        attachments,
+                    );
                 // Only a prompt the harness took counts as an injection: the
                 // audit rows and the session's dedupe set are written now,
                 // never for a write that failed. The session's native block
