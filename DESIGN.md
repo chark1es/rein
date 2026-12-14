@@ -186,6 +186,20 @@ Strategy: **Restrained.** Graphite neutrals tinted toward 260° (cool, not blue)
 | syn-cm / bg-sunk | 5.17 | 5.24 | code comments (lowest syntax pair) |
 | focus / bg | 3.95 | 6.87 | focus ring (non-text, ≥ 3) |
 
+### Themes and computer colours
+
+Quiet is the default and the reference. Other themes (Paper, High contrast, Graphite, and the
+person's own) are four seeds per mode (page, sidebar, text, accent) from which the tokens above are
+derived on Quiet's own steps, then lifted until every pair in the table clears its floor
+(ADR-150, [docs/appearance.md](docs/appearance.md)). The accent stays blue in every built-in theme.
+A token change here flows into the derived themes; keep `QUIET_SEEDS` in `palette.ts` equal to
+these values (a test checks it).
+
+A computer may wear one of six colours (graphite, teal, moss, violet, rose, copper): an 8 px
+rounded square after its name on rows and in folder headers, never a dot, and never blue, amber,
+green or red. The marks hold 3:1 on page, sidebar and selected row in every built-in theme. The
+title bar tint, when turned on, mixes 9% of that colour into the title bar and nothing else.
+
 ### Charts
 
 Charts use a categorical order validated with the dataviz validator (CVD ΔE ≥ 9.2 on adjacent pairs, normal-vision ≥ 24.6, both modes). The colours stay fixed per harness: Claude Code blue, Codex orange, OpenCode aqua, Antigravity violet. The default slot 4 (yellow) was skipped on purpose because it collides with the amber status colour. Light-mode aqua sits below 3:1 against the surface, so every chart ships a legend with values and a "View as table" toggle. Bars are 2 px apart with a 3 px rounded top, the grid is recessive, there's a hover tooltip per day, and there is only ever one axis.
@@ -287,6 +301,8 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 **Stream.** User messages are a right-aligned `fill` bubble with attachments and time beneath. Agent turns start with a small header (harness blobatar, "Claude Code on atlas · 12:03") and no bubble. Tool calls are 28 px rows in T3 Code's work-log style (a still icon for the kind of tool, its name as words, a one-line mono target, the measured result) that open in place into a bounded mono well: the input as field and value, a hairline, then the output. A finished call has no status glyph, a failed one turns its icon red and says "failed", and a running one sweeps its words (never the orb). A row never shows raw JSON. A change set is the one bordered block in the stream: a header with totals and Review, file rows, and the first hunk inline. A delegated subagent appears as one bordered row that links into the tree. The live tail ends with a caret and a quiet "Writing · 61 tok/s" line.
 
 **Approval card.** It sits above the composer and contains a shield icon, "Codex on orion wants to run a command", provenance (subagent, folder, worktree), the exact command in a mono well, "Always allow ▾" on the left, and Deny and Approve on the right with shortcuts. It is never a modal. Offline, it stays visible with disabled actions and the sentence "Reconnect to approve or deny. Nothing runs until you do."
+
+**New-thread draft.** T3 Code's draft hero (ADR-139). The header is a quiet breadcrumb, "‹project› / New thread" (project in `fg-3`, title 14/500), with no hairline. The composer's top sits 5rem above the middle of the view; the heading hangs above it with 16 px between, and notices hang under the row below it, so nothing moves the composer. The heading is 24/32, 30/36 from 640 px, weight 400, -0.025em; the project is the inline picker, weight 500, underlined (offset 4 px) on hover and while its list is open. It is one sentence when it fits at 1024 px and wider, else "What should we build?" over the project at 16/24. "or start without a project" is a 14/20 500 `fg-2` line under it. The composer is a 16 px card on `bg-raised` with a `--composer-line` hairline and `--composer-shadow` (none in dark), 16 px of room around the text (two lines to about nine), the controls 8 px in, and a 32 px Send. The row under it is 12 px `fg-2`: computer, a 14 px hairline, Local or New worktree, then From origin and the permission mode at the trailing edge. On a phone the heading is 24/32 500 in two lines with the project underlined, centred a third of the way down the free space, the computer under it, and the composer a 24 px card at the bottom with the workspace row over it; the machine reads "on ‹machine›" with a monitor and a right chevron, Local or New worktree is a one-tap toggle, and when the measured room cannot hold the heading it drops for a project-and-machine row over the composer. A narrow desktop box moves the trailing controls (stash, model, mic, Start) to a second row; Start never shrinks.
 
 **Composer + usage line.** A 12 px-radius field that names its target ("Reply to Claude Code on atlas"), with attach, mention, a model menu, and a send button that turns blue only when there is something to send. Underneath is one 11.5 px line: tokens · cost est. · tok/s · TTFT · active time, plus a context bar on the right. Cost is always labelled as an estimate.
 

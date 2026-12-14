@@ -3,6 +3,7 @@ import type {
   Event,
   HostId,
   HostSummary,
+  MachineAppearance,
   ProtoError,
   SelfUpdate,
   ServerFrame,
@@ -85,6 +86,13 @@ export type ReadyInfo = {
    * daemon has not measured two days yet or is older than the field.
    */
   alwaysOn?: boolean | null;
+  /**
+   * Whether the daemon stores a computer colour (ADR-150), from its
+   * `hello`; `false` for an older daemon, which must be updated first.
+   */
+  machineAppearance?: boolean;
+  /** The computer's colour, from its `hello` or a later push. */
+  appearance?: MachineAppearance;
   serverVersion: string;
   /**
    * How another rein can update this daemon's machine, and whether this

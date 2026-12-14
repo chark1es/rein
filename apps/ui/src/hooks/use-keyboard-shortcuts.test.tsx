@@ -416,3 +416,22 @@ describe("flow commands (ADR-110)", () => {
     expect(document.activeElement).toBe(rowEl);
   });
 });
+
+describe("the appearance reset chord (ADR-150)", () => {
+  it("brings Quiet back and turns custom CSS off from inside a text field", async () => {
+    const appearance = await import("@/lib/theme/appearance");
+    appearance.setPalette("paper");
+    expect(appearance.setCustomCss("* { display: none; }")).toBeNull();
+    const { getByLabelText } = render(<Shortcuts />);
+    // Ctrl+Alt+Shift+0 (Cmd on a Mac), by the physical key.
+    fireEvent.keyDown(getByLabelText("composer"), {
+      key: ")",
+      code: "Digit0",
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(appearance.getAppearance()).toMatchObject({ palette: "quiet", customCssOn: false });
+    expect(document.getElementById(appearance.CUSTOM_CSS_STYLE_ID)).toBeNull();
+  });
+});

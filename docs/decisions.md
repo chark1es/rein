@@ -10327,6 +10327,158 @@ page is the same at phone width; the existing group heading and row styles alrea
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
 
+## ADR-139: The new-thread draft is T3 Code's draft hero, on the desktop and the phone
+
+**Status:** Accepted (2026-12-13). Builds on the T3 home draft from #149.
+
+**Problem.** "In both mobile and desktop, the new thread/chat should look very similar, if not
+exact, like t3code." rein's draft centred one block (heading, composer, controls) with a bottom
+offset, so anything above or below the composer moved it; a draft opened over a thread had no
+heading and a second project picker in its header; the phone had no heading at all; and the
+composer, the row under it and the picker's look were rein's own.
+
+### Decision
+
+Copy T3 Code's current draft (24f93be526: `ChatView`'s draft hero overlay, `DraftHeroHeadline`,
+`DraftHeroProjectHeading`, `ComposerSurface`, `BranchToolbar`; on the phone `NewTaskDraftScreen`)
+in rein's tokens and fonts. The element-by-element comparison is kept with the PR.
+
+- **One layout for every draft.** The composer's top sits at `max(0, 50% − 5rem)` of the view
+  (`100% − 12rem` in a window under 34rem tall). The heading hangs above it and the notices
+  (origin error, saved start, model note, Starting…) under the row below it, both out of flow, so
+  neither moves the composer. The header is "‹project› / New thread"; the project is chosen only
+  in the heading.
+- **The heading is one translatable sentence.** "What should we build in {{project}}?" is split
+  at a private-use placeholder, so translators keep one sentence and the layout puts the picker
+  where the project goes. A hidden copy of the inline sentence is measured against its box; when
+  it does not fit, or the window is under 1024 px, it stacks as "What should we build?" over the
+  project.
+- **The picker is inline on a desktop.** It opens a search list anchored under it (the chooser's
+  rows and actions through `useProjectChooser`, so the "New thread in…" dialog and the picker can
+  never disagree). "No project" is the line under the heading, not a row. On a phone it opens the
+  full-screen chooser, as T3's phone app pushes its project screen.
+- **Controls go where T3 puts them.** Attach on the composer's leading edge; the model, the
+  microphone and Start on the trailing edge; computer, Local or New worktree (a menu, not a
+  segmented control), From origin (where T3 has its branch picker; rein's draft names no branch
+  since #248) and the permission mode in the row under it. rein's own controls join the nearest
+  group: mention and enhance with attach, the stash with the model.
+- **The composer docks while a start runs.** It slides (one 240 ms transform, none under reduced
+  motion) to the bottom of the view, where the thread's composer will be, and the heading fades;
+  a refused start brings them back.
+- **The phone is T3's new-task screen.** Nav bar "‹ Inbox · New thread" ("‹ Back" over a
+  thread); the heading in two lines ("What should we build" / "in ‹project›?") a third of the way
+  down the free space, "on ‹machine›" under it; Local or New worktree over the composer at the
+  bottom, a one-tap toggle as on T3's phone app. Like T3 (its 380 px of room after header and
+  keyboard), the draft measures the room the heading has and goes compact (no heading, the
+  project and machine over the composer) when the heading, its row and padding would not fit;
+  it comes back only with 16 px to spare, counting the row the dock gives up, so it never
+  alternates (the row under the heading is measured, two lines when a chat's chips wrap). A
+  window of 440 px or less is only the first paint's guess. Everything over the box (notices,
+  rows, files, chips) is one scroll area taking what the box and its controls row leave; those
+  never shrink, so Start is never covered.
+
+### Consequences
+
+- Two tokens, `--composer-line` and `--composer-shadow`, give the draft's card T3's lighter edge.
+  The thread's own composer is unchanged.
+- Kept different from T3: rein's colour tokens and Geist; no `$ skills` in the placeholder (rein
+  has no `$` trigger); a close button on a draft opened over a thread (rein's draft is an overlay,
+  not a route); on the desktop the computer chip's label is the machine's name without T3's
+  "on" (the phone shows "on ‹machine›", as T3's phone app does).
+
+## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
+
+**Status:** Accepted (2026-12-13).
+
+**Problem.** rein had light, dark and system and nothing else. T3 Code offers built-in themes, a
+theme editor with import and export, custom CSS, and a theme per machine. People who run several
+computers also wanted to tell at a glance which computer a thread is on, on every device.
+
+### Decision
+
+**A theme is four seed colours per mode.** Quiet stays tokens.css itself and overrides nothing.
+Every other theme, built-in (Paper, High contrast, Graphite) or the person's own, is a page,
+sidebar, text and accent colour for light and for dark. One function (`deriveTokens`) builds the
+rest of DESIGN.md's tokens from them on Quiet's own ladder, measured from tokens.css (a test keeps
+the ladder within a hair of Quiet's hand-tuned values). It then lifts every text, accent, focus and
+status colour, step by step in lightness, until it clears its WCAG floor against the surfaces it
+sits on: 4.5:1 for text, 3:1 for the focus ring and input borders. The lift tries toward ink first
+and then the other way (a mid-grey page can need lighter metadata), and the result is checked
+again after rounding. Seeds that leave no readable colour (a white page beside a near-black
+sidebar) get the colour that reads best, and the editor says some text falls short. The accent's
+label is white, or ink darkened as far as needed. Body text on the page is the one pair left to the
+person, and the editor warns below 4.5:1. The contrast test checks every built-in
+against DESIGN.md's checked pairs through this same code, so a new built-in cannot ship unreadable.
+We chose derivation over hand-written token sets per theme, and over a free-for-all editor of all
+35 tokens: four colours are what people actually want to change, and derivation makes a readable
+result the default rather than the person's job.
+
+**On the page.** The theme goes in one `<style id="rein-palette">` with `html:root.light` and
+`html:root.dark` blocks, which outrank tokens.css's `:root`, `.dark` and `prefers-color-scheme`
+blocks wherever either sheet sits. The browser's `theme-color` follows the theme's page colour.
+The terminal takes the theme's sunk surface, text, dim text and accent (Quiet keeps its hand-tuned
+xterm palette) and lifts each ANSI colour to 4.5:1 on that surface. High contrast switches code
+blocks to GitHub's high-contrast Shiki pair. Paper, Graphite and custom themes paint code with
+Shiki's CSS-variable theme, whose colours fall back to the derived `--syn-*` tokens; those are the
+colours palette.ts checks on `bg-sunk`, and GitHub's fixed colours fail there (its comment grey is
+4.1:1 on Paper, its keyword red about 1:1 on a mid-grey custom page). A fixed Shiki theme is kept
+only where a test renders it and finds every colour at 4.5:1.
+
+**No flash.** On every change the app saves what it put on the page (`rein.themeBoot`: the CSS,
+the page colours and the custom CSS). `theme-boot.js`, already a blocking script in `<head>`, paints
+that copy before the app's script runs, on the desktop, the phone and the web alike. The boot script
+holds no theme logic, so it cannot drift from the app's. Once the app has put its own appearance on
+the page (`data-palette-rev`), the boot script's late step adds no custom CSS. The copy carries the
+version of the custom CSS rules its sheet passed, and the boot script paints only a sheet checked
+under the current rules. A change made in safe mode writes the copy from what is saved, so the next
+normal start never repaints a sheet that was turned off.
+
+**Custom CSS is per device, refuses remote loads and has a way back.** It goes last in `<body>`,
+after every sheet the app loads. A sheet with `@import`, `image-set()`, `src()` or a `url()` other
+than `data:` or `#id` is refused, after decoding CSS escapes. The check reads the sheet twice, as
+written and with comments removed by a tokenizer that knows strings from comments, and refuses if
+either reading finds one. So a sheet can never send what is on screen to a server (the apps' CSP also blocks remote images). Two ways back: the
+`appearance.reset` chord (⌘⌥⇧0 / Ctrl+Alt+Shift+0, in the registry, rebindable, works from text
+fields) switches to Quiet and turns custom CSS off but keeps both to fix; `?safe-mode` leaves the
+theme and custom CSS off for one window without changing anything saved. The phone does not offer
+custom CSS, because a broken sheet there has neither a keyboard nor an address bar to recover with.
+
+**A computer's colour lives on its daemon.** The person picks one of six named colours (or none)
+per computer. The daemon saves it in `<data_dir>/machine-appearance.json`, reports it in its hello
+(`appearance`, with `machine_appearance: true` so a client knows the daemon can store one), answers
+the admin-scoped `SetMachineAppearance` (the client refuses to send it to a daemon whose hello
+did not say it can, and the picker stays off until it has), and pushes each change as a transient
+`machine_appearance` frame on the `hosts` topic. So every device shows the same colour and a change
+reaches connected devices at once. A client remembers the last colour per computer
+(`rein.machines.colors`) for when that computer is offline, and says to update an older daemon,
+which omits both fields. The colours are a closed enum, not free colour: each keeps 3:1 against the
+page, sidebar and a selected row in every built-in theme (tested), and none is blue, amber, green or
+red, which mean "you" and the three status states. The mark is a small rounded square, not a dot,
+so it never reads as a status dot. It sits after the computer's name on rows (while more than one
+computer is connected) and in project folder headers. An optional, per-device title bar tint mixes
+9% of the open thread's computer colour into the title bar. We kept the colour to marks rather
+than T3's full per-machine theme: a whole palette per machine would fight the one-accent rule and
+make the app change colour as the person moves between threads.
+
+### Not done
+
+- **Background images** and **publishing themes** (T3's environment themes, `t3 theme set`, a
+  `themes/` folder served to every client) are left out. Both widen the trust surface (files from
+  disk shown in the UI, a daemon switching every client's look) for little gain over export and
+  import; a later ADR can add them.
+- An agent restyling rein for the person ("ask an agent") depends on publishing and is left out
+  with it.
+
+### Consequences
+
+- The startup bundle carries only the appearance store, the custom CSS check and the theme names.
+  The theme maths (`palette.ts`, `color.ts`) loads when the theme changes, or once after startup to
+  refresh the boot copy. The Appearance page, its styles and the theme file helpers load with
+  Settings.
+- The protocol gains `ClientRequest::SetMachineAppearance`, `ResponseBody::MachineAppearance`,
+  `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
+- tokens.css is still the source of truth for Quiet; a change there flows into derived themes
+  through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
 ## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 
 **Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
