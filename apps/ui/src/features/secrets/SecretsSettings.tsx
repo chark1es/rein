@@ -1,19 +1,22 @@
+/*
+ * Classic JSX runtime: this lazy chunk then shares only `react` with the
+ * startup bundle, not `react/jsx-runtime`, which would otherwise be split
+ * into a startup chunk of its own (ADR-151).
+ */
+/** @jsxRuntime classic */
+/** @jsx React.createElement */
+/** @jsxFrag React.Fragment */
+// biome-ignore lint/correctness/noUnusedImports: the classic JSX pragma above compiles to React.createElement.
+import * as React from "react";
 import "@/styles/secrets.css";
 
-import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
-import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
-import { ensureLazyEnglish } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { getClient, useApp } from "@/lib/store/appStore";
-
-/** Loads this chunk's words before the first render. */
-export function ready(): Promise<void> {
-  return ensureLazyEnglish("secrets");
-}
+import { AlertGlyph, CheckGlyph, ExternalGlyph } from "./icons";
+import { useSecretsWords } from "./words";
 
 const CLI_INSTALL_URL = "https://developer.1password.com/docs/cli/get-started/";
 /** Reference syntax, the same in every language. */
@@ -33,7 +36,7 @@ function words(error: unknown): string {
  * do. Nothing here ever shows a value.
  */
 export function SecretsSettings() {
-  const { t } = useTranslation("secrets");
+  const t = useSecretsWords();
   const focus = useApp((state) => state.focus);
   const [status, setStatus] = useState<SecretsStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -72,9 +75,9 @@ export function SecretsSettings() {
       <div className="q-group">
         <h2>{t("settings.onePassword")}</h2>
         {loading && !status ? (
-          <LoadingState label={t("settings.checking")}>
-            <SkeletonFields rows={3} />
-          </LoadingState>
+          <p className="desc" role="status">
+            {t("settings.checking")}
+          </p>
         ) : status ? (
           <OnePasswordRows status={status.one_password} />
         ) : null}
@@ -120,17 +123,16 @@ export function SecretsSettings() {
 }
 
 function StatusValue({ ok, children }: { ok: boolean; children: string }) {
-  const Icon = ok ? CircleCheckIcon : CircleAlertIcon;
   return (
     <span className={`q-secret-status ${ok ? "ok" : "bad"}`}>
-      <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+      {ok ? <CheckGlyph /> : <AlertGlyph />}
       <span>{children}</span>
     </span>
   );
 }
 
 function OnePasswordRows({ status }: { status: OnePasswordStatus }) {
-  const { t } = useTranslation("secrets");
+  const t = useSecretsWords();
   const signIn =
     status.mode === "connect"
       ? null
@@ -151,7 +153,7 @@ function OnePasswordRows({ status }: { status: OnePasswordStatus }) {
               style={{ marginTop: 6, paddingLeft: 0 }}
               onClick={() => void openExternalUrl(CLI_INSTALL_URL)}
             >
-              <ExternalLinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              <ExternalGlyph />
               {t("settings.install")}
             </button>
           ) : null}
@@ -198,7 +200,7 @@ function OnePasswordRows({ status }: { status: OnePasswordStatus }) {
 }
 
 function ReferenceTest({ disabled }: { disabled: boolean }) {
-  const { t } = useTranslation("secrets");
+  const t = useSecretsWords();
   const [reference, setReference] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<SecretReferenceCheck | null>(null);

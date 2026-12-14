@@ -33,7 +33,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   };
 });
 
-import { SecretsSettingsPage } from "./lazy";
+import { SecretsSettingsPage } from "./settingsPage";
 
 afterEach(() => {
   cleanup();

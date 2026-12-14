@@ -63,7 +63,7 @@ import { ProxySettings } from "@/features/proxy/ProxySettings";
 import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
-import { SecretsSettingsPage } from "@/features/secrets/lazy";
+import { SecretsSettingsPage } from "@/features/secrets/settingsPage";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import {
