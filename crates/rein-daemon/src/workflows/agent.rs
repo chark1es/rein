@@ -25,9 +25,9 @@ pub enum AgentEnd {
     Replied(String),
     /// The turn ended without finishing.
     Failed(String),
-    /// The time limit passed; the turn was stopped.
+    /// The time limit passed; the turn still has to be stopped.
     TimedOut,
-    /// The run was cancelled; the turn was stopped.
+    /// The run was cancelled; the turn still has to be stopped.
     Cancelled,
     /// The daemon is stopping. The turn is left alone and nothing is
     /// recorded; the restarted daemon resumes the wait.
@@ -47,10 +47,21 @@ pub trait AgentHost: Send + Sync {
         step: &AgentStep,
         prompt: String,
     ) -> Result<(), String>;
-    /// Stops the thread's turn, if one is running.
-    async fn stop(&self, thread_id: &ThreadId);
+    /// Asks the thread's turn to stop, if one is running. An error means the
+    /// stop did not reach the harness and the turn may still be running.
+    async fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
+    /// Waits at most `patience` for the thread to have no turn running.
+    /// `Some(true)` once it has none, `Some(false)` when it still runs, and
+    /// `None` when the run's driver went away (the daemon is stopping).
+    async fn settle(
+        &self,
+        thread_id: &ThreadId,
+        cancel: &mut watch::Receiver<bool>,
+        patience: Duration,
+    ) -> Option<bool>;
     /// Waits until the thread's turn settles, the run is cancelled or the
-    /// time limit passes. Stops the turn on cancel and timeout.
+    /// time limit passes. On cancel and timeout the turn is left running:
+    /// the caller stops it and keeps the run's slot until it has settled.
     async fn wait(
         &self,
         thread_id: &ThreadId,
@@ -145,8 +156,54 @@ impl AgentHost for ManagerAgentHost {
         self.manager.thread_meta(thread_id).await.is_some()
     }
 
-    async fn stop(&self, thread_id: &ThreadId) {
-        let _ = self.manager.interrupt(thread_id).await;
+    async fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.manager
+            .interrupt(thread_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn settle(
+        &self,
+        thread_id: &ThreadId,
+        cancel: &mut watch::Receiver<bool>,
+        patience: Duration,
+    ) -> Option<bool> {
+        let mut events = self.manager.subscribe();
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            if !self.manager.thread_is_busy(thread_id).await {
+                return Some(true);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Some(false);
+            }
+            let recheck = tokio::time::sleep(RECHECK);
+            tokio::pin!(recheck);
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(wire) => {
+                            if matches!(
+                                &wire.event,
+                                Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                    _ = &mut recheck => break,
+                    changed = cancel.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        }
     }
 
     async fn start(
@@ -191,7 +248,6 @@ impl AgentHost for ManagerAgentHost {
         let mut interrupted_since: Option<Instant> = None;
         loop {
             if *cancel.borrow() {
-                let _ = self.manager.interrupt(thread_id).await;
                 return AgentEnd::Cancelled;
             }
             match self.settled(thread_id).await {
@@ -235,10 +291,7 @@ impl AgentHost for ManagerAgentHost {
                         }
                         break;
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        let _ = self.manager.interrupt(thread_id).await;
-                        return AgentEnd::TimedOut;
-                    }
+                    _ = tokio::time::sleep_until(deadline) => return AgentEnd::TimedOut,
                 }
             }
         }

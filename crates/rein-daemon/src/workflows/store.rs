@@ -711,6 +711,22 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
+    /// Replaces a run's detail without touching its status.
+    pub async fn set_detail(
+        &self,
+        run_id: &WorkflowRunId,
+        detail: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE workflow_runs SET detail = ?, updated_at = ? WHERE run_id = ?")
+            .bind(detail)
+            .bind(time(now))
+            .bind(&run_id.0)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
     /// Records an answer and moves the run past its question, atomically.
     pub async fn answer(
         &self,
@@ -792,7 +808,7 @@ impl Store {
         sqlx::query(
             "UPDATE workflow_runs SET status = 'cancelled', detail = ?, updated_at = ?, finished_at = ? WHERE run_id = ?",
         )
-        .bind("Cancelled.")
+        .bind(super::CANCELLED)
         .bind(time(now))
         .bind(time(now))
         .bind(&run_id.0)

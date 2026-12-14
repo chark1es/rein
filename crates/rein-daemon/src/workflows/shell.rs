@@ -320,9 +320,11 @@ mod tests {
 
     #[test]
     fn a_background_child_holding_stdin_does_not_hang_the_step() {
-        // The shell exits at once; the sleeper inherits stdin and never reads
-        // it, so writing more than a pipe holds would block forever.
-        let mut job = job("sleep 8 >/dev/null 2>&1 & exit 0");
+        // The shell exits at once; the sleeper keeps stdin open and never
+        // reads it, so writing more than a pipe holds would block forever.
+        // A plain `&` child gets /dev/null as stdin under a noninteractive
+        // shell, so the pipe is handed on through fd 3 explicitly.
+        let mut job = job("exec 3<&0; sleep 8 <&3 >/dev/null 2>&1 & exit 0");
         job.stdin = Some("x".repeat(4 * 1024 * 1024));
         let started = Instant::now();
         assert!(matches!(

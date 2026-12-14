@@ -11011,20 +11011,26 @@ by themselves, ADR-117). A shell step that was running is marked **Interrupted**
 through one writer connection, and every read-then-write transaction opens with `BEGIN IMMEDIATE`,
 so overlapping writers queue instead of failing with `SQLITE_BUSY_SNAPSHOT`. A checkpoint that
 still fails is retried a few times; if it never lands, the run is left as stored for the next
-start. It is never read back as an interruption while the daemon runs, and never counts as ended.
+start. It is not read back until the next start or until Workflows is turned back on (which resume
+it as a restart would, so a shell step left running shows as interrupted), and never counts as ended.
 
 **Concurrency is per workflow.** `concurrency` (1–20, default 1) caps running and waiting runs;
 later runs queue, at most 50. Every start and every retry goes through one queue, in the order runs
 were queued, under one lock, so two starts never share the last slot and a new start never jumps a
 waiting run. A run that ends hands its slot to the oldest queued one, and raising `concurrency`
 admits waiting runs at once. A cancelled run is cancelled immediately but keeps its slot until its
-driver has ended the command or stopped the turn; cancellation is never cleared once set.
+driver has ended the command or the agent's turn has really ended: a harness may only queue the
+stop (Claude Code hands it to its writer task), so the driver watches the thread until it has no turn
+running, sends the stop again every ten seconds while it runs, and writes into the run's detail why
+it is still stopping. A timed-out agent step does the same before its run fails. Cancellation is
+never cleared once set.
 
 **Triggers reuse what exists.** A schedule is the scheduled-task engine's `ScheduleSpec` and
 `next_after` (cron, `every`, `daily`, time zone); a slot missed by more than ten minutes is skipped,
 as T3 does, rather than run late. A due slot's run and the schedule's next slot are saved in one
 transaction; a slot that cannot start because the queue is full is saved as a failed run that says
-so, and a start that cannot be saved is tried again until the slot is too late. Schedule writes
+so (and old rows are pruned right then, so a schedule blocked for a night stays within the
+200-run history), and a start that cannot be saved is tried again until the slot is too late. Schedule writes
 touch only the schedule columns, so they can never undo a webhook rotation, and a schedule that
 never comes round (`0 0 31 2 *`) is a definition error. A webhook reuses the scheduled-task path
 rules (path checked and rate slot taken before the body is read, 64 KiB cap, 30 deliveries a

@@ -161,7 +161,7 @@ rotated the path or removed the webhook starts nothing.
 | Needs you | An `ask` step is waiting. It shows at the top of the page and in the run, and raises a desktop or browser notification when **Settings → Notifications → Approvals** is on. |
 | Done / Stopped | Every step finished, or a `stop` step ended it. |
 | Failed | A step failed or was interrupted. **Retry step** runs that step again and keeps every earlier result. |
-| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once that has happened. |
+| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once the turn has really ended; if the agent's turn will not stop, the run says so and rein keeps trying. |
 
 A run carries out the definition it started with, even if you edit or delete the file meanwhile;
 `version` labels which one it was. Each workflow keeps its newest 200 finished runs.
@@ -176,8 +176,8 @@ A run carries out the definition it started with, even if you edit or delete the
   it again when you know that is safe.
 
 If rein cannot save a step's progress (the disk is full, for example), it tries again a few times.
-If that still fails, the run stays as it was saved and continues on the next start; it is not
-marked failed.
+If that still fails, the run stays as it was saved and continues on the next start, or when you
+turn Workflows off and on again; it is not marked failed.
 
 Runs only move while the computer that runs them is on.
 

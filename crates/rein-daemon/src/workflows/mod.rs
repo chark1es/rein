@@ -112,6 +112,13 @@ const CHECKPOINT_RETRIES: [Duration; 4] = [
 /// How soon a scheduled start that could not be saved is tried again.
 const SCHEDULE_RETRY: Duration = Duration::from_secs(30);
 
+/// How long a stopped agent turn may take to end before the stop is sent
+/// again and the run says why it is still stopping.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// What a cancelled run says once its turn has ended.
+const CANCELLED: &str = "Cancelled.";
+
 /// Expands a leading `~` to the daemon user's home.
 pub fn expand_home(path: &str) -> String {
     let trimmed = path.trim();
@@ -230,8 +237,9 @@ enum DriveEnd {
     /// to the queue: everything stays as stored.
     Held,
     /// Progress could not be saved even after retries. The run stays as
-    /// stored, keeps its slot and resumes on the next start; it is never
-    /// read back as interrupted while this daemon runs.
+    /// stored and keeps its slot; it is not read back until the next start
+    /// or until Workflows is turned back on, which resume it as a restart
+    /// would.
     Stranded,
 }
 
@@ -888,6 +896,16 @@ impl WorkflowService {
                     run.detail = Some(format!("This scheduled run did not start: {reason}"));
                     run.finished_at = Some(now);
                     self.inner.store.insert_run_with_slot(&run, slot).await?;
+                    // A schedule blocked for a night must not pile up rows
+                    // past the history's limit.
+                    if let Err(error) = self
+                        .inner
+                        .store
+                        .prune(&definition.name, KEEP_FINISHED_RUNS)
+                        .await
+                    {
+                        tracing::warn!(%error, "could not prune old workflow runs");
+                    }
                 }
                 Some(reason) => return Err(WorkflowError::Conflict(reason.clone())),
                 None => {
@@ -984,7 +1002,9 @@ impl WorkflowService {
         {
             // A held run (workflows off) has no driver; its agent turn may
             // still be going.
-            self.inner.agents.stop(&ThreadId::new(thread_id)).await;
+            if let Err(error) = self.inner.agents.stop(&ThreadId::new(thread_id)).await {
+                tracing::warn!(%error, run = %run_id, "could not stop a held workflow run's agent turn");
+            }
         }
         self.emit(
             WorkflowChangeReason::Run,
@@ -1124,7 +1144,8 @@ impl WorkflowService {
                     DriveEnd::Stranded => {
                         // Nothing is respawned: a new driver would read the
                         // stale checkpoint as an interruption. The run keeps
-                        // its slot and the next start resumes it.
+                        // its slot until the next start or until Workflows
+                        // is turned back on.
                         tracing::warn!(run = %run_id, "a workflow run is left for the next start because its progress could not be saved");
                         return;
                     }
@@ -1329,6 +1350,84 @@ impl WorkflowService {
             run_status: WorkflowRunStatus::Running,
             next_index: index + 1,
             detail: None,
+        }
+    }
+
+    /// Stops an agent step's turn and waits until it has ended, so the run's
+    /// slot is never handed on while the agent can still change the project.
+    ///
+    /// A harness may only queue the stop (Claude Code writes it for its
+    /// writer task), so the turn is watched rather than assumed over. While
+    /// it keeps running, the stop is sent again and the run's detail says
+    /// why it is still stopping. `false` when the daemon is stopping.
+    async fn halt_agent(
+        &self,
+        run: &RunRow,
+        thread_id: &ThreadId,
+        cancel: &watch::Receiver<bool>,
+    ) -> bool {
+        let mut cancel = cancel.clone();
+        let mut noted = false;
+        loop {
+            let stopped = self.inner.agents.stop(thread_id).await;
+            match self
+                .inner
+                .agents
+                .settle(thread_id, &mut cancel, STOP_PATIENCE)
+                .await
+            {
+                None => return false,
+                Some(true) => {
+                    if noted {
+                        self.note(run, None).await;
+                    }
+                    return true;
+                }
+                Some(false) => {
+                    let detail = match stopped {
+                        Err(error) => {
+                            tracing::warn!(%error, run = %run.run_id, "a workflow agent turn could not be stopped");
+                            format!(
+                                "Stopping the agent's turn failed: {error}. rein keeps trying, and the next run starts once the turn ends."
+                            )
+                        }
+                        Ok(()) => "The agent's turn has not stopped yet. The next run starts once it ends."
+                            .to_owned(),
+                    };
+                    self.note(run, Some(detail)).await;
+                    noted = true;
+                }
+            }
+        }
+    }
+
+    /// Replaces a run's detail while its agent turn is stopping; `None`
+    /// puts back what the run's status says on its own.
+    async fn note(&self, run: &RunRow, detail: Option<String>) {
+        let detail = match detail {
+            Some(detail) => Some(detail),
+            None => match self.inner.store.run(&run.run_id).await {
+                Ok(Some(row)) if row.status == WorkflowRunStatus::Cancelled => {
+                    Some(CANCELLED.to_owned())
+                }
+                _ => None,
+            },
+        };
+        match self
+            .inner
+            .store
+            .set_detail(&run.run_id, detail.as_deref(), self.now())
+            .await
+        {
+            Ok(()) => self.emit(
+                WorkflowChangeReason::Run,
+                Some(&run.workflow),
+                Some(&run.run_id),
+                None,
+            ),
+            Err(error) => {
+                tracing::warn!(%error, run = %run.run_id, "could not note why a workflow run is still stopping");
+            }
         }
     }
 
@@ -1632,6 +1731,12 @@ impl WorkflowService {
                     };
                     row.thread_id = Some(thread_id.as_str().to_owned());
                     if Self::cancelled(&cancel, &shell_cancel) {
+                        // A resumed step's thread may already be working.
+                        if self.inner.agents.exists(&thread_id).await
+                            && !self.halt_agent(&run, &thread_id, &cancel).await
+                        {
+                            return DriveEnd::Held;
+                        }
                         return ended;
                     }
                     if !self.inner.agents.exists(&thread_id).await {
@@ -1649,12 +1754,17 @@ impl WorkflowService {
                                 .await;
                         }
                     }
-                    let outcome = match self
+                    let end = self
                         .inner
                         .agents
                         .wait(&thread_id, cancel.clone(), agent.timeout)
-                        .await
+                        .await;
+                    if matches!(end, AgentEnd::TimedOut | AgentEnd::Cancelled)
+                        && !self.halt_agent(&run, &thread_id, &cancel).await
                     {
+                        return DriveEnd::Held;
+                    }
+                    let outcome = match end {
                         AgentEnd::Replied(reply) => Self::succeeded(Some(reply), None, index),
                         AgentEnd::Failed(error) => Self::failed(step, error, None, None, index),
                         AgentEnd::TimedOut => Self::failed(

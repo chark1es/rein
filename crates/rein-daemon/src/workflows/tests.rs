@@ -35,6 +35,10 @@ struct FakeAgents {
     release: Notify,
     stopped: Mutex<Vec<ThreadId>>,
     stop_delay: Mutex<Duration>,
+    /// Makes every stop fail with this error.
+    stop_error: Mutex<Option<String>>,
+    /// Keeps a stopped turn running until cleared.
+    wedged: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -43,8 +47,27 @@ impl AgentHost for FakeAgents {
         self.threads.lock().unwrap().contains(thread_id)
     }
 
-    async fn stop(&self, thread_id: &ThreadId) {
+    async fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
         self.stopped.lock().unwrap().push(thread_id.clone());
+        match self.stop_error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn settle(
+        &self,
+        _thread_id: &ThreadId,
+        _cancel: &mut watch::Receiver<bool>,
+        _patience: Duration,
+    ) -> Option<bool> {
+        if self.wedged.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Some(false);
+        }
+        let delay = *self.stop_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        Some(true)
     }
 
     async fn start(
@@ -74,9 +97,6 @@ impl AgentHost for FakeAgents {
                     if changed.is_err() {
                         return AgentEnd::Detached;
                     }
-                    let delay = *self.stop_delay.lock().unwrap();
-                    tokio::time::sleep(delay).await;
-                    self.stop(thread_id).await;
                     return AgentEnd::Cancelled;
                 }
             }
@@ -953,6 +973,63 @@ async fn a_cancelled_run_keeps_its_slot_until_its_turn_has_stopped() {
 }
 
 #[tokio::test]
+async fn a_turn_that_will_not_stop_keeps_the_slot_and_says_why() {
+    let h = Harness::new().await;
+    h.write("gate", &agent_workflow(&h, 1)).await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.agents
+        .wedged
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *h.agents.stop_error.lock().unwrap() = Some("the harness is not answering".into());
+    let first = h.start("gate", &[]).await;
+    h.until(&first, "the first turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    let second = h.start("gate", &[]).await;
+    h.service.cancel(&first).await.unwrap();
+    h.until(&first, "the stop failure", |detail| {
+        detail
+            .summary
+            .detail
+            .as_deref()
+            .is_some_and(|said| said.contains("the harness is not answering"))
+    })
+    .await;
+    // The stop is sent again while the turn keeps running.
+    h.until(&first, "a second stop", |_| {
+        h.agents.stopped.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert_eq!(
+        h.service.run(&second).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued,
+        "the slot was handed on while the first turn still ran"
+    );
+    *h.agents.stop_error.lock().unwrap() = None;
+    h.agents
+        .wedged
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    h.until(&second, "the second run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert_eq!(
+        h.service
+            .run(&first)
+            .await
+            .unwrap()
+            .summary
+            .detail
+            .as_deref(),
+        Some("Cancelled."),
+        "the note goes once the turn has ended"
+    );
+}
+
+#[tokio::test]
 async fn a_retry_at_the_queue_cap_is_refused_and_keeps_the_run() {
     let h = Harness::new().await;
     h.write("w", &agent_workflow(&h, 1)).await;
@@ -1198,6 +1275,50 @@ async fn a_scheduled_slot_that_cannot_start_is_recorded_not_lost() {
     );
 }
 
+#[tokio::test]
+async fn refused_slots_stay_within_the_history_limit_while_the_queue_is_full() {
+    let h = Harness::new().await;
+    h.write(
+        "minutely",
+        "version = 1\nconcurrency = 1\n[trigger]\nevery = \"1m\"\n[[steps]]\nid = \"ok\"\nkind = \"ask\"\ntitle = \"OK?\"\nchoices = [\"Yes\", \"No\"]\n",
+    )
+    .await;
+    h.service.fire_due_schedules().await.expect("armed");
+    for _ in 0..=super::MAX_QUEUED_RUNS {
+        h.start("minutely", &[]).await;
+    }
+    for _ in 0..super::KEEP_FINISHED_RUNS + 10 {
+        let armed = h.service.trigger_for_tests("minutely").await;
+        h.service
+            .set_trigger_for_tests(
+                "minutely",
+                TriggerRow {
+                    next_at: Some(chrono::Utc::now() - chrono::Duration::seconds(30)),
+                    ..armed
+                },
+            )
+            .await;
+        h.service.fire_due_schedules().await;
+    }
+    let runs = h
+        .service
+        .store_for_tests()
+        .runs(Some("minutely"), 10_000)
+        .await
+        .unwrap();
+    let refused = runs
+        .iter()
+        .filter(|run| run.status == WorkflowRunStatus::Failed)
+        .count();
+    assert_eq!(
+        refused,
+        super::KEEP_FINISHED_RUNS as usize,
+        "refused slots piled up past the limit"
+    );
+    // The waiting runs are never pruned.
+    assert_eq!(runs.len() - refused, super::MAX_QUEUED_RUNS as usize + 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_folder_watcher_settles_after_a_reload() {
     for enabled in [true, false] {
@@ -1262,4 +1383,106 @@ fn only_changes_to_the_files_reload_them() {
     )));
     assert!(super::reload_relevant(&EventKind::Create(CreateKind::File)));
     assert!(super::reload_relevant(&EventKind::Remove(RemoveKind::File)));
+}
+
+/// A stop the harness takes but acts on later (Claude Code queues it for its
+/// writer task): with a limit of one, the next run waits for the turn to end.
+#[tokio::test]
+async fn the_next_run_waits_until_a_stopped_turn_has_really_ended() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::{HarnessKind, HostId};
+
+    use super::ManagerAgentHost;
+    use crate::harnesses::StaticHarnessCatalog;
+    use crate::journal::SqliteJournal;
+    use crate::threads::{ThreadManager, ThreadManagerOptions};
+
+    let (harness, interrupts) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_ignored_interrupt()
+        .with_interrupt_count();
+    let (harness, completion) = harness.with_completion_gate();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(harness));
+    let host = HostId::new("host_workflow_test");
+    let manager = Arc::new(
+        ThreadManager::open(
+            Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+            Arc::new(catalog),
+            host.clone(),
+            ThreadManagerOptions::default(),
+            None,
+        )
+        .await
+        .expect("manager"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let service = WorkflowService::for_tests(
+        dir.path(),
+        Arc::new(ManagerAgentHost::new(Arc::clone(&manager), host)),
+        Arc::new(SystemClock),
+    )
+    .await;
+    service
+        .set_settings(WorkflowSettings { enabled: true })
+        .await
+        .expect("turn on");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    std::fs::write(
+        dir.path().join(super::DIR).join("gate.toml"),
+        format!(
+            "version = 1\nconcurrency = 1\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{}\"\nprompt = \"go\"\n",
+            work.display().to_string().replace('\\', "/")
+        ),
+    )
+    .expect("write definition");
+    service.rescan_for_tests().await;
+    let start = || async {
+        service
+            .start_run("gate", BTreeMap::new())
+            .await
+            .expect("start")
+            .run_id
+    };
+
+    let first = start().await;
+    let thread = wait_for(&service, &first, "the first turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await
+    .steps[0]
+        .thread_id
+        .clone()
+        .expect("thread");
+    let busy = tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.thread_is_busy(&thread).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(busy.is_ok(), "the first turn never started");
+    let second = start().await;
+    service.cancel(&first).await.expect("cancel");
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+        while interrupts.get() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the stop never reached the harness");
+    // The harness took the stop, but the turn is still running.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(manager.thread_is_busy(&thread).await);
+    assert_eq!(
+        service.run(&second).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued,
+        "the next run started beside a turn that was still running"
+    );
+    completion.release();
+    wait_for(&service, &second, "the second run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert!(!manager.thread_is_busy(&thread).await);
 }
