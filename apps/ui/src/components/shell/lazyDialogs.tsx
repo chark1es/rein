@@ -6,6 +6,7 @@ import {
   type LazyPane,
   lazyPane,
   PaneLoadBoundary,
+  useModalOpener,
 } from "@/components/shell/lazyPanes";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
@@ -24,6 +25,7 @@ import {
   setUi,
   useApp,
 } from "@/lib/store/appStore";
+import type { Namespace } from "@/lib/i18n";
 import { activeThread } from "@/lib/thread-selection";
 
 /*
@@ -36,114 +38,140 @@ import { activeThread } from "@/lib/thread-selection";
  * caching a rejected import.
  */
 
+/**
+ * The i18n namespaces each lazy screen needs before its first render. Each
+ * loader awaits its list with the code, so a screen never shows a raw key.
+ * Tests preload from these lists, and `scripts/bundle-report.mjs` checks that
+ * every lazy namespace a screen's static code reads is in its list
+ * (docs/performance.md).
+ */
+export const DIALOG_NAMESPACES = {
+  commandPalette: ["commands", "dialogs", "settings"],
+  newThreadDialog: ["dialogs", "commands"],
+  shortcutsDialog: ["commands", "settings"],
+  customSnoozeDialog: ["dialogs"],
+  threadArrangementSheet: ["dialogs"],
+  unpinConfirmDialog: [],
+  linkPullRequestDialog: ["pullRequests", "dialogs"],
+  guestShareDialog: ["dialogs"],
+  addProjectDialog: ["dialogs"],
+  appUpdateRestartDialog: [],
+  harnessSwitchSheet: ["dialogs", "composer"],
+  mcpApprovalCard: ["library"],
+  phonePanelSheet: ["ide", "preview", "dialogs"],
+  phoneApprovalSheet: [],
+  rewindDialog: ["dialogs"],
+  renameThreadDialog: ["dialogs"],
+  gitActionsDialog: ["dialogs", "pullRequests"],
+  createPullRequestDialog: ["dialogs", "pullRequests"],
+  gitDefaultBranchConfirmDialog: ["dialogs"],
+  renameComputerDialog: ["settings", "dialogs"],
+} as const satisfies Record<string, readonly Namespace[]>;
+
 const commandPalette = lazyPane(
   () => import("@/components/dialogs/CommandPalette").then((module) => module?.CommandPalette),
-  ["commands", "dialogs", "settings"],
+  DIALOG_NAMESPACES.commandPalette,
 );
 const newThreadDialog = lazyPane(
   () => import("@/components/dialogs/NewThreadDialog").then((module) => module?.NewThreadDialog),
-  ["dialogs", "commands"],
+  DIALOG_NAMESPACES.newThreadDialog,
 );
 const shortcutsDialog = lazyPane(
   () => import("@/components/dialogs/ShortcutsDialog").then((module) => module?.ShortcutsDialog),
-  ["commands", "settings"],
+  DIALOG_NAMESPACES.shortcutsDialog,
 );
 const customSnoozeDialog = lazyPane(
   () =>
     import("@/components/inbox/CustomSnoozeDialog").then((module) => module?.CustomSnoozeDialog),
-  ["dialogs"],
+  DIALOG_NAMESPACES.customSnoozeDialog,
 );
 const threadArrangementSheet = lazyPane(
   () =>
     import("@/components/inbox/ThreadArrangementSheet").then(
       (module) => module?.ThreadArrangementSheet,
     ),
-  ["dialogs"],
+  DIALOG_NAMESPACES.threadArrangementSheet,
 );
 const unpinConfirmDialog = lazyPane(() =>
   import("@/components/inbox/UnpinConfirmDialog").then((module) => module?.UnpinConfirmDialog),
+  DIALOG_NAMESPACES.unpinConfirmDialog,
 );
 const linkPullRequestDialog = lazyPane(
   () =>
     import("@/features/forge/LinkPullRequestDialog").then(
       (module) => module?.LinkPullRequestDialog,
     ),
-  ["pullRequests", "dialogs"],
+  DIALOG_NAMESPACES.linkPullRequestDialog,
 );
 const guestShareDialog = lazyPane(
   () => import("@/features/guest/GuestShareDialog").then((module) => module?.GuestShareDialog),
-  ["dialogs"],
+  DIALOG_NAMESPACES.guestShareDialog,
 );
 const addProjectDialog = lazyPane(
   () => import("@/features/projects/AddProjectDialog").then((module) => module?.AddProjectDialog),
-  ["dialogs"],
+  DIALOG_NAMESPACES.addProjectDialog,
 );
 const appUpdateRestartDialog = lazyPane(() =>
   import("@/features/updates/AppUpdateRestartDialog").then(
     (module) => module?.AppUpdateRestartDialog,
   ),
+  DIALOG_NAMESPACES.appUpdateRestartDialog,
 );
 const harnessSwitchSheet = lazyPane(
   () => import("@/components/thread/HarnessSwitch").then((module) => module?.HarnessSwitchSheet),
-  ["dialogs", "composer"],
+  DIALOG_NAMESPACES.harnessSwitchSheet,
 );
 const mcpApprovalCard = lazyPane(
   () => import("@/features/mcp/McpApprovalCard").then((module) => module?.McpApprovalCard),
-  ["library"],
+  DIALOG_NAMESPACES.mcpApprovalCard,
 );
 const phonePanelSheet = lazyPane(
   () => import("@/components/panel/PhonePanelSheet").then((module) => module?.PhonePanelSheet),
-  ["ide", "preview", "dialogs"],
+  DIALOG_NAMESPACES.phonePanelSheet,
 );
 const phoneApprovalSheet = lazyPane(() =>
   import("@/components/thread/PhoneApproval").then((module) => module?.PhoneApprovalSheet),
+  DIALOG_NAMESPACES.phoneApprovalSheet,
 );
 const rewindDialog = lazyPane(
   () => import("@/components/thread/RewindDialog").then((module) => module?.RewindDialog),
-  ["dialogs"],
+  DIALOG_NAMESPACES.rewindDialog,
 );
 const renameThreadDialog = lazyPane(
   () =>
     import("@/components/thread/RenameThreadDialog").then((module) => module?.RenameThreadDialog),
-  ["dialogs"],
+  DIALOG_NAMESPACES.renameThreadDialog,
 );
 const gitActionsDialog = lazyPane(
   () => import("@/components/thread/GitActionsDialog").then((module) => module?.GitActionsDialog),
-  ["dialogs", "pullRequests"],
+  DIALOG_NAMESPACES.gitActionsDialog,
 );
 const createPullRequestDialog = lazyPane(
   () =>
     import("@/components/thread/GitActionsDialog").then(
       (module) => module?.CreatePullRequestDialog,
     ),
-  ["dialogs", "pullRequests"],
+  DIALOG_NAMESPACES.createPullRequestDialog,
 );
 const gitDefaultBranchConfirmDialog = lazyPane(
   () =>
     import("@/components/thread/GitActionsDialog").then(
       (module) => module?.GitDefaultBranchConfirmDialog,
     ),
-  ["dialogs"],
+  DIALOG_NAMESPACES.gitDefaultBranchConfirmDialog,
 );
 const renameComputerDialog = lazyPane(
   () =>
     import("@/features/remote/RenameComputerDialog").then((module) => module?.RenameComputerDialog),
-  ["settings", "dialogs"],
+  DIALOG_NAMESPACES.renameComputerDialog,
 );
 
+/** Warms a dialog's code; resolves either way (a failure shows on open, with Retry). */
 export const preloadDialogs = {
-  commandPalette: () => {
-    void commandPalette.preload().catch(() => undefined);
-  },
-  newThread: () => {
-    void newThreadDialog.preload().catch(() => undefined);
-  },
-  addProject: () => {
-    void addProjectDialog.preload().catch(() => undefined);
-  },
-  phonePanel: () => {
-    void phonePanelSheet.preload().catch(() => undefined);
-  },
+  commandPalette: () => commandPalette.preload().catch(() => undefined),
+  newThread: () => newThreadDialog.preload().catch(() => undefined),
+  addProject: () => addProjectDialog.preload().catch(() => undefined),
+  phonePanel: () => phonePanelSheet.preload().catch(() => undefined),
 };
 
 /**
@@ -168,6 +196,7 @@ export function LazyModalOverlay<P extends object>({
   const { t } = useTranslation("common");
   const [mounted, setMounted] = useState(open);
   const [resetKey, setResetKey] = useState(0);
+  const opener = useModalOpener(open);
 
   useEffect(() => {
     if (open) setMounted(true);
@@ -189,8 +218,8 @@ export function LazyModalOverlay<P extends object>({
       resetKey={resetKey}
       failed={(retry, retrying) =>
         open ? (
-          <PendingModalFrame title={heading} onClose={dismissError}>
-            <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+          <PendingModalFrame title={heading} onClose={dismissError} opener={opener}>
+            <ModalLoadFailed retry={retry} retrying={retrying} />
           </PendingModalFrame>
         ) : null
       }
@@ -200,7 +229,7 @@ export function LazyModalOverlay<P extends object>({
           key={attempt}
           fallback={
             open ? (
-              <PendingModalFrame title={heading} onClose={onClose}>
+              <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
                 <DialogArriving />
               </PendingModalFrame>
             ) : null
@@ -227,6 +256,15 @@ export function LazyTransientOverlay<P extends object>({
 }) {
   const { t } = useTranslation("common");
   const heading = title ?? t("loading");
+  // Mounted only while open: the opener is whatever had focus when it mounted.
+  const [opener] = useState(() => ({
+    current:
+      typeof document !== "undefined" &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+        ? document.activeElement
+        : null,
+  }));
   const dismissError = () => {
     pane.reset();
     onClose();
@@ -235,8 +273,8 @@ export function LazyTransientOverlay<P extends object>({
     <PaneLoadBoundary
       retry={pane.retry}
       failed={(retry, retrying) => (
-        <PendingModalFrame title={heading} onClose={dismissError}>
-          <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+        <PendingModalFrame title={heading} onClose={dismissError} opener={opener}>
+          <ModalLoadFailed retry={retry} retrying={retrying} />
         </PendingModalFrame>
       )}
     >
@@ -244,7 +282,7 @@ export function LazyTransientOverlay<P extends object>({
         <Suspense
           key={attempt}
           fallback={
-            <PendingModalFrame title={heading} onClose={onClose}>
+            <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
               <DialogArriving />
             </PendingModalFrame>
           }

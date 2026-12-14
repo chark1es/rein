@@ -3,16 +3,23 @@ import {
   Component,
   type ComponentProps,
   type ComponentType,
+  createElement,
   type ErrorInfo,
   type LazyExoticComponent,
   lazy,
   type ReactNode,
+  type RefObject,
   Suspense,
+  useEffect,
+  useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
-import { ThreadLoadingSkeleton } from "@/components/thread/ThreadSkeletons";
+import {
+  ThreadLoadClockProvider,
+  ThreadLoadingSkeleton,
+} from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -46,15 +53,18 @@ export class PaneLoadError extends Error {
 }
 
 /**
- * A lazily loaded screen that can be imported again. React keeps a rejected
- * lazy import for good, so a retry swaps in a fresh lazy component once the
- * import has succeeded.
+ * A lazily loaded screen that can be imported again. Once its code is in
+ * (after a preload, a first open or a Retry) `current` renders it straight
+ * away, without suspending, so a warmed dialog opens on its first frame and
+ * no keystroke lands on a placeholder. Until then `current` suspends on the
+ * import. React keeps a rejected lazy import for good, so `reset` swaps in a
+ * fresh one for the next attempt.
  */
 export type LazyPane<P> = {
-  current: LazyExoticComponent<ComponentType<P>>;
+  current: ComponentType<P>;
   /** Imports again; resolves once the code is in, rejects if it is not. */
   retry: () => Promise<void>;
-  /** Discards a cached rejected lazy wrapper so the next open tries afresh. */
+  /** Discards a cached rejected import so the next open tries afresh. */
   reset: () => void;
   /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
   preload: () => Promise<void>;
@@ -64,125 +74,165 @@ export function lazyPane<P>(
   load: () => Promise<ComponentType<P> | undefined>,
   namespaces: readonly Namespace[] = [],
 ): LazyPane<P> {
-  const imported = async () => {
-    let loaded: ComponentType<P> | undefined;
-    try {
-      const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
-      loaded = component;
-    } catch (error) {
-      inFlight = null;
-      throw new PaneLoadError(error);
+  let ready: ComponentType<P> | null = null;
+  let inFlight: Promise<ComponentType<P>> | null = null;
+  const imported = (): Promise<ComponentType<P>> => {
+    if (ready) return Promise.resolve(ready);
+    if (!inFlight) {
+      const attempt = (async () => {
+        let loaded: ComponentType<P> | undefined;
+        try {
+          const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
+          loaded = component;
+        } catch (error) {
+          throw new PaneLoadError(error);
+        }
+        // Vite resolves a failed import to nothing once a reload is under way.
+        if (!loaded) throw new PaneLoadError(undefined);
+        ready = loaded;
+        return loaded;
+      })();
+      inFlight = attempt;
+      attempt.catch(() => {
+        if (inFlight === attempt) inFlight = null;
+      });
     }
-    // Vite resolves a failed import to nothing once a reload is under way.
-    if (!loaded) {
-      inFlight = null;
-      throw new PaneLoadError(undefined);
-    }
-    return { default: loaded };
+    return inFlight;
   };
-  let inFlight: Promise<void> | null = null;
-  const pane: LazyPane<P> = {
-    current: lazy(imported),
+  let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
+    default: await imported(),
+  }));
+  function Pane(props: P) {
+    const Loaded = ready;
+    if (Loaded) return createElement(Loaded as ComponentType<object>, props as object);
+    return createElement(pending as unknown as ComponentType<object>, props as object);
+  }
+  return {
+    current: Pane,
     retry: async () => {
-      inFlight = null;
-      const ready = await imported();
-      pane.current = lazy(async () => ready);
+      await imported();
     },
     reset: () => {
+      if (ready) return;
       inFlight = null;
-      pane.current = lazy(imported);
+      pending = lazy(async () => ({ default: await imported() }));
     },
-    preload: () => {
-      if (!inFlight) {
-        inFlight = imported().then(
-          (ready) => {
-            pane.current = lazy(async () => ready);
-          },
-          (error) => {
-            inFlight = null;
-            throw error;
-          },
-        );
-      }
-      return inFlight;
+    preload: async () => {
+      await imported();
     },
   };
-  return pane;
 }
+
+/**
+ * The i18n namespaces each lazy screen needs before its first render. Each
+ * loader awaits its list with the code, so a screen never shows a raw key.
+ * Tests preload from these lists, and `scripts/bundle-report.mjs` checks that
+ * every lazy namespace a screen's static code reads is in its list
+ * (docs/performance.md).
+ */
+export const PANE_NAMESPACES = {
+  ide: ["ide", "dialogs", "composer", "memory", "pullRequests", "issues"],
+  usage: ["usage", "dialogs"],
+  terminal: ["commands"],
+  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage"],
+  threadExtras: ["dialogs"],
+  pullRequests: ["pullRequests", "dialogs"],
+  issues: ["issues", "dialogs"],
+  mcpPage: ["library", "dialogs", "settings"],
+  skillsPage: ["library", "dialogs", "settings"],
+  memory: ["memory", "dialogs", "settings"],
+  pairing: ["pairing", "settings"],
+  addComputer: ["pairing", "settings"],
+  approveComputer: ["pairing", "settings"],
+  welcome: ["welcome", "settings", "dialogs"],
+  rightPanel: ["ide", "preview", "dialogs"],
+  previewPanel: ["preview", "ide"],
+  threadPane: [
+    "composer",
+    "dialogs",
+    "commands",
+    "memory",
+    "usage",
+    "pullRequests",
+    "issues",
+    "ide",
+  ],
+  newThreadView: ["composer", "dialogs", "commands"],
+} as const satisfies Record<string, readonly Namespace[]>;
 
 const ide = lazyPane(
   () => import("@/features/ide/IdePane").then((module) => module?.IdePane),
-  ["ide", "dialogs"],
+  PANE_NAMESPACES.ide,
 );
 const usage = lazyPane(
   () => import("@/features/usage/UsagePage").then((module) => module?.UsagePage),
-  ["usage", "dialogs"],
+  PANE_NAMESPACES.usage,
 );
 const terminal = lazyPane(
   () => import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
-  ["commands"],
+  PANE_NAMESPACES.terminal,
 );
 const settings = lazyPane<{ section?: string | undefined }>(
   () => import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
-  ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage"],
+  PANE_NAMESPACES.settings,
 );
 const threadExtras = lazyPane(
   () =>
     import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
-  ["dialogs"],
+  PANE_NAMESPACES.threadExtras,
 );
 const pullRequests = lazyPane(
   () => import("@/features/forge/PullRequestsPage").then((module) => module?.PullRequestsPage),
-  ["pullRequests", "dialogs"],
+  PANE_NAMESPACES.pullRequests,
 );
 const issues = lazyPane(
   () => import("@/features/issues/IssuesPage").then((module) => module?.IssuesPage),
-  ["issues", "dialogs"],
+  PANE_NAMESPACES.issues,
 );
 const mcpPage = lazyPane(
   () => import("@/features/mcp/McpPage").then((module) => module?.McpPage),
-  ["library", "dialogs", "settings"],
+  PANE_NAMESPACES.mcpPage,
 );
 const skillsPage = lazyPane(
   () => import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
-  ["library", "dialogs", "settings"],
+  PANE_NAMESPACES.skillsPage,
 );
 const memory = lazyPane<{ path: string }>(
   () => import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
-  ["memory", "dialogs", "settings"],
+  PANE_NAMESPACES.memory,
 );
 const pairing = lazyPane(
   () => import("@/components/pages/PairingPage").then((module) => module?.PairingPage),
-  ["pairing", "settings"],
+  PANE_NAMESPACES.pairing,
 );
 const addComputer = lazyPane(
   () => import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
-  ["pairing", "settings"],
+  PANE_NAMESPACES.addComputer,
 );
 const approveComputer = lazyPane(
   () =>
     import("@/features/remote/ApproveComputerPage").then((module) => module?.ApproveComputerPage),
-  ["pairing", "settings"],
+  PANE_NAMESPACES.approveComputer,
 );
 const welcome = lazyPane(
   () => import("@/features/welcome/WelcomePage").then((module) => module?.WelcomePage),
-  ["welcome", "settings", "dialogs"],
+  PANE_NAMESPACES.welcome,
 );
 const rightPanel = lazyPane(
   () => import("@/components/panel/RightPanel").then((module) => module?.RightPanel),
-  ["ide", "preview", "dialogs"],
+  PANE_NAMESPACES.rightPanel,
 );
 const previewPanel = lazyPane(
   () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
-  ["preview"],
+  PANE_NAMESPACES.previewPanel,
 );
 const threadPane = lazyPane(
   () => import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
-  ["composer", "dialogs", "commands", "memory", "usage", "pullRequests"],
+  PANE_NAMESPACES.threadPane,
 );
 const newThreadView = lazyPane(
   () => import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
-  ["composer", "dialogs", "commands"],
+  PANE_NAMESPACES.newThreadView,
 );
 
 export const preloadPanes = {
@@ -199,6 +249,36 @@ export const preloadPanes = {
   thread: threadPane.preload,
   newThread: newThreadView.preload,
 };
+
+/**
+ * The element that opened a lazy modal, kept from the moment `open` turns
+ * true until the modal is closed: through the pending frame, an error frame,
+ * Retry and the real dialog. Read during render, before any frame or dialog
+ * takes focus. After a close, if focus was lost (it sits on the body because
+ * the surface that held it went away), it goes back to the opener.
+ */
+export function useModalOpener(open: boolean): RefObject<HTMLElement | null> {
+  const opener = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") {
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
+  }
+  wasOpen.current = open;
+  useEffect(() => {
+    if (open) return;
+    const target = opener.current;
+    if (!target) return;
+    const timer = window.setTimeout(() => {
+      const active = document.activeElement;
+      if (target.isConnected && (!active || active === document.body)) {
+        target.focus({ preventScroll: true });
+      }
+    });
+    return () => window.clearTimeout(timer);
+  }, [open]);
+  return opener;
+}
 
 /** Reloads the page; replaced in tests. */
 export const pageReload = { run: () => window.location.reload() };
@@ -476,6 +556,7 @@ export function ThreadExtrasDialogs() {
   const { t } = useTranslation(["sidebar", "thread"]);
   const moving = useMovingThread();
   const asking = useSideChatAsk();
+  const opener = useModalOpener(Boolean(moving || asking));
   if (!moving && !asking) return null;
   const title = moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle");
   const close = () => {
@@ -490,8 +571,8 @@ export function ThreadExtrasDialogs() {
     <PaneLoadBoundary
       retry={threadExtras.retry}
       failed={(retry, retrying) => (
-        <PendingModalFrame title={title} onClose={dismissError}>
-          <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+        <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
+          <ModalLoadFailed retry={retry} retrying={retrying} />
         </PendingModalFrame>
       )}
     >
@@ -499,7 +580,7 @@ export function ThreadExtrasDialogs() {
         <Suspense
           key={attempt}
           fallback={
-            <PendingModalFrame title={title} onClose={close}>
+            <PendingModalFrame title={title} onClose={close} opener={opener}>
               <DialogArriving />
             </PendingModalFrame>
           }
@@ -519,19 +600,23 @@ export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
     </main>
   );
   return (
-    <PaneLoadBoundary
-      retry={threadPane.retry}
-      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
-    >
-      {(attempt) => (
-        <Suspense
-          key={attempt}
-          fallback={frame(<ThreadLoadingSkeleton threadId={props.threadId} />)}
-        >
-          <threadPane.current {...props} />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
+    <ThreadLoadClockProvider>
+      <PaneLoadBoundary
+        retry={threadPane.retry}
+        failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+      >
+        {(attempt) => (
+          <Suspense
+            key={attempt}
+            fallback={frame(
+              <ThreadLoadingSkeleton key={props.threadId} threadId={props.threadId} />,
+            )}
+          >
+            <threadPane.current {...props} />
+          </Suspense>
+        )}
+      </PaneLoadBoundary>
+    </ThreadLoadClockProvider>
   );
 }
 

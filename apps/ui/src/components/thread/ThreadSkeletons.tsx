@@ -1,29 +1,64 @@
+import { createContext, type ReactNode, useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LOADING_DELAY_MS, LoadingState, Skeleton } from "@/components/ui/skeleton";
 
 /**
- * Remembers when a thread first entered a loading placeholder (code or data)
- * so handing off from `lazyPanes`'s Suspense fallback to `ThreadPane`'s own
- * data-loading skeleton never restarts the 180 ms reveal delay.
+ * When the mounted thread view started waiting for a thread (its code, then
+ * its data), so handing off from `lazyPanes`'s Suspense fallback to
+ * `ThreadPane`'s own data skeleton never restarts the 180 ms reveal delay.
+ * One clock lives in the lazy `ThreadPane` wrapper, which stays mounted
+ * through the handoff; leaving the view drops it, and switching threads or
+ * finishing a load starts it afresh, so nothing outlives the view.
  */
-const loadStartedAt = new Map<string, number>();
+export type ThreadLoadClock = {
+  /** When `threadId` started loading in this view; starts it now if new. */
+  startedAt: (threadId: string, now?: number) => number;
+  /** The thread loaded (or failed): its next load waits the full delay. */
+  clear: (threadId: string) => void;
+};
 
-export function markThreadLoadStart(threadId: string, now: number = Date.now()): number {
-  const existing = loadStartedAt.get(threadId);
-  if (existing !== undefined) return existing;
-  loadStartedAt.set(threadId, now);
-  return now;
+export function createThreadLoadClock(): ThreadLoadClock {
+  let current: { threadId: string; at: number } | null = null;
+  return {
+    startedAt(threadId, now = Date.now()) {
+      if (current?.threadId !== threadId) current = { threadId, at: now };
+      return current.at;
+    },
+    clear(threadId) {
+      if (current?.threadId === threadId) current = null;
+    },
+  };
 }
 
-export function remainingThreadLoadDelay(threadId: string, now: number = Date.now()): number {
-  const started = loadStartedAt.get(threadId);
-  if (started === undefined) return LOADING_DELAY_MS;
-  return Math.max(0, LOADING_DELAY_MS - (now - started));
+const ThreadLoadClockContext = createContext<ThreadLoadClock | null>(null);
+
+/** Gives the thread view one load clock for as long as it stays mounted. */
+export function ThreadLoadClockProvider({ children }: { children: ReactNode }) {
+  const [clock] = useState(createThreadLoadClock);
+  return <ThreadLoadClockContext value={clock}>{children}</ThreadLoadClockContext>;
 }
 
-export function clearThreadLoadStart(threadId: string): void {
-  loadStartedAt.delete(threadId);
+export function useThreadLoadClock(): ThreadLoadClock | null {
+  return useContext(ThreadLoadClockContext);
+}
+
+/** The delay left before `elapsed` ms of waiting shows the skeleton. */
+export function remainingDelay(startedAt: number, now: number = Date.now()): number {
+  return Math.max(0, LOADING_DELAY_MS - (now - startedAt));
+}
+
+/**
+ * The reveal delay for a skeleton mounting now, worked out once per mount:
+ * the CSS animation starts at mount, so its delay must not change on a later
+ * render (a shorter `animation-delay` would show the skeleton at once).
+ */
+export function useThreadLoadDelay(threadId: string): number {
+  const clock = useThreadLoadClock();
+  const [delay] = useState(() =>
+    clock ? remainingDelay(clock.startedAt(threadId)) : LOADING_DELAY_MS,
+  );
+  return delay;
 }
 
 function waitStyle(delayMs: number | undefined): { animationDelay: string } | undefined {
@@ -96,8 +131,7 @@ export function ThreadComposerSkeleton({ delayMs }: { delayMs?: number | undefin
 
 /** Complete thread loading placeholder shared across lazy chunk load and data load. */
 export function ThreadLoadingSkeleton({ threadId }: { threadId: string }) {
-  markThreadLoadStart(threadId);
-  const delayMs = remainingThreadLoadDelay(threadId);
+  const delayMs = useThreadLoadDelay(threadId);
   return (
     <>
       <ThreadHeaderSkeleton delayMs={delayMs} />
@@ -105,4 +139,9 @@ export function ThreadLoadingSkeleton({ threadId }: { threadId: string }) {
       <ThreadComposerSkeleton delayMs={delayMs} />
     </>
   );
+}
+
+/** The stream placeholder under a loaded header, on the same clock. */
+export function ThreadLoadingStream({ threadId }: { threadId: string }) {
+  return <ThreadStreamSkeleton delayMs={useThreadLoadDelay(threadId)} />;
 }

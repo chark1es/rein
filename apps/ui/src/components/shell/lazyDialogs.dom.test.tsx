@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "@/lib/i18n";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { LazyModalOverlay, LazyTransientOverlay } from "./lazyDialogs";
 import { type LazyPane, lazyPane, pageReload } from "./lazyPanes";
 
@@ -75,6 +76,40 @@ function OpenModalHost({
         props={{ open }}
         open={open}
         title={title}
+        onClose={() => setOpen(false)}
+      />
+    </>
+  );
+}
+
+type RealDialogProps = { open: boolean; onOpenChange: (open: boolean) => void };
+
+/** A real ui-sdk dialog, so its own focus return runs as in the app. */
+function RealDialog({ open, onOpenChange }: RealDialogProps) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogTitle>Real</DialogTitle>
+        <input aria-label="Field" />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Opens from the composer the way Ctrl+K does: focus stays on the composer. */
+function RealModalHost({ pane }: { pane: LazyPane<RealDialogProps> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <textarea aria-label="Composer" />
+      <button type="button" tabIndex={-1} onClick={() => setOpen(true)}>
+        open
+      </button>
+      <LazyModalOverlay
+        pane={pane}
+        props={{ open, onOpenChange: setOpen }}
+        open={open}
+        title="Palette"
         onClose={() => setOpen(false)}
       />
     </>
@@ -194,6 +229,77 @@ describe("LazyModalOverlay", () => {
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "open" }));
     expect(await screen.findByTestId("recovered-dialog")).toBeTruthy();
+  });
+});
+
+describe("focus across a lazy modal's whole life", () => {
+  function openFromComposer() {
+    const composer = screen.getByLabelText("Composer");
+    composer.focus();
+    fireEvent.click(screen.getByRole("button", { name: "open" }));
+    return composer;
+  }
+
+  it("returns focus to the opener after the pending frame gives way to the real dialog", async () => {
+    let resolveImport!: () => void;
+    const pane = lazyPane<RealDialogProps>(
+      () =>
+        new Promise((resolve) => {
+          resolveImport = () => resolve(RealDialog);
+        }),
+    );
+    render(<RealModalHost pane={pane} />);
+    const composer = openFromComposer();
+    const pending = screen.getByRole("dialog", { name: "Palette" });
+    expect(pending.contains(document.activeElement)).toBe(true);
+
+    await act(async () => resolveImport());
+    const field = await screen.findByLabelText("Field");
+    const real = field.closest('[role="dialog"]') as HTMLElement;
+    await waitFor(() => expect(real.contains(document.activeElement)).toBe(true));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+  });
+
+  it("returns focus to the opener when the error footer's Close dismisses a failed load", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const pane = lazyPane<RealDialogProps>(async () => {
+      throw new Error("offline");
+    });
+    render(<RealModalHost pane={pane} />);
+    const composer = openFromComposer();
+    const alert = await screen.findByRole("alert");
+    fireEvent.click(within(alert).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("returns focus to the opener after Retry brings in the real dialog", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(pageReload, "run").mockImplementation(() => undefined);
+    let fail = true;
+    const pane = lazyPane<RealDialogProps>(async () => {
+      if (fail) throw new Error("offline");
+      return RealDialog;
+    });
+    render(<RealModalHost pane={pane} />);
+    const composer = openFromComposer();
+    await screen.findByRole("alert");
+    fail = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    const field = await screen.findByLabelText("Field");
+    const real = field.closest('[role="dialog"]') as HTMLElement;
+    await waitFor(() => expect(real.contains(document.activeElement)).toBe(true));
+
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
   });
 });
 

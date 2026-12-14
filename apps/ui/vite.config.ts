@@ -48,11 +48,23 @@ export function emitBundleModulesPlugin(): Plugin {
           modules: item.moduleIds.map((id) => normalizeModuleId(id, root)),
         };
       }
+      // The static import graph of the app's own modules, so the report can
+      // follow one lazy screen's code exactly, not every module that happens
+      // to share its chunks.
+      const graph: Record<string, string[]> = {};
+      for (const id of this.getModuleIds()) {
+        const moduleId = normalizeModuleId(id, root);
+        if (!moduleId.startsWith("src/")) continue;
+        const imports = (this.getModuleInfo(id)?.importedIds ?? [])
+          .map((imported) => normalizeModuleId(imported, root))
+          .filter((imported) => imported.startsWith("src/"));
+        graph[moduleId] = [...new Set(imports)].sort();
+      }
       const metaDir = join(outDir, ".vite");
       mkdirSync(metaDir, { recursive: true });
       writeFileSync(
         join(metaDir, "bundle-modules.json"),
-        `${JSON.stringify({ chunks }, null, 2)}\n`,
+        `${JSON.stringify({ chunks, graph }, null, 2)}\n`,
       );
     },
   };

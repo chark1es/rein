@@ -1,5 +1,14 @@
 import { CircleAlertIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import {
+  createContext,
+  type ReactNode,
+  type RefObject,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -20,6 +29,10 @@ function focusableInside(container: HTMLElement): HTMLElement[] {
   );
 }
 
+/** The frame's own dismissal, so content inside it closes the same way. */
+const FrameDismissContext = createContext<(() => void) | null>(null);
+const FrameDismiss = FrameDismissContext.Provider;
+
 /**
  * Lightweight, accessible modal frame for lazy dialogs and overlays while
  * their code is still arriving or when their chunk failed to load.
@@ -28,14 +41,22 @@ function focusableInside(container: HTMLElement): HTMLElement[] {
  * accessibility: named via `aria-labelledby`, focus contained inside the dialog
  * (never reaching the backdrop or the app behind it), Escape handled globally
  * while open, focus returned on close, and bottom-sheet presentation on phone.
+ *
+ * `opener` is the element that opened the modal, kept by the lazy wrapper for
+ * the modal's whole life. Every dismissal (Escape, the backdrop, the header's
+ * Close, the error footer's Close) returns focus to it. When the frame gives
+ * way to the real dialog or to the error frame, it hands focus back to the
+ * opener first, so the next surface records the opener as where focus returns.
  */
 export function PendingModalFrame({
   title,
   onClose,
+  opener,
   children,
 }: {
   title: string;
   onClose: () => void;
+  opener?: RefObject<HTMLElement | null> | undefined;
   children: ReactNode;
 }) {
   const { t } = useTranslation("common");
@@ -57,9 +78,23 @@ export function PendingModalFrame({
   const dismissRef = useRef(dismiss);
   dismissRef.current = dismiss;
 
+  // Runs while the frame's nodes are still in the document, before the next
+  // surface mounts and records where focus should return.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    return () => {
+      const previous = previousRef.current;
+      if (!previous?.isConnected) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || dialog?.contains(active)) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
   useEffect(() => {
-    previousRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previousRef.current = opener?.current ?? (active === document.body ? null : active);
     dialogRef.current?.focus({ preventScroll: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -100,7 +135,7 @@ export function PendingModalFrame({
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, []);
+  }, [opener]);
 
   return (
     <div
@@ -152,14 +187,17 @@ export function PendingModalFrame({
           </button>
         </div>
         <div className={cn("flex flex-col gap-3 px-5 pt-1 pb-5", isPhone && "px-4 pb-4")}>
-          {children}
+          <FrameDismiss value={dismiss}>{children}</FrameDismiss>
         </div>
       </div>
     </div>
   );
 }
 
-/** Load-error content inside a modal frame, offering both Retry and Close. */
+/**
+ * Load-error content inside a modal frame, offering both Retry and Close.
+ * Close goes through the frame's dismissal, so focus returns to the opener.
+ */
 export function ModalLoadFailed({
   retry,
   retrying,
@@ -167,9 +205,11 @@ export function ModalLoadFailed({
 }: {
   retry: () => void;
   retrying: boolean;
-  onClose: () => void;
+  onClose?: (() => void) | undefined;
 }) {
   const { t } = useTranslation("common");
+  const frameDismiss = useContext(FrameDismissContext);
+  const close = frameDismiss ?? onClose;
   return (
     <div className="flex flex-col gap-3" role="alert">
       <div className="flex items-start gap-2.5">
@@ -182,7 +222,7 @@ export function ModalLoadFailed({
         </div>
       </div>
       <div className="flex flex-wrap justify-end gap-2 pt-1">
-        <button type="button" className="q-btn secondary" onClick={onClose}>
+        <button type="button" className="q-btn secondary" onClick={close}>
           {t("close")}
         </button>
         <button type="button" className="q-btn primary" onClick={retry} disabled={retrying}>

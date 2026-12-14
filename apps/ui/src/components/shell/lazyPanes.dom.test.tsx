@@ -25,10 +25,9 @@ vi.mock("@/components/thread/ThreadPane", () => new Promise(() => undefined));
 
 import "@/lib/i18n";
 import {
-  clearThreadLoadStart,
-  markThreadLoadStart,
-  remainingThreadLoadDelay,
+  ThreadLoadClockProvider,
   ThreadLoadingSkeleton,
+  ThreadLoadingStream,
 } from "@/components/thread/ThreadSkeletons";
 import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openMoveThread } from "@/features/threads/extras";
@@ -46,6 +45,7 @@ import {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("a screen loaded on first use", () => {
@@ -149,8 +149,7 @@ describe("screens moved out of the startup bundle", () => {
     expect(busy?.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThanOrEqual(4);
   });
 
-  it("matches ThreadStream's tool rows and shares the 180 ms delay across code and data loading", () => {
-    clearThreadLoadStart("th_shared");
+  it("matches ThreadStream's tool rows while the thread's code loads", () => {
     render(<ThreadPane threadId="th_shared" />);
     const main = screen.getByRole("main");
     // Stream skeleton includes the two 14x14 tool-row icon bars from ThreadStream.
@@ -158,25 +157,71 @@ describe("screens moved out of the startup bundle", () => {
       (node) => node.style.width === "14px" && node.style.height === "14px",
     );
     expect(toolIcons).toHaveLength(2);
+  });
+});
 
-    // After 100 ms of chunk loading, handing off to data loading continues with 80 ms left.
-    clearThreadLoadStart("th_delay");
-    markThreadLoadStart("th_delay", 1_000);
-    expect(remainingThreadLoadDelay("th_delay", 1_100)).toBe(80);
-    expect(remainingThreadLoadDelay("th_delay", 1_250)).toBe(0);
+describe("the thread skeleton's reveal delay", () => {
+  const busyDelay = () =>
+    document.querySelector<HTMLElement>('[aria-busy="true"]')?.style.animationDelay ?? null;
+  let now = 0;
+  const clock = () => vi.spyOn(Date, "now").mockImplementation(() => now);
 
-    // Rendering the shared skeleton after 250 ms sets animationDelay to 0ms instead of restarting 180ms.
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_250);
-    try {
-      cleanup();
-      render(<ThreadLoadingSkeleton threadId="th_delay" />);
-      const busy = document.querySelector<HTMLElement>('[aria-busy="true"]');
-      expect(busy?.style.animationDelay).toBe("0ms");
-    } finally {
-      nowSpy.mockRestore();
-      clearThreadLoadStart("th_delay");
-      clearThreadLoadStart("th_shared");
-    }
+  it("continues the delay when the code's placeholder hands off to the data's", () => {
+    clock();
+    now = 1_000;
+    const { rerender } = render(
+      <ThreadLoadClockProvider>
+        <ThreadLoadingSkeleton threadId="th_a" />
+      </ThreadLoadClockProvider>,
+    );
+    // The default 180 ms needs no inline delay.
+    expect(busyDelay()).toBe("");
+    now = 1_100;
+    rerender(
+      <ThreadLoadClockProvider>
+        <ThreadLoadingStream threadId="th_a" />
+      </ThreadLoadClockProvider>,
+    );
+    expect(busyDelay()).toBe("80ms");
+  });
+
+  it("keeps the delay it mounted with when the view re-renders mid-load", () => {
+    clock();
+    now = 1_000;
+    const view = (tick: number) => (
+      <ThreadLoadClockProvider>
+        <ThreadLoadingSkeleton threadId="th_b" />
+        <span data-tick={tick} />
+      </ThreadLoadClockProvider>
+    );
+    const { rerender } = render(view(0));
+    expect(busyDelay()).toBe("");
+    // 150 ms in, a store update re-renders: the delay must not shrink to 30 ms
+    // (the CSS animation started at mount, so it would show at once).
+    now = 1_150;
+    rerender(view(1));
+    expect(busyDelay()).toBe("");
+  });
+
+  it("waits the full delay again after leaving a thread mid-load and coming back", () => {
+    clock();
+    now = 1_000;
+    render(<ThreadPane threadId="th_c" />);
+    expect(busyDelay()).toBe("");
+    now = 1_100;
+    cleanup();
+    now = 1_150;
+    render(<ThreadPane threadId="th_c" />);
+    expect(busyDelay()).toBe("");
+  });
+
+  it("waits the full delay for a different thread in the same view", () => {
+    clock();
+    now = 1_000;
+    const { rerender } = render(<ThreadPane threadId="th_d" />);
+    now = 1_150;
+    rerender(<ThreadPane threadId="th_e" />);
+    expect(busyDelay()).toBe("");
   });
 });
 

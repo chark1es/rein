@@ -46,10 +46,9 @@ import { PhoneApprovalSummary } from "./PhoneApprovalSummary";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import {
-  clearThreadLoadStart,
-  remainingThreadLoadDelay,
   ThreadLoadingSkeleton,
-  ThreadStreamSkeleton,
+  ThreadLoadingStream,
+  useThreadLoadClock,
 } from "./ThreadSkeletons";
 import { ThreadStream } from "./ThreadStream";
 
@@ -202,16 +201,17 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     ) : null;
 
   const loaded = log?.loaded ?? false;
+  const loadClock = useThreadLoadClock();
   useEffect(() => {
-    if (loaded || threadError) clearThreadLoadStart(threadId);
-  }, [threadId, loaded, threadError]);
+    if (loaded || threadError) loadClock?.clear(threadId);
+  }, [loadClock, threadId, loaded, threadError]);
 
   if (!summary && !log && !threadError) {
     return (
       <>
         {/* Not `aria-busy` itself: the stream's hidden status sits inside it. */}
         <main className="q-main" aria-label={t("pane.loading")}>
-          <ThreadLoadingSkeleton threadId={threadId} />
+          <ThreadLoadingSkeleton key={threadId} threadId={threadId} />
         </main>
         {sheet}
       </>
@@ -426,7 +426,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           </div>
         </div>
       ) : !loaded ? (
-        <ThreadStreamSkeleton delayMs={remainingThreadLoadDelay(threadId)} />
+        <ThreadLoadingStream key={threadId} threadId={threadId} />
       ) : waiting ? (
         <WaitingForTurn
           threadId={threadId}

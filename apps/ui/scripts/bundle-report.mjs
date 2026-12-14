@@ -246,36 +246,80 @@ while (bootStack.length > 0) {
   }
 }
 
-const i18nViolations = [];
-const lazyNsPattern = new RegExp(
-  `["'\`](${[...lazyNamespaces].join("|")}):([a-zA-Z0-9_.$\`{}-]+)["'\`]`,
-  "g",
-);
-for (const [moduleId, chunkFile] of bootModules) {
-  if (!moduleId.startsWith("src/") || moduleId === "src/lib/i18n/index.ts") continue;
-  if (!/\.(ts|tsx|js|jsx)$/.test(moduleId)) continue;
-  const fullPath = join(srcRoot, moduleId);
-  if (!existsSync(fullPath)) continue;
-  const source = readFileSync(fullPath, "utf8");
-  for (const match of source.matchAll(lazyNsPattern)) {
-    const [, ns, key] = match;
-    if (!startupNamespaces.has(ns)) {
-      i18nViolations.push(
-        `${moduleId} (in ${chunkFile}) references "${ns}:${key}" — "${ns}" is not a startup namespace`,
-      );
-    }
+/**
+ * Every lazy namespace `source` reads, by form:
+ *   - `imperative`: `t("<ns>:key")` / `i18n.t("<ns>:key")` (any `"<ns>:key"`
+ *     string), `t("key", { ns: "<ns>" })` and `getFixedT(lng, "<ns>")`;
+ *   - `hook`: `useTranslation("<ns>")` / `useTranslation([..., "<ns>"])`.
+ * Returns `{ ns, form, text }` per reference.
+ */
+function namespaceRefs(source) {
+  const refs = [];
+  const names = [...lazyNamespaces].join("|");
+  for (const match of source.matchAll(
+    new RegExp(`["'\`](${names}):([a-zA-Z0-9_.$\`{}-]+)["'\`]`, "g"),
+  )) {
+    refs.push({ ns: match[1], form: "imperative", text: `"${match[1]}:${match[2]}"` });
   }
-  if (startupModules.has(moduleId)) {
-    for (const match of source.matchAll(/\buseTranslation\(\s*(\[[^\]]+\]|["'`][a-zA-Z]+["'`])/g)) {
-      for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
-        const ns = nsMatch[1];
-        if (!startupNamespaces.has(ns)) {
-          i18nViolations.push(
-            `${moduleId} (in ${chunkFile}) calls useTranslation("${ns}") — "${ns}" is not a startup namespace`,
-          );
-        }
+  for (const match of source.matchAll(new RegExp(`\\bns:\\s*["'\`](${names})["'\`]`, "g"))) {
+    refs.push({ ns: match[1], form: "imperative", text: `{ ns: "${match[1]}" }` });
+  }
+  for (const match of source.matchAll(/\bgetFixedT\(\s*[^,()]*,\s*(\[[^\]]*\]|["'`][a-zA-Z]+["'`])/g)) {
+    for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
+      if (lazyNamespaces.has(nsMatch[1])) {
+        refs.push({ ns: nsMatch[1], form: "imperative", text: `getFixedT(…, "${nsMatch[1]}")` });
       }
     }
+  }
+  for (const match of source.matchAll(/\buseTranslation\(\s*(\[[^\]]+\]|["'`][a-zA-Z]+["'`])/g)) {
+    for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
+      if (lazyNamespaces.has(nsMatch[1])) {
+        refs.push({ ns: nsMatch[1], form: "hook", text: `useTranslation("${nsMatch[1]}")` });
+      }
+    }
+  }
+  return refs;
+}
+
+/** The source of a built `src/` script module, or null (CSS, JSON, virtual). */
+function sourceOf(moduleId) {
+  if (!moduleId.startsWith("src/") || moduleId === "src/lib/i18n/index.ts") return null;
+  if (!/\.(ts|tsx|js|jsx)$/.test(moduleId)) return null;
+  const fullPath = join(srcRoot, moduleId);
+  return existsSync(fullPath) ? readFileSync(fullPath, "utf8") : null;
+}
+
+// Locale catalogues: only the startup namespaces' English files may be in the
+// static startup graph. Every other catalogue, and every non-English one,
+// loads lazily (`ensureNamespaces`, `loadLocale`) even if nothing calls `t()`
+// on it yet.
+const localeLeaks = [];
+for (const [moduleId, chunkFile] of startupModules) {
+  const locale = /src\/lib\/i18n\/locales\/([^/]+)\/([^/]+)\.json$/.exec(moduleId);
+  if (!locale) continue;
+  const [, language, ns] = locale;
+  if (language !== "en" || !startupNamespaces.has(ns)) {
+    localeLeaks.push(`${moduleId} in ${chunkFile}`);
+  }
+}
+if (localeLeaks.length > 0) {
+  fail(
+    "Locale catalogues outside the startup set (en/common, en/shell, en/sidebar, en/thread) are in the static startup graph:\n" +
+      `  ${localeLeaks.join("\n  ")}\n` +
+      "Load them with their screen's namespaces (lazyPanes.tsx / lazyDialogs.tsx) instead of importing them.",
+  );
+}
+
+const i18nViolations = [];
+for (const [moduleId, chunkFile] of bootModules) {
+  const source = sourceOf(moduleId);
+  if (source === null) continue;
+  for (const ref of namespaceRefs(source)) {
+    if (startupNamespaces.has(ref.ns)) continue;
+    if (ref.form === "hook" && !startupModules.has(moduleId)) continue;
+    i18nViolations.push(
+      `${moduleId} (in ${chunkFile}) reads ${ref.text} — "${ref.ns}" is not a startup namespace`,
+    );
   }
 }
 if (i18nViolations.length > 0) {
@@ -283,6 +327,98 @@ if (i18nViolations.length > 0) {
     "Startup modules reference non-startup i18n namespaces (causes raw keys or eager catalogue fetches at boot):\n" +
       `  ${i18nViolations.join("\n  ")}\n` +
       "Move boot/shell keys into a startup namespace (common, shell, sidebar, thread) or use translateNamespace() in async paths.",
+  );
+}
+
+// Each lazy screen awaits the namespaces its loader declares
+// (`PANE_NAMESPACES` in lazyPanes.tsx, `DIALOG_NAMESPACES` in lazyDialogs.tsx)
+// before it first renders. Every lazy namespace read anywhere in the screen's
+// static graph must be in that list, or its first render shows raw keys (a
+// hook re-renders once the catalogue arrives; an imperative `t()` never does).
+// `lazyNamespaceAllowlist` in bundle-budget.json names the few reads that sit
+// in a shared chunk but never run on that screen.
+const loaderFiles = [
+  ["src/components/shell/lazyPanes.tsx", "PANE_NAMESPACES"],
+  ["src/components/shell/lazyDialogs.tsx", "DIALOG_NAMESPACES"],
+];
+
+/** `{ name, module, namespaces }` for each `lazyPane(...)` loader in `file`. */
+function readLoaders(file, constant) {
+  const source = readFileSync(join(srcRoot, file), "utf8");
+  const table = new RegExp(`export const ${constant} = \\{([\\s\\S]*?)\\n\\}`).exec(source);
+  if (!table) fail(`${file} has no \`export const ${constant} = { … }\` table.`);
+  const declared = new Map();
+  for (const entry of table[1].matchAll(/(\w+):\s*\[([^\]]*)\]/g)) {
+    declared.set(entry[1], [...entry[2].matchAll(/["']([a-zA-Z]+)["']/g)].map((m) => m[1]));
+  }
+  const loaders = [];
+  const calls = [...source.matchAll(/const (\w+) = lazyPane\b/g)];
+  for (const [index, call] of calls.entries()) {
+    const body = source.slice(call.index, calls[index + 1]?.index ?? source.length);
+    const target = /import\(\s*["']@\/([^"']+)["']\s*\)/.exec(body);
+    if (!target) continue;
+    const key = new RegExp(`${constant}\\.(\\w+)`).exec(body)?.[1];
+    if (!key || !declared.has(key)) {
+      fail(`${file}: loader \`${call[1]}\` must take its namespaces from ${constant}.`);
+    }
+    const module = [".tsx", ".ts", "/index.tsx", "/index.ts"]
+      .map((extension) => `src/${target[1]}${extension}`)
+      .find((candidate) => existsSync(join(srcRoot, candidate)));
+    if (!module) fail(`${file}: loader \`${call[1]}\` imports @/${target[1]}, which does not exist.`);
+    loaders.push({ name: key, module, namespaces: new Set(declared.get(key)) });
+  }
+  if (loaders.length === 0) fail(`${file}: found no lazyPane loaders to check.`);
+  return loaders;
+}
+
+const allowlist = Array.isArray(budget.lazyNamespaceAllowlist) ? budget.lazyNamespaceAllowlist : [];
+const graph = meta?.graph;
+const loaderViolations = [];
+for (const [file, constant] of loaderFiles) {
+  if (!existsSync(join(srcRoot, file))) continue;
+  if (!graph) fail(`${metaFile} has no module graph: rebuild with Vite.`);
+  for (const loader of readLoaders(file, constant)) {
+    if (!graph[loader.module]) {
+      loaderViolations.push(`${loader.name}: ${loader.module} is not in the build`);
+      continue;
+    }
+    // The screen's own static graph. Startup modules are checked above and
+    // may only read startup namespaces, so the walk stops at them.
+    const seen = new Set();
+    const queue = [loader.module];
+    while (queue.length > 0) {
+      const moduleId = queue.pop();
+      if (!moduleId || seen.has(moduleId) || startupModules.has(moduleId)) continue;
+      seen.add(moduleId);
+      for (const imported of graph[moduleId] ?? []) queue.push(imported);
+    }
+    const reported = new Set();
+    for (const moduleId of seen) {
+      const source = sourceOf(moduleId);
+      if (source === null) continue;
+      for (const ref of namespaceRefs(source)) {
+        if (loader.namespaces.has(ref.ns)) continue;
+        const allowed = allowlist.some(
+          (rule) =>
+            rule.loader === loader.name &&
+            rule.module === moduleId &&
+            (rule.namespaces ?? []).includes(ref.ns),
+        );
+        const id = `${loader.name}|${moduleId}|${ref.ns}`;
+        if (allowed || reported.has(id)) continue;
+        reported.add(id);
+        loaderViolations.push(
+          `${loader.name} (${constant}): ${moduleId} reads ${ref.text}, but "${ref.ns}" is not declared`,
+        );
+      }
+    }
+  }
+}
+if (loaderViolations.length > 0) {
+  fail(
+    "Lazy screens read i18n namespaces their loaders do not await (first render shows raw keys):\n" +
+      `  ${loaderViolations.join("\n  ")}\n` +
+      "Add the namespace to the loader's list, or, for a read that never runs on that screen, to lazyNamespaceAllowlist in bundle-budget.json with a reason.",
   );
 }
 

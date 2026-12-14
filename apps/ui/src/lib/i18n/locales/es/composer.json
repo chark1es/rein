@@ -223,7 +223,8 @@
     "unstarShort": "Quitar de favoritos",
     "noFavoritesHere": "Todavía no hay favoritos aquí.",
     "loadingModels": "Leyendo los modelos de {{provider}}",
-    "useProvider": "Usar {{provider}}"
+    "useProvider": "Usar {{provider}}",
+    "notInstalled": "{{name}} · no instalado"
   },
   "references": {
     "label": "Hilos y pull requests citados",

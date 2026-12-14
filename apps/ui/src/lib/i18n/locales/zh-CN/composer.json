@@ -219,7 +219,8 @@
     "unstarShort": "移出收藏",
     "noFavoritesHere": "这里还没有收藏。",
     "loadingModels": "正在读取 {{provider}} 模型",
-    "useProvider": "使用 {{provider}}"
+    "useProvider": "使用 {{provider}}",
+    "notInstalled": "{{name}} · 未安装"
   },
   "references": {
     "label": "引用的线程和拉取请求",

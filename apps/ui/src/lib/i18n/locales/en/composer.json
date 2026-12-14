@@ -221,7 +221,8 @@
     "unstarShort": "Remove from favorites",
     "noFavoritesHere": "No favorites here yet.",
     "loadingModels": "Reading {{provider}} models",
-    "useProvider": "Use {{provider}}"
+    "useProvider": "Use {{provider}}",
+    "notInstalled": "{{name}} · not installed"
   },
   "references": {
     "label": "Referenced threads and pull requests",
