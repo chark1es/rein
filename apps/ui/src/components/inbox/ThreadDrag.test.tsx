@@ -8,6 +8,7 @@ import type { ThreadSummary } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
+import { scopedThreadId } from "@/lib/store/machines";
 
 const actions = vi.hoisted(() => ({
   dropThread: vi.fn(async () => true),
@@ -663,6 +664,66 @@ describe("range action", () => {
     release(100);
     expect(actions.settleThreads).not.toHaveBeenCalled();
     expect(screen.queryByText("Pinned")).toBeNull();
+  });
+
+  it("sweeps rows of several computers, though they cannot be reordered (ADR-146)", async () => {
+    const LAPTOP = "machine:m_laptop";
+    const laptopRow = thread("a2", { active_order_key: "m", host: "host_l" });
+    const mixed = [
+      thread("a1", { active_order_key: "f" }),
+      { ...laptopRow, thread_id: scopedThreadId(LAPTOP, "a2") },
+      thread("a3", { active_order_key: "t" }),
+    ];
+    const state = getState();
+    store.setState({
+      ...state,
+      threadLifecycle: 3,
+      threads: { a1: mixed[0] as ThreadSummary, a3: mixed[2] as ThreadSummary },
+      elsewhere: {
+        ...state.elsewhere,
+        [LAPTOP]: { ...(state.elsewhere[LAPTOP] ?? {}), threads: { a2: laptopRow } } as never,
+      },
+    });
+    const parts = partitionThreads(mixed, { now: Date.now(), workingSection: false });
+    render(
+      <div className="q-scroll">
+        <ThreadSections
+          variant="side"
+          parts={parts}
+          hosts={{}}
+          selectedId={null}
+          revealId={null}
+          now={Date.now()}
+          showHost={false}
+        />
+      </div>,
+    );
+    const laptopId = scopedThreadId(LAPTOP, "a2");
+    // No reordering with another computer's row listed: the row has no drag.
+    press(row("a3") as HTMLElement, 75);
+    moveTo(15);
+    expect(document.querySelector(".lifted")).toBeNull();
+    release(15);
+    const settle = row("a1")?.querySelector<HTMLElement>(".q-row-tools button");
+    fireEvent.pointerDown(settle as HTMLElement, {
+      button: 0,
+      pointerId: 1,
+      pointerType: "mouse",
+      clientX: 190,
+      clientY: 15,
+    });
+    moveTo(75);
+    expect(["a1", laptopId, "a3"].map((id) => row(id)?.classList.contains("swept"))).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1, clientX: 190, clientY: 75 }));
+    });
+    await act(async () => undefined);
+    expect(actions.settleThreads.mock.calls).toEqual([[["a1", laptopId, "a3"]]]);
+    store.setState({ ...getState(), elsewhere: state.elsewhere });
   });
 });
 
