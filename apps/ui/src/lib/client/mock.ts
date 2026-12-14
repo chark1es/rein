@@ -1027,6 +1027,9 @@ function buildThreads(scenario: string): Map<string, MockThread> {
   return map;
 }
 
+/** Demo threads that run dev servers (ADR-139). */
+const DEMO_SERVER_THREADS = new Set(["thr_a", "thr_b"]);
+
 const DEMO_THREAD_IDS = new Set(["thr_a", "thr_h", "thr_j", "thr_l", "thr_p"]);
 const DEMO_PROJECT: Project = {
   id: "prj_demo",
@@ -2676,12 +2679,14 @@ class MockDaemon {
           this.ok(id, { type: "ack" });
           return;
         }
-        const known = this.threads.has(request.thread_id);
+        // Only the demo's web work runs dev servers; the other threads show
+        // the empty list, as most threads would.
+        const running = DEMO_SERVER_THREADS.has(request.thread_id);
         this.ok(id, {
           type: "local_servers",
           view: {
             thread_id: request.thread_id,
-            servers: known
+            servers: running
               ? [
                   {
                     port: 5173,
