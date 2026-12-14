@@ -320,7 +320,7 @@
     "otherNotOnAccount": "Not on your rein-connect account",
     "hostOff": "Switched off",
     "hostOffline": "Offline",
-    "harnessMissing": "{{harness}} isn't installed there",
+    "noHarnesses": "No harness is installed there",
     "isolated": "Isolated worktree",
     "shared": "Shared workspace",
     "maxTurns": "Max turns",

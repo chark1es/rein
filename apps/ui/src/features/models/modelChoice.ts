@@ -148,6 +148,8 @@ export function useModelChoice(
   agentId: string | null,
   target: string,
   inherited?: string | null,
+  /** Another computer's list for this harness, when the choice runs there. */
+  listed?: HarnessModel[] | null,
 ): {
   model: string;
   picked: boolean;
@@ -158,7 +160,8 @@ export function useModelChoice(
    */
   pick: (model: string, forTarget?: string) => void;
 } {
-  const models = useHarnessModels(harness, agentId);
+  const here = useHarnessModels(harness, agentId);
+  const models = listed ?? here;
   const [held, setHeld] = useState(() => ({
     target,
     choice: choiceForTarget(models, inherited),

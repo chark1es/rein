@@ -21,12 +21,13 @@ import { modelSuggestions } from "@/features/models/ModelField";
 import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
 import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
-import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
+import type { HarnessKind, HarnessModel, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
 import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
 
 import {
+  computerModels,
   computerOptions,
   delegateComputers,
   FOLDER_AUTO,
@@ -117,6 +118,21 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     target?.machine ? value.byMachine[target.machine] : undefined,
   );
   const folders = remote ? folderOptions(targetProjects?.projects ?? [], target.hostId) : [];
+  // On another computer, its own model list for the harness, not this one's.
+  const targetMachine = remote ? target.machine : null;
+  const [remoteModels, setRemoteModels] = useState<HarnessModel[] | null>(null);
+  useEffect(() => {
+    setRemoteModels(null);
+    if (!targetMachine) return;
+    let current = true;
+    void computerModels(targetMachine, harness).then((models) => {
+      if (current) setRemoteModels(models);
+    });
+    return () => {
+      current = false;
+    };
+  }, [targetMachine, harness]);
+  const listedModels = remote ? (remoteModels ?? []) : detected;
   const newFolder = remote && folder === NEW_FOLDER_WORKSPACE;
   // A worktree needs a project there; a new folder is not one.
   useEffect(() => {
@@ -146,8 +162,9 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   } = useModelChoice(
     harness,
     null,
-    [open ? "open" : "closed", parentThreadId, parentModel, harness].join("\u0000"),
+    [open ? "open" : "closed", parentThreadId, parentModel, harness, host].join("\u0000"),
     inheritedModel({ harness: parentHarness, model: parentModel }, harness),
+    remote ? (remoteModels ?? []) : null,
   );
 
   useEffect(() => {
@@ -180,8 +197,9 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       host: host || null,
       workspace: remote && folder !== FOLDER_AUTO ? folder : null,
       // Untouched, the child gets no model and the daemon resolves it (the
-      // parent's on its harness, else the harness's own configuration).
-      model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
+      // parent's on its harness, else the harness's own configuration). On
+      // another computer that computer's harness resolves its own.
+      model: sentModel(modelToSend(model, modelPicked, remote || isNativeList(catalog))),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,
@@ -244,15 +262,19 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={host}
                 placeholder={t("fields.noOnlineHosts")}
                 block
-                options={computerOptions(computers, harness)}
+                options={computerOptions(computers)}
                 onChange={(next) => {
                   setHost(next);
                   setFolder(FOLDER_AUTO);
-                  if (next === thread.host) {
-                    const options = detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses);
-                    const fallback = options[0];
-                    if (fallback && !options.includes(harness)) setHarness(fallback);
-                  }
+                  // The harness list follows the computer: keep the harness
+                  // when it has it, else take its first.
+                  const chosen = computers.find((computer) => computer.hostId === next);
+                  const options =
+                    next === thread.host || !chosen
+                      ? detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses)
+                      : HARNESSES.filter((option) => chosen.harnesses?.includes(option) ?? true);
+                  const fallback = options[0];
+                  if (fallback && !options.includes(harness)) setHarness(fallback);
                 }}
               />
             </div>
@@ -291,8 +313,8 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={model}
                 onValueChange={setModel}
                 suggestions={modelSuggestions(
-                  detected.map((candidate) => candidate.id),
-                  detected,
+                  listedModels.map((candidate) => candidate.id),
+                  listedModels,
                 )}
                 showLabel={t("common:showSuggestions")}
                 mono

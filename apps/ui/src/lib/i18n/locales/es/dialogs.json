@@ -325,7 +325,7 @@
     "otherNotOnAccount": "No está en tu cuenta de rein-connect",
     "hostOff": "Desactivado",
     "hostOffline": "Sin conexión",
-    "harnessMissing": "{{harness}} no está instalado allí",
+    "noHarnesses": "Allí no hay ningún harness instalado",
     "isolated": "Worktree aislado",
     "shared": "Espacio compartido",
     "maxTurns": "Turnos máx.",

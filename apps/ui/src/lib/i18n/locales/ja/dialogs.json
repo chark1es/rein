@@ -315,7 +315,7 @@
     "otherNotOnAccount": "rein-connect アカウントにありません",
     "hostOff": "オフに設定されています",
     "hostOffline": "オフライン",
-    "harnessMissing": "{{harness}} がインストールされていません",
+    "noHarnesses": "そこにはハーネスがインストールされていません",
     "isolated": "独立した worktree",
     "shared": "共有ワークスペース",
     "maxTurns": "最大ターン数",

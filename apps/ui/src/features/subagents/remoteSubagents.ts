@@ -7,13 +7,21 @@
  * where it lives, and list the computers the Delegate dialog can send to.
  */
 
-import type { HarnessKind, HostSummary, Project, SubagentView, ThreadSummary } from "@/gen";
-import { harnessLabel, machineSeed } from "@/lib/entities";
+import type {
+  HarnessKind,
+  HarnessModel,
+  HostSummary,
+  Project,
+  SubagentView,
+  ThreadSummary,
+} from "@/gen";
+import { machineSeed } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { hostEnabled } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import {
   type AppState,
+  clientFor,
   connectedMachines,
   getState,
   openThread,
@@ -210,13 +218,12 @@ export function folderOptions(
 
 /**
  * The dialog's computer choices: the parent's own always, another computer
- * only while it is online, switched on, on the account (with this one) and has
- * `harness` installed; otherwise it is shown disabled with the reason.
+ * only while it is online, switched on, on the account (with this one) and
+ * has a harness installed; otherwise it is shown disabled with the reason.
+ * The computer is picked first, and the harness and model lists then come
+ * from it, so a Claude-only laptop can send to a Codex-only desktop.
  */
-export function computerOptions(
-  computers: readonly DelegateComputer[],
-  harness: HarnessKind,
-): ThreadHostOption[] {
+export function computerOptions(computers: readonly DelegateComputer[]): ThreadHostOption[] {
   const parentOnAccount = computers.find((computer) => computer.local)?.onAccount ?? false;
   return computers.map((computer) => {
     const option = { value: computer.hostId, label: computer.name };
@@ -229,9 +236,34 @@ export function computerOptions(
           ? i18n.t("dialogs:delegate.hostOff")
           : !computer.online
             ? i18n.t("dialogs:delegate.hostOffline")
-            : computer.harnesses !== null && !computer.harnesses.includes(harness)
-              ? i18n.t("dialogs:delegate.harnessMissing", { harness: harnessLabel(harness) })
+            : computer.harnesses !== null && computer.harnesses.length === 0
+              ? i18n.t("dialogs:delegate.noHarnesses")
               : null;
     return hint === null ? option : { ...option, disabled: true, hint };
   });
+}
+
+/**
+ * The models another computer lists for `harness`, read from that computer
+ * (the app is connected to it, ADR-115). `null` for this computer, whose own
+ * lists the model store keeps, and while the answer is on its way.
+ */
+export async function computerModels(
+  machine: MachineKey,
+  harness: HarnessKind,
+): Promise<HarnessModel[] | null> {
+  try {
+    const remote = clientFor(machine);
+    if (!remote) return null;
+    const response = await remote.request({
+      type: "list_harness_models",
+      host: null,
+      refresh: false,
+      harness,
+    });
+    if (response.type !== "harness_models") return null;
+    return (response.catalogs ?? []).find((catalog) => catalog.harness === harness)?.models ?? [];
+  } catch {
+    return null;
+  }
 }

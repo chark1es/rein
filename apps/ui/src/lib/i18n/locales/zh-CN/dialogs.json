@@ -315,7 +315,7 @@
     "otherNotOnAccount": "不在你的 rein-connect 账户中",
     "hostOff": "已关闭",
     "hostOffline": "离线",
-    "harnessMissing": "那里未安装 {{harness}}",
+    "noHarnesses": "那里没有安装任何智能体工具",
     "isolated": "独立的 worktree",
     "shared": "共享工作区",
     "maxTurns": "最大回合数",

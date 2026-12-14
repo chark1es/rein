@@ -88,11 +88,13 @@ describe("delegating to another computer", () => {
         "machine:local": slice("host_lan", host("host_lan", "LAN box"), { machineId: null }),
       }),
     );
-    const options = computerOptions(computers, "codex");
+    const options = computerOptions(computers);
     const byLabel = Object.fromEntries(options.map((option) => [option.label, option]));
     expect(byLabel.Laptop?.disabled).toBeUndefined();
     expect(byLabel.Studio?.disabled).toBeUndefined();
-    expect(byLabel.NAS).toMatchObject({ disabled: true, hint: "Codex isn't installed there" });
+    // The computer is picked first: one without this thread's harness is
+    // still offered, and its own harnesses are then listed.
+    expect(byLabel.NAS?.disabled).toBeUndefined();
     expect(byLabel.Old).toMatchObject({ disabled: true, hint: "Offline" });
     expect(byLabel.Off).toMatchObject({ disabled: true, hint: "Switched off" });
     expect(byLabel["LAN box"]).toMatchObject({
@@ -106,7 +108,7 @@ describe("delegating to another computer", () => {
       ...input({ "machine:m_host_studio": slice("host_studio", host("host_studio", "Studio")) }),
       daemonMachineId: null,
     };
-    const options = computerOptions(delegateComputers("host_laptop", state), "codex");
+    const options = computerOptions(delegateComputers("host_laptop", state));
     expect(options[1]).toMatchObject({
       disabled: true,
       hint: "Sign this computer in to rein-connect to delegate to others",
