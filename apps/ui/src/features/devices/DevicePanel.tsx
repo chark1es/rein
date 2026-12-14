@@ -128,7 +128,12 @@ function Picker({
       <>
         <MenuGroupLabel>{label}</MenuGroupLabel>
         {list.map((device) => (
-          <MenuRadioItem key={device.id} value={device.id} closeOnSelect>
+          <MenuRadioItem
+            key={device.id}
+            value={device.id}
+            closeOnSelect
+            className="h-auto min-h-8 py-1.5"
+          >
             <span className="q-dev-opt">
               <span className="q-dev-opt-t">{device.name}</span>
               <span className="q-dev-opt-s">
@@ -533,14 +538,22 @@ export function DevicePanel({
         {canDrive && (startable || stoppable) ? (
           <button
             type="button"
-            className="q-btn ghost sm"
+            className={variant === "phone" ? "q-ibtn" : "q-btn ghost sm"}
             disabled={busy}
+            // The phone's bar is narrow: the device's name keeps the room.
+            aria-label={
+              variant === "phone" ? (startable ? t("actions.start") : t("actions.stop")) : undefined
+            }
             onClick={() =>
               void (startable ? startDevice(client, device.id) : stopDevice(client, device.id))
             }
           >
-            <PowerIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {startable ? t("actions.start") : t("actions.stop")}
+            <PowerIcon
+              className={variant === "phone" ? "q-icon" : "q-icon s14"}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            {variant === "phone" ? null : startable ? t("actions.start") : t("actions.stop")}
           </button>
         ) : null}
         <span className="grow" />

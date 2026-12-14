@@ -41,7 +41,7 @@
     "role": "设备屏幕",
     "label": "{{name}} 的屏幕。{{hint}}",
     "hint": "点击即轻触，拖动即滑动；屏幕获得焦点时可直接输入。",
-    "hintPhone": "轻触即轻触，拖动即滑动。",
+    "hintPhone": "在屏幕上轻触或拖动即可操作设备。",
     "viewOnly": "仅可查看。请在那台 Mac 上用 Simulator 应用轻触和输入。"
   },
   "tools": {

@@ -20,6 +20,7 @@ import {
   togglePanelMaximized,
   useApp,
 } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
@@ -69,7 +70,12 @@ export function RightPanel({
         <div className="q-rp-head">
           <TabsList
             aria-label={t("panel.tabs")}
-            className="-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-2.5 @max-[440px]/rp:[:lang(es)_&]:gap-2.5"
+            className={cn(
+              "-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-2.5 @max-[440px]/rp:[:lang(es)_&]:gap-2.5",
+              // A fifth tab (ADR-153) fits the default 400 px panel with
+              // tighter gaps, rather than cutting every label.
+              (devicesOn || tab === "device") && "@max-[520px]/rp:gap-2.5",
+            )}
           >
             <TabsTab value="changes" className="shrink" title={t("panel.changes")}>
               <span className="min-w-0 truncate">{t("panel.changes")}</span>

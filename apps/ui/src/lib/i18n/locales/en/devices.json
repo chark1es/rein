@@ -41,7 +41,7 @@
     "role": "device screen",
     "label": "{{name}} screen. {{hint}}",
     "hint": "Click to tap, drag to swipe, and type while the screen has focus.",
-    "hintPhone": "Tap to tap, drag to swipe.",
+    "hintPhone": "Tap or drag on the screen to use the device.",
     "viewOnly": "View only. Use the Simulator app on that Mac to tap and type."
   },
   "tools": {

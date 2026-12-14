@@ -41,7 +41,7 @@
     "role": "pantalla del dispositivo",
     "label": "Pantalla de {{name}}. {{hint}}",
     "hint": "Haz clic para tocar, arrastra para deslizar y escribe con la pantalla enfocada.",
-    "hintPhone": "Toca para tocar, arrastra para deslizar.",
+    "hintPhone": "Toca o arrastra en la pantalla para usar el dispositivo.",
     "viewOnly": "Solo ver. Usa la app Simulator en ese Mac para tocar y escribir."
   },
   "tools": {
