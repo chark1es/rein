@@ -2662,8 +2662,11 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    const toggle = () => screen.getByRole("button", { name: /^Where the agent works:/ });
-    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: Local");
+    const toggle = () => screen.getByRole("button", { name: /^(Local|New worktree)$/ });
+    // Named by the word it shows; the state is its pressed state.
+    expect(toggle().textContent).toBe("Local");
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(toggle().getAttribute("aria-label")).toBeNull();
     expect(toggle().getAttribute("aria-haspopup")).toBeNull();
     expect(toggle().querySelector(".lucide-chevron-down")).toBeNull();
     expect(toggle().querySelector(".lucide-folder")).toBeTruthy();
@@ -2672,7 +2675,8 @@ describe("NewThreadView drafts", () => {
     expect(hint()?.textContent).toBe("Switches to a new worktree");
 
     fireEvent.click(toggle());
-    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: New worktree");
+    expect(screen.getByRole("button", { name: "New worktree" })).toBe(toggle());
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
     expect(toggle().querySelector(".lucide-folder-git-2")).toBeTruthy();
     expect(hint()?.textContent).toBe("Switches to the project's own checkout");
     expect(screen.queryByRole("menuitemradio")).toBeNull();
@@ -2682,7 +2686,9 @@ describe("NewThreadView drafts", () => {
     ).toBeTruthy();
 
     fireEvent.click(toggle());
-    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: Local");
+    expect(screen.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
   });
 
   it("keeps T3's Local / New worktree menu on a desktop", async () => {

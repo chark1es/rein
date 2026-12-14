@@ -1529,27 +1529,31 @@ export function NewThreadView() {
   // does); on a desktop, T3's Local / New worktree menu.
   const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
   const workspacePicker = !gitProject ? null : isPhone ? (
-    <button
-      type="button"
-      className="q-model"
-      data-picker="workspace"
-      aria-label={`${t("newThread.branch.where")}: ${workspaceLabel}`}
-      aria-describedby={workspaceHintId}
-      onClick={() => {
-        setEnvMode((current) => (current === "local" ? "worktree" : "local"));
-        setOriginError(null);
-      }}
-    >
-      {worktree ? (
-        <FolderGit2Icon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-      ) : (
-        <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
-      )}
-      <span className="min-w-0 truncate">{workspaceLabel}</span>
+    // Named by the word it shows (WCAG 2.5.3), with New worktree as its
+    // pressed state and what a tap does as its description.
+    <>
+      <button
+        type="button"
+        className="q-model"
+        data-picker="workspace"
+        aria-pressed={worktree}
+        aria-describedby={workspaceHintId}
+        onClick={() => {
+          setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+          setOriginError(null);
+        }}
+      >
+        {worktree ? (
+          <FolderGit2Icon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+        ) : (
+          <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+        )}
+        <span className="min-w-0 truncate">{workspaceLabel}</span>
+      </button>
       <span id={workspaceHintId} className="sr-only">
         {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
       </span>
-    </button>
+    </>
   ) : (
     <CompactPicker
       kind="workspace"
