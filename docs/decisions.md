@@ -10417,7 +10417,8 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   between elevated and severe still raise elevated. Each kind's problem is dated when it leaves
   none (`since`), and the date survives elevated ↔ severe. Disk quotes the free space of the
   volume that earned its level (the worst graded, then the nearest its own warning line, by free
-  space over that line, which still finds it while the warning clears), never a healthier one.
+  space over that line), never a healthier one. While a warning clears, every volume grades fine
+  and none earned it, so no figure is quoted: the nearest to its line could be another volume.
 - **Agents are attributed by process tree** (`agents.rs`, pure): the harness's pid is read once
   as its session goes live (`HarnessSession::process_id`, kept on the live slot with the OS's
   start time for it). While memory or CPU is elevated, and only then, the sampler reads the process
@@ -10463,9 +10464,11 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   ends a session whose harness cannot load or resume it; a force stop has to. So before it
   retires such a session (a clean retirement) or ends its processes (a forced exit), it sets the
   durable `handoff_pending` flag, as a harness switch does, and the next turn opens with the
-  bounded handoff of the journaled history. The flag is set under the record lock while the hold
-  keeps turns off the session, and saved before a turn can clear it; a kill that is refused
-  takes it back.
+  bounded handoff of the journaled history. The flag is set under the same record lock that
+  starts the hold, and saved, before the Stop goes out: the Stop alone may end the agent (an ACP
+  adapter that exits on Cancel), and its exit handling then moves the queued turn to a fresh
+  session on its own. A kill that is refused takes it back, but only while the same session is
+  still live.
 - **OOM protection on Linux: only agents move.** Every harness is spawned with
   `oom_score_adj` 300, written in the child between fork and exec (`agent_process::as_agent`,
   next to `process_group(0)`), so the harness and everything it ever starts (MCP servers during
