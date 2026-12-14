@@ -323,23 +323,46 @@ on the desktop, the phone and the web app, and through the relay
 ([ADR-149](decisions.md#adr-149-mcp-apps-render-inline-through-the-hub-math-in-replies-loads-lazily)).
 
 - **The hub forwards it.** `_meta` on tools, results and resource contents now passes through the
-  hub untouched. When a harness calls a tool with a view under a thread's token, the hub remembers
+  hub untouched, and the hub tells every server it connects to that it renders apps (the
+  `io.modelcontextprotocol/ui` extension with the `text/html;profile=mcp-app` MIME type in its
+  client capabilities). When a harness calls a tool with a view under a thread's token, the hub remembers
   the call for that thread; when the harness reports the finished call, the daemon attaches the app
-  (server, tool, resource, bounded arguments and result) to it as `ToolCall.mcp_app`, and the journal
-  keeps it. Tools marked app-only (`_meta.ui.visibility: ["app"]`) are not listed to the model and
+  (server and its identity, tool, resource, bounded arguments and result) to it as
+  `ToolCall.mcp_app`, and the journal keeps it. A device's offline cache never keeps it. Tools marked app-only (`_meta.ui.visibility: ["app"]`) are not listed to the model and
   a harness cannot call them.
-- **The daemon reads the view.** `ReadAppDocument` fetches the resource from the server, only when
-  one of that server's tools declares it, at most 5 MiB, in parts that each fit one transport frame.
+- **The daemon resolves the app.** Every app request names only the thread and the tool call. The
+  daemon finds that call in its own journal and takes the server and `ui://` resource from it, never
+  from the client. The server must still be the same one: a local server by its registry id (a
+  server removed and added again under the same name is another server), a shared one by the
+  computer it comes from. A call that showed no app, or a thread the computer does not have, is
+  refused.
+- **The daemon reads the view.** `ReadAppDocument` fetches that resource from the server, only when
+  one of that server's tools declares it and the server answers with that exact URI in the
+  `text/html;profile=mcp-app` type (plain HTML or another resource is refused), at most 5 MiB, in
+  parts that each fit one transport frame. A shared server's owner sends it over the tunnel in parts
+  too (`rein/readAppDocument`), so an app larger than one 512 KiB frame works across computers.
 - **It runs sandboxed.** The frame has `sandbox="allow-scripts allow-forms"` (no same origin, no
   popups, no top navigation). Its policy allows only the origins the app declared in
   `_meta.ui.csp`; an app that declared none gets no network. The `allow` attribute lists only the
-  device features it asked for in `_meta.ui.permissions`. If the app leaves its page, it is stopped.
+  device features it asked for in `_meta.ui.permissions`. On the desktop and the phone the document
+  is served from the `rein-preview` origin with a header policy wide enough for anything the app may
+  declare (`https:`/`http:`/`wss:`/`ws:` connections, frames, `blob:` images), so the app's own
+  declared policy is the one that decides, as on the web.
+- **The bridge is bound to one document.** The document's first script hands rein a private
+  `MessageChannel` port with a secret only that document knows. rein answers only over that port and
+  acts on a message from the frame only once the port confirms the same document is still there.
+  If the app navigates, writes another document over itself or the frame loads again, the bridge
+  stops for good and its pending requests are dropped.
 - **The bridge.** The app talks JSON-RPC over `postMessage`. rein answers `ui/initialize` (theme,
-  colours, width, locale), sends the call's arguments and result, follows `size-changed` and sends
+  colours, width, locale, and `toolInfo` with the rendering tool's full definition when the server
+  still lists it), sends the call's arguments and result, follows `size-changed` and sends
   theme and width changes. An app may call `tools/call` and `resources/read` on its own server
-  only, under the thread's scope, and only tools whose visibility includes `app`. A tool that is
-  not annotated read-only, a link (`ui/open-link`) and a message to the thread (`ui/message`) each
-  wait for your yes in a bar above the app. Messages over 1 MiB, unknown methods and malformed
+  only, under the thread's scope, and only tools whose visibility includes `app` (a tool with no
+  visibility list is visible to both, as the spec and T3 Code read it). `resources/read` reaches
+  only that server's `ui://` resources. A tool that is not annotated read-only, a link
+  (`ui/open-link`) and a message to the thread (`ui/message`) each wait for your yes in a bar under
+  the app. The bar names the real tool, shows the full arguments or message (scrolling, with
+  **Show all** on a small screen), and its buttons take no click for half a second. Messages over 1 MiB, unknown methods and malformed
   messages get a JSON-RPC error. Full screen, `ui/update-model-context` and downloads are not
   offered.
 
@@ -348,7 +371,9 @@ on the desktop, the phone and the web app, and through the relay
 Each server's page in Settings → MCP has an **Apps** switch (**Show its apps in threads**). It is
 on by default and applies to this computer's threads only (it is stored in `mcp.db`, beside the
 synced definition, not in it). With it off the tools still run; their views are not recorded or
-served (`SetAppsEnabled`). A server waiting for its synced secrets cannot be switched, like its other
+served (`SetAppsEnabled`). The change reaches open apps of that server on that computer at once
+(`McpAppsChanged`); they close, and a thread opened later shows a quiet "Apps are off" line in
+their place. Removing a server drops its switch. A server waiting for its synced secrets cannot be switched, like its other
 switches. An older daemon sends no switch, and the page hides it.
 
 ## Protocol operations
@@ -359,7 +384,8 @@ switches. An older daemon sends no switch, and the page hides it.
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
 `ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, and for MCP Apps
 `SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
-four name a thread; its harness's scope applies, and only `CallAppTool` needs the `approve` scope).
+four name a thread and a tool call; its harness's scope applies. `ReadAppDocument` and `GetAppTool`
+need `view`; `CallAppTool` and `ReadAppResource` need `approve`).
 
 The legacy `McpList`, `McpUpsert` and `McpRemove` requests are mapped onto `ListServers`, `Upsert`
 and `Remove` for older clients. Responses use `McpServers`, `McpServer`, `McpImportPreview`,

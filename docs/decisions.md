@@ -10611,6 +10611,41 @@ runs with `trust: false`, so a formula adds no links or attributes. Copying give
 written. Settings → Appearance → **Math in replies** turns it off on this device; it is on by default
 (T3 Code's is off by default; rein's agents write math often enough that raw TeX reads worse).
 
+### Review round 1 (2026-12-14)
+
+- **The daemon resolves the app; it never trusts the client's server, URI or tool.** App requests
+  carry `thread_id` and `tool_call_id`. The daemon finds the journaled `ToolCall` (the SQLite
+  journal narrows the rows first) and takes `mcp_app.server` and `resource_uri` from it.
+  `McpAppRef.server_id` records the server's identity when the call ran: its registry id, or
+  `remote:<computer>/<name>` for a share. A request for a server that is no longer that one is
+  refused. `ReadAppResource` needs `approve` and reads only `ui://` resources of the app's own
+  server. A tool without a visibility list stays callable by its app, as the spec's default and
+  T3 Code's `mcpAppToolCallableByApp` read it.
+- **The bridge is bound to the document**, after T3 Code's `attachMcpAppDocumentLink`: a private
+  `MessagePort` with a per-document proof, a liveness probe before each delivery, and a stop on any
+  later load (two for the hosted loader page) or on the port's `closed`. The old
+  `pagehide`-only guard is gone.
+- **SDK compatibility.** `toolInfo` is sent only with a complete tool (`name` and an object
+  `inputSchema`), which the first document part now carries. A test checks `ui/initialize` against
+  the `McpUiInitializeResult` schema vendored from `@modelcontextprotocol/ext-apps@2.0.4`.
+- **Discovery and matching.** The hub advertises the extension in its client capabilities. A
+  document must come back under the exact URI asked for and in the `mcp-app` profile; plain
+  `text/html` and the first-content fallback are gone.
+- **Shared apps cross the tunnel in parts** (`rein/readAppDocument`). An older owner without the
+  method falls back to one `resources/read`.
+- **The switch reaches open apps** through the transient `McpAppsChanged` event, from that computer
+  only. A refused request with the apps off is a `conflict` that starts "MCP Apps are off", which
+  the client shows as a quiet line. Removing a server drops its row.
+- **The shells serve app frames with their own header policy** (`kind: "mcp-app"` on
+  `preview_prepare`). It is wide enough for any declared origin, so the meta policy decides. HTML
+  previews keep the narrow preview policy.
+- **The device cache leaves `mcp_app` out** (ADR-094).
+- **Math.** Link destinations, autolinks, HTML tags and reference definitions are never scanned.
+  `\[…\]` holding only digits, commas and spaces is a citation and stays text. With math off a
+  block keeps each formula's source, delimiters included, by loading the scanner but not KaTeX.
+  A top-level ```` ```math ```` fence keeps its fence as the copy source. Copying writes the
+  block breaks explicitly instead of reading `innerText` on a detached node.
+
 ### Not done
 
 - Full-screen apps, `ui/update-model-context`, file downloads and per-app sign-in are not offered;
@@ -10619,6 +10654,8 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
   render apps.
 - A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
   bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
+- An app request on a server renamed since the call follows its registry id. The apps switch
+  itself is still keyed by name, so a rename starts with apps on.
 
 ### Consequences
 
