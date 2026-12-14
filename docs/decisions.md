@@ -10546,7 +10546,7 @@ files the CLI writes); a menu inside each hosts-menu row.
 **Problem.** T3 Code renders MCP Apps (the `io.modelcontextprotocol/ui` extension, revision
 2026-01-26) under their tool calls, and typesets LaTeX in agent replies. rein showed neither: the
 hub dropped every tool's `_meta`, so it could not even tell a tool had a view, and replies showed
-TeX as raw text. The startup bundle was 893.7 KB of its 900 KB gzip budget, so neither KaTeX nor
+TeX as raw text. The startup bundle was within a few KB of its 900 KB gzip budget, so neither KaTeX nor
 an app renderer could load at startup.
 
 ### Decision
@@ -10622,7 +10622,8 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
 
 ### Consequences
 
-- Startup grew 1.8 KB gzip (893.7 to 895.5 KB): the strings, the detection check and the slot.
+- Startup grew 1.9 KB gzip (896.4 to 898.3 KB against main with #255): the strings, the
+  detection check and the slot.
   The math chunk (78.6 KB gzip, plus 8.1 KB of CSS and fonts loaded on demand) and the app frame
   (5.6 KB gzip) load only when a reply needs them.
 - The protocol gains `ToolCall.mcp_app`, `McpServerView.apps_enabled`, five MCP requests and four
