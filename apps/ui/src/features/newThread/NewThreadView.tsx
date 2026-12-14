@@ -1273,14 +1273,15 @@ export function NewThreadView() {
       setHostPickerOpen(true);
       return true;
     }
+    // Where the agent works is locked while a start runs, keys too.
     if (picker === "workspaceMode") {
-      if (!gitProject) return false;
+      if (!gitProject || starting) return false;
       setEnvMode((current) => (current === "local" ? "worktree" : "local"));
       setOriginError(null);
       return true;
     }
     if (picker === "branch") {
-      if (!gitProject) return false;
+      if (!gitProject || starting) return false;
       setEnvMode("worktree");
       requestAnimationFrame(() => document.getElementById("new-thread-worktree-branch")?.focus());
       return true;

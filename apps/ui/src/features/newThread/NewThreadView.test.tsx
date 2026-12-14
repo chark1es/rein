@@ -3484,6 +3484,25 @@ describe("NewThreadView drafts", () => {
       expect(checked()).toBe("Where the agent works: New worktree");
     });
 
+    it("leaves the workspace and branch chords alone while a start runs", async () => {
+      let answer: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(true));
+      expect(requestComposerPicker("workspaceMode")).toBe(false);
+      expect(requestComposerPicker("branch")).toBe(false);
+      expect(workspaceTrigger()?.getAttribute("aria-label")).toBe("Where the agent works: Local");
+      await act(async () => answer(true));
+    });
+
     it("leaves the chord alone where there is nothing to switch", async () => {
       await ready();
       expect(requestComposerPicker("workspaceMode")).toBe(false);
