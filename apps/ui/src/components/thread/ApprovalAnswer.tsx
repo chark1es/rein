@@ -33,6 +33,9 @@ export function approvalQuestions(approval: ApprovalItem): {
 
 type Answer = { picked: string[]; text: string };
 
+/** How Claude Code joins a multiple choice into one answer (not shown text). */
+const ANSWER_SEPARATOR = ", ";
+
 /** What the person has answered so far, and the answer the card sends. */
 export type QuestionDraft = {
   questions: ApprovalQuestion[];
@@ -105,7 +108,7 @@ export function useQuestionDraft(approval: ApprovalItem): QuestionDraft {
     if (all.some((answer) => answer === null)) return null;
     if (!structured) {
       const only = all[0];
-      return Array.isArray(only) ? only.join(", ") : (only ?? null);
+      return Array.isArray(only) ? only.join(ANSWER_SEPARATOR) : (only ?? null);
     }
     return JSON.stringify(
       Object.fromEntries(questions.map((question, index) => [question.id, all[index]])),
