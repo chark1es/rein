@@ -169,6 +169,7 @@ async function startController(
     shell?: TerminalShellChoice | null;
     onShell?: (shell: string) => void;
     inputDescribedBy?: string;
+    attachTo?: string;
   } = {},
 ) {
   const controller = new TerminalController();
@@ -182,6 +183,7 @@ async function startController(
     shell: extra.shell ?? null,
     ...(extra.onShell ? { onShell: extra.onShell } : {}),
     ...(extra.inputDescribedBy ? { inputDescribedBy: extra.inputDescribedBy } : {}),
+    ...(extra.attachTo ? { attachTo: extra.attachTo } : {}),
   });
   const term = fakes.FakeTerminal.last;
   if (!term) throw new Error("xterm was not created");
@@ -246,6 +248,30 @@ describe("terminal controller query replies", () => {
     Reflect.deleteProperty(globalThis, "window");
     Reflect.deleteProperty(globalThis, "document");
     Reflect.deleteProperty(globalThis, "MutationObserver");
+  });
+
+  it("attaches without opening a shell, and leaves the terminal running when the view goes", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const shells: string[] = [];
+    const { controller } = await startController([], 0, {
+      requests,
+      attachTo: TERMINAL_INFO.terminal_id,
+      onShell: (shell) => shells.push(shell),
+    });
+    expect(requests.map((request) => request.type)).toEqual(["terminal_attach"]);
+    expect(requests[0]?.terminal_id).toBe(TERMINAL_INFO.terminal_id);
+    expect(shells).toEqual([TERMINAL_INFO.shell]);
+    controller.dispose();
+    await Promise.resolve();
+    expect(requests.map((request) => request.type)).not.toContain("terminal_close");
+  });
+
+  it("closes a terminal it opened itself when the view goes", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const { controller } = await startController([], 0, { requests });
+    controller.dispose();
+    await Promise.resolve();
+    expect(requests.map((request) => request.type)).toContain("terminal_close");
   });
 
   it("opens the chosen shell with its arguments and reports what was spawned", async () => {
