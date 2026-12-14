@@ -10362,7 +10362,9 @@ its own computer, and every client merges members by id.
   already in that group keeps its join time and the newer name). `RenameThreadGroup { group }`
   renames every member on that computer, and `UngroupThreads { group_id, joined_before? }` takes
   every member there out, in any section (with `joined_before`, only members that joined at or
-  before it, checked under each thread's lock); both answer how many threads changed. `CreateThread.group` is
+  before it, checked under each thread's lock); both answer how many threads changed.
+  `PinGroupMember { thread_id, group_id, pinned }` pins or unpins a thread only while it is still
+  in that group (a queued Pin group or Unpin group). `CreateThread.group` is
   **New thread in group**: the thread joins once it exists, and a failed join leaves an ordinary
   thread rather than failing the start. A subagent child or a side chat is refused: it lists
   under its thread, as in T3.
@@ -10376,16 +10378,39 @@ its own computer, and every client merges members by id.
   members carry an older name than the newest one another computer reports sends that computer
   the newest name (`syncThreadGroups`, run on each list change; the daemon's forward-only rule
   makes a repeat harmless). The device need not be the one that renamed. Besides, the device
-  that made a write remembers every computer that did not take it (not online, or the request
-  failed) in its own storage (`rein.threadGroups.pending`): the rename, the ungroup, or the pin or
-  unpin of each thread. It sends each one when that computer is back and drops it only when that
-  computer answers, so a reconnect whose list arrives empty, or a first request that fails, loses
-  nothing (a failed one waits 15 s before the next try). An ungroup carries the newest join time
-  the device saw on that computer as `joined_before` (that computer's own clock), so a thread
-  added to the group since stays in it. A pin is checked against the thread's row first and
-  dropped once the thread left the group or is already pinned or unpinned. Until then, or if
-  that device never sees the computer again (an entry lapses after 30 days), the group shows
-  again with that computer's threads, and Ungroup works on it as on any group.
+  that made a write keeps a queue of every computer that did not take it (not online, or the
+  request failed): the rename, the ungroup, or the pin or unpin of each thread. The queue is one
+  design with five rules:
+  - *Identity.* Each entry names its computer and that computer's own thread ids, both read
+    before the first request is sent, so switching which computer is in front while a write is
+    in flight never sends one computer's id to another.
+  - *When to replay.* Only once that computer's current connection has delivered its list: a
+    full list read after the connection came online, or a resume whose replay finished (its
+    `lastSyncAt` is at or after the connection's `lastConnectedAt`, and the list is not the
+    saved copy). The bare "online" event is not enough, because the rows it would be checked
+    against are the previous connection's.
+  - *Checks on the daemon.* Each replay carries a condition the daemon checks under the
+    thread's lock, rather than a snapshot the device took: an ungroup carries `joined_before`
+    (the newest join time the device saw on that computer, on that computer's own clock, so a
+    thread added since stays), a rename only moves forward, and a pin or unpin is sent as
+    `PinGroupMember { thread_id, group_id, pinned }`, which changes nothing once the thread has
+    left that group. The device still drops a pin whose fresh row already left the group or
+    already has that pin, so nothing is sent for it. Group times are stamped at millisecond
+    precision, the precision a client reads them at, so a cutoff a client picks from a list
+    always covers every member it saw.
+  - *Retries.* An entry is dropped only when its computer answers. A failed request waits 15 s
+    on a real timer, which checks again whether the computer is still reachable when it fires;
+    stopping the sync cancels it, and a reconnect or list change tries again sooner.
+  - *Storage.* The queue lives in memory and is saved to this device's storage
+    (`rein.threadGroups.pending`) as a best effort, so it survives a restart. If saving fails (a
+    full or locked-down store), the writes stay in memory and still reach their computers in
+    this session, and one notice says that closing rein loses them. Each window keeps its own
+    copy; a write two windows both replay is harmless, because every replay's check is on the
+    daemon.
+
+  Until an entry is answered, or if that device never sees the computer again (an entry lapses
+  after 30 days), the group shows again with that computer's threads, and Ungroup works on it as
+  on any group.
 - **What joins by itself.** A fork joins its source's group; a source with no group joins a new
   group with its first fork, named after its title (cut to 80 characters, one line). Subagents
   and side chats never join. rein gives agents no tool that starts a top-level thread (an agent's
@@ -10401,10 +10426,12 @@ its own computer, and every client merges members by id.
   says its most urgent status (needs you, then unread, then working) where the count was, and the
   thread on screen stays visible. The heading's ⋯ and its right-click (a long press on the phone)
   offer New thread in group, Rename group…, Pin group or Unpin group (each thread under the
-  heading) and Ungroup. A row's menu and the palette offer Add to group… (Move to group… for a
+  heading; unpinning a group offers one Undo for all of it) and Ungroup. A row's menu and the palette offer Add to group… (Move to group… for a
   grouped thread), Remove from group, and for the open thread's group the group actions.
 - **Dragging.** Dropping a row on a group's block joins that group; dropping a grouped row outside
   its group's block takes it out, except into Settled, which settles it and keeps its group (T3).
+  Whether a drop joins or leaves is read from the section under the pointer; where the row lands
+  when reordering is still read from the row's centre, as T3 sorts.
   Joining and leaving work while rows of several computers are listed, when reordering is off,
   because each thread changes on its own computer.
 
