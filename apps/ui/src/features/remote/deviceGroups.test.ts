@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ConnectDevice } from "@/gen";
 import {
   accountDeviceCount,
+  computerOfRow,
   entryHolds,
   entryLastSeen,
   groupDevices,
@@ -70,5 +71,18 @@ describe("the account's devices, one entry per computer (ADR-100)", () => {
     expect([...removedWith(all, "daemon")].sort()).toEqual(["app", "daemon"]);
     expect([...removedWith(all, "app")]).toEqual(["app"]);
     expect([...removedWith(all, "phone")]).toEqual(["phone"]);
+  });
+});
+
+describe("which daemon row is its computer (ADR-141)", () => {
+  it("is the row the machine names as its current daemon, never an old install's", () => {
+    const old = device("daemon-old", "daemon", { machine_id: "machine-1" });
+    const machines = [{ id: "machine-1", daemon_device_id: "daemon" }];
+    expect(computerOfRow(daemon, machines)).toBe("machine-1");
+    expect(computerOfRow(old, machines)).toBeNull();
+    // Not a daemon, a machine not in the list, or one with no daemon yet.
+    expect(computerOfRow(app, machines)).toBeNull();
+    expect(computerOfRow(daemon, [])).toBeNull();
+    expect(computerOfRow(daemon, [{ id: "machine-1", daemon_device_id: null }])).toBeNull();
   });
 });

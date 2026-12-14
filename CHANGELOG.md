@@ -19,6 +19,13 @@ All notable changes to rein are recorded here. The format follows
   the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
   brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
   looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+- **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
+  **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
+  computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
+  A computer that is out of reach takes the name the next time it connects, and signing it in again
+  keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
+  computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
+  name again (ADR-141).
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
@@ -43,6 +50,12 @@ All notable changes to rein are recorded here. The format follows
   worktree**, **From origin** and the permission mode. A draft opened over a thread gets the same
   heading. On a phone the heading sits in the middle of the screen with the computer under it,
   and the composer waits at the bottom. The box asks "Ask anything".
+
+### Fixed
+
+- **Two computers with the same name stay two computers.** Signing a second computer in under a
+  name another signed-in computer already uses, such as "Ubuntu" on two PCs, no longer takes over
+  the first computer's place on your account (ADR-141).
 
 ## 2.6.0 — 2026-12-12
 

@@ -2465,6 +2465,21 @@ pub enum ClientRequest {
         /// Project to remove.
         project_id: String,
     },
+    /// Rename this computer on every device (ADR-141). `None`, or a name that
+    /// is only white space, gives it its host name again. The daemon keeps
+    /// the name, tells every connected client at once in `HostsChanged`, and
+    /// copies it to rein-connect. Answered with `ComputerName`. A daemon that
+    /// predates it reports no `computer_name` in its `hello`; a client checks
+    /// that before asking.
+    ///
+    /// Needs `approve` to reach the daemon, and then `admin` or a grant
+    /// rein-connect holds through the account (ADR-141): the rule
+    /// rein-connect's own rename route follows.
+    SetComputerName {
+        /// The new name, under [`crate::normalize_computer_name`]'s rules.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// List the folders inside one directory, for picking a project location.
     BrowseDirectories {
         /// Host to browse.
@@ -2704,7 +2719,11 @@ impl ClientRequest {
             | Self::GetThreadLifecycleSettings
             | Self::ListSchedules
             | Self::ListScheduleRuns { .. }
-            | Self::GitStatus { .. } => View,
+            | Self::GitStatus { .. }
+            // Every client holds `view`; the daemon's handler is the real
+            // check (`admin` or an app of the account, ADR-141), so `admin`
+            // alone works without `approve`.
+            | Self::SetComputerName { .. } => View,
             Self::CreateThread { .. }
             | Self::ForkThread { .. }
             | Self::SendMessage { .. }
