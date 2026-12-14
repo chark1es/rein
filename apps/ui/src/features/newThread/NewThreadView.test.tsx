@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {

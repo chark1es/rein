@@ -102,6 +102,7 @@ export function lazyPane<P>(
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
     default: await imported(),
   }));
+  // biome-ignore lint/correctness/noComponentHookFactories: one component per loader, made once at module load (every `lazyPane` call is top-level), so its identity never changes between renders.
   function Pane(props: P) {
     const Loaded = ready;
     if (Loaded) return createElement(Loaded as ComponentType<object>, props as object);

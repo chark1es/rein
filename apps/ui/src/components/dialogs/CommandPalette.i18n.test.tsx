@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-
-import type { ThreadSummary } from "@/gen";
 import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
+import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { commandName } from "@/lib/keybindingLabels";
 import { getState, store } from "@/lib/store/appStore";

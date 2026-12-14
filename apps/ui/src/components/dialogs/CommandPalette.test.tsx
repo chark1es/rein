@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ThreadSummary } from "@/gen";
 import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
+import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {

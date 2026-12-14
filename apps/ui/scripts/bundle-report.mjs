@@ -264,7 +264,9 @@ function namespaceRefs(source) {
   for (const match of source.matchAll(new RegExp(`\\bns:\\s*["'\`](${names})["'\`]`, "g"))) {
     refs.push({ ns: match[1], form: "imperative", text: `{ ns: "${match[1]}" }` });
   }
-  for (const match of source.matchAll(/\bgetFixedT\(\s*[^,()]*,\s*(\[[^\]]*\]|["'`][a-zA-Z]+["'`])/g)) {
+  for (const match of source.matchAll(
+    /\bgetFixedT\(\s*[^,()]*,\s*(\[[^\]]*\]|["'`][a-zA-Z]+["'`])/g,
+  )) {
     for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
       if (lazyNamespaces.has(nsMatch[1])) {
         refs.push({ ns: nsMatch[1], form: "imperative", text: `getFixedT(…, "${nsMatch[1]}")` });
@@ -349,7 +351,10 @@ function readLoaders(file, constant) {
   if (!table) fail(`${file} has no \`export const ${constant} = { … }\` table.`);
   const declared = new Map();
   for (const entry of table[1].matchAll(/(\w+):\s*\[([^\]]*)\]/g)) {
-    declared.set(entry[1], [...entry[2].matchAll(/["']([a-zA-Z]+)["']/g)].map((m) => m[1]));
+    declared.set(
+      entry[1],
+      [...entry[2].matchAll(/["']([a-zA-Z]+)["']/g)].map((m) => m[1]),
+    );
   }
   const loaders = [];
   const calls = [...source.matchAll(/const (\w+) = lazyPane\b/g)];
@@ -364,7 +369,8 @@ function readLoaders(file, constant) {
     const module = [".tsx", ".ts", "/index.tsx", "/index.ts"]
       .map((extension) => `src/${target[1]}${extension}`)
       .find((candidate) => existsSync(join(srcRoot, candidate)));
-    if (!module) fail(`${file}: loader \`${call[1]}\` imports @/${target[1]}, which does not exist.`);
+    if (!module)
+      fail(`${file}: loader \`${call[1]}\` imports @/${target[1]}, which does not exist.`);
     loaders.push({ name: key, module, namespaces: new Set(declared.get(key)) });
   }
   if (loaders.length === 0) fail(`${file}: found no lazyPane loaders to check.`);
@@ -374,8 +380,10 @@ function readLoaders(file, constant) {
 const allowlist = Array.isArray(budget.lazyNamespaceAllowlist) ? budget.lazyNamespaceAllowlist : [];
 const graph = meta?.graph;
 const loaderViolations = [];
+const builtModules = new Set(Object.values(chunks).flatMap((info) => info?.modules ?? []));
 for (const [file, constant] of loaderFiles) {
-  if (!existsSync(join(srcRoot, file))) continue;
+  // Only the loaders this build contains (fixtures and other apps have none).
+  if (!builtModules.has(file) || !existsSync(join(srcRoot, file))) continue;
   if (!graph) fail(`${metaFile} has no module graph: rebuild with Vite.`);
   for (const loader of readLoaders(file, constant)) {
     if (!graph[loader.module]) {

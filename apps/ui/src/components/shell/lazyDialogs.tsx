@@ -19,6 +19,7 @@ import {
   startAppUpdates,
   useAppUpdate,
 } from "@/features/updates/appUpdateStore";
+import type { Namespace } from "@/lib/i18n";
 import {
   closeNewThreadChooser,
   closePalette,
@@ -26,7 +27,6 @@ import {
   setUi,
   useApp,
 } from "@/lib/store/appStore";
-import type { Namespace } from "@/lib/i18n";
 import { activeThread } from "@/lib/thread-selection";
 
 /*
@@ -93,8 +93,9 @@ const threadArrangementSheet = lazyPane(
     ),
   DIALOG_NAMESPACES.threadArrangementSheet,
 );
-const unpinConfirmDialog = lazyPane(() =>
-  import("@/components/inbox/UnpinConfirmDialog").then((module) => module?.UnpinConfirmDialog),
+const unpinConfirmDialog = lazyPane(
+  () =>
+    import("@/components/inbox/UnpinConfirmDialog").then((module) => module?.UnpinConfirmDialog),
   DIALOG_NAMESPACES.unpinConfirmDialog,
 );
 const linkPullRequestDialog = lazyPane(
@@ -112,10 +113,11 @@ const addProjectDialog = lazyPane(
   () => import("@/features/projects/AddProjectDialog").then((module) => module?.AddProjectDialog),
   DIALOG_NAMESPACES.addProjectDialog,
 );
-const appUpdateRestartDialog = lazyPane(() =>
-  import("@/features/updates/AppUpdateRestartDialog").then(
-    (module) => module?.AppUpdateRestartDialog,
-  ),
+const appUpdateRestartDialog = lazyPane(
+  () =>
+    import("@/features/updates/AppUpdateRestartDialog").then(
+      (module) => module?.AppUpdateRestartDialog,
+    ),
   DIALOG_NAMESPACES.appUpdateRestartDialog,
 );
 const harnessSwitchSheet = lazyPane(
@@ -130,8 +132,8 @@ const phonePanelSheet = lazyPane(
   () => import("@/components/panel/PhonePanelSheet").then((module) => module?.PhonePanelSheet),
   DIALOG_NAMESPACES.phonePanelSheet,
 );
-const phoneApprovalSheet = lazyPane(() =>
-  import("@/components/thread/PhoneApproval").then((module) => module?.PhoneApprovalSheet),
+const phoneApprovalSheet = lazyPane(
+  () => import("@/components/thread/PhoneApproval").then((module) => module?.PhoneApprovalSheet),
   DIALOG_NAMESPACES.phoneApprovalSheet,
 );
 const rewindDialog = lazyPane(

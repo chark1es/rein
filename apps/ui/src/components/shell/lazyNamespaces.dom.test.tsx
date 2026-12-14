@@ -32,7 +32,12 @@ afterEach(() => {
   request.mockReset();
 });
 
-const repo = { forge: "github", base_url: "https://github.com", owner: "rein", repo: "api" } as const;
+const repo = {
+  forge: "github",
+  base_url: "https://github.com",
+  owner: "rein",
+  repo: "api",
+} as const;
 
 describe("a thread's first render with only its loader's namespaces", () => {
   it("labels a linked issue Open, not state.open", () => {

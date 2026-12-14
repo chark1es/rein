@@ -45,11 +45,7 @@ import { ThreadCite } from "./MessageActions";
 import { PhoneApprovalSummary } from "./PhoneApprovalSummary";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
-import {
-  ThreadLoadingSkeleton,
-  ThreadLoadingStream,
-  useThreadLoadClock,
-} from "./ThreadSkeletons";
+import { ThreadLoadingSkeleton, ThreadLoadingStream, useThreadLoadClock } from "./ThreadSkeletons";
 import { ThreadStream } from "./ThreadStream";
 
 function WaitingForTurn({

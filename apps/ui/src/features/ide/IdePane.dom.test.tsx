@@ -6,6 +6,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type {
   FsDiff,
   FsDiffFiles,
@@ -18,7 +19,6 @@ import type {
   TurnId,
 } from "@/gen";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
-import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {

@@ -24,7 +24,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n guard in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module leaks into the static startup graph, a startup module references a non-startup i18n namespace, or the report could not find the files it names. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
@@ -127,16 +127,32 @@ first paint stays fast across desktop, phone and `/app/`:
    Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
    `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`
    in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, `parse5`, `react-markdown`,
-   `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator`,
-   non-startup locale JSONs and `lib/client/mock.ts`). The startup budget sits at **520 KB gzip**
-   (~75 KB of headroom above ~447 KB for small shell features, while failing CI immediately if a
+   `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator` and
+   `lib/client/mock.ts`), and rejects every locale catalogue other than the four startup English
+   files, even one imported without a `t()` call. The startup budget sits at **520 KB gzip**
+   (~72 KB of headroom above the measured 448.3 KB for small shell features, while failing CI immediately if a
    large lazy screen such as `ThreadPane` or `SettingsPage` is imported statically).
 5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
-   `bundle:check` fails if any `src/` module in the static startup graph calls imperative
-   `i18n.t("<non-startup ns>:…")` or `useTranslation("<non-startup ns>")`. Put boot/shell/error
-   copy in a startup namespace (or use `translateNamespace` in async paths), and declare lazy screen
-   namespaces on `lazyPane(..., [...namespaces])` so they download in parallel with the screen chunk.
-6. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
+   `bundle:check` fails if any `src/` module in the static startup graph reads a lazy namespace:
+   `i18n.t("<ns>:…")`, `t("key", { ns: "<ns>" })`, `getFixedT(lng, "<ns>")` or
+   `useTranslation("<ns>")`. Put boot/shell/error copy in a startup namespace, or use
+   `translateNamespace` in async paths.
+6. **Declare every lazy namespace a screen reads on its loader.** Each loader takes its list from
+   `PANE_NAMESPACES` (`lazyPanes.tsx`) or `DIALOG_NAMESPACES` (`lazyDialogs.tsx`) and awaits it with
+   the screen's code, so the first render never shows a raw key: an imperative `t()` never re-renders,
+   and a hook re-renders only after a flash. Vite also emits the app's module-level static import
+   graph, and `bundle:check` follows each loader's own graph: every lazy namespace read anywhere in it
+   (all the forms above) must be in the loader's list. A read in a module the screen imports for
+   something else goes in `lazyNamespaceAllowlist` in `bundle-budget.json`, with the reason. For a
+   string needed only after a click, prefer `await translateNamespace(...)` over making every open of
+   the screen fetch a large catalogue. Tests preload a screen's namespaces from these lists, never
+   from a hand-written superset.
+7. **A warmed lazy dialog opens at once.** Once a `lazyPane`'s code is in (an idle preload, a first
+   open or Retry), `current` renders it directly with no Suspense, so the first keystroke after the
+   shortcut reaches the field. The lazy modal wrappers keep the element that opened them for the
+   modal's whole life and return focus to it after every close, through the pending frame, an error
+   frame, Retry and the real dialog.
+8. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
    after `startConnection()` belong in `apps/ui/src/bootWatchers.ts`, not statically in `App.tsx`.
    Keep handshake-sensitive listeners (such as local-daemon identity seeding) eager or seeded from
    `currentConnectionReady()`.
@@ -154,7 +170,7 @@ phone's WebView is slower in absolute terms; the ratios hold.
 | Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
 | Startup bundle (gzip, ADR-114) | 1,100.6 KB | 843.7 KB |
-| Startup bundle (gzip, startup bundle diet) | 896.4 KB | 447.4 KB |
+| Startup bundle (gzip, startup bundle diet) | 896.4 KB | 448.3 KB |
 
 Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
 each; the status repository has an `origin`):

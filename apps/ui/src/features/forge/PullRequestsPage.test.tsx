@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, ForgeChecks, ForgeRepoRef, ResponseBody } from "@/gen";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type { ClientRequest, ForgeChecks, ForgeRepoRef, ResponseBody } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {

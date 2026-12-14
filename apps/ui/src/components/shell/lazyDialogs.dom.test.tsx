@@ -120,7 +120,8 @@ function TransientOverlayHost({ pane }: { pane: LazyPane<{ onClose: () => void }
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)}>
+      <textarea aria-label="Composer" />
+      <button type="button" tabIndex={-1} onClick={() => setOpen(true)}>
         view
       </button>
       {open ? (
@@ -304,6 +305,28 @@ describe("focus across a lazy modal's whole life", () => {
 });
 
 describe("LazyTransientOverlay (used by LazyMedia and phone sheets)", () => {
+  it("returns focus to the opener when the overlay that loaded behind a pending frame closes", async () => {
+    let resolveImport!: () => void;
+    const pane = lazyPane<{ onClose: () => void }>(
+      () =>
+        new Promise((resolve) => {
+          resolveImport = () => resolve(MediaViewer);
+        }),
+    );
+    render(<TransientOverlayHost pane={pane} />);
+    const composer = screen.getByLabelText("Composer");
+    composer.focus();
+    fireEvent.click(screen.getByRole("button", { name: "view" }));
+    expect(screen.getByRole("dialog", { name: "Image" }).contains(document.activeElement)).toBe(
+      true,
+    );
+    await act(async () => resolveImport());
+    const done = await screen.findByRole("button", { name: "done" });
+    done.focus();
+    fireEvent.click(done);
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+  });
+
   it("handles delayed load and recovers after failure + close + reopen", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(pageReload, "run").mockImplementation(() => undefined);

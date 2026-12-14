@@ -3,8 +3,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ThreadSummary, Usage } from "@/gen";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type { ThreadSummary, Usage } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { PreviewPanel } from "./PreviewPanel";
 
