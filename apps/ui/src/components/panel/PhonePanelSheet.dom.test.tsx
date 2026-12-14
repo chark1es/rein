@@ -96,9 +96,10 @@ async function sheet(initialTab: "changes" | "preview") {
   return container;
 }
 
-// The Servers list loads on first use; loaded here, React's lazy part
-// resolves within a tick.
+// The Preview tab and its Servers list load on first use; loaded here,
+// React's lazy parts resolve within a tick.
 beforeAll(async () => {
+  await import("@/features/preview/PreviewPanel");
   await import("@/features/servers/ServersList");
 });
 

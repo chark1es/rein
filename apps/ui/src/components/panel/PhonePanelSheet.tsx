@@ -14,7 +14,7 @@ import {
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { PreviewPanel } from "@/features/preview/LazyPreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import {
   loadSubagents,

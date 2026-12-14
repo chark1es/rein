@@ -3,6 +3,8 @@
  * thread's agent or terminals listen on, with Open.
  */
 
+import "./servers.css";
+
 import { ExternalLinkIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";

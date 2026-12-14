@@ -1,0 +1,90 @@
+/*
+ * The thread's dev servers above the Preview tab's hint (ADR-158). Loaded
+ * with the servers list, not with the app.
+ */
+.q-srv {
+  flex: none;
+  padding: 12px 12px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.q-srv-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 6px;
+}
+.q-srv-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-srv-count {
+  font-size: 12px;
+  color: var(--fg-3);
+  font-feature-settings: "tnum";
+}
+.q-srv-note {
+  margin: 0 4px 10px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  max-width: 52ch;
+}
+.q-srv-blocked {
+  color: var(--fg-2);
+}
+.q-srv-list {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+.q-srv-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 4px;
+  border-radius: 8px;
+}
+.q-srv-row + .q-srv-row {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+.q-srv-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok-dot);
+}
+.q-srv-main {
+  flex: 1;
+  min-width: 0;
+}
+.q-srv-t {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-srv-s {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-srv-err {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+}
+.q-srv .q-srv-open {
+  flex: none;
+  height: 26px;
+}

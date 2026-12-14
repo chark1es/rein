@@ -10745,7 +10745,9 @@ origin, never the app's) and has no top-navigation grant.
   another forward. A turned-off tunnel stops the forwards but keeps the count of views that show
   each page. Its page sockets close only when the daemon session ends, not when the
   path is degraded.
-- The servers list, the page view and the forward code load on first use, not with the app.
+- The servers list (with its styles), the page view and the forward code load on first use, not
+  with the app, and so does the Preview tab itself (`LazyPreviewPanel`), which keeps the startup
+  bundle under its budget.
 - The phone compiles native code from outside `apps/mobile` (the forward IPC by `#[path]` and
   `rein-port-forward` by path), so both count toward the OTA fingerprint (ADR-120), and
   `ota-fingerprint.mjs --self-test` in CI fails when such a source is not counted.

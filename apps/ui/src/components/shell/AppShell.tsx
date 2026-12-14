@@ -38,7 +38,7 @@ import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { PreviewPanel } from "@/features/preview/LazyPreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
