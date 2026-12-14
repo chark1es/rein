@@ -10874,6 +10874,70 @@ so, and joins again if it moves back. The phone can start a thread in a group.
 - The sync reads every connected computer's list on each change, which is the merged list the
   sidebar already builds.
 
+## ADR-146: Many threads at once: a client-side selection, one request per thread, a queue per computer
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code clears an inbox in bulk: press and drag from a row's Settle, Un-settle or
+Wake button over a range (web and desktop), pick rows with Cmd/Ctrl-click and Shift-click and
+act from the right-click menu (desktop), and a Select mode with a bottom bar on mobile. rein had
+the drag range (ADR-056) only while one computer's rows were listed, and nothing else: settling,
+snoozing or pinning ten threads meant ten menus, and a list of several computers' rows could not
+be swept at all.
+
+**Decision.**
+
+- **The selection is a client view, not protocol.** One selection per window
+  (`features/threads/selection`), keyed by merged-list id (ADR-115), so it can hold any computer's
+  threads. The rules are pure (`lib/threadBulk`) and follow T3's `threadSelectionStore`: `⌘`-click
+  (`Ctrl`-click off Apple platforms, where `Ctrl`-click is the context menu) toggles a row; the
+  first one takes in the thread on screen; `⇧`-click adds the range from the anchor in the order
+  the list renders (`renderedThreadOrder`, the same order Next thread walks). The phone's Select
+  mode starts from **Select** in a row's menu, which a long press opens (T3 mobile's row menu has
+  the same entry), and the tab bar gives way to a Select bar while it lasts.
+- **Short-lived.** It clears after an action, on a plain click that opens a row, on any route
+  change, and on Escape that nothing else handled (`defaultPrevented`): closing an open menu with
+  Escape keeps it. It drops a picked thread the list no longer has. A picked thread that moves to a
+  closed section stays picked. No new shortcut: Escape only acts while something is picked, as a
+  drag's Escape does, and the modifiers are clicks, not chords (docs/ux.md §4).
+- **What applies.** `planBulk` is T3's `resolveBulkThreadActions` in rein's terms: Settle leaves
+  out a thread the daemon would refuse (`settleRefused`, as the row's own hover action does),
+  Snooze leaves out one that cannot be snoozed now (`canSnooze`), a snoozed thread offers Wake.
+  An item that applies to only some picked threads says how many ("Settle (3)"); the phone bar
+  turns an action into its opposite when that is all the threads allow.
+- **No bulk request.** Each thread gets the request its own menu sends (`settle_thread`,
+  `snooze`, `pin_thread`, ...), through the same senders, so the daemon's checks, the in-flight
+  marks and the Undo plans are the single-thread ones, and an older daemon needs nothing new.
+  `runBulkThreadAction` groups the threads by computer (`runPerComputer`): each computer's
+  requests go one at a time in list order, the computers side by side, so one slow or unreachable
+  computer never holds up another, and a refusal stops nothing. A batch request would save round
+  trips but adds a protocol type, an old-daemon fallback and partial-failure semantics on the
+  daemon; a sidebar's worth of threads is a few dozen small requests, so it is not worth it now.
+- **Failures are said once.** A bulk sender passes a `report` to `runThreadAction`, which then
+  raises no toast of its own; one notice says how many changed ("2 of 3 threads settled") and, per
+  computer, how many did not and its first reason. A thread on a computer that is not connected
+  reports that.
+- **Undo as for one thread.** Settle, Snooze and Unpin offer one Undo covering every thread that
+  moved (`showUndoNotices`, as the range settle already did); Pin, Un-settle and Wake have none, as
+  for one thread. Bulk Pin keys each thread above today's top pin in the list's order, picked up
+  front, so pins landing on several computers in any order still read in that order. Bulk Unpin
+  asks once when **Confirm before unpinning** is on (`ui.unpinConfirm` takes a list). Custom
+  snooze for several threads goes through the same sender.
+- **The range action across computers.** It no longer needs the one-request drop
+  (`thread_lifecycle` 3) or a single computer: it sends the same per-thread requests, so it is on
+  in the one-list sidebar whenever no search or filter is on and threads are not grouped by
+  project. Reordering by drag stays as it was.
+
+**Deviations from T3, on purpose.** No Archive, Delete, Mark unread or Regenerate titles in the
+bulk menu (rein has no archive, and the rest stay single-thread for now), and no Add to group for
+several threads yet (ADR-145). The phone has no "select all".
+
+**Consequences.**
+
+- A bulk action is N requests; a daemon sees exactly what N clicks would have sent.
+- The failure notice lists computers by the name this device knows them by.
+- `runThreadAction` takes an optional reporter; every existing caller is unchanged.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).

@@ -7,6 +7,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
+  Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
+  for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
+  applies to when not all. On the phone, long-press a thread and choose **Select**: tap threads to
+  pick them and use the bar at the bottom to settle, snooze or pin them. Escape, Done or opening a
+  thread ends the selection. Press-and-drag from a row's Settle button now also works while
+  threads from several computers are listed. Each computer gets its own threads' requests, side by
+  side, so one that is slow or offline holds up no other; anything that did not change is said
+  once, with the computer and the reason, and Settle, Snooze and Unpin keep their one Undo
+  (ADR-146).
 - **A notice when a computer runs short.** When one of your computers is low on memory or disk
   space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
   and names the computer. It lists the agents using the most, with a **Stop** that ends one to
