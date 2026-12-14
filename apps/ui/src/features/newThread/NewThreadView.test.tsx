@@ -2509,7 +2509,7 @@ describe("NewThreadView drafts", () => {
     expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
     const context = screen.getByTestId("draft-context");
     expect(within(context).getByRole("button", { name: "Change project (api)" })).toBeTruthy();
-    expect(within(context).getByRole("button", { name: "Host: atlas" })).toBeTruthy();
+    expect(within(context).getByRole("button", { name: "Host: on atlas" })).toBeTruthy();
     // It sits over the composer.
     const composer = screen.getByRole("group", { name: "New thread message" });
     expect(
@@ -2658,7 +2658,8 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    const chip = screen.getByRole("button", { name: "Host: atlas" });
+    // Its name holds what it shows.
+    const chip = screen.getByRole("button", { name: "Host: on atlas" });
     expect(chip.textContent).toBe("on atlas");
     expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
     expect(chip.querySelector(".lucide-chevron-right")).toBeTruthy();

@@ -79,6 +79,8 @@ export function CompactPicker({
   };
   const shown = groups.flatMap((group) => group.options).find((option) => option.value === value);
   const text = shown?.label ?? placeholder;
+  // What the trigger shows; its accessible name holds it whole (WCAG 2.5.3).
+  const visible = shown && format ? format(text) : text;
   const offered = groups.filter((group) => group.options.length > 0);
 
   return (
@@ -86,14 +88,12 @@ export function CompactPicker({
       <MenuTrigger
         className={cn(triggerClassName, "min-w-0 shrink")}
         disabled={disabled || offered.length === 0}
-        aria-label={`${label}: ${text}`}
+        aria-label={`${label}: ${visible}`}
         title={text}
         data-picker={kind}
       >
         {leading}
-        <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>
-          {shown && format ? format(text) : text}
-        </span>
+        <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>{visible}</span>
         {chevron === "right" ? (
           <ChevronRightIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
         ) : (
