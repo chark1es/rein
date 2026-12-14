@@ -1711,7 +1711,7 @@ export async function setHostEnabled(
     pushToast({
       variant: "error",
       title: i18n.t(
-        enabled ? "settings:hosts.switch.enableFailed" : "settings:hosts.switch.disableFailed",
+        enabled ? "shell:remoteToasts.hostEnableFailed" : "shell:remoteToasts.hostDisableFailed",
         { name: host.name },
       ),
       ...(error === null ? {} : { description: remoteErrorText(describe(error)) }),

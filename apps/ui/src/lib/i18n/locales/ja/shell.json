@@ -570,7 +570,9 @@
     "approveFailed": "デバイスを承認できませんでした。",
     "settingFailed": "設定を変更できませんでした。",
     "accountDeleted": "rein アカウントを削除しました。",
-    "paired": "{{name}} とペアリングしました。"
+    "paired": "{{name}} とペアリングしました。",
+    "hostEnableFailed": "{{name}} を有効にできませんでした。",
+    "hostDisableFailed": "{{name}} を無効にできませんでした。"
   },
   "pairingErrors": {
     "notPairingLink": "その QR コードは rein のペアリングリンクではありません。",
@@ -633,6 +635,19 @@
       "move": "キュー内のメッセージを移動できませんでした。",
       "send": "キュー内のメッセージを送信できませんでした。",
       "steer": "キュー内のメッセージをステアできませんでした。"
+    }
+  },
+  "glance": {
+    "title": "エージェント",
+    "needsYou_other": "{{count, number}} 件が対応待ち",
+    "working_other": "{{count, number}} 件が実行中",
+    "empty": "実行中のエージェントはありません",
+    "stale": "rein を開いて更新",
+    "untitled": "無題のスレッド",
+    "state": {
+      "approval": "承認待ち",
+      "attention": "対応待ち",
+      "working": "実行中"
     }
   }
 }

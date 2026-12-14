@@ -570,7 +570,9 @@
     "approveFailed": "无法批准该设备。",
     "settingFailed": "无法更改此设置。",
     "accountDeleted": "你的 rein 账户已删除。",
-    "paired": "已与 {{name}} 配对。"
+    "paired": "已与 {{name}} 配对。",
+    "hostEnableFailed": "无法启用 {{name}}。",
+    "hostDisableFailed": "无法停用 {{name}}。"
   },
   "pairingErrors": {
     "notPairingLink": "该二维码不是 rein 配对链接。",
@@ -633,6 +635,19 @@
       "move": "无法移动排队的消息。",
       "send": "无法发送排队的消息。",
       "steer": "无法引导排队的消息。"
+    }
+  },
+  "glance": {
+    "title": "智能体",
+    "needsYou_other": "{{count, number}} 个需要你处理",
+    "working_other": "{{count, number}} 个正在运行",
+    "empty": "没有正在运行的智能体",
+    "stale": "打开 rein 以刷新",
+    "untitled": "未命名对话",
+    "state": {
+      "approval": "需要批准",
+      "attention": "需要你处理",
+      "working": "运行中"
     }
   }
 }

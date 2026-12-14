@@ -580,7 +580,9 @@
     "approveFailed": "Could not approve the device.",
     "settingFailed": "Could not change the setting.",
     "accountDeleted": "Your rein account was deleted.",
-    "paired": "Paired with {{name}}."
+    "paired": "Paired with {{name}}.",
+    "hostEnableFailed": "Couldn’t enable {{name}}.",
+    "hostDisableFailed": "Couldn’t disable {{name}}."
   },
   "pairingErrors": {
     "notPairingLink": "That QR code is not a rein pairing link.",
@@ -643,6 +645,21 @@
       "move": "Couldn’t move the queued message.",
       "send": "Couldn’t send the queued message.",
       "steer": "Couldn’t steer the queued message."
+    }
+  },
+  "glance": {
+    "title": "Agents",
+    "needsYou_one": "{{count, number}} needs you",
+    "needsYou_other": "{{count, number}} need you",
+    "working_one": "{{count, number}} working",
+    "working_other": "{{count, number}} working",
+    "empty": "No agents running",
+    "stale": "Open rein to refresh",
+    "untitled": "Untitled thread",
+    "state": {
+      "approval": "Needs approval",
+      "attention": "Needs you",
+      "working": "Working"
     }
   }
 }

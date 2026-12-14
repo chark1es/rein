@@ -590,7 +590,9 @@
     "approveFailed": "No se pudo aprobar el dispositivo.",
     "settingFailed": "No se pudo cambiar el ajuste.",
     "accountDeleted": "Tu cuenta de rein se eliminó.",
-    "paired": "Vinculado con {{name}}."
+    "paired": "Vinculado con {{name}}.",
+    "hostEnableFailed": "No se pudo activar {{name}}.",
+    "hostDisableFailed": "No se pudo desactivar {{name}}."
   },
   "pairingErrors": {
     "notPairingLink": "Ese código QR no es un enlace de vinculación de rein.",
@@ -653,6 +655,23 @@
       "move": "No se pudo mover el mensaje en cola.",
       "send": "No se pudo enviar el mensaje en cola.",
       "steer": "No se pudo dirigir el mensaje en cola."
+    }
+  },
+  "glance": {
+    "title": "Agentes",
+    "needsYou_one": "{{count, number}} te necesita",
+    "needsYou_many": "{{count, number}} te necesitan",
+    "needsYou_other": "{{count, number}} te necesitan",
+    "working_one": "{{count, number}} trabajando",
+    "working_many": "{{count, number}} trabajando",
+    "working_other": "{{count, number}} trabajando",
+    "empty": "Ningún agente en marcha",
+    "stale": "Abre rein para actualizar",
+    "untitled": "Hilo sin título",
+    "state": {
+      "approval": "Requiere aprobación",
+      "attention": "Te necesita",
+      "working": "Trabajando"
     }
   }
 }

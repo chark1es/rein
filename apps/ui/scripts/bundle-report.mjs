@@ -201,35 +201,79 @@ if (leaks.length > 0) {
   );
 }
 
-// Guard against startup source files reading lazy i18n namespaces synchronously
-// via imperative `i18n.t("<ns>:…")` or eagerly via `useTranslation("<ns>")`.
+// Guard against startup and boot-watcher source files reading lazy i18n
+// namespaces synchronously via imperative `t("<ns>:…")` (including ternaries)
+// or eagerly via `useTranslation("<ns>")`.
 const startupNamespaces = new Set(
   Array.isArray(budget.startupNamespaces)
     ? budget.startupNamespaces
     : ["common", "shell", "sidebar", "thread"],
 );
+const lazyNamespaces = new Set(
+  Array.isArray(budget.lazyNamespaces)
+    ? budget.lazyNamespaces
+    : [
+        "settings",
+        "dialogs",
+        "library",
+        "usage",
+        "pairing",
+        "memory",
+        "ide",
+        "pullRequests",
+        "commands",
+        "composer",
+        "welcome",
+        "issues",
+        "preview",
+      ],
+);
+const bootModules = new Map(startupModules);
+const bootStack = Object.entries(chunks)
+  .filter(([, info]) => (info?.modules ?? []).includes("src/bootWatchers.ts"))
+  .map(([chunkFile]) => chunkFile);
+const visitedBootChunks = new Set(visitedChunks);
+while (bootStack.length > 0) {
+  const chunkFile = bootStack.pop();
+  if (!chunkFile || visitedBootChunks.has(chunkFile)) continue;
+  visitedBootChunks.add(chunkFile);
+  const info = chunks[chunkFile];
+  for (const moduleId of info?.modules ?? []) {
+    if (!bootModules.has(moduleId)) bootModules.set(moduleId, chunkFile);
+  }
+  for (const imported of info?.imports ?? []) {
+    if (!visitedBootChunks.has(imported)) bootStack.push(imported);
+  }
+}
+
 const i18nViolations = [];
-for (const [moduleId, chunkFile] of startupModules) {
+const lazyNsPattern = new RegExp(
+  `["'\`](${[...lazyNamespaces].join("|")}):([a-zA-Z0-9_.$\`{}-]+)["'\`]`,
+  "g",
+);
+for (const [moduleId, chunkFile] of bootModules) {
   if (!moduleId.startsWith("src/") || moduleId === "src/lib/i18n/index.ts") continue;
   if (!/\.(ts|tsx|js|jsx)$/.test(moduleId)) continue;
   const fullPath = join(srcRoot, moduleId);
   if (!existsSync(fullPath)) continue;
   const source = readFileSync(fullPath, "utf8");
-  for (const match of source.matchAll(/\bi18n\.t\(\s*["'`]([a-zA-Z]+):([^"'`]+)["'`]/g)) {
+  for (const match of source.matchAll(lazyNsPattern)) {
     const [, ns, key] = match;
     if (!startupNamespaces.has(ns)) {
       i18nViolations.push(
-        `${moduleId} (in ${chunkFile}) calls i18n.t("${ns}:${key}") — "${ns}" is not a startup namespace`,
+        `${moduleId} (in ${chunkFile}) references "${ns}:${key}" — "${ns}" is not a startup namespace`,
       );
     }
   }
-  for (const match of source.matchAll(/\buseTranslation\(\s*(\[[^\]]+\]|["'`][a-zA-Z]+["'`])/g)) {
-    for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
-      const ns = nsMatch[1];
-      if (!startupNamespaces.has(ns)) {
-        i18nViolations.push(
-          `${moduleId} (in ${chunkFile}) calls useTranslation("${ns}") — "${ns}" is not a startup namespace`,
-        );
+  if (startupModules.has(moduleId)) {
+    for (const match of source.matchAll(/\buseTranslation\(\s*(\[[^\]]+\]|["'`][a-zA-Z]+["'`])/g)) {
+      for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
+        const ns = nsMatch[1];
+        if (!startupNamespaces.has(ns)) {
+          i18nViolations.push(
+            `${moduleId} (in ${chunkFile}) calls useTranslation("${ns}") — "${ns}" is not a startup namespace`,
+          );
+        }
       }
     }
   }

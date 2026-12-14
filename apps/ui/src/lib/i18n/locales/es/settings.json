@@ -631,9 +631,7 @@
       "label": "{{name}} activado",
       "confirmTitle": "¿Desactivar {{name}}?",
       "confirmBody": "Se cerrará tu conexión con él. Seguirá desactivado en todos los dispositivos con sesión en esta cuenta hasta que vuelvas a activarlo.",
-      "confirm": "Desactivar",
-      "enableFailed": "No se pudo activar {{name}}.",
-      "disableFailed": "No se pudo desactivar {{name}}."
+      "confirm": "Desactivar"
     },
     "loadingHosts": "Cargando hosts…",
     "noHostsYet": "Ningún host responde todavía. Inicia el daemon o conecta una máquina remota arriba.",
@@ -1691,22 +1689,5 @@
     "languageHint": "Un código de dos letras como en o ja. Déjalo vacío para detectar el idioma.",
     "offline": "Conéctate al host para ver y cambiar sus ajustes de dictado.",
     "loadFailed": "No se pudieron leer los ajustes de dictado del host."
-  },
-  "glance": {
-    "title": "Agentes",
-    "needsYou_one": "{{count, number}} te necesita",
-    "needsYou_many": "{{count, number}} te necesitan",
-    "needsYou_other": "{{count, number}} te necesitan",
-    "working_one": "{{count, number}} trabajando",
-    "working_many": "{{count, number}} trabajando",
-    "working_other": "{{count, number}} trabajando",
-    "empty": "Ningún agente en marcha",
-    "stale": "Abre rein para actualizar",
-    "untitled": "Hilo sin título",
-    "state": {
-      "approval": "Requiere aprobación",
-      "attention": "Te necesita",
-      "working": "Trabajando"
-    }
   }
 }

@@ -617,9 +617,7 @@
       "label": "{{name}} 启用状态",
       "confirmTitle": "停用 {{name}}？",
       "confirmBody": "你将与它断开连接。在你重新启用之前，登录此账户的每台设备上它都保持停用。",
-      "confirm": "停用",
-      "enableFailed": "无法启用 {{name}}。",
-      "disableFailed": "无法停用 {{name}}。"
+      "confirm": "停用"
     },
     "loadingHosts": "正在加载主机…",
     "noHostsYet": "还没有主机响应。请启动守护进程，或在上方连接远程机器。",
@@ -1643,18 +1641,5 @@
     "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
     "offline": "连接到主机以查看和更改其语音输入设置。",
     "loadFailed": "无法读取主机的语音输入设置。"
-  },
-  "glance": {
-    "title": "智能体",
-    "needsYou_other": "{{count, number}} 个需要你处理",
-    "working_other": "{{count, number}} 个正在运行",
-    "empty": "没有正在运行的智能体",
-    "stale": "打开 rein 以刷新",
-    "untitled": "未命名对话",
-    "state": {
-      "approval": "需要批准",
-      "attention": "需要你处理",
-      "working": "运行中"
-    }
   }
 }

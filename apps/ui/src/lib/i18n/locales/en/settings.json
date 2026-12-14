@@ -624,9 +624,7 @@
       "label": "{{name}} enabled",
       "confirmTitle": "Disable {{name}}?",
       "confirmBody": "You’ll be disconnected from it. It stays disabled on every device signed in to this account until you enable it again.",
-      "confirm": "Disable",
-      "enableFailed": "Couldn’t enable {{name}}.",
-      "disableFailed": "Couldn’t disable {{name}}."
+      "confirm": "Disable"
     },
     "loadingHosts": "Loading hosts…",
     "noHostsYet": "No hosts answer yet. Start the daemon, or connect a remote machine above.",
@@ -1667,20 +1665,5 @@
     "languageHint": "A two-letter code such as en or ja. Leave it empty to detect the language.",
     "offline": "Connect to the host to see and change its dictation settings.",
     "loadFailed": "Couldn't read the host's dictation settings."
-  },
-  "glance": {
-    "title": "Agents",
-    "needsYou_one": "{{count, number}} needs you",
-    "needsYou_other": "{{count, number}} need you",
-    "working_one": "{{count, number}} working",
-    "working_other": "{{count, number}} working",
-    "empty": "No agents running",
-    "stale": "Open rein to refresh",
-    "untitled": "Untitled thread",
-    "state": {
-      "approval": "Needs approval",
-      "attention": "Needs you",
-      "working": "Working"
-    }
   }
 }
