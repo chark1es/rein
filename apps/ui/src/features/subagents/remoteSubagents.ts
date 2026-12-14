@@ -7,8 +7,9 @@
  * where it lives, and list the computers the Delegate dialog can send to.
  */
 
-import type { HarnessKind, HostSummary, SubagentView } from "@/gen";
+import type { HarnessKind, HostSummary, Project, SubagentView } from "@/gen";
 import { harnessLabel, machineSeed } from "@/lib/entities";
+import { tildePath } from "@/lib/format";
 import { hostEnabled } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import {
@@ -21,6 +22,9 @@ import {
 } from "@/lib/store/appStore";
 import { type MachineKey, machineIdOf, scopedThreadId } from "@/lib/store/machines";
 import type { ThreadHostOption } from "@/lib/thread-hosts";
+
+/** `SpawnSubagentRequest.workspace` for a new folder on the other computer. */
+export const NEW_FOLDER_WORKSPACE = ":new";
 
 /** The computer a subagent row names, and the face it wears. */
 export function subagentComputer(
@@ -89,6 +93,8 @@ export function openSubagentThread(view: SubagentView): boolean {
 export type DelegateComputer = {
   /** The host id the spawn request names: the computer's own daemon host. */
   hostId: string;
+  /** The connected computer, for its project list; `null` for the parent's own. */
+  machine: MachineKey | null;
   name: string;
   /** The parent's own computer. */
   local: boolean;
@@ -117,6 +123,7 @@ export function delegateComputers(parentHost: string, state: DelegateInput): Del
   const computers: DelegateComputer[] = [
     {
       hostId: parentHost,
+      machine: null,
       name: own?.name ?? parentHost,
       local: true,
       online: own?.online ?? true,
@@ -132,6 +139,7 @@ export function delegateComputers(parentHost: string, state: DelegateInput): Del
       slice.daemonHosts.find((candidate) => candidate.host_id === slice.localHostId);
     computers.push({
       hostId: slice.localHostId,
+      machine: key as MachineKey,
       name: state.machines?.[key]?.name || host?.name || slice.localHostId,
       local: false,
       online: slice.connection.status === "online" && (host?.online ?? true),
@@ -141,6 +149,33 @@ export function delegateComputers(parentHost: string, state: DelegateInput): Del
     });
   }
   return computers;
+}
+
+/** The folder choice that lets the other computer match this project. */
+export const FOLDER_AUTO = "auto";
+
+/**
+ * The Delegate dialog's folder choices on another computer (ADR-157): its
+ * checkout of this repository (the other computer decides), each of its
+ * registered projects on that host, or a new folder there.
+ */
+export function folderOptions(
+  projects: readonly Project[],
+  hostId: string,
+): { value: string; label: string; hint?: string }[] {
+  return [
+    { value: FOLDER_AUTO, label: i18n.t("dialogs:delegate.folderPlaceholder") },
+    ...projects
+      .filter((project) => project.host === hostId)
+      .slice()
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((project) => ({
+        value: project.id,
+        label: project.name,
+        hint: tildePath(project.path),
+      })),
+    { value: NEW_FOLDER_WORKSPACE, label: i18n.t("dialogs:delegate.folderNew") },
+  ];
 }
 
 /**

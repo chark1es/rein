@@ -325,6 +325,9 @@
     "summaryPlaceholder": "Optional handoff",
     "folder": "Project on {{computer}}",
     "folderPlaceholder": "Its checkout of this repository",
+    "folderNew": "New folder there",
+    "folderLoading": "Reading the projects on {{computer}}",
+    "worktreeNeedsProject": "Needs a project",
     "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) and never with full access. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
     "submit": "Delegate"
   },

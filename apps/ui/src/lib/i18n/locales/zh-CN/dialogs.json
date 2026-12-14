@@ -320,6 +320,9 @@
     "summaryPlaceholder": "可选的交接说明",
     "folder": "{{computer}} 上的项目",
     "folderPlaceholder": "此仓库在那里的检出",
+    "folderNew": "在那里新建文件夹",
+    "folderLoading": "正在读取 {{computer}} 上的项目",
+    "worktreeNeedsProject": "需要一个项目",
     "note": "在另一台电脑上，子任务会在该电脑上此仓库的检出中运行（没有则在那里新建文件夹），且绝不会获得完全访问权限。留空的上限使用那台电脑的默认值（20 轮、15 分钟、5 万 token）。取消子任务会清理其 worktree。",
     "submit": "委派"
   },

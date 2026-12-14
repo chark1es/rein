@@ -104,11 +104,14 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   peer's child with full access (accept-edits at most, everything else asks on
   the parent's card). It only lets a computer see, stop or answer the children
   that computer started.
-- **Folder.** `workspace` (a project's name, id or path there), else that
-  computer's one checkout of the parent's repository, else the project at the
-  same place under home, else a new folder in its chats folder. Only a
-  registered project is used. `isolation: "worktree"` makes the worktree there
-  and needs a project.
+- **Folder.** `workspace` (a project's name, id or path there, or `":new"` for
+  a new folder there), else that computer's one checkout of the parent's
+  repository, else the project at the same place under home, else a new folder
+  in its chats folder. Only a registered project is used. `isolation:
+  "worktree"` makes the worktree there and needs a project. The Delegate
+  dialog offers the same choices as a picker: "Its checkout of this
+  repository", each of that computer's projects (the list the all-machines
+  sidebar already keeps), and "New folder there", which runs the child shared.
 - **Context.** A files context is read on the parent's computer and sent as
   text, within the same 128 KiB cap; the other computer never opens a path from
   this one.

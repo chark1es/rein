@@ -390,9 +390,10 @@ pub struct SpawnSubagentRequest {
     #[serde(default)]
     pub host: Option<HostId>,
     /// On another computer, the folder the child runs in there: a project's
-    /// path or name on that computer. Without it the child runs in that
-    /// computer's checkout of the parent's repository, else in a new folder
-    /// there. Refused for a child on the parent's own computer.
+    /// path, name or id on that computer, or [`NEW_FOLDER_WORKSPACE`] for a
+    /// new folder there. Without it the child runs in that computer's
+    /// checkout of the parent's repository, else in a new folder there.
+    /// Refused for a child on the parent's own computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
@@ -468,6 +469,11 @@ pub enum SubagentRequest {
         started_at: Option<DateTime<Utc>>,
     },
 }
+
+/// The `workspace` that asks another computer for a new folder in its chats
+/// folder rather than one of its projects (ADR-157). A project's name or
+/// path never starts with `:`.
+pub const NEW_FOLDER_WORKSPACE: &str = ":new";
 
 /// Default turn cap when the caller does not set one.
 pub const DEFAULT_MAX_TURNS: u32 = 20;

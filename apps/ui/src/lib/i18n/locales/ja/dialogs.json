@@ -320,6 +320,9 @@
     "summaryPlaceholder": "任意の引き継ぎ",
     "folder": "{{computer}} のプロジェクト",
     "folderPlaceholder": "このリポジトリのチェックアウト",
+    "folderNew": "そこに新しいフォルダー",
+    "folderLoading": "{{computer}} のプロジェクトを読み込み中",
+    "worktreeNeedsProject": "プロジェクトが必要です",
     "note": "別のコンピューターでは、子はこのリポジトリのチェックアウト（なければ新しいフォルダー）で動き、フルアクセスにはなりません。空欄の上限はそのコンピューターの既定値（20 ターン、15 分、5 万トークン）です。子をキャンセルすると worktree が片付けられます。",
     "submit": "委任"
   },

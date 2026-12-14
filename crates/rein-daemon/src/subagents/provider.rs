@@ -105,7 +105,7 @@ impl ToolProvider for SubagentProvider {
                         },
                         "workspace": {
                             "type": "string",
-                            "description": "With host: a project's name or path on that computer to run in. Without it the child runs in that computer's checkout of this repository, else in a new folder there."
+                            "description": "With host: a project's name or path on that computer to run in, or \":new\" for a new folder there. Without it the child runs in that computer's checkout of this repository, else in a new folder there."
                         },
                         "isolation": {
                             "type": "string",

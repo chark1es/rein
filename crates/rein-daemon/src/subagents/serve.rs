@@ -660,11 +660,17 @@ impl Inner {
     }
 
     /// The folder a peer's child runs in here, the way T3 Code picks one: the
-    /// project the caller named, else this computer's checkout of the parent's
-    /// repository, else the project at the same place under home, else a new
-    /// folder. Only a registered project is ever used; a path the peer names
-    /// that is not one is refused rather than opened.
+    /// project the caller named (or a new folder when it asked for one), else
+    /// this computer's checkout of the parent's repository, else the project
+    /// at the same place under home, else a new folder. Only a registered
+    /// project is ever used; a path the peer names that is not one is refused
+    /// rather than opened.
     async fn peer_folder(&self, workspace: &RemoteWorkspace) -> Result<Folder, SubagentError> {
+        if workspace.requested.as_deref().map(str::trim)
+            == Some(rein_protocol::NEW_FOLDER_WORKSPACE)
+        {
+            return Ok(Folder::Chat);
+        }
         let Some(projects) = self.projects.get() else {
             return match &workspace.requested {
                 Some(requested) => Err(SubagentError::Invalid(format!(
@@ -888,6 +894,17 @@ mod tests {
             folder(RemoteWorkspace {
                 repo: Some("github.com/acme/other".into()),
                 home_relative: Some("../../etc".into()),
+                ..RemoteWorkspace::default()
+            })
+            .await
+            .expect("a new folder"),
+            Folder::Chat
+        );
+        // A new folder when the caller asked for one, even with a checkout.
+        assert_eq!(
+            folder(RemoteWorkspace {
+                requested: Some(rein_protocol::NEW_FOLDER_WORKSPACE.into()),
+                repo: Some("github.com/acme/api".into()),
                 ..RemoteWorkspace::default()
             })
             .await

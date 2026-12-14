@@ -330,6 +330,9 @@
     "summaryPlaceholder": "Traspaso opcional",
     "folder": "Proyecto en {{computer}}",
     "folderPlaceholder": "Su copia de este repositorio",
+    "folderNew": "Carpeta nueva allí",
+    "folderLoading": "Leyendo los proyectos de {{computer}}",
+    "worktreeNeedsProject": "Necesita un proyecto",
     "note": "En otro ordenador, el hijo trabaja en su copia de este repositorio (si no, en una carpeta nueva allí) y nunca con acceso total. Los límites en blanco usan los valores de ese ordenador (20 turnos, 15 minutos, 50k tokens). Cancelar el hijo limpia su worktree.",
     "submit": "Delegar"
   },

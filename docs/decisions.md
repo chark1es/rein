@@ -10574,7 +10574,8 @@ itself; any other id reads as not found.
 **The folder, the way T3 Code picks one.** The project the caller named (`workspace`: a project's
 name, id or path there), else the one project there that is a checkout of the parent's repository
 (the `host/owner/repo` key projects already carry, ADR-134), else the project at the same place
-under home, else a new chat folder there. Only a registered project is ever used; a named folder
+under home, else a new chat folder there; `workspace: ":new"` asks for a new chat folder outright
+(no project name or path starts with `:`). Only a registered project is ever used; a named folder
 that is not one is refused with the list. Several checkouts of the repository are refused with the
 list too. Worktree isolation applies there and needs a project.
 
@@ -10606,7 +10607,9 @@ computer answers again (T3 Code's owed stop); the parent's view keeps the outcom
 
 **App.** The Delegate dialog lists the parent's computer and every other connected computer, each
 enabled only while it is online, switched on, on the account (as this one must be) and has the
-chosen harness, otherwise with the reason; choosing one offers an optional "Project on <computer>".
+chosen harness, otherwise with the reason; choosing one offers a picker of that computer's projects
+(the per-computer lists the all-machines sidebar keeps, ADR-134), with "Its checkout of this
+repository" first and "New folder there" last; a new folder turns worktree isolation off.
 Subagents tab rows (desktop and phone) name the computer and wear its account face; an unfinished
 child out of reach reads "Can't reach <computer>". Open thread opens the child on its computer
 (brought to the front, ADR-115).
@@ -10621,7 +10624,6 @@ child out of reach reads "Can't reach <computer>". Open thread opens the child o
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
 - Not yet: following a remote child's own nested subagents from the parent's panel (they appear on
-  the child's computer), a picker of the other computer's projects in the dialog (it takes a name),
-  and handing a finished remote child a follow-up message.
+  the child's computer), and handing a finished remote child a follow-up message.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
   two-daemon tests over direct sockets.

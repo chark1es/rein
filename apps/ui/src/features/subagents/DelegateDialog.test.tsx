@@ -14,8 +14,13 @@ const mock = vi.hoisted(() => {
     delegateOpen: true,
     spawning: false,
   };
-  return { state, subagents, closeDelegate: vi.fn(), spawnSubagent: vi.fn() };
+  const projects: { byMachine: Record<string, unknown> } = { byMachine: {} };
+  return { state, subagents, projects, closeDelegate: vi.fn(), spawnSubagent: vi.fn() };
 });
+
+vi.mock("@/features/projects/store", () => ({
+  useProjects: (selector: (state: unknown) => unknown) => selector(mock.projects),
+}));
 
 vi.mock("@/lib/store/appStore", () => ({
   onClientChange: () => () => undefined,
@@ -65,6 +70,7 @@ describe("DelegateDialog draft", () => {
       host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["claude_code"] },
     };
     mock.spawnSubagent.mockReset();
+    mock.projects.byMachine = {};
     mock.subagents.delegateOpen = true;
     mock.subagents.spawning = false;
   });
@@ -122,6 +128,20 @@ describe("DelegateDialog draft", () => {
         },
       },
     });
+    // The all-machines sidebar's project list for Studio (ADR-134).
+    mock.projects.byMachine = {
+      "machine:m_studio": {
+        loaded: true,
+        failed: false,
+        host: "host_studio",
+        home: null,
+        projects: [
+          { id: "prj_api", host: "host_studio", path: "/home/you/api", name: "api", git: true },
+          { id: "prj_web", host: "host_studio", path: "/home/you/web", name: "web", git: true },
+          { id: "prj_other", host: "host_other", path: "/srv/x", name: "elsewhere", git: false },
+        ],
+      },
+    };
     mock.spawnSubagent.mockResolvedValue(true);
     render(<DelegateDialog thread={thread()} />);
     fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Run the benchmarks" } });
@@ -130,15 +150,70 @@ describe("DelegateDialog draft", () => {
     const nas = await screen.findByRole("option", { name: /NAS/ });
     expect(nas.getAttribute("aria-disabled") ?? nas.getAttribute("data-disabled")).not.toBeNull();
     fireEvent.click(await screen.findByRole("option", { name: /Studio/ }));
-    fireEvent.change(await screen.findByLabelText("Project on Studio"), {
-      target: { value: "api" },
-    });
+    // A picker of Studio's projects on its host, its checkout and a new folder.
+    const folder = await screen.findByRole("combobox", { name: /Project on Studio/ });
+    fireEvent.pointerDown(folder, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    expect(
+      await screen.findByRole("option", { name: /Its checkout of this repository/ }),
+    ).toBeTruthy();
+    expect(screen.getByRole("option", { name: /New folder there/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /elsewhere/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /^api/ }));
     fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
     await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
     expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
       host: "host_studio",
-      workspace: "api",
+      workspace: "prj_api",
       harness: "claude_code",
+    });
+  });
+
+  it("asks another computer for a new folder, and runs it shared", async () => {
+    Object.assign(mock.state, {
+      focus: "local",
+      daemonMachineId: "m_atlas",
+      machines: { "machine:m_studio": { name: "Studio" } },
+      elsewhere: {
+        "machine:m_studio": {
+          localHostId: "host_studio",
+          daemonMachineId: "m_studio",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_studio: {
+              host_id: "host_studio",
+              name: "studio",
+              online: true,
+              harnesses: ["claude_code"],
+            },
+          },
+        },
+      },
+    });
+    mock.projects.byMachine = {
+      "machine:m_studio": {
+        loaded: true,
+        failed: false,
+        host: "host_studio",
+        home: null,
+        projects: [],
+      },
+    };
+    mock.spawnSubagent.mockResolvedValue(true);
+    render(<DelegateDialog thread={thread()} />);
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Scratch work" } });
+    const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+    fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: /Studio/ }));
+    const folder = await screen.findByRole("combobox", { name: /Project on Studio/ });
+    fireEvent.pointerDown(folder, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: /New folder there/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+    await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+    expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+      host: "host_studio",
+      workspace: ":new",
+      isolation: "shared",
     });
   });
 

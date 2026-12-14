@@ -8,6 +8,7 @@ import {
   computerOptions,
   type DelegateInput,
   delegateComputers,
+  folderOptions,
   subagentComputer,
   unreachableLabel,
 } from "./remoteSubagents";
@@ -134,5 +135,24 @@ describe("a subagent on another computer", () => {
     expect(unreachableLabel({ ...remote, state: "completed" })).toBeNull();
     expect(unreachableLabel({ ...remote, remote: { ...away, reachable: true } })).toBeNull();
     expect(unreachableLabel({ state: "running" } as SubagentView)).toBeNull();
+  });
+});
+
+describe("folderOptions", () => {
+  it("offers the checkout, that host's projects by name, and a new folder", () => {
+    const project = (id: string, host: string, name: string, path: string) =>
+      ({ id, host, name, path, git: true, created_at: "", repo: null }) as never;
+    const options = folderOptions(
+      [
+        project("prj_web", "host_studio", "web", "/home/you/web"),
+        project("prj_api", "host_studio", "api", "/home/you/api"),
+        project("prj_nas", "host_nas", "nas", "/srv/nas"),
+      ],
+      "host_studio",
+    );
+    expect(options.map((option) => option.value)).toEqual(["auto", "prj_api", "prj_web", ":new"]);
+    expect(options[1]).toMatchObject({ label: "api", hint: "~/api" });
+    expect(options[0]?.label).toBe("Its checkout of this repository");
+    expect(options[3]?.label).toBe("New folder there");
   });
 });

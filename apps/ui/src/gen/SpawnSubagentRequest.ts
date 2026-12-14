@@ -30,9 +30,10 @@ harness: HarnessKind | null,
 host: HostId | null, 
 /**
  * On another computer, the folder the child runs in there: a project's
- * path or name on that computer. Without it the child runs in that
- * computer's checkout of the parent's repository, else in a new folder
- * there. Refused for a child on the parent's own computer.
+ * path, name or id on that computer, or [`NEW_FOLDER_WORKSPACE`] for a
+ * new folder there. Without it the child runs in that computer's
+ * checkout of the parent's repository, else in a new folder there.
+ * Refused for a child on the parent's own computer.
  */
 workspace?: string, 
 /**

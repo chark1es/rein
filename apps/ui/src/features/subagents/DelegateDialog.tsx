@@ -20,12 +20,19 @@ import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessSt
 import { modelSuggestions } from "@/features/models/ModelField";
 import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
 import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
+import { useProjects } from "@/features/projects/store";
 import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
 import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
 
-import { computerOptions, delegateComputers } from "./remoteSubagents";
+import {
+  computerOptions,
+  delegateComputers,
+  FOLDER_AUTO,
+  folderOptions,
+  NEW_FOLDER_WORKSPACE,
+} from "./remoteSubagents";
 import { closeDelegate, spawnSubagent, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
@@ -79,7 +86,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const machines = useApp((state) => state.machines);
   const daemonMachineId = useApp((state) => state.daemonMachineId);
   const [task, setTask] = useState("");
-  const [folder, setFolder] = useState("");
+  const [folder, setFolder] = useState<string>(FOLDER_AUTO);
   const [harness, setHarness] = useState<HarnessKind>(
     thread.harness === "acp" ? "claude_code" : thread.harness,
   );
@@ -104,6 +111,17 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   );
   const target = computers.find((computer) => computer.hostId === host);
   const remote = target !== undefined && !target.local;
+  // That computer's projects, as the all-machines sidebar already keeps them
+  // (ADR-134): one list per connected computer.
+  const targetProjects = useProjects((value) =>
+    target?.machine ? value.byMachine[target.machine] : undefined,
+  );
+  const folders = remote ? folderOptions(targetProjects?.projects ?? [], target.hostId) : [];
+  const newFolder = remote && folder === NEW_FOLDER_WORKSPACE;
+  // A worktree needs a project there; a new folder is not one.
+  useEffect(() => {
+    if (newFolder && isolation === "worktree") setIsolation("shared");
+  }, [newFolder, isolation]);
 
   /**
    * Stable facts about the parent, for the seed.
@@ -142,7 +160,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     seeded.current = seed;
     const nextHarness: HarnessKind = parentHarness === "acp" ? "claude_code" : parentHarness;
     setTask("");
-    setFolder("");
+    setFolder(FOLDER_AUTO);
     setHarness(nextHarness);
     setHost(parentHost);
     setIsolation("worktree");
@@ -160,7 +178,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       task,
       harness,
       host: host || null,
-      workspace: remote && folder.trim() ? folder.trim() : null,
+      workspace: remote && folder !== FOLDER_AUTO ? folder : null,
       // Untouched, the child gets no model and the daemon resolves it (the
       // parent's on its harness, else the harness's own configuration).
       model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
@@ -229,6 +247,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 options={computerOptions(computers, harness)}
                 onChange={(next) => {
                   setHost(next);
+                  setFolder(FOLDER_AUTO);
                   if (next === thread.host) {
                     const options = detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses);
                     const fallback = options[0];
@@ -292,7 +311,14 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={isolation}
                 block
                 options={[
-                  { value: "worktree", label: t("delegate.isolated") },
+                  newFolder
+                    ? {
+                        value: "worktree",
+                        label: t("delegate.isolated"),
+                        disabled: true,
+                        hint: t("delegate.worktreeNeedsProject"),
+                      }
+                    : { value: "worktree", label: t("delegate.isolated") },
                   { value: "shared", label: t("delegate.shared") },
                 ]}
                 onChange={setIsolation}
@@ -355,12 +381,20 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               <label htmlFor="delegate-folder" className="text-xs text-muted-foreground">
                 {t("delegate.folder", { computer: target.name })}
               </label>
-              <Input
-                id="delegate-folder"
-                placeholder={t("delegate.folderPlaceholder")}
-                value={folder}
-                onChange={(event) => setFolder(event.target.value)}
-              />
+              {target.machine !== null && !targetProjects?.loaded ? (
+                <LoadingState label={t("delegate.folderLoading", { computer: target.name })}>
+                  <Skeleton shape="block" className="w-full" height={30} />
+                </LoadingState>
+              ) : (
+                <ChipSelect
+                  id="delegate-folder"
+                  label={t("delegate.folder", { computer: target.name })}
+                  value={folder}
+                  block
+                  options={folders}
+                  onChange={setFolder}
+                />
+              )}
             </div>
           ) : null}
 
