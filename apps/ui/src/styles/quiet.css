@@ -4987,6 +4987,11 @@ dl.q-tool-io-in {
 .q-draft-comp .q-comp-in {
   padding: 16px 16px 8px;
 }
+/* Files sit inside the card's edge, over the text. */
+.q-draft-comp > .q-att-tray {
+  margin: 0;
+  padding: 12px 12px 0;
+}
 .q-draft-comp textarea {
   display: block;
   font-size: 14px;

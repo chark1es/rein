@@ -281,13 +281,41 @@
     content: "";
     flex-grow: 2;
   }
+  /* The dock fits the room it has: what does not fit gives way inside the
+     composer (the files scroll, then the box), so Start is always on screen. */
   .q-draft-ph-dock {
-    flex: none;
+    flex: 0 1 auto;
     min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+  .q-draft-ph-dock > * {
+    flex-shrink: 0;
+  }
+  .q-draft-ph-dock > .q-draft-comp {
+    flex-shrink: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .q-draft-ph-dock .q-draft-comp > .q-att-tray {
+    flex-shrink: 0;
+    max-height: 76px;
+    overflow-y: auto;
+  }
+  .q-draft-ph-dock .q-draft-comp .q-comp-in {
+    flex: 0 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .q-draft-ph-dock .q-draft-comp textarea {
+    flex: 0 1 auto;
+  }
+  .q-draft-ph-dock .q-draft-comp .q-comp-f {
+    flex: none;
   }
   /* No heading above it: the composer still waits at the bottom. */
   .q-draft-ph-dock.short {

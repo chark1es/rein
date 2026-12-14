@@ -96,9 +96,20 @@ describe("phone.css", () => {
 describe("the phone draft", () => {
   it("caps the box's growth so Start stays on a short screen", () => {
     const css = code(phone);
-    const at = css.indexOf(".q-draft-comp textarea {");
+    const at = css.indexOf("\n  .q-draft-comp textarea {");
     expect(at).toBeGreaterThan(-1);
     expect(css.slice(at, css.indexOf("}", at))).toMatch(/max-height: min\(208px, 28dvh\)/);
+  });
+
+  it("fits the dock to its room: the files scroll and the box gives way, never Start's row", () => {
+    const css = code(phone);
+    expect(rule(css, ".q-draft-ph-dock")).toMatch(/flex: 0 1 auto/);
+    expect(rule(css, ".q-draft-ph-dock > .q-draft-comp")).toMatch(/min-height: 0/);
+    const tray = rule(css, ".q-draft-ph-dock .q-draft-comp > .q-att-tray");
+    expect(tray).toMatch(/max-height: 76px/);
+    expect(tray).toMatch(/overflow-y: auto/);
+    expect(rule(css, ".q-draft-ph-dock .q-draft-comp textarea")).toMatch(/flex: 0 1 auto/);
+    expect(rule(css, ".q-draft-ph-dock .q-draft-comp .q-comp-f")).toMatch(/flex: none/);
   });
 
   it("keeps the composer at the bottom when the heading is left out", () => {
