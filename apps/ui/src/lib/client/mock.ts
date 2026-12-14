@@ -804,7 +804,9 @@ function buildThreads(scenario: string): Map<string, MockThread> {
       title: "Draft pairing screen copy",
       model: "mock-gemini-a",
       tab: "working",
-      state: "thinking",
+      // Waiting on its secret card, like a question (ADR-151).
+      state: "awaiting_approval",
+      needsAttention: true,
       workspace: "/home/you/code/rein",
       lastActivityMs: 6 * 60_000,
       usage: usage(12_400, 2_800, 31_000, 26_000),
@@ -3557,6 +3559,14 @@ class MockDaemon {
             thread_id: body.thread_id,
             request_id: body.request_id,
             status: body.answer.type === "save" ? "saved" : "declined",
+          }),
+        );
+        // The thread stops waiting on the person, as the daemon records.
+        this.later(60, () =>
+          this.emit(body.thread_id, {
+            type: "agent_state_changed",
+            thread_id: body.thread_id,
+            state: "thinking",
           }),
         );
         return;
