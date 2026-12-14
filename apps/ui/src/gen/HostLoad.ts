@@ -24,12 +24,12 @@ cpu: LoadLevel,
  */
 since: LoadEpisodes, 
 /**
- * Memory still available, rounded coarsely; absent when unreadable or
+ * Memory still available, rounded down coarsely; absent when unreadable or
  * while memory is not short.
  */
 memory_available_bytes?: number, 
 /**
- * Free space on the fullest volume rein uses, rounded coarsely; absent
+ * Free space on the fullest volume rein uses, rounded down coarsely; absent
  * when unreadable or while disk space is not short.
  */
 disk_free_bytes?: number, 
