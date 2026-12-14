@@ -62,7 +62,7 @@ export function planFor(client: ReinClient, view: LocalServersView): OpenPlan {
   return openPlan({
     view,
     sameComputer: client.sameComputer,
-    demo: client.getSnapshot().transport === "mock",
+    demo: client.isMock,
     hosted: isHostedWeb(),
     bridge: shellForwardBridge(),
   });

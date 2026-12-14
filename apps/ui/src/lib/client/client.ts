@@ -1271,6 +1271,11 @@ export class ReinClient {
     return this.options.transportLabel === "direct";
   }
 
+  /** Whether this client talks to the demo's mock daemon, not a real one. */
+  get isMock(): boolean {
+    return this.options.transportLabel === "mock";
+  }
+
   /** A preview tunnel this client opened closed (ADR-139). */
   onTunnelClosed(
     listener: (closed: { streamId: number; reason: TunnelCloseReason }) => void,

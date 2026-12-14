@@ -23,7 +23,9 @@ vi.mock("@/lib/store/appStore", async (original) => {
       get sameComputer() {
         return client.sameComputer;
       },
-      getSnapshot: () => ({ transport: client.transport }),
+      get isMock() {
+        return client.transport === "mock";
+      },
       localServers: false,
     }),
   };

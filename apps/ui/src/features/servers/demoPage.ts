@@ -8,7 +8,7 @@ export function demoServerPage(port: number): string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tidewater · Dashboard</title>
 <style>
-:root{color-scheme:light;font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d2433;background:#f6f7f9}
+:root{color-scheme:light;font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,Helvetica,sans-serif;color:#1d2433;background:#f6f7f9}
 body{margin:0}
 header{display:flex;align-items:center;gap:10px;padding:14px 20px;background:#fff;border-bottom:1px solid #e3e6ec}
 .logo{width:22px;height:22px;border-radius:6px;background:linear-gradient(135deg,#0e7c86,#2bb3a3)}
