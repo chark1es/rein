@@ -219,6 +219,14 @@ describe("custom themes", () => {
     expect(css).toContain("html:root.dark {");
     expect(css).toMatch(/html:root\.dark \{\n {2}color-scheme: dark;/);
     for (const token of THEME_TOKENS) expect(css).toContain(`--${token}: oklch(`);
+    // The new-thread composer's edge follows the theme's text on both halves.
+    const [light, dark] = css.split("html:root.dark {");
+    expect(light).toMatch(
+      /--composer-line: color-mix\(in oklab, oklch\([^)]+\) 10%, transparent\);/,
+    );
+    expect(light).toMatch(/--composer-shadow: 0 1px 2px color-mix\(/);
+    expect(dark).toMatch(/--composer-line: color-mix\(in oklab, oklch\([^)]+\) 7%, transparent\);/);
+    expect(dark).toContain("--composer-shadow: 0 0 0 transparent;");
   });
 
   it("starts from hex seeds, which the colour fields can show", () => {

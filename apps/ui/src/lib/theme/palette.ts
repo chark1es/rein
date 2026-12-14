@@ -468,9 +468,23 @@ export function paletteCss(id: PaletteId, custom: CustomTheme | null): string {
     if (!tokens) continue;
     const scheme = (parseColor(tokens.bg)?.l ?? 1) < 0.5 ? "dark" : "light";
     const lines = THEME_TOKENS.map((key) => `  --${key}: ${tokens[key]};`).join("\n");
-    blocks.push(`html:root.${mode} {\n  color-scheme: ${scheme};\n${lines}\n}`);
+    blocks.push(
+      `html:root.${mode} {\n  color-scheme: ${scheme};\n${lines}\n${composerEdge(tokens.fg, scheme)}\n}`,
+    );
   }
   return blocks.join("\n");
+}
+
+/**
+ * The new-thread composer's edge (tokens.css's `--composer-line` and
+ * `--composer-shadow`): Quiet's translucent ink, taken from the theme's own
+ * text and keyed to how dark its page is, so the edge follows the theme.
+ */
+function composerEdge(fg: string, scheme: "light" | "dark"): string {
+  if (scheme === "dark") {
+    return `  --composer-line: color-mix(in oklab, ${fg} 7%, transparent);\n  --composer-shadow: 0 0 0 transparent;`;
+  }
+  return `  --composer-line: color-mix(in oklab, ${fg} 10%, transparent);\n  --composer-shadow: 0 1px 2px color-mix(in oklab, ${fg} 5%, transparent);`;
 }
 
 /** The page colour per mode as hex, for the browser's `theme-color`. */
