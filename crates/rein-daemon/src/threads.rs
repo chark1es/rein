@@ -3774,7 +3774,7 @@ impl ThreadRecord {
                     })
                 }),
             continue_after_restart: !self.meta.restart.opt_out,
-            group: self.meta.group.clone(),
+            group: self.meta.group.clone().map(Box::new),
         }
     }
 

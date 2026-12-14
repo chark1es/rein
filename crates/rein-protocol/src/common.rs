@@ -1023,9 +1023,12 @@ pub struct ThreadSummary {
     /// whether or not the machine's Thread groups switch is on; a client
     /// lists the thread in its group only while it is on. An older daemon
     /// omits it.
+    ///
+    /// Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+    /// event) stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub group: Option<ThreadGroupRef>,
+    #[ts(optional, as = "Option<ThreadGroupRef>")]
+    pub group: Option<Box<ThreadGroupRef>>,
 }
 
 /// Longest thread group id, in bytes (ADR-145).

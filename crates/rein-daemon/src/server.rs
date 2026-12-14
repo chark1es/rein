@@ -2015,9 +2015,7 @@ impl Connection {
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
-                            thread_groups: Some(
-                                self.state.manager.thread_groups_enabled().await,
-                            ),
+                            thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                         })
                     }
                 }

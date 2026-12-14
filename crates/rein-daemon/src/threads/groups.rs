@@ -59,10 +59,7 @@ pub(crate) fn membership(
 /// the source's own group, or else a new one named after the source, which
 /// the source joins with its first fork. `None` for a source that cannot be
 /// in a group.
-pub(crate) fn fork_group(
-    source: &ThreadMeta,
-    now: DateTime<Utc>,
-) -> Option<(ThreadGroup, bool)> {
+pub(crate) fn fork_group(source: &ThreadMeta, now: DateTime<Utc>) -> Option<(ThreadGroup, bool)> {
     if !groupable(source) {
         return None;
     }
@@ -82,7 +79,9 @@ pub(crate) fn fork_group(
 impl ThreadManager {
     /// Every later change of this machine's Thread groups switch.
     pub fn subscribe_thread_groups(&self) -> tokio::sync::broadcast::Receiver<bool> {
-        self.inner.lifecycle_settings_store().subscribe_thread_groups()
+        self.inner
+            .lifecycle_settings_store()
+            .subscribe_thread_groups()
     }
 
     /// Whether this machine's Thread groups switch is on.
@@ -145,11 +144,14 @@ impl ThreadManager {
         self.require_thread_groups().await?;
         group.check().map_err(ManagerError::InvalidRequest)?;
         self.update_group_members(&group.id, |current| {
-            group.named_after(&current.group()).then(|| ThreadGroupRef {
-                name: group.name.clone(),
-                named_at: group.named_at,
-                ..current.clone()
-            }).map(Some)
+            group
+                .named_after(&current.group())
+                .then(|| ThreadGroupRef {
+                    name: group.name.clone(),
+                    named_at: group.named_at,
+                    ..current.clone()
+                })
+                .map(Some)
         })
         .await
     }
@@ -179,7 +181,11 @@ impl ThreadManager {
             if record.closed {
                 continue;
             }
-            let Some(current) = record.meta.group.as_ref().filter(|group| group.id == group_id)
+            let Some(current) = record
+                .meta
+                .group
+                .as_ref()
+                .filter(|group| group.id == group_id)
             else {
                 continue;
             };
@@ -213,7 +219,9 @@ impl ThreadManager {
         if !self.thread_groups_enabled().await {
             return Ok(None);
         }
-        self.set_thread_group(thread_id, Some(group)).await.map(Some)
+        self.set_thread_group(thread_id, Some(group))
+            .await
+            .map(Some)
     }
 
     /// A fork joins its source's group; a source with no group joins a new

@@ -352,6 +352,9 @@ continue_after_restart?: boolean,
  * whether or not the machine's Thread groups switch is on; a client
  * lists the thread in its group only while it is on. An older daemon
  * omits it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
  */
 group?: ThreadGroupRef, 
 /**

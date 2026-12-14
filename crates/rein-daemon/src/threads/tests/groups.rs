@@ -25,7 +25,12 @@ async fn groups_on(manager: &ThreadManager, on: bool) {
         .expect("save settings");
 }
 
-async fn finished(manager: &ThreadManager, host: &HostId, workspace: &std::path::Path, prompt: &str) -> CreatedThread {
+async fn finished(
+    manager: &ThreadManager,
+    host: &HostId,
+    workspace: &std::path::Path,
+    prompt: &str,
+) -> CreatedThread {
     let mut events = manager.subscribe();
     let created = manager
         .create_thread(new_thread(host.clone(), workspace, prompt))
@@ -48,7 +53,12 @@ async fn groups_are_refused_while_the_switch_is_off() {
         .expect_err("off refuses");
     assert!(matches!(error, ManagerError::Refused { .. }), "{error:?}");
     assert!(manager.ungroup_threads("g1").await.is_err());
-    assert!(manager.rename_thread_group(group("g1", "Beta", 1)).await.is_err());
+    assert!(
+        manager
+            .rename_thread_group(group("g1", "Beta", 1))
+            .await
+            .is_err()
+    );
     // A start in a group while it is off is an ordinary thread.
     assert!(
         manager
@@ -66,14 +76,15 @@ async fn a_group_is_stored_on_the_row_and_survives_a_restart() {
     let host = HostId::new("host_groups");
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let manager =
-        open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal)).await;
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+            .await;
     groups_on(&manager, true).await;
     let created = finished(&manager, &host, workspace.path(), "Ship the beta").await;
     let summary = manager
         .set_thread_group(&created.thread_id, Some(group("g1", "Beta", 0)))
         .await
         .expect("join");
-    let joined = summary.group.clone().expect("in the group");
+    let joined = *summary.group.clone().expect("in the group");
     assert_eq!((joined.id.as_str(), joined.name.as_str()), ("g1", "Beta"));
 
     // Joining again with an older name keeps the newer name and the place.
@@ -81,7 +92,7 @@ async fn a_group_is_stored_on_the_row_and_survives_a_restart() {
         .set_thread_group(&created.thread_id, Some(group("g1", "Old", -10)))
         .await
         .expect("rejoin");
-    assert_eq!(again.group, Some(joined.clone()));
+    assert_eq!(again.group.as_deref(), Some(&joined));
     manager.shutdown().await;
 
     let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
@@ -89,7 +100,7 @@ async fn a_group_is_stored_on_the_row_and_survives_a_restart() {
         .thread_summary(&created.thread_id)
         .await
         .expect("summary");
-    assert_eq!(summary.group, Some(joined));
+    assert_eq!(summary.group.as_deref(), Some(&joined));
     reopened.shutdown().await;
 }
 
@@ -115,27 +126,61 @@ async fn rename_moves_only_forward_and_ungroup_empties_the_group() {
 
     // A rename an offline computer sends late, older than the one stored, changes nothing.
     assert_eq!(
-        manager.rename_thread_group(group("g1", "Stale", 5)).await.expect("rename"),
+        manager
+            .rename_thread_group(group("g1", "Stale", 5))
+            .await
+            .expect("rename"),
         0
     );
     assert_eq!(
-        manager.rename_thread_group(group("g1", "Launch", 20)).await.expect("rename"),
+        manager
+            .rename_thread_group(group("g1", "Launch", 20))
+            .await
+            .expect("rename"),
         2
     );
     // Asking twice is harmless.
     assert_eq!(
-        manager.rename_thread_group(group("g1", "Launch", 20)).await.expect("rename"),
+        manager
+            .rename_thread_group(group("g1", "Launch", 20))
+            .await
+            .expect("rename"),
         0
     );
-    let summary = manager.thread_summary(&second.thread_id).await.expect("summary");
-    assert_eq!(summary.group.as_ref().map(|group| group.name.as_str()), Some("Launch"));
-    let other_summary = manager.thread_summary(&other.thread_id).await.expect("summary");
-    assert_eq!(other_summary.group.as_ref().map(|group| group.name.as_str()), Some("Other"));
+    let summary = manager
+        .thread_summary(&second.thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(
+        summary.group.as_ref().map(|group| group.name.as_str()),
+        Some("Launch")
+    );
+    let other_summary = manager
+        .thread_summary(&other.thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(
+        other_summary
+            .group
+            .as_ref()
+            .map(|group| group.name.as_str()),
+        Some("Other")
+    );
 
     assert_eq!(manager.ungroup_threads("g1").await.expect("ungroup"), 2);
-    let summary = manager.thread_summary(&first.thread_id).await.expect("summary");
+    let summary = manager
+        .thread_summary(&first.thread_id)
+        .await
+        .expect("summary");
     assert_eq!(summary.group, None);
-    assert!(manager.thread_summary(&other.thread_id).await.expect("summary").group.is_some());
+    assert!(
+        manager
+            .thread_summary(&other.thread_id)
+            .await
+            .expect("summary")
+            .group
+            .is_some()
+    );
     manager.shutdown().await;
 }
 
@@ -159,7 +204,11 @@ async fn a_fork_joins_its_sources_group_or_starts_one_with_it() {
         .fork_thread(&source.thread_id, &source.turn_id)
         .await
         .expect("fork");
-    let made = first_fork.summary.group.clone().expect("the fork joined a new group");
+    let made = first_fork
+        .summary
+        .group
+        .clone()
+        .expect("the fork joined a new group");
     let source_group = manager
         .thread_summary(&source.thread_id)
         .await
@@ -167,7 +216,11 @@ async fn a_fork_joins_its_sources_group_or_starts_one_with_it() {
         .group
         .expect("the source joined it too");
     assert_eq!(made.id, source_group.id);
-    let source_title = manager.thread_summary(&source.thread_id).await.expect("summary").title;
+    let source_title = manager
+        .thread_summary(&source.thread_id)
+        .await
+        .expect("summary")
+        .title;
     assert_eq!(made.name, source_title, "named after the source");
 
     // A second fork joins the same group.
@@ -175,7 +228,10 @@ async fn a_fork_joins_its_sources_group_or_starts_one_with_it() {
         .fork_thread(&source.thread_id, &source.turn_id)
         .await
         .expect("fork");
-    assert_eq!(second_fork.summary.group.map(|group| group.id), Some(made.id.clone()));
+    assert_eq!(
+        second_fork.summary.group.map(|group| group.id),
+        Some(made.id.clone())
+    );
 
     // A thread taken out of its group gets a new group with its next fork,
     // never the one it left.
@@ -220,5 +276,8 @@ fn joining_the_same_group_keeps_the_join_time_and_the_newer_name() {
     let older = membership(Some(&newer), group("g1", "Beta", 10), Utc::now());
     assert_eq!(older.name, "Launch");
     let moved = membership(Some(&newer), group("g2", "Other", 0), Utc::now());
-    assert!(moved.joined_at > joined, "moving to another group joins it now");
+    assert!(
+        moved.joined_at > joined,
+        "moving to another group joins it now"
+    );
 }

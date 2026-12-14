@@ -672,11 +672,17 @@ mod tests {
         };
         let saved = store.set(older).await.unwrap();
         assert_eq!(saved.thread_groups, Some(true));
-        assert!(changes.try_recv().is_err(), "nothing changed, nothing announced");
+        assert!(
+            changes.try_recv().is_err(),
+            "nothing changed, nothing announced"
+        );
         // A file from before the switch reads as off.
-        tokio::fs::write(&path, br#"{"auto_settle_after_days":7,"settle_on_merge":true,"keep_pull_requests":false}"#)
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &path,
+            br#"{"auto_settle_after_days":7,"settle_on_merge":true,"keep_pull_requests":false}"#,
+        )
+        .await
+        .unwrap();
         let reloaded = ThreadLifecycleSettingsStore::load(path.clone()).await;
         assert_eq!(reloaded.get().await.thread_groups, Some(false));
         // And the saved value reloads.
@@ -687,7 +693,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(ThreadLifecycleSettingsStore::load(path).await.thread_groups().await);
+        assert!(
+            ThreadLifecycleSettingsStore::load(path)
+                .await
+                .thread_groups()
+                .await
+        );
     }
 
     #[tokio::test]

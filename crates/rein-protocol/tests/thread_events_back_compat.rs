@@ -149,6 +149,9 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
         rein_protocol::ThreadLifecycleSettings {
             // Left out means "keep what is stored"; the daemon fills it in.
             snooze_presets: None,
+            // The same for the Thread groups switch (ADR-145): a save from a
+            // client that predates it never turns it off.
+            thread_groups: None,
             ..Default::default()
         }
     );
