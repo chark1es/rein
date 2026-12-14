@@ -31,8 +31,9 @@ use groups there.
   on the open thread.
 - **New thread in group** (the heading's menu or the palette) opens a draft in the project of the
   group's newest thread. A line above the box says which group it joins; the × starts it outside
-  the group. Moving the draft to another computer or project, or choosing **or start without a
-  project**, keeps the group (or your choice to leave it out). On a computer with Thread groups off, it starts outside the group and says so.
+  the group. Moving the draft to another computer or project, choosing **or start without a
+  project**, or adding a project with **Add project…** keeps the group (or your choice to leave
+  it out). On a computer with Thread groups off, it starts outside the group and says so.
 - **Forks join their source's group.** Forking a thread that has no group puts both in a new group
   named after it. Subagents and side chats never join a group, because they list under their
   thread.

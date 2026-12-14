@@ -10668,7 +10668,11 @@ on one thread. Agents get no group tools yet. The New thread in group draft shar
 draft text, with a line saying which group it joins and a button to start it outside the group.
 Moving the draft to another computer or project, or to a chat ("or start without a project"),
 keeps its group, and keeps the choice to start outside it; every such move goes through one
-helper (`moveDraftTo` / `moveDraftToChat`), and a source test keeps the screen's controls on it; on a computer with groups off (or an older daemon) it starts outside the group, says
+helper (`moveDraftTo` / `moveDraftToChat`), and a source test keeps the screen's controls on it.
+"Add project…" decides its move when it is chosen (`moveDraftAfterAdd`), and `closeAddProject`
+only runs it once the add is done, so the group survives the dialog; a draft the store copies
+(parked under a dialog, reopened) goes through `copyDraft`, which keeps the opt-out. On a
+computer with groups off (or an older daemon) it starts outside the group, says
 so, and joins again if it moves back. The phone can start a thread in a group.
 
 **Consequences.**
