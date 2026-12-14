@@ -2,6 +2,7 @@ import type {
   DeviceInfo,
   Event,
   HostId,
+  HostLoad,
   HostSummary,
   MachineAppearance,
   ProtoError,
@@ -81,6 +82,11 @@ export type ReadyInfo = {
    */
   continueAfterRestart?: boolean | null;
   /**
+   * This machine's Thread groups switch (ADR-145), from its `hello`. `null`
+   * (or absent) from an older daemon, whose threads cannot be in a group.
+   */
+  threadGroups?: boolean | null;
+  /**
    * Whether the machine is usually on (ADR-115), from its `hello`: `false`
    * for one that is often offline (a laptop that sleeps), `null` while the
    * daemon has not measured two days yet or is older than the field.
@@ -106,6 +112,12 @@ export type ReadyInfo = {
    * be updated from elsewhere.
    */
   selfUpdate: SelfUpdate | null;
+  /**
+   * The machine's load warnings (ADR-140): its `hello`'s, or a newer
+   * `host_load_changed` that came before this ready. `null` from an older
+   * daemon, which reports none and cannot force-stop an agent.
+   */
+  hostLoad?: HostLoad | null;
   deviceId: string;
   /**
    * The connect machine the daemon owns, when it is signed in.

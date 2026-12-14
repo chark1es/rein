@@ -15,8 +15,11 @@ import { type OrderAssignment, planReorder } from "@/lib/orderKey";
 /** The sections a thread can be dropped into. Working and Snoozed take no drops. */
 export type DropSection = "pinned" | "active" | "settled";
 
-/** What a drop into another section does, shown on the dragged row. */
-export type DropVerb = "pin" | "unpin" | "settle" | "unsettle" | "wake";
+/**
+ * What a drop into another section does, shown on the dragged row; `group`
+ * and `ungroup` join or leave a thread group (ADR-145).
+ */
+export type DropVerb = "pin" | "unpin" | "settle" | "unsettle" | "wake" | "group" | "ungroup";
 
 export type ListMarker =
   | "pinned-header"

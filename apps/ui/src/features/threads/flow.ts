@@ -11,10 +11,18 @@
  * with.
  */
 import { folderRows, projectGroupsFor } from "@/features/projects/store";
+import { closedGroups, groupsOnFor } from "@/features/threads/groups";
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
-import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
+import {
+  inboxForState,
+  inboxOrder,
+  isSettled,
+  isSnoozed,
+  routeThreadId,
+  visibleInboxOrder,
+} from "@/lib/inbox";
 import {
   getState,
   type NewThreadTarget,
@@ -27,6 +35,7 @@ import {
   toggleSettle,
 } from "@/lib/store/appStore";
 import { mergedRows } from "@/lib/store/machines";
+import { groupOf, mergeGroups, sectionUnits, shownUnitRows } from "@/lib/threadGroups";
 
 type State = ReturnType<typeof getState>;
 
@@ -35,9 +44,11 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
   const settings = getThreadSettings();
   // The list shows every connected computer's threads (ADR-115).
   const merged = mergedRows(state);
+  const inGroups = groupsOnFor(state);
   const parts = inboxForState({ ...state, ...merged }, now, {
     workingSection: settings.workingSection,
     groupByProject: settings.groupByProject,
+    inGroup: (thread) => groupOf(thread, inGroups) !== null,
   });
   // Only the thread on screen is revealed in a closed section or folder, as
   // the list renders it; the remembered selection alone reveals nothing.
@@ -50,11 +61,30 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
         revealId,
       )
     : undefined;
+  // Thread groups (ADR-145) reorder Pinned and Active, and a closed group
+  // shows only the thread on screen.
+  const groups = folders ? null : mergeGroups(inboxOrder(parts), inGroups);
+  const grouped =
+    groups && groups.size > 0
+      ? {
+          pinned: shownUnitRows(
+            sectionUnits(parts.pinned, "pinned", groups, inGroups),
+            closedGroups(),
+            revealId,
+          ),
+          active: shownUnitRows(
+            sectionUnits(parts.active, "active", groups, inGroups),
+            closedGroups(),
+            revealId,
+          ),
+        }
+      : undefined;
   return visibleInboxOrder(parts, {
     open: settings.openSections,
     selectedId: revealId,
     settledCount: getSettledTailCount(),
     folders,
+    grouped,
   });
 }
 

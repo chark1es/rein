@@ -287,6 +287,7 @@ impl Client {
                 start_from_origin: false,
                 chat: false,
                 start_id: None,
+                group: None,
             })
             .await
             .expect("create thread");

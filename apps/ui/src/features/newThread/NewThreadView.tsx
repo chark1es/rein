@@ -4,6 +4,7 @@ import {
   ChevronLeftIcon,
   FolderGit2Icon,
   FolderIcon,
+  Layers2Icon,
   MessageSquareDashedIcon,
   PaperclipIcon,
   PlusIcon,
@@ -64,6 +65,12 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
+import {
+  draftGroupOf,
+  dropDraftGroup,
+  groupsOnDraft,
+  moveDraftTo,
+} from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
@@ -110,14 +117,13 @@ import {
   closeNewThread,
   getState,
   newStartId,
-  openNewThread,
   pushToast,
   startIdsSupported,
   startRunning,
   startThread,
   useApp,
 } from "@/lib/store/appStore";
-import { focusedComputerName } from "@/lib/store/machines";
+import { focusedComputerName, LOCAL_MACHINE } from "@/lib/store/machines";
 import { defaultThreadHostId, localOnlyHostOptions } from "@/lib/thread-hosts";
 import {
   isDefaultModelChoice,
@@ -298,7 +304,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "thread"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "thread", "sidebar"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -348,6 +354,15 @@ export function NewThreadView() {
   );
 
   const preset = useApp((state) => state.ui.newThreadPreset);
+  // **New thread in group** (ADR-145): the person can still start it outside
+  // the group, and a move to another computer or project keeps that; a new
+  // draft asks again. On a computer that does not list groups, it starts
+  // outside the group and says so.
+  const [groupDropped, setGroupDropped] = useState<object | null>(null);
+  const groupsHere = useApp((state) => groupsOnDraft(preset?.machine, state));
+  const ownGroup = groupDropped === preset ? null : draftGroupOf(preset);
+  const draftGroup = ownGroup && groupsHere ? ownGroup : null;
+  const skippedGroup = ownGroup && !groupsHere ? ownGroup : null;
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -1068,6 +1083,8 @@ export function NewThreadView() {
       // The computer this draft is bound to (ADR-134): the start goes to its
       // client, and is refused if the draft moved since the press.
       ...(preset.machine ? { machine: preset.machine } : {}),
+      // **New thread in group** (ADR-145): it joins the group when it starts.
+      ...(draftGroup ? { group: draftGroup } : {}),
       // Only what the person picked is sent; an untouched form leaves the
       // model and level to the harness's own configuration (see
       // `modelToSend`), as does an agent that names no models.
@@ -1680,7 +1697,13 @@ export function NewThreadView() {
   // What T3 Code shows as banners: under the composer on a desktop, out of
   // the composer's way; over the controls on a phone.
   const notes =
-    !selectedHost || originError || (savedStart && !starting) || note || starting ? (
+    !selectedHost ||
+    originError ||
+    draftGroup ||
+    skippedGroup ||
+    (savedStart && !starting) ||
+    note ||
+    starting ? (
       <div className="q-draft-notes">
         {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
         {originError ? (
@@ -1701,6 +1724,38 @@ export function NewThreadView() {
               </Button>
             </div>
           </div>
+        ) : null}
+        {draftGroup ? (
+          <p className="q-nt-group">
+            <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
+            <span className="min-w-0 truncate">
+              {t("sidebar:groups.draft", { name: draftGroup.name })}
+            </span>
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("sidebar:groups.draftRemove")}
+              title={t("sidebar:groups.draftRemove")}
+              onClick={() => {
+                if (preset) dropDraftGroup(preset);
+                setGroupDropped(preset);
+              }}
+            >
+              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </p>
+        ) : skippedGroup ? (
+          // Two sentences: it wraps rather than cutting off the reason.
+          <p className="q-nt-group items-start">
+            <Layers2Icon
+              className="q-icon s14 q-tg-ic mt-px shrink-0"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            <span className="min-w-0">
+              {t("sidebar:groups.draftSkipped", { name: skippedGroup.name })}
+            </span>
+          </p>
         ) : null}
         {savedStart && !starting ? (
           <p role="status" className="m-0 px-2 text-xs text-fg-2">
@@ -1899,11 +1954,13 @@ export function NewThreadView() {
     mode: (chat ? "chat" : preset ? "project" : "choose") as DraftHeroMode,
     projectName: targetName,
   };
-  // A chat on this draft's host, as the chooser's "No project" would start.
+  // A chat on this draft's host, as the chooser's "No project" would start,
+  // in the draft's group (ADR-145).
   const startWithoutProject =
     !chat && boundHost
       ? () => {
-          focusPickerNext.current = openNewThread({ host: boundHost, chat: true }) !== false;
+          const machine = preset?.machine ?? getState().focus ?? LOCAL_MACHINE;
+          focusPickerNext.current = moveDraftTo({ machine, host: boundHost });
         }
       : undefined;
 

@@ -4,6 +4,7 @@ import type {
   DeviceInfo,
   Event,
   HarnessUpdateEvent,
+  HostLoad,
   HostUpdateEvent,
   MachineAppearance,
   ProtoErrorCode,
@@ -538,6 +539,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                           : T extends
                                 | "get_thread_lifecycle_settings"
                                 | "set_thread_lifecycle_settings"
+                                | "set_thread_groups_enabled"
                             ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                             : T extends "terminal_shells"
                               ? Extract<ResponseBody, { type: "terminal_shells" }>
@@ -839,6 +841,7 @@ export class ReinClient {
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
+  private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -846,6 +849,9 @@ export class ReinClient {
    * older hello then overrides. `undefined` while no push came.
    */
   private heldAvailable: { version: string | null } | undefined;
+  /** The machine's load warnings, newest first said (ADR-140). */
+  private hostLoadNow: HostLoad | null = null;
+  private readonly hostLoadListeners = new Set<(load: HostLoad) => void>();
   private holdingAvailable = false;
   private readonly appearanceListeners = new Set<(appearance: MachineAppearance) => void>();
   /** A colour push held for the ready, like `heldAvailable` (ADR-150). */
@@ -1164,6 +1170,24 @@ export class ReinClient {
   onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
     this.availableListeners.add(listener);
     return () => this.availableListeners.delete(listener);
+  }
+
+  /**
+   * This connection's machine's load warnings changed after its hello
+   * (ADR-140). An older daemon never sends it.
+   */
+  onHostLoad(listener: (load: HostLoad) => void): () => void {
+    this.hostLoadListeners.add(listener);
+    return () => this.hostLoadListeners.delete(listener);
+  }
+
+  /**
+   * This machine's Thread groups switch changed after its hello (ADR-145),
+   * from this device or another. An older daemon never sends it.
+   */
+  onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
+    this.threadGroupsListeners.add(listener);
+    return () => this.threadGroupsListeners.delete(listener);
   }
 
   /**
@@ -1548,6 +1572,7 @@ export class ReinClient {
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
       const reconnected = this.everReady;
@@ -1651,11 +1676,14 @@ export class ReinClient {
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
+        threadGroups: hello.thread_groups ?? null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
         serverVersion: hello.server_version,
         selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
+        // A push that came after the hello is newer than it.
+        hostLoad: this.hostLoadNow,
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1924,6 +1952,21 @@ export class ReinClient {
         return;
       }
       for (const listener of this.availableListeners) listener(frame.available_version);
+      return;
+    }
+
+    // The machine's load warnings changed (ADR-140); a reconnect's hello
+    // says them again, so nothing is replayed.
+    if (frame.kind === "host_load_changed") {
+      this.hostLoadNow = frame.load;
+      for (const listener of this.hostLoadListeners) listener(frame.load);
+      return;
+    }
+
+    // Thread groups was turned on or off on this machine (ADR-145); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "thread_groups_changed") {
+      for (const listener of this.threadGroupsListeners) listener(frame.enabled);
       return;
     }
 

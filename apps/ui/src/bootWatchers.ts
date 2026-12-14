@@ -4,6 +4,7 @@ import { startGlance } from "@/features/notifications/glance";
 import { startNotifications } from "@/features/notifications/runtime";
 import { startComputerSignIn } from "@/features/remote/computerSignIn";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
+import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
 
 /**
@@ -23,4 +24,6 @@ export function startBootWatchers(): void {
   // Signing in on the desktop also makes this computer reachable (ADR-096).
   startComputerSignIn();
   initializeSubagents();
+  // A computer that missed a group rename or ungroup catches up (ADR-145).
+  startThreadGroupSync();
 }

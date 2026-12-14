@@ -32,6 +32,7 @@ import type {
   HarnessModelCatalog,
   HarnessUpdateEvent,
   HarnessVersionInfo,
+  HostLoad,
   HostSummary,
   Item,
   LimitStatus,
@@ -1027,14 +1028,75 @@ function buildThreads(scenario: string): Map<string, MockThread> {
           .map((thread) => ({ ...thread, workspace_path: DEMO_PROJECT.path }))
       : seeds;
   for (const thread of shown) {
+    const group = scenario === GROUPS_SCENARIO ? MOCK_GROUPS[thread.thread_id] : undefined;
+    const pinned = scenario === GROUPS_SCENARIO && MOCK_GROUP_PINS.has(thread.thread_id);
+    const summary: ThreadSummary = group
+      ? {
+          ...thread,
+          group,
+          ...(pinned
+            ? {
+                pinned: true,
+                pinned_at: new Date(Date.now() - 3_600_000).toISOString(),
+                section: "pinned" as const,
+              }
+            : {}),
+        }
+      : thread;
     map.set(thread.thread_id, {
-      summary: withMockSuggestion(thread),
-      events: historyFor(thread),
+      summary: withMockSuggestion(summary),
+      events: historyFor(summary),
       wire: [],
     });
   }
   return map;
 }
+
+/**
+ * `?scenario=groups` (ADR-145): Thread groups is on, and a few threads are in
+ * groups, one of them spanning atlas and orion (`&computers=1` connects each
+ * as its own computer).
+ */
+const GROUPS_SCENARIO = "groups";
+const MOCK_GROUP_RELAY = {
+  id: "grp_mock_relay",
+  name: "Relay hardening",
+  named_at: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+};
+const MOCK_GROUP_PAIRING = {
+  id: "grp_mock_pairing",
+  name: "Pairing polish",
+  named_at: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+};
+function mockMember(group: typeof MOCK_GROUP_RELAY, joinedHoursAgo: number) {
+  return { ...group, joined_at: new Date(Date.now() - joinedHoursAgo * 3_600_000).toISOString() };
+}
+const MOCK_GROUP_TERMINAL = {
+  id: "grp_mock_terminal",
+  name: "Terminal fixes",
+  named_at: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+};
+const MOCK_GROUP_DOCS = {
+  id: "grp_mock_docs",
+  name: "Docs sweep",
+  named_at: new Date(Date.now() - 9 * 86_400_000).toISOString(),
+};
+const MOCK_GROUPS: Record<string, ReturnType<typeof mockMember>> = {
+  thr_b: mockMember(MOCK_GROUP_RELAY, 30),
+  thr_d: mockMember(MOCK_GROUP_RELAY, 26),
+  thr_a: mockMember(MOCK_GROUP_RELAY, 20),
+  thr_o: mockMember(MOCK_GROUP_RELAY, 12),
+  thr_f: mockMember(MOCK_GROUP_PAIRING, 9),
+  thr_j: mockMember(MOCK_GROUP_PAIRING, 8),
+  thr_q: mockMember(MOCK_GROUP_PAIRING, 4),
+  thr_h: mockMember(MOCK_GROUP_TERMINAL, 40),
+  thr_m: mockMember(MOCK_GROUP_TERMINAL, 38),
+  // Every thread settled: the group is listed nowhere until one is reopened.
+  thr_n: mockMember(MOCK_GROUP_DOCS, 200),
+  thr_p: mockMember(MOCK_GROUP_DOCS, 190),
+};
+/** The groups scenario pins these, so a group heading shows in Pinned. */
+const MOCK_GROUP_PINS = new Set(["thr_h"]);
 
 const DEMO_THREAD_IDS = new Set(["thr_a", "thr_h", "thr_j", "thr_l", "thr_p"]);
 
@@ -2370,6 +2432,8 @@ class MockDaemon {
   private nextTerminal = 0;
   private readonly failLists: boolean;
   private readonly failThread: boolean;
+  /** The `load` scenario's machine is short of memory and disk (ADR-140). */
+  private hostLoad: HostLoad | null = null;
   /** `origin-offline` in `?scenario=`: a worktree started from origin cannot reach the remote. */
   private readonly originOffline: boolean;
   /** Keep the skeleton screens up while still publishing cached hosts. */
@@ -2410,6 +2474,9 @@ class MockDaemon {
   ) {
     this.hosts = buildHosts(scenario);
     this.threads = buildThreads(scenario);
+    if (scenario === GROUPS_SCENARIO) {
+      this.lifecycleSettings = { ...this.lifecycleSettings, thread_groups: true };
+    }
     if (computer) {
       // One computer of the dev account: its own host and the WSL hosts
       // named after it, and only their threads.
@@ -2453,6 +2520,7 @@ class MockDaemon {
       });
     }
     this.holdLists = scenario === "loading";
+    if (scenario === "load") this.hostLoad = mockHostLoad();
     // A computer just signed in that nobody confirmed for MCP secrets yet
     // (ADR-136): its synced servers wait and it asks about nobody.
     if (scenario === "mcp-new-computer") {
@@ -2742,6 +2810,7 @@ class MockDaemon {
           memory: true,
           workflows: true,
           usage_model_merges: true,
+          thread_groups: this.lifecycleSettings.thread_groups === true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
           self_update: {
@@ -2751,10 +2820,39 @@ class MockDaemon {
             busy: false,
             not_applied_version: null,
           },
+          ...(this.hostLoad ? { host_load: this.hostLoad } : {}),
           machine_appearance: true,
           appearance: this.appearance,
         });
         return;
+      case "force_stop_agent": {
+        // A stop chosen for an agent that has since been replaced is refused.
+        const named = this.hostLoad?.agents.find((agent) => agent.thread_id === body.thread_id);
+        if (body.agent_id !== undefined && named && named.agent_id !== body.agent_id) {
+          this.err(
+            frame.id,
+            "conflict",
+            "That agent already ended; the thread's newer agent was left running.",
+            null,
+          );
+          return;
+        }
+        this.ok(frame.id, { type: "ack" });
+        // The stopped agent no longer counts once the machine reads again.
+        const load = this.hostLoad;
+        if (load) {
+          this.hostLoad = {
+            ...load,
+            agents: load.agents.filter((agent) => agent.thread_id !== body.thread_id),
+          };
+          const next = this.hostLoad;
+          setTimeout(
+            () => this.handlers.onMessage(wire({ kind: "host_load_changed", load: next })),
+            400,
+          );
+        }
+        return;
+      }
       case "set_machine_appearance": {
         this.appearance = body.appearance;
         this.ok(frame.id, { type: "machine_appearance", appearance: this.appearance });
@@ -2904,6 +3002,9 @@ class MockDaemon {
           queue_revision: 0,
           active_turn_id: turnId,
           steer: body.harness === "codex",
+          ...(body.group && this.lifecycleSettings.thread_groups === true
+            ? { group: { ...body.group, joined_at: new Date(now).toISOString() } }
+            : {}),
         };
         this.threads.set(id, { summary: thread, events: [], wire: [] });
         this.ok(frame.id, {
@@ -3045,12 +3146,16 @@ class MockDaemon {
       case "get_thread_lifecycle_settings":
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
         return;
-      case "set_thread_lifecycle_settings":
-        // As the daemon does, a save without snooze options keeps the stored ones.
+      case "set_thread_lifecycle_settings": {
+        // As the daemon does, a save without snooze options or the Thread
+        // groups switch keeps the stored ones, and a switch change is
+        // announced to every device (ADR-145).
+        const groupsBefore = this.lifecycleSettings.thread_groups === true;
         this.lifecycleSettings = {
           ...body.settings,
           snooze_presets:
             body.settings.snooze_presets ?? this.lifecycleSettings.snooze_presets ?? [],
+          thread_groups: body.settings.thread_groups ?? groupsBefore,
           // A save that leaves it out (an older client) keeps the stored value.
           suggest_next_prompt:
             body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
@@ -3065,7 +3170,103 @@ class MockDaemon {
             this.emit(threadId, { type: "thread_upserted", ...entry.summary });
           }
         }
+        if (this.lifecycleSettings.thread_groups !== groupsBefore) {
+          this.handlers.onMessage(
+            wire({
+              kind: "thread_groups_changed",
+              enabled: this.lifecycleSettings.thread_groups === true,
+            }),
+          );
+        }
         return;
+      }
+      case "set_thread_groups_enabled": {
+        // The Labs switch alone (ADR-145): every other setting stays.
+        const groupsBefore = this.lifecycleSettings.thread_groups === true;
+        this.lifecycleSettings = { ...this.lifecycleSettings, thread_groups: body.enabled };
+        this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
+        if (body.enabled !== groupsBefore) {
+          this.handlers.onMessage(wire({ kind: "thread_groups_changed", enabled: body.enabled }));
+        }
+        return;
+      }
+      case "set_thread_group": {
+        if (this.lifecycleSettings.thread_groups !== true) {
+          this.err(
+            frame.id,
+            "conflict",
+            "Thread groups is off on this computer.",
+            "Turn it on in Settings → Labs → Thread groups",
+          );
+          return;
+        }
+        const entry = this.threads.get(body.thread_id);
+        if (!entry) {
+          this.err(
+            frame.id,
+            "not_found",
+            "That thread is no longer open.",
+            "Reload the thread list.",
+          );
+          return;
+        }
+        const { group: current, ...rest } = entry.summary;
+        entry.summary = body.group
+          ? {
+              ...rest,
+              group: {
+                ...body.group,
+                joined_at:
+                  current?.id === body.group.id ? current.joined_at : new Date().toISOString(),
+              },
+            }
+          : rest;
+        this.ok(frame.id, { type: "ack" });
+        this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
+        return;
+      }
+      case "rename_thread_group":
+      case "ungroup_threads": {
+        if (this.lifecycleSettings.thread_groups !== true) {
+          this.err(
+            frame.id,
+            "conflict",
+            "Thread groups is off on this computer.",
+            "Turn it on in Settings → Labs → Thread groups",
+          );
+          return;
+        }
+        const groupId = body.type === "rename_thread_group" ? body.group.id : body.group_id;
+        let threads = 0;
+        for (const [id, entry] of this.threads) {
+          const current = entry.summary.group;
+          if (current?.id !== groupId) continue;
+          if (body.type === "rename_thread_group") {
+            const newer =
+              Date.parse(body.group.named_at) > Date.parse(current.named_at) ||
+              (body.group.named_at === current.named_at && body.group.name > current.name);
+            if (!newer) continue;
+            entry.summary = {
+              ...entry.summary,
+              group: { ...current, name: body.group.name, named_at: body.group.named_at },
+            };
+          } else {
+            // A late ungroup leaves threads that joined after its cutoff.
+            if (
+              body.joined_before &&
+              Date.parse(current.joined_at) > Date.parse(body.joined_before)
+            ) {
+              continue;
+            }
+            const { group: _left, ...rest } = entry.summary;
+            entry.summary = rest;
+          }
+          threads += 1;
+          this.emit(id, { type: "thread_upserted", ...entry.summary });
+        }
+        this.ok(frame.id, { type: "thread_group_changed", threads });
+        return;
+      }
       case "set_thread_auto_settle":
       case "reorder_pinned_thread":
       case "reorder_active_thread": {
@@ -3391,6 +3592,25 @@ class MockDaemon {
           last_activity: iso(),
         };
         this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
+        return;
+      }
+      case "pin_group_member": {
+        // ADR-145: a queued group pin, only while the thread is still in the group.
+        const entry = this.threads.get(body.thread_id);
+        if (
+          !entry ||
+          entry.summary.group?.id !== body.group_id ||
+          entry.summary.pinned === body.pinned
+        ) {
+          this.ok(frame.id, { type: "ack" });
+          return;
+        }
+        this.handle({
+          ...frame,
+          body: body.pinned
+            ? { type: "pin_thread", thread_id: body.thread_id }
+            : { type: "unpin_thread", thread_id: body.thread_id },
+        });
         return;
       }
       case "settle_thread":
@@ -7499,4 +7719,27 @@ function mockComputerProjects(host: string): Project[] {
     ];
   }
   return [];
+}
+
+/** A machine short of memory and disk, with two heavy agents (ADR-140). */
+function mockHostLoad(): HostLoad {
+  const since = new Date(Date.now() - 12 * 60_000).toISOString();
+  return {
+    memory: "severe",
+    disk: "elevated",
+    cpu: "none",
+    since: { memory: since, disk: since },
+    memory_available_bytes: 640 * 1024 ** 2,
+    disk_free_bytes: 7 * 1024 ** 3,
+    agents: [
+      {
+        thread_id: "thr_a",
+        harness: "claude_code",
+        agent_id: "demo.1",
+        memory_bytes: 4.5 * 1024 ** 3,
+      },
+      { thread_id: "thr_d", harness: "codex", agent_id: "demo.1", memory_bytes: 1.25 * 1024 ** 3 },
+    ],
+    agents_by: "memory",
+  };
 }

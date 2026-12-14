@@ -134,7 +134,13 @@
       "regenerateTitle": "タイトルを再生成",
       "sideChat": "サイドで質問する…",
       "moveToProject": "プロジェクトへ移動…",
-      "turnIntoProject": "チャットをプロジェクトにする"
+      "turnIntoProject": "チャットをプロジェクトにする",
+      "addToGroup": "グループに追加…",
+      "moveToGroup": "別のグループへ移動…",
+      "removeFromGroup": "グループから外す",
+      "renameGroup": "グループ名を変更…",
+      "ungroup": "グループを解除",
+      "newThreadInGroup": "グループに新しいスレッド"
     },
     "footer": {
       "move": "選択",

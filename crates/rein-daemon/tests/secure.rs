@@ -549,6 +549,7 @@ async fn create_thread_over_secure() -> ThreadSummary {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread over secure transport");
@@ -788,6 +789,7 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread")
@@ -1003,6 +1005,7 @@ async fn legacy_rows_replay_whole_and_in_order_over_the_paired_transport() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread")
@@ -1530,6 +1533,7 @@ fn create_thread_in(host: rein_protocol::HostId, workspace: &str) -> ClientReque
         start_from_origin: false,
         chat: false,
         start_id: None,
+        group: None,
     }
 }
 
