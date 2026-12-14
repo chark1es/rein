@@ -305,7 +305,9 @@
   "unpinConfirm": {
     "title": "Unpin “{{title}}”?",
     "titleUntitled": "Unpin this thread?",
-    "body": "It moves out of Pinned. You can undo it for a few seconds."
+    "body": "It moves out of Pinned. You can undo it for a few seconds.",
+    "titleMany_one": "Unpin {{count, number}} thread?",
+    "titleMany_other": "Unpin {{count, number}} threads?"
   },
   "customSnooze": {
     "title": "Custom snooze",
@@ -495,5 +497,17 @@
     "remote": "Remote",
     "stopped": "Stopped",
     "waiting": "Waiting for secrets"
+  },
+  "select": {
+    "select": "Select",
+    "count_one": "{{count, number}} selected",
+    "count_other": "{{count, number}} selected",
+    "menuLabel_one": "{{count, number}} thread selected",
+    "menuLabel_other": "{{count, number}} threads selected",
+    "withCount": "{{action}} ({{count, number}})",
+    "clear": "Clear selection",
+    "hint": "Tap threads to select them",
+    "bar": "Selected threads",
+    "nothing": "Nothing to do for these threads"
   }
 }

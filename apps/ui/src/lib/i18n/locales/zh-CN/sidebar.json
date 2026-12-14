@@ -295,7 +295,8 @@
   "unpinConfirm": {
     "title": "取消置顶“{{title}}”？",
     "titleUntitled": "取消置顶这个对话？",
-    "body": "它会移出“已置顶”。几秒内可以撤消。"
+    "body": "它会移出“已置顶”。几秒内可以撤消。",
+    "titleMany_other": "取消置顶 {{count, number}} 个对话？"
   },
   "customSnooze": {
     "title": "自定义稍后提醒",
@@ -481,5 +482,15 @@
     "remote": "远程",
     "stopped": "已停止",
     "waiting": "等待密钥"
+  },
+  "select": {
+    "select": "选择",
+    "count_other": "已选 {{count, number}} 个",
+    "menuLabel_other": "已选择 {{count, number}} 个对话",
+    "withCount": "{{action}}（{{count, number}}）",
+    "clear": "取消选择",
+    "hint": "轻点对话来选择",
+    "bar": "已选对话",
+    "nothing": "这些对话没有可做的操作"
   }
 }
