@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CUSTOM_CSS_RULES } from "./customCss";
+
 /**
  * The startup path (ADR-150): the colour maths (palette.ts) is not in the
  * startup bundle, so a fresh app paints the saved theme from the boot copy
@@ -34,7 +36,7 @@ function saveBoot(key: string, css = BOOT_CSS) {
       css,
       color: { light: "#e3e3e3", dark: "#111111" },
       customCss: "",
-      cssRules: 2,
+      cssRules: CUSTOM_CSS_RULES,
     }),
   );
 }

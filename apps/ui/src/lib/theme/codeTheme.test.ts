@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
-
-import { contrast, parseColor } from "./color";
 import { highlightCode } from "./codeTheme";
+import { contrast, parseColor } from "./color";
 import { BUILT_IN_THEMES, type Mode, paletteTokens, TEXT_FLOOR, type Tokens } from "./palette";
-import { type CustomTheme, paletteCodeTheme, type PaletteId } from "./themeIds";
+import { type CustomTheme, type PaletteId, paletteCodeTheme } from "./themeIds";
 
 // Every kind of token Shiki colours in a short TypeScript file.
 const CODE = [
   "// a comment",
   'import { readFile } from "node:fs/promises";',
   "export async function load(path: string, size = 42): Promise<string> {",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: a template literal in the sample code
   "  const text = `${path}:${size}`;",
-  "  return (await readFile(text, \"utf8\")).trim() ?? null;",
+  '  return (await readFile(text, "utf8")).trim() ?? null;',
   "}",
   "class Cache extends Map<string, number> { #hits = true; }",
 ].join("\n");

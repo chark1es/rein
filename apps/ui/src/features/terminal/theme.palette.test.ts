@@ -62,7 +62,11 @@ describe("the terminal follows the theme (ADR-150)", () => {
       const surface = parseColor(theme.background ?? "");
       expect(surface, mode).toBeTruthy();
       if (!surface) continue;
-      expect(theme.background).toBe(hex(paletteTokens("custom", mode, { name: "", light: seeds, dark: seeds })?.["bg-sunk"] ?? ""));
+      expect(theme.background).toBe(
+        hex(
+          paletteTokens("custom", mode, { name: "", light: seeds, dark: seeds })?.["bg-sunk"] ?? "",
+        ),
+      );
       for (const slot of [
         "black",
         "red",

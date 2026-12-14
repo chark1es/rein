@@ -13,7 +13,7 @@ export const CUSTOM_CSS_MAX = 32_000;
  * rules is not painted at boot; the app checks it again first. Bump it
  * whenever the rules change, and the number theme-boot.js reads with it.
  */
-export const CUSTOM_CSS_RULES = 2;
+export const CUSTOM_CSS_RULES = 3;
 
 export type CustomCssProblem = "tooLong" | "import" | "url" | "imageSet";
 
@@ -60,10 +60,18 @@ export function withoutComments(css: string): string {
   return out;
 }
 
+/**
+ * CSS's own whitespace (CSS Syntax §4.2): space, tab and the newlines. A
+ * no-break space or any other Unicode space is part of a URL, not padding
+ * around it, so it is never trimmed (JavaScript's `\s` and `trim()` would).
+ */
+const CSS_SPACE = "[ \\t\\n\\r\\f]";
+const LEADING_SPACE = new RegExp(`^${CSS_SPACE}+`);
+
 /** CSS with its escapes decoded, so `\75rl(` reads as `url(`. */
 function unescapeCss(css: string): string {
   return css
-    .replace(/\\([0-9a-f]{1,6})\s?/gi, (_, hex: string) => {
+    .replace(new RegExp(`\\\\([0-9a-f]{1,6})${CSS_SPACE}?`, "gi"), (_, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     })
@@ -74,8 +82,10 @@ function problemIn(css: string): CustomCssProblem | null {
   const text = unescapeCss(css).toLowerCase();
   if (text.includes("@import")) return "import";
   if (/image-set\s*\(|(^|[^a-z-])src\s*\(/.test(text)) return "imageSet";
-  for (const match of text.matchAll(/url\s*\(\s*(['"]?)\s*([^)'"]*)/g)) {
-    const target = (match[2] ?? "").trim();
+  const urls = new RegExp(`url\\s*\\(${CSS_SPACE}*(['"]?)([^)'"]*)`, "g");
+  for (const match of text.matchAll(urls)) {
+    // Only CSS whitespace is padding; the URL parser drops it too.
+    const target = (match[2] ?? "").replace(LEADING_SPACE, "");
     if (!target.startsWith("data:") && !target.startsWith("#")) return "url";
   }
   return null;

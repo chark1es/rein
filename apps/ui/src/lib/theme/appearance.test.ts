@@ -168,6 +168,14 @@ describe("custom CSS", () => {
     // A comment cannot split url( from its address.
     expect(customCssProblem("a{background:url(/**/https://evil.example)}")).toBe("url");
     expect(customCssProblem("a{}".repeat(CUSTOM_CSS_MAX))).toBe("tooLong");
+    // A no-break space is part of the address, not padding: this loads
+    // "%C2%A0#shape" from this origin rather than naming a fragment
+    // (council r2). CSS's own whitespace is still padding.
+    expect(customCssProblem('a { mask: url("\u00a0#shape"); }')).toBe("url");
+    expect(customCssProblem("a { mask: url(\u00a0#shape); }")).toBe("url");
+    expect(customCssProblem("a { mask: url('\u2003data:x'); }")).toBe("url");
+    expect(customCssProblem('a { mask: url( \t"#shape"); }')).toBeNull();
+    expect(customCssProblem('a { mask: url("\t #shape"); }')).toBeNull();
   });
 
   it("puts accepted CSS last in the body and keeps it for the next boot", () => {

@@ -56,7 +56,7 @@
     // older rules waits for the app to check it again.
     if (
       record &&
-      record.cssRules === 2 &&
+      record.cssRules === 3 &&
       typeof record.customCss === "string" &&
       record.customCss
     ) {
