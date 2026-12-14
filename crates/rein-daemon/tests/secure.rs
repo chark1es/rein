@@ -1965,6 +1965,7 @@ async fn a_direct_pairing_grants_exactly_the_requested_scopes() {
             endpoints: vec!["127.0.0.1:1".into()],
             label: None,
             scopes: vec![PairScope::View, PairScope::Files],
+            loopback_only: false,
         },
     )
     .unwrap();
@@ -2063,6 +2064,7 @@ fn write_pairing(
             endpoints: vec!["127.0.0.1:1".into()],
             label: Some("direct pairing test".into()),
             scopes,
+            loopback_only: false,
         },
     )
     .unwrap();
@@ -3330,5 +3332,110 @@ async fn a_lapsed_account_link_ends_its_session_and_a_lan_pairing_stays() {
         .expect("the LAN pairing still serves the same session");
     on_account.close().await;
     on_lan.close().await;
+    daemon.stop().await;
+}
+
+/// Writes an SSH pairing (ADR-142): a direct pairing file that pairs over
+/// loopback only, as `reind pair --ssh` writes it.
+fn write_ssh_pairing(dir: &std::path::Path, psk: [u8; TOKEN_LEN]) {
+    rein_daemon::remote::pairing::write_direct_pairing(
+        dir,
+        &rein_daemon::remote::DirectPairingFile {
+            psk: hex::encode(psk),
+            expires_at: chrono::Utc::now().timestamp() + 120,
+            endpoints: vec!["127.0.0.1:1".into()],
+            label: Some("ssh pairing test".into()),
+            scopes: PairScope::ALL.to_vec(),
+            loopback_only: true,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ssh_pairing_is_armed_for_loopback_only_and_pairs_through_the_forward() {
+    let service = Arc::new(secure(SecureOptions::new(device_identity())));
+    let daemon = boot_with(Arc::clone(&service), Arc::new(DeviceRegistry::in_memory())).await;
+    let psk = [0x61u8; TOKEN_LEN];
+    write_ssh_pairing(daemon.dir.as_ref().unwrap().path(), psk);
+    wait_for_secret(&service, psk).await;
+    // A LAN or tailnet peer is refused this secret (the transport's
+    // `a_loopback_only_secret_pairs_only_over_loopback`); the SSH forward
+    // ends on loopback, where it pairs.
+    assert!(service.psk_is_loopback_only());
+    let desktop = device_identity();
+    let key = desktop.public().noise_public;
+    let mut client = SecureClient::connect(&daemon, desktop, Some(psk)).await;
+    client.hello().await;
+    assert!(service.is_allowed(&key));
+    assert_eq!(
+        daemon.devices.authorization(&key).expect("recorded").scopes,
+        PairScope::ALL.to_vec()
+    );
+    client.close().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_device_that_revokes_itself_hears_the_answer_and_only_a_new_key_pairs_again() {
+    // Remove on a computer added over SSH (ADR-142): the desktop revokes its
+    // own key for that computer over the session that key holds. The answer
+    // arrives before the session ends, another device's pairing stays, the
+    // revoked key never pairs again, and a fresh key does.
+    let removed = device_identity();
+    let removed_key = removed.public().noise_public;
+    let other = device_identity();
+    let other_key = other.public().noise_public;
+    let service = Arc::new(secure(
+        SecureOptions::new(device_identity())
+            .with_policy(PairingPolicy::new([removed_key, other_key])),
+    ));
+    let daemon = boot(Arc::clone(&service)).await;
+
+    let mut client = SecureClient::connect_in(&daemon, removed.clone(), None, 0x51).await;
+    client.hello().await;
+    let answer = client
+        .request(ClientRequest::RevokeDirectDevice {
+            key: hex::encode(removed_key),
+        })
+        .await
+        .expect("the revoke is answered before the session ends");
+    let ResponseBody::DirectDevices { devices } = answer else {
+        panic!("unexpected answer: {answer:?}");
+    };
+    assert_eq!(
+        devices
+            .iter()
+            .map(|device| device.key.clone())
+            .collect::<Vec<_>>(),
+        vec![hex::encode(other_key)]
+    );
+    // Then its sessions end and the key is off the transport.
+    let closed = tokio::time::timeout(SECURE_WAIT, async {
+        loop {
+            match client.client.recv().await {
+                Some(ClientEvent::Closed { .. }) | None => return,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the revoked session must end");
+    assert!(!service.is_allowed(&removed_key));
+
+    // The other pairing is intact.
+    let mut kept = SecureClient::connect_in(&daemon, other, None, 0x52).await;
+    kept.hello().await;
+    kept.close().await;
+
+    // Adding the computer again with the revoked key fails, a new key pairs.
+    let psk = [0x62u8; TOKEN_LEN];
+    write_ssh_pairing(daemon.dir.as_ref().unwrap().path(), psk);
+    wait_for_secret(&service, psk).await;
+    expect_rejected(&daemon, removed, psk).await;
+    let fresh = device_identity();
+    let fresh_key = fresh.public().noise_public;
+    assert_eq!(dial_outcome(&daemon, fresh, psk).await, Ok(()));
+    assert!(service.is_allowed(&fresh_key));
     daemon.stop().await;
 }

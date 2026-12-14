@@ -337,12 +337,26 @@ impl Drop for LivePath {
 type PairingHook = Arc<dyn Fn([u8; KEY_LEN]) -> Result<(), String> + Send + Sync>;
 type PskConsumedHook = Arc<dyn Fn([u8; TOKEN_LEN]) -> Result<(), String> + Send + Sync>;
 
+/// Where a link reached the daemon from, as the listener that took it saw
+/// its peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkOrigin {
+    /// A loopback peer: this machine, or an SSH forward ending on it.
+    Loopback,
+    /// Anything else: a LAN or tailnet peer, or the relay.
+    Remote,
+}
+
 /// The daemon's secure transport service.
 pub struct SecureService {
     options: SecureOptions,
     policy: RwLock<PairingPolicy>,
     /// Current one-time pairing secret, consumed by the first successful pair.
     psk: RwLock<Option<[u8; TOKEN_LEN]>>,
+    /// Whether the current secret pairs only over a loopback link: an SSH
+    /// pairing (ADR-142) is meant for the forward that ends on this machine,
+    /// never for a LAN listener that happens to be on.
+    psk_loopback_only: std::sync::atomic::AtomicBool,
     /// Optional file the allowlist is mirrored to, so pairings survive restart.
     allowlist_path: RwLock<Option<std::path::PathBuf>>,
     pairing_hook: RwLock<Option<PairingHook>>,
@@ -363,6 +377,7 @@ impl SecureService {
             options,
             policy,
             psk,
+            psk_loopback_only: std::sync::atomic::AtomicBool::new(false),
             allowlist_path: RwLock::new(None),
             pairing_hook: RwLock::new(None),
             psk_consumed_hook: RwLock::new(None),
@@ -454,6 +469,25 @@ impl SecureService {
     /// [`Self::consume_psk`] close the window again, so a stale secret cannot
     /// keep admitting devices after it is gone.
     pub fn set_psk(&self, psk: [u8; TOKEN_LEN]) {
+        self.arm_psk(psk, false);
+    }
+
+    /// Installs a one-time pairing secret that pairs only a device whose link
+    /// reached this machine over loopback ([`LinkOrigin::Loopback`]). Over any
+    /// other link a device presenting it is refused as not paired, and the
+    /// secret stays armed for the loopback one.
+    pub fn set_loopback_psk(&self, psk: [u8; TOKEN_LEN]) {
+        self.arm_psk(psk, true);
+    }
+
+    /// Whether the armed secret pairs over loopback links only.
+    pub fn psk_is_loopback_only(&self) -> bool {
+        self.psk_loopback_only.load(Ordering::SeqCst)
+    }
+
+    fn arm_psk(&self, psk: [u8; TOKEN_LEN], loopback_only: bool) {
+        self.psk_loopback_only
+            .store(loopback_only, Ordering::SeqCst);
         *self
             .psk
             .write()
@@ -467,6 +501,7 @@ impl SecureService {
     /// Removes the current pairing secret (rotation or expiry) and closes PSK
     /// pairing.
     pub fn clear_psk(&self) {
+        self.psk_loopback_only.store(false, Ordering::SeqCst);
         *self
             .psk
             .write()
@@ -672,8 +707,22 @@ impl SecureService {
         self: &Arc<Self>,
         link: Box<dyn Link>,
     ) -> Result<AcceptOutcome, SecureError> {
-        match tokio::time::timeout(self.options.handshake_timeout, self.accept_unbounded(link))
-            .await
+        self.accept_from(link, LinkOrigin::Remote).await
+    }
+
+    /// [`Self::accept`] for a link whose origin the caller knows. Only a
+    /// [`LinkOrigin::Loopback`] link may pair through a secret armed with
+    /// [`Self::set_loopback_psk`].
+    pub async fn accept_from(
+        self: &Arc<Self>,
+        link: Box<dyn Link>,
+        origin: LinkOrigin,
+    ) -> Result<AcceptOutcome, SecureError> {
+        match tokio::time::timeout(
+            self.options.handshake_timeout,
+            self.accept_unbounded(link, origin),
+        )
+        .await
         {
             Ok(outcome) => outcome,
             Err(_) => Err(SecureError::Link("handshake timed out".into())),
@@ -683,6 +732,7 @@ impl SecureService {
     async fn accept_unbounded(
         self: &Arc<Self>,
         mut link: Box<dyn Link>,
+        origin: LinkOrigin,
     ) -> Result<AcceptOutcome, SecureError> {
         let Some(first) = link
             .recv_packet()
@@ -749,7 +799,10 @@ impl SecureService {
         let policy = self.policy_snapshot();
         match policy.authorize(&device, provisional_psk.is_some()) {
             Ok(true) => {
-                if !self.paired_through_psk(provisional_psk, device) {
+                // A loopback-only secret never pairs a device that came in
+                // over the network, and it stays armed for the one that will.
+                let refused_here = origin != LinkOrigin::Loopback && self.psk_is_loopback_only();
+                if refused_here || !self.paired_through_psk(provisional_psk, device) {
                     let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
                     return Err(SecureError::Rejected(RejectReason::NotPaired));
                 }
@@ -1899,6 +1952,68 @@ mod tests {
         assert!(service.is_allowed(&key));
         assert_eq!(service.psk(), None);
         assert!(matches!(task.await.unwrap(), Ok(())));
+    }
+
+    /// Dials `service` as `device` with `secret` over a link from `origin`
+    /// and says whether the first record was welcomed.
+    async fn psk_pairs_from(
+        service: &Arc<SecureService>,
+        device: &DeviceIdentity,
+        secret: [u8; TOKEN_LEN],
+        origin: LinkOrigin,
+        tag: u8,
+    ) -> bool {
+        let session = [tag; SESSION_ID_LEN];
+        let (mut client, server) = mem_pair();
+        let task = tokio::spawn({
+            let service = Arc::clone(service);
+            async move {
+                service
+                    .accept_from(Box::new(server), origin)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        let mut channel =
+            client_handshake(&mut client, service, device, session, Some(&secret)).await;
+        client
+            .send_packet(open_record(&mut channel, session))
+            .await
+            .unwrap();
+        let answer = client.recv_packet().await.unwrap().unwrap();
+        let welcomed = Packet::decode(&answer).unwrap().kind == PacketKind::Record;
+        let outcome = task.await.unwrap();
+        assert_eq!(welcomed, outcome.is_ok());
+        welcomed
+    }
+
+    #[tokio::test]
+    async fn a_loopback_only_secret_pairs_only_over_loopback() {
+        // An SSH pairing (ADR-142): a LAN listener that is on must not
+        // accept the full-scope secret meant for the SSH forward.
+        let secret = [0x5cu8; TOKEN_LEN];
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().unwrap(),
+        )));
+        service.set_loopback_psk(secret);
+        assert!(service.psk_is_loopback_only());
+
+        let network = DeviceIdentity::generate().unwrap();
+        assert!(!psk_pairs_from(&service, &network, secret, LinkOrigin::Remote, 31).await);
+        assert!(!service.is_allowed(&network.public().noise_public));
+        assert_eq!(service.psk(), Some(secret), "the secret stays armed");
+
+        let forwarded = DeviceIdentity::generate().unwrap();
+        assert!(psk_pairs_from(&service, &forwarded, secret, LinkOrigin::Loopback, 32).await);
+        assert!(service.is_allowed(&forwarded.public().noise_public));
+        assert_eq!(service.psk(), None);
+
+        // An ordinary secret pairs from anywhere, as before.
+        let other = [0x5du8; TOKEN_LEN];
+        service.set_psk(other);
+        assert!(!service.psk_is_loopback_only());
+        let lan = DeviceIdentity::generate().unwrap();
+        assert!(psk_pairs_from(&service, &lan, other, LinkOrigin::Remote, 33).await);
     }
 
     #[tokio::test]

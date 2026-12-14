@@ -5,15 +5,21 @@
 //! would need typing fails at once with an error rein can explain. On top of
 //! the person's config, every call:
 //!
-//! - checks host keys strictly against the person's known hosts plus the keys
-//!   they confirmed in rein (`rein_known_hosts`), and never accepts a new key
-//!   by itself;
-//! - forwards no agent and no X11, and runs no `LocalCommand`, so a host
-//!   running agents cannot reach back into this computer;
+//! - checks host keys strictly against the person's own known hosts, which
+//!   it leaves to their config exactly as it is, plus the keys they confirmed
+//!   in rein (`rein_known_hosts`), added beside the global files; it never
+//!   accepts a new key by itself;
+//! - forwards no agent and no X11, and runs no `LocalCommand` and no
+//!   `RemoteCommand` from the config, so a host running agents cannot reach
+//!   back into this computer and a `tmux attach` setup does not get in the way;
 //! - ends the options with `--`, so the destination is never an option.
 //!
-//! ControlMaster is left to the person's config: a host behind 2FA works once
-//! they open a master connection in a terminal.
+//! ControlMaster is left to the person's config for commands: a host behind
+//! 2FA works once they open a master connection in a terminal. A forward
+//! never becomes a master or a mux client by accident: a direct one opts out
+//! of multiplexing, and one through a live master holds a session open and
+//! cancels its exact forward when it ends (`mux_forward_args`, `cancel_args`),
+//! as T3 Code does (`packages/ssh/src/tunnel.ts`).
 
 use std::path::Path;
 
@@ -29,11 +35,12 @@ pub const ALIVE_INTERVAL_SECS: u32 = 15;
 /// Unanswered keep-alives before a forward ends.
 pub const ALIVE_COUNT: u32 = 3;
 
-/// Which known-hosts files a call checks.
+/// Which known-hosts files a call checks besides the person's own, which it
+/// never names: `ssh` reads those from their config, spaces and all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownHosts {
-    /// The person's own files, as `ssh -G` resolved them for this host.
-    pub user_files: Vec<String>,
+    /// The global files, as `ssh -G` resolved them for this host.
+    pub global_files: Vec<String>,
     /// The file of keys the person confirmed in rein.
     pub rein_file: String,
 }
@@ -56,18 +63,23 @@ fn quoted_list(paths: &[String]) -> String {
 }
 
 /// The options every rein call carries.
+///
+/// rein's file goes in `GlobalKnownHostsFile`, after the global files the
+/// person's config names: their own `UserKnownHostsFile` is never re-read or
+/// rewritten, so a key that changed against it is still reported as changed.
 pub fn common_options(known: &KnownHosts) -> Vec<String> {
-    let mut files = known.user_files.clone();
+    let mut files = known.global_files.clone();
     files.push(known.rein_file.clone());
     [
         "BatchMode=yes".to_owned(),
         format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
         "StrictHostKeyChecking=yes".to_owned(),
-        format!("UserKnownHostsFile={}", quoted_list(&files)),
+        format!("GlobalKnownHostsFile={}", quoted_list(&files)),
         "UpdateHostKeys=no".to_owned(),
         "ForwardAgent=no".to_owned(),
         "ForwardX11=no".to_owned(),
         "PermitLocalCommand=no".to_owned(),
+        "RemoteCommand=none".to_owned(),
         "RequestTTY=no".to_owned(),
     ]
     .into_iter()
@@ -91,8 +103,99 @@ pub fn exec_args(target: &SshTarget, known: &KnownHosts, remote: &str) -> Vec<St
     args
 }
 
+/// `-L`'s value: this computer's loopback only, whatever `GatewayPorts` or
+/// a master's own settings say.
+pub fn forward_spec(local_port: u16, remote_host: &str, remote_port: u16) -> String {
+    let remote_host = if remote_host.contains(':') {
+        format!("[{remote_host}]")
+    } else {
+        remote_host.to_owned()
+    };
+    format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}")
+}
+
+/// The options that reach the person's live master at `control_path` and
+/// nothing else: no config (so no `ProxyCommand` dials out when the master
+/// is gone), and the master's socket.
+fn master_options(control_path: &str) -> Vec<String> {
+    vec![
+        "-F".into(),
+        "none".into(),
+        "-o".into(),
+        format!("ControlPath={}", quoted_path(control_path)),
+        "-o".into(),
+        "ProxyCommand=false".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+    ]
+}
+
+/// `ssh -O check`: whether a master is live at `control_path`.
+pub fn check_args(target: &SshTarget, control_path: &str) -> Vec<String> {
+    let mut args = master_options(control_path);
+    args.extend([
+        "-O".into(),
+        "check".into(),
+        "--".into(),
+        target.as_str().into(),
+    ]);
+    args
+}
+
+/// The forward through the person's live master (a host behind 2FA). A mux
+/// client with `-N` exits once the master takes the forward, so this one
+/// holds a session open on its standard input (`exec cat`): its exit means
+/// the tunnel is gone. The master keeps the forward after it, so
+/// [`cancel_args`] ends it.
+pub fn mux_forward_args(
+    target: &SshTarget,
+    control_path: &str,
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+) -> Vec<String> {
+    let mut args = master_options(control_path);
+    args.extend([
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-T".into(),
+        "-L".into(),
+        forward_spec(local_port, remote_host, remote_port),
+        "--".into(),
+        target.as_str().into(),
+        "sh -c 'exec cat >/dev/null'".into(),
+    ]);
+    args
+}
+
+/// `ssh -O cancel -L …`: ends exactly the forward [`mux_forward_args`] asked
+/// the master for.
+pub fn cancel_args(
+    target: &SshTarget,
+    control_path: &str,
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+) -> Vec<String> {
+    let mut args = master_options(control_path);
+    args.extend([
+        "-O".into(),
+        "cancel".into(),
+        "-L".into(),
+        forward_spec(local_port, remote_host, remote_port),
+        "--".into(),
+        target.as_str().into(),
+    ]);
+    args
+}
+
 /// The forward to the host's daemon: bound to this computer's loopback only,
-/// whatever `GatewayPorts` says, and gone if the port could not be bound.
+/// whatever `GatewayPorts` says, and gone if the port could not be bound. It
+/// never becomes a master or a mux client: with `ControlMaster auto` and
+/// `ControlPersist`, `ssh -N` would hand its forward to a background master
+/// and exit, and the forward would outlive Remove.
 pub fn forward_args(
     target: &SshTarget,
     known: &KnownHosts,
@@ -100,22 +203,23 @@ pub fn forward_args(
     remote_host: &str,
     remote_port: u16,
 ) -> Vec<String> {
-    let remote_host = if remote_host.contains(':') {
-        format!("[{remote_host}]")
-    } else {
-        remote_host.to_owned()
-    };
     let mut args = vec![
         "-N".to_owned(),
         "-T".to_owned(),
         "-o".to_owned(),
         "ExitOnForwardFailure=yes".to_owned(),
         "-o".to_owned(),
+        "ControlMaster=no".to_owned(),
+        "-o".to_owned(),
+        "ControlPath=none".to_owned(),
+        "-o".to_owned(),
+        "ControlPersist=no".to_owned(),
+        "-o".to_owned(),
         format!("ServerAliveInterval={ALIVE_INTERVAL_SECS}"),
         "-o".to_owned(),
         format!("ServerAliveCountMax={ALIVE_COUNT}"),
         "-L".to_owned(),
-        format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}"),
+        forward_spec(local_port, remote_host, remote_port),
     ];
     args.extend(common_options(known));
     args.push("--".into());
@@ -171,8 +275,11 @@ mod tests {
 
     fn known() -> KnownHosts {
         KnownHosts {
-            user_files: vec!["/home/me/.ssh/known_hosts".into()],
-            rein_file: "/home/me/Library/Application Support/rein/ssh_known_hosts".into(),
+            global_files: vec![
+                "/etc/ssh/ssh_known_hosts".into(),
+                "/etc/ssh/ssh_known_hosts2".into(),
+            ],
+            rein_file: "/home/Jo Ann/Library/Application Support/rein/ssh_known_hosts".into(),
         }
     }
 
@@ -194,6 +301,7 @@ mod tests {
             "ForwardAgent=no",
             "ForwardX11=no",
             "PermitLocalCommand=no",
+            "RemoteCommand=none",
         ] {
             assert!(options.contains(&expected), "{expected} in {args:?}");
         }
@@ -206,16 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn the_known_hosts_list_keeps_the_persons_files_and_quotes_spaces() {
+    fn reins_keys_sit_beside_the_global_files_and_the_persons_are_left_alone() {
         let options = common_options(&known());
-        let value = option_values(&options)
-            .into_iter()
-            .find(|option| option.starts_with("UserKnownHostsFile="))
+        let values = option_values(&options);
+        // The person's own files stay their config's, spaces and all: a key
+        // that changed there is still refused as changed.
+        assert!(
+            values
+                .iter()
+                .all(|option| !option.starts_with("UserKnownHostsFile=")),
+            "{values:?}"
+        );
+        let global = values
+            .iter()
+            .find(|option| option.starts_with("GlobalKnownHostsFile="))
             .unwrap();
         assert_eq!(
-            value,
-            "UserKnownHostsFile=\"/home/me/.ssh/known_hosts\" \
-             \"/home/me/Library/Application Support/rein/ssh_known_hosts\""
+            *global,
+            "GlobalKnownHostsFile=\"/etc/ssh/ssh_known_hosts\" \"/etc/ssh/ssh_known_hosts2\" \
+             \"/home/Jo Ann/Library/Application Support/rein/ssh_known_hosts\""
         );
     }
 
@@ -226,12 +343,50 @@ mod tests {
         let local = args.iter().position(|arg| arg == "-L").unwrap();
         assert_eq!(args[local + 1], "127.0.0.1:52011:127.0.0.1:47800");
         assert!(args.contains(&"-N".to_owned()));
-        assert!(option_values(&args).contains(&"ExitOnForwardFailure=yes"));
+        let options = option_values(&args);
+        assert!(options.contains(&"ExitOnForwardFailure=yes"));
+        // Never a master, never a mux client of one.
+        for expected in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
+            assert!(options.contains(&expected), "{expected} in {args:?}");
+        }
         assert_eq!(args.last().unwrap(), "box");
 
         let v6 = forward_args(&target, &known(), 52011, "::1", 47800);
         let local = v6.iter().position(|arg| arg == "-L").unwrap();
         assert_eq!(v6[local + 1], "127.0.0.1:52011:[::1]:47800");
+    }
+
+    #[test]
+    fn a_forward_through_a_live_master_holds_a_session_and_is_cancelled_exactly() {
+        let target = SshTarget::parse("me@2fa-box").unwrap();
+        let path = "/home/me/.ssh/cm-me@2fa-box:22";
+        let args = mux_forward_args(&target, path, 52011, "127.0.0.1", 47800);
+        let options = option_values(&args);
+        assert!(options.contains(&"ControlPath=\"/home/me/.ssh/cm-me@2fa-box:22\""));
+        assert!(options.contains(&"ProxyCommand=false"));
+        assert!(options.contains(&"ControlMaster=no"));
+        assert!(!args.contains(&"-N".to_owned()), "a session holds it open");
+        let local = args.iter().position(|arg| arg == "-L").unwrap();
+        assert_eq!(args[local + 1], "127.0.0.1:52011:127.0.0.1:47800");
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(
+            &args[separator + 1..],
+            ["me@2fa-box", "sh -c 'exec cat >/dev/null'"]
+        );
+
+        let cancel = cancel_args(&target, path, 52011, "127.0.0.1", 47800);
+        let op = cancel.iter().position(|arg| arg == "-O").unwrap();
+        assert_eq!(cancel[op + 1], "cancel");
+        assert_eq!(cancel[op + 2], "-L");
+        assert_eq!(cancel[op + 3], "127.0.0.1:52011:127.0.0.1:47800");
+        assert_eq!(cancel.last().unwrap(), "me@2fa-box");
+
+        let check = check_args(&target, path);
+        assert_eq!(
+            &check[check.len() - 4..],
+            ["-O", "check", "--", "me@2fa-box"]
+        );
+        assert_eq!(&check[..2], ["-F", "none"]);
     }
 
     #[test]

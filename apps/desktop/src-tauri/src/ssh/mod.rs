@@ -32,7 +32,7 @@ use crate::diagnostics;
 use errors::{Failure, FailureKind};
 use flow::{Event, ForwardState, Stage};
 use forward::Forward;
-use probe::{HostReport, InstallPlan};
+use probe::{HostReport, InstallPlan, PlanError};
 use runner::{HostBinary, Programs, Ssh};
 use store::SshComputer;
 use target::SshTarget;
@@ -390,29 +390,47 @@ impl Drop for Busy<'_> {
     }
 }
 
-/// Ensures reind runs on the host and mints a pairing there.
+/// Ensures reind runs on the host (starting it, or restarting an older one
+/// onto a binary just installed) and mints a pairing there.
 fn start_and_mint(
     ssh: &Ssh,
     target: &SshTarget,
     binary: &HostBinary,
     steps: &mut Steps,
 ) -> Result<runner::Offer, Failure> {
-    let offer = match ssh.mint(target, binary, 0)? {
-        Some(offer) => offer,
-        None => {
-            ssh.start(target, binary)?;
-            ssh.mint(target, binary, runner::START_WAIT_SECS)?
-                .ok_or_else(|| {
-                    Failure::new(
-                        FailureKind::StartFailed,
-                        "reind did not answer after it was started",
-                    )
-                })?
-        }
-    };
+    let offer = ssh.start_and_mint(target, binary)?;
     steps.step(Event::Started);
     steps.step(Event::Minted);
     Ok(offer)
+}
+
+/// Words a plan that cannot go ahead.
+fn plan_failure(error: PlanError, offline: Option<&Failure>) -> Failure {
+    match error {
+        PlanError::ReleaseTooOld(version) => Failure::new(
+            FailureKind::ReleaseUnavailable,
+            format!(
+                "the newest release ({version}) predates adding a computer over SSH ({})",
+                probe::MIN_SSH_REIND
+            ),
+        ),
+        PlanError::ReindTooOld(version) => Failure::new(
+            FailureKind::ReindTooOld,
+            format!(
+                "reind {version} is on that computer; adding it over SSH needs {} or newer{}",
+                probe::MIN_SSH_REIND,
+                offline
+                    .map(|failure| format!(
+                        ", and no release could be read here: {}",
+                        failure.detail
+                    ))
+                    .unwrap_or_default()
+            ),
+        ),
+        PlanError::NoReind => offline.cloned().unwrap_or_else(|| {
+            Failure::new(FailureKind::ReleaseUnavailable, "no release could be read")
+        }),
+    }
 }
 
 /// Waits for `id`'s forward to reach the daemon.
@@ -465,17 +483,15 @@ fn add_blocking(
     })?;
     let latest = ssh.latest_release(&release_target);
     let plan = match &latest {
-        Ok(latest) => probe::plan_install(&report, latest),
+        Ok(latest) => {
+            probe::plan_install(&report, latest).map_err(|error| plan_failure(error, None))?
+        }
         // Offline here, or a build that reads no releases: keep a reind the
-        // host already has, else say why nothing can be installed.
-        Err(failure) => match report
-            .reind
-            .iter()
-            .find(|existing| existing.version.is_some())
-        {
-            Some(existing) => InstallPlan::Reuse(existing.clone()),
-            None => return Err(failure.clone()),
-        },
+        // host already has that pairs over SSH, else say why nothing can be
+        // used.
+        Err(failure) => {
+            probe::plan_offline(&report).map_err(|error| plan_failure(error, Some(failure)))?
+        }
     };
     let binary = match plan {
         InstallPlan::Reuse(existing) => {
@@ -523,7 +539,12 @@ fn add_blocking(
         Ok(port) => port,
         Err(failure) => {
             // Nothing half-added stays behind.
-            remove_blocking(app, &computer.id);
+            if let Err(error) = remove_blocking(app, &computer.id) {
+                diagnostics::warn(&format!(
+                    "could not forget a half-added SSH computer: {}",
+                    error.detail
+                ));
+            }
             return Err(failure);
         }
     };
@@ -648,14 +669,23 @@ pub fn ssh_reconnect(app: AppHandle, id: String) -> Result<(), Failure> {
     Ok(())
 }
 
-fn remove_blocking(app: &AppHandle, id: &str) {
+/// Forgets `id` in the store first, then stops its forward (and cancels it in
+/// the person's master when it ran through one). A store that cannot be
+/// written keeps the computer and its forward, and the error goes back, so
+/// Remove can be tried again rather than the computer coming back at the
+/// next start.
+fn remove_blocking(app: &AppHandle, id: &str) -> Result<(), Failure> {
+    {
+        let state = app.state::<SshState>();
+        let _guard = lock(&state.store_lock);
+        store::forget(&store::store_path(&config_dir(app)?), id)
+            .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+    }
     let forward = lock(&app.state::<SshState>().forwards).remove(id);
     if let Some(forward) = forward {
         forward.stop();
     }
-    let _ = edit_store(app, |computers| {
-        computers.retain(|computer| computer.id != id)
-    });
+    Ok(())
 }
 
 /// Forgets a computer added over SSH and stops its forward. The view revokes
@@ -666,7 +696,7 @@ pub async fn ssh_remove(app: AppHandle, id: String) -> Result<(), Failure> {
         return Err(Failure::new(FailureKind::NotFound, id));
     }
     blocking(move || {
-        remove_blocking(&app, &id);
+        remove_blocking(&app, &id)?;
         diagnostics::info("removed a computer added over SSH");
         Ok(())
     })

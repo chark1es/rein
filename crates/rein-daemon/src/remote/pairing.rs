@@ -45,6 +45,11 @@ pub struct DirectPairingFile {
     /// reads the same safe default rather than every scope.
     #[serde(default = "minimal_scopes")]
     pub scopes: Vec<rein_protocol::PairScope>,
+    /// Pairs only a device that reached this daemon over loopback: an SSH
+    /// pairing (ADR-142), meant for the forward that ends on this machine.
+    /// A LAN listener that is on never accepts its secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_only: bool,
 }
 
 fn minimal_scopes() -> Vec<rein_protocol::PairScope> {
@@ -278,6 +283,7 @@ mod tests {
             endpoints: vec!["192.168.1.20:47800".into()],
             label: Some("studio".into()),
             scopes: vec![rein_protocol::PairScope::View],
+            loopback_only: false,
         };
         write_direct_pairing(dir.path(), &pairing).unwrap();
         assert_eq!(
@@ -318,6 +324,7 @@ mod tests {
             endpoints: vec!["192.168.1.20:47800".into()],
             label: None,
             scopes: rein_protocol::PairScope::MINIMAL.to_vec(),
+            loopback_only: false,
         };
         write_direct_pairing(dir.path(), &pairing).unwrap();
         assert!(

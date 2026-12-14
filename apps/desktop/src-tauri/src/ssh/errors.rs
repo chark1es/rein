@@ -43,6 +43,9 @@ pub enum FailureKind {
     ForwardFailed,
     /// The host's reind could not open a pairing.
     PairFailed,
+    /// The reind on the host is older than the first release that pairs
+    /// over SSH, and no newer one could be installed: the person updates it.
+    ReindTooOld,
     /// Anything else; `detail` says what.
     Other,
 }

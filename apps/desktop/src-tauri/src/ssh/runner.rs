@@ -250,13 +250,60 @@ pub struct Offer {
     pub label: Option<String>,
 }
 
-/// The release fetched and verified on this computer.
+/// What `fetch-release` prints without `--out`: which release would be
+/// installed. Nothing was downloaded, so there is no checksum.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ReleaseMeta {
+    /// Its version.
+    pub version: String,
+}
+
+/// The release fetched and verified on this computer. The checksum is
+/// required: a download without one is never copied anywhere.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Fetched {
     /// Its version.
     pub version: String,
     /// The binary's SHA-256, hex.
     pub sha256: String,
+}
+
+/// What `pair --ssh` on the host answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Minted {
+    /// A pairing to use.
+    Offer(Offer),
+    /// No daemon answers there yet.
+    NotRunning,
+    /// The daemon that answers is older than the reind asked (one just
+    /// installed): it must be restarted onto the new binary first.
+    Outdated(Option<String>),
+}
+
+/// What a forward runs: the `ssh` command, whether its standard input must be
+/// held open (a mux client holding a session through a live master), and
+/// what ends the forward in that master when the command is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardCommand {
+    /// The program, `ssh`.
+    pub program: PathBuf,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Hold standard input open for the life of the forward.
+    pub hold_stdin: bool,
+    /// The arguments of `ssh -O cancel` for this exact forward, when it runs
+    /// through a master that keeps it after the command exits.
+    pub cancel: Option<Vec<String>>,
+}
+
+/// Whether an offer's address is this host's loopback, as an SSH pairing's
+/// must be: anything else would send the forward, and the one-time secret,
+/// somewhere else.
+pub fn loopback_host(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// The SSH side of the flow, for one desktop.
@@ -298,7 +345,7 @@ impl Ssh {
 
     fn known(&self, resolved: &Resolved) -> KnownHosts {
         KnownHosts {
-            user_files: resolved.user_known_hosts.clone(),
+            global_files: resolved.global_known_hosts.clone(),
             rein_file: self.rein_known_hosts.display().to_string(),
         }
     }
@@ -434,8 +481,9 @@ impl Ssh {
             QUICK_TIMEOUT,
         )
         .map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
-        parse_json_line::<Fetched>(&output.stdout)
-            .map(|fetched| fetched.version)
+        parse_json_line::<ReleaseMeta>(&output.stdout)
+            .filter(|_| output.code == Some(0))
+            .map(|meta| meta.version)
             .ok_or_else(|| Failure::new(FailureKind::ReleaseUnavailable, output.stderr))
     }
 
@@ -522,14 +570,14 @@ impl Ssh {
         }
     }
 
-    /// Mints a pairing on the host; `Ok(None)` when no daemon answers there
-    /// within `wait_secs`.
+    /// Mints a pairing on the host, waiting up to `wait_secs` for a daemon
+    /// to answer there.
     pub fn mint(
         &self,
         target: &SshTarget,
         binary: &HostBinary,
         wait_secs: u64,
-    ) -> Result<Option<Offer>, Failure> {
+    ) -> Result<Minted, Failure> {
         let script = format!(
             "exec {} pair --ssh --scope approve --scope terminal --scope files --scope admin --wait-secs {wait_secs}\n",
             binary.shell_word()
@@ -540,17 +588,103 @@ impl Ssh {
             QUICK_TIMEOUT + Duration::from_secs(wait_secs),
         )?;
         if output.code == Some(3) {
-            return Ok(None);
+            return Ok(Minted::NotRunning);
         }
-        parse_json_line::<Offer>(&output.stdout)
+        if output.code == Some(4) {
+            #[derive(Deserialize)]
+            struct Outdated {
+                #[serde(default)]
+                daemon_version: Option<String>,
+            }
+            let running = parse_json_line::<Outdated>(&output.stdout)
+                .and_then(|outdated| outdated.daemon_version);
+            return Ok(Minted::Outdated(running));
+        }
+        // A reind from before `pair --ssh` says so through its argument
+        // parser: the person updates it there.
+        if output.stderr.contains("--ssh") && output.stderr.contains("unexpected argument") {
+            return Err(Failure::new(FailureKind::ReindTooOld, output.stderr));
+        }
+        let offer = parse_json_line::<Offer>(&output.stdout)
             .filter(|_| output.code == Some(0))
-            .map(Some)
             .ok_or_else(|| {
                 Failure::new(
                     FailureKind::PairFailed,
                     format!("{}{}", output.stdout, output.stderr),
                 )
-            })
+            })?;
+        if !loopback_host(&offer.host) {
+            return Err(Failure::new(
+                FailureKind::PairFailed,
+                format!("the computer offered {} instead of loopback", offer.host),
+            ));
+        }
+        Ok(Minted::Offer(offer))
+    }
+
+    /// Restarts reind on the host onto `binary`, which was just installed
+    /// while an older one was answering: the service is pointed at it and
+    /// restarted, or, where no service manager runs, the background one rein
+    /// started earlier is replaced.
+    pub fn restart(&self, target: &SshTarget, binary: &HostBinary) -> Result<(), Failure> {
+        let script = format!(
+            "bin={bin}\nmkdir -p \"$HOME/.rein\"\n\
+             if \"$bin\" service install >\"$HOME/.rein/service-install.log\" 2>&1 && \"$bin\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then echo service\n\
+             else pkill -x -f \"$bin serve\" >/dev/null 2>&1; sleep 1; nohup \"$bin\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null & echo background; fi\n",
+            bin = binary.shell_word(),
+        );
+        let output = self.script(target, &script, QUICK_TIMEOUT)?;
+        if output.code == Some(0) {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                FailureKind::StartFailed,
+                format!("{}{}", output.stdout, output.stderr),
+            ))
+        }
+    }
+
+    /// Makes sure `binary`'s reind answers on the host, starting it or
+    /// restarting an older one, and mints a pairing there.
+    pub fn start_and_mint(
+        &self,
+        target: &SshTarget,
+        binary: &HostBinary,
+    ) -> Result<Offer, Failure> {
+        let after_restart = |running: Option<String>| {
+            Failure::new(
+                FailureKind::StartFailed,
+                format!(
+                    "an older reind ({}) still answers on that computer; stop it, then try again",
+                    running.as_deref().unwrap_or("unknown version")
+                ),
+            )
+        };
+        match self.mint(target, binary, 0)? {
+            Minted::Offer(offer) => Ok(offer),
+            Minted::NotRunning => {
+                self.start(target, binary)?;
+                match self.mint(target, binary, START_WAIT_SECS)? {
+                    Minted::Offer(offer) => Ok(offer),
+                    Minted::NotRunning => Err(Failure::new(
+                        FailureKind::StartFailed,
+                        "reind did not answer after it was started",
+                    )),
+                    Minted::Outdated(running) => Err(after_restart(running)),
+                }
+            }
+            Minted::Outdated(_) => {
+                self.restart(target, binary)?;
+                match self.mint(target, binary, START_WAIT_SECS)? {
+                    Minted::Offer(offer) => Ok(offer),
+                    Minted::NotRunning => Err(Failure::new(
+                        FailureKind::StartFailed,
+                        "reind did not answer after it was restarted",
+                    )),
+                    Minted::Outdated(running) => Err(after_restart(running)),
+                }
+            }
+        }
     }
 
     /// Starts reind on the host as the person's service, or in the
@@ -573,25 +707,54 @@ impl Ssh {
         }
     }
 
-    /// The `ssh` command line for a forward.
+    /// The command for a forward: through the person's live master when
+    /// `ssh -O check` finds one (a host behind 2FA), else a direct one that
+    /// never multiplexes.
     pub fn forward_command(
         &self,
         target: &SshTarget,
         local_port: u16,
         remote_host: &str,
         remote_port: u16,
-    ) -> Result<(PathBuf, Vec<String>), Failure> {
+    ) -> Result<ForwardCommand, Failure> {
         let resolved = self.resolve(target)?;
-        Ok((
-            self.programs.ssh.clone(),
-            args::forward_args(
+        if let Some(control_path) = resolved.control_path.as_deref() {
+            let live = self
+                .ssh(&args::check_args(target, control_path), None, QUICK_TIMEOUT)
+                .is_ok_and(|output| output.code == Some(0));
+            if live {
+                return Ok(ForwardCommand {
+                    program: self.programs.ssh.clone(),
+                    args: args::mux_forward_args(
+                        target,
+                        control_path,
+                        local_port,
+                        remote_host,
+                        remote_port,
+                    ),
+                    hold_stdin: true,
+                    cancel: Some(args::cancel_args(
+                        target,
+                        control_path,
+                        local_port,
+                        remote_host,
+                        remote_port,
+                    )),
+                });
+            }
+        }
+        Ok(ForwardCommand {
+            program: self.programs.ssh.clone(),
+            args: args::forward_args(
                 target,
                 &self.known(&resolved),
                 local_port,
                 remote_host,
                 remote_port,
             ),
-        ))
+            hold_stdin: false,
+            cancel: None,
+        })
     }
 }
 
@@ -625,7 +788,7 @@ mod tests {
             dir,
             "ssh",
             &format!(
-                "if [ \"$1\" = -G ]; then printf 'hostname box.example.com\\nport 22\\nuser me\\nuserknownhostsfile {known}\\n'; exit 0; fi\n\
+                "if [ \"$1\" = -G ]; then printf 'hostname box.example.com\\nport 22\\nuser me\\nuserknownhostsfile {known}\\nglobalknownhostsfile /etc/ssh/ssh_known_hosts\\n'; exit 0; fi\n\
                  echo \"ARGS $*\" >> {log}\n{body}",
                 known = dir.join("user_known").display(),
                 log = log.display(),
@@ -636,10 +799,14 @@ mod tests {
             "ssh-keygen",
             "echo '256 SHA256:fakefingerprint box.example.com (ED25519)'",
         );
+        // Prints what the real `fetch-release` prints: the metadata alone
+        // without `--out`, the checksum too with it.
         let reind = fake(
             dir,
             "reind",
-            "echo '{\"version\":\"2.7.0\",\"target\":\"x\",\"sha256\":\"00\"}'",
+            "case \"$*\" in *--out*) out=\"\"; prev=\"\"; for a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done; printf 'binary' > \"$out\"; \
+             echo '{\"version\":\"2.7.0\",\"target\":\"x86_64-unknown-linux-musl\",\"sha256\":\"'\"$(printf %064d 0)\"'\"}';; \
+             *) echo '{\"version\":\"2.7.0\",\"target\":\"x86_64-unknown-linux-musl\"}';; esac",
         );
         Ssh {
             programs: Programs { ssh, keygen, reind },
@@ -746,10 +913,204 @@ mod tests {
              echo '{\"uri\":\"rein://pair?x\",\"host\":\"127.0.0.1\",\"port\":47800,\"expires_at\":1,\"daemon_key\":\"ab\",\"version\":\"2.7.0\",\"label\":\"box\",\"scopes\":[]}'",
         );
         let target = SshTarget::parse("box").unwrap();
-        assert_eq!(ssh.mint(&target, &HostBinary::Ours, 0).unwrap(), None);
-        let offer = ssh.mint(&target, &HostBinary::Ours, 30).unwrap().unwrap();
+        assert_eq!(
+            ssh.mint(&target, &HostBinary::Ours, 0).unwrap(),
+            Minted::NotRunning
+        );
+        let Minted::Offer(offer) = ssh.mint(&target, &HostBinary::Ours, 30).unwrap() else {
+            panic!("an offer");
+        };
         assert_eq!(offer.port, 47800);
         assert_eq!(offer.uri, "rein://pair?x");
+    }
+
+    #[test]
+    fn the_release_is_read_from_its_metadata_and_downloads_keep_their_checksum() {
+        // Both shapes the real `reind fetch-release` prints: the version alone
+        // for a lookup, and the version with a checksum for a download.
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(dir.path(), "");
+        assert_eq!(
+            ssh.latest_release("x86_64-unknown-linux-musl").unwrap(),
+            "2.7.0"
+        );
+        let (bytes, sha256) = ssh
+            .fetch_release("x86_64-unknown-linux-musl", "2.7.0")
+            .unwrap();
+        assert_eq!(bytes, b"binary");
+        assert_eq!(sha256, "0".repeat(64));
+
+        // A download line without its checksum is refused.
+        let unsigned = Ssh {
+            programs: Programs {
+                reind: fake(
+                    dir.path(),
+                    "reind-unsigned",
+                    "echo '{\"version\":\"2.7.0\",\"target\":\"x86_64-unknown-linux-musl\"}'",
+                ),
+                ..ssh.programs.clone()
+            },
+            ..ssh.clone()
+        };
+        assert_eq!(
+            unsigned
+                .fetch_release("x86_64-unknown-linux-musl", "2.7.0")
+                .unwrap_err()
+                .kind,
+            FailureKind::ReleaseUnavailable
+        );
+        assert_eq!(
+            parse_json_line::<Fetched>(r#"{"version":"2.7.0","target":"x"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn an_offer_for_anything_but_loopback_is_refused() {
+        assert!(loopback_host("127.0.0.1"));
+        assert!(loopback_host("127.0.0.2"));
+        assert!(loopback_host("::1"));
+        assert!(loopback_host("[::1]"));
+        assert!(!loopback_host("192.168.1.20"));
+        assert!(!loopback_host("box.example.com"));
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat > /dev/null; echo '{\"uri\":\"rein://pair?x\",\"host\":\"192.168.1.20\",\"port\":47800,\"expires_at\":1,\"daemon_key\":\"ab\",\"version\":\"2.7.0\",\"scopes\":[]}'",
+        );
+        let target = SshTarget::parse("box").unwrap();
+        assert_eq!(
+            ssh.mint(&target, &HostBinary::Ours, 0).unwrap_err().kind,
+            FailureKind::PairFailed
+        );
+    }
+
+    #[test]
+    fn a_reind_from_before_ssh_pairing_is_named_too_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat > /dev/null; echo \"error: unexpected argument '--ssh' found\" >&2; exit 2",
+        );
+        let target = SshTarget::parse("box").unwrap();
+        assert_eq!(
+            ssh.mint(&target, &HostBinary::Ours, 0).unwrap_err().kind,
+            FailureKind::ReindTooOld
+        );
+    }
+
+    #[test]
+    fn an_older_daemon_still_answering_is_restarted_before_the_pairing() {
+        // Install replaced the binary while 2.6.0 answered: `pair --ssh`
+        // refuses (exit 4), rein restarts it, and only then mints.
+        let dir = tempfile::tempdir().unwrap();
+        let restarted = dir.path().join("restarted");
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in *'service restart'*) touch {flag}; echo service; exit 0;; esac\n\
+                 if [ -e {flag} ]; then echo '{{\"uri\":\"rein://pair?new\",\"host\":\"127.0.0.1\",\"port\":47800,\"expires_at\":1,\"daemon_key\":\"ab\",\"version\":\"2.7.0\"}}'; exit 0; fi\n\
+                 echo '{{\"error\":\"daemon_outdated\",\"daemon_version\":\"2.6.0\"}}'; exit 4",
+                flag = restarted.display(),
+            ),
+        );
+        let target = SshTarget::parse("box").unwrap();
+        assert_eq!(
+            ssh.mint(&target, &HostBinary::Ours, 0).unwrap(),
+            Minted::Outdated(Some("2.6.0".into()))
+        );
+        let offer = ssh.start_and_mint(&target, &HostBinary::Ours).unwrap();
+        assert_eq!(offer.uri, "rein://pair?new");
+        assert!(restarted.exists(), "restarted before minting");
+    }
+
+    #[test]
+    fn a_daemon_that_stays_old_after_the_restart_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "script=$(cat)\n\
+             case \"$script\" in *'service restart'*) echo service; exit 0;; esac\n\
+             echo '{\"error\":\"daemon_outdated\",\"daemon_version\":\"2.6.0\"}'; exit 4",
+        );
+        let target = SshTarget::parse("box").unwrap();
+        let failure = ssh.start_and_mint(&target, &HostBinary::Ours).unwrap_err();
+        assert_eq!(failure.kind, FailureKind::StartFailed);
+        assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
+    }
+
+    #[test]
+    fn every_call_leaves_the_persons_known_hosts_to_their_config() {
+        // A home folder with a space: rein never names the person's files,
+        // so ssh reads them as the config says, and a changed key there is
+        // still refused as changed rather than offered as new.
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "for a in \"$@\"; do case \"$a\" in UserKnownHostsFile=*) echo 'renamed the person files' >&2; exit 9;; esac; done\n\
+             echo '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2\n\
+             echo '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2\n\
+             echo 'Offending ED25519 key in /home/Jo Ann/.ssh/known_hosts:3' >&2\n\
+             echo 'Host key verification failed.' >&2; exit 255",
+        );
+        let target = SshTarget::parse("me@box").unwrap();
+        assert_eq!(
+            ssh.probe(&target).unwrap_err().kind,
+            FailureKind::HostKeyChanged
+        );
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.contains("GlobalKnownHostsFile="), "{log}");
+        assert!(log.contains("rein_known_hosts"), "{log}");
+    }
+
+    #[test]
+    fn a_forward_goes_through_a_live_master_and_otherwise_never_multiplexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("master-live");
+        let ssh_bin = fake(
+            dir.path(),
+            "ssh",
+            &format!(
+                "if [ \"$1\" = -G ]; then printf 'hostname box\\nport 22\\ncontrolpath /home/Jo Ann/.ssh/cm-box\\n'; exit 0; fi\n\
+                 for a in \"$@\"; do [ \"$a\" = check ] && {{ [ -e {live} ] && exit 0 || exit 255; }}; done\n\
+                 exit 0",
+                live = live.display(),
+            ),
+        );
+        let ssh = Ssh {
+            programs: Programs {
+                ssh: ssh_bin,
+                keygen: PathBuf::from("ssh-keygen"),
+                reind: PathBuf::from("reind"),
+            },
+            rein_known_hosts: dir.path().join("rein_known_hosts"),
+            scratch: dir.path().join("scratch"),
+        };
+        let target = SshTarget::parse("box").unwrap();
+
+        let direct = ssh
+            .forward_command(&target, 52011, "127.0.0.1", 47800)
+            .unwrap();
+        assert!(!direct.hold_stdin);
+        assert_eq!(direct.cancel, None);
+        assert!(direct.args.contains(&"ControlMaster=no".to_owned()));
+        assert!(direct.args.contains(&"ControlPath=none".to_owned()));
+        assert!(direct.args.contains(&"ControlPersist=no".to_owned()));
+
+        std::fs::write(&live, b"").unwrap();
+        let shared = ssh
+            .forward_command(&target, 52011, "127.0.0.1", 47800)
+            .unwrap();
+        assert!(shared.hold_stdin);
+        assert!(
+            shared
+                .args
+                .contains(&"ControlPath=\"/home/Jo Ann/.ssh/cm-box\"".to_owned())
+        );
+        let cancel = shared.cancel.expect("a cancel for the master's forward");
+        assert!(cancel.windows(2).any(|pair| pair == ["-O", "cancel"]));
+        assert!(cancel.contains(&"127.0.0.1:52011:127.0.0.1:47800".to_owned()));
     }
 
     #[test]

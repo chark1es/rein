@@ -40,6 +40,11 @@ const WAIT_POLL: Duration = Duration::from_millis(500);
 /// the app knows to start one and ask again.
 pub const NOT_RUNNING_EXIT: i32 = 3;
 
+/// Exit code `pair --ssh` uses when the daemon that answers is older than the
+/// reind asked to pair (the app just installed a newer one): nothing is
+/// minted, and the app restarts the daemon first.
+pub const DAEMON_OUTDATED_EXIT: i32 = 4;
+
 /// The release targets the desktop may ask for: the Linux and macOS daemons
 /// a release publishes. Windows hosts are not added over SSH.
 pub const HOST_TARGETS: [&str; 5] = [
@@ -72,20 +77,21 @@ pub struct SshPairingOffer {
 }
 
 /// The loopback address of the daemon's own listener, as the far end of an
-/// SSH forward reaches it. An unspecified bind listens on loopback too.
-pub fn loopback_endpoint(bind: SocketAddr) -> (String, u16) {
+/// SSH forward reaches it. A concrete loopback bind (`127.0.0.2`, `::1`) is
+/// kept as it is; an unspecified bind listens on loopback too. A daemon bound
+/// to another interface only is refused: an SSH pairing pairs over loopback
+/// alone, so the secret never reaches a network listener.
+pub fn loopback_endpoint(bind: SocketAddr) -> Result<(String, u16)> {
     let ip = match bind.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() || ip.is_loopback() => {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        }
-        IpAddr::V6(ip) if ip.is_unspecified() || ip.is_loopback() => {
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        }
-        // A daemon bound to one interface only is reached there; the forward
-        // still runs on this computer, so the address is never exposed.
-        ip => ip,
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip if ip.to_canonical().is_loopback() => ip.to_canonical(),
+        ip => bail!(
+            "this daemon listens on {ip} only, which is not a loopback address; an SSH pairing \
+             needs the daemon on loopback (start it with --bind 127.0.0.1:<port>)"
+        ),
     };
-    (ip.to_string(), bind.port())
+    Ok((ip.to_string(), bind.port()))
 }
 
 /// The `host:port` a pairing payload carries for `host`.
@@ -119,7 +125,7 @@ pub fn mint(
         config.transport_identity_path(),
     ))
     .map_err(|error| anyhow::anyhow!("load the transport identity: {error}"))?;
-    let (host, port) = loopback_endpoint(config.bind);
+    let (host, port) = loopback_endpoint(config.bind)?;
     if port == 0 {
         bail!("this daemon listens on a port chosen at start, which an SSH forward cannot reach");
     }
@@ -136,6 +142,7 @@ pub fn mint(
             endpoints: endpoints.clone(),
             label: label.clone(),
             scopes: scopes.clone(),
+            loopback_only: true,
         },
     )?;
     let noise = identity.public().noise_public;
@@ -152,36 +159,55 @@ pub fn mint(
     })
 }
 
-/// Whether the daemon this configuration names answers its health check,
-/// asking for up to `wait`.
-async fn wait_until_running(config: &Config, wait: Duration) -> bool {
+/// The version of the daemon this configuration names, once it answers its
+/// health check (`Some(None)` when it names none), asking for up to `wait`;
+/// `None` when nothing answered.
+async fn wait_until_running(config: &Config, wait: Duration) -> Option<Option<String>> {
     let addr = update::health_addr(config.bind);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if matches!(
-            update::daemon_state(addr, false).await,
-            DaemonState::Running { .. }
-        ) {
-            return true;
+        if let DaemonState::Running { version, .. } = update::daemon_state(addr, false).await {
+            return Some(version);
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return None;
         }
         tokio::time::sleep(WAIT_POLL).await;
     }
 }
 
-/// `reind pair --ssh`: prints the offer, or `{"error":"not_running"}` and
-/// exits with [`NOT_RUNNING_EXIT`] when no daemon answers within `wait`.
+/// Whether a running daemon of `running` is older than `this` reind, so the
+/// pairing must wait for a restart onto the newer binary. A daemon that names
+/// no version, or one that cannot be read, predates every SSH pairing.
+pub fn daemon_outdated(running: Option<&str>, this: &str) -> bool {
+    let parse = |text: &str| semver::Version::parse(text.trim().trim_start_matches('v')).ok();
+    match (running.and_then(parse), parse(this)) {
+        (Some(running), Some(this)) => running < this,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
+/// `reind pair --ssh`: prints the offer; or `{"error":"not_running"}` and
+/// exits with [`NOT_RUNNING_EXIT`] when no daemon answers within `wait`; or
+/// `{"error":"daemon_outdated"}` and [`DAEMON_OUTDATED_EXIT`] when the daemon
+/// that answers is older than this reind, without minting anything.
 pub async fn pair_command(
     config: &Config,
     label: Option<String>,
     scopes: &[PairScope],
     wait: Duration,
 ) -> Result<()> {
-    if !wait_until_running(config, wait).await {
+    let Some(running) = wait_until_running(config, wait).await else {
         println!("{}", serde_json::json!({ "error": "not_running" }));
         std::process::exit(NOT_RUNNING_EXIT);
+    };
+    if daemon_outdated(running.as_deref(), crate::version()) {
+        println!(
+            "{}",
+            serde_json::json!({ "error": "daemon_outdated", "daemon_version": running })
+        );
+        std::process::exit(DAEMON_OUTDATED_EXIT);
     }
     let offer = mint(config, label, scopes)?;
     tokio::time::sleep(ARM_WAIT).await;
@@ -280,16 +306,20 @@ pub async fn fetch_command(target: &str, version: Option<&str>, out: Option<&Pat
         // Only which release would be installed: nothing is downloaded, so
         // the app can compare it with a reind the host already has.
         let release = latest_installable(&client, target, version).await?;
-        println!(
-            "{}",
-            serde_json::json!({ "version": release, "target": target })
-        );
+        println!("{}", release_metadata_line(&release, target));
         return Ok(());
     };
     let fetched = fetch_verified(&client, update::configured_public_key(), target, version).await?;
     write_binary(out, &fetched.binary)?;
     println!("{}", serde_json::to_string(&fetched)?);
     Ok(())
+}
+
+/// What `fetch-release` prints without `--out`: which release would be
+/// installed, and nothing else (no checksum: nothing was downloaded). The
+/// desktop reads this shape apart from the one a download prints.
+pub fn release_metadata_line(version: &str, target: &str) -> String {
+    serde_json::json!({ "version": version, "target": target }).to_string()
 }
 
 /// The version of the release that would be installed for `target`, read
@@ -315,18 +345,21 @@ mod tests {
 
     #[test]
     fn the_forward_reaches_the_daemon_on_loopback() {
+        let at = |bind: &str| loopback_endpoint(bind.parse().unwrap()).unwrap();
+        assert_eq!(at("127.0.0.1:47800"), ("127.0.0.1".to_owned(), 47800));
+        assert_eq!(at("0.0.0.0:47801"), ("127.0.0.1".to_owned(), 47801));
+        assert_eq!(at("[::]:47800"), ("::1".to_owned(), 47800));
+        // A concrete loopback address is reached where it is bound.
+        assert_eq!(at("127.0.0.2:47802"), ("127.0.0.2".to_owned(), 47802));
+        assert_eq!(at("[::1]:47803"), ("::1".to_owned(), 47803));
         assert_eq!(
-            loopback_endpoint("127.0.0.1:47800".parse().unwrap()),
-            ("127.0.0.1".to_owned(), 47800)
+            at("[::ffff:127.0.0.3]:47804"),
+            ("127.0.0.3".to_owned(), 47804)
         );
-        assert_eq!(
-            loopback_endpoint("0.0.0.0:47801".parse().unwrap()),
-            ("127.0.0.1".to_owned(), 47801)
-        );
-        assert_eq!(
-            loopback_endpoint("[::]:47800".parse().unwrap()),
-            ("::1".to_owned(), 47800)
-        );
+        // A daemon on a network interface only is never offered.
+        for bind in ["192.168.1.20:47800", "[fd00::5]:47800", "100.64.0.9:47800"] {
+            assert!(loopback_endpoint(bind.parse().unwrap()).is_err(), "{bind}");
+        }
         assert_eq!(endpoint_text("::1", 47800), "[::1]:47800");
         assert_eq!(endpoint_text("127.0.0.1", 47800), "127.0.0.1:47800");
     }
@@ -352,9 +385,72 @@ mod tests {
             .unwrap()
             .expect("the running daemon arms this file");
         assert_eq!(file.endpoints, vec!["127.0.0.1:47855".to_owned()]);
+        assert!(
+            file.loopback_only,
+            "an SSH pairing pairs over loopback only"
+        );
         assert_eq!(file.scopes, PairScope::ALL.to_vec());
         let ttl = file.expires_at - chrono::Utc::now().timestamp();
         assert!(ttl > 0 && ttl <= SSH_PAIRING_TTL_SECS, "short-lived: {ttl}");
+    }
+
+    #[test]
+    fn an_ssh_pairing_is_refused_for_a_daemon_on_a_network_interface_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            bind: "192.168.1.20:47855".parse().unwrap(),
+            ..Config::default()
+        };
+        assert!(mint(&config, None, &PairScope::ALL).is_err());
+        assert!(
+            crate::remote::pairing::read_direct_pairing(dir.path())
+                .unwrap()
+                .is_none(),
+            "no secret was written"
+        );
+    }
+
+    #[test]
+    fn an_older_running_daemon_waits_for_a_restart() {
+        assert!(daemon_outdated(Some("2.6.0"), "2.7.0"));
+        assert!(daemon_outdated(Some("v2.6.9"), "2.7.0"));
+        assert!(
+            daemon_outdated(None, "2.7.0"),
+            "a daemon naming no version is old"
+        );
+        assert!(!daemon_outdated(Some("2.7.0"), "2.7.0"));
+        // A newer daemon (the person updated it) is left alone.
+        assert!(!daemon_outdated(Some("2.8.0"), "2.7.0"));
+        // A build whose own version cannot be read restarts nothing.
+        assert!(!daemon_outdated(Some("2.6.0"), "dev"));
+    }
+
+    #[test]
+    fn release_metadata_names_the_version_and_target_only() {
+        let line = release_metadata_line("2.7.0", "x86_64-unknown-linux-musl");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"version": "2.7.0", "target": "x86_64-unknown-linux-musl"})
+        );
+        // A download's line adds the checksum, and never the binary.
+        let fetched = FetchedRelease {
+            version: "2.7.0".into(),
+            target: "x86_64-unknown-linux-musl".into(),
+            sha256: "ab".repeat(32),
+            binary: vec![1, 2, 3],
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&fetched).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "version": "2.7.0",
+                "target": "x86_64-unknown-linux-musl",
+                "sha256": "ab".repeat(32),
+            })
+        );
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! know the host's key, rein reads the key without signing in
 //! (`args::scan_args`), shows its SHA-256 fingerprint, and only when the
 //! person confirms it appends exactly those lines to its own known-hosts
-//! file, which every later call checks beside the person's own files. A key
+//! file, which every later call checks beside the global files. The person's
+//! own files are never re-read or rewritten by rein: `ssh` reads them from
+//! their config, so a key that changed there is refused as changed. A key
 //! that changed is never offered: the person fixes their known hosts.
 
 use serde::Serialize;
@@ -19,8 +21,35 @@ pub struct Resolved {
     pub port: u16,
     /// The user name.
     pub user: String,
-    /// The person's own known-hosts files for this host.
-    pub user_known_hosts: Vec<String>,
+    /// The global known-hosts files for this host, which rein's own file
+    /// joins (`args::common_options`).
+    pub global_known_hosts: Vec<String>,
+    /// The person's `ControlPath` for this host, expanded; `None` when they
+    /// use none.
+    pub control_path: Option<String>,
+}
+
+/// Splits `ssh -G`'s list of paths, which it prints unquoted and joined by
+/// spaces. A word that cannot start a path (`Ann/…` after `C:/Users/Jo`) is
+/// the rest of the one before, so a folder with a space survives.
+pub fn split_paths(value: &str) -> Vec<String> {
+    let starts_path = |word: &str| {
+        let bytes = word.as_bytes();
+        word.starts_with(['/', '~', '%', '\\'])
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    };
+    let mut paths: Vec<String> = Vec::new();
+    for word in value.split(' ').filter(|word| !word.is_empty()) {
+        match paths.last_mut() {
+            Some(last) if !starts_path(word) => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => paths.push(word.to_owned()),
+        }
+    }
+    paths.retain(|path| path != "none");
+    paths
 }
 
 /// Reads `ssh -G` output: one lower-case keyword and its value per line.
@@ -38,12 +67,10 @@ pub fn parse_resolved(output: &str) -> Option<Resolved> {
             "hostname" => resolved.hostname = value.to_owned(),
             "port" => resolved.port = value.parse().unwrap_or(22),
             "user" => resolved.user = value.to_owned(),
-            "userknownhostsfile" => {
-                resolved.user_known_hosts = value
-                    .split_whitespace()
-                    .filter(|path| *path != "none")
-                    .map(str::to_owned)
-                    .collect();
+            "globalknownhostsfile" => resolved.global_known_hosts = split_paths(value),
+            "controlpath" => {
+                resolved.control_path =
+                    (value != "none" && !value.is_empty()).then(|| value.to_owned())
             }
             _ => {}
         }
@@ -114,23 +141,44 @@ mod tests {
     #[test]
     fn ssh_g_output_is_read_for_the_host_the_alias_names() {
         let output = "user me\nhostname box.example.com\nport 2222\n\
-                      userknownhostsfile /home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2\n\
+                      userknownhostsfile /home/Jo Ann/.ssh/known_hosts /home/Jo Ann/.ssh/known_hosts2\n\
+                      globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2\n\
+                      controlpath /home/Jo Ann/.ssh/cm-me@box.example.com:2222\n\
                       batchmode no\n";
         let resolved = parse_resolved(output).unwrap();
         assert_eq!(resolved.hostname, "box.example.com");
         assert_eq!(resolved.port, 2222);
         assert_eq!(resolved.user, "me");
         assert_eq!(
-            resolved.user_known_hosts,
-            vec!["/home/me/.ssh/known_hosts", "/home/me/.ssh/known_hosts2"]
+            resolved.global_known_hosts,
+            vec!["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
+        );
+        assert_eq!(
+            resolved.control_path.as_deref(),
+            Some("/home/Jo Ann/.ssh/cm-me@box.example.com:2222")
         );
         assert!(parse_resolved("batchmode no\n").is_none());
-        assert!(
-            parse_resolved("hostname h\nuserknownhostsfile none\n")
-                .unwrap()
-                .user_known_hosts
-                .is_empty()
+        let plain =
+            parse_resolved("hostname h\nglobalknownhostsfile none\ncontrolpath none\n").unwrap();
+        assert!(plain.global_known_hosts.is_empty());
+        assert_eq!(plain.control_path, None);
+    }
+
+    #[test]
+    fn spaced_paths_ssh_prints_unquoted_are_put_back_together() {
+        // `ssh -G` prints `C:\Users\Jo Ann\…` as `C:/Users/Jo Ann/…`, unquoted.
+        assert_eq!(
+            split_paths("C:/Users/Jo Ann/.ssh/known_hosts C:/ProgramData/ssh/ssh_known_hosts"),
+            vec![
+                "C:/Users/Jo Ann/.ssh/known_hosts",
+                "C:/ProgramData/ssh/ssh_known_hosts"
+            ]
         );
+        assert_eq!(
+            split_paths("/x/Jo Ann/.ssh/known_hosts /y/k2 ~/.ssh/k3"),
+            vec!["/x/Jo Ann/.ssh/known_hosts", "/y/k2", "~/.ssh/k3"]
+        );
+        assert!(split_paths("none").is_empty());
     }
 
     #[test]

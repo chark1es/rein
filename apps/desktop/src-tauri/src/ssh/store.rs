@@ -75,6 +75,15 @@ pub fn save(path: &Path, computers: &[SshComputer]) -> std::io::Result<()> {
     std::fs::rename(&staging, path)
 }
 
+/// Forgets `id`. A write that fails leaves the file as it was and returns
+/// the error, so the computer is still listed and Remove can be tried again,
+/// rather than reporting success and coming back at the next start.
+pub fn forget(path: &Path, id: &str) -> std::io::Result<()> {
+    let mut computers = load(path);
+    computers.retain(|computer| computer.id != id);
+    save(path, &computers)
+}
+
 /// A new random id.
 pub fn new_id() -> String {
     let mut bytes = [0u8; 8];
@@ -145,5 +154,36 @@ mod tests {
         assert_ne!(id, new_id());
         assert!(!valid_id("../../etc"));
         assert!(!valid_id("abc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_cannot_be_written_fails_and_keeps_the_computer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("config");
+        let path = store_path(&folder);
+        save(
+            &path,
+            &[computer("0123456789abcdef"), computer("fedcba9876543210")],
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = forget(&path, "0123456789abcdef");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err(), "the error goes back to the caller");
+        assert_eq!(
+            load(&path).len(),
+            2,
+            "still listed, so Remove can be retried"
+        );
+
+        forget(&path, "0123456789abcdef").unwrap();
+        let left: Vec<String> = load(&path)
+            .into_iter()
+            .map(|computer| computer.id)
+            .collect();
+        assert_eq!(left, vec!["fedcba9876543210".to_owned()]);
     }
 }

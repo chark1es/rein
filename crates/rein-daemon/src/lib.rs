@@ -645,6 +645,7 @@ fn direct_pair(
         endpoints: endpoints.clone(),
         label: label.clone(),
         scopes: direct_scopes(&scopes),
+        loopback_only: false,
     };
     let path = write_direct_pairing(&config.data_dir, &pairing)?;
     let payload = direct_payload(&endpoints, identity.public().noise_public, psk, label)?;
