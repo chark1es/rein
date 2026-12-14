@@ -256,10 +256,35 @@ export type TranscriptState = {
 };
 
 /**
+ * Folds a partial answer (only the entries changed after the cursor) into
+ * what was read before, by item id; a full answer replaces it.
+ */
+export function mergeTranscript(
+  previous: NativeSubagentTranscript | null,
+  next: NativeSubagentTranscript,
+): NativeSubagentTranscript {
+  if (!next.partial || !previous) return next;
+  if (next.entries.length === 0) return { ...previous, cursor: next.cursor };
+  const entries = [...previous.entries];
+  const index = new Map(entries.map((entry, position) => [entry.item.item_id, position]));
+  for (const entry of next.entries) {
+    const at = index.get(entry.item.item_id);
+    if (at === undefined) {
+      index.set(entry.item.item_id, entries.length);
+      entries.push(entry);
+    } else {
+      entries[at] = entry;
+    }
+  }
+  return { ...next, entries, partial: false, truncated: previous.truncated || next.truncated };
+}
+
+/**
  * Reads what one of the harness's own subagents did, from the harness's own
  * record of it on the thread's computer (ADR-156). Read again every
  * {@link TRANSCRIPT_POLL_MS} while the subagent is live, and once more when
- * it finishes, so the view follows it as T3 Code's child thread does.
+ * it finishes, so the view follows it as T3 Code's child thread does. Each
+ * read after the first asks only for what changed since the last one.
  */
 export function useNativeTranscript(
   threadId: ThreadId,
@@ -272,15 +297,16 @@ export function useNativeTranscript(
     error: null,
   });
   const [round, setRound] = useState(0);
-  const { task_id: taskId, harness, session_id: sessionId, started_at: startedAt } = subagent;
+  const { task_id: taskId } = subagent;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `round` is the reload trigger, and a live change reads once more as it finishes.
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
+    let current: NativeSubagentTranscript | null = null;
     const read = async () => {
       const { threadId: own, client } = threadTarget(threadId);
       if (!client) {
-        setState((current) => ({ ...current, loading: false, error: null }));
+        setState((previous) => ({ ...previous, loading: false, error: null }));
         return;
       }
       try {
@@ -290,19 +316,18 @@ export function useNativeTranscript(
             type: "get_native_subagent_transcript",
             thread_id: own,
             task_id: taskId,
-            harness: harness ?? null,
-            session_id: sessionId ?? null,
-            started_at: startedAt,
+            ...(current?.found ? { after: current.cursor } : {}),
           },
         });
         if (cancelled) return;
         if (response.type === "native_subagent_transcript") {
-          setState({ transcript: response.transcript, loading: false, error: null });
+          current = mergeTranscript(current, response.transcript);
+          setState({ transcript: current, loading: false, error: null });
         }
       } catch (error) {
         if (cancelled) return;
-        setState((current) => ({
-          ...current,
+        setState((previous) => ({
+          ...previous,
           loading: false,
           error: error instanceof Error ? error.message : String(error),
         }));
@@ -314,7 +339,7 @@ export function useNativeTranscript(
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [threadId, taskId, harness, sessionId, startedAt, live, round]);
+  }, [threadId, taskId, live, round]);
   return { ...state, reload: () => setRound((value) => value + 1) };
 }
 

@@ -280,7 +280,14 @@ function mockNativeTranscript(subagent: NativeSubagent): NativeSubagentTranscrip
       at: subagent.finished_at,
     });
   }
-  return { task_id: subagent.task_id, entries, found: true, truncated: false };
+  return {
+    task_id: subagent.task_id,
+    entries,
+    found: true,
+    truncated: false,
+    cursor: entries.length,
+    partial: false,
+  };
 }
 
 function toolCall(
@@ -3770,7 +3777,14 @@ class MockDaemon {
           if (last?.type !== "native_subagent_updated") {
             this.ok(frame.id, {
               type: "native_subagent_transcript",
-              transcript: { task_id: request.task_id, entries: [], found: false, truncated: false },
+              transcript: {
+                task_id: request.task_id,
+                entries: [],
+                found: false,
+                truncated: false,
+                cursor: 0,
+                partial: false,
+              },
             });
             return;
           }

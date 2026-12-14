@@ -383,6 +383,15 @@ pub struct NativeSubagentTranscript {
     /// Whether older entries were left out to keep the answer small.
     #[serde(default)]
     pub truncated: bool,
+    /// Where this read stopped. Passed back as `after`, the next read
+    /// carries only what changed since.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cursor: u64,
+    /// Whether `entries` are only those changed after the request's `after`
+    /// (merge them by item id into what was read before) rather than all.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// A request to spawn a child thread.
@@ -493,20 +502,18 @@ pub enum SubagentRequest {
     },
     /// Read what one of the harness's own subagents did (ADR-156), from the
     /// harness's own record of it on the thread's computer.
+    ///
+    /// Only a subagent the thread's journal records is read, and where to
+    /// look (harness, session, start) comes from that record.
     GetNativeSubagentTranscript {
         /// Thread whose harness ran it.
         thread_id: ThreadId,
         /// The harness's id for the subagent.
         task_id: String,
-        /// The harness that ran it; the thread's own when absent.
+        /// The `cursor` of the last answer: only what changed since is sent.
         #[serde(default)]
-        harness: Option<HarnessKind>,
-        /// The harness session it ran in, from its record.
-        #[serde(default)]
-        session_id: Option<String>,
-        /// When it started, from its record: narrows the search.
-        #[serde(default)]
-        started_at: Option<DateTime<Utc>>,
+        #[ts(optional, as = "Option<u32>")]
+        after: Option<u64>,
     },
 }
 

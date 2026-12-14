@@ -154,9 +154,6 @@ describe("a harness subagent's transcript (ADR-156)", () => {
         type: "get_native_subagent_transcript",
         thread_id: thread.thread_id,
         task_id: "a1",
-        harness: "claude_code",
-        session_id: "sess-1",
-        started_at: expect.any(String),
       },
     });
     fireEvent.click(screen.getByRole("button", { name: /Subagents/ }));
@@ -175,7 +172,14 @@ describe("a harness subagent's transcript (ADR-156)", () => {
     ]);
     request.mockResolvedValue({
       type: "native_subagent_transcript",
-      transcript: { task_id: "old", found: false, truncated: false, entries: [] },
+      transcript: {
+        task_id: "old",
+        found: false,
+        truncated: false,
+        entries: [],
+        cursor: 0,
+        partial: false,
+      },
     });
     render(<SubagentsPanel thread={thread} />);
     fireEvent.click(screen.getByRole("button", { name: /Open transcript/ }));

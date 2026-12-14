@@ -22,4 +22,14 @@ found: boolean,
 /**
  * Whether older entries were left out to keep the answer small.
  */
-truncated: boolean, };
+truncated: boolean, 
+/**
+ * Where this read stopped. Passed back as `after`, the next read
+ * carries only what changed since.
+ */
+cursor: number, 
+/**
+ * Whether `entries` are only those changed after the request's `after`
+ * (merge them by item id into what was read before) rather than all.
+ */
+partial: boolean, };

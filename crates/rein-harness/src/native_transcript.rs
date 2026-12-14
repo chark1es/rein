@@ -57,41 +57,264 @@ pub struct TranscriptLookup<'a> {
     pub started_at: Option<DateTime<Utc>>,
 }
 
-/// Reads one subagent's transcript. `config_home` is the harness's own folder
-/// ([`crate::harness_home`]). A harness with no such record answers
-/// `found: false`.
+/// Reads one subagent's transcript in full. `config_home` is the harness's
+/// own folder ([`crate::harness_home`]). A harness with no such record
+/// answers `found: false`.
 pub fn read_native_transcript(
     config_home: &Path,
     lookup: &TranscriptLookup<'_>,
 ) -> std::io::Result<NativeSubagentTranscript> {
-    let empty = NativeSubagentTranscript {
-        task_id: lookup.task_id.to_owned(),
+    match TranscriptTail::open(config_home, lookup) {
+        Some(mut tail) => {
+            tail.advance()?;
+            Ok(tail.answer(None))
+        }
+        None => Ok(not_found(lookup.task_id)),
+    }
+}
+
+/// The answer for a subagent whose record was not found.
+pub fn not_found(task_id: &str) -> NativeSubagentTranscript {
+    NativeSubagentTranscript {
+        task_id: task_id.to_owned(),
         entries: Vec::new(),
         found: false,
         truncated: false,
-    };
-    if !safe_id(lookup.task_id) || lookup.session_id.is_some_and(|id| !safe_id(id)) {
-        return Ok(empty);
+        cursor: 0,
+        partial: false,
     }
-    let path = match lookup.harness {
-        HarnessKind::ClaudeCode => claude_transcript_path(config_home, lookup),
-        HarnessKind::Codex => codex_rollout_path(config_home, lookup),
-        _ => None,
-    };
-    let Some(path) = path else {
-        return Ok(empty);
-    };
-    let reader = tail_reader(&path)?;
-    let (entries, truncated) = match lookup.harness {
-        HarnessKind::Codex => codex_entries(reader, lookup.task_id),
-        _ => claude_entries(reader),
-    };
-    Ok(NativeSubagentTranscript {
-        task_id: lookup.task_id.to_owned(),
-        entries,
-        found: true,
-        truncated,
-    })
+}
+
+/// One subagent's transcript, read as its file grows (ADR-156).
+///
+/// The file is found once and then read from where the last read stopped,
+/// through the same parser, so a transcript that is open while its subagent
+/// works costs only its new lines. Every entry remembers the byte offset of
+/// the line that last changed it, so an answer can carry only the entries
+/// changed after a client's cursor.
+pub struct TranscriptTail {
+    path: PathBuf,
+    harness: HarnessKind,
+    task_id: String,
+    /// Where reading began: past the first partial line of the newest
+    /// [`MAX_BYTES`] when the file was longer.
+    start: u64,
+    /// The end of the last complete line read.
+    offset: u64,
+    parser: ClaudeStreamParser,
+    entries: Vec<(NativeTranscriptEntry, u64)>,
+    text_open: bool,
+    truncated: bool,
+}
+
+impl TranscriptTail {
+    /// Finds the subagent's record. `None` when the harness keeps none, the
+    /// ids could name a path outside its folders, or it is not there (yet).
+    pub fn open(config_home: &Path, lookup: &TranscriptLookup<'_>) -> Option<Self> {
+        if !safe_id(lookup.task_id) || lookup.session_id.is_some_and(|id| !safe_id(id)) {
+            return None;
+        }
+        let path = match lookup.harness {
+            HarnessKind::ClaudeCode => claude_transcript_path(config_home, lookup),
+            HarnessKind::Codex => codex_rollout_path(config_home, lookup),
+            _ => None,
+        }?;
+        Some(Self {
+            path,
+            harness: lookup.harness,
+            task_id: lookup.task_id.to_owned(),
+            start: 0,
+            offset: 0,
+            parser: ClaudeStreamParser::new(),
+            entries: Vec::new(),
+            text_open: false,
+            truncated: false,
+        })
+    }
+
+    /// Reads the lines written since the last read. A file that shrank was
+    /// replaced, and is read again from its start.
+    pub fn advance(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        if len < self.offset {
+            self.start = 0;
+            self.offset = 0;
+            self.parser = ClaudeStreamParser::new();
+            self.entries.clear();
+            self.text_open = false;
+            self.truncated = false;
+        }
+        if self.offset == 0 && len > MAX_BYTES {
+            // Only the newest part, from the first whole line in it.
+            file.seek(SeekFrom::Start(len - MAX_BYTES))?;
+            let mut reader = BufReader::new(&mut file);
+            let mut partial = Vec::new();
+            let skipped = reader.read_until(b'\n', &mut partial)? as u64;
+            self.start = len - MAX_BYTES + skipped;
+            self.offset = self.start;
+            self.truncated = true;
+        }
+        if len == self.offset {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new(file.take(len - self.offset));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            // A line still being written is read once it is whole.
+            if read == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            let begin = self.offset;
+            self.offset += read as u64;
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end();
+            match self.harness {
+                HarnessKind::Codex => self.codex_line(text, self.offset),
+                _ => self.claude_line(text, begin, self.offset),
+            }
+        }
+        if self.entries.len() > MAX_ENTRIES {
+            let cut = self.entries.len() - MAX_ENTRIES;
+            self.entries.drain(..cut);
+            self.truncated = true;
+        }
+        Ok(())
+    }
+
+    /// The transcript for a client that last read up to `after`: only the
+    /// entries changed since (`partial`), or all of them when `after` is not
+    /// a cursor of this file.
+    pub fn answer(&self, after: Option<u64>) -> NativeSubagentTranscript {
+        let since = after.filter(|after| (self.start..=self.offset).contains(after));
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(_, touched)| since.is_none_or(|since| *touched > since))
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        NativeSubagentTranscript {
+            task_id: self.task_id.clone(),
+            entries,
+            found: true,
+            truncated: self.truncated,
+            cursor: self.offset,
+            partial: since.is_some(),
+        }
+    }
+
+    /// One line of Claude's subagent transcript, through the same parser the
+    /// live stream uses. A message's id is the offset of the line that began
+    /// it, so it is the same however the file is read.
+    fn claude_line(&mut self, line: &str, begin: u64, end: u64) {
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let kind = frame.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("assistant" | "user")) {
+            return;
+        }
+        let at = at_of(&frame);
+        // The task prompt: the subagent's first user line is plain text.
+        if kind == Some("user")
+            && let Some(prompt) = frame
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_str)
+        {
+            self.text_open = false;
+            self.entries.push((
+                NativeTranscriptEntry {
+                    item: Item::Message {
+                        item_id: format!("native-msg-{begin}"),
+                        role: MessageRole::User,
+                        text: shorten(prompt.trim(), MESSAGE_CHARS),
+                        attachments: Vec::new(),
+                    },
+                    at,
+                },
+                end,
+            ));
+            return;
+        }
+        for event in self.parser.push_line(line) {
+            match event {
+                HarnessEvent::TextDelta { text } => {
+                    if self.text_open
+                        && let Some((
+                            NativeTranscriptEntry {
+                                item:
+                                    Item::Message {
+                                        text: existing,
+                                        role: MessageRole::Assistant,
+                                        ..
+                                    },
+                                ..
+                            },
+                            touched,
+                        )) = self.entries.last_mut()
+                    {
+                        if existing.chars().count() < MESSAGE_CHARS {
+                            existing.push_str(&text);
+                            *touched = end;
+                        }
+                        continue;
+                    }
+                    self.text_open = true;
+                    self.entries.push((
+                        NativeTranscriptEntry {
+                            item: Item::Message {
+                                item_id: format!("native-msg-{begin}"),
+                                role: MessageRole::Assistant,
+                                text: shorten(&text, MESSAGE_CHARS),
+                                attachments: Vec::new(),
+                            },
+                            at,
+                        },
+                        end,
+                    ));
+                }
+                HarnessEvent::ToolCall { tool_call } => {
+                    self.text_open = false;
+                    upsert_tool(&mut self.entries, tool_call, at, end);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One line of a Codex rollout: an `item_completed` event of the
+    /// subagent's own thread becomes an entry.
+    fn codex_line(&mut self, line: &str, end: u64) {
+        if !line.contains("\"item_completed\"") {
+            return;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let payload = &frame["payload"];
+        if payload["type"].as_str() != Some("item_completed")
+            || payload["thread_id"].as_str() != Some(self.task_id.as_str())
+        {
+            return;
+        }
+        let at = at_of(&frame);
+        let started = payload["started_at_ms"]
+            .as_i64()
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .or(at)
+            .unwrap_or_else(Utc::now);
+        let completed = payload["completed_at_ms"]
+            .as_i64()
+            .and_then(DateTime::<Utc>::from_timestamp_millis);
+        if let Some(item) = codex_item(&payload["item"], started, completed) {
+            self.entries.push((NativeTranscriptEntry { item, at }, end));
+        }
+    }
 }
 
 fn safe_id(id: &str) -> bool {
@@ -100,22 +323,6 @@ fn safe_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-/// Opens `path` at most [`MAX_BYTES`] from its end, past the first partial
-/// line when it had to skip.
-fn tail_reader(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len <= MAX_BYTES {
-        return Ok(Box::new(BufReader::new(file)));
-    }
-    file.seek(SeekFrom::Start(len - MAX_BYTES))?;
-    let mut reader = BufReader::new(file.take(MAX_BYTES));
-    let mut partial = Vec::new();
-    reader.read_until(b'\n', &mut partial)?;
-    Ok(Box::new(reader))
 }
 
 /// Claude's project folder name for a working folder: every character that
@@ -200,154 +407,34 @@ fn shorten(text: &str, max: usize) -> String {
     short
 }
 
-/// Keeps the newest [`MAX_ENTRIES`].
-fn bounded(mut entries: Vec<NativeTranscriptEntry>) -> (Vec<NativeTranscriptEntry>, bool) {
-    if entries.len() <= MAX_ENTRIES {
-        return (entries, false);
-    }
-    let cut = entries.len() - MAX_ENTRIES;
-    entries.drain(..cut);
-    (entries, true)
-}
-
-/// Builds the entries from Claude's subagent transcript, through the same
-/// parser the live stream uses.
-fn claude_entries(reader: Box<dyn BufRead>) -> (Vec<NativeTranscriptEntry>, bool) {
-    let mut parser = ClaudeStreamParser::new();
-    let mut entries: Vec<NativeTranscriptEntry> = Vec::new();
-    let mut text_open = false;
-    let mut messages = 0usize;
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let kind = frame.get("type").and_then(Value::as_str);
-        if !matches!(kind, Some("assistant" | "user")) {
-            continue;
-        }
-        let at = at_of(&frame);
-        // The task prompt: the subagent's first user line is plain text.
-        if kind == Some("user")
-            && let Some(prompt) = frame
-                .get("message")
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_str)
-        {
-            text_open = false;
-            messages += 1;
-            entries.push(NativeTranscriptEntry {
-                item: Item::Message {
-                    item_id: format!("native-msg-{messages}"),
-                    role: MessageRole::User,
-                    text: shorten(prompt.trim(), MESSAGE_CHARS),
-                    attachments: Vec::new(),
-                },
-                at,
-            });
-            continue;
-        }
-        for event in parser.push_line(&line) {
-            match event {
-                HarnessEvent::TextDelta { text } => {
-                    if text_open
-                        && let Some(NativeTranscriptEntry {
-                            item:
-                                Item::Message {
-                                    text: existing,
-                                    role: MessageRole::Assistant,
-                                    ..
-                                },
-                            ..
-                        }) = entries.last_mut()
-                    {
-                        if existing.chars().count() < MESSAGE_CHARS {
-                            existing.push_str(&text);
-                        }
-                        continue;
-                    }
-                    text_open = true;
-                    messages += 1;
-                    entries.push(NativeTranscriptEntry {
-                        item: Item::Message {
-                            item_id: format!("native-msg-{messages}"),
-                            role: MessageRole::Assistant,
-                            text: shorten(&text, MESSAGE_CHARS),
-                            attachments: Vec::new(),
-                        },
-                        at,
-                    });
-                }
-                HarnessEvent::ToolCall { tool_call } => {
-                    text_open = false;
-                    upsert_tool(&mut entries, tool_call, at);
-                }
-                _ => {}
-            }
-        }
-        // Each assistant frame is one block; the next text starts a new
-        // paragraph only after a tool call, as the thread shows it.
-    }
-    bounded(entries)
-}
-
 fn upsert_tool(
-    entries: &mut Vec<NativeTranscriptEntry>,
+    entries: &mut Vec<(NativeTranscriptEntry, u64)>,
     tool_call: ToolCall,
     at: Option<DateTime<Utc>>,
+    end: u64,
 ) {
-    let existing = entries.iter_mut().rev().find(|entry| {
+    let existing = entries.iter_mut().rev().find(|(entry, _)| {
         matches!(&entry.item, Item::ToolCall { tool_call: known, .. } if known.tool_call_id == tool_call.tool_call_id)
     });
     match existing {
-        Some(entry) => {
+        Some((entry, touched)) => {
             entry.item = Item::ToolCall {
                 item_id: tool_call.tool_call_id.clone(),
                 tool_call,
             };
+            *touched = end;
         }
-        None => entries.push(NativeTranscriptEntry {
-            item: Item::ToolCall {
-                item_id: tool_call.tool_call_id.clone(),
-                tool_call,
+        None => entries.push((
+            NativeTranscriptEntry {
+                item: Item::ToolCall {
+                    item_id: tool_call.tool_call_id.clone(),
+                    tool_call,
+                },
+                at,
             },
-            at,
-        }),
+            end,
+        )),
     }
-}
-
-/// Builds the entries from a Codex rollout: the `item_completed` events of
-/// the subagent's own thread.
-fn codex_entries(reader: Box<dyn BufRead>, thread_id: &str) -> (Vec<NativeTranscriptEntry>, bool) {
-    let mut entries = Vec::new();
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        if !line.contains("\"item_completed\"") {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let payload = &frame["payload"];
-        if payload["type"].as_str() != Some("item_completed")
-            || payload["thread_id"].as_str() != Some(thread_id)
-        {
-            continue;
-        }
-        let at = at_of(&frame);
-        let started = payload["started_at_ms"]
-            .as_i64()
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
-            .or(at)
-            .unwrap_or_else(Utc::now);
-        let completed = payload["completed_at_ms"]
-            .as_i64()
-            .and_then(DateTime::<Utc>::from_timestamp_millis);
-        if let Some(item) = codex_item(&payload["item"], started, completed) {
-            entries.push(NativeTranscriptEntry { item, at });
-        }
-    }
-    bounded(entries)
 }
 
 fn codex_item(
@@ -552,6 +639,69 @@ mod tests {
             ]
         );
         assert!(transcript.entries[0].at.is_some());
+    }
+
+    /// A transcript open while its subagent works is read on from where the
+    /// last read stopped, and an answer after a cursor carries only what
+    /// changed: the tool call that finished and the new reply.
+    #[test]
+    fn a_growing_transcript_is_read_from_its_cursor() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let path = home
+            .path()
+            .join("projects/-w/sess-1/subagents/agent-a5cf.jsonl");
+        write(&path, &CLAUDE_LINES[..5]);
+        let lookup = TranscriptLookup {
+            harness: HarnessKind::ClaudeCode,
+            task_id: "a5cf",
+            session_id: Some("sess-1"),
+            workspace: Some(Path::new("/w")),
+            started_at: None,
+        };
+        let mut tail = TranscriptTail::open(home.path(), &lookup).expect("found");
+        tail.advance().unwrap();
+        let first = tail.answer(None);
+        assert!(!first.partial);
+        assert_eq!(first.entries.len(), 2, "{:?}", first.entries);
+        assert!(matches!(
+            &first.entries[1].item,
+            Item::ToolCall { tool_call, .. } if tool_call.status == ToolCallStatus::Running
+        ));
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{}", CLAUDE_LINES[5]).unwrap();
+        // The reply is still being written: it is not read yet.
+        write!(file, "{}", &CLAUDE_LINES[6][..40]).unwrap();
+        file.flush().unwrap();
+        tail.advance().unwrap();
+        let second = tail.answer(Some(first.cursor));
+        assert!(second.partial);
+        assert_eq!(second.entries.len(), 1, "{:?}", second.entries);
+        assert!(matches!(
+            &second.entries[0].item,
+            Item::ToolCall { tool_call, .. } if tool_call.status == ToolCallStatus::Completed
+        ));
+
+        writeln!(file, "{}", &CLAUDE_LINES[6][40..]).unwrap();
+        file.flush().unwrap();
+        tail.advance().unwrap();
+        let third = tail.answer(Some(second.cursor));
+        assert_eq!(third.entries.len(), 1, "{:?}", third.entries);
+        assert!(matches!(
+            &third.entries[0].item,
+            Item::Message { role: MessageRole::Assistant, text, .. } if text == "The Write call succeeded."
+        ));
+        // Nothing new: nothing sent.
+        tail.advance().unwrap();
+        assert!(tail.answer(Some(third.cursor)).entries.is_empty());
+        // A cursor that is not this file's gets everything.
+        let all = tail.answer(Some(third.cursor + 1_000));
+        assert!(!all.partial);
+        assert_eq!(all.entries.len(), 3);
     }
 
     #[test]

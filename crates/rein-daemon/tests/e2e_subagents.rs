@@ -896,6 +896,138 @@ fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarne
     FakeHarness::with_session_scripts(vec![first, second]).with_kind(HarnessKind::Codex)
 }
 
+/// Sends one request over the websocket as a signed-in client.
+async fn ws_request(
+    daemon: &TestDaemon,
+    body: rein_protocol::ClientRequest,
+) -> Result<rein_protocol::ResponseBody, rein_protocol::ProtoError> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let token = rein_daemon::auth::TokenStore::new(&daemon.data_dir)
+        .load()
+        .expect("read token")
+        .expect("token exists");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws?token={token}", daemon.addr))
+            .await
+            .expect("connect");
+    let frames = [
+        rein_protocol::ClientRequest::Hello {
+            protocol_version: rein_protocol::PROTOCOL_VERSION,
+            device: rein_protocol::DeviceInfo {
+                device_id: rein_protocol::DeviceId::new("dev_transcripts"),
+                name: "test".into(),
+                platform: "linux".into(),
+                app_version: "0.0.0".into(),
+            },
+        },
+        body,
+    ];
+    let mut answer = None;
+    for (id, body) in frames.into_iter().enumerate() {
+        let frame = rein_protocol::ClientFrame {
+            id: id as u64,
+            body,
+        };
+        ws.send(Message::Text(
+            serde_json::to_string(&frame).expect("frame").into(),
+        ))
+        .await
+        .expect("send");
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), ws.next())
+                .await
+                .expect("a frame")
+                .expect("open")
+                .expect("websocket");
+            if let Message::Text(text) = message
+                && let rein_protocol::ServerFrame::Response { id: got, result } =
+                    serde_json::from_str(&text).expect("server frame")
+                && got == id as u64
+            {
+                answer = Some(result);
+                break;
+            }
+        }
+    }
+    answer.expect("an answer")
+}
+
+/// A transcript is read only for a subagent the thread's journal records,
+/// and where to look comes from that record, never from the request.
+#[tokio::test]
+async fn the_transcript_endpoint_reads_only_a_recorded_subagent() {
+    let recorded = rein_protocol::NativeSubagent {
+        task_id: "agent_recorded".into(),
+        tool_call_id: None,
+        title: "Explore".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Completed,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: None,
+    };
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(recorded),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])));
+    let daemon = boot_with_catalog(Arc::new(catalog)).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .manager
+        .native_subagents(&parent)
+        .await
+        .expect("journal")
+        .is_empty()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let read = |task_id: &str| {
+        let body = rein_protocol::ClientRequest::Subagent {
+            request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
+                thread_id: parent.clone(),
+                task_id: task_id.into(),
+                after: None,
+            },
+        };
+        let daemon = &daemon;
+        async move { ws_request(daemon, body).await }
+    };
+    // A task id the thread never ran (a Codex rollout id, say) is refused
+    // before anything on disk is looked at.
+    let refused = read("01a272a7-8f06-71b2-bc40-ec88dc0ae341")
+        .await
+        .expect_err("not this thread's");
+    assert_eq!(refused.code, rein_protocol::ProtoErrorCode::NotFound);
+    // The recorded one is looked up (and is simply not on this disk).
+    match read("agent_recorded").await.expect("read") {
+        rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => {
+            assert!(!transcript.found);
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
 /// A follow-up's result is that run's own: an answer of nothing when the
 /// run said nothing, and only the run's usage, never the run before's.
 #[tokio::test]
