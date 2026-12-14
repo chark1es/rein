@@ -13,6 +13,7 @@ import type {
   ServerFrame,
   TerminalExitNotice,
   TransportStatus,
+  TunnelCloseReason,
 } from "@/gen";
 
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
@@ -29,6 +30,7 @@ import {
   emitHarnessModelsFrame,
   emitHarnessSetupFrame,
   emitImportFrame,
+  emitLocalServersFrame,
   emitProjectCloneFrame,
   emitProxyFrame,
   emitScheduleFrame,
@@ -79,6 +81,8 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** Requests only a daemon that reports `hello.local_servers` understands (ADR-158). */
+const LOCAL_SERVER_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["local_servers"]);
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
 const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "regenerate_thread_title",
@@ -1005,6 +1009,15 @@ export class ReinClient {
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
   private promptEnhancementSupported = false;
+  /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
+  private localServersSupported = false;
+  private readonly tunnelClosedListeners = new Set<
+    (closed: { streamId: number; reason: TunnelCloseReason }) => void
+  >();
+  /** A socket that finished its hello is open; its daemon connection lives. */
+  private sessionLive = false;
+  private readonly sessionEndListeners = new Set<() => void>();
+  private readonly stopListeners = new Set<() => void>();
   /** Whether the daemon stores a computer colour (ADR-150). */
   private machineAppearanceSupported = false;
   private snapshot: ConnectionSnapshot;
@@ -1069,6 +1082,8 @@ export class ReinClient {
 
   stop(): void {
     this.stopped = true;
+    this.endSession();
+    for (const listener of [...this.stopListeners]) listener();
     this.handshaken = false;
     this.removeWakeListeners();
     this.clearReconnect();
@@ -1291,6 +1306,59 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached lists a thread's dev servers and opens
+   * preview tunnels (ADR-158). `false` before the first hello and for an
+   * older daemon.
+   */
+  get localServers(): boolean {
+    return this.localServersSupported;
+  }
+
+  /**
+   * Whether this client reaches its daemon over the plain loopback socket:
+   * the daemon runs on this computer, so its servers open as `localhost`.
+   */
+  get sameComputer(): boolean {
+    return this.options.transportLabel === "direct";
+  }
+
+  /** Whether this client talks to the demo's mock daemon, not a real one. */
+  get isMock(): boolean {
+    return this.options.transportLabel === "mock";
+  }
+
+  /**
+   * The daemon connection behind this client ended: its socket closed, a new
+   * one replaced it, or the client stopped. Whatever lived on that connection
+   * (preview tunnels, ADR-158) is gone. A `degraded` path that keeps its
+   * encrypted session is not an end: the daemon still holds the connection.
+   */
+  onSessionEnd(listener: () => void): () => void {
+    this.sessionEndListeners.add(listener);
+    return () => this.sessionEndListeners.delete(listener);
+  }
+
+  /** The client was stopped for good (its computer was removed or replaced). */
+  onStop(listener: () => void): () => void {
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private endSession(): void {
+    if (!this.sessionLive) return;
+    this.sessionLive = false;
+    for (const listener of [...this.sessionEndListeners]) listener();
+  }
+
+  /** A preview tunnel this client opened closed (ADR-158). */
+  onTunnelClosed(
+    listener: (closed: { streamId: number; reason: TunnelCloseReason }) => void,
+  ): () => void {
+    this.tunnelClosedListeners.add(listener);
+    return () => this.tunnelClosedListeners.delete(listener);
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
    * subscribe replay) to finish instead of racing it, and an idempotent
    * request that is cut off by a dropped connection is sent again after each
@@ -1333,6 +1401,9 @@ export class ReinClient {
     }
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
+    }
+    if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
     }
     // Checked after the handshake, so a colour picked while a slow hello was
     // still on its way never reaches a daemon that cannot store it.
@@ -1472,6 +1543,8 @@ export class ReinClient {
 
   private openSocket(): void {
     if (this.stopped || this.fatal) return;
+    // A new socket is a new daemon connection: the old one's state is gone.
+    this.endSession();
 
     this.socketOpen = false;
     this.transportDegraded = false;
@@ -1561,6 +1634,7 @@ export class ReinClient {
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.localServersSupported = hello.local_servers ?? false;
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
@@ -1652,6 +1726,7 @@ export class ReinClient {
         // replays the same range. Reads and lists still work meanwhile.
       } finally {
         this.handshaken = true;
+        this.sessionLive = true;
         this.settleHandshakeWaiters(null);
         this.lastInboundAt = Date.now();
         this.scheduleLiveness();
@@ -1998,6 +2073,19 @@ export class ReinClient {
       return;
     }
 
+    // Dev servers of the thread this client watches, and its tunnels'
+    // closes (ADR-158); neither is replayed.
+    if (frame.kind === "local_servers_changed") {
+      emitLocalServersFrame(this, frame.view);
+      return;
+    }
+    if (frame.kind === "tunnel_closed") {
+      for (const listener of [...this.tunnelClosedListeners]) {
+        listener({ streamId: frame.stream_id, reason: frame.reason });
+      }
+      return;
+    }
+
     // The daemon left out transcript detail of threads this client does not
     // follow; the cursor moves past it so a resume does not ask for it
     // (ADR-114). Held during a replay: moving `lastSeq` then would drop the
@@ -2092,6 +2180,7 @@ export class ReinClient {
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
+    this.endSession();
     this.socketOpen = false;
     this.transportDegraded = false;
     this.transport = null;

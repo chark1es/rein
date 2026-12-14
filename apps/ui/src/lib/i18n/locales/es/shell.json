@@ -402,6 +402,10 @@
       "message": "Este daemon todavía no puede hacer eso con los hilos.",
       "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
     },
+    "localServersUnsupported": {
+      "message": "Este ordenador todavía no puede mostrar servidores de desarrollo.",
+      "hint": "Actualiza rein en ese ordenador para abrir los servidores que inician sus hilos."
+    },
     "machineAppearanceUnsupported": {
       "message": "Este ordenador todavía no puede guardar un color.",
       "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."

@@ -364,7 +364,8 @@ body {
   background: var(--fill);
   color: var(--fg);
 }
-.q-ibtn[disabled] {
+.q-ibtn[disabled],
+.q-ibtn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -8412,6 +8413,19 @@ html.q-scanning #root {
 .q-pv .q-pv-state p {
   margin: 0 0 12px;
   max-width: 46ch;
+}
+.q-pv-via {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A server's address never shrinks for the note beside it. */
+.q-pv-bar .q-pv-name:has(+ .q-pv-via) {
+  flex: none;
+  max-width: 60%;
 }
 .q-pv-full-bar {
   flex: none;
