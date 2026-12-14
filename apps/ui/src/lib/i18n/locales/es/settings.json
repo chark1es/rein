@@ -1703,7 +1703,8 @@
       "trusted_many": "Aprobado · {{count}} acciones",
       "trusted_other": "Aprobado · {{count}} acciones",
       "changed": "Cambió desde la aprobación",
-      "untrusted": "No aprobado"
+      "untrusted": "No aprobado",
+      "olderApproved": "Una versión anterior sigue aprobada"
     },
     "baseBranch": {
       "label": "Rama base",
@@ -1726,6 +1727,7 @@
       "recursive": "Todos los submódulos",
       "top_level": "Solo el nivel superior",
       "none": "Ninguno"
-    }
+    },
+    "withdraw": "Retirar aprobación"
   }
 }

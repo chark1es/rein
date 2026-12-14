@@ -17,6 +17,7 @@ import { getClient, useApp } from "@/lib/store/appStore";
 import { useProjects } from "../projects/store";
 import {
   openReview,
+  revokeProjectConfig,
   saveProjectConfigDefaults,
   saveProjectOverrides,
   useProjectConfig,
@@ -35,7 +36,14 @@ function useSourceWords() {
 /** How the file stands on this computer, in words and a tone. */
 function TrustStatus({ view }: { view: ProjectConfigView }) {
   const { t } = useTranslation("settings");
-  if (!view.present) return <span className="q-pc-status">{t("projectConfig.status.none")}</span>;
+  if (!view.present)
+    return (
+      <span className="q-pc-status">
+        {view.has_approvals
+          ? `${t("projectConfig.status.none")} · ${t("projectConfig.status.olderApproved")}`
+          : t("projectConfig.status.none")}
+      </span>
+    );
   if (view.error)
     return <span className="q-pc-status danger">{t("projectConfig.status.unreadable")}</span>;
   if (view.trust === "trusted")
@@ -136,7 +144,19 @@ function ProjectGroup({ project }: { project: Project }) {
                 <TrustStatus view={view} />
               </div>
             </div>
-            <div className="ctl" style={{ justifyContent: "flex-end" }}>
+            <div className="ctl gap-2" style={{ justifyContent: "flex-end" }}>
+              {/* Every approval this computer keeps, not only the current
+                  file's: an older content still runs in a worktree that has
+                  it, so it can go even when the file changed or is gone. */}
+              {view.has_approvals ? (
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  onClick={() => void revokeProjectConfig(view)}
+                >
+                  {t("projectConfig.withdraw")}
+                </button>
+              ) : null}
               {view.present ? (
                 <button
                   type="button"

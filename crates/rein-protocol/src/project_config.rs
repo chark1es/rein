@@ -232,6 +232,13 @@ pub struct ProjectConfigView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub trust: Option<ProjectConfigTrust>,
+    /// Whether this computer keeps any approval for the project, whatever the
+    /// file holds now: an older approved content still runs in a worktree
+    /// that has it, so it can be withdrawn even when the file changed or is
+    /// gone. Older daemons leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional)]
+    pub has_approvals: bool,
     /// The project's overrides on this computer.
     pub overrides: ProjectConfigOverrides,
     /// This computer's settings.

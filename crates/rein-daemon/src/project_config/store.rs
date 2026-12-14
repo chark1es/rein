@@ -351,6 +351,7 @@ impl ProjectConfigStore {
             error,
             warnings,
             trust,
+            has_approvals: !entry.trusted_hashes.is_empty(),
             overrides: entry.overrides,
             defaults: self.defaults(),
             resolved: self.resolve(folder),
@@ -747,6 +748,47 @@ mod tests {
         store.set_trust(dir.path(), None).unwrap();
         for hash in &hashes {
             assert_eq!(store.trust(&project, hash), ProjectConfigTrust::Untrusted);
+        }
+    }
+
+    /// Approved A, then the file became B (or went away): the view still
+    /// says the project keeps an approval, withdrawing it works without
+    /// approving B, and restoring A afterwards asks again.
+    #[test]
+    fn an_older_approval_can_be_withdrawn_after_the_file_changed_or_went() {
+        let host = HostId::new("h");
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ProjectConfigStore::in_memory();
+            let a = serde_json::json!({"scripts": [{"name": "Test", "command": "echo a"}]});
+            write(dir.path(), a.clone());
+            let hash_a = read_folder(dir.path()).hash.unwrap();
+            store.set_trust(dir.path(), Some(&hash_a)).unwrap();
+            assert!(store.view(&host, &read_folder(dir.path())).has_approvals);
+
+            if gone {
+                std::fs::remove_file(dir.path().join(PROJECT_CONFIG_FILE)).unwrap();
+            } else {
+                write(
+                    dir.path(),
+                    serde_json::json!({"scripts": [{"name": "Test", "command": "echo b"}]}),
+                );
+            }
+            let changed = store.view(&host, &read_folder(dir.path()));
+            assert!(changed.has_approvals, "gone: {gone}");
+            assert_ne!(changed.trust, Some(ProjectConfigTrust::Trusted));
+
+            store.set_trust(dir.path(), None).unwrap();
+            assert!(!store.view(&host, &read_folder(dir.path())).has_approvals);
+
+            write(dir.path(), a);
+            let restored = read_folder(dir.path());
+            assert_eq!(restored.hash.as_deref(), Some(hash_a.as_str()));
+            assert_eq!(store.approved(&restored, None), Err(RunRefusal::Untrusted));
+            assert_eq!(
+                store.view(&host, &restored).trust,
+                Some(ProjectConfigTrust::Untrusted)
+            );
         }
     }
 

@@ -1645,7 +1645,8 @@
       "unreadable": "无法读取",
       "trusted_other": "已批准 · {{count}} 个操作",
       "changed": "批准后已更改",
-      "untrusted": "未批准"
+      "untrusted": "未批准",
+      "olderApproved": "较早的版本仍处于已批准状态"
     },
     "baseBranch": {
       "label": "基础分支",
@@ -1668,6 +1669,7 @@
       "recursive": "所有子模块",
       "top_level": "仅顶层",
       "none": "不检出"
-    }
+    },
+    "withdraw": "撤销批准"
   }
 }

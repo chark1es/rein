@@ -1645,7 +1645,8 @@
       "unreadable": "読み取れません",
       "trusted_other": "承認済み · {{count}} 件のアクション",
       "changed": "承認後に変更あり",
-      "untrusted": "未承認"
+      "untrusted": "未承認",
+      "olderApproved": "以前のバージョンが承認されたままです"
     },
     "baseBranch": {
       "label": "ベースブランチ",
@@ -1668,6 +1669,7 @@
       "recursive": "すべてのサブモジュール",
       "top_level": "最上位のみ",
       "none": "なし"
-    }
+    },
+    "withdraw": "承認を取り消す"
   }
 }

@@ -1674,7 +1674,8 @@
       "trusted_one": "Approved · {{count}} action",
       "trusted_other": "Approved · {{count}} actions",
       "changed": "Changed since approved",
-      "untrusted": "Not approved"
+      "untrusted": "Not approved",
+      "olderApproved": "An earlier version is still approved"
     },
     "baseBranch": {
       "label": "Base branch",
@@ -1697,6 +1698,7 @@
       "recursive": "Every submodule",
       "top_level": "Top level only",
       "none": "None"
-    }
+    },
+    "withdraw": "Withdraw approval"
   }
 }
