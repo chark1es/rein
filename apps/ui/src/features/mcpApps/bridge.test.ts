@@ -1,0 +1,282 @@
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  APP_MAX_HEIGHT,
+  APP_MIN_HEIGHT,
+  type AppHost,
+  AppRefusal,
+  createAppBridge,
+  MAX_APP_CALLS_IN_FLIGHT,
+  MAX_APP_MESSAGE_BYTES,
+  RPC_INVALID_PARAMS,
+  RPC_INVALID_REQUEST,
+  RPC_METHOD_NOT_FOUND,
+  RPC_REFUSED,
+  readAppMessage,
+  runAppTool,
+} from "./bridge";
+
+type Posted = {
+  id?: unknown;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: { code: number; message: string };
+};
+
+function host(overrides: Partial<AppHost> = {}): AppHost & { posted: Posted[] } {
+  const posted: Posted[] = [];
+  return {
+    posted,
+    post: (message) => posted.push(message as Posted),
+    hostContext: () => ({
+      theme: "dark",
+      displayMode: "inline",
+      availableDisplayModes: ["inline"],
+      containerDimensions: { width: 600, maxHeight: APP_MAX_HEIGHT },
+      locale: "en",
+      timeZone: "UTC",
+      platform: "desktop",
+      userAgent: "rein/test",
+      deviceCapabilities: { touch: false, hover: true },
+      safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+    }),
+    hostVersion: "9.9.9",
+    toolInput: { values: [1, 2] },
+    toolResult: { content: [], structuredContent: { ok: true } },
+    callTool: vi.fn(async () => ({ content: [{ type: "text", text: "done" }] })),
+    readResource: vi.fn(async () => ({ contents: [] })),
+    openLink: vi.fn(async () => undefined),
+    sendMessage: vi.fn(async () => undefined),
+    onSize: vi.fn(),
+    ...overrides,
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("readAppMessage", () => {
+  it("refuses what is not a JSON-RPC 2.0 message", () => {
+    expect(readAppMessage("hello")).toHaveProperty("refused");
+    expect(readAppMessage({ jsonrpc: "1.0", method: "x" })).toHaveProperty("refused");
+    expect(readAppMessage({ jsonrpc: "2.0" })).toHaveProperty("refused");
+    expect(readAppMessage({ jsonrpc: "2.0", id: {}, method: "x" })).toHaveProperty("refused");
+    expect(readAppMessage({ jsonrpc: "2.0", id: 1, method: "x", params: [1] })).toHaveProperty(
+      "refused",
+    );
+    expect(readAppMessage({ jsonrpc: "2.0", method: "m".repeat(200) })).toHaveProperty("refused");
+    const cyclic: Record<string, unknown> = { jsonrpc: "2.0", method: "x" };
+    cyclic.self = cyclic;
+    expect(readAppMessage(cyclic)).toHaveProperty("refused", "unserializable");
+  });
+
+  it("refuses an oversized message but keeps its id to answer", () => {
+    const big = {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { blob: "x".repeat(MAX_APP_MESSAGE_BYTES) },
+    };
+    expect(readAppMessage(big)).toEqual({ refused: "too large", id: 7 });
+  });
+
+  it("accepts requests, notifications and responses", () => {
+    expect(readAppMessage({ jsonrpc: "2.0", id: 1, method: "ping" })).not.toHaveProperty("refused");
+    expect(
+      readAppMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }),
+    ).not.toHaveProperty("refused");
+    expect(readAppMessage({ jsonrpc: "2.0", id: "a", result: {} })).not.toHaveProperty("refused");
+  });
+});
+
+describe("createAppBridge", () => {
+  it("answers ui/initialize and sends the call once the app is ready", () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+    const answer = app.posted[0];
+    expect(answer?.id).toBe(1);
+    expect(answer?.result).toMatchObject({
+      protocolVersion: "2026-01-26",
+      hostInfo: { name: "rein", version: "9.9.9" },
+      hostContext: { theme: "dark" },
+    });
+    expect(bridge.initialized()).toBe(false);
+    bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    expect(app.posted.slice(1).map((message) => message.method)).toEqual([
+      "ui/notifications/tool-input",
+      "ui/notifications/tool-result",
+    ]);
+    expect(app.posted[1]?.params).toEqual({ arguments: { values: [1, 2] } });
+    // A second "initialized" does not resend the call.
+    bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    expect(app.posted).toHaveLength(3);
+    bridge.contextChanged();
+    expect(app.posted[3]?.method).toBe("ui/notifications/host-context-changed");
+  });
+
+  it("rejects unknown methods and malformed messages with JSON-RPC errors", () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({ jsonrpc: "2.0", id: 2, method: "ui/update-model-context", params: {} });
+    expect(app.posted[0]?.error?.code).toBe(RPC_METHOD_NOT_FOUND);
+    bridge.receive({ jsonrpc: "2.0", id: 3, method: "tools/call", params: [] });
+    expect(app.posted[1]?.error?.code).toBe(RPC_INVALID_REQUEST);
+    bridge.receive({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: 5 } });
+    expect(app.posted[2]?.error?.code).toBe(RPC_INVALID_PARAMS);
+    bridge.receive({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "ui/open-link",
+      params: { url: "javascript:alert(1)" },
+    });
+    expect(app.posted[3]?.error?.code).toBe(RPC_INVALID_PARAMS);
+    expect(app.openLink).not.toHaveBeenCalled();
+    // An unknown notification is dropped without an answer.
+    bridge.receive({ jsonrpc: "2.0", method: "notifications/whatever" });
+    expect(app.posted).toHaveLength(4);
+  });
+
+  it("runs tool calls through the host and returns their result", async () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "refresh", arguments: { a: 1 } },
+    });
+    await flush();
+    expect(app.callTool).toHaveBeenCalledWith("refresh", { a: 1 });
+    expect(app.posted[0]).toMatchObject({
+      id: 9,
+      result: { content: [{ type: "text", text: "done" }] },
+    });
+  });
+
+  it("turns a refusal into a JSON-RPC error the app can read", async () => {
+    const app = host({
+      callTool: vi.fn(async () => {
+        throw new AppRefusal("declined by the person");
+      }),
+    });
+    const bridge = createAppBridge(app);
+    bridge.receive({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "write" } });
+    await flush();
+    expect(app.posted[0]?.error).toEqual({ code: RPC_REFUSED, message: "declined by the person" });
+  });
+
+  it("bounds the calls an app may have waiting", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const app = host({
+      callTool: vi.fn(async () => {
+        await gate;
+        return { content: [] };
+      }),
+    });
+    const bridge = createAppBridge(app);
+    for (let id = 1; id <= MAX_APP_CALLS_IN_FLIGHT + 1; id += 1) {
+      bridge.receive({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "slow" } });
+    }
+    expect(app.callTool).toHaveBeenCalledTimes(MAX_APP_CALLS_IN_FLIGHT);
+    expect(app.posted[0]).toMatchObject({
+      id: MAX_APP_CALLS_IN_FLIGHT + 1,
+      error: { code: RPC_REFUSED },
+    });
+    release();
+    await flush();
+  });
+
+  it("clamps the size the app reports", () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({
+      jsonrpc: "2.0",
+      method: "ui/notifications/size-changed",
+      params: { height: 99_999 },
+    });
+    bridge.receive({
+      jsonrpc: "2.0",
+      method: "ui/notifications/size-changed",
+      params: { height: 3 },
+    });
+    expect(app.onSize).toHaveBeenNthCalledWith(1, APP_MAX_HEIGHT);
+    expect(app.onSize).toHaveBeenNthCalledWith(2, APP_MIN_HEIGHT);
+  });
+
+  it("takes only user text as a message", async () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/message",
+      params: { role: "assistant", content: [{ type: "text", text: "hi" }] },
+    });
+    bridge.receive({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "ui/message",
+      params: { role: "user", content: [{ type: "image", data: "x" }] },
+    });
+    bridge.receive({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "ui/message",
+      params: { role: "user", content: [{ type: "text", text: "Plot May too" }] },
+    });
+    await flush();
+    expect(app.posted.filter((message) => message.error).map((message) => message.id)).toEqual([
+      1, 2,
+    ]);
+    expect(app.sendMessage).toHaveBeenCalledExactlyOnceWith("Plot May too");
+  });
+
+  it("stops answering after teardown", () => {
+    const app = host();
+    const bridge = createAppBridge(app);
+    bridge.receive({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+    bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    const before = app.posted.length;
+    bridge.teardown("closed");
+    expect(app.posted[before]?.method).toBe("ui/resource-teardown");
+    bridge.receive({ jsonrpc: "2.0", id: 2, method: "ping" });
+    bridge.contextChanged();
+    expect(app.posted).toHaveLength(before + 1);
+  });
+});
+
+describe("runAppTool", () => {
+  const gate = (info: { callable: boolean; read_only: boolean }, yes: boolean) => ({
+    info: vi.fn(async () => ({ ...info, title: "Refresh" })),
+    confirm: vi.fn(async () => yes),
+    call: vi.fn(async () => ({ content: [] })),
+  });
+
+  it("refuses a tool the app may not call without asking", async () => {
+    const checks = gate({ callable: false, read_only: true }, true);
+    await expect(runAppTool(checks, "x", {})).rejects.toBeInstanceOf(AppRefusal);
+    expect(checks.confirm).not.toHaveBeenCalled();
+    expect(checks.call).not.toHaveBeenCalled();
+  });
+
+  it("runs a read-only tool without asking", async () => {
+    const checks = gate({ callable: true, read_only: true }, false);
+    await runAppTool(checks, "x", { a: 1 });
+    expect(checks.confirm).not.toHaveBeenCalled();
+    expect(checks.call).toHaveBeenCalledWith("x", { a: 1 });
+  });
+
+  it("asks before a tool that changes things and respects a no", async () => {
+    const declined = gate({ callable: true, read_only: false }, false);
+    await expect(runAppTool(declined, "x", {})).rejects.toBeInstanceOf(AppRefusal);
+    expect(declined.confirm).toHaveBeenCalledWith("Refresh", {});
+    expect(declined.call).not.toHaveBeenCalled();
+    const allowed = gate({ callable: true, read_only: false }, true);
+    await runAppTool(allowed, "x", {});
+    expect(allowed.call).toHaveBeenCalled();
+  });
+});

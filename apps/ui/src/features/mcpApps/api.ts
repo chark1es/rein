@@ -54,10 +54,12 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
   const { threadId: own, client } = threadTarget(threadId);
   const request = build(own);
   if (sender) return sender(threadId, request);
+  // i18n-ignore-next-line: the frame shows its own words for an offline computer
   if (!client) throw new AppRequestError("not connected", "offline");
   try {
     return await client.request({ type: "mcp", request });
   } catch (error) {
+    // i18n-ignore-next-line: the frame shows its own words for an outdated computer
     if (isOutdatedRefusal(error)) throw new AppRequestError("outdated", "outdated");
     const message =
       error instanceof ReinRequestError
@@ -65,6 +67,7 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
         : error instanceof Error
           ? error.message
           : String(error);
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     throw new AppRequestError(message, "refused");
   }
 }
@@ -86,6 +89,7 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
       ...(digest ? { digest } : {}),
     }));
     if (response.type !== "mcp_app_document" || !("document" in response)) {
+      // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
       throw new AppRequestError("unexpected answer", "refused");
     }
     const document = response.document as {
@@ -99,6 +103,7 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
     first ??= document;
     digest = document.digest;
     html += document.html;
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     if (html.length > MAX_DOCUMENT_BYTES) throw new AppRequestError("too large", "refused");
     if (document.next_offset === null || document.next_offset === undefined) {
       return {
@@ -108,9 +113,11 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
         prefersBorder: first.prefers_border === true,
       };
     }
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     if (document.next_offset <= offset) throw new AppRequestError("bad part", "refused");
     offset = Number(document.next_offset);
   }
+  // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
   throw new AppRequestError("too many parts", "refused");
 }
 
@@ -126,6 +133,7 @@ export async function appToolInfo(
     tool,
   }));
   if (response.type !== "mcp_app_tool" || !("info" in response)) {
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     throw new AppRequestError("unexpected answer", "refused");
   }
   return response.info as McpAppToolInfo;
@@ -145,6 +153,7 @@ export async function callAppTool(
     arguments: args,
   }));
   if (response.type !== "mcp_app_tool_result" || !("result" in response)) {
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     throw new AppRequestError("unexpected answer", "refused");
   }
   const result = response.result as AppToolResult;
@@ -163,6 +172,7 @@ export async function readAppResource(
     uri,
   }));
   if (response.type !== "mcp_app_resource" || !("contents" in response)) {
+    // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
     throw new AppRequestError("unexpected answer", "refused");
   }
   return { contents: response.contents as unknown[] };

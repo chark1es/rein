@@ -1072,7 +1072,9 @@ export function McpPage() {
                   <div className="ctl">
                     <Toggle
                       checked={server.apps_enabled}
-                      busy={pending[`${server.name}:apps`] === true}
+                      busy={
+                        pending[`${server.name}:apps`] === true || server.sync?.waiting === true
+                      }
                       label={t("mcp.apps.toggle", { name: server.name })}
                       onToggle={() => void setMcpAppsEnabled(server.name, !server.apps_enabled)}
                     />
