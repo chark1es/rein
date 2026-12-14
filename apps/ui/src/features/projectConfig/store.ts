@@ -315,10 +315,26 @@ export async function loadThreadRuns(host: string, threadId: string): Promise<vo
   }
 }
 
-/** Shows a run's terminal in its thread's terminal panel. */
+/**
+ * Whether a terminal panel for `threadId` is on screen to take a queued
+ * terminal: the thread's own view, or the IDE showing that thread. Settings
+ * and other surfaces keep the last selected thread but show no panel.
+ */
+function threadPanelShown(threadId: string): boolean {
+  const { route, selectedThreadId } = getState().ui;
+  if (route.kind === "thread") return route.threadId === threadId;
+  if (route.kind === "ide") return selectedThreadId === threadId;
+  return false;
+}
+
+/**
+ * Shows a run's terminal in its thread's terminal panel. From anywhere that
+ * shows no panel for that thread (Settings, another thread), the thread opens
+ * first; the panel opens and takes the terminal when it mounts.
+ */
 export function showRunOutput(run: ProjectActionRun): void {
   if (!run.terminal_id || !run.thread_id) return;
-  if (getState().ui.selectedThreadId !== run.thread_id) openThread(run.thread_id);
+  if (!threadPanelShown(run.thread_id)) openThread(run.thread_id);
   showTerminal({ threadId: run.thread_id, terminalId: run.terminal_id, label: run.action });
 }
 
@@ -352,11 +368,17 @@ export async function runProjectAction(
     showRunOutput(reply.run);
   } catch (error) {
     const proto = toProtoError(error);
-    // The file changed or approval was withdrawn: show what is there now.
+    // The file may have changed or its approval been withdrawn: read it again
+    // and show the review only when that is what happened. A refusal for
+    // anything else (a pairing without terminal access) keeps its own words.
     if (proto.code === "conflict" || proto.code === "forbidden") {
       await loadProjectConfig(view.host, view.path);
-      openReview({ host: view.host, path: view.path, runAfter: action.name }, threadId);
-      return;
+      const fresh = state.entries[configKey(view.host, view.path)];
+      const now = fresh?.client === client ? fresh.view : null;
+      if (now && (now.hash !== view.hash || now.trust !== view.trust)) {
+        openReview({ host: view.host, path: view.path, runAfter: action.name }, threadId);
+        return;
+      }
     }
     failure(error);
   }
