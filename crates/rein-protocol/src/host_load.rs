@@ -121,12 +121,12 @@ pub struct HostLoad {
     /// When each current problem began.
     #[serde(default)]
     pub since: LoadEpisodes,
-    /// Memory still available, rounded coarsely; absent when unreadable or
+    /// Memory still available, rounded down coarsely; absent when unreadable or
     /// while memory is not short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub memory_available_bytes: Option<u64>,
-    /// Free space on the fullest volume rein uses, rounded coarsely; absent
+    /// Free space on the fullest volume rein uses, rounded down coarsely; absent
     /// when unreadable or while disk space is not short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]

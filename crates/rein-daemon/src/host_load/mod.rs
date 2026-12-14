@@ -273,11 +273,11 @@ impl Sampler {
             memory_available_bytes: (memory > LoadLevel::None)
                 .then_some(sample.memory_available)
                 .flatten()
-                .map(agents::round_coarsely),
+                .map(agents::round_down_coarsely),
             disk_free_bytes: (disk > LoadLevel::None)
                 .then(|| sample.volumes.iter().map(|volume| volume.free).min())
                 .flatten()
-                .map(agents::round_coarsely),
+                .map(agents::round_down_coarsely),
             agents,
         };
         self.decide(load)
@@ -459,13 +459,15 @@ mod tests {
         let load = sampler.tick().await.expect("a level change");
         assert_eq!(load.memory, LoadLevel::Severe);
         assert!(load.since.memory.is_some());
-        assert_eq!(load.memory_available_bytes, Some(500 * MIB));
+        // Rounded down: what is left is never overstated.
+        assert_eq!(load.memory_available_bytes, Some(480 * MIB));
         let named: Vec<(&str, u64)> = load
             .agents
             .iter()
             .map(|agent| (agent.thread_id.as_str(), agent.memory_bytes))
             .collect();
-        assert_eq!(named, [("t_big", 4 * GIB), ("t_small", 200 * MIB)]);
+        // Use rounds up to within an eighth: 200 MiB reads as 208 MiB.
+        assert_eq!(named, [("t_big", 4 * GIB), ("t_small", 208 * MIB)]);
     }
 
     #[tokio::test]

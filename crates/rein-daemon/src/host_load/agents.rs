@@ -173,6 +173,16 @@ pub(crate) fn round_coarsely(bytes: u64) -> u64 {
     bytes.div_ceil(step).saturating_mul(step)
 }
 
+/// Rounds down to within an eighth: what is left is never said to be more
+/// than it is, and ordinary changes send no update.
+pub(crate) fn round_down_coarsely(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let step = 1u64 << (63 - bytes.leading_zeros()).saturating_sub(3).max(20);
+    (bytes / step).saturating_mul(step)
+}
+
 /// Cores to the half below two, to the whole above; a busy agent never
 /// reads as none.
 fn round_cores(cores: f64) -> f32 {
@@ -406,6 +416,16 @@ mod tests {
         assert_eq!(by_cpu[1].cpu_cores, Some(1.0));
         // A little is still half a core.
         assert_eq!(by_cpu[2].cpu_cores, Some(0.5));
+    }
+
+    #[test]
+    fn what_is_left_rounds_down_within_an_eighth() {
+        assert_eq!(round_down_coarsely(0), 0);
+        for bytes in [3 * MIB + 1, 500 * MIB, 5 * 1024 * MIB + 17] {
+            let rounded = round_down_coarsely(bytes);
+            assert!(rounded <= bytes);
+            assert!(bytes - rounded <= bytes / 8, "{bytes} -> {rounded}");
+        }
     }
 
     #[test]
