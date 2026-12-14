@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ImportProgress, ImportScan } from "@/gen";
 /**
  * The Add project dialog with the real import and clone stores (ADR-134
  * rule 4): while its own work runs it shows only that work, a computer
  * change detaches it, and its end is said once, in the dialog or in a toast.
  */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ImportProgress, ImportScan } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -119,6 +120,8 @@ import { AddProjectDialog } from "./AddProjectDialog";
 import { resetCloneStoreForTests } from "./cloneStore";
 import { ImportPanel } from "./ImportPanel";
 import { applyImportEvent, getImportState, resetImportStoreForTests } from "./importStore";
+
+await ensureNamespaces(["dialogs"]);
 
 function scan(): ImportScan {
   return {

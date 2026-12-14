@@ -2,9 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ForgePrSummary, ForgeRepoRef, ThreadPullRequest } from "@/gen";
 import type { EventEnvelope } from "@/lib/client/types";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const listeners = new Set<(envelope: EventEnvelope) => void>();
@@ -46,6 +46,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { ThreadPullRequestBadge } from "./ThreadPullRequestBadge";
+
+await ensureNamespaces(["issues", "pullRequests"]);
 
 const repo: ForgeRepoRef = {
   forge: "github",

@@ -81,6 +81,11 @@ export type ReadyInfo = {
    */
   continueAfterRestart?: boolean | null;
   /**
+   * This machine's Thread groups switch (ADR-145), from its `hello`. `null`
+   * (or absent) from an older daemon, whose threads cannot be in a group.
+   */
+  threadGroups?: boolean | null;
+  /**
    * Whether the machine is usually on (ADR-115), from its `hello`: `false`
    * for one that is often offline (a laptop that sleeps), `null` while the
    * daemon has not measured two days yet or is older than the field.

@@ -140,14 +140,6 @@
       "failed": "Failed",
       "cancelled": "Cancelled"
     },
-    "blocked": {
-      "uploading": "Wait for the attachments to finish uploading.",
-      "failed": "Retry or remove the failed attachment.",
-      "tooMany_one": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
-      "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
-      "removeFailed": "Remove the attachment that could not be attached.",
-      "checking": "Checking the attachments are still on the computer…"
-    },
     "errors": {
       "empty": "This file is empty.",
       "emptyHint": "Pick a file with content, or remove it.",
@@ -214,38 +206,6 @@
     "moveUp": "Move up",
     "moveDown": "Move down"
   },
-  "toasts": {
-    "unrecorded": {
-      "title": "Delivered, but this thread couldn’t record it.",
-      "description": "{{host}} has your message; its transcript row is missing.",
-      "descriptionAnyHost": "The host has your message; its transcript row is missing."
-    },
-    "unclear": {
-      "title": "Delivered, or maybe not.",
-      "draft": "{{message}} Your draft stays in the composer until its queue row appears, then clears.",
-      "queue": "{{message}} Check the turn before trying again."
-    },
-    "sendFailed": {
-      "title": "Couldn’t send the reply to {{host}}.",
-      "titleAnyHost": "Couldn’t send the reply to the host.",
-      "description": "{{message}} Your draft is still in the composer.",
-      "kept": "{{message}} It stays in the thread, marked Not sent, so you can retry it."
-    },
-    "notSent": {
-      "title": "A reply wasn’t sent.",
-      "description": "{{host}} stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it.",
-      "descriptionAnyHost": "The host stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it."
-    },
-    "outboxFull": "Too many replies are already waiting to be sent in this thread. Your draft is still in the composer.",
-    "outboxFullRetry": "Too many replies are already waiting to be sent in this thread. This one stays here; retry it once they are sent.",
-    "queueFailed": {
-      "edit": "Couldn’t edit the queued message.",
-      "remove": "Couldn’t remove the queued message.",
-      "move": "Couldn’t move the queued message.",
-      "send": "Couldn’t send the queued message.",
-      "steer": "Couldn’t steer the queued message."
-    }
-  },
   "picker": {
     "providers": "Harnesses",
     "favorites": "Favorites",
@@ -261,7 +221,8 @@
     "unstarShort": "Remove from favorites",
     "noFavoritesHere": "No favorites here yet.",
     "loadingModels": "Reading {{provider}} models",
-    "useProvider": "Use {{provider}}"
+    "useProvider": "Use {{provider}}",
+    "notInstalled": "{{name}} · not installed"
   },
   "references": {
     "label": "Referenced threads and pull requests",
@@ -296,5 +257,11 @@
     "serviceDown": "This browser's speech service didn't answer. Pick The host in Settings → Voice.",
     "unavailable": "Dictation isn't set up on this device",
     "openSettings": "Voice settings"
+  },
+  "suggestion": {
+    "use": "Use suggestion",
+    "useTitle": "Use the suggested prompt (Tab)",
+    "announce": "Suggested next prompt: {{text}}. Press Tab to use it, or Escape to dismiss it.",
+    "announcePhone": "Suggested next prompt: {{text}}. Tap Use suggestion to fill it in."
   }
 }

@@ -20,7 +20,7 @@ function sectionRoute(key: string): Route {
  * is not repeated here.
  */
 export function PhoneSettingsIndex() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["sidebar", "settings"]);
   // Settings → Memory exists only on a daemon that has memory.
   const memorySupported = useMemory((state) => state.supported === true);
 
@@ -29,7 +29,11 @@ export function PhoneSettingsIndex() {
     const key = group ?? "main";
     const found = groups.find((candidate) => candidate.key === key);
     if (found) return found;
-    const entry: Group = { key, heading: group ? t(`nav.groups.${group}`) : undefined, rows: [] };
+    const entry: Group = {
+      key,
+      heading: group ? t(`settingsNav.groups.${group}`) : undefined,
+      rows: [],
+    };
     groups.push(entry);
     return entry;
   };
@@ -37,7 +41,7 @@ export function PhoneSettingsIndex() {
     if (item.key === "hosts" || (item.key === "memory" && !memorySupported)) continue;
     groupFor(item.group).rows.push({
       key: item.key,
-      label: t(`nav.sections.${item.key}`),
+      label: t(`settingsNav.sections.${item.key}`),
       icon: item.icon,
       route: sectionRoute(item.key),
     });
@@ -45,17 +49,17 @@ export function PhoneSettingsIndex() {
     if (item.key === "labs") {
       groups.push({
         key: "tools",
-        heading: t("nav.tools"),
+        heading: t("settingsNav.tools"),
         rows: [
           {
             key: "mcp",
-            label: t("nav.mcpServers"),
+            label: t("settingsNav.mcpServers"),
             icon: PlugIcon,
             route: { kind: "placeholder", surface: "library", path: "/library" },
           },
           {
             key: "skills",
-            label: t("nav.skills"),
+            label: t("settingsNav.skills"),
             icon: BlocksIcon,
             route: { kind: "placeholder", surface: "library", path: "/library/skills" },
           },
@@ -65,8 +69,8 @@ export function PhoneSettingsIndex() {
   }
 
   return (
-    <main className="q-main" aria-label={t("page.label")}>
-      <PhoneLargeTitle title={t("page.label")} />
+    <main className="q-main" aria-label={t("footer.settings")}>
+      <PhoneLargeTitle title={t("footer.settings")} />
       <div className="q-ph-body">
         {groups.map((group) => (
           <section key={group.key} aria-label={group.heading}>

@@ -3516,11 +3516,13 @@ mod tests {
             start_id: None,
             waits: Vec::new(),
             title_generating: false,
+            suggested_prompt: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(

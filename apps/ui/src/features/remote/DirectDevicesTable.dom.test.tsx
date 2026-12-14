@@ -3,9 +3,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { DirectDevice } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { DirectDevicesTable, directDeviceName } from "./NetworkAccess";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(cleanup);
 

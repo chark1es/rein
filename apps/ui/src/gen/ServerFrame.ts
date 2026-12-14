@@ -91,7 +91,11 @@ event: ScheduleEvent, } | { "kind": "import_event",
 /**
  * The latest state of the run.
  */
-event: ImportEvent, } | { "kind": "project_clone_event", 
+event: ImportEvent, } | { "kind": "thread_groups_changed", 
+/**
+ * Whether Thread groups is on now.
+ */
+enabled: boolean, } | { "kind": "project_clone_event", 
 /**
  * The clone's latest state.
  */

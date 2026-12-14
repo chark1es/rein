@@ -37,7 +37,7 @@ export function useOwnWait(): DeviceApproval | null {
  * where to approve it, and how long is left.
  */
 export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation("shell", { keyPrefix: "deviceApproval" });
   const user = useRemote((state) => state.user);
   const now = useNow(1_000);
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
@@ -45,17 +45,17 @@ export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
   useVisibleInterval(() => void refresh(), WAITING_POLL_MS);
 
   return (
-    <main className="q-main" aria-label={t("devices.approval.waitingTitle")}>
+    <main className="q-main" aria-label={t("waitingTitle")}>
       <div className="q-center-empty">
         <div className="q-approval-wait" role="status">
-          <h1>{t("devices.approval.waitingTitle")}</h1>
-          <p>{t("devices.approval.waitingBody", { account })}</p>
+          <h1>{t("waitingTitle")}</h1>
+          <p>{t("waitingBody", { account })}</p>
           <code className="q-mono q-approval-code">{wait.code}</code>
           <p className="q-approval-meta q-num">
-            {t("devices.approval.expires", { time: timeLeft(wait.expires_at, now) })}
+            {t("expires", { time: timeLeft(wait.expires_at, now) })}
           </p>
           <button type="button" className="q-btn ghost" onClick={() => void signOut()}>
-            {t("devices.approval.cancel")}
+            {t("cancel")}
           </button>
         </div>
       </div>
@@ -68,7 +68,7 @@ export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
  * waiting for approval, and who signed in since this app last looked.
  */
 export function NewDeviceNotice() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation("shell", { keyPrefix: "deviceApproval" });
   const phase = useRemote((state) => state.phase);
   const user = useRemote((state) => state.user);
   const devices = useRemote((state) => state.devices);
@@ -97,16 +97,15 @@ export function NewDeviceNotice() {
   const pending = othersWaiting(waiting, selfId, now);
   const fresh = newDevices(devices, waiting, selfId, devicesSeenAt(userId));
   if (pending.length === 0 && fresh.length === 0) return null;
-  const nameOf = (id: string) =>
-    devices.find((device) => device.id === id)?.name ?? t("devices.approval.unnamed");
+  const nameOf = (id: string) => devices.find((device) => device.id === id)?.name ?? t("unnamed");
 
   return (
-    <section className="q-device-notice" aria-label={t("devices.approval.region")}>
+    <section className="q-device-notice" aria-label={t("region")}>
       {pending.map((entry) => (
         <div key={entry.device_id} className="q-device-notice-row">
           <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
           <span className="q-device-notice-text">
-            {t("devices.approval.waitingRow", {
+            {t("waitingRow", {
               name: nameOf(entry.device_id),
               code: entry.code,
               time: timeLeft(entry.expires_at, now),
@@ -118,14 +117,14 @@ export function NewDeviceNotice() {
               className="q-btn primary sm"
               onClick={() => void approveWaitingDevice(entry.device_id)}
             >
-              {t("devices.approval.approve")}
+              {t("approve")}
             </button>
             <button
               type="button"
               className="q-btn ghost sm"
               onClick={() => void revokeDevice(entry.device_id)}
             >
-              {t("devices.approval.remove")}
+              {t("remove")}
             </button>
           </span>
         </div>
@@ -133,9 +132,7 @@ export function NewDeviceNotice() {
       {fresh.map((device: ConnectDevice) => (
         <div key={device.id} className="q-device-notice-row">
           <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
-          <span className="q-device-notice-text">
-            {t("devices.approval.signedInRow", { name: device.name })}
-          </span>
+          <span className="q-device-notice-text">{t("signedInRow", { name: device.name })}</span>
           <span className="q-device-notice-actions">
             <button
               type="button"
@@ -145,14 +142,14 @@ export function NewDeviceNotice() {
                 setSeenVersion((version) => version + 1);
               }}
             >
-              {t("devices.approval.itsMe")}
+              {t("itsMe")}
             </button>
             <button
               type="button"
               className="q-btn ghost sm"
               onClick={() => void revokeDevice(device.id)}
             >
-              {t("devices.approval.remove")}
+              {t("remove")}
             </button>
           </span>
         </div>

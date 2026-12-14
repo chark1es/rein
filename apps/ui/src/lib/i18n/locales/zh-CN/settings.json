@@ -2,47 +2,6 @@
   "page": {
     "label": "设置"
   },
-  "nav": {
-    "back": "返回对话",
-    "backTitle": "返回对话  Esc",
-    "backToSettings": "返回设置",
-    "search": "搜索设置",
-    "clearSearch": "清除搜索",
-    "searchEmpty": "没有匹配的设置",
-    "tools": "工具",
-    "harnessUpdates": "有 harness 更新可用",
-    "hostsCount": "{{hosts}}，{{devices}}",
-    "hostCount_other": "{{count}} 台主机",
-    "deviceCount_other": "{{count}} 台设备",
-    "groups": {
-      "Machines": "机器",
-      "Account": "账户"
-    },
-    "sections": {
-      "general": "通用",
-      "appearance": "外观",
-      "notifications": "通知",
-      "chat": "聊天",
-      "shortcuts": "快捷键",
-      "threads": "对话",
-      "schedules": "定时任务",
-      "source-control": "源代码管理",
-      "hosts": "主机与设备",
-      "harnesses": "Harness",
-      "worktrees": "Worktree",
-      "providers": "提供方",
-      "resume": "自动恢复",
-      "forges": "代码托管平台",
-      "labs": "Labs",
-      "account": "账户与中继",
-      "access": "共享与访问",
-      "memory": "记忆",
-      "voice": "语音"
-    },
-    "addMcp": "添加 MCP 服务器",
-    "mcpServers": "MCP 服务器",
-    "skills": "技能"
-  },
   "errors": {
     "didNotStick": "更改未能生效。"
   },
@@ -123,10 +82,6 @@
     "languageSystem": "系统",
     "languageFollowsSystem": "跟随系统：{{language}}",
     "languageThisDevice": "仅应用于此设备",
-    "resetToast": {
-      "title": "外观已重置",
-      "body": "已恢复 Quiet，并关闭自定义 CSS。你的主题和 CSS 仍会保留。"
-    },
     "themes": {
       "label": "配色",
       "create": "创建主题",
@@ -214,7 +169,6 @@
       "title": "电脑颜色",
       "lead": "为每台电脑设置一种颜色。颜色保存在该电脑上，因此每台设备都会在它的线程和文件夹旁显示。",
       "empty": "连接一台电脑后即可为它设置颜色。",
-      "offline": "这台电脑未连接。",
       "tint": "为标题栏着色",
       "tintHint": "打开线程时，标题栏会带上该线程所在电脑的淡淡颜色。仅限此设备。",
       "update": "请先更新 {{name}} 上的 rein，才能为它设置颜色。",
@@ -356,8 +310,7 @@
       "mergedHint": "关联的拉取请求在你最后一条消息之后合并时，对话会自动了结。若它在你最后一条消息之后被关闭，即使这里关闭，只要“了结不活跃的对话”开启，对话也会了结。",
       "mergedUpdateDaemon": "在这台机器上更新 rein，才能在拉取请求合并后了结对话。",
       "note": "这些规则每分钟在这台机器上运行，即使应用都已关闭。更改规则不会让已了结的对话回来。",
-      "updateDaemon": "在这台机器上更新 rein 才能更改自动了结。在此之前，它仍会像以前一样在空闲 24 小时后了结对话。",
-      "failed": "自动了结规则未能更改"
+      "updateDaemon": "在这台机器上更新 rein 才能更改自动了结。在此之前，它仍会像以前一样在空闲 24 小时后了结对话。"
     },
     "sidebar": {
       "title": "侧边栏",
@@ -395,14 +348,19 @@
       "add": "添加选项",
       "max_other": "最多 {{count, number}} 个选项",
       "reset": "恢复默认",
-      "updateDaemon": "在这台机器上更新 rein 后才能选择稍后提醒选项。在此之前，菜单提供 1 小时后、3 小时后、今天晚上、明天和下周。",
-      "failed": "稍后提醒选项未更改"
+      "updateDaemon": "在这台机器上更新 rein 后才能选择稍后提醒选项。在此之前，菜单提供 1 小时后、3 小时后、今天晚上、明天和下周。"
     },
     "restarts": {
       "title": "重启",
       "continue": "重启后继续线程",
       "continueHint": "更新、崩溃或重启电脑后，被 rein 打断的轮次会在智能体能恢复对话时自动继续。其余的会等你点“继续”。",
       "updateDaemon": "请在这台电脑上更新 rein，才能在重启后继续线程。"
+    },
+    "suggestions": {
+      "title": "建议",
+      "suggest": "建议下一条提示词",
+      "suggestHint": "Claude Code 或 Codex 的一轮结束后，空白的输入框会给出你接下来可能发送的消息。每条建议都是一次计入你套餐的缓存请求，账户接近限额时会跳过。需要 Claude Code 2.1.341 或 Codex 0.165 及以上版本；更早的版本不会给出建议。已打开的 Claude Code 对话在下次会话开始时应用更改。",
+      "updateDaemon": "在这台电脑上更新 rein 以获得建议的提示词。"
     }
   },
   "schedules": {
@@ -640,7 +598,6 @@
     "connectedMachine": "已连接的机器",
     "connectedTo": "已通过 rein-connect 连接到 {{machine}}",
     "connectingTo": "正在连接 {{machine}}…",
-    "cantReach": "无法访问 {{target}}。",
     "onlineMobile": "此应用可以断开连接并继续离线工作。",
     "onlineDesktop": "本地守护进程也始终可用。",
     "downMobile": "远程路径已中断。请选择其他机器，或断开连接。",
@@ -660,9 +617,7 @@
       "label": "{{name}} 启用状态",
       "confirmTitle": "停用 {{name}}？",
       "confirmBody": "你将与它断开连接。在你重新启用之前，登录此账户的每台设备上它都保持停用。",
-      "confirm": "停用",
-      "enableFailed": "无法启用 {{name}}。",
-      "disableFailed": "无法停用 {{name}}。"
+      "confirm": "停用"
     },
     "loadingHosts": "正在加载主机…",
     "noHostsYet": "还没有主机响应。请启动守护进程，或在上方连接远程机器。",
@@ -754,8 +709,7 @@
       "lineBreak": "名称只能有一行。",
       "save": "保存名称",
       "failed": "无法重命名 {{name}}",
-      "olderRelay": "此 rein-connect 还不能重命名电脑。请更新 rein-connect，或在那台电脑上运行 reind name。",
-      "signedOut": "登录 rein-connect 后才能重命名未连接的电脑。"
+      "olderRelay": "此 rein-connect 还不能重命名电脑。请更新 rein-connect，或在那台电脑上运行 reind name。"
     }
   },
   "network": {
@@ -866,38 +820,8 @@
       "noCode": "还没有代码",
       "generate": "生成配对码"
     },
-    "toasts": {
-      "pairingFailed": "无法创建配对。",
-      "renameFailed": "无法重命名设备。",
-      "revoked": "设备已撤销。它的下一个请求将失败。",
-      "revokeFailed": "无法撤销设备。",
-      "approved": "已批准该设备。",
-      "approveFailed": "无法批准该设备。",
-      "settingFailed": "无法更改此设置。"
-    },
-    "errors": {
-      "removeRefused": "此 rein-connect 版本过旧，无法在这里管理设备。请在电脑上的 rein 应用中操作，或更新 rein-connect。"
-    },
     "includesApp": "包含 rein 应用",
-    "autoName": {
-      "browser": "浏览器",
-      "browserOn": "{{system}} 上的 {{browser}}",
-      "androidPhone": "Android 手机",
-      "windowsPc": "Windows 电脑",
-      "computer": "电脑"
-    },
     "approval": {
-      "region": "你账号上的新设备",
-      "unnamed": "一台新设备",
-      "waitingTitle": "等待批准",
-      "waitingBody": "你的账号 {{account}} 要求批准新设备。请在已登录的设备上打开 rein 并批准这台设备。请确认它显示的是这个代码：",
-      "expires": "{{time}} 后过期",
-      "cancel": "取消并退出登录",
-      "waitingRow": "{{name}} 想加入你的账号，代码 {{code}}（剩余 {{time}}）。",
-      "signedInRow": "{{name}} 登录了你的账号。",
-      "approve": "批准",
-      "remove": "移除",
-      "itsMe": "是我",
       "require": "新设备需要批准",
       "requireHint": "新的登录最多等待 10 分钟，由你在已登录的设备上批准。",
       "approveComputer": "批准一台电脑",
@@ -918,8 +842,7 @@
     "librarySync": {
       "label": "同步技能和 MCP 服务器",
       "hint": "让此账号下的所有电脑保持一致：在一台电脑上添加、修改、删除或关闭，几秒内其他电脑也会同样变化。",
-      "needsRelay": "需要先更新 rein-connect。在那之前，所有电脑都会继续同步。",
-      "notConfirmed": "rein-connect 没有确认这项更改，所以什么都没有变。"
+      "needsRelay": "需要先更新 rein-connect。在那之前，所有电脑都会继续同步。"
     },
     "account": "账户",
     "signedIn": "已登录",
@@ -943,9 +866,7 @@
       "typeLabel": "输入 <code>{{word}}</code> 以确认",
       "confirm": "删除账户",
       "deleting": "正在删除…",
-      "failed": "你的账户未被删除。",
-      "done": "你的 rein 账户已删除。",
-      "signedOut": "此设备未登录。请重新登录后再删除账户。"
+      "failed": "你的账户未被删除。"
     }
   },
   "connect": {
@@ -979,28 +900,7 @@
       "connecting": "正在连接 {{name}}…",
       "claimingPairing": "正在认领配对…",
       "generatingCode": "正在生成配对码…"
-    },
-    "errors": {
-      "callbackState": "登录回调缺少 state 参数。",
-      "denied": "登录被拒绝。",
-      "deviceRemoved": "此设备已从你的账户中移除。请重新登录后再使用。",
-      "expired": "该授权码已过期。",
-      "noSignInWindow": "此应用无法打开登录窗口。",
-      "revokedDuringSignIn": "登录期间，此设备已从你的账户中移除。它现在已换用新的密钥，请重新登录。",
-      "status": "rein-connect 返回了 {{status}}。",
-      "sessionEnded": "你的 rein-connect 会话已结束。请重新登录以访问你的电脑。",
-      "signInNotSaved": "rein 无法在此设备上保存你的登录信息。重新启动 rein 后，你可能需要重新登录。"
     }
-  },
-  "localMachine": {
-    "disconnect": "断开连接",
-    "disconnectFrom": "断开与 {{name}} 的连接",
-    "useLocal": "使用本地",
-    "useThis": "使用这台机器",
-    "useLocalLabel": "使用本地——断开与 {{name}} 的连接",
-    "useThisLabel": "使用这台机器——断开与 {{name}} 的连接",
-    "mobileTitle": "断开与 {{name}} 的连接。在你选择其他机器之前，此应用保持离线。",
-    "desktopTitle": "断开与 {{name}} 的连接，并使用这台机器上的守护进程"
   },
   "harnesses": {
     "title": "Harness",
@@ -1565,6 +1465,11 @@
     "groupByProject": "按项目分组对话",
     "groupByProjectHint": "把活跃的对话放进各自项目的文件夹。已置顶的在文件夹上方，稍后提醒和已了结的在下方。此模式下没有“进行中”分区。",
     "groupByProjectNote": "仅对这台设备生效。默认关闭，侧边栏是一个列表。",
+    "threadGroups": "线程分组",
+    "threadGroupsHint": "在侧边栏把目标相同的线程放在一起，可以跨项目、跨电脑。分叉会加入来源线程的分组。",
+    "threadGroupsNote": "仅限这台电脑：{{computer}}。每台电脑都有自己的开关，所有设备都会跟随。关闭时，它的线程按普通线程列出，并保留分组，重新打开后恢复。",
+    "threadGroupsOlder": "请在 {{computer}} 上更新 rein 以使用线程分组。",
+    "threadGroupsFailed": "无法更改线程分组",
     "skills": "技能",
     "managedSkills": "由 rein 管理技能文件夹",
     "managedSkillsHint": "每个 harness 只会看到“技能”页面中选中的技能；rein 不管理的文件夹会被移到一旁，而不是删除。在完善之前默认关闭。",
@@ -1749,18 +1654,5 @@
     "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
     "offline": "连接到主机以查看和更改其语音输入设置。",
     "loadFailed": "无法读取主机的语音输入设置。"
-  },
-  "glance": {
-    "title": "智能体",
-    "needsYou_other": "{{count, number}} 个需要你处理",
-    "working_other": "{{count, number}} 个正在运行",
-    "empty": "没有正在运行的智能体",
-    "stale": "打开 rein 以刷新",
-    "untitled": "未命名对话",
-    "state": {
-      "approval": "需要批准",
-      "attention": "需要你处理",
-      "working": "运行中"
-    }
   }
 }

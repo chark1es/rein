@@ -2,9 +2,9 @@
 
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { RelayLinkStatus } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const { request, listeners } = vi.hoisted(() => ({
   request: vi.fn(),
@@ -20,6 +20,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { RELAY_STATUS_POLL_MS, useRelayLinkStatus } from "./RelayLinkRow";
+
+await ensureNamespaces(["settings"]);
 
 const CONNECTED = {
   type: "relay_status",

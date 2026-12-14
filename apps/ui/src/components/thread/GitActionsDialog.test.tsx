@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const request = vi.hoisted(() => vi.fn());
 const pushToast = vi.hoisted(() => vi.fn());
@@ -14,6 +14,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { CreatePullRequestDialog, GitActionsDialog } from "./GitActionsDialog";
+
+await ensureNamespaces(["dialogs", "pullRequests"]);
 
 const STATUS: GitThreadStatus = {
   branch: "feature/widget",

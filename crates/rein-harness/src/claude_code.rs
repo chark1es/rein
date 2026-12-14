@@ -9,7 +9,8 @@
 //!        --verbose --include-partial-messages --replay-user-messages \
 //!        [--model <m>] [--resume <id>] \
 //!        [--mcp-config <0600 tempfile> --strict-mcp-config] \
-//!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>]
+//!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>] \
+//!        [--prompt-suggestions]
 //! ```
 //!
 //! Answers arrive as newline-delimited JSON on stdout and are normalised by
@@ -243,7 +244,7 @@ impl Harness for ClaudeCodeHarness {
 
     async fn start_session(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
         if matches!(spec.rewind, Some(SessionRewind::BeforeTurn { .. })) {
             return Err(HarnessError::Unsupported {
@@ -255,6 +256,20 @@ impl Harness for ClaudeCodeHarness {
             crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_claude)
                 .await
                 .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        // An older CLI refuses to start on `--prompt-suggestions`: it starts
+        // without suggestions instead (ADR-143). The flag lasts for the
+        // session, so the gate is asked once, here: a session that starts
+        // near an account's limit never suggests. A session already running
+        // relies on the CLI's own limit check, and the daemon drops what it
+        // predicts once the gate closes.
+        if !crate::prompt_suggestions::version_supported(self.kind(), &install.version)
+            || !spec
+                .prompt_suggestions
+                .as_ref()
+                .is_some_and(crate::PromptSuggestions::allow)
+        {
+            spec.prompt_suggestions = None;
+        }
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -1264,6 +1279,12 @@ fn session_args(
         args.push("--permission-prompt-tool".into());
         args.push(tool.trim().to_string());
     }
+    // The CLI predicts the next prompt after each turn and writes it as a
+    // `prompt_suggestion` frame (ADR-143). The spec only carries the gate on a
+    // CLI that knows the flag.
+    if spec.prompt_suggestions.is_some() {
+        args.push("--prompt-suggestions".into());
+    }
     args
 }
 
@@ -1677,6 +1698,7 @@ mod tests {
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
+            prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
             model: "claude-sonnet-5-5".into(),
@@ -1868,6 +1890,90 @@ mod tests {
         let args = session_args(&spec, None, None);
         assert!(!args.iter().any(|arg| arg == "--model"));
         assert!(!args.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn a_suggestion_gate_turns_on_prompt_suggestions() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut spec = spec(workspace.path());
+        assert!(
+            !session_args(&spec, None, None)
+                .iter()
+                .any(|arg| arg == "--prompt-suggestions")
+        );
+        spec.prompt_suggestions = Some(crate::PromptSuggestions::always());
+        assert!(
+            session_args(&spec, None, None)
+                .iter()
+                .any(|arg| arg == "--prompt-suggestions")
+        );
+    }
+
+    /// The arguments a fake CLI of `version` was started with.
+    #[cfg(unix)]
+    async fn started_args(version: &str, gate: Option<crate::PromptSuggestions>) -> Vec<String> {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let log = workspace.path().join("args.log");
+        let path = workspace.path().join("claude");
+        crate::test_scripts::write_script(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$REIN_TEST_ARGS_LOG\"\nwhile IFS= read -r line; do :; done\n",
+        );
+        let harness = ClaudeCodeHarness::with_install(HarnessInstall {
+            path,
+            version: version.into(),
+        });
+        let mut spec = spec(workspace.path());
+        spec.prompt_suggestions = gate;
+        spec.env_overrides
+            .insert("REIN_TEST_ARGS_LOG".into(), log.display().to_string());
+        let mut session = harness.start_session(spec).await.expect("start session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let args = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("stream-json") || std::time::Instant::now() > deadline {
+                break text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        session.shutdown().await.expect("shutdown");
+        args.lines().map(str::to_owned).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_cli_new_enough_is_started_with_prompt_suggestions() {
+        let gate = || Some(crate::PromptSuggestions::always());
+        let new = started_args(crate::prompt_suggestions::MIN_CLAUDE_VERSION, gate()).await;
+        assert!(
+            new.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{new:?}"
+        );
+        // An older CLI would refuse the unknown flag and never start.
+        let old = started_args("2.1.329", gate()).await;
+        assert!(old.iter().any(|arg| arg == "stream-json"), "{old:?}");
+        assert!(
+            !old.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{old:?}"
+        );
+        // The setting off (no gate) never adds it.
+        let off = started_args(crate::prompt_suggestions::MIN_CLAUDE_VERSION, None).await;
+        assert!(
+            !off.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{off:?}"
+        );
+        // Nor does a closed gate (an account near its limit) on a CLI that
+        // has the flag.
+        let closed = started_args(
+            crate::prompt_suggestions::MIN_CLAUDE_VERSION,
+            Some(crate::PromptSuggestions::never()),
+        )
+        .await;
+        assert!(closed.iter().any(|arg| arg == "stream-json"), "{closed:?}");
+        assert!(
+            !closed.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{closed:?}"
+        );
     }
 
     /// A fake CLI that logs every frame it receives and answers a control

@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const store = vi.hoisted(() => ({
   setHostEnabled: vi.fn(async () => true),
@@ -21,6 +22,8 @@ import type { MachineHost, MachineSummary } from "@/gen";
 import "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { MachineRows } from "./SettingsRemote";
+
+await ensureNamespaces(["settings"]);
 
 function hostRow(id: string, name: string, kind: "host" | "wsl", enabled = true): MachineHost {
   return { id, name, kind, distro: kind === "wsl" ? name : null, enabled };

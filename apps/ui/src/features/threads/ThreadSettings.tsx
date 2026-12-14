@@ -20,6 +20,7 @@ import {
   useThreadSettings,
 } from "@/features/threads/settings";
 import type { RuntimeMode } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
 import {
   restartContinueSupported,
@@ -28,6 +29,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
+import { setThreadGroupsOn } from "./groups";
 
 /**
  * Settings → Threads → New threads: the permission mode a new thread starts
@@ -302,6 +304,49 @@ export function RestartSettings() {
   );
 }
 
+/**
+ * Settings → Threads → Suggestions (ADR-143): the computer's **Suggest next
+ * prompt**. The daemon asks the harness for the suggestion, so the switch is
+ * per computer; a daemon that predates it sends no value and the group says to
+ * update rein there.
+ */
+export function SuggestionSettings() {
+  const { t } = useTranslation("settings");
+  const supported = useApp((state) => threadLifecycleSupported(state));
+  const { settings, saving } = useLifecycleSettings();
+  // The auto-settle group above loads the settings both groups share and
+  // shows their loading and error states.
+  if (!supported || !settings) return null;
+  if (settings.suggest_next_prompt === undefined) {
+    return (
+      <div className="q-group">
+        <h2>{t("threads.suggestions.title")}</h2>
+        <p className="q-field-note">{t("threads.suggestions.updateDaemon")}</p>
+      </div>
+    );
+  }
+  const enabled = settings.suggest_next_prompt;
+  return (
+    <div className="q-group">
+      <h2>{t("threads.suggestions.title")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("threads.suggestions.suggest")}</div>
+          <div className="s">{t("threads.suggestions.suggestHint")}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            checked={enabled}
+            aria-label={t("threads.suggestions.suggest")}
+            disabled={saving}
+            onCheckedChange={() => void saveLifecycleSettings({ suggest_next_prompt: !enabled })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Settings → Threads → Sidebar: this device's choices, as T3 keeps them per device. */
 export function SidebarThreadSettings() {
   const { t } = useTranslation("settings");
@@ -341,6 +386,51 @@ export function SidebarThreadSettings() {
 }
 
 /**
+ * Settings → Labs → Thread groups (ADR-145): the computer in front's own
+ * switch, off by default. Every device follows it, so it is read from the
+ * daemon's hello and its broadcasts, never from this device, and a change
+ * sends the switch alone (`set_thread_groups_enabled`).
+ */
+export function ThreadGroupsSetting() {
+  const { t } = useTranslation("settings");
+  const enabled = useApp((state) => state.threadGroups);
+  const computer = useApp((state) =>
+    state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
+  );
+  const [saving, setSaving] = useState(false);
+  const older = enabled === null;
+  return (
+    <>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("labs.threadGroups")}</div>
+          <div className="s">{t("labs.threadGroupsHint")}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            checked={enabled === true}
+            aria-label={t("labs.threadGroups")}
+            disabled={older || saving}
+            onCheckedChange={async () => {
+              // Only the switch is sent: every other lifecycle setting stays
+              // as that computer stored it (ADR-145).
+              setSaving(true);
+              await setThreadGroupsOn(enabled !== true);
+              setSaving(false);
+            }}
+          />
+        </div>
+      </div>
+      <p className="q-field-note">
+        {older
+          ? t("labs.threadGroupsOlder", { computer })
+          : t("labs.threadGroupsNote", { computer })}
+      </p>
+    </>
+  );
+}
+
+/**
  * Settings → Labs → Sidebar: T3's "boring sidebar" (Labs → Group by
  * project), per device and off by default.
  */
@@ -364,6 +454,7 @@ export function GroupByProjectSetting() {
         </div>
       </div>
       <p className="q-field-note">{t("labs.groupByProjectNote")}</p>
+      <ThreadGroupsSetting />
     </div>
   );
 }

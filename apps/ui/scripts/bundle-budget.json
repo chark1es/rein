@@ -1,4 +1,122 @@
 {
-  "$comment": "What index.html loads before the app draws, gzip. 843.7 KB when set (ADR-114); raise only with a reason in the same change.",
-  "startupGzipBytes": 921600
+  "$comment": "What index.html loads before the app draws, gzip. Budget is 520 KB gzip (~72 KB headroom above ~448 KB for small shell features while failing CI on any accidental static import of a lazy pane or heavy library). forbiddenInStartup checks emitted module IDs in .vite/bundle-modules.json over the static startup graph; locale catalogues other than the four startup English files are rejected by bundle-report itself. lazyNamespaceAllowlist names reads of a lazy i18n namespace that sit in a module a lazy screen imports for something else, so they never run on that screen.",
+  "startupGzipBytes": 532480,
+  "startupNamespaces": ["common", "shell", "sidebar", "thread"],
+  "forbiddenInStartup": [
+    {
+      "id": "codemirror",
+      "modules": ["node_modules/@codemirror/"],
+      "reason": "CodeMirror belongs in the lazy IDE / diff chunks"
+    },
+    {
+      "id": "xterm",
+      "modules": ["node_modules/@xterm/"],
+      "reason": "xterm belongs in the lazy TerminalPanel chunk"
+    },
+    {
+      "id": "shiki",
+      "modules": ["node_modules/shiki/", "node_modules/@shikijs/"],
+      "reason": "Shiki syntax highlighting loads on demand when a code block settles"
+    },
+    {
+      "id": "parse5",
+      "modules": ["node_modules/parse5/"],
+      "reason": "rehype-raw/parse5 belongs in ForgeMarkdown for Pull requests and Issues"
+    },
+    {
+      "id": "react-markdown",
+      "modules": ["node_modules/react-markdown/"],
+      "reason": "Markdown rendering belongs in the lazy ThreadPane / ForgeMarkdown chunks"
+    },
+    {
+      "id": "qrcode-generator",
+      "modules": ["node_modules/qrcode-generator/"],
+      "reason": "QR code generation belongs in the lazy pairing / Settings chunks"
+    },
+    {
+      "id": "@tanstack/react-virtual",
+      "modules": ["node_modules/@tanstack/react-virtual/"],
+      "reason": "Stream virtualization belongs in the lazy ThreadPane / IdePane chunks"
+    },
+    {
+      "id": "@ui-sdk/core/tree",
+      "modules": [
+        "node_modules/@ui-sdk/core/dist/components/tree/",
+        "node_modules/@ui-sdk/core/tree"
+      ],
+      "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
+    },
+    {
+      "id": "ImageAnnotator",
+      "modules": ["src/features/attachments/ImageAnnotator.tsx"],
+      "reason": "Image annotation canvas belongs in its own lazy chunk"
+    },
+    {
+      "id": "lib/client/mock",
+      "modules": ["src/lib/client/mock.ts"],
+      "reason": "Demo/mock daemon fixtures must stay in their dynamic chunk"
+    }
+  ],
+  "lazyNamespaceAllowlist": [
+    {
+      "loader": "settings",
+      "module": "src/features/voice/DictationButton.tsx",
+      "namespaces": ["composer"],
+      "reason": "Voice settings import only useDictationChoice; the button and its failure toasts live in the composer"
+    },
+    {
+      "loader": "settings",
+      "module": "src/features/attachments/upload.ts",
+      "namespaces": ["composer"],
+      "reason": "Reached through voice/session for the same hook; upload errors only show from the composer"
+    },
+    {
+      "loader": "settings",
+      "module": "src/features/issues/store.ts",
+      "namespaces": ["issues"],
+      "reason": "Linear settings use IssueApi only; issue state and age labels belong to the Issues page and thread badge"
+    },
+    {
+      "loader": "settings",
+      "module": "src/features/forge/store.ts",
+      "namespaces": ["pullRequests"],
+      "reason": "Forge settings use ForgeApi and forgeLabel only; PR state and check labels are not shown in Settings"
+    },
+    {
+      "loader": "issues",
+      "module": "src/features/forge/store.ts",
+      "namespaces": ["pullRequests"],
+      "reason": "The Issues page uses accountsForRepo and forgeLabel only"
+    },
+    {
+      "loader": "gitDefaultBranchConfirmDialog",
+      "module": "src/features/forge/store.ts",
+      "namespaces": ["pullRequests"],
+      "reason": "The dialog uses ForgeApi and forgeLabel only"
+    },
+    {
+      "loader": "issues",
+      "module": "src/features/preview/fileActions.ts",
+      "namespaces": ["ide"],
+      "reason": "Forge Markdown's media uses isMarkdownPath only; the copy and download toasts belong to the preview and thread"
+    },
+    {
+      "loader": "pullRequests",
+      "module": "src/features/preview/fileActions.ts",
+      "namespaces": ["ide"],
+      "reason": "Forge Markdown's media uses isMarkdownPath only; the copy and download toasts belong to the preview and thread"
+    },
+    {
+      "loader": "rightPanel",
+      "module": "src/features/attachments/upload.ts",
+      "namespaces": ["composer"],
+      "reason": "Side-chat message attachments use formatBytes only; upload errors only show from the composer"
+    },
+    {
+      "loader": "newThreadView",
+      "module": "src/features/harnesses/acpForm.ts",
+      "namespaces": ["settings"],
+      "reason": "The draft uses the acp*Choices helpers only; validation and picker labels belong to Settings"
+    }
+  ]
 }

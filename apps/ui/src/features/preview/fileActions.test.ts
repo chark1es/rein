@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 import { lastToast } from "@/test/toasts";
 
 const client = vi.hoisted(() => ({ request: vi.fn() }));
@@ -15,6 +17,8 @@ import {
   downloadWorkspaceFile,
   isMarkdownPath,
 } from "./fileActions";
+
+await ensureNamespaces(["ide"]);
 
 function fsFile(patch: Record<string, unknown>) {
   return {

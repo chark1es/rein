@@ -29,6 +29,7 @@ fn spec(workspace: &std::path::Path, resume_id: Option<String>) -> SessionSpec {
     env_overrides.insert(ENV_AGY_TRANSPORT.to_string(), "acp".to_string());
     SessionSpec {
         session_instructions: None,
+        prompt_suggestions: None,
         effort_named: false,
         workspace: workspace.to_path_buf(),
         model: "default".into(),

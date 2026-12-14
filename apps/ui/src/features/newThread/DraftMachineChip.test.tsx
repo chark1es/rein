@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 import type { NewThreadPlace, NewThreadTarget } from "@/lib/store/appStore";
@@ -21,6 +22,24 @@ const app = vi.hoisted(() => ({
   },
   openNewThreadOn: vi.fn((_place: unknown, _extra?: unknown) => true),
 }));
+
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+// The draft's group is groups.ts's to carry (its own tests); here a move is
+// the store's, with nothing to carry.
+vi.mock("@/features/threads/groups", async () => {
+  const store = await import("@/lib/store/appStore");
+  return {
+    draftGroupTo: () => ({}),
+    moveDraftTo: (place: Parameters<typeof store.openNewThreadOn>[0], extra = {}) =>
+      store.openNewThreadOn(place, extra),
+    moveDraftToChat: () => store.openNewChat(() => ({})),
+    moveDraftAfterAdd:
+      () =>
+      ({ host, workspace, machine }: { host: string; workspace: string; machine: string | null }) =>
+        store.openNewThreadOn({ machine: machine ?? "local", host, workspace }, {}),
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(app.state),
@@ -72,6 +91,8 @@ vi.mock("@/components/thread/CompactPicker", () => ({
 }));
 
 import { DraftMachineChip } from "./DraftMachineChip";
+
+await ensureNamespaces(["dialogs"]);
 
 const projectDraft: NewThreadTarget = {
   host: "host_mac",

@@ -9,7 +9,8 @@ import {
 } from "@/components/ui/dialog";
 import { ENTER, ESC, KeyCaps, SHIFT, ShortcutCaps } from "@/components/ui/kbd";
 
-import { COMMAND_GROUPS, COMMANDS, commandGroupName, commandName } from "@/lib/keybindings";
+import { commandGroupName, commandName } from "@/lib/keybindingLabels";
+import { COMMAND_GROUPS, COMMANDS } from "@/lib/keybindings";
 import { closeShortcuts, navigate, useApp } from "@/lib/store/appStore";
 
 type TypingKey =
@@ -22,7 +23,9 @@ type TypingKey =
   | "moveMenu"
   | "insert"
   | "closeMenu"
-  | "closeDialog";
+  | "closeDialog"
+  | "acceptSuggestion"
+  | "dismissSuggestion";
 
 /** Keys that edit text rather than run commands. Keycaps read the same in every language. */
 const TYPING: Array<[TypingKey, string[]]> = [
@@ -36,6 +39,9 @@ const TYPING: Array<[TypingKey, string[]]> = [
   ["insert", [ENTER, "Tab"]],
   ["closeMenu", [ESC]],
   ["closeDialog", [ESC]],
+  // A suggested next prompt in the empty composer (ADR-143).
+  ["acceptSuggestion", ["Tab", "→"]],
+  ["dismissSuggestion", [ESC]],
 ];
 
 export function ShortcutsDialog() {

@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, render } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import { Sidebar } from "@/components/shell/Sidebar";
 import type { Event, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { applyEvent, getState, store, useApp } from "@/lib/store/appStore";
 import { createThreadLog, foldEvents } from "@/lib/store/projection";
 import { longThreadEvents } from "@/test/longThread";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadStream } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 /** Every message body the stream draws, by its text at the time. */
 const drawn: string[] = [];

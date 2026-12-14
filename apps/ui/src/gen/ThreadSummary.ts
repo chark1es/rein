@@ -8,6 +8,8 @@ import type { RestartInterruption } from "./RestartInterruption";
 import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { SettledOverride } from "./SettledOverride";
+import type { SuggestedPrompt } from "./SuggestedPrompt";
+import type { ThreadGroupRef } from "./ThreadGroupRef";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadPullRequestBrief } from "./ThreadPullRequestBrief";
 import type { ThreadSection } from "./ThreadSection";
@@ -346,6 +348,29 @@ restart_interrupted?: RestartInterruption,
  * machine's setting allows it (ADR-117). An older daemon omits it.
  */
 continue_after_restart?: boolean, 
+/**
+ * The thread group this thread is in (ADR-145). The daemon keeps it
+ * whether or not the machine's Thread groups switch is on; a client
+ * lists the thread in its group only while it is on. An older daemon
+ * omits it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
+ */
+group?: ThreadGroupRef, 
+/**
+ * The harness's prediction of the person's next message (ADR-143).
+ *
+ * Set after a Claude Code or Codex turn completes while the machine's
+ * **Suggest next prompt** is on; cleared when the next turn starts (a
+ * send, a queued message, a turn the harness starts itself), on a rewind
+ * and on a harness switch. Daemon memory: a restart drops it. An older
+ * daemon never sends it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
+ */
+suggested_prompt?: SuggestedPrompt, 
 /**
  * The section the thread belongs in (ADR-056).
  *

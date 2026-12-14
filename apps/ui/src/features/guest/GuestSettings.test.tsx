@@ -14,13 +14,15 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { resetAccessStore } from "../access/store";
 import { resetGitLabsForTests } from "../git-actions/labs";
 import { resetRewindSettingsForTests } from "../rewind/settings";
 import { resetSkillsStore } from "../skills/store";
 import { GuestSettingsForm } from "./GuestSettings";
 import { resetGuestStoreForTests } from "./guestStore";
+
+await ensureNamespaces(["memory", "settings"]);
 
 beforeEach(() => {
   resetGuestStoreForTests();

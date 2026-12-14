@@ -71,7 +71,7 @@ const isMobileShell =
 /** Normalises what someone types or scans into a WebSocket URL. */
 export function normaliseDaemon(raw: string): string {
   let value = raw.trim();
-  if (value.length === 0) throw new LinkError(() => i18n.t("pairing:add.advanced.enterUrl"));
+  if (value.length === 0) throw new LinkError(() => i18n.t("shell:pairingLinkErrors.enterUrl"));
 
   // `10.0.2.2:47800` and `http://host:47800` are the two things people paste
   // most often; the protocol must become ws/wss, and `/ws` is the daemon route.
@@ -80,7 +80,7 @@ export function normaliseDaemon(raw: string): string {
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new LinkError(() => i18n.t("pairing:add.advanced.badScheme"));
+    throw new LinkError(() => i18n.t("shell:pairingLinkErrors.badScheme"));
   }
   if (url.pathname === "" || url.pathname === "/") url.pathname = "/ws";
   return url.toString();
@@ -336,7 +336,7 @@ export async function readDirectLink(raw: string): Promise<DirectLink> {
   // so a plain `ws://` socket is blocked whatever the page's own scheme,
   // loopback included, and a direct pairing has no relay to fall back on.
   if (hostedPageCannotOpen(pairing.url)) {
-    throw new LinkError(() => i18n.t("pairing:add.errors.directLinkInsecure"));
+    throw new LinkError(() => i18n.t("shell:pairingLinkErrors.directLinkInsecure"));
   }
   return { raw, pairing } as DirectLink;
 }
@@ -405,7 +405,7 @@ async function coldStartPairing(links: readonly string[]): Promise<Pairing | nul
 export function directLinkError(): Error {
   // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
   const key = isHostedWeb() ? "badDirectLinkHosted" : "badDirectLink";
-  return new LinkError(() => i18n.t(`pairing:add.errors.${key}`));
+  return new LinkError(() => i18n.t(`shell:pairingLinkErrors.${key}`));
 }
 
 function safeAreaStyle(): void {
@@ -515,7 +515,7 @@ export async function preparePlatform(): Promise<void> {
 function linkFailed(error: unknown): void {
   pushToast({
     variant: "error",
-    title: i18n.t("pairing:add.errors.linkFailed"),
+    title: i18n.t("shell:pairingLinkErrors.linkFailed"),
     description: linkErrorText(error),
   });
 }

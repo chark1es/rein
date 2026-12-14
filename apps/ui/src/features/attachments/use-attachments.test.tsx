@@ -2,8 +2,8 @@
 
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { Attachment } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import {
   clearAttachmentDrafts,
   discardAttachmentDrafts,
@@ -11,6 +11,8 @@ import {
   trayMemorySizes,
   useAttachmentDrafts,
 } from "./use-attachments";
+
+await ensureNamespaces(["composer"]);
 
 const picker = vi.hoisted(() => ({ answer: null as null | ((files: File[]) => void) }));
 

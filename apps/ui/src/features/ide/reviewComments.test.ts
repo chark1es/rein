@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   addReviewComment,
@@ -14,6 +14,8 @@ import {
   sendCommentsToDraft,
   updateReviewComment,
 } from "./reviewComments";
+
+await ensureNamespaces(["ide"]);
 
 const thread = "th_1" as ThreadId;
 

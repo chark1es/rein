@@ -39,20 +39,31 @@ function Skeleton({
 }
 
 /** How long a load runs before its placeholders show (matches `q-skel-wait`). */
-const LOADING_DELAY_MS = 180;
+export const LOADING_DELAY_MS = 180;
 
 /**
  * The visually hidden `role="status"` that names a load. It mounts empty and
- * gets its text after 180 ms: a live region announces changes, not the text it
- * was created with, and a load that ends sooner announces nothing. Place it
- * beside the busy content, never inside an `aria-busy` element.
+ * gets its text after `delayMs` (default 180 ms): a live region announces
+ * changes, not the text it was created with, and a load that ends sooner
+ * announces nothing. Place it beside the busy content, never inside an
+ * `aria-busy` element.
  */
-function LoadingAnnouncement({ label }: { label: string }) {
-  const [announced, setAnnounced] = useState(false);
+function LoadingAnnouncement({
+  label,
+  delayMs = LOADING_DELAY_MS,
+}: {
+  label: string;
+  delayMs?: number | undefined;
+}) {
+  const [announced, setAnnounced] = useState(delayMs <= 0);
   useEffect(() => {
-    const timer = window.setTimeout(() => setAnnounced(true), LOADING_DELAY_MS);
+    if (delayMs <= 0) {
+      setAnnounced(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setAnnounced(true), delayMs);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [delayMs]);
   return (
     <span role="status" className="sr-only">
       {announced ? label : ""}
@@ -71,13 +82,15 @@ function LoadingAnnouncement({ label }: { label: string }) {
  *   the same 180 ms the bars wait: a live region announces changes, not the
  *   text it was created with, and a fast load announces nothing at all.
  * - The bars only appear after that delay (`q-skel-wait`), so a fast load
- *   never flashes.
+ *   never flashes. Passing `delayMs` lets a skeleton handed off from chunk
+ *   loading to data loading keep the remaining wait without restarting it.
  */
 function LoadingState({
   label,
   className,
   bodyClassName,
   inline = false,
+  delayMs = LOADING_DELAY_MS,
   children,
   ...props
 }: Omit<React.ComponentProps<"div">, "children"> & {
@@ -85,14 +98,23 @@ function LoadingState({
   bodyClassName?: string;
   /** Render spans, for a placeholder inside a `<p>` or other text container. */
   inline?: boolean;
+  /** Remaining reveal delay in ms; defaults to 180 ms. */
+  delayMs?: number | undefined;
   children: React.ReactNode;
 }) {
   const Outer = inline ? "span" : "div";
   const Body = inline ? "span" : "div";
+  const clampedDelay = Math.max(0, Math.round(delayMs));
+  const delayStyle =
+    clampedDelay !== LOADING_DELAY_MS ? { animationDelay: `${clampedDelay}ms` } : undefined;
   return (
     <Outer className={className} {...props}>
-      <LoadingAnnouncement label={label} />
-      <Body aria-busy="true" className={cn("q-skel-wait", inline && "block", bodyClassName)}>
+      <LoadingAnnouncement label={label} delayMs={clampedDelay} />
+      <Body
+        aria-busy="true"
+        className={cn("q-skel-wait", inline && "block", bodyClassName)}
+        style={delayStyle}
+      >
         {children}
       </Body>
     </Outer>

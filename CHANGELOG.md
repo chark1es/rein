@@ -26,6 +26,16 @@ All notable changes to rein are recorded here. The format follows
   keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
+- **Thread groups (Labs).** Turn on **Settings → Labs → Thread groups** for a computer to keep
+  threads with a shared goal together in the sidebar, across projects and computers, as in T3
+  Code. Add a thread from its menu, the palette or by dragging it onto a group; take it out the
+  same way. A group's heading folds away and then says its most urgent status, and its menu
+  renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
+  A group whose threads are all settled is no longer offered. Each computer has its own switch,
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back and has sent its
+  up-to-date list; an ungroup delivered late leaves threads added to the group since, and a
+  late pin skips a thread that left the group. Unpin group offers one Undo for the whole group.
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
@@ -39,9 +49,27 @@ All notable changes to rein are recorded here. The format follows
 - **A colour per computer.** Give each computer one of six colours. It is saved on that computer,
   so every device shows it as a small square next to its threads and folders, and you can tint
   the title bar with the open thread's computer colour.
+- **Suggested next prompt.** After a Claude Code or Codex turn finishes, the empty composer shows
+  the message you're likely to send next, in place of its placeholder. Press Tab or Right Arrow
+  to take it into the box, or Escape to dismiss it; on a phone, tap **Use suggestion**. Nothing
+  is sent until you send it. Each suggestion is one cached request against your plan, made the
+  way the harness itself makes it, and skipped near your account's limits. Turn it off per
+  computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
+  0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
+  are never saved to disk.
 
 ### Changed
 
+- **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP
+  servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
+  `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background
+  watchers and non-startup translation namespaces now load on demand with skeletons and idle
+  preloading, cutting the startup bundle from 896.4 KB to 448.3 KB gzip (−50.0%). `bundle:check`
+  now enforces a 520 KB gzip startup budget, verifies emitted module IDs against lazy-only modules,
+  guards startup code against non-startup i18n namespaces, and checks that every lazy screen awaits
+  each namespace its code reads, so no screen shows a raw key on its first render. A dialog whose
+  code is already loaded opens at once, and focus returns to whatever opened a dialog when it closes
+  ([docs/performance.md](docs/performance.md)).
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
   and "or start without a project" sits under it. When the sentence does not fit, it stacks. The

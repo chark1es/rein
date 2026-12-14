@@ -216,6 +216,63 @@
     "showMore_many": "Mostrar {{count, number}} más",
     "showMore_other": "Mostrar {{count, number}} más"
   },
+  "groups": {
+    "label": "Grupo {{name}}",
+    "actionsLabel": "Acciones del grupo {{name}}",
+    "actionsTitle": "Acciones del grupo",
+    "toggle": "Abrir o cerrar {{name}}",
+    "rename": "Cambiar nombre del grupo…",
+    "pin": "Fijar grupo",
+    "unpin": "Desfijar grupo",
+    "unpinConfirm": {
+      "title": "¿Desfijar «{{name}}»?",
+      "body": "Todos los hilos fijados de este grupo salen de «Fijados», en cada computadora que tenga alguno."
+    },
+    "newThread": "Nuevo hilo en el grupo",
+    "ungroup": "Desagrupar",
+    "urgency": {
+      "needsYou": "Te necesita",
+      "unread": "Sin leer",
+      "working": "En curso"
+    },
+    "addToGroup": "Añadir a un grupo…",
+    "moveToGroup": "Mover a otro grupo…",
+    "removeFromGroup": "Quitar del grupo",
+    "dialog": {
+      "addTitle": "Añadir a un grupo",
+      "moveTitle": "Mover a otro grupo",
+      "description": "Un grupo reúne hilos con un mismo objetivo, entre proyectos y computadoras.",
+      "search": "Nombre del grupo",
+      "placeholder": "Busca un grupo o escribe el nombre de uno nuevo",
+      "create": "Crear el grupo «{{name}}»",
+      "createShort": "Crear grupo",
+      "none": "Aún no hay grupos. Escribe un nombre para crear uno.",
+      "noMatch": "Ningún grupo se llama así. Créalo abajo.",
+      "add": "Añadir",
+      "move": "Mover"
+    },
+    "renameDialog": {
+      "title": "Cambiar nombre del grupo",
+      "description": "El nuevo nombre aparece en todas las computadoras con un hilo de este grupo.",
+      "name": "Nombre",
+      "save": "Cambiar nombre"
+    },
+    "draft": "Se une a {{name}}",
+    "draftRemove": "Empezarlo fuera del grupo",
+    "draftSkipped": "Empieza fuera de {{name}}. Este ordenador tiene los grupos de hilos desactivados.",
+    "toasts": {
+      "joinFailed": "No se pudo añadir el hilo al grupo",
+      "leaveFailed": "No se pudo quitar el hilo de su grupo",
+      "renameFailed": "No se pudo cambiar el nombre del grupo",
+      "ungroupFailed": "No se pudieron desagrupar los hilos",
+      "noComputer": "No hay ninguna computadora de este grupo en línea para empezar un hilo.",
+      "notSaved": "No se pueden guardar en este dispositivo los cambios de grupo para computadoras sin conexión",
+      "notSavedHow": "Siguen llegando a cada computadora cuando vuelva, mientras rein siga abierto. Si cierras rein, se pierden."
+    },
+    "count_one": "{{count, number}} hilo",
+    "count_many": "{{count, number}} de hilos",
+    "count_other": "{{count, number}} hilos"
+  },
   "menu": {
     "pin": "Fijar el hilo",
     "unpin": "Desfijar el hilo",
@@ -287,7 +344,9 @@
       "settle": "Resolver",
       "unsettle": "Reabrir",
       "wake": "Reactivar",
-      "reorder": "Reordenar"
+      "reorder": "Reordenar",
+      "group": "Añadir al grupo",
+      "ungroup": "Quitar del grupo"
     }
   },
   "arrange": {
@@ -342,5 +401,62 @@
     "moveNote": "Los archivos se quedan donde están, incluido un worktree que creó el hilo. El siguiente turno abre allí una sesión nueva con la conversación hasta ahora.",
     "moveChatNote": "La carpeta del chat se queda donde está. Para seguir trabajando en ella como proyecto, elige Convertir en proyecto.",
     "move": "Mover"
+  },
+  "settingsNav": {
+    "back": "Volver a los hilos",
+    "backTitle": "Volver a los hilos  Esc",
+    "backToSettings": "Volver a Ajustes",
+    "search": "Buscar en ajustes",
+    "clearSearch": "Borrar búsqueda",
+    "searchEmpty": "No hay ajustes que coincidan",
+    "tools": "Herramientas",
+    "harnessUpdates": "Hay actualizaciones de harness",
+    "hostsCount": "{{hosts}}, {{devices}}",
+    "hostCount_one": "{{count, number}} host",
+    "hostCount_many": "{{count, number}} hosts",
+    "hostCount_other": "{{count, number}} hosts",
+    "deviceCount_one": "{{count, number}} dispositivo",
+    "deviceCount_many": "{{count, number}} dispositivos",
+    "deviceCount_other": "{{count, number}} dispositivos",
+    "groups": {
+      "Machines": "Máquinas",
+      "Account": "Cuenta"
+    },
+    "sections": {
+      "general": "General",
+      "appearance": "Apariencia",
+      "notifications": "Notificaciones",
+      "chat": "Chat",
+      "shortcuts": "Atajos",
+      "threads": "Hilos",
+      "schedules": "Tareas programadas",
+      "source-control": "Control de versiones",
+      "hosts": "Hosts y dispositivos",
+      "harnesses": "Harnesses",
+      "worktrees": "Worktrees",
+      "providers": "Proveedores",
+      "resume": "Reanudación automática",
+      "forges": "Forjas",
+      "labs": "Labs",
+      "account": "Cuenta y relay",
+      "access": "Compartir y acceso",
+      "memory": "Memoria",
+      "voice": "Voz"
+    },
+    "addMcp": "Añadir servidor MCP",
+    "mcpServers": "Servidores MCP",
+    "skills": "Skills"
+  },
+  "mcpStatus": {
+    "unreachable": "Inaccesible",
+    "sharedFrom": "Compartido desde {{host}}",
+    "needsCredential": "Revisar credencial",
+    "ready": "Correcto",
+    "starting": "Iniciando",
+    "error": "Error",
+    "disabled": "Desactivado",
+    "remote": "Remoto",
+    "stopped": "Detenido",
+    "waiting": "Esperando los secretos"
   }
 }

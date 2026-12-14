@@ -3,9 +3,19 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import { SettingsPage } from "./SettingsPage";
+
+await ensureNamespaces([
+  "commands",
+  "composer",
+  "dialogs",
+  "issues",
+  "memory",
+  "pullRequests",
+  "settings",
+]);
 
 beforeAll(() => {
   // Radix's dropdown expects pointer-capture APIs jsdom lacks.

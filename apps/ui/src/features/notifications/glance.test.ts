@@ -114,12 +114,12 @@ describe("the glance snapshot", () => {
       now,
       t,
     );
-    expect(snapshot.headline).toBe("<settings:glance.working:1>");
-    expect(snapshot.rows[0]?.detail).toBe("rein · <settings:glance.state.working>");
+    expect(snapshot.headline).toBe("<shell:glance.working:1>");
+    expect(snapshot.rows[0]?.detail).toBe("rein · <shell:glance.state.working>");
     expect(snapshot.words).toEqual({
-      empty: "<settings:glance.empty>",
-      stale: "<settings:glance.stale>",
-      title: "<settings:glance.title>",
+      empty: "<shell:glance.empty>",
+      stale: "<shell:glance.stale>",
+      title: "<shell:glance.title>",
     });
   });
 });

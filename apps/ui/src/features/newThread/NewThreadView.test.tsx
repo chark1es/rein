@@ -2,7 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state: {
@@ -19,7 +21,13 @@ const mock = vi.hoisted(() => {
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
-      newThreadPreset: { host: string; workspace?: string; chat?: boolean; auto?: true } | null;
+      newThreadPreset: {
+        host: string;
+        workspace?: string;
+        chat?: boolean;
+        auto?: true;
+        machine?: string;
+      } | null;
       /** What is under the draft: a thread, or the start screen (`inbox`). */
       route: { kind: string };
     };
@@ -85,6 +93,8 @@ const mock = vi.hoisted(() => {
     startError: { code: "conflict", message: "refused", hint: null } as Record<string, unknown>,
     closeNewThread: vi.fn(),
     openNewThread: vi.fn(),
+    /** The store's `openNewThreadOn`: the draft it opens becomes the one shown. */
+    openNewThreadOn: vi.fn(),
     pushToast: vi.fn(),
     request: vi.fn(async (_body: unknown): Promise<unknown> => undefined),
     /** Whether the daemon takes start ids (`thread_lifecycle` 5). */
@@ -145,7 +155,7 @@ vi.mock("@/lib/store/appStore", () => ({
   // The heading's project list (`useProjectChooser`) with one computer.
   connectedMachines: () => [],
   sliceFor: (_key: string | null, state: unknown) => state,
-  openNewThreadOn: vi.fn(),
+  openNewThreadOn: mock.openNewThreadOn,
   openNewChat: vi.fn(),
   openAddProject: vi.fn(),
   closeNewThreadChooser: vi.fn(),
@@ -234,8 +244,12 @@ import {
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
+import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.newThreadView);
 
 function host(hostId: string, name: string): HostSummary {
   return {
@@ -483,6 +497,19 @@ describe("NewThreadView drafts", () => {
     mock.startError = { code: "conflict", message: "refused", hint: null };
     mock.closeNewThread.mockReset();
     mock.openNewThread.mockReset();
+    mock.openNewThreadOn.mockReset();
+    mock.openNewThreadOn.mockImplementation(
+      (place: { machine: string; host: string; workspace?: string }, extra: object = {}) => {
+        mock.state.ui.newThreadPreset = {
+          ...(place.workspace === undefined
+            ? { host: place.host, chat: true }
+            : { host: place.host, workspace: place.workspace }),
+          machine: place.machine,
+          ...extra,
+        } as typeof mock.state.ui.newThreadPreset;
+        return true;
+      },
+    );
     // The daemon detected these at startup; the dialog never asks itself.
     resetModelStoreForTests({
       catalogs: { claude_code: CLAUDE, codex: CODEX },
@@ -1378,6 +1405,170 @@ describe("NewThreadView drafts", () => {
     await waitFor(() =>
       expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(""),
     );
+  });
+
+  describe("New thread in group (ADR-145)", () => {
+    const launch = { id: "g1", name: "Launch", named_at: "2026-12-13T08:00:00.000Z" };
+    const groupsSwitch = mock.state as unknown as { threadGroups?: boolean | null };
+    afterEach(() => {
+      delete groupsSwitch.threadGroups;
+    });
+
+    async function startDraft(): Promise<void> {
+      mock.createThread.mockResolvedValue(true);
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "plan the launch" } });
+    }
+
+    it("starts a draft carried from another computer in its group", async () => {
+      groupsSwitch.threadGroups = true;
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        group: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      await startDraft();
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ group: launch });
+    });
+
+    it("starts outside the group on a computer with groups off, and says so", async () => {
+      groupsSwitch.threadGroups = false;
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        groupSkipped: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      await startDraft();
+      expect(
+        screen.getByText("Starts outside Launch. This computer has thread groups off."),
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
+    });
+
+    /** A project draft in Launch; "or start without a project", then Start. */
+    async function startWithoutProject(optOut: boolean): Promise<void> {
+      groupsSwitch.threadGroups = true;
+      mock.createThread.mockResolvedValue(true);
+      // Whichever way the draft moves, the store shows the one it opens.
+      mock.openNewThread.mockImplementation((next?: typeof mock.state.ui.newThreadPreset) => {
+        if (next) mock.state.ui.newThreadPreset = next;
+        return true;
+      });
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        group: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      const view = render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      if (optOut) {
+        fireEvent.click(screen.getByRole("button", { name: "Start it outside the group" }));
+        expect(screen.queryByText("Joins Launch")).toBeNull();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "or start without a project" }));
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "plan the launch" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    }
+
+    it("keeps the group when the draft starts without a project", async () => {
+      await startWithoutProject(false);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+        { machine: "local", host: "host_a" },
+        { group: launch },
+      );
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        chat: true,
+        group: launch,
+      });
+    });
+
+    it("stays out of the group the person took it out of, without a project too", async () => {
+      await startWithoutProject(true);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith({ machine: "local", host: "host_a" }, {});
+      expect(screen.queryByText("Joins Launch")).toBeNull();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ chat: true });
+      expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
+    });
+    /**
+     * A project draft in Launch; "Add project…" in the heading's picker, the
+     * dialog adds a folder on this computer and closes (what
+     * `closeAddProject` runs, tested on the store), then Start.
+     */
+    async function startInAddedProject(optOut: boolean): Promise<void> {
+      groupsSwitch.threadGroups = true;
+      mock.createThread.mockResolvedValue(true);
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        group: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      const view = render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      if (optOut) {
+        fireEvent.click(screen.getByRole("button", { name: "Start it outside the group" }));
+        expect(screen.queryByText("Joins Launch")).toBeNull();
+      }
+      const picker = screen.getByRole("button", { name: /Change project/ });
+      await act(async () => {
+        fireEvent.pointerDown(picker);
+        fireEvent.click(picker);
+      });
+      fireEvent.click(await screen.findByText("Add project…"));
+      // The draft closes under the dialog; the add continues it later.
+      mock.state.ui.newThreadOpen = false;
+      const waiting = pendingAdd();
+      if (!waiting) throw new Error("Add project… did not wait for an add");
+      clearPendingAdd(waiting);
+      waiting.continueInto({ host: "host_a", workspace: "/work/new", machine: "local" });
+      mock.state.ui.newThreadOpen = true;
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "plan the launch" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    }
+
+    it("keeps the group when the draft continues into a project Add project… added", async () => {
+      await startInAddedProject(false);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+        { machine: "local", host: "host_a", workspace: "/work/new" },
+        { group: launch },
+      );
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        workspacePath: "/work/new",
+        group: launch,
+      });
+    });
+
+    it("stays out of the group the person took it out of, through Add project… too", async () => {
+      await startInAddedProject(true);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+        { machine: "local", host: "host_a", workspace: "/work/new" },
+        {},
+      );
+      expect(screen.queryByText("Joins Launch")).toBeNull();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ workspacePath: "/work/new" });
+      expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
+    });
   });
 
   it("names a renamed computer's own host after it, and starts on the host's own id", async () => {
@@ -2433,9 +2624,8 @@ describe("NewThreadView drafts", () => {
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "or start without a project" }));
-    expect(mock.openNewThread).toHaveBeenCalledWith({ host: "host_a", chat: true });
-
-    mock.state.ui.newThreadPreset = { host: "host_a", chat: true };
+    expect(mock.openNewThreadOn).toHaveBeenCalledWith({ machine: "local", host: "host_a" }, {});
+    expect(mock.state.ui.newThreadPreset).toEqual({ host: "host_a", chat: true, machine: "local" });
     view.rerender(<NewThreadView />);
     await waitFor(() =>
       expect(document.activeElement).toBe(

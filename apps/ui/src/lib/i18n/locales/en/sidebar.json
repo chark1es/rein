@@ -210,6 +210,62 @@
     "showMore_one": "Show {{count, number}} more",
     "showMore_other": "Show {{count, number}} more"
   },
+  "groups": {
+    "label": "Group {{name}}",
+    "actionsLabel": "Actions for group {{name}}",
+    "actionsTitle": "Group actions",
+    "toggle": "Open or close {{name}}",
+    "rename": "Rename group…",
+    "pin": "Pin group",
+    "unpin": "Unpin group",
+    "unpinConfirm": {
+      "title": "Unpin “{{name}}”?",
+      "body": "Every pinned thread in this group moves out of Pinned, on each computer that has one."
+    },
+    "newThread": "New thread in group",
+    "ungroup": "Ungroup",
+    "urgency": {
+      "needsYou": "Needs you",
+      "unread": "Unread",
+      "working": "Working"
+    },
+    "addToGroup": "Add to group…",
+    "moveToGroup": "Move to group…",
+    "removeFromGroup": "Remove from group",
+    "dialog": {
+      "addTitle": "Add to group",
+      "moveTitle": "Move to group",
+      "description": "A group keeps threads with a shared goal together, across projects and computers.",
+      "search": "Group name",
+      "placeholder": "Find a group or name a new one",
+      "create": "Create group “{{name}}”",
+      "createShort": "Create group",
+      "none": "No groups yet. Type a name to create one.",
+      "noMatch": "No group is called that. Create it below.",
+      "add": "Add",
+      "move": "Move"
+    },
+    "renameDialog": {
+      "title": "Rename group",
+      "description": "The new name shows on every computer with a thread in this group.",
+      "name": "Name",
+      "save": "Rename"
+    },
+    "draft": "Joins {{name}}",
+    "draftRemove": "Start it outside the group",
+    "draftSkipped": "Starts outside {{name}}. This computer has thread groups off.",
+    "toasts": {
+      "joinFailed": "Couldn’t add the thread to the group",
+      "leaveFailed": "Couldn’t take the thread out of its group",
+      "renameFailed": "Couldn’t rename the group",
+      "ungroupFailed": "Couldn’t ungroup the threads",
+      "noComputer": "No computer with this group is online to start a thread on.",
+      "notSaved": "Group changes for offline computers can’t be saved on this device",
+      "notSavedHow": "They still reach each computer when it’s back, while rein stays open. Closing rein loses them."
+    },
+    "count_one": "{{count, number}} thread",
+    "count_other": "{{count, number}} threads"
+  },
   "menu": {
     "pin": "Pin thread",
     "unpin": "Unpin thread",
@@ -278,7 +334,9 @@
       "settle": "Settle",
       "unsettle": "Un-settle",
       "wake": "Wake",
-      "reorder": "Reorder"
+      "reorder": "Reorder",
+      "group": "Add to group",
+      "ungroup": "Remove from group"
     }
   },
   "arrange": {
@@ -333,5 +391,60 @@
     "moveNote": "Files stay where they are, including a worktree the thread made. The next turn starts a fresh session there with the conversation so far.",
     "moveChatNote": "The chat's folder stays where it is. To keep working in it as a project, choose Turn into project instead.",
     "move": "Move"
+  },
+  "settingsNav": {
+    "back": "Back to threads",
+    "backTitle": "Back to threads  Esc",
+    "backToSettings": "Back to Settings",
+    "search": "Search settings",
+    "clearSearch": "Clear search",
+    "searchEmpty": "No matching settings",
+    "tools": "Tools",
+    "harnessUpdates": "Harness updates available",
+    "hostsCount": "{{hosts}}, {{devices}}",
+    "hostCount_one": "{{count, number}} host",
+    "hostCount_other": "{{count, number}} hosts",
+    "deviceCount_one": "{{count, number}} device",
+    "deviceCount_other": "{{count, number}} devices",
+    "groups": {
+      "Machines": "Machines",
+      "Account": "Account"
+    },
+    "sections": {
+      "general": "General",
+      "appearance": "Appearance",
+      "notifications": "Notifications",
+      "chat": "Chat",
+      "shortcuts": "Shortcuts",
+      "threads": "Threads",
+      "schedules": "Scheduled tasks",
+      "source-control": "Source control",
+      "hosts": "Hosts & devices",
+      "harnesses": "Harnesses",
+      "worktrees": "Worktrees",
+      "providers": "Providers",
+      "resume": "Auto-resume",
+      "forges": "Forges",
+      "labs": "Labs",
+      "account": "Account & relay",
+      "access": "Sharing & access",
+      "memory": "Memory",
+      "voice": "Voice"
+    },
+    "addMcp": "Add MCP server",
+    "mcpServers": "MCP servers",
+    "skills": "Skills"
+  },
+  "mcpStatus": {
+    "unreachable": "Unreachable",
+    "sharedFrom": "Shared from {{host}}",
+    "needsCredential": "Needs credential",
+    "ready": "Healthy",
+    "starting": "Starting",
+    "error": "Error",
+    "disabled": "Off",
+    "remote": "Remote",
+    "stopped": "Stopped",
+    "waiting": "Waiting for secrets"
   }
 }

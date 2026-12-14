@@ -2,7 +2,6 @@ import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
@@ -416,32 +415,4 @@ export function ThreadStream({
   );
 }
 
-export function ThreadStreamSkeleton() {
-  const { t } = useTranslation("thread");
-  return (
-    // A user message, the agent's reply and two tool rows, at the stream's
-    // own column width and spacing.
-    <LoadingState label={t("pane.loading")} className="q-stream">
-      <div className="q-col">
-        <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 32 }}>
-          <Skeleton shape="block" width="58%" height={62} style={{ borderRadius: 12 }} />
-        </div>
-        <Skeleton width={240} height={12} style={{ marginBottom: 10 }} />
-        <Skeleton width="92%" height={10} style={{ marginBottom: 10 }} />
-        <Skeleton width="84%" height={10} style={{ marginBottom: 10 }} />
-        <Skeleton width="66%" height={10} style={{ marginBottom: 14 }} />
-        <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-          <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 4 }} />
-          <Skeleton width="54%" height={11} />
-        </div>
-        <Skeleton shape="block" width="100%" height={76} style={{ marginBottom: 22 }} />
-        <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-          <Skeleton shape="block" width={14} height={14} style={{ borderRadius: 4 }} />
-          <Skeleton width="42%" height={11} />
-        </div>
-        <Skeleton width="88%" height={10} style={{ marginBottom: 10 }} />
-        <Skeleton width="72%" height={10} />
-      </div>
-    </LoadingState>
-  );
-}
+export { ThreadStreamSkeleton } from "./ThreadSkeletons";

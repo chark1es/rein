@@ -103,7 +103,8 @@ to a pre-release, so none of them can pick an `ota-*` release.
 5. **Apply.** The next cold start runs it. **Restart** runs it at once: the
    shell switches the folder it serves and reloads the page.
 6. **Confirm.** A new bundle is on probation until the app shell has rendered
-   (`ota_mark_healthy`, called from the app's first render).
+   and the core thread view chunk has evaluated (`ota_mark_healthy`, called once
+   `preloadPanes.thread()` resolves after the first render).
 
 The app serves files through its own asset provider (`ota/assets.rs`), so a
 downloaded interface has the same origin, IPC, capabilities and

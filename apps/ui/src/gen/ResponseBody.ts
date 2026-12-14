@@ -68,7 +68,6 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
-import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
@@ -92,7 +91,6 @@ import type { OutsideAgentView } from "./OutsideAgentView";
 import type { PairScope } from "./PairScope";
 import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
-import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
 import type { ProjectClone } from "./ProjectClone";
 import type { ProjectSettings } from "./ProjectSettings";
@@ -337,12 +335,12 @@ thread_watch?: boolean,
  */
 daemon_boot_id?: string, 
 /**
- * Whether the daemon answers `LocalServers` requests and accepts
- * `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
- * daemon omits it (`false`); a client then says the computer needs an
- * update instead of sending a request it cannot parse.
+ * This machine's Thread groups switch (ADR-145), from a daemon that
+ * answers `SetThreadGroup`, `RenameThreadGroup` and
+ * `UngroupThreads`. An older daemon omits it: its threads have no
+ * groups and cannot join one.
  */
-local_servers?: boolean, 
+thread_groups?: boolean, 
 /**
  * The name this computer goes by on every device (ADR-141): the one a
  * person gave it, or else its host name. Present from a daemon that
@@ -1267,7 +1265,11 @@ task_id: ScheduleTaskId,
 /**
  * The path to post to, absent when the task has no webhook URL.
  */
-path: string | null, } | { "type": "thread_renamed", 
+path: string | null, } | { "type": "thread_group_changed", 
+/**
+ * How many of this computer's threads changed.
+ */
+threads: number, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
  */
@@ -1319,20 +1321,4 @@ name: string,
 /**
  * Whether a person named it; `false` when `name` is the host name.
  */
-custom: boolean, } | { "type": "ack" } | { "type": "local_servers", 
-/**
- * The list as this connection sees it.
- */
-view: LocalServersView, } | { "type": "tunnel_opened", 
-/**
- * The binary stream id for this tunnel, unique on the connection.
- */
-stream_id: number, } | { "type": "preview_tunnel_settings", 
-/**
- * The setting.
- */
-settings: PreviewTunnelSettings, 
-/**
- * Whether this connection may change it.
- */
-editable: boolean, };
+custom: boolean, } | { "type": "ack" };

@@ -2,11 +2,13 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ClientRequest, LinearAccount, ResponseBody } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { LinearSettings } from "./LinearSettings";
 import type { IssueRequest } from "./store";
+
+await ensureNamespaces(["issues", "pullRequests", "settings"]);
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: vi.fn() }),

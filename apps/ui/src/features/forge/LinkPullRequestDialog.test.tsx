@@ -4,10 +4,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgePrSummary, ForgeRepoRef, ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import { LinkPullRequestDialog } from "./LinkPullRequestDialog";
 import { ForgeApi } from "./store";
+
+await ensureNamespaces(["pullRequests"]);
 
 const repo: ForgeRepoRef = {
   forge: "github",

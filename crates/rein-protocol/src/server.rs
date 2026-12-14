@@ -162,6 +162,14 @@ pub enum ServerFrame {
         /// The latest state of the run.
         event: crate::import::ImportEvent,
     },
+    /// This machine's Thread groups switch changed (ADR-145), on the
+    /// `threads` topic, so every device lists its threads in or out of their
+    /// groups at once. Not replayed; a reconnecting client reads it from its
+    /// new `Hello`. A client that does not know this frame ignores it.
+    ThreadGroupsChanged {
+        /// Whether Thread groups is on now.
+        enabled: bool,
+    },
     /// An ephemeral clone progress frame, outside the durable log.
     ///
     /// A reconnecting client asks again with
@@ -397,6 +405,13 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// This machine's Thread groups switch (ADR-145), from a daemon that
+        /// answers `SetThreadGroup`, `RenameThreadGroup` and
+        /// `UngroupThreads`. An older daemon omits it: its threads have no
+        /// groups and cannot join one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_groups: Option<bool>,
         /// The name this computer goes by on every device (ADR-141): the one a
         /// person gave it, or else its host name. Present from a daemon that
         /// answers `SetComputerName`; an older daemon omits it, and a client
@@ -1402,6 +1417,11 @@ pub enum ResponseBody {
         /// The path to post to, absent when the task has no webhook URL.
         path: Option<String>,
     },
+    /// Answer to `RenameThreadGroup` and `UngroupThreads` (ADR-145).
+    ThreadGroupChanged {
+        /// How many of this computer's threads changed.
+        threads: u32,
+    },
     /// A thread row after the owner renamed it.
     ThreadRenamed {
         /// The thread with its new title.
@@ -1592,6 +1612,11 @@ pub enum ProtoErrorCode {
 /// client without a protocol break (ADR-003).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ThreadUpserted` is the most common event, so boxing it would add an allocation \
+              to nearly every event; its rarely-set parts are already boxed"
+)]
 pub enum Event {
     /// The thread projection changed; upsert the row.
     ThreadUpserted(ThreadSummary),

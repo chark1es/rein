@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
-import { PreviewPanel } from "@/features/preview/LazyPreviewPanel";
+import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { SideChatPanel } from "@/features/sideChats/SideChatPanel";
 import { sideChatsOf } from "@/features/sideChats/sideChats";
 import { SubagentsPanel } from "@/features/subagents/SubagentsPanel";
