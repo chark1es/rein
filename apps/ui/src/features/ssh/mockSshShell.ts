@@ -7,7 +7,9 @@
  * Scenarios: `ready` (tests fine, adds, reuses nothing), `hostkey` (a new
  * host key first), `missing` (some harnesses missing), `fail` (signing in
  * needs a password), `progress` (an add that stays on copying), `added`
- * (one computer already added, for Settings → Hosts).
+ * (one computer already added, for Settings → Hosts), `refused` (one added
+ * that refused this app), `older` (an older reind is there), `busy` (that
+ * older reind is running a turn, so the add stops before restarting it).
  */
 import { MOCK_ALLOWED } from "@/lib/client/config";
 import {
@@ -29,7 +31,7 @@ function scenario(): string | null {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function report(missing: string[]): SshHostReport {
+function report(missing: string[], older = false): SshHostReport {
   const all = ["claude", "codex", "opencode"];
   return {
     os: "Linux",
@@ -37,7 +39,7 @@ function report(missing: string[]): SshHostReport {
     target: "x86_64-unknown-linux-musl",
     harnesses_found: all.filter((name) => !missing.includes(name)),
     harnesses_missing: missing,
-    reind: [],
+    reind: older ? [{ path: null, version: "2.6.0" }] : [],
     libc: "glibc 2.39",
     // A headless Linux server without lingering, as most are by default.
     linger: false,
@@ -58,6 +60,15 @@ export function mockSshActive(): boolean {
   return installed;
 }
 
+/**
+ * The demo's connection to an added computer, which the dev mock never
+ * dials: in `refused`, the computer turned down this app's key.
+ */
+export function mockSshConnection(id: string): { status: string; code: string | null } | undefined {
+  if (!installed || scenario() !== "refused" || id !== DEMO_COMPUTER.id) return undefined;
+  return { status: "offline", code: "unauthorized" };
+}
+
 /** Installs the stand-in when the URL asks for it. Idempotent. */
 export function installMockSshShell(): void {
   const name = scenario();
@@ -65,7 +76,8 @@ export function installMockSshShell(): void {
   installed = true;
   let trusted = name !== "hostkey";
   const progress = new Set<(event: { target: string; stage: SshStage }) => void>();
-  const computers: SshComputer[] = name === "added" ? [DEMO_COMPUTER] : [];
+  const computers: SshComputer[] = name === "added" || name === "refused" ? [DEMO_COMPUTER] : [];
+  const older = name === "older" || name === "busy";
   const shell: SshShell = {
     async check(target) {
       await wait(500);
@@ -85,7 +97,10 @@ export function installMockSshShell(): void {
           ],
         };
       }
-      return { kind: "ready", report: report(name === "missing" ? ["codex", "opencode"] : []) };
+      return {
+        kind: "ready",
+        report: report(name === "missing" ? ["codex", "opencode"] : [], older),
+      };
     },
     async trustHostKey() {
       await wait(300);
@@ -97,6 +112,13 @@ export function installMockSshShell(): void {
         for (const listener of progress) listener({ target, stage });
         if (name === "progress" && stage === "uploading") await new Promise(() => undefined);
         await wait(450);
+        if (name === "busy" && stage === "starting") {
+          throw {
+            kind: "daemon_busy",
+            detail:
+              "reind 2.6.0 is running 1 turn(s) on that computer; rein left it as it is. Add the computer again when the turn has finished",
+          };
+        }
       }
       for (const listener of progress) listener({ target, stage: "forwarding" });
       await wait(450);

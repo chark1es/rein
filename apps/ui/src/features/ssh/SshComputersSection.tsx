@@ -7,7 +7,7 @@ import { navigate, sliceFor, useApp } from "@/lib/store/appStore";
 import { sshMachineKey } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
-import { installMockSshShell } from "./mockSshShell";
+import { installMockSshShell, mockSshConnection } from "./mockSshShell";
 import { ADD_SSH_ROUTE } from "./routes";
 import { pairAgain, removeSshComputer } from "./sshActions";
 import { SSH_REFUSED_CODES, startSshComputers, useSshComputers } from "./sshComputers";
@@ -54,7 +54,11 @@ function useStatus(computer: SshComputer): { tone: Tone; text: string; refused: 
   const key = sshMachineKey(computer.id);
   const connection = useApp((state) => sliceFor(key, state)?.connection.status);
   const errorCode = useApp((state) => sliceFor(key, state)?.connection.error?.code ?? null);
-  const status = sshRowStatus(computer.forward, connection, errorCode);
+  // The dev mock's demo computer is never dialed; it says how it would answer.
+  const mocked = mockSshConnection(computer.id);
+  const status = mocked
+    ? sshRowStatus(computer.forward, mocked.status, mocked.code)
+    : sshRowStatus(computer.forward, connection, errorCode);
   const refused = status.kind === "refused";
   switch (status.kind) {
     case "connected":
