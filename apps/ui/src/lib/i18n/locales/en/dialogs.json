@@ -95,6 +95,7 @@
     "chooseFirst": "Choose a project first.",
     "chatPlaceholder": "Ask anything",
     "composer": "New thread message",
+    "onMachine": "on {{machine}}",
     "fetching": "Fetching the remote…",
     "branch": {
       "where": "Where the agent works",

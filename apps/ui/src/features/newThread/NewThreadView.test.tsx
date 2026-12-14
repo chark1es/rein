@@ -102,7 +102,8 @@ vi.mock("@/features/projects/store", async (importOriginal) => ({
 }));
 
 // The computer chip has its own test; with one computer it is the host chip.
-vi.mock("./DraftMachineChip", () => ({
+vi.mock("./DraftMachineChip", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./DraftMachineChip")>()),
   DraftMachineChip: ({ fallback }: { fallback: unknown }) => fallback,
 }));
 
@@ -2234,6 +2235,30 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Close new thread" }));
     expect(mock.closeNewThread).toHaveBeenCalled();
+  });
+
+  it("names the computer as T3's phone does: 'on ‹machine›' with a right chevron", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const chip = screen.getByRole("button", { name: "Host: atlas" });
+    expect(chip.textContent).toBe("on atlas");
+    expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
+    expect(chip.querySelector(".lucide-chevron-right")).toBeTruthy();
+  });
+
+  it("names the computer plainly in the desktop row under the composer", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const chip = screen.getByRole("button", { name: "Host: atlas" });
+    expect(chip.textContent).toBe("atlas");
+    expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
   });
 
   it("leaves the cursor in a field the person is typing in elsewhere", async () => {

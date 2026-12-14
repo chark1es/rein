@@ -97,6 +97,7 @@
     "chooseFirst": "Elige primero un proyecto.",
     "chatPlaceholder": "Pregunta lo que quieras",
     "composer": "Mensaje del nuevo hilo",
+    "onMachine": "en {{machine}}",
     "fetching": "Obteniendo el remoto…",
     "branch": {
       "where": "Dónde trabaja el agente",

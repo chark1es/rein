@@ -131,7 +131,7 @@ import {
   PhoneNoProject,
   useDockTransition,
 } from "./DraftHero";
-import { DraftMachineChip } from "./DraftMachineChip";
+import { DraftMachineChip, machineTrigger } from "./DraftMachineChip";
 import {
   CHAT_DRAFT_SLOT,
   readStartFromOrigin,
@@ -1224,6 +1224,7 @@ export function NewThreadView() {
         open={hostPickerOpen}
         onOpenChange={setHostPickerOpen}
         triggerClassName="q-model"
+        {...machineTrigger(isPhone, t)}
         onChange={(value) => {
           if (value === "") return;
           const nextHost = hosts[value];
@@ -1470,7 +1471,9 @@ export function NewThreadView() {
       </Tip>
     </label>
   ) : null;
-  const machine = <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} />;
+  const machine = (
+    <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} phone={isPhone} />
+  );
 
   // What T3 Code shows as banners: under the composer on a desktop, out of
   // the composer's way; over the controls on a phone.

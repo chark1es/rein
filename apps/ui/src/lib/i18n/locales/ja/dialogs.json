@@ -93,6 +93,7 @@
     "chooseFirst": "先にプロジェクトを選択してください。",
     "chatPlaceholder": "何でも聞いてください",
     "composer": "新しいスレッドのメッセージ",
+    "onMachine": "{{machine}} 上",
     "fetching": "リモートを取得中…",
     "branch": {
       "where": "エージェントの作業場所",
