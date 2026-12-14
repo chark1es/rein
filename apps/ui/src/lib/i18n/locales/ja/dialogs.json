@@ -75,7 +75,7 @@
     "attachTitle": "ファイルを添付（Ctrl/Cmd U）",
     "reconnectToAttach": "ファイルを添付するには再接続してください。",
     "pickHostFirst": "先にオンラインのホストを選んでください。",
-    "placeholder": "タスクを説明してください。ファイルとホストは @、コマンドは / で指定できます。画像の貼り付けやドロップもできます。",
+    "placeholder": "何でも聞いてください。@ でファイルとホスト、/ でコマンド",
     "connecting": "接続しています…",
     "pairHost": "スレッドを開始する前に、オンラインのホストをペアリングしてください。",
     "starting": "開始しています…",
@@ -91,7 +91,7 @@
     "changeProjectNamed": "プロジェクトを変更（{{name}}）",
     "chooseProject": "プロジェクトを選択",
     "chooseFirst": "先にプロジェクトを選択してください。",
-    "chatPlaceholder": "タスクの内容や質問を入力してください。",
+    "chatPlaceholder": "何でも聞いてください",
     "composer": "新しいスレッドのメッセージ",
     "fetching": "リモートを取得中…",
     "branch": {
@@ -125,8 +125,10 @@
       "computer": "コンピューター"
     },
     "hero": {
+      "buildIn": "{{project}} で何を作りますか？",
+      "build": "何を作りますか？",
       "chat": "何に取り組みましょうか？",
-      "project": "<project>{{name}}</project> で何を作りますか？",
+      "toStart": "<picker>{{name}}</picker>して開始",
       "withoutProject": "またはプロジェクトなしで開始"
     },
     "startedInBackground": "「{{title}}」を開始しました。続けて書けます。",

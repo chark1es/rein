@@ -1,9 +1,7 @@
 import {
   ArchiveRestoreIcon,
-  ArrowUpIcon,
   AtSignIcon,
-  ChevronDownIcon,
-  FolderGit2Icon,
+  ChevronLeftIcon,
   FolderIcon,
   MessageSquareDashedIcon,
   PaperclipIcon,
@@ -14,19 +12,19 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { Trans, useTranslation } from "react-i18next";
+import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
 import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
-import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
@@ -126,6 +124,13 @@ import {
   threadModeChoices,
 } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
+import {
+  DraftHero,
+  type DraftHeroMode,
+  PhoneDraftHero,
+  PhoneNoProject,
+  useDockTransition,
+} from "./DraftHero";
 import { DraftMachineChip } from "./DraftMachineChip";
 import {
   CHAT_DRAFT_SLOT,
@@ -220,7 +225,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "settings"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "settings", "thread"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -1179,6 +1184,21 @@ export function NewThreadView() {
     return false;
   });
 
+  // The desktop composer docks to the bottom while its start runs, as T3
+  // Code's does when a message is sent; a failed start brings the heading back.
+  const docked = starting && !isPhone;
+  const dockRef = useDockTransition(docked);
+
+  // The box grows with its text, from two lines to about nine, as T3's does.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `prompt` is what changes the height.
+  useLayoutEffect(() => {
+    const element = textareaRef.current;
+    if (!element) return;
+    const min = isPhone ? 44 : 52;
+    element.style.height = "auto";
+    element.style.height = `${Math.max(min, Math.min(element.scrollHeight, 208))}px`;
+  }, [prompt, open, isPhone]);
+
   if (!open) return null;
 
   const title = chat ? t("newThread.chatTitle") : t("newThread.title");
@@ -1190,28 +1210,7 @@ export function NewThreadView() {
   const shownPath = shortPath(effectiveWorkspace, hostHome);
   const hostOptions = localOnlyHostOptions(onlineHosts, localHostId, t("newThread.hostLocalOnly"));
 
-  const targetButton = (
-    <Tip label={t("newThread.changeProject")}>
-      <button
-        type="button"
-        className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-2 text-sm font-medium text-fg hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring"
-        aria-label={t("newThread.changeProjectNamed", { name: targetName })}
-        onClick={() => openNewThread()}
-      >
-        {chat ? (
-          <MessageSquareDashedIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-        ) : gitProject ? (
-          <FolderGit2Icon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-        ) : (
-          <FolderIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-        )}
-        <span className="truncate">{targetName}</span>
-        <ChevronDownIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-      </button>
-    </Tip>
-  );
-
-  // The host sits with the branch toolbar, in the composer controls' style.
+  // The host starts the row under the composer, as T3 Code's machine picker.
   const hostChip =
     onlineHosts.length > 0 ? (
       <CompactPicker
@@ -1224,7 +1223,7 @@ export function NewThreadView() {
         align="start"
         open={hostPickerOpen}
         onOpenChange={setHostPickerOpen}
-        triggerClassName="q-model -ms-1.5"
+        triggerClassName="q-model"
         onChange={(value) => {
           if (value === "") return;
           const nextHost = hosts[value];
@@ -1304,8 +1303,21 @@ export function NewThreadView() {
     }),
   ];
 
+  // The permission mode. T3 Code shows a draft's in the row under the
+  // composer; a phone keeps it beside the model, as in a thread's composer.
+  const permission = (
+    <PermissionPicker
+      modes={runtimeModeChoices}
+      value={runtimeMode}
+      onChange={setRuntimeMode}
+      // Quiet unless it differs from the mode new threads start in, as in
+      // a thread's composer.
+      showLabel={runtimeMode !== threadSettings.defaultPermissionMode}
+    />
+  );
+
   // T3 Code's one model control (the harness, its model, the reasoning level
-  // and the speed tier), then the permission mode, as in a thread's composer.
+  // and the speed tier), at the composer's trailing edge before Send.
   const controls = (
     <div
       className={cn(
@@ -1369,14 +1381,7 @@ export function NewThreadView() {
           note: t("newThread.fastHint"),
         }}
       />
-      <PermissionPicker
-        modes={runtimeModeChoices}
-        value={runtimeMode}
-        onChange={setRuntimeMode}
-        // Quiet unless it differs from the mode new threads start in, as in
-        // a thread's composer.
-        showLabel={runtimeMode !== threadSettings.defaultPermissionMode}
-      />
+      {isPhone ? permission : null}
     </div>
   );
 
@@ -1396,64 +1401,330 @@ export function NewThreadView() {
         ? t(THINKING_KEYS[harness as keyof typeof THINKING_KEYS])
         : null;
 
-  const branchToolbar = chat ? (
-    <p className="m-0 flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
+  // Where the agent works, T3 Code's Local / New worktree menu, offered for a
+  // git project; otherwise a quiet line names the folder.
+  const workspacePicker = gitProject ? (
+    <CompactPicker
+      kind="workspace"
+      label={t("newThread.branch.where")}
+      placeholder={t("newThread.branch.local")}
+      value={envMode}
+      groups={[
+        {
+          key: "where",
+          label: t("newThread.branch.where"),
+          options: [
+            { value: "local", label: t("newThread.branch.local") },
+            { value: "worktree", label: t("newThread.branch.worktree") },
+          ],
+        },
+      ]}
+      side="top"
+      align="start"
+      triggerClassName="q-model"
+      onChange={(value) => {
+        if (value !== "local" && value !== "worktree") return;
+        setEnvMode(value);
+        setOriginError(null);
+      }}
+    />
+  ) : null;
+  const folderNote = chat ? (
+    <span className="q-draft-strip-note">
       <MessageSquareDashedIcon className="size-3.5 shrink-0" aria-hidden />
       {t("newThread.branch.chatFolder")}
-    </p>
+    </span>
   ) : fixedWorkspace ? (
-    <p className="m-0 flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
+    <span className="q-draft-strip-note">
       <FolderIcon className="size-3.5 shrink-0" aria-hidden />
       <span className="truncate">{t("newThread.branch.fixed", { path: shownPath })}</span>
-    </p>
-  ) : gitProject ? (
-    // Its parts join the row under the composer, so on a narrow screen they
-    // wrap after the host as one flow instead of stacking beside it.
-    <div className="contents">
-      <SegmentedControl
-        aria-label={t("newThread.branch.where")}
-        value={envMode}
-        onValueChange={(value) => {
-          setEnvMode(value as EnvMode);
-          setOriginError(null);
-        }}
-        size="sm"
-      >
-        <SegmentedControlItem value="local">{t("newThread.branch.local")}</SegmentedControlItem>
-        <SegmentedControlItem value="worktree">
-          {t("newThread.branch.worktree")}
-        </SegmentedControlItem>
-      </SegmentedControl>
-      {worktree ? (
-        <label
-          htmlFor={originSwitchId}
-          className="inline-flex h-7 cursor-pointer items-center gap-1.5 text-xs text-fg-2"
-        >
-          <RefreshCwIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-          {t("newThread.branch.fromOrigin")}
-          {/* On the switch itself: it takes focus, so the hint is read
-                with its name and shows from the keyboard too. */}
-          <Tip label={t("newThread.branch.fromOriginHint")} type="description">
-            <Switch
-              id={originSwitchId}
-              checked={fromOrigin}
-              aria-label={t("newThread.branch.fromOriginLabel")}
-              onCheckedChange={(checked) => {
-                setFromOrigin(checked);
-                writeStartFromOrigin(checked);
-                setOriginError(null);
-              }}
-            />
-          </Tip>
-        </label>
-      ) : null}
-    </div>
-  ) : preset ? (
-    <p className="m-0 flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
+    </span>
+  ) : !gitProject && preset ? (
+    <span className="q-draft-strip-note">
       <FolderIcon className="size-3.5 shrink-0" aria-hidden />
       <span className="truncate">{t("newThread.branch.plain", { path: shownPath })}</span>
-    </p>
+    </span>
   ) : null;
+  // Whether a new worktree starts from the remote's default branch: where T3
+  // Code's branch picker sits (rein's draft names no branch, #248).
+  const originSwitch = worktree ? (
+    <label
+      htmlFor={originSwitchId}
+      className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-1.5 text-xs"
+    >
+      <RefreshCwIcon className="size-3.5 shrink-0" aria-hidden />
+      {t("newThread.branch.fromOrigin")}
+      {/* On the switch itself: it takes focus, so the hint is read with its
+          name and shows from the keyboard too. */}
+      <Tip label={t("newThread.branch.fromOriginHint")} type="description">
+        <Switch
+          id={originSwitchId}
+          checked={fromOrigin}
+          aria-label={t("newThread.branch.fromOriginLabel")}
+          onCheckedChange={(checked) => {
+            setFromOrigin(checked);
+            writeStartFromOrigin(checked);
+            setOriginError(null);
+          }}
+        />
+      </Tip>
+    </label>
+  ) : null;
+  const machine = <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} />;
+
+  // What T3 Code shows as banners: under the composer on a desktop, out of
+  // the composer's way; over the controls on a phone.
+  const notes =
+    !selectedHost || originError || (savedStart && !starting) || note || starting ? (
+      <div className="q-draft-notes">
+        {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
+        {originError ? (
+          <div
+            role="alert"
+            className="flex flex-col gap-2 rounded-lg bg-warn-soft px-3 py-2.5 text-sm text-fg sm:flex-row sm:items-center"
+          >
+            <p className="m-0 min-w-0 flex-1">
+              <span className="font-medium">{t("newThread.origin.title")}</span>{" "}
+              <span className="text-fg-2">{originError.message}</span>
+            </p>
+            <div className="flex shrink-0 gap-1.5">
+              <Button size="sm" variant="ghost" onClick={() => void submit()}>
+                {t("newThread.origin.retry")}
+              </Button>
+              <Button size="sm" onClick={() => void submit({ fromOrigin: false })}>
+                {t("newThread.origin.local")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+        {savedStart && !starting ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-2">
+            {t("newThread.savedStart", { prompt: savedStartPrompt(savedStart) })}
+          </p>
+        ) : null}
+        {note ? (
+          <p
+            role={modelProblem ? "alert" : undefined}
+            className={cn("m-0 px-2 text-xs", modelProblem ? "text-destructive" : "text-fg-3")}
+          >
+            {note}
+          </p>
+        ) : null}
+        {starting ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-3">
+            {worktree && fromOrigin ? t("newThread.fetching") : t("newThread.starting")}
+          </p>
+        ) : null}
+      </div>
+    ) : null;
+
+  const composer = (
+    <fieldset
+      ref={rootRef}
+      {...editor.dropTargetProps}
+      aria-label={t("newThread.composer")}
+      className="q-composer q-draft-comp"
+      style={{ margin: 0, minWidth: 0, position: "relative" }}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        editor.closeMenu(false);
+      }}
+      {...fileDrop.handlers}
+    >
+      <AttachmentTray
+        tasks={attachments.tasks}
+        onRemove={attachments.remove}
+        onRetry={attachments.retry}
+      />
+      {fileDrop.dragging ? <FileDropOverlay label={t("composer:attach.drop")} /> : null}
+      <input
+        ref={attachments.inputRef}
+        type="file"
+        multiple
+        accept={FILE_ACCEPT}
+        aria-label={t("newThread.attachFiles")}
+        className="sr-only"
+        tabIndex={-1}
+        onChange={(event) => attachments.onInputChange(event.target.files)}
+      />
+      <div className="q-comp-in">
+        {editor.chips}
+        <textarea
+          ref={textareaRef}
+          id="new-thread-task"
+          // The start screen's draft can open while the person types
+          // elsewhere (the sidebar search, say): it does not take over.
+          // biome-ignore lint/a11y/noAutofocus: the draft exists to be typed in; T3 focuses it too.
+          autoFocus={!editableOutsideDraft()}
+          data-autofocus
+          aria-label={t("fields.task")}
+          disabled={!boundHost}
+          value={prompt}
+          rows={2}
+          {...editor.textareaProps}
+          placeholder={
+            !boundHost
+              ? t("newThread.connecting")
+              : chat
+                ? t("newThread.chatPlaceholder")
+                : t("newThread.placeholder")
+          }
+        />
+        {editor.desktopMenu}
+      </div>
+      {/* T3 Code's order: attach on the leading edge; the model, the mic and
+          Send on the trailing edge. rein's mention and enhance sit with
+          attach, the stash with the model. */}
+      <div className="q-comp-f">
+        <Tip label={offline ? t("newThread.reconnectToAttach") : t("newThread.attachTitle")}>
+          <button
+            type="button"
+            className="q-ibtn"
+            disabled={offline || !boundHost}
+            onClick={attachments.openPicker}
+            aria-label={t("newThread.attachFiles")}
+          >
+            <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+        {isPhone ? null : (
+          <Tip label={t("composer:mention")}>
+            <button
+              type="button"
+              className="q-ibtn"
+              disabled={offline || !boundHost}
+              onClick={editor.insertMention}
+              aria-label={t("composer:mention")}
+            >
+              <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        )}
+        <EnhancePromptButton
+          key={JSON.stringify([open, boundHost, chat, workspace])}
+          harness={harness}
+          selection={modelPicked ? model : ""}
+          model={model}
+          text={prompt}
+          target={textareaRef}
+          disabled={!open || offline || !boundHost || starting || !!savedStart}
+          onChange={(value) => {
+            editor.reset();
+            updatePrompt(value);
+          }}
+        />
+        {isPhone ? null : <span className="grow" />}
+        {/* Brings back the newest, like the chord in an empty draft. */}
+        {stashes.length > 0 ? (
+          <button
+            type="button"
+            className="q-stash"
+            onClick={toggleStash}
+            disabled={
+              prompt.trim().length > 0 ||
+              attachments.attachments.length > 0 ||
+              references.length > 0
+            }
+            title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
+            aria-label={t("composer:stash.restoreTitle")}
+          >
+            <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {isPhone
+              ? null
+              : stashes.length > 1
+                ? t("composer:stash.stashedCount", { count: stashes.length })
+                : t("composer:stash.stashed")}
+          </button>
+        ) : null}
+        {controls}
+        <DictationButton
+          // The box follows the host and folder slot; a recording started
+          // for one slot never lands in another.
+          scope={open ? `${boundHost}/${workspace}` : ""}
+          target={textareaRef}
+          onChange={updatePrompt}
+          disabled={offline || !boundHost}
+          active={open}
+        />
+        <button
+          type="button"
+          className={cn("q-send", canStart && "ready")}
+          disabled={!canStart}
+          onClick={() => void submit()}
+          title={disabledReason ?? undefined}
+          aria-label={
+            starting
+              ? t("newThread.starting")
+              : savedStart
+                ? t("newThread.checkStart")
+                : t("newThread.start")
+          }
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path
+              d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
+      {editor.phoneMenu}
+    </fieldset>
+  );
+
+  const hero = {
+    mode: (chat ? "chat" : preset ? "project" : "choose") as DraftHeroMode,
+    projectName: targetName,
+  };
+  // A chat on this draft's host, as the chooser's "No project" would start.
+  const startWithoutProject =
+    !chat && boundHost ? () => openNewThread({ host: boundHost, chat: true }) : undefined;
+
+  if (isPhone) {
+    // T3 Code's new-task screen: the heading centred in the space above, and
+    // the workspace controls over the composer at the bottom, in thumb reach.
+    return (
+      <section
+        aria-label={title}
+        className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+        data-testid="new-thread-view"
+      >
+        <div className="q-ph-nav">
+          <button
+            type="button"
+            className="navbtn"
+            aria-label={t("newThread.close")}
+            onClick={closeNewThread}
+          >
+            <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
+            {t("thread:header.inbox")}
+          </button>
+          <span className="ttl">{title}</span>
+          <span className="q-ph-nav-actions" />
+        </div>
+        <div className="q-draft-ph-hero">
+          <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
+            {chat ? <PhoneNoProject label={targetName} /> : null}
+            {machine}
+          </PhoneDraftHero>
+        </div>
+        <div className="q-draft-ph-dock">
+          {notes}
+          {workspacePicker || originSwitch || folderNote ? (
+            <div className="q-draft-strip">
+              {workspacePicker}
+              {folderNote}
+              {originSwitch}
+            </div>
+          ) : null}
+          {composer}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -1461,17 +1732,22 @@ export function NewThreadView() {
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
       data-testid="new-thread-view"
     >
-      {home ? (
-        <div className="q-th-head q-draft-bar" aria-hidden />
-      ) : (
-        <header className="q-th-head" style={{ gap: 8 }}>
-          <div className="flex min-w-0 flex-1 items-center gap-1">
-            {targetButton}
-            <span className="shrink-0 text-fg-3" aria-hidden>
-              /
-            </span>
-            <h1 className="m-0 truncate ps-1.5 text-sm font-medium">{title}</h1>
-          </div>
+      {/* T3 Code's chat header on a draft: "‹project› / New thread". The
+          project is chosen in the heading; a draft opened over a thread can
+          be closed. */}
+      <header className="q-th-head q-draft-head">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {chat || !preset ? null : (
+            <>
+              <span className="min-w-0 truncate text-fg-3">{targetName}</span>
+              <span className="shrink-0 text-fg-3" aria-hidden>
+                /
+              </span>
+            </>
+          )}
+          <h2 className="m-0 min-w-0 truncate text-[14px] leading-5 font-medium">{title}</h2>
+        </div>
+        {home ? null : (
           <Tip label={t("newThread.close")}>
             <button
               type="button"
@@ -1482,257 +1758,38 @@ export function NewThreadView() {
               <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-        </header>
-      )}
+        )}
+      </header>
 
-      {/* The home draft has one project picker, in the centered prompt.
-          An explicit draft keeps its picker in the header. */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        <div
-          className={cn(
-            "flex min-h-full flex-col py-8",
-            isPhone ? "justify-end pb-3" : "justify-center pb-[12vh]",
-          )}
-        >
-          <div className="q-col flex w-full flex-col" style={{ gap: 8 }}>
-            {home ? (
-              <div className="mb-6 flex flex-col items-center gap-2 text-center">
-                <h1 className="m-0 max-w-full text-2xl font-medium tracking-[-0.02em] text-balance text-fg wrap-anywhere sm:text-[28px] sm:leading-9">
-                  {chat || !preset ? (
-                    t("newThread.hero.chat")
-                  ) : (
-                    <Trans
-                      t={t}
-                      i18nKey="newThread.hero.project"
-                      values={{ name: targetName }}
-                      components={{
-                        project: (
-                          <button
-                            type="button"
-                            className="q-hero-project"
-                            aria-label={t("newThread.changeProjectNamed", { name: targetName })}
-                            onClick={() => openNewThread()}
-                          />
-                        ),
-                      }}
-                    />
-                  )}
-                </h1>
-                {chat || !preset ? (
-                  <button
-                    type="button"
-                    className="q-hero-pick"
-                    data-target=""
-                    aria-label={t("newThread.changeProjectNamed", { name: targetName })}
-                    onClick={() => openNewThread()}
-                  >
-                    {targetName}
-                    <ChevronDownIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-                  </button>
-                ) : boundHost ? (
-                  <button
-                    type="button"
-                    className="q-hero-pick"
-                    onClick={() => openNewThread({ host: boundHost, chat: true })}
-                  >
-                    {t("newThread.hero.withoutProject")}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-            {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
-            {originError ? (
-              <div
-                role="alert"
-                className="flex flex-col gap-2 rounded-lg bg-warn-soft px-3 py-2.5 text-sm text-fg sm:flex-row sm:items-center"
-              >
-                <p className="m-0 min-w-0 flex-1">
-                  <span className="font-medium">{t("newThread.origin.title")}</span>{" "}
-                  <span className="text-fg-2">{originError.message}</span>
-                </p>
-                <div className="flex shrink-0 gap-1.5">
-                  <Button size="sm" variant="ghost" onClick={() => void submit()}>
-                    {t("newThread.origin.retry")}
-                  </Button>
-                  <Button size="sm" onClick={() => void submit({ fromOrigin: false })}>
-                    {t("newThread.origin.local")}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-            {savedStart && !starting ? (
-              <p role="status" className="m-0 px-1 text-xs text-fg-2">
-                {t("newThread.savedStart", { prompt: savedStartPrompt(savedStart) })}
-              </p>
-            ) : null}
-
-            <fieldset
-              ref={rootRef}
-              {...editor.dropTargetProps}
-              aria-label={t("newThread.composer")}
-              className="q-composer"
-              style={{ margin: 0, minWidth: 0, position: "relative" }}
-              onBlur={(event) => {
-                if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-                editor.closeMenu(false);
-              }}
-              {...fileDrop.handlers}
-            >
-              <AttachmentTray
-                tasks={attachments.tasks}
-                onRemove={attachments.remove}
-                onRetry={attachments.retry}
+      {/* The composer's top sits 5rem above the middle, and the heading
+          above it out of flow, so nothing around it moves the composer. */}
+      <div className="q-draft-stage" data-docked={docked ? "" : undefined}>
+        <div className="q-draft-lane">
+          <div ref={dockRef} className="q-draft-stack">
+            <div className="q-draft-hero">
+              <DraftHero
+                mode={hero.mode}
+                projectName={hero.projectName}
+                target={chat || !preset ? null : { host: preset.host, workspace: preset.workspace }}
+                onStartWithoutProject={startWithoutProject}
               />
-              {fileDrop.dragging ? <FileDropOverlay label={t("composer:attach.drop")} /> : null}
-              <input
-                ref={attachments.inputRef}
-                type="file"
-                multiple
-                accept={FILE_ACCEPT}
-                aria-label={t("newThread.attachFiles")}
-                className="sr-only"
-                tabIndex={-1}
-                onChange={(event) => attachments.onInputChange(event.target.files)}
-              />
-              <div className="q-comp-in">
-                {editor.chips}
-                <textarea
-                  ref={textareaRef}
-                  id="new-thread-task"
-                  // The start screen's draft can open while the person types
-                  // elsewhere (the sidebar search, say): it does not take over.
-                  // biome-ignore lint/a11y/noAutofocus: the draft exists to be typed in; T3 focuses it too.
-                  autoFocus={!editableOutsideDraft()}
-                  data-autofocus
-                  aria-label={t("fields.task")}
-                  disabled={!boundHost}
-                  value={prompt}
-                  rows={isPhone ? 3 : 4}
-                  style={{ height: "auto", minHeight: isPhone ? 63 : 84 }}
-                  {...editor.textareaProps}
-                  placeholder={
-                    !boundHost
-                      ? t("newThread.connecting")
-                      : chat
-                        ? t("newThread.chatPlaceholder")
-                        : t("newThread.placeholder")
-                  }
-                />
-                {editor.desktopMenu}
-              </div>
-              <div
-                className={cn("q-comp-f", isPhone ? "flex-nowrap gap-1.5" : "flex-wrap")}
-                style={{ rowGap: 6 }}
-              >
-                <Tip
-                  label={offline ? t("newThread.reconnectToAttach") : t("newThread.attachTitle")}
-                >
-                  <button
-                    type="button"
-                    className="q-ibtn"
-                    disabled={offline || !boundHost}
-                    onClick={attachments.openPicker}
-                    aria-label={t("newThread.attachFiles")}
-                  >
-                    <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                  </button>
-                </Tip>
-                {isPhone ? null : (
-                  <Tip label={t("composer:mention")}>
-                    <button
-                      type="button"
-                      className="q-ibtn"
-                      disabled={offline || !boundHost}
-                      onClick={editor.insertMention}
-                      aria-label={t("composer:mention")}
-                    >
-                      <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                    </button>
-                  </Tip>
-                )}
-                <DictationButton
-                  // The box follows the host and folder slot; a recording
-                  // started for one slot never lands in another.
-                  scope={open ? `${boundHost}/${workspace}` : ""}
-                  target={textareaRef}
-                  onChange={updatePrompt}
-                  disabled={offline || !boundHost}
-                  active={open}
-                />
-                <EnhancePromptButton
-                  key={JSON.stringify([open, boundHost, chat, workspace])}
-                  harness={harness}
-                  selection={modelPicked ? model : ""}
-                  model={model}
-                  text={prompt}
-                  target={textareaRef}
-                  disabled={!open || offline || !boundHost || starting || !!savedStart}
-                  onChange={(value) => {
-                    editor.reset();
-                    updatePrompt(value);
-                  }}
-                />
-                {isPhone ? null : <span className="grow" />}
-                {/* Brings back the newest, like the chord in an empty draft. */}
-                {stashes.length > 0 ? (
-                  <button
-                    type="button"
-                    className="q-stash"
-                    onClick={toggleStash}
-                    disabled={
-                      prompt.trim().length > 0 ||
-                      attachments.attachments.length > 0 ||
-                      references.length > 0
-                    }
-                    title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
-                    aria-label={t("composer:stash.restoreTitle")}
-                  >
-                    <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                    {isPhone
-                      ? null
-                      : stashes.length > 1
-                        ? t("composer:stash.stashedCount", { count: stashes.length })
-                        : t("composer:stash.stashed")}
-                  </button>
-                ) : null}
-                {controls}
-                <button
-                  type="button"
-                  className={cn("q-send", canStart && "ready")}
-                  disabled={!canStart}
-                  onClick={() => void submit()}
-                  title={disabledReason ?? undefined}
-                  aria-label={
-                    starting
-                      ? t("newThread.starting")
-                      : savedStart
-                        ? t("newThread.checkStart")
-                        : t("newThread.start")
-                  }
-                >
-                  <ArrowUpIcon className="q-icon" strokeWidth={2} aria-hidden />
-                </button>
-              </div>
-              {editor.phoneMenu}
-            </fieldset>
-
-            <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-1">
-              <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} />
-              {branchToolbar}
-              {note ? (
-                <span
-                  role={modelProblem ? "alert" : undefined}
-                  className={cn("text-xs", modelProblem ? "text-destructive" : "text-fg-3")}
-                >
-                  {note}
-                </span>
-              ) : null}
-              {starting ? (
-                <span role="status" className="ms-auto shrink-0 text-xs text-fg-3">
-                  {worktree && fromOrigin ? t("newThread.fetching") : t("newThread.starting")}
-                </span>
-              ) : null}
             </div>
+            {composer}
+            <div className="q-draft-strip">
+              {machine}
+              {workspacePicker ? (
+                <>
+                  <span className="q-draft-sep" aria-hidden />
+                  {workspacePicker}
+                </>
+              ) : null}
+              {folderNote}
+              <span className="q-draft-strip-end">
+                {originSwitch}
+                {permission}
+              </span>
+            </div>
+            {notes}
           </div>
         </div>
       </div>

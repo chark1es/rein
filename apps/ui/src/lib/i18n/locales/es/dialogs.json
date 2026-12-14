@@ -79,7 +79,7 @@
     "attachTitle": "Adjuntar archivos (Ctrl/Cmd U)",
     "reconnectToAttach": "Vuelve a conectarte para adjuntar archivos.",
     "pickHostFirst": "Elige primero un host en línea.",
-    "placeholder": "Describe la tarea. Usa @ para archivos y hosts, / para comandos. También puedes pegar o soltar imágenes.",
+    "placeholder": "Pregunta lo que quieras. @ archivos y hosts, / comandos",
     "connecting": "Conectando…",
     "pairHost": "Vincula un host en línea antes de iniciar un hilo.",
     "starting": "Iniciando…",
@@ -95,7 +95,7 @@
     "changeProjectNamed": "Cambiar de proyecto ({{name}})",
     "chooseProject": "Elige un proyecto",
     "chooseFirst": "Elige primero un proyecto.",
-    "chatPlaceholder": "Describe una tarea o haz una pregunta.",
+    "chatPlaceholder": "Pregunta lo que quieras",
     "composer": "Mensaje del nuevo hilo",
     "fetching": "Obteniendo el remoto…",
     "branch": {
@@ -129,8 +129,10 @@
       "computer": "Equipo"
     },
     "hero": {
+      "buildIn": "¿Qué construimos en {{project}}?",
+      "build": "¿Qué construimos?",
       "chat": "¿En qué trabajamos?",
-      "project": "¿Qué construimos en <project>{{name}}</project>?",
+      "toStart": "<picker>{{name}}</picker> para empezar",
       "withoutProject": "o empieza sin proyecto"
     },
     "startedInBackground": "Se inició «{{title}}». Sigue redactando.",

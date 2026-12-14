@@ -40,6 +40,107 @@ import { beginAddThenThread } from "./continueAfterAdd";
 export function ProjectChooser() {
   const { t } = useTranslation(["dialogs", "commands"]);
   const open = useApp((state) => state.ui.newThreadChooserOpen);
+  const { rows, choose, query, setQuery, controller, onKeyDown, canChat, manyHosts, where, home } =
+    useProjectChooser(open, closeNewThreadChooser);
+
+  return (
+    <CommandDialog
+      open={open}
+      onOpenChange={(value) => (value ? undefined : closeNewThreadChooser())}
+      title={t("newThread.chooser.title")}
+      description={t("newThread.chooser.description")}
+    >
+      <Command
+        filter={false}
+        autoHighlight
+        loop={false}
+        controller={controller}
+        query={query}
+        onQueryChange={setQuery}
+      >
+        <CommandInput
+          aria-label={t("newThread.chooser.title")}
+          onKeyDown={onKeyDown}
+          placeholder={t("newThread.chooser.placeholder")}
+        />
+        <CommandEmpty>{t("newThread.chooser.empty")}</CommandEmpty>
+        <CommandList aria-label={t("newThread.chooser.title")}>
+          {rows.map((row) =>
+            row.kind === "project" ? (
+              <CommandItem
+                key={row.value}
+                value={row.value}
+                icon={row.project.git ? <FolderGit2Icon aria-hidden /> : <FolderIcon aria-hidden />}
+                trailing={
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    {row.project.current ? (
+                      <span className="text-fg-2">{t("newThread.chooser.current")}</span>
+                    ) : null}
+                    <span className="truncate font-mono">
+                      {manyHosts
+                        ? t("newThread.chooser.onHost", {
+                            path: shortPath(row.project.path, home(row.project.host)),
+                            host: where(row.project.host),
+                          })
+                        : shortPath(row.project.path, home(row.project.host))}
+                    </span>
+                  </span>
+                }
+                onSelect={() => choose(row)}
+              >
+                {row.project.name}
+              </CommandItem>
+            ) : row.kind === "chat" ? (
+              <CommandItem
+                key={row.value}
+                value={row.value}
+                icon={<MessageSquareDashedIcon aria-hidden />}
+                trailing={t("newThread.chooser.noProjectHint")}
+                disabled={!canChat}
+                onSelect={() => choose(row)}
+              >
+                {t("newThread.chooser.noProject")}
+              </CommandItem>
+            ) : (
+              <CommandItem
+                key={row.value}
+                value={row.value}
+                icon={<FolderPlusIcon aria-hidden />}
+                trailing={t("newThread.chooser.addProjectHint")}
+                onSelect={() => choose(row)}
+              >
+                {t("newThread.chooser.addProject")}
+              </CommandItem>
+            ),
+          )}
+        </CommandList>
+      </Command>
+      <CommandFooter className="phone:hidden">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
+          <KbdGroup>
+            <Kbd>↑</Kbd>
+            <Kbd>↓</Kbd>
+          </KbdGroup>
+          {t("commands:palette.footer.move")}
+        </span>
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
+          <Kbd>↵</Kbd> {t("newThread.chooser.choose")}
+        </span>
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
+          <Kbd>{ESC}</Kbd> {t("commands:palette.footer.close")}
+        </span>
+      </CommandFooter>
+    </CommandDialog>
+  );
+}
+
+/**
+ * The chooser's rows and actions, shared by the "New thread in…" dialog and
+ * the draft heading's inline project picker. `onClose` runs on Escape and
+ * after a choice.
+ */
+export function useProjectChooser(open: boolean, onClose: () => void) {
+  const { t } = useTranslation(["dialogs", "commands"]);
   const route = useApp((state) => state.ui.route);
   const focus = useApp((state) => state.focus);
   const machines = useApp((state) => state.machines);
@@ -117,14 +218,17 @@ export function ProjectChooser() {
           },
           group ? { places: placesOf(group), project: group.key } : {},
         );
+        onClose();
         return;
       }
       case "chat":
         openNewChat();
+        onClose();
         return;
       case "add":
         beginAddThenThread();
         closeNewThreadChooser();
+        onClose();
         openAddProject();
         return;
     }
@@ -141,105 +245,25 @@ export function ProjectChooser() {
     };
     if (event.key === "Escape") {
       event.preventDefault();
-      closeNewThreadChooser();
+      onClose();
     } else if (event.key === "Home") jump(0);
     else if (event.key === "End") jump(rows.length - 1);
     else if (event.key === "ArrowDown") jump(at + 1);
     else if (event.key === "ArrowUp") jump(at - 1);
   };
-
-  return (
-    <CommandDialog
-      open={open}
-      onOpenChange={(value) => (value ? undefined : closeNewThreadChooser())}
-      title={t("newThread.chooser.title")}
-      description={t("newThread.chooser.description")}
-    >
-      <Command
-        filter={false}
-        autoHighlight
-        loop={false}
-        controller={controller}
-        query={query}
-        onQueryChange={setQuery}
-      >
-        <CommandInput
-          aria-label={t("newThread.chooser.title")}
-          onKeyDown={onKeyDown}
-          placeholder={t("newThread.chooser.placeholder")}
-        />
-        <CommandEmpty>{t("newThread.chooser.empty")}</CommandEmpty>
-        <CommandList aria-label={t("newThread.chooser.title")}>
-          {rows.map((row) =>
-            row.kind === "project" ? (
-              <CommandItem
-                key={row.value}
-                value={row.value}
-                icon={row.project.git ? <FolderGit2Icon aria-hidden /> : <FolderIcon aria-hidden />}
-                trailing={
-                  <span className="inline-flex min-w-0 items-center gap-2">
-                    {row.project.current ? (
-                      <span className="text-fg-2">{t("newThread.chooser.current")}</span>
-                    ) : null}
-                    <span className="truncate font-mono">
-                      {manyHosts
-                        ? t("newThread.chooser.onHost", {
-                            path: shortPath(
-                              row.project.path,
-                              lists[machineOf(row.project.host)]?.home,
-                            ),
-                            host: where(row.project.host),
-                          })
-                        : shortPath(row.project.path, lists[machineOf(row.project.host)]?.home)}
-                    </span>
-                  </span>
-                }
-                onSelect={() => choose(row)}
-              >
-                {row.project.name}
-              </CommandItem>
-            ) : row.kind === "chat" ? (
-              <CommandItem
-                key={row.value}
-                value={row.value}
-                icon={<MessageSquareDashedIcon aria-hidden />}
-                trailing={t("newThread.chooser.noProjectHint")}
-                disabled={!canChat}
-                onSelect={() => choose(row)}
-              >
-                {t("newThread.chooser.noProject")}
-              </CommandItem>
-            ) : (
-              <CommandItem
-                key={row.value}
-                value={row.value}
-                icon={<FolderPlusIcon aria-hidden />}
-                trailing={t("newThread.chooser.addProjectHint")}
-                onSelect={() => choose(row)}
-              >
-                {t("newThread.chooser.addProject")}
-              </CommandItem>
-            ),
-          )}
-        </CommandList>
-      </Command>
-      <CommandFooter className="phone:hidden">
-        <span className="hidden items-center gap-1.5 sm:inline-flex">
-          <KbdGroup>
-            <Kbd>↑</Kbd>
-            <Kbd>↓</Kbd>
-          </KbdGroup>
-          {t("commands:palette.footer.move")}
-        </span>
-        <span className="hidden items-center gap-1.5 sm:inline-flex">
-          <Kbd>↵</Kbd> {t("newThread.chooser.choose")}
-        </span>
-        <span className="hidden items-center gap-1.5 sm:inline-flex">
-          <Kbd>{ESC}</Kbd> {t("commands:palette.footer.close")}
-        </span>
-      </CommandFooter>
-    </CommandDialog>
-  );
+  return {
+    rows,
+    choose,
+    query,
+    setQuery,
+    controller,
+    onKeyDown,
+    canChat,
+    manyHosts,
+    where,
+    /** The home folder of the computer `host` is on, to shorten paths. */
+    home: (host: string) => lists[machineOf(host)]?.home,
+  };
 }
 
 /**

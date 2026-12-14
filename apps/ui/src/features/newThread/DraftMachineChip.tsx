@@ -93,7 +93,7 @@ export function DraftMachineChip({
       groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
       side="top"
       align="start"
-      triggerClassName="q-model -ms-1.5"
+      triggerClassName="q-model"
       onChange={(value) => {
         if (value === "" || value === focus) return;
         const place = places.find((candidate) => candidate.machine === value);

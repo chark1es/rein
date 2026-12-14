@@ -77,7 +77,7 @@
     "attachTitle": "Attach files (Ctrl/Cmd U)",
     "reconnectToAttach": "Reconnect to attach files.",
     "pickHostFirst": "Pick an online host first.",
-    "placeholder": "Describe the task. Use @ for files and hosts, / for commands. Paste or drop images too.",
+    "placeholder": "Ask anything. @ files and hosts, / commands",
     "connecting": "Connecting…",
     "pairHost": "Pair an online host before starting a thread.",
     "starting": "Starting…",
@@ -93,7 +93,7 @@
     "changeProjectNamed": "Change project ({{name}})",
     "chooseProject": "Choose a project",
     "chooseFirst": "Choose a project first.",
-    "chatPlaceholder": "Describe a task or ask a question.",
+    "chatPlaceholder": "Ask anything",
     "composer": "New thread message",
     "fetching": "Fetching the remote…",
     "branch": {
@@ -127,8 +127,10 @@
       "computer": "Computer"
     },
     "hero": {
+      "buildIn": "What should we build in {{project}}?",
+      "build": "What should we build?",
       "chat": "What should we work on?",
-      "project": "What should we build in <project>{{name}}</project>?",
+      "toStart": "<picker>{{name}}</picker> to start",
       "withoutProject": "or start without a project"
     },
     "startedInBackground": "Started “{{title}}”. Keep drafting.",
