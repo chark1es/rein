@@ -89,7 +89,7 @@ After a Claude Code or Codex turn completes, the empty composer shows the messag
 - Nothing is sent: a suggestion only fills the box.
 - A dismissal is this device's and lasts until rein reloads; the next turn's suggestion shows again.
 - It is offered only while no turn runs, nothing waits in the queue, no queued message is open for editing and the computer is reachable. The next turn (your send, a queued message, a turn the harness starts itself), a rewind and a harness switch take it down. A suggestion that only repeats a message you sent with attachments is not offered: taking it would send the words without the files.
-- A suggestion lives in the computer's memory only. It is never written to disk, and a restart drops it.
+- A suggestion lives in memory only: the computer never writes it to disk, and a restart drops it. Your device keeps it in memory too and leaves it out of the thread list it saves for offline use.
 
 Each computer decides for its own threads: **Settings → Threads → Suggestions → Suggest next prompt** (on by default). Turning it off takes every offered suggestion down. Each suggestion is one cached request against your plan, made by the harness the way it makes its own:
 

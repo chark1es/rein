@@ -10597,8 +10597,9 @@ no limit holds the thread and the gate still allows it. Starting any turn clears
 cleared in `begin_turn_with_id`, which every send, queue promotion and provider-started turn goes
 through), as do a rewind, a harness switch and turning the setting off. It is published live on
 the summary, but the journal strips it from every summary it stores, so the prediction is not
-on disk and a summary replayed after a restart offers nothing the daemon no longer holds. An
-older client ignores the field; an older daemon never sends it.
+on disk and a summary replayed after a restart offers nothing the daemon no longer holds. A
+device's offline thread cache (`savedSummary`) leaves it out too. An older client ignores the
+field; an older daemon never sends it.
 
 **The composer offers it as its placeholder.** Plain Tab or Right Arrow in an empty, focused box
 takes it; plain Escape dismisses it, in this device's memory, keyed by host, thread and turn. The
