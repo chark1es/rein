@@ -1,6 +1,5 @@
 import {
   ArchiveRestoreIcon,
-  ArrowRightIcon,
   ArrowUpIcon,
   AtSignIcon,
   CheckIcon,
@@ -10,7 +9,15 @@ import {
   PlusIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
@@ -21,6 +28,7 @@ import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import {
+  clampToLines,
   placeholderHeight,
   suggestionKeyAction,
   suggestionToAccept,
@@ -412,10 +420,29 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   });
   const suggestionShown = useRef(false);
   suggestionShown.current = suggestion.text !== null;
+  // A phone has no Tab or Escape key: it is told about the button instead.
   const announceWords = useCallback(
-    (words: string) => t("suggestion.announce", { text: words }),
-    [t],
+    (words: string) =>
+      t(isPhone ? "suggestion.announcePhone" : "suggestion.announce", { text: words }),
+    [t, isPhone],
   );
+  // On a phone the ghost text stops at two lines (with an ellipsis), so a long
+  // suggestion never pushes the thread up; the whole of it is what the button
+  // fills in. Measured against the box once it is laid out, and again when the
+  // screen turns.
+  const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    const words = suggestion.text;
+    const element = ref.current;
+    if (!isPhone || words === null || !element) {
+      setPhoneGhost(null);
+      return;
+    }
+    const measure = () => setPhoneGhost(clampToLines(element, words, 2));
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [isPhone, suggestion.text]);
   const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
   useEffect(() => {
@@ -800,7 +827,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       value={text}
       rows={1}
       aria-label={replyTo}
-      placeholder={disabledReason ?? suggestion.text ?? replyTo}
+      placeholder={disabledReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}
       disabled={!typable}
       {...editor.textareaProps}
@@ -824,7 +851,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   // The pointer's way to take a suggestion: a Tab keycap on a desktop, a
-  // labelled button where Tab is out of reach (the phone). It never takes
+  // labelled pill where Tab is out of reach (the phone), on its own line above
+  // the input row so it never reads as a second send button. It never takes
   // focus from the box, so a click lands the words where the caret is.
   const suggestionButton =
     suggestion.text !== null ? (
@@ -834,11 +862,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         tabIndex={-1}
         onPointerDown={(event) => event.preventDefault()}
         onClick={acceptSuggestion}
-        aria-label={t("suggestion.use")}
-        title={isPhone ? t("suggestion.use") : t("suggestion.useTitle")}
+        aria-label={isPhone ? undefined : t("suggestion.use")}
+        title={isPhone ? undefined : t("suggestion.useTitle")}
       >
         {isPhone ? (
-          <ArrowRightIcon className="q-icon s18" strokeWidth={1.75} aria-hidden />
+          t("suggestion.use")
         ) : (
           <span aria-hidden>
             <KeyCaps value={TAB} />
@@ -975,6 +1003,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+        {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
         <div className="q-ph-comp">
           <button
             type="button"
@@ -1003,7 +1032,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           <div className="in">
             {editBar}
             {inputBlock}
-            {canSend ? sendButton : suggestionButton}
+            {canSend ? sendButton : null}
           </div>
         </div>
         {editor.phoneMenu}

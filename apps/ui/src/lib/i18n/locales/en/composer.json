@@ -300,6 +300,7 @@
   "suggestion": {
     "use": "Use suggestion",
     "useTitle": "Use the suggested prompt (Tab)",
-    "announce": "Suggested next prompt: {{text}}. Press Tab to use it, or Escape to dismiss it."
+    "announce": "Suggested next prompt: {{text}}. Press Tab to use it, or Escape to dismiss it.",
+    "announcePhone": "Suggested next prompt: {{text}}. Tap Use suggestion to fill it in."
   }
 }

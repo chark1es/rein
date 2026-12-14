@@ -161,6 +161,51 @@ export function suggestionKeyAction(event: {
  */
 export function placeholderHeight(element: HTMLTextAreaElement): number {
   if (!element.placeholder || typeof document === "undefined") return 0;
+  const probe = measuringCopy(element);
+  probe.value = element.placeholder;
+  const height = probe.scrollHeight;
+  probe.remove();
+  return height;
+}
+
+/**
+ * `text` cut to fit `lines` lines of `element`, ending in an ellipsis when it
+ * had to be cut.
+ *
+ * The phone shows a suggestion as the box's placeholder, and a placeholder
+ * cannot be line-clamped in CSS; a long one would otherwise grow the box to
+ * five lines. The whole text is still what Use suggestion fills in.
+ */
+export function clampToLines(element: HTMLTextAreaElement, text: string, lines: number): string {
+  if (typeof document === "undefined") return text;
+  const probe = measuringCopy(element);
+  const style = window.getComputedStyle(element);
+  const lineHeight =
+    Number.parseFloat(style.lineHeight) || Number.parseFloat(style.fontSize) * 1.4 || 0;
+  const extra =
+    (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+  const fits = (candidate: string) => {
+    probe.value = candidate;
+    return probe.scrollHeight <= lines * lineHeight + extra + 1;
+  };
+  let result = text;
+  if (lineHeight > 0 && !fits(text)) {
+    // The longest prefix that fits with its ellipsis.
+    let low = 0;
+    let high = text.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(`${text.slice(0, middle).trimEnd()}\u2026`)) low = middle;
+      else high = middle - 1;
+    }
+    result = `${text.slice(0, low).trimEnd()}\u2026`;
+  }
+  probe.remove();
+  return result;
+}
+
+/** An off-screen textarea with `element`'s width and text styles. */
+function measuringCopy(element: HTMLTextAreaElement): HTMLTextAreaElement {
   const probe = document.createElement("textarea");
   const style = window.getComputedStyle(element);
   for (const property of [
@@ -196,9 +241,6 @@ export function placeholderHeight(element: HTMLTextAreaElement): number {
   probe.style.height = "auto";
   probe.style.overflow = "hidden";
   probe.style.width = `${element.getBoundingClientRect().width}px`;
-  probe.value = element.placeholder;
   document.body.appendChild(probe);
-  const height = probe.scrollHeight;
-  probe.remove();
-  return height;
+  return probe;
 }

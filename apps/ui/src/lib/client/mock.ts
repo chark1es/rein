@@ -3038,8 +3038,9 @@ class MockDaemon {
           ...body.settings,
           snooze_presets:
             body.settings.snooze_presets ?? this.lifecycleSettings.snooze_presets ?? [],
-          // A save from a client that predates it turns it back on.
-          suggest_next_prompt: body.settings.suggest_next_prompt ?? true,
+          // A save that leaves it out (an older client) keeps the stored value.
+          suggest_next_prompt:
+            body.settings.suggest_next_prompt ?? this.lifecycleSettings.suggest_next_prompt ?? true,
         };
         this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
         // Turning suggestions off takes every offered one down (ADR-143).

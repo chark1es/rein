@@ -303,6 +303,7 @@
   "suggestion": {
     "use": "Usar sugerencia",
     "useTitle": "Usar la indicación sugerida (Tab)",
-    "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla."
+    "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla.",
+    "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia para escribirla."
   }
 }

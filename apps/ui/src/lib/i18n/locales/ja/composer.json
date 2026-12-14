@@ -297,6 +297,7 @@
   "suggestion": {
     "use": "候補を使う",
     "useTitle": "候補のプロンプトを使う（Tab）",
-    "announce": "次のプロンプトの候補：{{text}}。Tab で使用、Escape で閉じます。"
+    "announce": "次のプロンプトの候補：{{text}}。Tab で使用、Escape で閉じます。",
+    "announcePhone": "次のプロンプトの候補：{{text}}。「候補を使う」をタップすると入力されます。"
   }
 }

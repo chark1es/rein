@@ -297,6 +297,7 @@
   "suggestion": {
     "use": "使用建议",
     "useTitle": "使用建议的提示词（Tab）",
-    "announce": "建议的下一条提示词：{{text}}。按 Tab 使用，按 Escape 忽略。"
+    "announce": "建议的下一条提示词：{{text}}。按 Tab 使用，按 Escape 忽略。",
+    "announcePhone": "建议的下一条提示词：{{text}}。轻点“使用建议”即可填入。"
   }
 }

@@ -3244,11 +3244,21 @@ describe("Suggested next prompt (ADR-143)", () => {
 
   it("offers a Use suggestion button on the phone instead of Tab", () => {
     mock.state.ui.phone = true;
-    renderComposer(offered);
+    const view = renderComposer(offered);
     const use = screen.getByRole("button", { name: "Use suggestion" });
-    // The phone's own tap target, not the desktop's Tab keycap.
+    // The phone's own tap target, not the desktop's Tab keycap: a pill that
+    // says what it does, on its own line, outside the input row where the
+    // send button sits.
     expect(use.classList.contains("q-suggest-use")).toBe(true);
-    expect(use.querySelector("kbd")).toBeNull();
+    expect(use.textContent).toBe("Use suggestion");
+    expect(use.querySelector("kbd, svg")).toBeNull();
+    expect(use.closest(".q-ph-comp")).toBeNull();
+    // A screen reader hears about the button, not keys a phone lacks.
+    const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
+    expect(live).toContain("Suggested next prompt: Run the full test suite");
+    expect(live).toContain("Tap Use suggestion");
+    expect(live).not.toContain("Tab");
+    expect(live).not.toContain("Escape");
     fireEvent.click(use);
     expect(textarea().value).toBe("Run the full test suite");
     // The send button takes the slot back once there is something to send.
