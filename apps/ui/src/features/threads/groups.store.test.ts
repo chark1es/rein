@@ -89,7 +89,19 @@ const fake = vi.hoisted(() => {
     made.push(client as unknown as FakeClient);
     return client as unknown as FakeClient;
   }
-  return { made, lists, overrides, makeClient };
+  const toasts: Array<{ title: string; description?: string }> = [];
+  return { made, lists, overrides, makeClient, toasts };
+});
+
+vi.mock("@/lib/toast", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/toast")>();
+  return {
+    ...real,
+    pushToast: (input: Parameters<typeof real.pushToast>[0]) => {
+      fake.toasts.push(input);
+      return real.pushToast(input);
+    },
+  };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -205,7 +217,7 @@ const online = () => ({
   status: "online",
   attempt: 0,
   transport: "direct",
-  lastConnectedAt: 1,
+  lastConnectedAt: Date.now(),
   lastEventAt: null,
   latencyMs: null,
   error: null,
@@ -251,6 +263,7 @@ beforeEach(async () => {
   window.localStorage.clear();
   window.history.replaceState(null, "", "/");
   fake.made.length = 0;
+  fake.toasts.length = 0;
   for (const key of Object.keys(fake.overrides)) delete fake.overrides[key];
   vi.resetModules();
   store = await import("@/lib/store/appStore");
@@ -273,9 +286,31 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  stopSync?.();
+  stopSync = null;
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
+
+let stopSync: (() => void) | null = null;
+
+/** The app's own sync, as App.tsx runs it: nothing below calls sync by hand. */
+function runSync(): void {
+  stopSync = groups.startThreadGroupSync();
+}
+
+/** Moves this device's clock on, so a reconnect is later than the list before it. */
+function later(ms = 1_000): void {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(Date.now() + ms);
+}
+
+/** Every pin or unpin the laptop was asked for, whichever request carried it. */
+const pinsTo = (name: string) =>
+  clientNamed(name).requests.filter((body) =>
+    ["pin_thread", "unpin_thread", "pin_group_member"].includes(body.type),
+  );
 
 describe("thread group writes across computers (ADR-145)", () => {
   it("lists one group across both computers, the laptop's member first", () => {
@@ -332,6 +367,26 @@ describe("thread group writes across computers (ADR-145)", () => {
       },
     ]);
     expect(sent("local", "rename_thread_group")).toEqual([]);
+  });
+
+  it("ungroups up to the newest join even when two joins differ only below a millisecond", async () => {
+    // An older daemon stamped microseconds; `Date.parse` would call these equal.
+    const early = "2026-12-13T10:00:00.123100Z";
+    const late = "2026-12-13T10:00:00.123900Z";
+    fake.lists.local = [
+      // The tie on milliseconds lists the earlier one first.
+      thread("t_a", "host_desk", member(early)),
+      thread("t_b", "host_desk", member(late)),
+    ];
+    for (const listener of clientNamed("local").handlers.ready) {
+      listener(ready("host_desk", "m_desk"));
+    }
+    await settle();
+    await settle();
+    expect(await groups.ungroupThreadGroup(group())).toBe(true);
+    expect(sent("local", "ungroup_threads")).toEqual([
+      { type: "ungroup_threads", group_id: "g1", joined_before: late },
+    ]);
   });
 
   describe("an ungroup the laptop missed", () => {
@@ -409,7 +464,10 @@ describe("thread group writes across computers (ADR-145)", () => {
     await laptopBack();
     groups.syncThreadGroups();
     await settle();
-    expect(sent("laptop", "pin_thread")).toEqual([{ type: "pin_thread", thread_id: "t_lap" }]);
+    // The daemon pins it only while it is still in the group.
+    expect(sent("laptop", "pin_group_member")).toEqual([
+      { type: "pin_group_member", thread_id: "t_lap", group_id: "g1", pinned: true },
+    ]);
     expect(groups.pendingGroupWrites()).toEqual([]);
   });
 
@@ -422,6 +480,222 @@ describe("thread group writes across computers (ADR-145)", () => {
     await settle();
     expect(sent("laptop", "pin_thread")).toEqual([]);
     expect(groups.pendingGroupWrites()).toEqual([]);
+  });
+
+  describe("with the app's sync running", () => {
+    for (const pin of [true, false]) {
+      it(`waits for the reconnected laptop's own list before a pending ${pin ? "pin" : "unpin"}`, async () => {
+        runSync();
+        setStatus("laptop", "offline");
+        const rows = group().members.map((row) => ({ ...row, pinned: !pin }));
+        await groups.pinThreadGroup(group(), rows, pin);
+        expect(groups.pendingGroupWrites()).toEqual([
+          { kind: "pin", machine: LAPTOP, groupId: "g1", threadId: "t_lap", pin },
+        ]);
+        // Meanwhile, on another device, the laptop's thread left the group.
+        fake.lists.laptop = [thread("t_lap", "host_laptop", { pinned: !pin })];
+        later();
+        await laptopBack();
+        await settle();
+        // The rows the laptop had before it went offline said "in the group";
+        // its new list says otherwise, and nothing is sent.
+        expect(pinsTo("laptop")).toEqual([]);
+        expect(groups.pendingGroupWrites()).toEqual([]);
+      });
+    }
+
+    it("sends a pending pin once the reconnected laptop listed it still in the group", async () => {
+      runSync();
+      setStatus("laptop", "offline");
+      await groups.pinThreadGroup(group(), group().members, true);
+      later();
+      setStatus("laptop", "online");
+      await settle();
+      // Online, but its list is still the previous connection's.
+      expect(pinsTo("laptop")).toEqual([]);
+      for (const listener of clientNamed("laptop").handlers.ready) {
+        listener(ready("host_laptop", "m_laptop"));
+      }
+      await settle();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([
+        { type: "pin_group_member", thread_id: "t_lap", group_id: "g1", pinned: true },
+      ]);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("tries a failed write again on a timer, with nothing else changing, until sync stops", async () => {
+      later();
+      runSync();
+      let fail = true;
+      fake.overrides.laptop = (body) => {
+        if (body.type !== "ungroup_threads") return undefined;
+        if (fail) throw new Error("timed out");
+        return { type: "thread_group_changed", threads: 1 };
+      };
+      expect(await groups.ungroupThreadGroup(group())).toBe(false);
+      expect(sent("laptop", "ungroup_threads")).toHaveLength(1);
+      expect(groups.pendingGroupWrites()).toHaveLength(1);
+
+      // Still failing: the timer tries again, and again later.
+      await vi.advanceTimersByTimeAsync(15_000);
+      await settle();
+      expect(sent("laptop", "ungroup_threads")).toHaveLength(2);
+
+      fail = false;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await settle();
+      expect(sent("laptop", "ungroup_threads")).toHaveLength(3);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("cancels the retry when sync stops", async () => {
+      later();
+      runSync();
+      fake.overrides.laptop = (body) => {
+        if (body.type === "rename_thread_group") throw new Error("timed out");
+        return undefined;
+      };
+      expect(await groups.renameThreadGroup(group(), "Launch")).toBe(false);
+      stopSync?.();
+      stopSync = null;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(sent("laptop", "rename_thread_group")).toHaveLength(1);
+    });
+
+    it("checks reachability when the retry fires: an offline laptop waits for its reconnect", async () => {
+      later();
+      runSync();
+      fake.overrides.laptop = (body) => {
+        if (body.type === "rename_thread_group") throw new Error("timed out");
+        return undefined;
+      };
+      expect(await groups.renameThreadGroup(group(), "Launch")).toBe(false);
+      setStatus("laptop", "offline");
+      delete fake.overrides.laptop;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await settle();
+      expect(sent("laptop", "rename_thread_group")).toHaveLength(1);
+      vi.setSystemTime(Date.now() + 1_000);
+      await laptopBack();
+      await settle();
+      expect(sent("laptop", "rename_thread_group")).toHaveLength(2);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("keeps writes in memory when this device cannot save them, and says so once", async () => {
+      runSync();
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+      });
+      setStatus("laptop", "offline");
+      expect(await groups.pinThreadGroup(group(), group().members, true)).toBe(true);
+      await groups.renameThreadGroup(group(), "Launch");
+      expect(groups.pendingGroupWrites()).toEqual([
+        expect.objectContaining({ kind: "pin", machine: LAPTOP, threadId: "t_lap" }),
+        expect.objectContaining({ kind: "rename", machine: LAPTOP }),
+      ]);
+      const warned = fake.toasts.filter(
+        (toast) => toast.title === "Group changes for offline computers can’t be saved on this device",
+      );
+      expect(warned).toHaveLength(1);
+
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([
+        { type: "pin_group_member", thread_id: "t_lap", group_id: "g1", pinned: true },
+      ]);
+      expect(sent("laptop", "rename_thread_group")).toHaveLength(1);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+  });
+
+  it("pins each row on its own computer when the computer in front changes mid-way", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    fake.overrides.laptop = (body) =>
+      body.type === "pin_thread"
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : undefined;
+    // The laptop's member is first; the desktop's id is a plain one while it is in front.
+    expect(group().members.map((row) => row.thread_id)).toEqual([
+      expect.stringContaining("t_lap@@"),
+      "t_desk",
+    ]);
+    const pinning = groups.pinThreadGroup(group(), group().members, true);
+    await settle();
+    store.focusMachine(LAPTOP);
+    await settle();
+    expect(store.getState().focus).toBe(LAPTOP);
+    await act(async () => {
+      answer({ type: "ok" });
+    });
+    expect(await pinning).toBe(true);
+    expect(sent("laptop", "pin_thread").map((body) => body.thread_id)).toEqual(["t_lap"]);
+    expect(sent("local", "pin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+  });
+
+  it("offers one Undo for Unpin group, and Undo pins every thread back", async () => {
+    const undo = await import("@/lib/threadUndo");
+    const shown: Array<{ action: string; count: number } | null> = [];
+    undo.setUndoNoticeView({ show: (notice) => shown.push(notice), undone: () => undefined });
+    const pinned = group().members.map((row) => ({ ...row, pinned: true }));
+    expect(await groups.pinThreadGroup(group(), pinned, false)).toBe(true);
+    expect(sent("laptop", "unpin_thread")).toHaveLength(1);
+    expect(sent("local", "unpin_thread")).toHaveLength(1);
+    expect(shown).toEqual([{ action: "unpinned", count: 2 }]);
+
+    expect(undo.undoLatestThreadAction()).toBe(true);
+    await settle();
+    expect(sent("laptop", "pin_thread").map((body) => body.thread_id)).toEqual(["t_lap"]);
+    expect(sent("local", "pin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+  });
+
+  it("leaves another computer's switch alone when a settings save answers after a focus change", async () => {
+    // The desktop has groups off; the laptop has them on.
+    for (const listener of clientNamed("local").handlers.groups) listener(false);
+    await settle();
+    expect(store.getState().threadGroups).toBe(false);
+    let answer: (value: unknown) => void = () => undefined;
+    fake.overrides.local = (body) => {
+      if (body.type === "get_thread_lifecycle_settings") {
+        return {
+          type: "thread_lifecycle_settings",
+          settings: { auto_settle_after_days: 3, settle_on_merge: true, keep_pull_requests: false },
+        };
+      }
+      if (body.type === "set_thread_lifecycle_settings") {
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      }
+      return undefined;
+    };
+    const { loadLifecycleSettings, saveLifecycleSettings } = await import("./lifecycleSettings");
+    await loadLifecycleSettings();
+    const saving = saveLifecycleSettings({ auto_settle_after_days: 5 });
+    await settle();
+    store.focusMachine(LAPTOP);
+    await settle();
+    expect(store.getState().threadGroups).toBe(true);
+    await act(async () => {
+      answer({
+        type: "thread_lifecycle_settings",
+        settings: {
+          auto_settle_after_days: 5,
+          settle_on_merge: true,
+          keep_pull_requests: false,
+          thread_groups: false,
+        },
+      });
+    });
+    expect(await saving).toBe(true);
+    // The desktop's "off" never lands on the laptop now in front.
+    expect(store.getState().threadGroups).toBe(true);
+    expect(groups.groupsOnMachine(LAPTOP)).toBe(true);
   });
 
   it("asks once before Unpin group, and Cancel sends nothing", async () => {

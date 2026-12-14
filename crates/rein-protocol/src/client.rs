@@ -594,6 +594,20 @@ pub enum ClientRequest {
         #[ts(optional)]
         joined_before: Option<DateTime<Utc>>,
     },
+    /// Pin or unpin a thread only while it is still in group `group_id`
+    /// (ADR-145): a device delivering a Pin group or Unpin group late, after
+    /// the computer was offline, never pins a thread that has left the group
+    /// since. The group is checked under the thread's lock; a thread in
+    /// another group, or in none, is left as it is. Answered like
+    /// `PinThread`. Needs `hello.thread_groups`.
+    PinGroupMember {
+        /// Thread to pin or unpin.
+        thread_id: ThreadId,
+        /// The group the thread must still be in.
+        group_id: String,
+        /// `true` to pin, `false` to unpin.
+        pinned: bool,
+    },
     /// Turn this machine's Thread groups switch on or off (ADR-145), leaving
     /// every other lifecycle setting as stored. Answered with the saved
     /// [`crate::ResponseBody::ThreadLifecycleSettings`]. Needs
@@ -2796,6 +2810,7 @@ impl ClientRequest {
             | Self::SetThreadGroup { .. }
             | Self::RenameThreadGroup { .. }
             | Self::UngroupThreads { .. }
+            | Self::PinGroupMember { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
             | Self::StartSideChat { .. }
@@ -3534,6 +3549,14 @@ mod tests {
             (
                 ClientRequest::SetThreadGroupsEnabled { enabled: true },
                 Admin,
+            ),
+            (
+                ClientRequest::PinGroupMember {
+                    thread_id: thread(),
+                    group_id: "g1".into(),
+                    pinned: true,
+                },
+                Approve,
             ),
             (ClientRequest::McpRemove { name: "x".into() }, Admin),
             (ClientRequest::GetGuestSettings, View),

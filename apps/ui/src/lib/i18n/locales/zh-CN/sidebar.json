@@ -251,7 +251,9 @@
       "leaveFailed": "无法把线程移出分组",
       "renameFailed": "无法重命名分组",
       "ungroupFailed": "无法取消分组",
-      "noComputer": "这个分组没有在线的电脑可以新建线程。"
+      "noComputer": "这个分组没有在线的电脑可以新建线程。",
+      "notSaved": "无法在这台设备上保存待同步到离线电脑的分组更改",
+      "notSavedHow": "只要 rein 保持打开，电脑重新上线后仍会收到这些更改。关闭 rein 会丢失它们。"
     },
     "count_other": "{{count, number}} 个线程"
   },

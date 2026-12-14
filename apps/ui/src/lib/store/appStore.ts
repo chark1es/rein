@@ -4288,6 +4288,33 @@ export async function unpinThread(
   threadId: ThreadId,
   placement?: ActivePlacement,
 ): Promise<boolean> {
+  const { ok, undo } = await sendUnpin(threadId, placement);
+  if (undo) showUndoNotice(undo);
+  return ok;
+}
+
+/**
+ * Unpins several threads (Unpin group, ADR-145) and offers one Undo for all
+ * of them once they are done, as `settleThreads` does. Resolves to the
+ * threads the daemon unpinned.
+ */
+export async function unpinThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
+  const undos: UndoEntry[] = [];
+  const unpinned = new Set<ThreadId>();
+  for (const threadId of threadIds) {
+    const { ok, undo } = await sendUnpin(threadId);
+    if (ok) unpinned.add(threadId);
+    if (undo) undos.push(undo);
+  }
+  showUndoNotices(undos);
+  return unpinned;
+}
+
+/** Unpins one thread; on success, the Undo entry that pins it back. */
+async function sendUnpin(
+  threadId: ThreadId,
+  placement?: ActivePlacement,
+): Promise<{ ok: boolean; undo: UndoEntry | null }> {
   const plan = planThreadUndo("unpin", undoState(summaryOf(threadId)));
   const claim = beginUndoClaim("pin", threadId);
   const ok = threadLifecycleSupported()
@@ -4303,11 +4330,10 @@ export async function unpinThread(
         pinned: false,
       });
   if (ok && claim.isCurrent()) {
-    showUndoNotice({ action: "unpinned", claim, undo: undoWith(threadId, plan) });
-  } else {
-    claim.finish();
+    return { ok, undo: { action: "unpinned", claim, undo: undoWith(threadId, plan) } };
   }
-  return ok;
+  claim.finish();
+  return { ok, undo: null };
 }
 
 /** Unpins from a menu: asks first when this device wants a confirmation. */
@@ -4441,17 +4467,6 @@ export function noteContinueAfterRestart(enabled: boolean | undefined): void {
   if (state.continueAfterRestart === null) return;
   const next = enabled !== false;
   if (state.continueAfterRestart !== next) setState({ ...state, continueAfterRestart: next });
-}
-
-/**
- * Keeps the connected daemon's Thread groups switch current after a save
- * (ADR-145), before its broadcast arrives. An older daemon (`null`) stays
- * as it is.
- */
-export function noteThreadGroups(enabled: boolean | null | undefined): void {
-  const state = getState();
-  if (state.threadGroups === null || enabled === undefined || enabled === null) return;
-  if (state.threadGroups !== enabled) setState({ ...state, threadGroups: enabled });
 }
 
 /**

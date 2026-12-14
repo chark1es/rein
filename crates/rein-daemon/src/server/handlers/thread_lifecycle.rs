@@ -33,6 +33,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SetThreadGroup { .. }
             | ClientRequest::RenameThreadGroup { .. }
             | ClientRequest::UngroupThreads { .. }
+            | ClientRequest::PinGroupMember { .. }
             | ClientRequest::SetThreadGroupsEnabled { .. }
     )
 }
@@ -178,6 +179,13 @@ pub(super) async fn handle(
             );
             Ok(ResponseBody::ThreadGroupChanged { threads })
         }
+        ClientRequest::PinGroupMember {
+            thread_id,
+            group_id,
+            pinned,
+        } => ack(manager
+            .pin_group_member(&thread_id, &group_id, pinned)
+            .await),
         ClientRequest::SetThreadGroupsEnabled { enabled } => {
             let settings = manager
                 .set_thread_groups_enabled(enabled)

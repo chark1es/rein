@@ -6,6 +6,7 @@
 //! members by id. Everything here acts on this computer's threads only.
 
 use super::*;
+use chrono::SubsecRound;
 use rein_protocol::{ThreadGroup, ThreadGroupRef};
 
 /// The name a group made for a thread gets when the thread's title is blank.
@@ -102,6 +103,15 @@ impl ThreadManager {
             .map_err(ManagerError::InvalidRequest)
     }
 
+    /// The time a group join or name is stamped with: this computer's
+    /// clock at millisecond precision, the precision clients read it at
+    /// (ADR-145). An ungroup's `joined_before` is a join time a client read
+    /// from a list, so a finer stamp could put a member that joined in the
+    /// same millisecond after it.
+    fn group_now(&self) -> DateTime<Utc> {
+        self.now().trunc_subsecs(3)
+    }
+
     async fn require_thread_groups(&self) -> Result<(), ManagerError> {
         if self.thread_groups_enabled().await {
             return Ok(());
@@ -136,7 +146,7 @@ impl ThreadManager {
                 hint: None,
             });
         }
-        let now = self.now();
+        let now = self.group_now();
         let next = group.map(|group| membership(record.meta.group.as_ref(), group, now));
         if record.meta.group == next {
             return Ok(record.summary(&self.inner.options.settings, now));
@@ -188,6 +198,42 @@ impl ThreadManager {
                 .then_some(None)
         })
         .await
+    }
+
+    /// Pins or unpins a thread only while it is in group `group_id`
+    /// (ADR-145): a queued Pin group or Unpin group that reaches this
+    /// computer late leaves alone a thread that has left the group since.
+    /// The group is checked under the thread's lock; a thread in another
+    /// group, or already pinned or unpinned, answers with its row unchanged.
+    pub async fn pin_group_member(
+        &self,
+        thread_id: &ThreadId,
+        group_id: &str,
+        pinned: bool,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        let now = self.now();
+        let member = record
+            .meta
+            .group
+            .as_ref()
+            .is_some_and(|group| group.id == group_id);
+        if record.closed || !member || record.state.pinned() == pinned {
+            return Ok(record.summary(&self.inner.options.settings, now));
+        }
+        let domain = if pinned {
+            vec![ThreadEvent::Pinned {
+                order_key: None,
+                at: now,
+            }]
+        } else {
+            vec![ThreadEvent::Unpinned { at: now }]
+        };
+        self.inner
+            .emit(&mut record, domain, Vec::new())
+            .await
+            .map(|(summary, _)| summary)
     }
 
     /// Applies `change` to every open thread in group `group_id`: `None`
@@ -266,7 +312,7 @@ impl ThreadManager {
         let group = {
             let handle = self.inner.handle(source_id).await.ok()?;
             let mut record = handle.lock().await;
-            let now = self.now();
+            let now = self.group_now();
             let (group, source_joins) = fork_group(&record.meta, now)?;
             if source_joins {
                 record.meta.group = Some(membership(None, group.clone(), now));

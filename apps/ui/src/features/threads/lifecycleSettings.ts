@@ -18,7 +18,6 @@ import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@/lib/snooze";
 import {
   getClient,
   noteContinueAfterRestart,
-  noteThreadGroups,
   pushToast,
   threadLifecycleSupported,
   useApp,
@@ -151,7 +150,9 @@ export async function saveLifecycleSettings(
   // The Thread groups switch is never sent here: it has a request of its own
   // (Settings → Labs), and the daemon keeps the stored value when it is left
   // out, so a copy read earlier, or on another computer, cannot undo it
-  // (ADR-145).
+  // (ADR-145). Nor is the switch in the answer applied: another computer
+  // may be in front by the time it arrives, and the switch's own request,
+  // the hello and the switch's broadcast already keep each computer's copy.
   const { thread_groups: _groups, ...withoutGroups } = next;
   try {
     const response = await getClient().request({
@@ -161,7 +162,6 @@ export async function saveLifecycleSettings(
     if (response.type === "thread_lifecycle_settings") {
       update({ saving: false, settings: response.settings });
       noteContinueAfterRestart(response.settings.continue_after_restart);
-      noteThreadGroups(response.settings.thread_groups);
       return true;
     }
     update({ saving: false, settings: current });

@@ -22,7 +22,8 @@ use groups there.
   name of a group that is listed joins it. A grouped thread shows **Move to group…** and **Remove
   from group**.
 - **By dragging** (desktop): drop a thread on a group's heading or its rows to add it; drag a
-  thread out of its group, into Pinned or Active, to take it out. Dragging a grouped thread into
+  thread out of its group, into Pinned or Active, to take it out. Where the pointer is when you let
+  go decides this, not where the dragged row is. Dragging a grouped thread into
   **Settled** settles it and keeps it in its group, and so does letting go anywhere else. A thread
   on a computer with Thread groups off (or an older rein) cannot be dragged into a group.
 - **From the command palette**: **Add to group…**, **Move to group…** and **Remove from group** act
@@ -47,7 +48,7 @@ thread you have open stays visible.
 
 The heading's ⋯ (or a right-click, or a long press on the phone) has **New thread in group**,
 **Rename group…**, **Pin group** (or **Unpin group** in Pinned) and **Ungroup**. Pin acts on every
-thread under the heading. With **Confirm before unpinning** on (Settings → Threads), **Unpin group**
+thread under the heading, and one **Undo** after Unpin group pins all of them back. With **Confirm before unpinning** on (Settings → Threads), **Unpin group**
 asks once for the whole group.
 
 Snoozed and Settled threads list as ordinary rows in their sections. A group whose threads are all
@@ -62,10 +63,15 @@ own, so a sleeping laptop never holds up the desktop. A computer that was offlin
 not take the change:
 
 - **gets the new name** as soon as any of your devices sees it again;
-- **is ungrouped, pinned or unpinned** when the device that made the change sees it again. The
-  device keeps the change until that computer confirms it. An ungroup takes out only the threads
-  that were in the group when you ungrouped; one added since stays. Until then its threads still
-  show the group.
+- **is ungrouped, pinned or unpinned** when the device that made the change sees it again, once
+  that computer has sent its up-to-date list. The device keeps the change until that computer
+  confirms it, and tries a failed one again every 15 seconds. An ungroup takes out only the
+  threads that were in the group when you ungrouped; one added since stays. A pin or unpin skips
+  a thread that has left the group since. Until then its threads still show the group.
+
+The device remembers these changes across restarts. If it cannot save them (its storage is full
+or blocked), it says so once: the changes still reach each computer while rein stays open, and
+closing rein loses them.
 
 ## What it cannot do yet
 

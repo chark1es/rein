@@ -325,11 +325,8 @@ export function useThreadDrag(input: {
       parts.pinned.length === 0 && pinLine !== undefined
         ? { top: current.rootTop, line: pinLine }
         : null;
-    const slot = slotAt(
-      current.measured.map((entry) => entry.center),
-      draggedIndex,
-      dropProbe(source.center + delta, pointer, edge),
-    );
+    const centers = current.measured.map((entry) => entry.center);
+    const slot = slotAt(centers, draggedIndex, dropProbe(source.center + delta, pointer, edge));
     const inList = overList(scroller, current.clientX, current.clientY);
     const arrange = latest.current.arrange !== false;
     // A thread group under the pointer takes the drop (ADR-145): over
@@ -344,11 +341,20 @@ export function useThreadDrag(input: {
         ? groupUnder(root, current.row, current.clientX, current.clientY)
         : null;
     const joins = under !== null && under !== own ? under : null;
-    // Where the pointer is in the list, whether or not this list reorders:
-    // with rows of several computers it does not, and a release over
-    // Settled must still not count as leaving the group.
-    const spot = inList ? resolveDropTarget(items, current.key, slot) : null;
-    const target = arrange && joins === null ? spot : null;
+    // Where the row lands when the list reorders: read from the row's
+    // centre, as T3 sorts.
+    const target = arrange && joins === null && inList ? resolveDropTarget(items, current.key, slot) : null;
+    // Which section the pointer is over, whether or not this list reorders
+    // (with rows of several computers it does not): joining or leaving a
+    // group follows the pointer, so a row grabbed off-centre and released
+    // just inside Settled never counts as leaving its group (ADR-145).
+    const spot = inList
+      ? resolveDropTarget(
+          items,
+          current.key,
+          slotAt(centers, draggedIndex, dropProbe(pointer, pointer, edge)),
+        )
+      : null;
     const thread = threads[current.key];
     const plan =
       target && thread

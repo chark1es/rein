@@ -263,7 +263,9 @@
       "leaveFailed": "No se pudo quitar el hilo de su grupo",
       "renameFailed": "No se pudo cambiar el nombre del grupo",
       "ungroupFailed": "No se pudieron desagrupar los hilos",
-      "noComputer": "No hay ninguna computadora de este grupo en línea para empezar un hilo."
+      "noComputer": "No hay ninguna computadora de este grupo en línea para empezar un hilo.",
+      "notSaved": "No se pueden guardar en este dispositivo los cambios de grupo para computadoras sin conexión",
+      "notSavedHow": "Siguen llegando a cada computadora cuando vuelva, mientras rein siga abierto. Si cierras rein, se pierden."
     },
     "count_one": "{{count, number}} hilo",
     "count_many": "{{count, number}} de hilos",

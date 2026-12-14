@@ -257,7 +257,9 @@
       "leaveFailed": "Couldn’t take the thread out of its group",
       "renameFailed": "Couldn’t rename the group",
       "ungroupFailed": "Couldn’t ungroup the threads",
-      "noComputer": "No computer with this group is online to start a thread on."
+      "noComputer": "No computer with this group is online to start a thread on.",
+      "notSaved": "Group changes for offline computers can’t be saved on this device",
+      "notSavedHow": "They still reach each computer when it’s back, while rein stays open. Closing rein loses them."
     },
     "count_one": "{{count, number}} thread",
     "count_other": "{{count, number}} threads"

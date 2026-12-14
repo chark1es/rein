@@ -16,7 +16,6 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
   pushToast: vi.fn(),
   noteContinueAfterRestart: (enabled: boolean | undefined) => mock.noted.push(enabled),
-  noteThreadGroups: () => undefined,
   restartContinueSupported: (state: { continueAfterRestart: boolean | null }) =>
     state.continueAfterRestart !== null,
   threadLifecycleSupported: (state: { threadLifecycle: number }) => state.threadLifecycle >= 2,

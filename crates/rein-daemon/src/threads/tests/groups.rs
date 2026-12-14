@@ -243,6 +243,144 @@ async fn a_late_ungroup_leaves_members_that_joined_after_its_cutoff() {
     manager.shutdown().await;
 }
 
+/// Group times are stamped at millisecond precision, the precision a client
+/// reads them at: two members that joined in the same millisecond share one
+/// join time, so an ungroup whose cutoff is either one's takes out both.
+#[tokio::test]
+async fn members_that_join_in_one_millisecond_leave_with_one_cutoff() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_groups");
+    let clock = Arc::new(ManualClock::new());
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_clock(
+        FakeHarness::new(),
+        host.clone(),
+        journal,
+        Some(Arc::clone(&clock) as Arc<dyn Clock>),
+    )
+    .await;
+    groups_on(&manager, true).await;
+    let first = finished(&manager, &host, workspace.path(), "First").await;
+    let second = finished(&manager, &host, workspace.path(), "Second").await;
+
+    // 100 µs into a millisecond, then 800 µs later: the same millisecond.
+    let into = i64::from(clock.now().timestamp_subsec_nanos() % 1_000_000);
+    clock.shift_wall(chrono::Duration::nanoseconds(100_000 - into));
+    let joined = |id: &ThreadId| {
+        let manager = &manager;
+        let id = id.clone();
+        async move {
+            manager
+                .set_thread_group(&id, Some(group("g1", "Beta", 0)))
+                .await
+                .expect("join")
+                .group
+                .expect("in the group")
+                .joined_at
+        }
+    };
+    let first_at = joined(&first.thread_id).await;
+    clock.shift_wall(chrono::Duration::microseconds(800));
+    let second_at = joined(&second.thread_id).await;
+    assert_eq!(
+        first_at.timestamp_subsec_nanos() % 1_000_000,
+        0,
+        "whole milliseconds"
+    );
+    assert_eq!(first_at, second_at, "one millisecond, one join time");
+
+    // The cutoff a client picks from the list is either member's time.
+    assert_eq!(
+        manager
+            .ungroup_threads("g1", Some(first_at))
+            .await
+            .expect("ungroup"),
+        2
+    );
+    for id in [&first.thread_id, &second.thread_id] {
+        let summary = manager.thread_summary(id).await.expect("summary");
+        assert_eq!(summary.group, None, "both left");
+    }
+
+    // A fork made in the same millisecond as its source's join: both leave.
+    let source = finished(&manager, &host, workspace.path(), "Source").await;
+    let fork = manager
+        .fork_thread(&source.thread_id, &source.turn_id)
+        .await
+        .expect("fork");
+    let made = fork.summary.group.expect("the fork joined a new group");
+    assert_eq!(made.named_at.timestamp_subsec_nanos() % 1_000_000, 0);
+    let cutoff = manager
+        .thread_summary(&source.thread_id)
+        .await
+        .expect("summary")
+        .group
+        .expect("the source joined too")
+        .joined_at;
+    assert_eq!(
+        manager
+            .ungroup_threads(&made.id, Some(cutoff))
+            .await
+            .expect("ungroup"),
+        2
+    );
+    manager.shutdown().await;
+}
+
+/// A queued Pin group or Unpin group reaches a thread only while it is still
+/// in that group; the group is checked on the daemon, under the thread's lock.
+#[tokio::test]
+async fn a_group_pin_changes_only_threads_still_in_the_group() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_groups");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    groups_on(&manager, true).await;
+    let member = finished(&manager, &host, workspace.path(), "Member").await;
+    let left = finished(&manager, &host, workspace.path(), "Left").await;
+    for id in [&member.thread_id, &left.thread_id] {
+        manager
+            .set_thread_group(id, Some(group("g1", "Beta", 0)))
+            .await
+            .expect("join");
+    }
+    manager
+        .set_thread_group(&left.thread_id, None)
+        .await
+        .expect("leave");
+
+    let pinned = |id: &ThreadId, pin: bool| {
+        let manager = &manager;
+        let id = id.clone();
+        async move {
+            manager
+                .pin_group_member(&id, "g1", pin)
+                .await
+                .expect("answered")
+                .pinned
+        }
+    };
+    assert!(pinned(&member.thread_id, true).await, "a member is pinned");
+    assert!(
+        !pinned(&left.thread_id, true).await,
+        "a thread that left is not"
+    );
+
+    // Unpin: a thread pinned outside the group keeps its pin.
+    manager
+        .pin_thread(&left.thread_id, None)
+        .await
+        .expect("pin");
+    assert!(
+        !pinned(&member.thread_id, false).await,
+        "a member is unpinned"
+    );
+    assert!(
+        pinned(&left.thread_id, false).await,
+        "a thread that left keeps its pin"
+    );
+    manager.shutdown().await;
+}
+
 /// The Labs switch changes only itself: another device's stale copy of the
 /// lifecycle settings never reaches this computer through it.
 #[tokio::test]
