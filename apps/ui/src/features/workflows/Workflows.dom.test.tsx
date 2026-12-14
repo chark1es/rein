@@ -8,6 +8,9 @@ import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockWorkflows } from "@/lib/client/mockWorkflows";
 import { ensureNamespaces, i18n, STARTUP_NAMESPACES } from "@/lib/i18n";
 
+const hooks = vi.hoisted(() => ({
+  clientChange: null as ((client: unknown) => void) | null,
+}));
 const navigate = vi.fn();
 const openThread = vi.fn();
 const show = vi.fn();
@@ -15,7 +18,10 @@ const show = vi.fn();
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: vi.fn(), onEvent: () => () => {}, onReady: () => () => {} }),
   getState: () => ({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
-  onClientChange: () => () => {},
+  onClientChange: (listener: (client: unknown) => void) => {
+    hooks.clientChange = listener;
+    return () => {};
+  },
   navigate: (route: unknown) => navigate(route),
   openThread: (id: string) => openThread(id),
   useApp: (selector: (state: unknown) => unknown) =>
@@ -32,12 +38,15 @@ vi.mock("@/features/notifications/channel", () => ({
 import {
   loadRuns,
   resetWorkflowsPageForTests,
+  startRun,
   useWorkflowsPage,
   type WorkflowsPageState,
 } from "./pageStore";
 import {
   applyWorkflowEvent,
+  ensureWorkflowEvents,
   getWorkflowsState,
+  loadAsks,
   loadWorkflowSettings,
   notifyWorkflowConnection,
   resetWorkflowsForTests,
@@ -259,6 +268,41 @@ describe("the Workflows page", () => {
       await late;
     });
     expect(probed?.runs).toBeNull();
+  });
+
+  it("drops settings, questions and a started run that the previous computer sends late", async () => {
+    await turnOn();
+    ensureWorkflowEvents();
+    // Every reply is held until the test lets it through.
+    const held: (() => void)[] = [];
+    setWorkflowRequesterForTests(
+      (request) =>
+        new Promise<ResponseBody>((resolve, reject) => {
+          held.push(() =>
+            backend.handle(request, {
+              ok: resolve,
+              err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+              transient: () => {},
+            }),
+          );
+        }),
+    );
+    const settings = loadWorkflowSettings();
+    const asks = loadAsks();
+    const started = startRun("release", { tag: "v2.8.0", note: "" });
+    // The old computer's client stays connected in the background.
+    act(() => hooks.clientChange?.({ onEvent: () => () => {}, onReady: () => () => {} }));
+    expect(getWorkflowsState().settings).toBeNull();
+    expect(getWorkflowsState().asks).toEqual([]);
+    await act(async () => {
+      for (const release of held) release();
+      await Promise.all([settings, asks]);
+    });
+    expect(await started).toBeNull();
+    expect(getWorkflowsState().settings).toBeNull();
+    expect(getWorkflowsState().supported).toBeNull();
+    expect(getWorkflowsState().asks).toEqual([]);
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("names a run's address", () => {

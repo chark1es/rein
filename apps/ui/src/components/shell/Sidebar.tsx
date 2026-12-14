@@ -1100,6 +1100,10 @@ function SettingsSidebar() {
       goLibrary("/library/skills");
       return;
     }
+    if (showWorkflows) {
+      goLibrary("/library/workflows");
+      return;
+    }
     if (accountSections[0]) go(settingsPath(accountSections[0].key));
   };
 

@@ -289,7 +289,8 @@ function DefinitionRow({
     try {
       const runId = await startRun(definition.name, payload);
       setOpen(false);
-      go(runPath(runId));
+      // Null: the computer changed while the run started; it is not this one's.
+      if (runId) go(runPath(runId));
     } catch (failure) {
       setError(toProtoError(failure));
     }

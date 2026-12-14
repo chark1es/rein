@@ -41,6 +41,18 @@ const initialState: WorkflowsState = {
 let state: WorkflowsState = initialState;
 const listeners = new Set<() => void>();
 
+/**
+ * Bumped on every computer switch, and shared with the page's store. The old
+ * computer's client stays connected in the background, so a reply from it can
+ * still arrive after the switch: whatever asked before the switch drops it.
+ */
+let generation = 0;
+
+/** The current connection generation (see `notifyWorkflowConnection`). */
+export function workflowGeneration(): number {
+  return generation;
+}
+
 function set(patch: Partial<WorkflowsState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
@@ -114,12 +126,16 @@ export function isWorkflowsOff(error: ProtoError): boolean {
 }
 
 export async function loadWorkflowSettings(): Promise<void> {
+  const asked = generation;
   try {
-    const body = expectBody(await sendWorkflow({ type: "get_settings" }), "workflow_settings");
+    const reply = await sendWorkflow({ type: "get_settings" });
+    if (asked !== generation) return;
+    const body = expectBody(reply, "workflow_settings");
     set({ supported: true, settings: body.settings, settingsError: null });
     if (body.settings.settings.enabled) void loadAsks();
     else set({ asks: [] });
   } catch (error) {
+    if (asked !== generation) return;
     const proto = toProtoError(error);
     if (unsupported(proto)) {
       set({ supported: false, settings: null, asks: [] });
@@ -131,17 +147,19 @@ export async function loadWorkflowSettings(): Promise<void> {
 
 /** Turns workflows on or off on the selected computer. */
 export async function setWorkflowsEnabled(enabled: boolean): Promise<ProtoError | null> {
+  const asked = generation;
   set({ saving: true });
   try {
-    const body = expectBody(
-      await sendWorkflow({ type: "set_settings", settings: { enabled } }),
-      "workflow_settings",
-    );
+    const reply = await sendWorkflow({ type: "set_settings", settings: { enabled } });
+    if (asked !== generation) return null;
+    const body = expectBody(reply, "workflow_settings");
     set({ settings: body.settings, settingsError: null });
     if (enabled) void loadAsks();
     else set({ asks: [] });
     return null;
   } catch (error) {
+    // The computer it was meant for is gone; nothing here to report.
+    if (asked !== generation) return null;
     const proto = toProtoError(error);
     set({ settingsError: proto });
     return proto;
@@ -151,8 +169,12 @@ export async function setWorkflowsEnabled(enabled: boolean): Promise<ProtoError 
 }
 
 export async function loadAsks(): Promise<void> {
+  const asked = generation;
   try {
-    const body = expectBody(await sendWorkflow({ type: "asks" }), "workflow_asks");
+    const reply = await sendWorkflow({ type: "asks" });
+    // Another computer's questions, with their agent output, never land here.
+    if (asked !== generation) return;
+    const body = expectBody(reply, "workflow_asks");
     for (const ask of body.asks) seenAsks.add(askKey(ask));
     set({ asks: body.asks });
   } catch {
@@ -162,11 +184,14 @@ export async function loadAsks(): Promise<void> {
 
 /** Answers a question. Returns the error for the caller to show. */
 export async function answerAsk(ask: WorkflowAsk, choice: string): Promise<ProtoError | null> {
+  const asked = generation;
   try {
     await sendWorkflow({ type: "answer", run_id: ask.run_id, step_id: ask.step_id, choice });
+    if (asked !== generation) return null;
     set({ asks: state.asks.filter((entry) => askKey(entry) !== askKey(ask)) });
     return null;
   } catch (error) {
+    if (asked !== generation) return null;
     void loadAsks();
     return toProtoError(error);
   }
@@ -267,6 +292,7 @@ export function onWorkflowConnection(
 
 /** Tells the page a connection change; exported so tests need no socket. */
 export function notifyWorkflowConnection(change: WorkflowConnectionChange): void {
+  if (change === "switched") generation += 1;
   for (const listener of [...connectionListeners]) listener(change);
 }
 
@@ -292,7 +318,7 @@ export function ensureWorkflowEvents(): void {
   attach(getClient());
   onClientChange((client) => {
     // A new computer may not speak workflows; its first handshake says.
-    set({ supported: null, settings: null, asks: [] });
+    set({ supported: null, settings: null, saving: false, settingsError: null, asks: [] });
     seenAsks.clear();
     notifyWorkflowConnection("switched");
     attach(client);

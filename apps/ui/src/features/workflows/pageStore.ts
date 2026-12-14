@@ -18,6 +18,7 @@ import {
   onWorkflowChanged,
   onWorkflowConnection,
   sendWorkflow,
+  workflowGeneration,
 } from "./store";
 
 export type WorkflowsPageState = {
@@ -45,15 +46,11 @@ const initialState: WorkflowsPageState = {
 let state = initialState;
 const listeners = new Set<() => void>();
 
-/** Bumped on every computer switch; a reply from an older one is dropped. */
-let epoch = 0;
-
 /** Runs a page has open, re-read after every handshake. */
 const openRuns = new Map<string, number>();
 
 /** Clears everything read from the previous computer. */
 function switchComputer(): void {
-  epoch += 1;
   state = { ...initialState, pending: state.pending };
   for (const listener of listeners) listener();
 }
@@ -68,11 +65,14 @@ function reloadAll(): void {
 
 const STALE = Symbol("stale");
 
-/** Sends a request and gives its reply only if the computer is the same. */
+/**
+ * Sends a request and gives its reply only if the computer is the same. The
+ * generation is the startup store's, so both stores agree on what a switch is.
+ */
 async function current<T>(request: () => Promise<T>): Promise<T | typeof STALE> {
-  const asked = epoch;
+  const asked = workflowGeneration();
   const result = await request();
-  return asked === epoch ? result : STALE;
+  return asked === workflowGeneration() ? result : STALE;
 }
 
 // Cleared whether or not the page is open, so opening it later never shows
@@ -113,37 +113,37 @@ function setPending(key: string, value: boolean): void {
 }
 
 export async function loadDefinitions(): Promise<void> {
-  const asked = epoch;
+  const asked = workflowGeneration();
   try {
     const reply = await current(() => sendWorkflow({ type: "list" }));
     if (reply === STALE) return;
     const body = expectBody(reply, "workflow_definitions");
     set({ definitions: body.definitions, definitionsError: null });
   } catch (error) {
-    if (asked === epoch) set({ definitionsError: toProtoError(error) });
+    if (asked === workflowGeneration()) set({ definitionsError: toProtoError(error) });
   }
 }
 
 export async function loadRuns(): Promise<void> {
-  const asked = epoch;
+  const asked = workflowGeneration();
   try {
     const reply = await current(() => sendWorkflow({ type: "runs", workflow: null, limit: 50 }));
     if (reply === STALE) return;
     const body = expectBody(reply, "workflow_runs");
     set({ runs: body.runs, runsError: null });
   } catch (error) {
-    if (asked === epoch) set({ runsError: toProtoError(error) });
+    if (asked === workflowGeneration()) set({ runsError: toProtoError(error) });
   }
 }
 
 export async function loadRun(runId: string): Promise<void> {
-  const asked = epoch;
+  const asked = workflowGeneration();
   try {
     const reply = await current(() => sendWorkflow({ type: "run", run_id: runId }));
     if (reply === STALE) return;
     remember(expectBody(reply, "workflow_run").run);
   } catch (error) {
-    if (asked !== epoch) return;
+    if (asked !== workflowGeneration()) return;
     const proto = toProtoError(error);
     const details = { ...state.details };
     // A run this computer does not have is not shown from an older read.
@@ -172,14 +172,21 @@ function remember(run: WorkflowRunDetail): void {
   set({ details: { ...state.details, [run.summary.run_id]: run }, detailErrors });
 }
 
-/** Starts a run; resolves to its id, or throws the error to show. */
-export async function startRun(workflow: string, payload: Record<string, string>): Promise<string> {
+/**
+ * Starts a run; resolves to its id, or throws the error to show. Resolves to
+ * null when the computer changed while it started: the run is the old
+ * computer's, so the page does not open it.
+ */
+export async function startRun(
+  workflow: string,
+  payload: Record<string, string>,
+): Promise<string | null> {
+  const asked = workflowGeneration();
   setPending(`start:${workflow}`, true);
   try {
-    const body = expectBody(
-      await sendWorkflow({ type: "start", workflow, payload }),
-      "workflow_runs",
-    );
+    const reply = await sendWorkflow({ type: "start", workflow, payload });
+    if (asked !== workflowGeneration()) return null;
+    const body = expectBody(reply, "workflow_runs");
     void loadRuns();
     void loadDefinitions();
     const run = body.runs[0];
@@ -189,6 +196,7 @@ export async function startRun(workflow: string, payload: Record<string, string>
     }
     return run.run_id;
   } catch (error) {
+    if (asked !== workflowGeneration()) return null;
     throw toProtoError(error);
   } finally {
     setPending(`start:${workflow}`, false);
@@ -196,6 +204,7 @@ export async function startRun(workflow: string, payload: Record<string, string>
 }
 
 async function runAction(kind: "cancel" | "retry", runId: string): Promise<ProtoError | null> {
+  const asked = workflowGeneration();
   setPending(`${kind}:${runId}`, true);
   try {
     const reply = await current(() =>
@@ -208,7 +217,7 @@ async function runAction(kind: "cancel" | "retry", runId: string): Promise<Proto
     void loadRuns();
     return null;
   } catch (error) {
-    return toProtoError(error);
+    return asked === workflowGeneration() ? toProtoError(error) : null;
   } finally {
     setPending(`${kind}:${runId}`, false);
   }
@@ -217,15 +226,16 @@ async function runAction(kind: "cancel" | "retry", runId: string): Promise<Proto
 export const cancelRun = (runId: string) => runAction("cancel", runId);
 export const retryRun = (runId: string) => runAction("retry", runId);
 
-/** Reveals a workflow's webhook path (admin only). */
-export async function webhookPath(workflow: string, rotate = false): Promise<string> {
-  const body = expectBody(
-    await sendWorkflow(
-      rotate ? { type: "rotate_webhook", workflow } : { type: "webhook_url", workflow },
-    ),
-    "workflow_webhook_url",
+/**
+ * Reveals a workflow's webhook path (admin only); null when the computer
+ * changed while it was read.
+ */
+export async function webhookPath(workflow: string, rotate = false): Promise<string | null> {
+  const reply = await current(() =>
+    sendWorkflow(rotate ? { type: "rotate_webhook", workflow } : { type: "webhook_url", workflow }),
   );
-  return body.path;
+  if (reply === STALE) return null;
+  return expectBody(reply, "workflow_webhook_url").path;
 }
 
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;

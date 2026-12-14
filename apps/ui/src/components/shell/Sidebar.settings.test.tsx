@@ -71,6 +71,12 @@ describe("settings sidebar", () => {
       });
     });
     expect(await screen.findByRole("button", { name: /^Workflows\s*1$/ })).toBeTruthy();
+    // When Workflows is the only match, Enter opens it.
+    const search = screen.getByLabelText("Search settings");
+    fireEvent.change(search, { target: { value: "workflows" } });
+    expect(screen.queryByText("No matching settings")).toBeNull();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(getState().ui.route).toMatchObject({ surface: "library", path: "/library/workflows" });
     setWorkflowRequesterForTests(null);
     resetWorkflowsForTests();
   });
