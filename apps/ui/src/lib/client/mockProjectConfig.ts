@@ -195,6 +195,7 @@ export class MockProjectConfig {
             trust: approved === file.hash ? "trusted" : approved ? "changed" : "untrusted",
           }
         : {}),
+      ...(approved ? { has_approvals: true } : {}),
       overrides: this.overrides.get(project) ?? {},
       defaults: this.defaults,
       resolved: this.resolve(project, file?.config),
