@@ -485,6 +485,57 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("refuses device requests from a daemon without the device hub and follows its Devices switch (ADR-153)", async () => {
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type !== "hello") return false;
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              ...extra,
+            });
+            return true;
+          }),
+      );
+    const older = helloWith({});
+    older.client.start();
+    const error = await older.client
+      .request({ type: "devices", request: { type: "list" } })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("devicesUnsupported");
+    expect(older.client.devices).toBeNull();
+    expect((older.transports[0]?.sent ?? []).map((f) => f.body.type)).not.toContain("devices");
+    older.client.stop();
+
+    const current = helloWith({ devices: false });
+    const heard: (boolean | null)[] = [];
+    current.client.onDevicesChanged((enabled) => heard.push(enabled));
+    current.client.start();
+    await settle();
+    expect(current.client.devices).toBe(false);
+    current.transports[0]?.frame({ kind: "devices_enabled", enabled: true });
+    expect(current.client.devices).toBe(true);
+    expect(heard).toEqual([false, true]);
+    const ended: number[] = [];
+    current.client.onDeviceStreamEnded(({ streamId }) => ended.push(streamId));
+    current.transports[0]?.frame({
+      kind: "device_stream_ended",
+      stream_id: 3,
+      reason: { kind: "turned_off" },
+    });
+    expect(ended).toEqual([3]);
+    current.client.stop();
+  });
+
   it("keeps drafts on the client when the daemon predates prompt enhancement", async () => {
     const { client, transports } = harness();
     client.start();

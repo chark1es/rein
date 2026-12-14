@@ -173,8 +173,11 @@ function KeyButton({
         type="button"
         className="q-ibtn"
         aria-label={label}
-        disabled={disabled}
-        onClick={onPress}
+        // aria-disabled keeps the button reachable, so its tooltip still says what it does.
+        aria-disabled={disabled || undefined}
+        onClick={() => {
+          if (!disabled) onPress();
+        }}
       >
         {icon}
       </button>

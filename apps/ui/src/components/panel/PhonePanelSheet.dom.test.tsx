@@ -16,6 +16,8 @@ vi.mock("@/components/ui/sheet", () => {
 });
 
 const servers = vi.hoisted(() => ({ state: null as ServersState | null }));
+/** The computer's Labs → Devices switch (ADR-153); `null` without the device hub. */
+const devices = vi.hoisted(() => ({ enabled: null as boolean | null }));
 
 vi.mock("@/features/servers/serversStore", () => ({
   useThreadServers: (threadId: string | null) => (threadId ? servers.state : null),
@@ -43,18 +45,25 @@ vi.mock("@/features/subagents/subagentStore", async (original) => ({
   useSubagentViews: () => [],
 }));
 
+const client = vi.hoisted(() => ({
+  sameComputer: false,
+  isMock: false,
+  localServers: true,
+  onReady: () => () => undefined,
+  onStatus: () => () => undefined,
+  get devices() {
+    return devices.enabled;
+  },
+  onDevicesChanged: () => () => undefined,
+  request: () => new Promise(() => undefined),
+}));
+
 vi.mock("@/lib/store/appStore", async (original) => {
   const actual = await original<typeof import("@/lib/store/appStore")>();
   return {
     ...actual,
-    getClient: () => ({
-      sameComputer: false,
-      isMock: false,
-      localServers: true,
-      onReady: () => () => undefined,
-      onStatus: () => () => undefined,
-      request: () => new Promise(() => undefined),
-    }),
+    // One client, as the app keeps.
+    getClient: () => client,
   };
 });
 
@@ -116,6 +125,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   closePreview();
   servers.state = view();
+  devices.enabled = null;
 });
 
 afterEach(() => {
@@ -163,5 +173,22 @@ describe("the phone sheet's Preview segment", () => {
     expect(getState().ui.preview).toBeNull();
     await settle();
     expect(container.textContent).toContain("No servers running");
+  });
+});
+
+describe("the phone sheet's Device segment (ADR-153)", () => {
+  it("is there only while the computer's Devices switch is on", async () => {
+    await sheet("changes");
+    expect(tab("Device")).toBeUndefined();
+    act(() => root?.unmount());
+
+    devices.enabled = false;
+    await sheet("changes");
+    expect(tab("Device")).toBeUndefined();
+    act(() => root?.unmount());
+
+    devices.enabled = true;
+    await sheet("changes");
+    expect(tab("Device")).toBeDefined();
   });
 });
