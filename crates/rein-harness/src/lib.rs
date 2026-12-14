@@ -383,6 +383,13 @@ pub enum HarnessEvent {
     PromptSuggestion {
         /// The predicted message.
         text: String,
+        /// The provider's id of the turn it was predicted after, when the
+        /// request ran apart from the turn (Codex's `thread/sample`). The
+        /// daemon offers it only if that is still the thread's latest
+        /// completed turn, so a late reply never lands on a newer turn.
+        /// `None` when the harness writes it in line after the turn it
+        /// follows (Claude Code).
+        turn_id: Option<String>,
     },
     /// The turn finished.
     TurnCompleted {

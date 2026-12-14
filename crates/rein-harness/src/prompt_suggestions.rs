@@ -72,6 +72,17 @@ impl PromptSuggestions {
         Self(Arc::new(Always))
     }
 
+    /// A gate that never allows (tests and tools).
+    pub fn never() -> Self {
+        struct Never;
+        impl PromptSuggestionPolicy for Never {
+            fn allow(&self) -> bool {
+                false
+            }
+        }
+        Self(Arc::new(Never))
+    }
+
     /// Whether a suggestion may be made now.
     pub fn allow(&self) -> bool {
         self.0.allow()
@@ -126,9 +137,44 @@ pub fn clean(text: &str) -> Option<String> {
     Some(text.to_owned())
 }
 
+/// Whether `suggestion` repeats `prompt`, a prompt that carried
+/// attachments (T3 Code's `repeatsAttachmentPrompt`).
+///
+/// Taking a suggestion fills in only text, so offering "the same again"
+/// after a prompt with images would send the words without the files.
+/// Compared trimmed and without regard to case.
+pub fn repeats_attachment_prompt(prompt: Option<&str>, suggestion: &str) -> bool {
+    prompt.is_some_and(|prompt| prompt.trim().to_lowercase() == suggestion.trim().to_lowercase())
+}
+
+/// The text of a prompt as [`repeats_attachment_prompt`] remembers it: the
+/// prompt when it carried attachments, else `None`.
+pub fn attachment_prompt(text: &str, attachments: usize) -> Option<String> {
+    (attachments > 0).then(|| text.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeat_of_a_prompt_with_attachments_is_not_a_suggestion() {
+        let with_files = attachment_prompt("Fix this screenshot", 1);
+        assert!(repeats_attachment_prompt(
+            with_files.as_deref(),
+            "fix this SCREENSHOT "
+        ));
+        assert!(!repeats_attachment_prompt(
+            with_files.as_deref(),
+            "now run the tests"
+        ));
+        // Without attachments a repeat loses nothing.
+        let plain = attachment_prompt("Fix this screenshot", 0);
+        assert!(!repeats_attachment_prompt(
+            plain.as_deref(),
+            "Fix this screenshot"
+        ));
+    }
 
     #[test]
     fn cleans_suggestions() {
@@ -161,5 +207,6 @@ mod tests {
         assert_eq!(one, same);
         assert_ne!(one, PromptSuggestions::always());
         assert!(one.allow());
+        assert!(!PromptSuggestions::never().allow());
     }
 }

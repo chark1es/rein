@@ -355,7 +355,12 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
         crate::prompt_suggestions::clean(&frame.suggestion)
-            .map(|text| vec![HarnessEvent::PromptSuggestion { text }])
+            .map(|text| {
+                vec![HarnessEvent::PromptSuggestion {
+                    text,
+                    turn_id: None,
+                }]
+            })
             .unwrap_or_default()
     }
 
@@ -1702,7 +1707,7 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                HarnessEvent::PromptSuggestion { text } => Some(text.clone()),
+                HarnessEvent::PromptSuggestion { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()

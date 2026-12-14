@@ -312,6 +312,9 @@ struct SuggestionPolicy {
     settings: Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>,
     gauge: Option<Arc<dyn AccountLimitGauge>>,
     harness: HarnessKind,
+    /// The thread's [`ThreadRecord::queue_waiting`]: a queued message is
+    /// the next prompt, so nothing is predicted while one waits.
+    queue_waiting: Arc<AtomicBool>,
 }
 
 impl SuggestionPolicy {
@@ -326,7 +329,8 @@ impl SuggestionPolicy {
 
 impl rein_harness::PromptSuggestionPolicy for SuggestionPolicy {
     fn allow(&self) -> bool {
-        Self::allows(&self.settings, self.gauge.as_ref(), self.harness)
+        !self.queue_waiting.load(Ordering::SeqCst)
+            && Self::allows(&self.settings, self.gauge.as_ref(), self.harness)
     }
 }
 
@@ -1848,8 +1852,14 @@ struct ThreadRecord {
     title_generating: bool,
     /// The harness's prediction of the person's next message (ADR-143).
     /// Memory only: set after a completed turn, cleared when the next turn
-    /// starts, on a rewind and on a harness switch.
+    /// starts, on a rewind and on a harness switch. Published on the summary
+    /// but never journalled (see `journal::stored_event_json`).
     suggested_prompt: Option<rein_protocol::SuggestedPrompt>,
+    /// Whether a message waits in the queue, as the last commit left it.
+    /// The session's suggestion gate reads it without the record lock, so
+    /// Codex spends no request on a suggestion the queued message answers
+    /// (ADR-143).
+    queue_waiting: Arc<AtomicBool>,
     /// Bumped by every manual rename, so a regenerated title that finishes
     /// after one can tell it lost the race and is dropped.
     rename_epoch: u64,
@@ -5748,7 +5758,7 @@ impl ThreadManager {
             .await
             .map_err(ManagerError::InvalidRequest)?;
         self.inner.request_settlement_sweep();
-        if !saved.suggest_next_prompt {
+        if !saved.suggests_next_prompt() {
             self.inner.clear_prompt_suggestions().await;
         }
         Ok(saved)
@@ -6867,6 +6877,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
         };
@@ -7149,6 +7160,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
         };
@@ -7705,6 +7717,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
             pull_request: None,
         };
@@ -13924,6 +13937,9 @@ impl Inner {
         if self.compose_waits(record, self.now()) {
             self.request_settlement_sweep();
         }
+        record
+            .queue_waiting
+            .store(!record.meta.queued.is_empty(), Ordering::SeqCst);
         let summary = record.summary(&self.options.settings, self.now());
         // A client already holds an identical summary: a streamed delta, a
         // tool update or a plan that moved nothing in the thread row sends
@@ -14361,7 +14377,11 @@ impl Inner {
     /// without), so it gets a gate only while the setting is on; Codex asks
     /// the gate before every sample, so a switch flipped later applies to its
     /// live session too.
-    fn prompt_suggestion_gate(&self, meta: &ThreadMeta) -> Option<rein_harness::PromptSuggestions> {
+    fn prompt_suggestion_gate(
+        &self,
+        record: &ThreadRecord,
+    ) -> Option<rein_harness::PromptSuggestions> {
+        let meta = &record.meta;
         if !rein_harness::prompt_suggestions::supported(meta.harness)
             || meta.parent_thread_id.is_some()
         {
@@ -14376,6 +14396,7 @@ impl Inner {
                 settings,
                 gauge: self.limit_gauge.get().cloned(),
                 harness: meta.harness,
+                queue_waiting: Arc::clone(&record.queue_waiting),
             },
         )))
     }
@@ -14384,10 +14405,17 @@ impl Inner {
     /// Answers whether the summary changed.
     ///
     /// Dropped when it can no longer be the next message: a turn runs or a
-    /// message waits in the queue, the thread is held by a limit, or the
-    /// setting was turned off or the account got close to its limit since the
-    /// harness was asked.
-    fn offer_prompt_suggestion(&self, record: &mut ThreadRecord, text: String) -> bool {
+    /// message waits in the queue, the thread is held by a limit, the setting
+    /// was turned off or the account got close to its limit since the harness
+    /// was asked, or it was predicted after a turn that is no longer the
+    /// thread's latest (a late Codex sample, `sampled_turn` being the
+    /// provider's turn id; T3 Code checks its run id the same way).
+    fn offer_prompt_suggestion(
+        &self,
+        record: &mut ThreadRecord,
+        text: String,
+        sampled_turn: Option<&str>,
+    ) -> bool {
         if record.closed
             || record.active.is_some()
             || !record.meta.queued.is_empty()
@@ -14406,6 +14434,16 @@ impl Inner {
         ) else {
             return false;
         };
+        if let Some(sampled) = sampled_turn {
+            let latest = record
+                .meta
+                .provider_turns
+                .get(turn_id.as_str())
+                .and_then(|provider| provider.turn_id.as_deref());
+            if latest != Some(sampled) {
+                return false;
+            }
+        }
         let offered = rein_protocol::SuggestedPrompt { text, turn_id };
         if record.suggested_prompt.as_ref() == Some(&offered) {
             return false;
@@ -14610,6 +14648,7 @@ impl Inner {
                 waits: crate::thread_waits::ThreadWaits::default(),
                 title_generating: false,
                 suggested_prompt: None,
+                queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
                 pull_request: None,
             };
@@ -15676,7 +15715,7 @@ impl Inner {
             }
             let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
-                prompt_suggestions: self.prompt_suggestion_gate(&record.meta),
+                prompt_suggestions: self.prompt_suggestion_gate(&record),
                 session_instructions: None,
                 effort_named,
                 workspace,
@@ -18355,9 +18394,9 @@ impl Inner {
                 continue;
             }
             // A predicted next prompt describes the thread, not a turn: it is
-            // offered on the summary and never journalled (ADR-143).
-            if let HarnessEvent::PromptSuggestion { text } = event {
-                if self.offer_prompt_suggestion(&mut record, text) {
+            // offered on the live summary and never journalled (ADR-143).
+            if let HarnessEvent::PromptSuggestion { text, turn_id } = event {
+                if self.offer_prompt_suggestion(&mut record, text, turn_id.as_deref()) {
                     if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                         tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to publish a suggested prompt");
                     }

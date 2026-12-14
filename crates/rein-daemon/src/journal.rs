@@ -2879,6 +2879,23 @@ async fn insert_provider_turn_on(
     Ok(())
 }
 
+/// The JSON a wire event is stored as.
+///
+/// A thread summary's suggested next prompt (ADR-143) is daemon memory: it is
+/// published live but never written down, so a prediction the person never
+/// took does not sit on disk, and a summary replayed after a restart cannot
+/// offer one the daemon no longer holds.
+fn stored_event_json(event: &Event) -> Result<String, serde_json::Error> {
+    match event {
+        Event::ThreadUpserted(summary) if summary.suggested_prompt.is_some() => {
+            let mut summary = summary.clone();
+            summary.suggested_prompt = None;
+            serde_json::to_string(&Event::ThreadUpserted(summary))
+        }
+        _ => serde_json::to_string(event),
+    }
+}
+
 /// Inserts wire events on any connection and returns their global sequences.
 async fn append_wire_on(
     conn: &mut sqlx::SqliteConnection,
@@ -2888,7 +2905,7 @@ async fn append_wire_on(
     let recorded_at = Utc::now().to_rfc3339();
     let mut seqs = Vec::with_capacity(wire.len());
     for event in wire {
-        let event_json = serde_json::to_string(event)?;
+        let event_json = stored_event_json(event)?;
         let result = sqlx::query(
             "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at) VALUES (?, ?, ?)",
         )

@@ -94,9 +94,22 @@ impl Setup {
 
 /// Sends a prediction, then a plan as a fence, and waits for the plan.
 async fn predict(manager: &ThreadManager, injector: &EventInjector, text: &str) {
+    predict_after(manager, injector, text, None).await;
+}
+
+/// [`predict`] for a prediction sampled after the provider's `turn_id`.
+async fn predict_after(
+    manager: &ThreadManager,
+    injector: &EventInjector,
+    text: &str,
+    turn_id: Option<&str>,
+) {
     let mut fence = manager.subscribe();
     injector
-        .send(HarnessEvent::PromptSuggestion { text: text.into() })
+        .send(HarnessEvent::PromptSuggestion {
+            text: text.into(),
+            turn_id: turn_id.map(str::to_owned),
+        })
         .await;
     injector
         .send(HarnessEvent::Plan {
@@ -248,7 +261,7 @@ async fn turning_the_setting_off_stops_and_takes_down_suggestions() {
     setup
         .manager
         .set_thread_lifecycle_settings(rein_protocol::ThreadLifecycleSettings {
-            suggest_next_prompt: false,
+            suggest_next_prompt: Some(false),
             ..settings
         })
         .await
@@ -270,7 +283,7 @@ async fn claude_starts_without_suggestions_while_the_setting_is_off() {
     let manager = open_test_manager(harness, host.clone()).await;
     manager.set_lifecycle_settings_store(Arc::new(ThreadLifecycleSettingsStore::in_memory(
         rein_protocol::ThreadLifecycleSettings {
-            suggest_next_prompt: false,
+            suggest_next_prompt: Some(false),
             ..Default::default()
         },
     )));
@@ -303,4 +316,229 @@ async fn harnesses_without_suggestions_get_no_gate() {
         assert_eq!(gates.get(), vec![None::<PromptSuggestions>], "{kind:?}");
         manager.shutdown().await;
     }
+}
+
+/// A Codex sample that arrives after a newer turn ended belongs to the turn
+/// it was asked after, not to that newer one (T3 Code checks its run id).
+#[tokio::test]
+async fn a_late_sample_for_an_older_turn_is_dropped() {
+    let mut setup = finished(HarnessKind::Codex).await;
+    // The fake Codex numbers its provider turns by send.
+    setup
+        .manager
+        .send_message(&setup.created.thread_id, "and now B".into(), Vec::new())
+        .await
+        .expect("send B");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+
+    // A's sample, delayed past B's end.
+    predict_after(
+        &setup.manager,
+        &setup.injector,
+        "A's next step",
+        Some("provider-turn-1"),
+    )
+    .await;
+    assert!(setup.suggested().await.is_none(), "not offered on turn B");
+
+    // B's own sample is offered.
+    predict_after(
+        &setup.manager,
+        &setup.injector,
+        "B's next step",
+        Some("provider-turn-2"),
+    )
+    .await;
+    assert_eq!(
+        setup.suggested().await.map(|suggestion| suggestion.text),
+        Some("B's next step".to_string())
+    );
+    setup.manager.shutdown().await;
+}
+
+/// The Codex gate is closed while a message waits in the queue: that
+/// message is the next prompt, so a sample would be spent for nothing.
+#[tokio::test]
+async fn a_queued_message_closes_the_gate() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (harness, sends) = FakeHarness::with_events(Vec::new())
+        .with_kind(HarnessKind::Codex)
+        .with_send_count();
+    let (harness, gates) = harness.with_suggestion_gates();
+    let host = HostId::new("host_suggestions");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let created = manager
+        .create_thread(NewThread {
+            harness: HarnessKind::Codex,
+            ..new_thread(host, workspace.path(), "talk")
+        })
+        .await
+        .expect("create");
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt reached the fake");
+    let gate = gates.get()[0].clone().expect("Codex gets a gate");
+    assert!(gate.allow(), "nothing waits yet");
+
+    manager
+        .send_message(&created.thread_id, "later".into(), Vec::new())
+        .await
+        .expect("queue");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert_eq!(handle.lock().await.meta.queued.len(), 1, "it queued");
+    assert!(!gate.allow(), "no sample while a message waits");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_harness_switch_takes_the_suggestion_down() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_suggestions");
+    let (claude, injector) = FakeHarness::new()
+        .with_kind(HarnessKind::ClaudeCode)
+        .with_event_injector();
+    let codex = FakeHarness::new().with_kind(HarnessKind::Codex);
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = ThreadManager::open(
+        journal,
+        Arc::new(StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex))),
+        host.clone(),
+        ThreadManagerOptions {
+            tick_interval: Duration::from_secs(3600),
+            ..ThreadManagerOptions::default()
+        },
+        None,
+    )
+    .await
+    .expect("manager");
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(NewThread {
+            harness: HarnessKind::ClaudeCode,
+            ..new_thread(host, workspace.path(), "first")
+        })
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    predict(&manager, &injector, "run the tests").await;
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert!(handle.lock().await.suggested_prompt.is_some());
+
+    manager
+        .switch_thread_harness(
+            &created.thread_id,
+            crate::provider_switch::SwitchRequest {
+                harness: HarnessKind::Codex,
+                agent_id: None,
+                model: "next-model".into(),
+            },
+        )
+        .await
+        .expect("switch to Codex");
+    assert!(
+        handle.lock().await.suggested_prompt.is_none(),
+        "Claude's prediction is not Codex's"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagent_thread_gets_no_gate() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (harness, gates) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_suggestion_gates();
+    let host = HostId::new("host_suggestions");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let parent = manager
+        .create_thread(NewThread {
+            harness: HarnessKind::Codex,
+            ..new_thread(host.clone(), workspace.path(), "parent")
+        })
+        .await
+        .expect("parent")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let mut child = NewThread {
+        harness: HarnessKind::Codex,
+        ..new_thread(host, workspace.path(), "child")
+    };
+    child.parent_thread_id = Some(parent);
+    manager.create_thread(child).await.expect("child");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let gates = gates.get();
+    assert_eq!(gates.len(), 2);
+    assert!(gates[0].is_some(), "the parent's composer is someone's");
+    assert!(gates[1].is_none(), "nobody types in a subagent's thread");
+    manager.shutdown().await;
+}
+
+/// The suggestion is published live but never written to the journal, so
+/// it is not on disk and a restart cannot replay it.
+#[tokio::test]
+async fn a_suggestion_is_never_journalled() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_suggestions");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, injector) = FakeHarness::new()
+        .with_kind(HarnessKind::ClaudeCode)
+        .with_event_injector();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let mut live = manager.subscribe();
+    predict(&manager, &injector, "run the tests").await;
+    let mut published = false;
+    while let Ok(Ok(wire)) = tokio::time::timeout(Duration::from_millis(200), live.recv()).await {
+        if let Event::ThreadUpserted(summary) = wire.event
+            && summary.suggested_prompt.is_some()
+        {
+            published = true;
+        }
+    }
+    assert!(published, "clients are told live");
+
+    let stored = journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .expect("read");
+    let summaries: Vec<&ThreadSummary> = stored
+        .iter()
+        .filter_map(|wire| match &wire.event {
+            Event::ThreadUpserted(summary) => Some(summary),
+            _ => None,
+        })
+        .collect();
+    assert!(!summaries.is_empty());
+    for summary in summaries {
+        assert!(summary.suggested_prompt.is_none(), "{summary:?}");
+    }
+    manager.shutdown().await;
+
+    // A daemon that restarts on the same journal offers nothing.
+    let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    let summary = reopened
+        .list_threads(&ThreadFilter::default())
+        .await
+        .into_iter()
+        .find(|summary| summary.thread_id == created.thread_id)
+        .expect("the thread");
+    assert!(summary.suggested_prompt.is_none());
+    reopened.shutdown().await;
 }

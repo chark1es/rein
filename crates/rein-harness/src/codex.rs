@@ -425,6 +425,10 @@ struct SharedState {
     /// `thread/revert` names one of these, and `thread/resume` reports the
     /// history again, so a restarted daemon can still land on the same turn.
     turns: Vec<String>,
+    /// The provider turn of the last prompt that carried attachments, and
+    /// its text: a suggestion sampled after that turn that repeats it is
+    /// dropped (ADR-143).
+    attachment_prompt: Option<(String, String)>,
 }
 
 impl SharedState {
@@ -437,6 +441,7 @@ impl SharedState {
             touched_paths: Vec::new(),
             turn_id: None,
             turns: Vec::new(),
+            attachment_prompt: None,
         }
     }
 }
@@ -914,6 +919,9 @@ impl HarnessSession for CodexSession {
             let mut shared = lock(&self.shared);
             shared.turn_id = Some(turn_id.to_string());
             shared.turns.push(turn_id.to_string());
+            shared.attachment_prompt =
+                crate::prompt_suggestions::attachment_prompt(&input.text, attachments.len())
+                    .map(|text| (turn_id.to_string(), text));
         }
         self.interrupt_requested.store(false, Ordering::SeqCst);
         self.mark_state(AgentState::Thinking);
@@ -1145,6 +1153,7 @@ fn spawn_prompt_sample(
     thread_id: String,
     turn_id: String,
     pending: Pending,
+    shared: Arc<Mutex<SharedState>>,
     stdin_tx: mpsc::Sender<Vec<u8>>,
     events_tx: mpsc::Sender<HarnessEvent>,
 ) {
@@ -1178,12 +1187,25 @@ fn spawn_prompt_sample(
                 return;
             }
         };
+        let repeated = lock(&shared)
+            .attachment_prompt
+            .as_ref()
+            .filter(|(turn, _)| *turn == turn_id)
+            .map(|(_, text)| text.clone());
         if let Some(text) = reply["text"]
             .as_str()
             .and_then(crate::prompt_suggestions::clean)
+            .filter(|text| {
+                !crate::prompt_suggestions::repeats_attachment_prompt(repeated.as_deref(), text)
+            })
         {
+            // The turn it was asked after travels with it: a reply that
+            // arrives after a newer turn ended must not become that turn's.
             let _ = events_tx
-                .send(HarnessEvent::PromptSuggestion { text })
+                .send(HarnessEvent::PromptSuggestion {
+                    text,
+                    turn_id: Some(turn_id),
+                })
                 .await;
         }
     });
@@ -1302,6 +1324,7 @@ fn spawn_stdout_reader(
                         thread_id,
                         turn_id,
                         pending.clone(),
+                        shared.clone(),
                         stdin_tx.clone(),
                         events_tx.clone(),
                     );
@@ -2291,15 +2314,6 @@ done
         let _ = session.shutdown().await;
     }
 
-    /// A gate whose answer the test sets.
-    struct Switch(AtomicBool);
-
-    impl crate::PromptSuggestionPolicy for Switch {
-        fn allow(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
     /// Runs one turn against a fake app-server of `version` that samples
     /// `sample` and answers whether a suggestion arrived, with every frame
     /// the fake received.
@@ -2307,6 +2321,17 @@ done
     async fn turn_with_sampler(
         version: &str,
         gate: Option<crate::PromptSuggestions>,
+    ) -> (Vec<String>, Vec<serde_json::Value>) {
+        turn_with_sampler_input(version, gate, "hi", Vec::new()).await
+    }
+
+    /// [`turn_with_sampler`] with the turn's prompt and attachments.
+    #[cfg(unix)]
+    async fn turn_with_sampler_input(
+        version: &str,
+        gate: Option<crate::PromptSuggestions>,
+        text: &str,
+        attachments: Vec<AttachmentRef>,
     ) -> (Vec<String>, Vec<serde_json::Value>) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let log = workspace.path().join("frames.log");
@@ -2350,8 +2375,8 @@ done
         let mut events = session.events();
         session
             .send(UserInput {
-                text: "hi".into(),
-                attachments: Vec::new(),
+                text: text.into(),
+                attachments,
             })
             .await
             .expect("send");
@@ -2366,7 +2391,9 @@ done
             };
             match tokio::time::timeout(wait, events.next()).await {
                 Ok(Some(HarnessEvent::TurnCompleted { .. })) => completed = true,
-                Ok(Some(HarnessEvent::PromptSuggestion { text })) => {
+                Ok(Some(HarnessEvent::PromptSuggestion { text, turn_id })) => {
+                    // The sampled turn travels with the reply (ADR-143).
+                    assert_eq!(turn_id.as_deref(), Some("turn-1"));
                     suggestions.push(text);
                     break;
                 }
@@ -2407,8 +2434,8 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn a_closed_gate_or_an_old_codex_samples_nothing() {
-        let closed = crate::PromptSuggestions::new(Arc::new(Switch(AtomicBool::new(false))));
-        let (suggestions, frames) = turn_with_sampler("0.177.3", Some(closed)).await;
+        let (suggestions, frames) =
+            turn_with_sampler("0.177.3", Some(crate::PromptSuggestions::never())).await;
         assert!(suggestions.is_empty());
         assert!(
             !frames
@@ -2432,6 +2459,41 @@ done
             init["params"].get("capabilities").is_none(),
             "an old app-server is never asked for its experimental API: {init}"
         );
+    }
+
+    /// T3 Code's `repeatsAttachmentPrompt`: taking the suggestion would send
+    /// the words without the files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sample_repeating_a_prompt_with_attachments_is_dropped() {
+        let image = AttachmentRef {
+            id: AttachmentId::from_content(b"png"),
+            path: std::path::PathBuf::from("/rein-test/screenshot.png"),
+            media_type: "image/png".into(),
+        };
+        let (suggestions, frames) = turn_with_sampler_input(
+            "0.177.3",
+            Some(crate::PromptSuggestions::always()),
+            "Now run the tests",
+            vec![image],
+        )
+        .await;
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/sample"),
+            "the sample was made"
+        );
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+        // The same words without attachments lose nothing.
+        let (suggestions, _) = turn_with_sampler_input(
+            "0.177.3",
+            Some(crate::PromptSuggestions::always()),
+            "Now run the tests",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(suggestions, vec!["now run the tests".to_string()]);
     }
 
     #[test]

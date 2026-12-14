@@ -262,11 +262,13 @@ pub struct ThreadLifecycleSettings {
     /// after a Claude Code or Codex turn completes, the harness predicts the
     /// person's next message and the empty composer offers it. On by default.
     /// The daemon always answers with it; an older daemon omits it, and a
-    /// client then hides the switch. A save from a client that predates it
-    /// turns it back on.
-    #[serde(default = "default_true")]
-    #[ts(as = "Option<bool>", optional)]
-    pub suggest_next_prompt: bool,
+    /// client then hides the switch. A save that leaves it out (a client
+    /// from before it) keeps the stored value, like `snooze_presets`, so it
+    /// never turns suggestions back on after someone turned them off; a
+    /// settings file from before it reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggest_next_prompt: Option<bool>,
 }
 
 impl Default for ThreadLifecycleSettings {
@@ -277,7 +279,7 @@ impl Default for ThreadLifecycleSettings {
             keep_pull_requests: false,
             snooze_presets: Some(default_snooze_presets()),
             continue_after_restart: true,
-            suggest_next_prompt: true,
+            suggest_next_prompt: Some(true),
         }
     }
 }
@@ -318,6 +320,11 @@ impl ThreadLifecycleSettings {
         self.snooze_presets
             .clone()
             .unwrap_or_else(default_snooze_presets)
+    }
+
+    /// Whether **Suggest next prompt** is on; never stored means on.
+    pub fn suggests_next_prompt(&self) -> bool {
+        self.suggest_next_prompt.unwrap_or(true)
     }
 }
 

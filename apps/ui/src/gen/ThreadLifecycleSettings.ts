@@ -43,7 +43,9 @@ continue_after_restart?: boolean,
  * after a Claude Code or Codex turn completes, the harness predicts the
  * person's next message and the empty composer offers it. On by default.
  * The daemon always answers with it; an older daemon omits it, and a
- * client then hides the switch. A save from a client that predates it
- * turns it back on.
+ * client then hides the switch. A save that leaves it out (a client
+ * from before it) keeps the stored value, like `snooze_presets`, so it
+ * never turns suggestions back on after someone turned them off; a
+ * settings file from before it reads as on.
  */
 suggest_next_prompt?: boolean, };
