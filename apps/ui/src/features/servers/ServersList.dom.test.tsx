@@ -4,16 +4,10 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalServersView, ThreadSummary } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
-import type { ReinClient } from "@/lib/client/client";
-import {
-  openForwardKeys,
-  planFor,
-  RETIRE_MS,
-  serverPreview,
-  stopAllForwards,
-} from "./openServer";
+import { openForwardKeys, planFor, RETIRE_MS, serverPreview, stopAllForwards } from "./openServer";
 import { SERVER_FRAME_SANDBOX } from "./ServerPage";
 import { ServersList } from "./ServersList";
 import { resetServersStore, type ServersState } from "./serversStore";
