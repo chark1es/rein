@@ -53,6 +53,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/labels";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
@@ -90,7 +91,6 @@ import {
 } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
-import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow, useNow } from "@/hooks/use-now";

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
+import { wireHostLoad } from "@/features/hostLoad/hostLoadStore";
 import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
@@ -10,7 +11,6 @@ import {
 } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { getThreadSettings } from "@/features/threads/settings";
-import { wireHostLoad } from "@/features/hostLoad/hostLoadStore";
 import type {
   ActivePlacement,
   ApprovalDecision,

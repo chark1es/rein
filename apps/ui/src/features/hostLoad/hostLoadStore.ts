@@ -49,13 +49,23 @@ export function setHostLoad(key: MachineKey, load: HostLoad | null): void {
 export function formatSize(bytes: number): string {
   const gib = bytes / 1024 ** 3;
   return gib >= 1
-    ? formatNumber(gib, { style: "unit", unit: "gigabyte", maximumFractionDigits: gib < 10 ? 1 : 0 })
-    : formatNumber(bytes / 1024 ** 2, { style: "unit", unit: "megabyte", maximumFractionDigits: 0 });
+    ? formatNumber(gib, {
+        style: "unit",
+        unit: "gigabyte",
+        maximumFractionDigits: gib < 10 ? 1 : 0,
+      })
+    : formatNumber(bytes / 1024 ** 2, {
+        style: "unit",
+        unit: "megabyte",
+        maximumFractionDigits: 0,
+      });
 }
 
 /** Whether `load` warns about anything. */
 export function loadWarns(load: HostLoad | undefined): boolean {
-  return load !== undefined && (load.memory !== "none" || load.disk !== "none" || load.cpu !== "none");
+  return (
+    load !== undefined && (load.memory !== "none" || load.disk !== "none" || load.cpu !== "none")
+  );
 }
 
 export function useHostLoads(): Loads {
@@ -73,11 +83,7 @@ export function useAnyHostLoad(): boolean {
  * memory or CPU is short: its row is marked. `rowId` is the merged list's id
  * and `front` the computer in front.
  */
-export function loadCulprit(
-  all: Loads,
-  rowId: string,
-  front: MachineKey | null,
-): LoadAgent | null {
+export function loadCulprit(all: Loads, rowId: string, front: MachineKey | null): LoadAgent | null {
   const { machine, threadId } = splitThreadId(rowId);
   const key = machine ?? front;
   if (key === null) return null;

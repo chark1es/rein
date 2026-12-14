@@ -18,6 +18,7 @@ import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
+import { RowLoadMark } from "@/features/hostLoad/RowLoadMark";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
@@ -35,7 +36,6 @@ import { threadMenuModel } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
-import { RowLoadMark } from "@/features/hostLoad/RowLoadMark";
 
 /** A row's part in a drag or a range action (`useThreadDrag`). */
 export type RowDrag = {

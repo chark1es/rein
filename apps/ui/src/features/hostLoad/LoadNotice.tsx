@@ -23,7 +23,14 @@ import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } 
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import {
+  Menu,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuTrigger,
+} from "@/components/ui/menu";
 import {
   Sheet,
   SheetBody,
@@ -33,7 +40,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import type { HostLoad, LoadAgent, LoadKind, LoadLevel } from "@/gen";
+import type { HostLoad, LoadAgent, LoadLevel } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useNow } from "@/hooks/use-now";
 import { toProtoError } from "@/lib/client/errors";
@@ -49,6 +56,7 @@ import {
   hideLoad,
   type LoadDismissal,
   type LoadHide,
+  type LoadKind,
   type LoadTarget,
   levelOf,
   loadTargets,
@@ -97,9 +105,7 @@ function useShown(): Shown | null {
   // A timed hide ends on its own: the clock moves once a minute.
   const now = useNow(60_000);
   const [dismissals, setDismissals] = useState<LoadDismissal[]>(() => readDismissals());
-  const named = useApp(
-    (state) => Object.keys(state.elsewhere).length + (state.focus ? 1 : 0) > 1,
-  );
+  const named = useApp((state) => Object.keys(state.elsewhere).length + (state.focus ? 1 : 0) > 1);
   const targets = useMemo(() => loadTargets(loads, dismissals, now), [loads, dismissals, now]);
   // Hides that can no longer hide anything are dropped, so storage stays small.
   useEffect(() => {
@@ -169,7 +175,9 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
   // A string, so a streaming thread elsewhere does not redraw the list.
   const titles = useApp((state) =>
     agents
-      .map((agent) => summaryOf(rowIdOf(target.machine, agent.thread_id, front), state)?.title ?? "")
+      .map(
+        (agent) => summaryOf(rowIdOf(target.machine, agent.thread_id, front), state)?.title ?? "",
+      )
       .join("\u0000"),
   ).split("\u0000");
   const [stopping, setStopping] = useState<string | null>(null);
@@ -189,7 +197,9 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
     <div className="q-load-block">
       {named ? (
         <div className="q-load-machine">
-          <span className="q-load-machine-name">{machineName(target.machine, machines[target.machine]?.name)}</span>
+          <span className="q-load-machine-name">
+            {machineName(target.machine, machines[target.machine]?.name)}
+          </span>
           <span className="q-load-machine-facts">
             {[
               ...target.kinds.map((kind) => titleOf(kind, levelOf(target.load, kind))),
@@ -203,12 +213,16 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
           <div className="q-load-caption">{t("load.heaviest")}</div>
           <ul className="q-load-agents">
             {agents.map((agent, index) => {
-              const title = titles[index] || t("load.agentOf", { harness: harnessLabel(agent.harness) });
+              const title =
+                titles[index] || t("load.agentOf", { harness: harnessLabel(agent.harness) });
               const rowId = rowIdOf(target.machine, agent.thread_id, front);
               const done = stopped.has(agent.thread_id);
               const amount =
                 byCpu && agent.cpu_cores !== undefined
-                  ? t("load.cores", { count: agent.cpu_cores, cores: formatNumber(agent.cpu_cores) })
+                  ? t("load.cores", {
+                      count: agent.cpu_cores,
+                      cores: formatNumber(agent.cpu_cores),
+                    })
                   : formatSize(agent.memory_bytes);
               return (
                 <li key={agent.thread_id} className="q-load-agent">
@@ -228,7 +242,11 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                     aria-label={t("load.stopLabel", { title })}
                     onClick={() => setConfirm({ agent, title })}
                   >
-                    {done ? t("load.stopped") : stopping === agent.thread_id ? t("load.stopping") : t("load.stop")}
+                    {done
+                      ? t("load.stopped")
+                      : stopping === agent.thread_id
+                        ? t("load.stopping")
+                        : t("load.stop")}
                   </button>
                 </li>
               );
@@ -269,7 +287,8 @@ function hasDetails(targets: readonly LoadTarget[], named: boolean): boolean {
   return targets.some(
     (target) =>
       (named && targets.length > 1) ||
-      ((target.kinds.includes("memory") || target.kinds.includes("cpu")) && target.load.agents.length > 0),
+      ((target.kinds.includes("memory") || target.kinds.includes("cpu")) &&
+        target.load.agents.length > 0),
   );
 }
 
@@ -320,7 +339,11 @@ function SidebarNoticeBody({ shown }: { shown: Shown }) {
             aria-label={open ? t("load.hideDetails") : t("load.showDetails")}
             onClick={() => setOpen((value) => !value)}
           >
-            <ChevronDownIcon className={cn("q-icon s14", open && "open")} strokeWidth={1.5} aria-hidden />
+            <ChevronDownIcon
+              className={cn("q-icon s14", open && "open")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
           </button>
         ) : null}
         <Menu>
@@ -383,7 +406,14 @@ function PhonePillBody({ shown }: { shown: Shown }) {
         <button
           type="button"
           className={cn("q-load-pill", shown.title.level === "severe" && "severe")}
-          style={offset ? { transform: `translateX(${offset}px)`, opacity: Math.max(0.3, 1 - Math.abs(offset) / 200) } : undefined}
+          style={
+            offset
+              ? {
+                  transform: `translateX(${offset}px)`,
+                  opacity: Math.max(0.3, 1 - Math.abs(offset) / 200),
+                }
+              : undefined
+          }
           aria-haspopup="dialog"
           aria-label={t("load.pillLabel", {
             title: titleOf(shown.title.kind, shown.title.level),

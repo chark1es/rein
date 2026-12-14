@@ -9,8 +9,11 @@
  * back has a new date and shows again. A worse level always shows again.
  */
 
-import type { HostLoad, LoadKind, LoadLevel } from "@/gen";
+import type { HostLoad, LoadLevel } from "@/gen";
 import type { MachineKey } from "@/lib/store/machines";
+
+/** What a warning is about (the daemon's `LoadKind`). */
+export type LoadKind = "memory" | "disk" | "cpu";
 
 export const LOAD_KINDS: readonly LoadKind[] = ["memory", "disk", "cpu"];
 
@@ -49,7 +52,13 @@ export function sinceOf(load: HostLoad, kind: LoadKind): string | null {
   return load.since?.[kind] ?? null;
 }
 
-function hides(dismissal: LoadDismissal, machine: MachineKey, load: HostLoad, kind: LoadKind, now: number): boolean {
+function hides(
+  dismissal: LoadDismissal,
+  machine: MachineKey,
+  load: HostLoad,
+  kind: LoadKind,
+  now: number,
+): boolean {
   if (dismissal.machine !== machine || dismissal.kind !== kind) return false;
   if (RANK[levelOf(load, kind)] > RANK[dismissal.level]) return false;
   return dismissal.until === null ? dismissal.since === sinceOf(load, kind) : now < dismissal.until;
@@ -88,7 +97,9 @@ function worstRank(target: LoadTarget): number {
 }
 
 /** The problem the notice is titled by: the worst level, memory before disk before CPU. */
-export function headline(targets: readonly LoadTarget[]): { kind: LoadKind; level: LoadLevel } | null {
+export function headline(
+  targets: readonly LoadTarget[],
+): { kind: LoadKind; level: LoadLevel } | null {
   let best: { kind: LoadKind; level: LoadLevel } | null = null;
   for (const target of targets) {
     for (const kind of target.kinds) {
@@ -178,7 +189,9 @@ function isDismissal(value: unknown): value is LoadDismissal {
 }
 
 /** This device's hides; empty when storage is unavailable or unreadable. */
-export function readDismissals(storage: Pick<Storage, "getItem"> | null = safeStorage()): LoadDismissal[] {
+export function readDismissals(
+  storage: Pick<Storage, "getItem"> | null = safeStorage(),
+): LoadDismissal[] {
   try {
     const parsed: unknown = JSON.parse(storage?.getItem(STORAGE_KEY) ?? "[]");
     return Array.isArray(parsed) ? parsed.filter(isDismissal) : [];
