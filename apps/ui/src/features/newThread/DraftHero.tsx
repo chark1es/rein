@@ -58,14 +58,7 @@ export function DraftHero({
   onStartWithoutProject?: (() => void) | undefined;
 }) {
   const { t } = useTranslation("dialogs");
-  const picker = (
-    <DraftProjectPicker
-      label={projectName}
-      target={target}
-      chat={mode === "chat"}
-      size={mode === "chat" ? "line" : "heading"}
-    />
-  );
+  const picker = <DraftProjectPicker label={projectName} target={target} chat={mode === "chat"} />;
   return (
     <div className="q-hero" data-testid="draft-hero">
       {mode === "project" ? (
@@ -171,21 +164,19 @@ export function DraftProjectPicker({
   label,
   target,
   chat,
-  size,
   phone = false,
 }: {
   label: string;
   target: DraftHeroTarget;
   /** The draft is a chat: the trigger reads "No project". */
   chat: boolean;
-  /** In the heading's type, or the 14 px line under it. */
-  size: "heading" | "line";
   phone?: boolean;
 }) {
   const { t } = useTranslation("dialogs");
   const [open, setOpen] = useState(false);
   const ariaLabel = t("newThread.changeProjectNamed", { name: label });
-  const className = cn("q-hero-picker", size === "line" && "q-hero-picker-line");
+  // In whatever type it sits in: the heading's, or the 14 px line under it.
+  const className = "q-hero-picker";
   if (phone) {
     return (
       <button
@@ -344,9 +335,7 @@ export function PhoneDraftHero({
 }) {
   const { t } = useTranslation("dialogs");
   const { before, after } = useBuildInParts();
-  const picker = (
-    <DraftProjectPicker label={projectName} target={null} chat={false} size="heading" phone />
-  );
+  const picker = <DraftProjectPicker label={projectName} target={null} chat={false} phone />;
   // The last word before the project moves down with it ("in ‹project›?").
   const at = before.trimEnd().lastIndexOf(" ");
   const firstLine = (at < 0 ? before : before.slice(0, at)).trim();
