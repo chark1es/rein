@@ -57,6 +57,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
+import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
@@ -332,7 +333,13 @@ thread_watch?: boolean,
  * it read that list from. An older daemon omits it, and the client
  * reads the list again, as it always did.
  */
-daemon_boot_id?: string, } | { "type": "host_update", 
+daemon_boot_id?: string, 
+/**
+ * This machine's load warnings (ADR-140); later changes come as
+ * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+ * that predates them omits it, and answers no `ForceStopAgent`.
+ */
+host_load?: HostLoad, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

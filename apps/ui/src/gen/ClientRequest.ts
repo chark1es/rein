@@ -302,6 +302,10 @@ enabled: boolean, } | { "type": "interrupt",
 /**
  * Thread whose turn should stop.
  */
+thread_id: ThreadId, } | { "type": "force_stop_agent", 
+/**
+ * Thread whose agent should stop.
+ */
 thread_id: ThreadId, } | { "type": "respond_approval", 
 /**
  * Thread raising the hand.
