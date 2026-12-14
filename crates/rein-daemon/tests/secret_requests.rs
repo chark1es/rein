@@ -29,20 +29,42 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-/// Every log line any daemon in this test binary writes, at `--log-level trace`.
+/// Every log line any daemon in this test binary writes, at `--log-level
+/// trace` with module directives that ask the WebSocket crates for their
+/// frame dumps too.
 fn logs() -> &'static Arc<Mutex<Vec<u8>>> {
     static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     LOGS.get_or_init(|| {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buffer);
-        // The daemon's own filter at its most verbose.
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(rein_daemon::log_filter("trace"))
-            .with_ansi(false)
-            .with_writer(move || Capture(Arc::clone(&writer)))
+        // The daemon's own filters at their most verbose: a more specific
+        // directive must not lift the frame ceiling (GPT P0).
+        let _ = tracing_subscriber::registry()
+            .with(rein_daemon::frame_ceiling())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || Capture(Arc::clone(&writer)))
+                    .with_filter(rein_daemon::log_filter(
+                        "trace,tungstenite=trace,tungstenite::protocol=trace,\
+                         tokio_tungstenite=trace,tokio_tungstenite::compat=trace",
+                    )),
+            )
             .try_init();
         buffer
     })
+}
+
+/// Whether the log capture holds `needle`, with the offending lines.
+fn logged(needle: &str) -> Vec<String> {
+    let logs = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    logs.lines()
+        .filter(|line| line.contains(needle))
+        .map(|line| line.replace(needle, "<SECRET>").chars().take(400).collect())
+        .collect()
 }
 
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -376,6 +398,17 @@ async fn a_saved_card_hands_the_agent_a_file_and_the_value_goes_nowhere_else() {
     assert_eq!(card.label, "Deploy token");
     assert_eq!(card.fields.len(), 1);
     assert_eq!(card.url.as_deref(), Some("https://example.com/tokens"));
+    // The thread waits on the person like a question: "Needs input" on every
+    // device, and a restart's continuation sees the wait (both seats).
+    let summary = daemon
+        .manager
+        .thread_summary(&thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(
+        summary.agent_state,
+        rein_protocol::AgentState::AwaitingApproval
+    );
 
     // Built at runtime; never a credential-shaped literal.
     let secret = ["dpl", &"X4k".repeat(10), "end"].concat();
@@ -392,6 +425,15 @@ async fn a_saved_card_hands_the_agent_a_file_and_the_value_goes_nowhere_else() {
     assert_eq!(
         resolution(&mut events, &card.request_id).await,
         SecretRequestStatus::Saved
+    );
+    let summary = daemon
+        .manager
+        .thread_summary(&thread_id)
+        .await
+        .expect("summary");
+    assert_ne!(
+        summary.agent_state,
+        rein_protocol::AgentState::AwaitingApproval
     );
 
     let result = call.await.expect("tool call");
@@ -433,18 +475,11 @@ async fn a_saved_card_hands_the_agent_a_file_and_the_value_goes_nowhere_else() {
     );
     let leaked = contains_anywhere(daemon.dir.path(), secret.as_bytes(), &files_dir);
     assert!(leaked.is_empty(), "the value was written to {leaked:?}");
-    let logs = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
-    assert!(!logs.is_empty(), "the log capture saw nothing");
-    let lines: Vec<String> = logs
-        .lines()
-        .filter(|line| line.contains(&secret))
-        .map(|line| {
-            line.replace(&secret, "<SECRET>")
-                .chars()
-                .take(400)
-                .collect()
-        })
-        .collect();
+    assert!(
+        !logs().lock().unwrap().is_empty(),
+        "the log capture saw nothing"
+    );
+    let lines = logged(&secret);
     assert!(lines.is_empty(), "the value reached log lines: {lines:#?}");
 
     // The agent prints the value (the fake harness repeats each message, so
@@ -589,5 +624,340 @@ async fn declined_timed_out_and_ended_cards_tell_the_agent_what_happened() {
     .await
     .expect("call");
     assert!(refused.is_null(), "a bad url opened a card: {refused}");
+    let _ = daemon.stop().await;
+}
+
+/// Both seats: a value the agent streams back across several pieces is never
+/// published in part: not live, not in the journal, not in a replay, and not
+/// in what a guest or the app's offline copy would receive.
+#[tokio::test]
+async fn a_value_streamed_in_pieces_never_leaves_the_daemon() {
+    let (fake, gate) = FakeHarness::new().with_completion_gate();
+    let (fake, injector) = fake.with_event_injector();
+    let daemon = boot(fake).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (thread_id, token) = running_thread(&daemon, workspace.path()).await;
+    let mut events = daemon.manager.subscribe();
+    let call = ask(
+        &daemon,
+        &token,
+        json!({"label": "API key", "reason": "The client needs it."}),
+    );
+    let card = next_card(&mut events).await;
+    let secret = ["stm", &"P6j".repeat(10), "fin"].concat();
+    let mut client = Client::connect(&daemon).await;
+    client
+        .request(ClientRequest::AnswerSecretRequest {
+            thread_id: thread_id.clone(),
+            request_id: card.request_id.clone(),
+            answer: save(&[("value", &secret)]),
+        })
+        .await
+        .expect("answered");
+    assert_eq!(call.await.expect("call")["status"], "saved");
+
+    // The agent echoes it in three pieces, each in its own gather window.
+    let pieces = [
+        format!("the key is {}", &secret[..12]),
+        secret[12..24].to_owned(),
+        format!("{} and done", &secret[24..]),
+    ];
+    let mut live = daemon.manager.subscribe();
+    for piece in &pieces {
+        injector.emit(rein_harness::HarnessEvent::TextDelta {
+            text: piece.clone(),
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    gate.release();
+    let streamed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut deltas = Vec::new();
+        loop {
+            if let Ok(wire) = live.recv().await
+                && wire.thread_id == thread_id
+            {
+                match wire.event {
+                    Event::MessageDelta { text, .. } => deltas.push(text),
+                    Event::TurnCompleted { .. } => return deltas,
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("the turn finished");
+    assert!(streamed.len() >= 2, "the echo was not split: {streamed:?}");
+    let fragments = [&secret[..12], &secret[12..24], &secret[24..]];
+    let joined = streamed.concat();
+    assert!(
+        joined.contains("the key is [redacted] and done"),
+        "{joined}"
+    );
+    for fragment in fragments {
+        assert!(
+            !joined.contains(fragment),
+            "a piece of the value was published: {joined}"
+        );
+    }
+
+    // A replay from the start of the journal holds no piece of it either.
+    let mut replay = Client::connect(&daemon).await;
+    // Sent by hand: the replay can stream before the response, and every
+    // frame is kept.
+    replay
+        .ws
+        .send(Message::Text(
+            serde_json::to_string(&ClientFrame {
+                id: 99,
+                body: ClientRequest::Subscribe {
+                    topics: vec![rein_protocol::Topic::All],
+                    since_seq: Some(0),
+                    accepts_snapshot: false,
+                    thread_ids: None,
+                },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .expect("subscribe");
+    let mut replayed = String::new();
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(800), replay.ws.next()).await
+    {
+        replayed.push_str(&text);
+    }
+    assert!(replayed.contains("[redacted]"), "the replay held no echo");
+    for fragment in fragments {
+        assert!(
+            !replayed.contains(fragment),
+            "the replay held a piece of the value"
+        );
+    }
+
+    let files_dir = daemon.dir.path().join("secret-files");
+    let dir = daemon.stop().await;
+    for fragment in fragments {
+        let leaked = contains_anywhere(dir.path(), fragment.as_bytes(), &files_dir);
+        assert!(
+            leaked.is_empty(),
+            "a piece of the value was written to {leaked:?}"
+        );
+        let lines = logged(fragment);
+        assert!(
+            lines.is_empty(),
+            "a piece of the value was logged: {lines:#?}"
+        );
+    }
+}
+
+/// GPT P1: a retry key belongs to the turn that used it. An overlapping call
+/// with the same key waits for the first card instead of opening a second;
+/// a later turn (a new harness session included) asks the person again.
+#[tokio::test]
+async fn retry_keys_share_one_card_per_turn_and_never_cross_turns() {
+    let (fake, gate) = FakeHarness::new().with_later_completion_gate();
+    let daemon = boot(fake).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let thread = daemon
+        .manager
+        .create_thread(new_thread(&daemon.host, workspace.path()))
+        .await
+        .expect("create thread");
+    let thread_id = thread.thread_id;
+    let token = {
+        let started = Instant::now();
+        loop {
+            if let Some(token) = daemon
+                .mcp
+                .get()
+                .first()
+                .and_then(|injection| injection.token.clone())
+            {
+                break token;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "no MCP token");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // The first turn finishes on its own; the second stays open.
+    let started = Instant::now();
+    while daemon.manager.turn_in_flight(&thread_id).await {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the first turn never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut events = daemon.manager.subscribe();
+    daemon
+        .manager
+        .send_message(&thread_id, "second".into(), Vec::new())
+        .await
+        .expect("send");
+    while !daemon.manager.turn_in_flight(&thread_id).await {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no second turn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let arguments = json!({"label": "Token", "reason": "Needed.", "client_request_id": "k-1"});
+    let first = ask(&daemon, &token, arguments.clone());
+    let card = next_card(&mut events).await;
+    let second = ask(&daemon, &token, arguments.clone());
+    // No second card opens while the first waits.
+    let extra = tokio::time::timeout(Duration::from_millis(500), next_card(&mut events)).await;
+    assert!(extra.is_err(), "an overlapping call opened a second card");
+    let secret = ["rty", &"N3b".repeat(8)].concat();
+    let mut client = Client::connect(&daemon).await;
+    client
+        .request(ClientRequest::AnswerSecretRequest {
+            thread_id: thread_id.clone(),
+            request_id: card.request_id.clone(),
+            answer: save(&[("value", &secret)]),
+        })
+        .await
+        .expect("answered");
+    let first = first.await.expect("first");
+    let second = second.await.expect("second");
+    assert_eq!(first["status"], "saved", "{first}");
+    assert_eq!(first, second, "the joined call got another answer");
+
+    // Once that turn has ended, the same key never hands the file out
+    // again: a later turn (or another harness in this thread) must ask the
+    // person, and with no turn running there is nobody to ask.
+    gate.release();
+    let started = Instant::now();
+    while daemon.manager.turn_in_flight(&thread_id).await {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the turn never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = ask(&daemon, &token, arguments).await.expect("later");
+    assert_eq!(
+        later["status"], "cancelled",
+        "a later call reused the file: {later}"
+    );
+    let _ = daemon.stop().await;
+}
+
+/// Both seats: a subagent's card shows on its parent too, which waits on the
+/// person ("Needs input") like it does for a child's approval. An answer
+/// from the parent reaches the child that asked, and both cards settle.
+#[tokio::test]
+async fn a_subagent_card_shows_on_its_parent_and_the_answer_reaches_the_child() {
+    let (fake, gate) = FakeHarness::new().with_completion_gate();
+    let daemon = boot(fake).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (parent_id, _parent_token) = running_thread(&daemon, workspace.path()).await;
+    let mut child = new_thread(&daemon.host, workspace.path());
+    child.parent_thread_id = Some(parent_id.clone());
+    child.prompt = "child task".into();
+    let child = daemon
+        .manager
+        .create_thread(child)
+        .await
+        .expect("create child");
+    let child_id = child.thread_id;
+    let started = Instant::now();
+    let child_token = loop {
+        if let Some(token) = daemon
+            .mcp
+            .get()
+            .get(1)
+            .and_then(|injection| injection.token.clone())
+        {
+            break token;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no child token"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    while !daemon.manager.turn_in_flight(&child_id).await {
+        assert!(started.elapsed() < Duration::from_secs(10), "no child turn");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut events = daemon.manager.subscribe();
+    let call = ask(
+        &daemon,
+        &child_token,
+        json!({"label": "Registry token", "reason": "To publish the package."}),
+    );
+    // The card opens on the child and on the parent.
+    let mut shown_on = Vec::new();
+    let card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(wire) = events.recv().await
+                && let Event::SecretRequested { request, .. } = wire.event
+            {
+                shown_on.push(wire.thread_id.clone());
+                if shown_on.len() == 2 {
+                    return request;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the card did not open on both threads");
+    assert!(
+        shown_on.contains(&child_id) && shown_on.contains(&parent_id),
+        "{shown_on:?}"
+    );
+    let parent = daemon
+        .manager
+        .thread_summary(&parent_id)
+        .await
+        .expect("parent");
+    assert_eq!(
+        parent.agent_state,
+        rein_protocol::AgentState::AwaitingApproval
+    );
+
+    // Answered from the parent's copy, the value goes to the child's agent.
+    let secret = ["sub", &"G4h".repeat(8)].concat();
+    let mut client = Client::connect(&daemon).await;
+    client
+        .request(ClientRequest::AnswerSecretRequest {
+            thread_id: parent_id.clone(),
+            request_id: card.request_id.clone(),
+            answer: save(&[("value", &secret)]),
+        })
+        .await
+        .expect("answered from the parent");
+    let result = call.await.expect("call");
+    assert_eq!(result["status"], "saved", "{result}");
+    let mut settled = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while settled.len() < 2 {
+            if let Ok(wire) = events.recv().await
+                && let Event::SecretRequestResolved {
+                    request_id, status, ..
+                } = wire.event
+                && request_id == card.request_id
+            {
+                assert_eq!(status, SecretRequestStatus::Saved);
+                settled.push(wire.thread_id.clone());
+            }
+        }
+    })
+    .await
+    .expect("both cards settle");
+    let parent = daemon
+        .manager
+        .thread_summary(&parent_id)
+        .await
+        .expect("parent");
+    assert_ne!(
+        parent.agent_state,
+        rein_protocol::AgentState::AwaitingApproval
+    );
+    gate.release();
     let _ = daemon.stop().await;
 }

@@ -110,33 +110,52 @@ pub fn version() -> &'static str {
 /// Crates whose own TRACE and DEBUG output prints whole WebSocket frames.
 ///
 /// A frame can carry anything a client sends, such as the values a person
-/// types into a secret card (ADR-151), so these stay at `info` whatever level
-/// the daemon runs at.
+/// types into a secret card (ADR-151), so these never log below `info`
+/// whatever level or directives the daemon runs with.
 const FRAME_LOGGERS: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
 
-/// The daemon's log filter for `log_level`.
-pub fn log_filter(log_level: &str) -> tracing_subscriber::EnvFilter {
-    let mut filter =
-        tracing_subscriber::EnvFilter::try_new(rein_protocol::legacy::log_directive(log_level))
-            .or_else(|_| {
-                let from_env = std::env::var("RUST_LOG").unwrap_or_default();
-                tracing_subscriber::EnvFilter::try_new(rein_protocol::legacy::log_directive(
-                    &from_env,
-                ))
-            })
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("rein_daemon=info"));
-    for target in FRAME_LOGGERS {
-        if let Ok(directive) = format!("{target}=info").parse() {
-            filter = filter.add_directive(directive);
-        }
-    }
-    filter
+/// Whether `target` is one of [`FRAME_LOGGERS`] or a module inside one.
+fn is_frame_logger(target: &str) -> bool {
+    FRAME_LOGGERS.iter().any(|logger| {
+        target
+            .strip_prefix(logger)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
 }
 
-/// Initializes `tracing` with the configured filter.
+fn under_frame_ceiling(metadata: &tracing::Metadata<'_>) -> bool {
+    *metadata.level() <= tracing::Level::INFO || !is_frame_logger(metadata.target())
+}
+
+/// A filter that caps the frame loggers at `info` (ADR-151).
+///
+/// It is separate from the level filter, so no directive (`trace`,
+/// `tungstenite=trace`, `tungstenite::protocol=trace`, `RUST_LOG`) can lift
+/// it.
+pub fn frame_ceiling() -> tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
+    tracing_subscriber::filter::FilterFn::new(
+        under_frame_ceiling as fn(&tracing::Metadata<'_>) -> bool,
+    )
+}
+
+/// The daemon's level filter for `log_level`.
+pub fn log_filter(log_level: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_new(rein_protocol::legacy::log_directive(log_level))
+        .or_else(|_| {
+            let from_env = std::env::var("RUST_LOG").unwrap_or_default();
+            tracing_subscriber::EnvFilter::try_new(rein_protocol::legacy::log_directive(&from_env))
+        })
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("rein_daemon=info"))
+}
+
+/// Initializes `tracing` with the configured filter and the frame ceiling.
 pub fn init_tracing(log_level: &str) {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(log_filter(log_level))
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let _ = tracing_subscriber::registry()
+        .with(frame_ceiling())
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter(log_level)))
         .try_init();
 }
 

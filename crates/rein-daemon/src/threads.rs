@@ -5404,32 +5404,65 @@ impl ThreadRecord {
     }
 }
 
+/// What opening a secret card did (ADR-151).
+pub enum OpenedSecret {
+    /// No turn is running, so nothing was opened.
+    NoTurn,
+    /// A call with the same retry key in this turn already got this.
+    Recalled(crate::secret_requests::Remembered),
+    /// A call with the same retry key in this turn is still waiting.
+    Joined(tokio::sync::watch::Receiver<Option<crate::secret_requests::Shared>>),
+    /// The card is open and waiting.
+    Opened {
+        /// The turn it is bound to.
+        turn_id: TurnId,
+        /// The parent that shows it too, for a subagent's card.
+        mirror: Option<ThreadId>,
+        /// The retry key this call holds, if it gave one.
+        ticket: Option<crate::secret_requests::KeyTicket>,
+        /// Where the answer arrives.
+        answer: tokio::sync::oneshot::Receiver<crate::secret_requests::Answered>,
+    },
+}
+
 /// The ACP agent snapshot with its `op://` environment values read
-/// (ADR-151). Any other snapshot, or one without references, is unchanged.
+/// (ADR-151), and the guard that keeps them scrubbed from what the agent
+/// prints while it runs. Any other snapshot, or one without references, is
+/// unchanged.
 async fn resolve_agent_references(
     snapshot: Option<rein_harness::InstanceSnapshot>,
-) -> Result<Option<rein_harness::InstanceSnapshot>, rein_mcp::references::ReferenceError> {
+) -> Result<
+    (
+        Option<rein_harness::InstanceSnapshot>,
+        Option<rein_mcp::references::LiveGuard>,
+    ),
+    rein_mcp::references::ReferenceError,
+> {
     let Some(snapshot) = snapshot else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some(agent) = snapshot.payload::<rein_protocol::AcpAgentSpec>() else {
-        return Ok(Some(snapshot));
+        return Ok((Some(snapshot), None));
     };
     if !agent
         .env
         .values()
         .any(|value| rein_mcp::references::is_reference(value))
     {
-        return Ok(Some(snapshot));
+        return Ok((Some(snapshot), None));
     }
     let mut agent = agent.clone();
-    agent.env = rein_mcp::references::OnePassword::shared()
+    let resolved = rein_mcp::references::OnePassword::shared()
         .resolve_map(&agent.env)
         .await?;
-    Ok(Some(rein_harness::InstanceSnapshot::new(
-        snapshot.fingerprint().to_owned(),
-        agent,
-    )))
+    agent.env = resolved.values;
+    Ok((
+        Some(rein_harness::InstanceSnapshot::new(
+            snapshot.fingerprint().to_owned(),
+            agent,
+        )),
+        resolved.guard,
+    ))
 }
 
 /// When one journaled record was shown, for the copied transcript's own times.
@@ -5848,44 +5881,122 @@ impl ThreadManager {
         let _ = self.inner.grant_authority.set(authority);
     }
 
-    /// Journals a secret card an agent opened (ADR-151), on the turn that is
-    /// running. The card holds what the agent wrote, never a value.
-    pub async fn record_secret_request(
+    /// Opens a secret card an agent asked for (ADR-151), bound to the turn
+    /// that is running, all under the thread's lock: the turn is checked, the
+    /// retry key reserved, the card registered and journaled together.
+    ///
+    /// The card holds what the agent wrote, never a value. The thread waits
+    /// on the person like a question ("Needs input"), and a subagent's card
+    /// shows on its parent too, where an answer still reaches the child.
+    pub async fn open_secret_request(
         &self,
         thread_id: &ThreadId,
+        service: &crate::secret_requests::SecretRequests,
+        retry_key: Option<&str>,
         request: rein_protocol::SecretRequest,
-    ) -> Result<(), ManagerError> {
+    ) -> Result<OpenedSecret, ManagerError> {
+        use crate::secret_requests::Reserved;
         let handle = self.inner.handle(thread_id).await?;
+        let (turn_id, mirror, ticket, answer) = {
+            let mut record = handle.lock().await;
+            let Some(turn_id) = record.active.as_ref().map(|active| active.turn_id.clone()) else {
+                return Ok(OpenedSecret::NoTurn);
+            };
+            let ticket = match retry_key {
+                Some(key) => match service.reserve(thread_id, &turn_id, key) {
+                    Reserved::Fresh(ticket) => Some(ticket),
+                    Reserved::Recalled(outcome) => return Ok(OpenedSecret::Recalled(outcome)),
+                    Reserved::Joined(done) => return Ok(OpenedSecret::Joined(done)),
+                },
+                None => None,
+            };
+            let mirror = record.meta.parent_thread_id.clone();
+            let scope = mirror.clone().unwrap_or_else(|| thread_id.clone());
+            let answer = service.register(
+                thread_id,
+                mirror.clone(),
+                scope,
+                &request.request_id,
+                &request.fields,
+            );
+            let wire = vec![Event::SecretRequested {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                request: request.clone(),
+            }];
+            let domain = vec![ThreadEvent::QuestionAsked { at: self.now() }];
+            if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+                service.withdraw(&request.request_id);
+                return Err(error);
+            }
+            (turn_id, mirror, ticket, answer)
+        };
+        if let Some(parent) = &mirror {
+            self.mirror_secret_request(parent, request).await;
+        }
+        Ok(OpenedSecret::Opened {
+            turn_id,
+            mirror,
+            ticket,
+            answer,
+        })
+    }
+
+    /// Shows a subagent's card on its parent, which waits on the person too.
+    async fn mirror_secret_request(
+        &self,
+        parent: &ThreadId,
+        request: rein_protocol::SecretRequest,
+    ) {
+        let Ok(handle) = self.inner.handle(parent).await else {
+            return;
+        };
         let mut record = handle.lock().await;
         let wire = vec![Event::SecretRequested {
-            thread_id: thread_id.clone(),
+            thread_id: parent.clone(),
             turn_id: record.turn_id_for_event(),
             request,
         }];
-        self.inner
-            .emit(&mut record, Vec::new(), wire)
-            .await
-            .map(drop)
+        let domain = vec![ThreadEvent::QuestionAsked { at: self.now() }];
+        if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+            tracing::warn!(%error, "could not show a subagent's secret card on its parent");
+        }
     }
 
-    /// Journals how a secret card ended (ADR-151).
+    /// Journals how a secret card ended (ADR-151), on the asking thread and
+    /// on the parent that showed it, and lets both stop waiting on the
+    /// person.
     pub async fn record_secret_resolution(
         &self,
         thread_id: &ThreadId,
+        mirror: Option<&ThreadId>,
         request_id: &str,
         status: rein_protocol::SecretRequestStatus,
     ) -> Result<(), ManagerError> {
-        let handle = self.inner.handle(thread_id).await?;
-        let mut record = handle.lock().await;
-        let wire = vec![Event::SecretRequestResolved {
-            thread_id: thread_id.clone(),
-            request_id: request_id.to_owned(),
-            status,
-        }];
-        self.inner
-            .emit(&mut record, Vec::new(), wire)
-            .await
-            .map(drop)
+        let mut result = Ok(());
+        for (index, thread) in std::iter::once(thread_id).chain(mirror).enumerate() {
+            let Ok(handle) = self.inner.handle(thread).await else {
+                continue;
+            };
+            let mut record = handle.lock().await;
+            let domain = if record.state.pending_question {
+                vec![ThreadEvent::QuestionAnswered { at: self.now() }]
+            } else {
+                Vec::new()
+            };
+            let wire = vec![Event::SecretRequestResolved {
+                thread_id: thread.clone(),
+                request_id: request_id.to_owned(),
+                status,
+            }];
+            let emitted = self.inner.emit(&mut record, domain, wire).await.map(drop);
+            if index == 0 {
+                result = emitted;
+            } else if let Err(error) = emitted {
+                tracing::warn!(%error, "could not settle a subagent's card on its parent");
+            }
+        }
+        result
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -13998,9 +14109,16 @@ impl Inner {
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
     {
         // A value an agent got from a secret card never reaches the journal
-        // or a client through the transcript (ADR-151).
+        // or a client through the transcript of its thread family, and a
+        // 1Password value a running process holds never does anywhere
+        // (ADR-151).
         if let Some(redactor) = self.redactor.get() {
-            redactor.redact_transcript(&mut wire);
+            let scope = record
+                .meta
+                .parent_thread_id
+                .clone()
+                .unwrap_or_else(|| record.meta.thread_id.clone());
+            redactor.redact_transcript(&scope, &mut wire);
         }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
@@ -15866,8 +15984,8 @@ impl Inner {
         // `op://` values in an ACP agent's environment are read now, for this
         // one start, after the command was fingerprinted: the stored
         // fingerprint names the reference, never the value (ADR-151).
-        let snapshot = match resolve_agent_references(snapshot).await {
-            Ok(snapshot) => snapshot,
+        let (snapshot, mut held_values) = match resolve_agent_references(snapshot).await {
+            Ok(resolved) => resolved,
             Err(error) => {
                 self.fail_session(
                     handle,
@@ -16194,7 +16312,11 @@ impl Inner {
             let pump_handle = handle.clone();
             let pump_session = Arc::clone(&session);
             let fork_confirmation = fork_confirmation.take();
+            // The agent's 1Password values stay held, and scrubbed from its
+            // transcript, for as long as its session's events flow.
+            let held_values = held_values.take();
             record.pump = Some(tokio::spawn(async move {
+                let _held_values = held_values;
                 inner
                     .run_pump(
                         pump_handle,

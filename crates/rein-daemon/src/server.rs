@@ -903,7 +903,11 @@ async fn ws_handler(
         Some(protocol) => ws.protocols([protocol]),
         None => ws,
     };
-    upgrade.on_upgrade(move |socket| handle_socket(socket, state, SessionOrigin::local()))
+    // The token was checked above, on a loopback peer: the same trust
+    // boundary as an encrypted session (ADR-151).
+    upgrade.on_upgrade(move |socket| {
+        handle_socket(socket, state, SessionOrigin::local_authenticated())
+    })
 }
 
 /// Upgrades to the Noise-encrypted multipath transport.
@@ -1912,6 +1916,21 @@ impl Connection {
                 let deferred = handlers::worktrees::Deferred::arrive(&state, body);
                 tokio::spawn(async move {
                     let frame = match handlers::worktrees::handle_deferred(&state, deferred).await {
+                        Ok(body) => response_frame(id, body, frame_limit),
+                        Err(error) => error_frame(id, error),
+                    };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
+            // A 1Password status probe or reference check can wait on an
+            // approval prompt; it answers from its own task (ADR-151).
+            Some(_) if handlers::secrets::defers_reply(&body) => {
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame = match handlers::secrets::handle_deferred(&state, body).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
@@ -4305,6 +4324,88 @@ mod tests {
             setup_client: crate::harness_setup::SetupClient::new(),
         };
         (connection, rx)
+    }
+
+    /// ADR-151 (GPT P0): a secret answer is taken only over a Noise session
+    /// or this computer's loopback socket after its token was checked. Any
+    /// other unencrypted path is refused and the card keeps waiting.
+    #[tokio::test]
+    async fn a_secret_answer_needs_a_private_channel() {
+        let (_data, state, thread) = replay_fixture().await;
+        let field = rein_protocol::SecretRequestField {
+            name: "value".into(),
+            label: "Token".into(),
+            placeholder: None,
+            secret: true,
+        };
+        let value = ["prv", &"W8q".repeat(6)].concat();
+        let frame = |request_id: &str| {
+            serde_json::to_string(&ClientFrame {
+                id: 1,
+                body: ClientRequest::AnswerSecretRequest {
+                    thread_id: thread.clone(),
+                    request_id: request_id.into(),
+                    answer: rein_protocol::SecretAnswer::Save {
+                        values: rein_protocol::SecretValues(
+                            [("value".to_owned(), value.clone())].into(),
+                        ),
+                    },
+                },
+            })
+            .expect("frame")
+        };
+        let reply = |text: Option<String>| -> ServerFrame {
+            serde_json::from_str(&text.expect("a reply")).expect("server frame")
+        };
+        let origins = [
+            ("plain loopback", SessionOrigin::local(), false),
+            (
+                "desktop loopback",
+                SessionOrigin::local_authenticated(),
+                true,
+            ),
+            ("direct Noise", SessionOrigin::secure([3; 32]), true),
+            (
+                "relayed Noise",
+                SessionOrigin::relay(None, Some([4; 32])),
+                true,
+            ),
+        ];
+        for (index, (name, origin, accepted)) in origins.into_iter().enumerate() {
+            let request_id = format!("sr_{index}");
+            let mut waiting = state.secret_requests.register(
+                &thread,
+                None,
+                thread.clone(),
+                &request_id,
+                std::slice::from_ref(&field),
+            );
+            let (mut connection, _rx) = replay_connection(&state, 8);
+            connection.origin = origin;
+            let ServerFrame::Response { result, .. } =
+                reply(connection.handle_frame(&frame(&request_id)).await)
+            else {
+                panic!("{name}: not a response");
+            };
+            if accepted {
+                assert_eq!(result, Ok(ResponseBody::Ack), "{name}");
+                assert!(
+                    matches!(
+                        waiting.try_recv(),
+                        Ok(crate::secret_requests::Answered::Saved(_))
+                    ),
+                    "{name}"
+                );
+            } else {
+                let error = result.expect_err(name);
+                assert_eq!(error.code, ProtoErrorCode::Unauthorized, "{name}");
+                assert!(waiting.try_recv().is_err(), "{name}: the agent was woken");
+                assert!(
+                    state.secret_requests.is_waiting(&thread, &request_id),
+                    "{name}: the card stopped waiting"
+                );
+            }
+        }
     }
 
     #[tokio::test]

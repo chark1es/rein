@@ -256,8 +256,18 @@ impl AcpAgentService {
             {
                 Ok(env) => {
                     let mut resolved = spec.clone();
-                    resolved.env = env;
-                    probe_acp_agent(&resolved).await
+                    resolved.env = env.values;
+                    // The values stay held while the probe runs, and what it
+                    // reports (an error may quote the agent's stderr) is
+                    // scrubbed of them before it is kept or shown.
+                    let mut probe = probe_acp_agent(&resolved).await;
+                    if let Some(error) = probe.error.as_mut() {
+                        *error = rein_mcp::references::live_values()
+                            .redact(error)
+                            .into_owned();
+                    }
+                    drop(env.guard);
+                    probe
                 }
                 Err(error) => AcpAgentProbe {
                     id: spec.id.clone(),

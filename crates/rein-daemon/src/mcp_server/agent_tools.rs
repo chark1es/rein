@@ -31,7 +31,7 @@ use super::settings::AgentToolSettingsStore;
 use crate::forge::{ForgeService, ForgeServiceError};
 use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant};
 use crate::schedules::ScheduleService;
-use crate::secret_requests::{Answered, Remembered, SecretRequests};
+use crate::secret_requests::{Answered, Remembered, SecretRequests, Shared};
 use crate::threads::ThreadManager;
 
 /// Tools every harness session can use against its own thread.
@@ -1318,6 +1318,7 @@ struct SecretCardGuard {
     service: Arc<SecretRequests>,
     manager: Arc<ThreadManager>,
     thread_id: ThreadId,
+    mirror: Option<ThreadId>,
     request_id: String,
     armed: bool,
 }
@@ -1332,11 +1333,13 @@ impl Drop for SecretCardGuard {
         };
         let manager = Arc::clone(&self.manager);
         let thread_id = self.thread_id.clone();
+        let mirror = self.mirror.take();
         let request_id = std::mem::take(&mut self.request_id);
         runtime.spawn(async move {
             let _ = manager
                 .record_secret_resolution(
                     &thread_id,
+                    mirror.as_ref(),
                     &request_id,
                     rein_protocol::SecretRequestStatus::Cancelled,
                 )
@@ -1392,12 +1395,19 @@ fn secret_unsaved(status: rein_protocol::SecretRequestStatus) -> CallToolResult 
 impl AgentToolsProvider {
     /// `request_secret`: opens a card, waits for the person, and answers
     /// with file paths, never a value (ADR-151).
+    ///
+    /// The card is bound to the turn that is running. A retry key is held
+    /// by the first call until it ends: a second call with it in the same
+    /// turn waits for that card instead of opening another, and an answer is
+    /// reused only within its own turn, so a later turn or another harness
+    /// in the thread always asks the person again.
     async fn request_secret(
         &self,
         thread_id: ThreadId,
         arguments: &Value,
         context: &ToolCallContext,
     ) -> Result<CallToolResult, ToolError> {
+        use crate::threads::OpenedSecret;
         use rein_protocol::SecretRequestStatus as Status;
         let Some(service) = self.secret_requests.as_ref().map(Arc::clone) else {
             return Err(ToolError::tool(
@@ -1405,20 +1415,9 @@ impl AgentToolsProvider {
             ));
         };
         let input = SecretCardInput::parse(arguments)?;
-        if let Some(key) = &input.client_request_id
-            && let Some(outcome) = service.recall(&thread_id, key)
-        {
-            return Ok(match outcome {
-                Remembered::Saved(files) => secret_saved(&files, input.single),
-                Remembered::Declined => secret_unsaved(Status::Declined),
-            });
-        }
         // Subscribed before the card exists, so a turn that ends while it
         // opens is not missed.
         let mut events = self.manager.subscribe();
-        if !self.manager.turn_in_flight(&thread_id).await {
-            return Ok(secret_unsaved(Status::Cancelled));
-        }
         let created_at = Utc::now();
         let request = rein_protocol::SecretRequest {
             request_id: format!("sr_{:032x}", rand::random::<u128>()),
@@ -1432,25 +1431,42 @@ impl AgentToolsProvider {
                 + Duration::milliseconds(i64::try_from(input.timeout.as_millis()).unwrap_or(0)),
         };
         let request_id = request.request_id.clone();
-        let mut answer = service.register(&thread_id, &request_id, &request.fields);
+        let opened = self
+            .manager
+            .open_secret_request(
+                &thread_id,
+                &service,
+                input.client_request_id.as_deref(),
+                request,
+            )
+            .await
+            .map_err(|error| ToolError::tool(format!("could not open the secret card: {error}")))?;
+        let (turn_id, mirror, ticket, mut answer) = match opened {
+            OpenedSecret::NoTurn => return Ok(secret_unsaved(Status::Cancelled)),
+            OpenedSecret::Recalled(Remembered::Saved(files)) => {
+                return Ok(secret_saved(&files, input.single));
+            }
+            OpenedSecret::Recalled(Remembered::Declined) => {
+                return Ok(secret_unsaved(Status::Declined));
+            }
+            OpenedSecret::Joined(done) => {
+                return Ok(self.join_secret_card(done, &input, context).await);
+            }
+            OpenedSecret::Opened {
+                turn_id,
+                mirror,
+                ticket,
+                answer,
+            } => (turn_id, mirror, ticket, answer),
+        };
         let mut guard = SecretCardGuard {
             service: Arc::clone(&service),
             manager: Arc::clone(&self.manager),
             thread_id: thread_id.clone(),
+            mirror: mirror.clone(),
             request_id: request_id.clone(),
             armed: true,
         };
-        if let Err(error) = self
-            .manager
-            .record_secret_request(&thread_id, request)
-            .await
-        {
-            guard.armed = false;
-            service.withdraw(&request_id);
-            return Err(ToolError::tool(format!(
-                "could not open the secret card: {error}"
-            )));
-        }
         let deadline = tokio::time::sleep(input.timeout);
         tokio::pin!(deadline);
         let ended: Result<Answered, Status> = loop {
@@ -1461,7 +1477,11 @@ impl AgentToolsProvider {
                 event = events.recv() => match event {
                     Ok(wire) => {
                         if wire.thread_id == thread_id
-                            && matches!(wire.event, rein_protocol::Event::TurnCompleted { .. })
+                            && matches!(
+                                &wire.event,
+                                rein_protocol::Event::TurnCompleted { turn_id: ended, .. }
+                                    if ended == &turn_id
+                            )
                         {
                             break Err(Status::Cancelled);
                         }
@@ -1487,26 +1507,60 @@ impl AgentToolsProvider {
         guard.armed = false;
         match ended {
             Ok(Answered::Saved(files)) => {
-                if let Some(key) = &input.client_request_id {
-                    service.remember(&thread_id, key, Remembered::Saved(files.clone()));
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Saved(files.clone()));
                 }
                 Ok(secret_saved(&files, input.single))
             }
             Ok(Answered::Declined) => {
-                if let Some(key) = &input.client_request_id {
-                    service.remember(&thread_id, key, Remembered::Declined);
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Declined);
                 }
                 Ok(secret_unsaved(Status::Declined))
             }
             Err(status) => {
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Ended(status));
+                }
                 if let Err(error) = self
                     .manager
-                    .record_secret_resolution(&thread_id, &request_id, status)
+                    .record_secret_resolution(&thread_id, mirror.as_ref(), &request_id, status)
                     .await
                 {
                     tracing::warn!(%error, "could not journal how a secret card ended");
                 }
                 Ok(secret_unsaved(status))
+            }
+        }
+    }
+
+    /// Waits for the card an earlier call with the same retry key opened in
+    /// this turn, and answers like it.
+    async fn join_secret_card(
+        &self,
+        mut done: tokio::sync::watch::Receiver<Option<Shared>>,
+        input: &SecretCardInput,
+        context: &ToolCallContext,
+    ) -> CallToolResult {
+        use rein_protocol::SecretRequestStatus as Status;
+        let deadline = tokio::time::sleep(input.timeout);
+        tokio::pin!(deadline);
+        loop {
+            if let Some(outcome) = done.borrow_and_update().clone() {
+                return match outcome {
+                    Shared::Saved(files) => secret_saved(&files, input.single),
+                    Shared::Declined => secret_unsaved(Status::Declined),
+                    Shared::Ended(status) => secret_unsaved(status),
+                };
+            }
+            tokio::select! {
+                changed = done.changed() => {
+                    if changed.is_err() {
+                        return secret_unsaved(Status::Cancelled);
+                    }
+                }
+                () = &mut deadline => return secret_unsaved(Status::TimedOut),
+                () = context.cancel.cancelled() => return secret_unsaved(Status::Cancelled),
             }
         }
     }
