@@ -145,6 +145,7 @@ fn subagent_view(
         finished_at: state.is_terminal().then(Utc::now),
         result: None,
         remote: None,
+        nested: None,
     }
 }
 

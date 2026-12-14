@@ -175,7 +175,9 @@ export function rowFromNative(
  * started, nested under the child's row.
  */
 export function nestedRows(view: SubagentView): SubagentRow[] {
-  const remote = view.remote;
+  // A child on another computer reports what it runs in `remote`; one here
+  // in `nested`. Either way the rows are the same.
+  const remote = view.remote ?? view.nested;
   if (!remote) return [];
   const own = `sa:${view.subagent_id}`;
   const ended = isTerminalState(view.state);

@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
-import type { HostSummary, ThreadSummary } from "@/gen";
+import { subagentStore } from "@/features/subagents/subagentStore";
+import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
@@ -192,5 +192,96 @@ describe("ApprovalCard answers (ADR-156)", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Approve plan" }));
     expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "p1", "approve", undefined);
+  });
+});
+
+describe("ApprovalCard options and asker", () => {
+  it("sends each option's own decision: Deny denies and Cancel cancels", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:c1",
+      approvalId: "c1",
+      approvalKind: "command",
+      prompt: "rm -rf build",
+      options: [
+        { id: "accept", label: "Approve", decision: "approve" },
+        { id: "decline", label: "Deny", decision: "deny" },
+        { id: "cancel", label: "Cancel", decision: "cancel" },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const option = (label: string) =>
+      screen
+        .getAllByRole("button", { name: label })
+        .find((button) => !button.hasAttribute("data-approval-action")) as HTMLButtonElement;
+    fireEvent.click(option("Cancel"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c1", "cancel", "cancel");
+    fireEvent.click(option("Deny"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c1", "deny", "decline");
+  });
+
+  it("names the asking child's harness, computer and folder, not the parent's", () => {
+    const child = {
+      subagent_id: "sa_child",
+      parent_thread_id: thread.thread_id,
+      child_thread_id: "thr_child",
+      task: "Run the migrations",
+      harness: "codex",
+      host: "host_studio",
+      workspace_path: "/srv/api",
+      state: "awaiting_approval",
+      remote: {
+        machine_id: null,
+        machine_name: "Studio",
+        reachable: true,
+        last_seen: null,
+      },
+    } as unknown as SubagentView;
+    subagentStore.setState({
+      ...subagentStore.getState(),
+      byThread: {
+        [thread.thread_id]: {
+          views: { [child.subagent_id]: child },
+          loading: false,
+          loaded: true,
+          error: null,
+        },
+      },
+    });
+    seed({
+      kind: "approval",
+      itemId: "approval:r1",
+      approvalId: "r1",
+      approvalKind: "command",
+      prompt: "[Subagent] npm run migrate",
+      options: [],
+      subagentId: "sa_child",
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const heading = document.querySelector(".q-ask-h .t")?.textContent ?? "";
+    expect(heading).toContain("Codex");
+    expect(heading).toContain("Studio");
+    expect(heading).not.toContain("atlas");
+    expect(screen.getByText("/srv/api")).toBeTruthy();
+    expect(screen.queryByText("~/site")).toBeNull();
+    expect(screen.queryByText("/home/you/site")).toBeNull();
+  });
+
+  it("leaves out what is not known yet about the asker", () => {
+    subagentStore.setState({ ...subagentStore.getState(), byThread: {} });
+    seed({
+      kind: "approval",
+      itemId: "approval:r2",
+      approvalId: "r2",
+      approvalKind: "command",
+      prompt: "[Subagent] npm test",
+      options: [],
+      subagentId: "sa_unknown",
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const heading = document.querySelector(".q-ask-h .t")?.textContent ?? "";
+    expect(heading).not.toContain("Claude");
+    expect(heading).not.toContain("atlas");
+    expect(document.querySelector(".q-ask-sub")).toBeNull();
   });
 });

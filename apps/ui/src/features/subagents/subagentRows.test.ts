@@ -263,7 +263,22 @@ describe("nestedRows (ADR-157)", () => {
     ]);
   });
 
-  it("has nothing for a child on this computer", () => {
+  it("has nothing for a child that runs none", () => {
     expect(nestedRows(view({}))).toEqual([]);
+  });
+
+  it("nests a local child's own subagents under it too", () => {
+    const child = view({
+      subagent_id: "sa_local",
+      state: "running",
+      nested: {
+        native_subagents: [native({ task_id: "n1" })],
+        subagents: [view({ subagent_id: "sa_grand", parent_thread_id: "thr_local" })],
+      },
+    });
+    expect(nestedRows(child).map((row) => [row.key, row.parentKey])).toEqual([
+      ["nested:sa_local:native:n1", "sa:sa_local"],
+      ["sa:sa_grand", "sa:sa_local"],
+    ]);
   });
 });

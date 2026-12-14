@@ -231,6 +231,25 @@ pub struct SubagentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub remote: Option<SubagentRemote>,
+    /// What a child on this computer runs itself (ADR-157): its harness's
+    /// own subagents and the rein subagents it started, so the parent's tab
+    /// nests them under it. Absent when it runs none, and on a view that
+    /// only carries the child's own change (a client keeps what it had). A
+    /// child on another computer reports these in `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub nested: Option<SubagentNested>,
+}
+
+/// The subagents a child on this computer runs itself (ADR-157).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentNested {
+    /// Its harness's own subagents, the newest record of each.
+    #[serde(default)]
+    pub native_subagents: Vec<NativeSubagent>,
+    /// The rein subagents it started, newest first.
+    #[serde(default)]
+    pub subagents: Vec<SubagentView>,
 }
 
 /// The computer a subagent runs on when it is not its parent's (ADR-157).

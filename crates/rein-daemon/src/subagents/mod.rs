@@ -195,6 +195,13 @@ struct Inner {
     /// This computer's own name and machine id, which a spawn's `host` may
     /// use for it.
     here: std::sync::OnceLock<Here>,
+    /// Each local child thread's own harness subagents, read from its journal
+    /// once and then kept current from its events, for the nested rows.
+    natives: Mutex<HashMap<ThreadId, Vec<rein_protocol::NativeSubagent>>>,
+    /// Threads whose subagents changed: the child that holds them is sent
+    /// again with its nested rows (the watcher drains it).
+    holders: tokio::sync::mpsc::UnboundedSender<ThreadId>,
+    holders_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ThreadId>>>,
 }
 
 /// How this computer is named, the way the account's other computers see it.
@@ -333,6 +340,7 @@ impl SubagentManager {
         options: SubagentOptions,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
+        let (holders, holders_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             inner: Arc::new(Inner {
                 threads,
@@ -349,6 +357,9 @@ impl SubagentManager {
                 followers: follow::Followers::default(),
                 models: std::sync::OnceLock::new(),
                 here: std::sync::OnceLock::new(),
+                natives: Mutex::new(HashMap::new()),
+                holders,
+                holders_rx: std::sync::Mutex::new(Some(holders_rx)),
             }),
         }
     }
@@ -389,6 +400,12 @@ impl SubagentManager {
         }
         let weak = Arc::downgrade(&self.inner);
         let tick_interval = self.inner.options.tick_interval;
+        let mut holders = self
+            .inner
+            .holders_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let handle = tokio::spawn(async move {
             let Some(inner) = weak.upgrade() else {
                 return;
@@ -410,6 +427,12 @@ impl SubagentManager {
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
                     _ = ticker.tick() => inner.tick().await,
+                    Some(thread) = async {
+                        match holders.as_mut() {
+                            Some(holders) => holders.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => inner.resend_holder(&thread).await,
                 }
             }
         });
@@ -487,17 +510,25 @@ impl SubagentManager {
                 view
             })
             .collect();
+        drop(records);
         views.sort_by_key(|view| std::cmp::Reverse(view.created_at));
-        views
+        let mut filled = Vec::with_capacity(views.len());
+        for view in views {
+            filled.push(self.inner.with_nested(view).await);
+        }
+        filled
     }
 
     /// Fetches one subagent.
     pub async fn get(&self, subagent_id: &SubagentId) -> Option<SubagentView> {
-        let records = self.inner.records.lock().await;
-        let record = records.get(subagent_id.as_str())?;
-        let mut view = record.view.clone();
-        view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
-        Some(view)
+        let view = {
+            let records = self.inner.records.lock().await;
+            let record = records.get(subagent_id.as_str())?;
+            let mut view = record.view.clone();
+            view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
+            view
+        };
+        Some(self.inner.with_nested(view).await)
     }
 
     /// The repository stored for every subagent that runs in a worktree,
@@ -595,7 +626,86 @@ impl SubagentManager {
 
 impl Inner {
     fn broadcast(&self, view: SubagentView) {
+        // The child this one runs under, when it is a local child's own,
+        // is sent again with its nested rows.
+        let _ = self.holders.send(view.parent_thread_id.clone());
         let _ = self.events.send(SubagentEvent::Updated(view));
+    }
+
+    /// What the local child thread `child` runs itself, when anything.
+    async fn local_nested(&self, child: &ThreadId) -> Option<rein_protocol::SubagentNested> {
+        let cached = self.natives.lock().await.get(child).cloned();
+        let native_subagents = match cached {
+            Some(natives) => natives,
+            None => {
+                let natives = self
+                    .threads
+                    .native_subagents(child)
+                    .await
+                    .unwrap_or_default();
+                self.natives
+                    .lock()
+                    .await
+                    .entry(child.clone())
+                    .or_insert(natives)
+                    .clone()
+            }
+        };
+        let now = Instant::now();
+        let mut subagents: Vec<SubagentView> = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .filter(|record| &record.view.parent_thread_id == child)
+                .map(|record| {
+                    let mut view = record.view.clone();
+                    view.progress.elapsed_ms = record.elapsed(now).as_millis() as u64;
+                    view
+                })
+                .collect()
+        };
+        subagents.sort_by_key(|view| std::cmp::Reverse(view.created_at));
+        (!native_subagents.is_empty() || !subagents.is_empty()).then_some(
+            rein_protocol::SubagentNested {
+                native_subagents,
+                subagents,
+            },
+        )
+    }
+
+    /// `view` with the subagents its local child runs itself.
+    async fn with_nested(&self, mut view: SubagentView) -> SubagentView {
+        if view.remote.is_none()
+            && let Some(child) = &view.child_thread_id
+        {
+            view.nested = self.local_nested(child).await;
+        }
+        view
+    }
+
+    /// Sends the local child that runs in `thread` again, with its nested
+    /// rows, after one of them changed.
+    async fn resend_holder(&self, thread: &ThreadId) {
+        let holder = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .find(|record| {
+                    record.view.remote.is_none()
+                        && record.view.child_thread_id.as_ref() == Some(thread)
+                })
+                .map(|record| {
+                    let mut view = record.view.clone();
+                    view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
+                    view
+                })
+        };
+        if let Some(view) = holder {
+            let view = self.with_nested(view).await;
+            if view.nested.is_some() {
+                self.broadcast(view);
+            }
+        }
     }
 
     /// Writes one record through to SQLite, logging rather than failing the
@@ -910,6 +1020,7 @@ impl Inner {
             finished_at: None,
             result: None,
             remote: None,
+            nested: None,
         };
         {
             let mut records = self.records.lock().await;
@@ -1125,6 +1236,35 @@ impl Inner {
 
     async fn handle_wire(&self, event: WireEvent) {
         match event.event {
+            Event::NativeSubagentUpdated {
+                thread_id,
+                subagent,
+                ..
+            } => {
+                let local = {
+                    let records = self.records.lock().await;
+                    records.values().any(|record| {
+                        record.view.remote.is_none()
+                            && record.view.child_thread_id.as_ref() == Some(&thread_id)
+                    })
+                };
+                if !local {
+                    return;
+                }
+                {
+                    let mut natives = self.natives.lock().await;
+                    if let Some(list) = natives.get_mut(&thread_id) {
+                        match list
+                            .iter_mut()
+                            .find(|known| known.task_id == subagent.task_id)
+                        {
+                            Some(known) => *known = subagent,
+                            None => list.push(subagent),
+                        }
+                    }
+                }
+                self.resend_holder(&thread_id).await;
+            }
             Event::TurnStarted { thread_id, .. } => {
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;

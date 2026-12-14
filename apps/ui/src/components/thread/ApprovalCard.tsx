@@ -7,9 +7,10 @@ import { Tip } from "@/components/ui/tooltip";
 import {
   approvalPromptText,
   useApprovalAskerLine,
+  useApprovalPlaceText,
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
-import { harnessLabel } from "@/lib/entities";
+import type { ApprovalDecision } from "@/gen";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
@@ -72,14 +73,16 @@ function ApprovalCardBody({
   const [feedback, setFeedback] = useState("");
 
   const status = log?.approvals?.[first.approvalId]?.status ?? "pending";
-  const hostName = hosts[summary?.host ?? ""]?.name ?? summary?.host ?? t("approval.theHost");
-  const harness = summary ? harnessLabel(summary.harness) : t("approval.agent");
+  // The asker's harness, computer and folder, not the parent's.
+  const place = useApprovalPlaceText(summary, first, threadId);
+  const hostName = place.host;
+  const harness = place.harness;
   const hostOnline = hosts[summary?.host ?? ""]?.online ?? false;
   const blocked = connection !== "online" || !hostOnline;
   const sending = status === "sending";
   const waiting = blocked || sending;
 
-  const respond = (kind: "approve" | "deny", optionId?: string) => {
+  const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
     void respondApproval(threadId, first.approvalId, kind, optionId);
   };
@@ -109,10 +112,10 @@ function ApprovalCardBody({
           ) : null}
         </div>
       ) : null}
-      {summary?.workspace_path ? (
+      {place.workspace ? (
         <div className="q-ask-sub">
           <span className="q-mono" style={{ fontSize: 12 }}>
-            {tildePath(summary.workspace_path)}
+            {tildePath(place.workspace)}
           </span>
         </div>
       ) : null}
@@ -144,7 +147,9 @@ function ApprovalCardBody({
                   className="q-btn secondary"
                   disabled={blocked}
                   aria-disabled={waiting || undefined}
-                  onClick={() => respond("approve", option.id)}
+                  // Each option sends its own decision: a harness's Deny
+                  // and Cancel options deny and cancel.
+                  onClick={() => respond(option.decision ?? "approve", option.id)}
                 >
                   {option.label}
                 </button>

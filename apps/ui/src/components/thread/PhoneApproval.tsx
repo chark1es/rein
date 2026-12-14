@@ -18,10 +18,12 @@ import { Tip } from "@/components/ui/tooltip";
 import {
   approvalPromptText,
   useApprovalAskerLine,
+  useApprovalAskerPlace,
+  useApprovalPlaceText,
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
-import { harnessLabel, harnessSeed } from "@/lib/entities";
+import { harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -70,9 +72,11 @@ export function PhoneApprovalSummary({
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
-  const harness = harnessLabel(thread.harness);
+  const place = useApprovalPlaceText(thread, approval, thread.thread_id);
+  const harness = place.harness;
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
+  const host = asker === undefined ? hostName : place.host;
   return (
     <section className="q-ph-ask" aria-label={t("approval.label")}>
       <div className="q-ph-ask-h">
@@ -82,7 +86,7 @@ export function PhoneApprovalSummary({
             approval.approvalKind === "command"
               ? "approval.wants.commandShort"
               : `approval.wants.${approval.approvalKind}`,
-            { harness, host: hostName },
+            { harness, host },
           )}
         </span>
       </div>
@@ -117,9 +121,13 @@ export function PhoneApprovalSheet({
   onClose: () => void;
 }) {
   const { t } = useTranslation("thread");
-  const harness = harnessLabel(thread.harness);
+  // The asker's harness, computer and folder, not the parent's.
+  const place = useApprovalPlaceText(thread, approval, thread.thread_id);
+  const harness = place.harness;
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
+  const askerHost = asker === undefined ? hostName : place.host;
+  const askerSeed = useApprovalAskerPlace(thread.thread_id, approval);
   const draft = useQuestionDraft(approval);
   const [feedback, setFeedback] = useState("");
   const [open, setOpen] = useState(true);
@@ -142,7 +150,7 @@ export function PhoneApprovalSheet({
       <SheetContent>
         <SheetHeader className="items-center gap-2.5">
           <EntityAvatar
-            seed={harnessSeed(thread.host, thread.harness)}
+            seed={harnessSeed(askerSeed?.host ?? thread.host, askerSeed?.harness ?? thread.harness)}
             kind="harness"
             label={harness}
             size={24}
@@ -150,8 +158,8 @@ export function PhoneApprovalSheet({
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <SheetTitle>
               {approval.approvalKind === "command"
-                ? t("approval.phone.runCommandOn", { host: hostName })
-                : t("approval.phone.reviewRequestOn", { host: hostName })}
+                ? t("approval.phone.runCommandOn", { host: askerHost })
+                : t("approval.phone.reviewRequestOn", { host: askerHost })}
             </SheetTitle>
             <SheetDescription className="truncate">
               {harness} · {thread.title}
@@ -180,12 +188,14 @@ export function PhoneApprovalSheet({
             <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
           )}
           <div className="q-ph-group">
-            <div className="q-ph-li">
-              <span className="grow q-muted">{t("approval.phone.folder")}</span>
-              <span className="q-mono max-w-2/3 text-end wrap-anywhere">
-                {shortPath(thread.workspace_path)}
-              </span>
-            </div>
+            {place.workspace ? (
+              <div className="q-ph-li">
+                <span className="grow q-muted">{t("approval.phone.folder")}</span>
+                <span className="q-mono max-w-2/3 text-end wrap-anywhere">
+                  {shortPath(place.workspace)}
+                </span>
+              </div>
+            ) : null}
             <div className="q-ph-li">
               <span className="grow q-muted">{t("approval.phone.asked")}</span>
               <span>{t("approval.now")}</span>

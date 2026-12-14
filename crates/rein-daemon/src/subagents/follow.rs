@@ -222,9 +222,21 @@ fn remote_grant(grant: Option<&rein_protocol::WorkGrant>) -> Option<RemoteGrant>
     })
 }
 
-/// Whether the link to a record's computer must stay up for it.
+/// Whether the link to a record's computer must stay up for it: the child
+/// works, owes a stop, or a rein subagent it started there still runs (its
+/// updates and approvals come over this link).
 fn needs_following(record: &Record) -> bool {
-    record.view.remote.is_some() && (!record.view.is_terminal() || record.stop_owed)
+    record.view.remote.is_some()
+        && (!record.view.is_terminal() || record.stop_owed || descendants_active(&record.view))
+}
+
+/// Whether a rein subagent the remote child started is still running. Its
+/// harness's own subagents end with its session, so they do not count once
+/// the child finished.
+fn descendants_active(view: &SubagentView) -> bool {
+    view.remote
+        .as_ref()
+        .is_some_and(|remote| remote.subagents.iter().any(|nested| !nested.is_terminal()))
 }
 
 impl Inner {
@@ -482,6 +494,7 @@ impl Inner {
                 native_subagents: Vec::new(),
                 subagents: Vec::new(),
             }),
+            nested: None,
         };
         {
             let mut records = self.records.lock().await;
@@ -944,11 +957,12 @@ impl Inner {
     /// subagents it runs itself when that computer reported them.
     async fn apply_remote_view(&self, reported: SubagentView, nested: Option<RemoteNested>) {
         let id = reported.subagent_id.clone();
-        let (view, finished) = {
+        let (view, finished, settled_after) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id.as_str()) else {
                 return;
             };
+            let was_terminal = record.view.is_terminal();
             let Some(remote) = record.view.remote.as_mut() else {
                 return;
             };
@@ -965,7 +979,13 @@ impl Inner {
                 if reported.is_terminal() {
                     record.stop_owed = false;
                 }
-                (record.view.clone(), false)
+                // Its own subagents may still be running and asking; once
+                // the last one ends, their cards come down.
+                (
+                    record.view.clone(),
+                    false,
+                    was_terminal && !descendants_active(&record.view),
+                )
             } else {
                 let elapsed = record.view.progress.elapsed_ms;
                 let view = &mut record.view;
@@ -984,19 +1004,22 @@ impl Inner {
                 view.started_at = reported.started_at;
                 view.finished_at = reported.finished_at;
                 view.result = reported.result;
-                (view.clone(), view.is_terminal())
+                (view.clone(), view.is_terminal(), false)
             }
         };
         self.persist_id(id.as_str()).await;
+        let parent = view.parent_thread_id.clone();
         self.broadcast(view);
         if finished {
             self.finish_remote(&id).await;
+        } else if settled_after {
+            let _ = self.threads.sync_remote_approvals(&parent, &id, &[]).await;
         }
     }
 
     /// Shows the child's waiting hands on the parent's card.
     async fn apply_remote_approvals(&self, approvals: RemoteApprovals) {
-        let (parent, terminal) = {
+        let (parent, settled) = {
             let records = self.records.lock().await;
             let Some(record) = records.get(approvals.subagent_id.as_str()) else {
                 return;
@@ -1006,10 +1029,12 @@ impl Inner {
             }
             (
                 record.view.parent_thread_id.clone(),
-                record.view.is_terminal(),
+                record.view.is_terminal() && !descendants_active(&record.view),
             )
         };
-        let cues = if terminal {
+        // A finished child's own hands came down there; what remains are its
+        // still-running subagents', which keep asking on the parent's card.
+        let cues = if settled {
             Vec::new()
         } else {
             approvals.approvals
@@ -1034,7 +1059,9 @@ impl Inner {
             record.view.clone()
         };
         let parent = view.parent_thread_id.clone();
-        let _ = self.threads.sync_remote_approvals(&parent, id, &[]).await;
+        if !descendants_active(&view) {
+            let _ = self.threads.sync_remote_approvals(&parent, id, &[]).await;
+        }
         if let Err(error) = self
             .threads
             .append_wire_only(

@@ -896,6 +896,76 @@ fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarne
     FakeHarness::with_session_scripts(vec![first, second]).with_kind(HarnessKind::Codex)
 }
 
+/// A local child's own subagents nest under it on the root's panel, and a
+/// grandchild's request asks on the root too, naming the grandchild; an
+/// answer there reaches the grandchild and takes every copy down.
+#[tokio::test]
+async fn a_grandchild_nests_under_its_child_and_asks_on_the_root() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let request = |parent: &ThreadId, harness: HarnessKind| rein_protocol::SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: "work".into(),
+        harness: Some(harness),
+        host: None,
+        workspace: None,
+        model: None,
+        reasoning_effort: None,
+        fast: None,
+        isolation: rein_protocol::SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    };
+    let child = daemon
+        .subagents
+        .spawn(request(&root, HarnessKind::Codex))
+        .await
+        .expect("child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let grandchild = daemon
+        .subagents
+        .spawn(request(&child_thread, HarnessKind::Opencode))
+        .await
+        .expect("grandchild");
+    let grandchild_thread = grandchild
+        .child_thread_id
+        .clone()
+        .expect("grandchild thread");
+
+    // It asks on its own thread, its parent's and the root's, as itself.
+    let own = wait_for_child_approval(&daemon.manager, &grandchild_thread).await;
+    let on_child =
+        wait_for_parent_approval(&daemon.manager, &child_thread, &grandchild.subagent_id).await;
+    let on_root = wait_for_parent_approval(&daemon.manager, &root, &grandchild.subagent_id).await;
+
+    // The root's list nests it under the child.
+    let listed = daemon.subagents.list(Some(&root), true).await;
+    let holder = listed
+        .iter()
+        .find(|view| view.subagent_id == child.subagent_id)
+        .expect("the child");
+    let nested = holder.nested.as_ref().expect("nested rows");
+    assert!(
+        nested
+            .subagents
+            .iter()
+            .any(|view| view.subagent_id == grandchild.subagent_id),
+        "{nested:?}"
+    );
+
+    // Answered on the root: the grandchild gets it, every copy comes down.
+    daemon
+        .manager
+        .respond_approval(&root, &on_root, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer on the root");
+    wait_for_mirrored_resolutions(&daemon.manager, &root, &on_root, 1).await;
+    wait_for_mirrored_resolutions(&daemon.manager, &child_thread, &on_child, 1).await;
+    wait_for_mirrored_resolutions(&daemon.manager, &grandchild_thread, &own, 1).await;
+    daemon.stop().await;
+}
+
 /// Sends one request over the websocket as a signed-in client.
 async fn ws_request(
     daemon: &TestDaemon,

@@ -251,9 +251,11 @@ describe("an open transcript", () => {
       first,
       answer([message("m2", "Half and the rest"), message("m3", "Done")], true, 20),
     );
-    expect(next.entries.map((entry) => entry.item.kind === "message" && entry.item.text)).toEqual(
-      ["Reading", "Half and the rest", "Done"],
-    );
+    expect(next.entries.map((entry) => entry.item.kind === "message" && entry.item.text)).toEqual([
+      "Reading",
+      "Half and the rest",
+      "Done",
+    ]);
     expect(next.cursor).toBe(20);
     expect(next.partial).toBe(false);
     // Nothing new keeps what it had and moves the cursor.
@@ -262,5 +264,22 @@ describe("an open transcript", () => {
     expect(mergeTranscript(next, answer([message("x", "Fresh")], false, 5)).entries).toHaveLength(
       1,
     );
+  });
+});
+
+describe("a child's nested rows", () => {
+  it("are kept when an update carries only the child's own change", () => {
+    initializeSubagents();
+    const emit = (subagent: SubagentView) => {
+      for (const listener of harness.listeners) {
+        listener({ event: { type: "subagent_updated", parent_thread_id: "thr_root", subagent } });
+      }
+    };
+    const nested = { native_subagents: [], subagents: [view({ subagent_id: "sa_grand" })] };
+    emit(view({ subagent_id: "sa_holder", parent_thread_id: "thr_root", nested }));
+    emit(view({ subagent_id: "sa_holder", parent_thread_id: "thr_root", state: "completed" }));
+    const kept = getSubagentEntry("thr_root").views.sa_holder;
+    expect(kept?.state).toBe("completed");
+    expect(kept?.nested?.subagents.map((child) => child.subagent_id)).toEqual(["sa_grand"]);
   });
 });

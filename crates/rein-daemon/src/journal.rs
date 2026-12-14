@@ -8160,6 +8160,7 @@ mod tests {
             finished_at: None,
             result: None,
             remote: None,
+            nested: None,
         }
     }
 

@@ -3202,8 +3202,15 @@ fn remote_cue_id(remote_approval_id: &str) -> String {
 
 struct PendingApproval {
     kind: ApprovalKind,
-    /// Where this approval is mirrored when a subagent raised it.
+    /// The other side of the mirror. On the cue that owns the request (its
+    /// harness asked), the copy on the parent; on a copy, the owning cue.
     forward: Option<ForwardedApproval>,
+    /// This cue is a copy of a request another thread's harness owns: an
+    /// answer here travels to `forward`, the owner.
+    mirror: bool,
+    /// On the owning cue, the copies on the ancestors above the parent, so a
+    /// grandchild's request asks on the root too and comes down everywhere.
+    also: Vec<ForwardedApproval>,
     /// The harness's own request id, named only when answering that session.
     ///
     /// Two sessions can raise the same number (`7`); the cue's client-facing
@@ -3262,6 +3269,8 @@ struct ForwardedRequest {
     questions: Vec<rein_protocol::ApprovalQuestion>,
     /// The child session generation that raised the approval.
     generation: u64,
+    /// The harness's own subagent inside the child that asked, when one did.
+    native_subagent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5802,6 +5811,8 @@ impl ThreadManager {
                 PendingApproval {
                     kind: cue.kind,
                     forward: None,
+                    mirror: false,
+                    also: Vec::new(),
                     provider_id: cue.approval_id.clone(),
                     generation: 0,
                     remote: Some(subagent.clone()),
@@ -6667,14 +6678,23 @@ impl ThreadManager {
             return Ok(());
         };
         let mut record = child.lock().await;
+        // The child's own requests only: a copy of a request one of its own
+        // subagents asked stays while that subagent runs, and comes down
+        // when it finishes.
         let pending: Vec<(String, ApprovalKind)> = record
             .pending_approvals
             .iter()
+            .filter(|(_, pending)| !pending.mirror)
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         if pending.is_empty() {
             return Ok(());
         }
+        let copies: Vec<ForwardedApproval> = pending
+            .iter()
+            .filter_map(|(approval_id, _)| record.pending_approvals.get(approval_id))
+            .flat_map(|pending| pending.also.clone())
+            .collect();
         let now = self.now();
         let mut domain = Vec::new();
         let mut wire = Vec::new();
@@ -6693,6 +6713,10 @@ impl ThreadManager {
             });
         }
         self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        for copy in copies {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
         Ok(())
     }
 
@@ -10902,31 +10926,18 @@ impl ThreadManager {
         }
         // Which record owns the live harness session, and which approval ids
         // does each side of the mirror use?
-        let (is_child, target_thread, mirror) = {
+        // The cue that owns the request is answered here; a copy sends the
+        // answer to its owner. Either way every copy comes down after.
+        let (is_owner, target_thread) = {
             let record = handle.lock().await;
             let Some(pending) = record.pending_approvals.get(approval_id) else {
                 return Err(ManagerError::NotFound(format!(
                     "approval {approval_id} is not pending on thread {thread_id}"
                 )));
             };
-            let is_child = record.meta.parent_thread_id.is_some();
-            if is_child {
-                (
-                    true,
-                    thread_id.clone(),
-                    pending
-                        .forward
-                        .as_ref()
-                        .map(|forward| (forward.thread_id.clone(), forward.approval_id.clone())),
-                )
-            } else if let Some(forward) = &pending.forward {
-                (
-                    false,
-                    forward.thread_id.clone(),
-                    Some((thread_id.clone(), approval_id.to_owned())),
-                )
-            } else {
-                (false, thread_id.clone(), None)
+            match (&pending.forward, pending.mirror) {
+                (Some(owner), true) => (false, owner.thread_id.clone()),
+                _ => (true, thread_id.clone()),
             }
         };
         // An answer is routed into the session that asked the question, so it
@@ -10952,14 +10963,14 @@ impl ThreadManager {
             _answers.push(gate.clone().lock_owned().await);
         }
 
-        let (pending, target_approval, target_provider, target_generation) = {
+        let (pending, target_approval, target_provider, target_generation, copies) = {
             let mut record = handle.lock().await;
             let Some(pending) = record.pending_approvals.remove(approval_id) else {
                 return Err(ManagerError::NotFound(format!(
                     "approval {approval_id} is not pending on thread {thread_id}"
                 )));
             };
-            let target_approval = if is_child {
+            let target_approval = if is_owner {
                 approval_id.to_owned()
             } else {
                 pending.forward.as_ref().map_or_else(
@@ -10972,12 +10983,27 @@ impl ThreadManager {
             // provider's own request id and the generation that asked. The
             // parent side of a mirror only forwards, so it reads those from
             // the child's cue here.
-            let (target_provider, target_generation) = if target_thread == *thread_id {
-                (pending.provider_id.clone(), pending.generation)
+            let (target_provider, target_generation, copies) = if target_thread == *thread_id {
+                let copies: Vec<ForwardedApproval> = pending
+                    .forward
+                    .iter()
+                    .cloned()
+                    .chain(pending.also.iter().cloned())
+                    .collect();
+                (pending.provider_id.clone(), pending.generation, copies)
             } else {
                 let target_record = target.lock().await;
                 match target_record.pending_approvals.get(&target_approval) {
-                    Some(child) => (child.provider_id.clone(), child.generation),
+                    Some(child) => (
+                        child.provider_id.clone(),
+                        child.generation,
+                        child
+                            .forward
+                            .iter()
+                            .cloned()
+                            .chain(child.also.iter().cloned())
+                            .collect(),
+                    ),
                     None => {
                         drop(target_record);
                         handle
@@ -10994,7 +11020,13 @@ impl ThreadManager {
                     }
                 }
             };
-            (pending, target_approval, target_provider, target_generation)
+            (
+                pending,
+                target_approval,
+                target_provider,
+                target_generation,
+                copies,
+            )
         };
 
         // Test-only interleaving point: the cue has left the map and the gates
@@ -11069,20 +11101,22 @@ impl ThreadManager {
                 self.inner.emit(&mut target_record, domain, wire).await?;
                 drop(target_record);
 
-                if let Some((mirror_thread, mirror_approval)) = mirror {
-                    let mirror_handle = self.inner.handle(&mirror_thread).await?;
+                for copy in copies {
+                    let Ok(mirror_handle) = self.inner.handle(&copy.thread_id).await else {
+                        continue;
+                    };
                     let mut mirror_record = mirror_handle.lock().await;
-                    mirror_record.pending_approvals.remove(&mirror_approval);
+                    mirror_record.pending_approvals.remove(&copy.approval_id);
                     let domain = if kind == ApprovalKind::Question {
                         vec![ThreadEvent::QuestionAnswered { at: now }]
                     } else {
                         vec![ThreadEvent::ApprovalResolved { at: now }]
                     };
                     let wire = vec![Event::ApprovalResolved {
-                        thread_id: mirror_thread,
-                        approval_id: mirror_approval,
-                        option_id,
-                        by_device,
+                        thread_id: copy.thread_id,
+                        approval_id: copy.approval_id,
+                        option_id: option_id.clone(),
+                        by_device: by_device.clone(),
                     }];
                     let _ = self.inner.emit(&mut mirror_record, domain, wire).await;
                 }
@@ -14046,56 +14080,115 @@ impl Inner {
             .ok_or_else(|| ManagerError::NotFound(format!("thread {thread_id} does not exist")))
     }
 
-    /// Mirrors a child approval onto the parent thread's inbox.
+    /// Mirrors a child approval onto the parent thread's inbox, and onto
+    /// every ancestor above it, so a grandchild's request asks on the root
+    /// too, naming the subagent and the harness subagent that asked.
     ///
-    /// The parent's entry keeps a pointer back to the child so either side can
-    /// answer; see [`ThreadManager::respond_approval`]. A missing parent (the
-    /// parent was deleted, which the current daemon does not do) is ignored so
-    /// the child can still proceed.
+    /// Each copy points back at the owning cue on the child, so an answer on
+    /// any of them reaches the session that asked; see
+    /// [`ThreadManager::respond_approval`]. The owning cue lists the copies
+    /// above its parent, so all of them come down together. A missing parent
+    /// (the parent was deleted, which the current daemon does not do) is
+    /// ignored so the child can still proceed.
     async fn forward_approval(&self, request: ForwardedRequest) {
-        let Ok(parent) = self.handle(&request.parent_thread_id).await else {
+        let owner = ForwardedApproval {
+            thread_id: request.child_thread_id.clone(),
+            approval_id: request.child_approval_id.clone(),
+        };
+        let mut target = request.parent_thread_id.clone();
+        let mut approval_id = request.parent_approval_id.clone();
+        let mut above: Vec<ForwardedApproval> = Vec::new();
+        // A chain longer than any allowed nesting is a loop; stop there.
+        for _ in 0..8 {
+            let Ok(parent) = self.handle(&target).await else {
+                break;
+            };
+            let mut record = parent.lock().await;
+            record.pending_approvals.insert(
+                approval_id.clone(),
+                PendingApproval {
+                    kind: request.kind,
+                    forward: Some(owner.clone()),
+                    mirror: true,
+                    also: Vec::new(),
+                    provider_id: request.provider_id.clone(),
+                    // The answer goes to the child's session, so the stamp
+                    // names the child's generation rather than this thread's.
+                    generation: request.generation,
+                    remote: None,
+                    prompt: request.prompt.clone(),
+                    options: request.options.clone(),
+                    questions: request.questions.clone(),
+                    native_subagent: request.native_subagent.clone(),
+                    subagent_id: request.subagent_id.clone(),
+                },
+            );
+            let now = self.now();
+            let domain = if request.kind == ApprovalKind::Question {
+                vec![ThreadEvent::QuestionAsked { at: now }]
+            } else {
+                vec![ThreadEvent::ApprovalRequested { at: now }]
+            };
+            let wire = vec![Event::ApprovalRequested {
+                thread_id: target.clone(),
+                turn_id: record.turn_id_for_event(),
+                approval_id: approval_id.clone(),
+                subagent_id: request.subagent_id.clone(),
+                native_subagent: request.native_subagent.clone(),
+                questions: request.questions.clone(),
+                kind: request.kind,
+                prompt: format!("[Subagent] {}", request.prompt),
+                options: request.options.clone(),
+            }];
+            if let Err(error) = self.emit(&mut record, domain, wire).await {
+                tracing::warn!(%error, "could not mirror a subagent approval onto its parent");
+            }
+            let Some(next) = record.meta.parent_thread_id.clone() else {
+                break;
+            };
+            drop(record);
+            target = next;
+            approval_id = approval_cue_id();
+            above.push(ForwardedApproval {
+                thread_id: target.clone(),
+                approval_id: approval_id.clone(),
+            });
+        }
+        // The last entry names a thread that was never reached when the loop
+        // stopped on a missing one; the owner lists only the copies made.
+        let made: Vec<ForwardedApproval> = {
+            let mut made = Vec::new();
+            for copy in above {
+                let Ok(handle) = self.handle(&copy.thread_id).await else {
+                    continue;
+                };
+                if handle
+                    .lock()
+                    .await
+                    .pending_approvals
+                    .contains_key(&copy.approval_id)
+                {
+                    made.push(copy);
+                }
+            }
+            made
+        };
+        if made.is_empty() {
+            return;
+        }
+        let Ok(child) = self.handle(&owner.thread_id).await else {
             return;
         };
-        let mut record = parent.lock().await;
-        record.pending_approvals.insert(
-            request.parent_approval_id.clone(),
-            PendingApproval {
-                kind: request.kind,
-                forward: Some(ForwardedApproval {
-                    thread_id: request.child_thread_id.clone(),
-                    approval_id: request.child_approval_id,
-                }),
-                provider_id: request.provider_id,
-                // The answer goes to the child's session, so the stamp names
-                // the child's generation rather than this parent's.
-                generation: request.generation,
-                remote: None,
-                prompt: request.prompt.clone(),
-                options: request.options.clone(),
-                questions: request.questions.clone(),
-                native_subagent: None,
-                subagent_id: request.subagent_id.clone(),
-            },
-        );
-        let now = self.now();
-        let domain = if request.kind == ApprovalKind::Question {
-            vec![ThreadEvent::QuestionAsked { at: now }]
-        } else {
-            vec![ThreadEvent::ApprovalRequested { at: now }]
-        };
-        let wire = vec![Event::ApprovalRequested {
-            thread_id: request.parent_thread_id,
-            turn_id: record.turn_id_for_event(),
-            approval_id: request.parent_approval_id,
-            subagent_id: request.subagent_id,
-            native_subagent: None,
-            questions: request.questions,
-            kind: request.kind,
-            prompt: format!("[Subagent] {}", request.prompt),
-            options: request.options,
-        }];
-        if let Err(error) = self.emit(&mut record, domain, wire).await {
-            tracing::warn!(%error, "could not mirror a subagent approval onto its parent");
+        let mut record = child.lock().await;
+        match record.pending_approvals.get_mut(&owner.approval_id) {
+            Some(pending) => pending.also = made,
+            None => {
+                // Answered or withdrawn meanwhile: its copies come down too.
+                drop(record);
+                for copy in made {
+                    self.withdraw_mirrored_approval(copy).await;
+                }
+            }
         }
     }
 
@@ -18970,7 +19063,7 @@ impl Inner {
             let mut forward_approval: Option<ForwardedRequest> = None;
             // The other side of a withdrawn mirrored approval, to take down
             // once this record is unlocked.
-            let mut withdrawn_mirror: Option<ForwardedApproval> = None;
+            let mut withdrawn_mirror: Vec<ForwardedApproval> = Vec::new();
             // Set when this pump has detached its own dead session and must
             // end once the event is applied: the session it holds keeps its
             // stream from ever ending.
@@ -19320,6 +19413,8 @@ impl Inner {
                         PendingApproval {
                             kind,
                             forward: mirror.as_ref().map(|(forward, _)| forward.clone()),
+                            mirror: false,
+                            also: Vec::new(),
                             provider_id: provider_id.clone(),
                             generation,
                             remote: None,
@@ -19335,6 +19430,7 @@ impl Inner {
                     } else {
                         domain.push(ThreadEvent::ApprovalRequested { at: now });
                     }
+                    let forwarded_native = native_subagent.clone();
                     wire.push(Event::ApprovalRequested {
                         thread_id: thread_id.clone(),
                         turn_id,
@@ -19361,6 +19457,7 @@ impl Inner {
                             options,
                             questions,
                             generation,
+                            native_subagent: forwarded_native,
                         });
                     }
                 }
@@ -19374,8 +19471,7 @@ impl Inner {
                         .find(|(_, pending)| {
                             pending.provider_id == approval_id
                                 && pending.generation == generation
-                                && (pending.forward.is_none()
-                                    || record.meta.parent_thread_id.is_some())
+                                && !pending.mirror
                         })
                         .map(|(cue, _)| cue.clone());
                     if let Some(cue) = cue
@@ -19392,7 +19488,8 @@ impl Inner {
                             option_id: None,
                             by_device: None,
                         });
-                        withdrawn_mirror = pending.forward;
+                        withdrawn_mirror =
+                            pending.forward.into_iter().chain(pending.also).collect();
                     }
                 }
                 HarnessEvent::NativeSubagent { subagent } => {
@@ -19872,7 +19969,7 @@ impl Inner {
             if let Some(forwarded) = forward_approval {
                 self.forward_approval(forwarded).await;
             }
-            if let Some(mirror) = withdrawn_mirror {
+            for mirror in withdrawn_mirror {
                 self.withdraw_mirrored_approval(mirror).await;
             }
             if let Some(session) = detached {
@@ -49551,6 +49648,8 @@ mod tests {
                 PendingApproval {
                     kind: ApprovalKind::Command,
                     forward: None,
+                    mirror: false,
+                    also: Vec::new(),
                     provider_id: "7".into(),
                     generation: 0,
                     remote: None,
@@ -50004,6 +50103,7 @@ mod tests {
             finished_at: None,
             result: None,
             remote: None,
+            nested: None,
         };
         let usage = Usage {
             input_tokens: 20,
@@ -53999,6 +54099,8 @@ mod tests {
             PendingApproval {
                 kind: ApprovalKind::Command,
                 forward: None,
+                mirror: false,
+                also: Vec::new(),
                 provider_id: "approval_1".into(),
                 generation,
                 remote: None,

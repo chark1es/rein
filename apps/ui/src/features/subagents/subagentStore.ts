@@ -117,7 +117,12 @@ function upsert(
 ): void {
   const state = subagentStore.getState();
   const entry = entryFor(state, threadId);
-  const views = { ...entry.views, [view.subagent_id]: view };
+  // An update that carries only the child's own change keeps the nested
+  // rows it had (ADR-157); one that carries them replaces them.
+  const previous = entry.views[view.subagent_id];
+  const next =
+    view.nested === undefined && previous?.nested ? { ...view, nested: previous.nested } : view;
+  const views = { ...entry.views, [view.subagent_id]: next };
   patch({
     byThread: {
       ...state.byThread,
@@ -602,7 +607,9 @@ export function useApprovalAsker(
   approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
 ): string | null | undefined {
   const reinTask = useSubagentStore((state) =>
-    approval?.subagentId ? state.byThread[threadId]?.views[approval.subagentId]?.task : undefined,
+    approval?.subagentId
+      ? findView(state.byThread[threadId]?.views, approval.subagentId)?.task
+      : undefined,
   );
   const nativeTitle = useApp((state) => {
     const taskId = approval?.nativeSubagent;
@@ -620,7 +627,8 @@ export function useApprovalAsker(
   // child's record names it among the subagents that computer reported.
   const nestedTitle = useSubagentStore((state) => {
     if (!approval?.subagentId || !approval.nativeSubagent) return undefined;
-    const remote = state.byThread[threadId]?.views[approval.subagentId]?.remote;
+    const view = findView(state.byThread[threadId]?.views, approval.subagentId);
+    const remote = view?.remote ?? view?.nested;
     if (!remote) return undefined;
     return (
       remote.native_subagents?.find((nested) => nested.task_id === approval.nativeSubagent)
@@ -630,6 +638,120 @@ export function useApprovalAsker(
   });
   if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
   return nestedTitle ?? reinTask ?? nativeTitle ?? null;
+}
+
+/** One subagent of `views` by id: a child, or one nested in a child. */
+function findView(
+  views: Record<SubagentId, SubagentView> | undefined,
+  id: SubagentId,
+): SubagentView | undefined {
+  if (!views) return undefined;
+  const own = views[id];
+  if (own) return own;
+  for (const view of Object.values(views)) {
+    const nested = (view.remote ?? view.nested)?.subagents?.find(
+      (child) => child.subagent_id === id,
+    );
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * Where the asker of an approval runs, for the card's heading and folder
+ * (ADR-157): its harness, its computer and its folder, not the parent's.
+ * `undefined` when the thread's own agent asks. A field is `null` while it
+ * is not known here yet, and the card leaves it out rather than show the
+ * parent's. `sameSession` is set for one of the thread's own harness
+ * subagents, which runs in the thread's session, computer and folder.
+ */
+export type AskerPlace = {
+  harness: HarnessKind | null;
+  host: HostId | null;
+  computer: string | null;
+  workspace: string | null;
+  sameSession: boolean;
+};
+
+export function useApprovalAskerPlace(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): AskerPlace | undefined {
+  const view = useSubagentStore((state) =>
+    approval?.subagentId
+      ? findView(state.byThread[threadId]?.views, approval.subagentId)
+      : undefined,
+  );
+  const ownNative = useApp((state) => {
+    const taskId = approval?.nativeSubagent;
+    if (!taskId || approval?.subagentId) return undefined;
+    for (const turn of state.logs[threadId]?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.kind === "native_subagent" && item.subagent.task_id === taskId) {
+          return item.subagent;
+        }
+      }
+    }
+    return undefined;
+  });
+  if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
+  if (!approval.subagentId) {
+    return {
+      harness: ownNative?.harness ?? null,
+      host: null,
+      computer: null,
+      workspace: null,
+      sameSession: true,
+    };
+  }
+  if (!view) {
+    return { harness: null, host: null, computer: null, workspace: null, sameSession: false };
+  }
+  const place: AskerPlace = {
+    harness: view.harness,
+    host: view.host,
+    computer: view.remote?.machine_name ?? null,
+    workspace: view.workspace_path || null,
+    sameSession: false,
+  };
+  // A subagent nested in the child asked: its own harness and folder.
+  const lists = view.remote ?? view.nested;
+  const nestedId = approval.nativeSubagent;
+  if (lists && nestedId) {
+    const native = lists.native_subagents?.find((nested) => nested.task_id === nestedId);
+    if (native) return { ...place, harness: native.harness ?? view.harness };
+    const child = lists.subagents?.find((nested) => nested.subagent_id === nestedId);
+    if (child) {
+      return { ...place, harness: child.harness, workspace: child.workspace_path || null };
+    }
+  }
+  return place;
+}
+
+/**
+ * The heading words and folder of an approval card: the asker's harness,
+ * computer and folder, the thread's own when its own agent asks, and
+ * generic words for what is not known yet.
+ */
+export function useApprovalPlaceText(
+  thread: { harness: HarnessKind; host: HostId; workspace_path: string } | undefined,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+  threadId: ThreadId,
+): { harness: string; host: string; workspace: string | null } {
+  const place = useApprovalAskerPlace(threadId, approval);
+  const hosts = useApp((state) => state.hosts);
+  const own = place === undefined || place.sameSession;
+  const harnessKind = place?.harness ?? (own ? thread?.harness : null);
+  const hostId = own ? thread?.host : place?.host;
+  const host =
+    (own ? null : place?.computer) ??
+    (hostId ? (hosts[hostId]?.name ?? hostId) : null) ??
+    i18n.t("thread:approval.theHost");
+  return {
+    harness: harnessKind ? harnessLabel(harnessKind) : i18n.t("thread:approval.agent"),
+    host,
+    workspace: own ? (thread?.workspace_path ?? null) : (place?.workspace ?? null),
+  };
 }
 
 /**

@@ -193,7 +193,7 @@ pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,
     NEW_FOLDER_WORKSPACE, NativeSubagent, NativeSubagentStatus, NativeSubagentTranscript,
     NativeTranscriptEntry, SpawnSubagentRequest, SubagentBudget, SubagentContext,
-    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation,
+    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation, SubagentNested,
     SubagentProgress, SubagentRemote, SubagentRequest, SubagentResult, SubagentState, SubagentView,
 };
 pub use terminal::{

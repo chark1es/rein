@@ -763,6 +763,7 @@ impl Inner {
             finished_at: None,
             result: None,
             remote: None,
+            nested: None,
         };
         {
             let mut records = self.records.lock().await;
@@ -1252,6 +1253,7 @@ mod tests {
                     finished_at: None,
                     result: None,
                     remote: None,
+                    nested: None,
                 },
                 created: Instant::now(),
                 turns_started: 0,

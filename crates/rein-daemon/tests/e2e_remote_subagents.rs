@@ -909,6 +909,97 @@ async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
     b.stop().await;
 }
 
+/// A remote child that delegates and then returns leaves its subagent
+/// running there: the parent keeps following it, and its question keeps
+/// asking on the parent's card, where it can still be answered.
+#[tokio::test]
+async fn a_remote_childs_running_subagent_outlives_the_child() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Opencode,
+            "delegate",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    wait_for_parent_card(&b.manager, &parent, &id).await;
+
+    // The child starts a subagent of its own there, which asks too.
+    let grandchild = a
+        .subagents
+        .spawn(SpawnSubagentRequest {
+            parent_thread: child.clone(),
+            task: "ask".into(),
+            harness: Some(HarnessKind::Opencode),
+            host: None,
+            workspace: None,
+            model: None,
+            reasoning_effort: None,
+            fast: None,
+            isolation: SubagentIsolation::Shared,
+            context: Default::default(),
+            budget: Default::default(),
+        })
+        .await
+        .expect("a grandchild on Studio");
+    let asker = grandchild.subagent_id.as_str().to_owned();
+    let card_for = |events: &[rein_daemon::journal::WireEvent]| {
+        events.iter().find_map(|wire| match &wire.event {
+            Event::ApprovalRequested {
+                approval_id,
+                native_subagent: Some(nested),
+                ..
+            } if nested == &asker => Some(approval_id.clone()),
+            _ => None,
+        })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let card = loop {
+        let events = b
+            .manager
+            .get_thread(&parent, 0)
+            .await
+            .expect("parent")
+            .events;
+        if let Some(card) = card_for(&events) {
+            break card;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the grandchild never asked"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // The child returns (stopped there) while its subagent still asks.
+    a.subagents.cancel(&id).await.expect("the child ends");
+    wait_for(&b.subagents, &id, "the child to end", |view| {
+        view.is_terminal()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        resolved(&b.manager, &parent, Some(&card)).await,
+        0,
+        "the grandchild's card stays while it runs"
+    );
+    b.manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answered from the parent's card");
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A computer is named by its exact id first; a name two computers share is
 /// refused with their ids, and this computer's own name means here.
 #[tokio::test]
