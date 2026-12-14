@@ -153,6 +153,12 @@ vi.mock("@/features/subagents/subagentStore", () => ({
   useSubagentRows: () => ({ rows: [], active: [], finished: [], waiting: 0, total: 0 }),
   useNow: () => Date.now(),
   focusSubagent: vi.fn(),
+  clearSubagentFocus: vi.fn(),
+  cancelSubagent: vi.fn(),
+  stopNativeSubagent: vi.fn(),
+  stopNestedSubagent: vi.fn(),
+  useSubagentStore: (selector: (state: unknown) => unknown) =>
+    selector({ focus: null, focusTranscript: false, cancelling: null }),
   useApprovalAsker: () => undefined,
   approvalPromptText: (approval: { prompt: string }) => approval.prompt,
 }));

@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { NativeSubagent, SubagentView, ThreadSummary } from "@/gen";
 import { getState, store } from "@/lib/store/appStore";
@@ -10,7 +11,7 @@ import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
 import { SubagentsPanel } from "./SubagentsPanel";
-import { subagentStore } from "./subagentStore";
+import { focusSubagent, subagentStore } from "./subagentStore";
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", async (original) => {
@@ -310,5 +311,83 @@ describe("a follow-up to a finished subagent", () => {
     expect(document.querySelector("[data-subagent-no-follow-up]")?.textContent).toContain(
       "message the thread",
     );
+  });
+});
+
+describe("the phone's subagent rows", () => {
+  const renderSheet = () =>
+    render(<PhonePanelSheet thread={thread} initialTab="subagents" onClose={() => undefined} />);
+
+  it("open, stop or follow up as the desktop rows do", async () => {
+    request.mockResolvedValue({ type: "ack" });
+    seed(view({ subagent_id: "sa_live", task: "Run the GPU benchmarks" }));
+    renderSheet();
+    // A running child: open its thread, or stop it.
+    expect(await screen.findByRole("button", { name: "Open thread" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel subagent" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request: expect.objectContaining({ type: "cancel_subagent", subagent_id: "sa_live" }),
+        }),
+      ),
+    );
+    cleanup();
+    // A finished one: open its thread, or send it a follow-up.
+    seed(
+      view({
+        subagent_id: "sa_done",
+        state: "completed",
+        agent_state: "done",
+        finished_at: new Date().toISOString(),
+      }),
+    );
+    renderSheet();
+    // Finished rows are folded under their count, as on the desktop.
+    fireEvent.click(await screen.findByRole("button", { expanded: false, name: /Finished/ }));
+    expect(await screen.findByRole("button", { name: "Open thread" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Cancel subagent" })).toBeNull();
+    expect(document.querySelector("[data-subagent-follow-up]")).not.toBeNull();
+  });
+
+  it("stop a running harness subagent of the thread", async () => {
+    request.mockResolvedValue({ type: "ack" });
+    seed(
+      view({ subagent_id: "sa_other", state: "completed", finished_at: new Date().toISOString() }),
+      loaded([{ kind: "native_subagent", itemId: "native:agent_1", subagent: native() }]),
+    );
+    renderSheet();
+    const stops = await screen.findAllByRole("button", { name: "Cancel subagent" });
+    fireEvent.click(stops[0] as HTMLElement);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request: expect.objectContaining({ type: "stop_native_subagent", task_id: "agent_1" }),
+        }),
+      ),
+    );
+  });
+
+  it("opens the transcript the timeline asked for", async () => {
+    request.mockResolvedValue({
+      type: "native_subagent_transcript",
+      transcript: {
+        task_id: "agent_1",
+        entries: [],
+        found: false,
+        truncated: false,
+        cursor: 0,
+        partial: false,
+      },
+    });
+    seed(
+      view({ subagent_id: "sa_other", state: "completed", finished_at: new Date().toISOString() }),
+      loaded([{ kind: "native_subagent", itemId: "native:agent_1", subagent: native() }]),
+    );
+    focusSubagent("native:agent_1", true);
+    renderSheet();
+    // The transcript view, in place of the list.
+    expect(await screen.findByText(/has not written anything yet/)).toBeTruthy();
+    expect(subagentStore.getState().focus).toBeNull();
   });
 });

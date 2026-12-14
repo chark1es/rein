@@ -31,17 +31,24 @@ import {
   subagentComputer,
   unreachableLabel,
 } from "@/features/subagents/remoteSubagents";
+import { FollowUp } from "@/features/subagents/SubagentsPanel";
 import {
   elapsedLabel,
   type SubagentRow as Row,
+  rowFromView,
   rowStatusLabel,
 } from "@/features/subagents/subagentRows";
 import {
+  cancelSubagent,
+  clearSubagentFocus,
   loadSubagents,
   openDelegate,
+  stopNativeSubagent,
+  stopNestedSubagent,
   useNow,
   useSubagentCount,
   useSubagentRows,
+  useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
@@ -145,6 +152,9 @@ function PhoneSubagent({
   const unreachable = unreachableLabel(via ?? view);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
+  const ended = failed || view.state === "completed" || view.state === "cancelled";
+  const cancelling = useSubagentStore((state) => state.cancelling);
+  const stopKey = via ? `sa:${view.subagent_id}` : view.subagent_id;
   return (
     <SubagentRow
       child
@@ -174,24 +184,42 @@ function PhoneSubagent({
       status={unreachable ? `${unreachable} · ${phoneState(view)}` : phoneState(view)}
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
-      {waiting ? (
-        <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+      {/* The desktop's actions for each state: open, stop, follow up. */}
+      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+        <button
+          type="button"
+          className="q-btn secondary sm"
+          style={{ flex: 1 }}
+          disabled={!view.child_thread_id}
+          data-phone-subagent-open
+          onClick={() => {
+            openSubagentThread(view, via);
+          }}
+        >
+          {t("subagents.details.openThread")}
+        </button>
+        {ended ? null : (
           <button
             type="button"
-            className="q-btn secondary sm"
+            className="q-btn ghost sm"
             style={{ flex: 1 }}
-            disabled={!view.child_thread_id}
+            disabled={cancelling === stopKey}
+            data-phone-subagent-stop
             onClick={() => {
-              openSubagentThread(view, via);
+              if (via) void stopNestedSubagent({ ...rowFromView(view), via });
+              else void cancelSubagent(view);
             }}
           >
-            {t("approval.phone.details")}
+            {t("subagents.details.cancel")}
           </button>
+        )}
+        {waiting ? (
           <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
             {t("approval.phone.review")}
           </button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
+      {ended && !via ? <FollowUp view={view} /> : null}
     </SubagentRow>
   );
 }
@@ -252,6 +280,20 @@ function PhoneNativeSubagent({
         >
           {t("subagents.transcript.open")}
         </button>
+        {row.active ? (
+          <button
+            type="button"
+            className="q-btn ghost sm"
+            style={{ flex: 1 }}
+            data-phone-subagent-stop
+            onClick={() => {
+              if (row.via) void stopNestedSubagent(row);
+              else if (native) void stopNativeSubagent(thread.thread_id, native.task_id);
+            }}
+          >
+            {t("subagents.details.cancel")}
+          </button>
+        ) : null}
         {waiting ? (
           <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
             {t("approval.phone.review")}
@@ -303,6 +345,15 @@ export function PhonePanelSheet({
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
+  // A subagent line in the timeline asked for its transcript.
+  const focus = useSubagentStore((state) => state.focus);
+  const focusTranscript = useSubagentStore((state) => state.focusTranscript);
+  useEffect(() => {
+    if (!focus) return;
+    setTab("subagents");
+    setReading(focusTranscript ? focus : null);
+    clearSubagentFocus();
+  }, [focus, focusTranscript]);
 
   const review = () => {
     onClose();

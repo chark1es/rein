@@ -497,7 +497,7 @@ function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
  * continues with this message, on its own computer, and the row follows the
  * new turn.
  */
-function FollowUp({ view }: { view: SubagentView }) {
+export function FollowUp({ view }: { view: SubagentView }) {
   const { t } = useTranslation("thread");
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
