@@ -566,7 +566,10 @@ export function isTransientEvent(event: Event): boolean {
     event.type === "fs_changed" ||
     event.type === "fs_search_batch" ||
     // A host switched on or off: the whole list, sent live (ADR-057).
-    event.type === "hosts_changed"
+    event.type === "hosts_changed" ||
+    // A workflow, run or question changed (ADR-152): a hint to re-read, sent
+    // with the watermark. Dropping it would hide a new question.
+    event.type === "workflow_changed"
   );
 }
 

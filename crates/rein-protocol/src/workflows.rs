@@ -133,8 +133,18 @@ pub struct WorkflowDefinition {
     pub steps: Vec<WorkflowStepInfo>,
     /// The start form.
     pub payload: Vec<WorkflowPayloadField>,
-    /// The schedule, described ("Daily at 09:30 (Europe/Berlin)").
+    /// The schedule, described in English ("Daily at 09:30 (Europe/Berlin)")
+    /// for the CLI. A client formats `schedule_spec` in its own language.
     pub schedule: Option<String>,
+    /// The schedule itself. Absent from a daemon that predates it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub schedule_spec: Option<crate::schedules::ScheduleSpec>,
+    /// The IANA zone the schedule runs in. Absent from a daemon that
+    /// predates it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub schedule_timezone: Option<String>,
     /// The next scheduled run.
     pub next_run_at: Option<DateTime<Utc>>,
     /// Whether the file turns its webhook on.

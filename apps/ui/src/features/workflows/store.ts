@@ -80,6 +80,9 @@ export function setWorkflowRequesterForTests(
 export function resetWorkflowsForTests(): void {
   state = initialState;
   seenAsks.clear();
+  // A refresh an earlier test scheduled must not land in the next one.
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = null;
   for (const listener of listeners) listener();
 }
 
@@ -246,6 +249,27 @@ function scheduleAsksRefresh(): void {
   }, 150);
 }
 
+/**
+ * The connection the page's data belongs to: `switched` when the client is
+ * replaced (another computer, a sign-in), `ready` after every handshake,
+ * including a reconnect to the same computer.
+ */
+export type WorkflowConnectionChange = "switched" | "ready";
+
+const connectionListeners = new Set<(change: WorkflowConnectionChange) => void>();
+
+export function onWorkflowConnection(
+  listener: (change: WorkflowConnectionChange) => void,
+): () => void {
+  connectionListeners.add(listener);
+  return () => connectionListeners.delete(listener);
+}
+
+/** Tells the page a connection change; exported so tests need no socket. */
+export function notifyWorkflowConnection(change: WorkflowConnectionChange): void {
+  for (const listener of [...connectionListeners]) listener(change);
+}
+
 let unsubscribe: (() => void) | null = null;
 let unsubscribeReady: (() => void) | null = null;
 
@@ -255,6 +279,7 @@ function attach(client: ReturnType<typeof getClient>): void {
   unsubscribe = client.onEvent(({ event }) => applyWorkflowEvent(event));
   unsubscribeReady = client.onReady(() => {
     void loadWorkflowSettings();
+    notifyWorkflowConnection("ready");
   });
 }
 
@@ -269,6 +294,7 @@ export function ensureWorkflowEvents(): void {
     // A new computer may not speak workflows; its first handshake says.
     set({ supported: null, settings: null, asks: [] });
     seenAsks.clear();
+    notifyWorkflowConnection("switched");
     attach(client);
   });
   if (getState().connection.status === "online") void loadWorkflowSettings();

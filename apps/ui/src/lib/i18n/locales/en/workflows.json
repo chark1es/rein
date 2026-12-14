@@ -38,7 +38,8 @@
     "active_other": "{{count, number}} active",
     "activeQueued": "{{active, number}} active, {{queued, number}} queued",
     "version": "v{{version}}",
-    "run": "Run"
+    "run": "Run",
+    "scheduleIn": "{{schedule}} ({{zone}})"
   },
   "webhook": {
     "show": "Webhook",

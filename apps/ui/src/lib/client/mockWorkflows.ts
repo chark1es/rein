@@ -95,6 +95,8 @@ const DEFINITIONS: WorkflowDefinition[] = [
     ],
     payload: [],
     schedule: "Daily at 09:30 (Europe/Berlin)",
+    schedule_spec: { kind: "daily", time: "09:30" },
+    schedule_timezone: "Europe/Berlin",
     next_run_at: iso(-14 * 60 * MINUTE),
     webhook: true,
     concurrency: 2,

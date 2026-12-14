@@ -29,17 +29,30 @@ vi.mock("@/features/notifications/channel", () => ({
   notificationId: () => 7,
 }));
 
-import { resetWorkflowsPageForTests } from "./pageStore";
+import {
+  loadRuns,
+  resetWorkflowsPageForTests,
+  useWorkflowsPage,
+  type WorkflowsPageState,
+} from "./pageStore";
 import {
   applyWorkflowEvent,
   getWorkflowsState,
   loadWorkflowSettings,
+  notifyWorkflowConnection,
   resetWorkflowsForTests,
   setWorkflowRequesterForTests,
   setWorkflowsEnabled,
 } from "./store";
 import { WorkflowsLabsGroup } from "./WorkflowsLabs";
 import { runIdFromPath, WorkflowsPage } from "./WorkflowsPage";
+
+/** The page store as the last render saw it. */
+let probed = null as WorkflowsPageState | null;
+function Probe() {
+  probed = useWorkflowsPage((state) => state);
+  return null;
+}
 
 let backend: MockWorkflows;
 let requests: WorkflowRequest[];
@@ -61,7 +74,7 @@ function useBackend(): void {
 }
 
 beforeAll(async () => {
-  await ensureNamespaces(["workflows"]);
+  await ensureNamespaces(["workflows", "settings"]);
 });
 
 beforeEach(() => {
@@ -178,6 +191,74 @@ describe("the Workflows page", () => {
     await waitFor(() =>
       expect(requests).toContainEqual({ type: "retry", run_id: "wfr_demo_failed" }),
     );
+  });
+
+  it("renders a question's body as Markdown, not as `##` and `-`", async () => {
+    await turnOn();
+    render(<WorkflowsPage path="/library/workflows" />);
+    const card = await screen.findByRole("region", { name: "Question from Release" });
+    expect(within(card).getByRole("heading", { name: "rein 2.7.0" })).toBeTruthy();
+    expect(within(card).getAllByRole("listitem").length).toBe(3);
+    expect(card.textContent).not.toContain("## ");
+  });
+
+  it("describes a schedule in the reader's language", async () => {
+    await turnOn();
+    await i18n.changeLanguage("es");
+    await ensureNamespaces(["workflows", "settings"]);
+    try {
+      render(<WorkflowsPage path="/library/workflows" />);
+      expect(await screen.findByText("A diario · 09:30 (Europe/Berlin)")).toBeTruthy();
+      expect(screen.queryByText("Daily at 09:30 (Europe/Berlin)")).toBeNull();
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("drops what the previous computer said and re-reads after every handshake", async () => {
+    await turnOn();
+    render(
+      <>
+        <WorkflowsPage path="/library/workflows/runs/wfr_demo_release" />
+        <Probe />
+      </>,
+    );
+    expect(await screen.findByRole("heading", { name: "Release" })).toBeTruthy();
+    await waitFor(() => expect(probed?.runs?.length).toBeGreaterThan(0));
+
+    // A reconnect to the same computer re-reads the lists and the open run:
+    // events sent while it was away are not replayed.
+    requests = [];
+    act(() => notifyWorkflowConnection("ready"));
+    await waitFor(() => {
+      expect(requests).toContainEqual({ type: "runs", workflow: null, limit: 50 });
+      expect(requests).toContainEqual({ type: "list" });
+      expect(requests).toContainEqual({ type: "run", run_id: "wfr_demo_release" });
+    });
+
+    // A reply still on its way when the computer changes is dropped, and
+    // nothing from the old computer stays on screen.
+    let release = null as (() => void) | null;
+    setWorkflowRequesterForTests(
+      (request) =>
+        new Promise<ResponseBody>((resolve) => {
+          release = () =>
+            backend.handle(request, {
+              ok: resolve,
+              err: () => {},
+              transient: () => {},
+            });
+        }),
+    );
+    const late = loadRuns();
+    act(() => notifyWorkflowConnection("switched"));
+    expect(probed?.runs).toBeNull();
+    expect(probed?.details).toEqual({});
+    await act(async () => {
+      release?.();
+      await late;
+    });
+    expect(probed?.runs).toBeNull();
   });
 
   it("names a run's address", () => {

@@ -326,8 +326,13 @@
   overscroll-behavior: contain;
   color: var(--fg-2);
   line-height: 20px;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.q-wf-ask-body > :first-child {
+  margin-top: 0;
+}
+.q-wf-ask-body > :last-child {
+  margin-bottom: 0;
 }
 .q-wf-ask-actions {
   display: flex;

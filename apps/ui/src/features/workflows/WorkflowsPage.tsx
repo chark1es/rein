@@ -21,7 +21,9 @@ import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { PhoneLargeTitle, PhoneSettingsBack } from "@/components/shell/PhoneNav";
+import { Markdown } from "@/components/thread/Markdown";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { describeSchedule } from "@/features/schedules/scheduleForm";
 import type {
   ProtoError,
   WorkflowAsk,
@@ -45,6 +47,7 @@ import {
   startRun,
   useWorkflowsPage,
   useWorkflowsPageFeed,
+  watchRun,
   webhookPath,
 } from "./pageStore";
 import { answerAsk, setWorkflowsEnabled, useWorkflows } from "./store";
@@ -315,7 +318,18 @@ function DefinitionRow({
   }
 
   const meta: string[] = [t("definitions.steps", { count: definition.steps.length })];
-  if (definition.schedule) meta.push(definition.schedule);
+  // The schedule in the reader's language; a daemon that predates
+  // `schedule_spec` only sends its English description.
+  if (definition.schedule_spec) {
+    const described = describeSchedule(definition.schedule_spec);
+    meta.push(
+      definition.schedule_timezone
+        ? t("definitions.scheduleIn", { schedule: described, zone: definition.schedule_timezone })
+        : described,
+    );
+  } else if (definition.schedule) {
+    meta.push(definition.schedule);
+  }
   if (definition.webhook) meta.push(t("definitions.webhook"));
   if (definition.concurrency > 1) {
     meta.push(t("definitions.concurrency", { count: definition.concurrency }));
@@ -617,7 +631,12 @@ function AskCard({
         <span className="when">{formatRelativeTime(ask.asked_at, now)}</span>
       </div>
       <p className="q-wf-ask-title">{ask.title}</p>
-      {ask.body ? <div className="q-wf-ask-body">{ask.body}</div> : null}
+      {ask.body ? (
+        // The body is often an agent's reply: rendered like a message, with
+        // raw HTML left out and unsafe links dropped (react-markdown's
+        // defaults), never as literal `##` and `**`.
+        <Markdown text={ask.body} className="q-wf-ask-body" />
+      ) : null}
       <div className="q-wf-ask-actions">
         {showRun ? (
           <button
@@ -673,9 +692,7 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
   const retrying = useWorkflowsPage((state) => Boolean(state.pending[`retry:${runId}`]));
   const asks = useWorkflows((state) => state.asks);
   const [actionError, setActionError] = useState<ProtoError | null>(null);
-  useEffect(() => {
-    void loadRun(runId);
-  }, [runId]);
+  useEffect(() => watchRun(runId), [runId]);
 
   const back = isPhone ? null : (
     <button type="button" className="q-wf-crumb" onClick={() => go(WORKFLOWS_PATH)}>

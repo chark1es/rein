@@ -141,7 +141,7 @@ export const PANE_NAMESPACES = {
   issues: ["issues", "dialogs"],
   mcpPage: ["library", "dialogs", "settings"],
   skillsPage: ["library", "dialogs", "settings"],
-  workflowsPage: ["workflows"],
+  workflowsPage: ["workflows", "settings"],
   memory: ["memory", "dialogs", "settings"],
   pairing: ["pairing", "settings"],
   addComputer: ["pairing", "settings"],

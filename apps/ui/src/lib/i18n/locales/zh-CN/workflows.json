@@ -35,7 +35,8 @@
     "active_other": "{{count, number}} 个进行中",
     "activeQueued": "{{active, number}} 个进行中，{{queued, number}} 个排队",
     "version": "v{{version}}",
-    "run": "运行"
+    "run": "运行",
+    "scheduleIn": "{{schedule}}（{{zone}}）"
   },
   "webhook": {
     "show": "Webhook",

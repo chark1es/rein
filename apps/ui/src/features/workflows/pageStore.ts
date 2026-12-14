@@ -2,11 +2,23 @@
  * The Workflows page's data: definitions, runs and the open run. It loads
  * with the page and follows `workflow_changed` events only while the page is
  * mounted; the startup store (`store.ts`) keeps the settings and questions.
+ *
+ * Everything here belongs to one computer's connection. Switching computers
+ * clears it, and a reply that arrives after the switch is dropped, so the
+ * page never shows another computer's runs. Every handshake (a reconnect
+ * too) re-reads the lists and the open runs, since events sent while the
+ * connection was down are not replayed.
  */
 import { useEffect, useSyncExternalStore } from "react";
 import type { ProtoError, WorkflowDefinition, WorkflowRunDetail, WorkflowRunSummary } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
-import { expectBody, loadAsks, onWorkflowChanged, sendWorkflow } from "./store";
+import {
+  expectBody,
+  loadAsks,
+  onWorkflowChanged,
+  onWorkflowConnection,
+  sendWorkflow,
+} from "./store";
 
 export type WorkflowsPageState = {
   definitions: WorkflowDefinition[] | null;
@@ -33,6 +45,42 @@ const initialState: WorkflowsPageState = {
 let state = initialState;
 const listeners = new Set<() => void>();
 
+/** Bumped on every computer switch; a reply from an older one is dropped. */
+let epoch = 0;
+
+/** Runs a page has open, re-read after every handshake. */
+const openRuns = new Map<string, number>();
+
+/** Clears everything read from the previous computer. */
+function switchComputer(): void {
+  epoch += 1;
+  state = { ...initialState, pending: state.pending };
+  for (const listener of listeners) listener();
+}
+
+/** Re-reads what the page shows. */
+function reloadAll(): void {
+  void loadDefinitions();
+  void loadRuns();
+  void loadAsks();
+  for (const runId of openRuns.keys()) void loadRun(runId);
+}
+
+const STALE = Symbol("stale");
+
+/** Sends a request and gives its reply only if the computer is the same. */
+async function current<T>(request: () => Promise<T>): Promise<T | typeof STALE> {
+  const asked = epoch;
+  const result = await request();
+  return asked === epoch ? result : STALE;
+}
+
+// Cleared whether or not the page is open, so opening it later never shows
+// the previous computer's runs first.
+onWorkflowConnection((change) => {
+  if (change === "switched") switchComputer();
+});
+
 function set(patch: Partial<WorkflowsPageState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
@@ -51,6 +99,9 @@ export function useWorkflowsPage<T>(selector: (state: WorkflowsPageState) => T):
 
 export function resetWorkflowsPageForTests(): void {
   state = initialState;
+  openRuns.clear();
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = null;
   for (const listener of listeners) listener();
 }
 
@@ -62,33 +113,57 @@ function setPending(key: string, value: boolean): void {
 }
 
 export async function loadDefinitions(): Promise<void> {
+  const asked = epoch;
   try {
-    const body = expectBody(await sendWorkflow({ type: "list" }), "workflow_definitions");
+    const reply = await current(() => sendWorkflow({ type: "list" }));
+    if (reply === STALE) return;
+    const body = expectBody(reply, "workflow_definitions");
     set({ definitions: body.definitions, definitionsError: null });
   } catch (error) {
-    set({ definitionsError: toProtoError(error) });
+    if (asked === epoch) set({ definitionsError: toProtoError(error) });
   }
 }
 
 export async function loadRuns(): Promise<void> {
+  const asked = epoch;
   try {
-    const body = expectBody(
-      await sendWorkflow({ type: "runs", workflow: null, limit: 50 }),
-      "workflow_runs",
-    );
+    const reply = await current(() => sendWorkflow({ type: "runs", workflow: null, limit: 50 }));
+    if (reply === STALE) return;
+    const body = expectBody(reply, "workflow_runs");
     set({ runs: body.runs, runsError: null });
   } catch (error) {
-    set({ runsError: toProtoError(error) });
+    if (asked === epoch) set({ runsError: toProtoError(error) });
   }
 }
 
 export async function loadRun(runId: string): Promise<void> {
+  const asked = epoch;
   try {
-    const body = expectBody(await sendWorkflow({ type: "run", run_id: runId }), "workflow_run");
-    remember(body.run);
+    const reply = await current(() => sendWorkflow({ type: "run", run_id: runId }));
+    if (reply === STALE) return;
+    remember(expectBody(reply, "workflow_run").run);
   } catch (error) {
-    set({ detailErrors: { ...state.detailErrors, [runId]: toProtoError(error) } });
+    if (asked !== epoch) return;
+    const proto = toProtoError(error);
+    const details = { ...state.details };
+    // A run this computer does not have is not shown from an older read.
+    if (proto.code === "not_found") delete details[runId];
+    set({ details, detailErrors: { ...state.detailErrors, [runId]: proto } });
   }
+}
+
+/**
+ * Keeps a run open: reads it now and after every handshake until the
+ * returned function is called.
+ */
+export function watchRun(runId: string): () => void {
+  openRuns.set(runId, (openRuns.get(runId) ?? 0) + 1);
+  void loadRun(runId);
+  return () => {
+    const left = (openRuns.get(runId) ?? 1) - 1;
+    if (left > 0) openRuns.set(runId, left);
+    else openRuns.delete(runId);
+  };
 }
 
 function remember(run: WorkflowRunDetail): void {
@@ -123,13 +198,13 @@ export async function startRun(workflow: string, payload: Record<string, string>
 async function runAction(kind: "cancel" | "retry", runId: string): Promise<ProtoError | null> {
   setPending(`${kind}:${runId}`, true);
   try {
-    const body = expectBody(
-      await sendWorkflow(
+    const reply = await current(() =>
+      sendWorkflow(
         kind === "cancel" ? { type: "cancel", run_id: runId } : { type: "retry", run_id: runId },
       ),
-      "workflow_run",
     );
-    remember(body.run);
+    if (reply === STALE) return null;
+    remember(expectBody(reply, "workflow_run").run);
     void loadRuns();
     return null;
   } catch (error) {
@@ -162,9 +237,10 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 export function useWorkflowsPageFeed(enabled: boolean): void {
   useEffect(() => {
     if (!enabled) return;
-    void loadDefinitions();
-    void loadRuns();
-    void loadAsks();
+    reloadAll();
+    const stopConnection = onWorkflowConnection((change) => {
+      if (change === "ready") reloadAll();
+    });
     const changedRuns = new Set<string>();
     const stop = onWorkflowChanged((event) => {
       if (event.run_id) changedRuns.add(event.run_id);
@@ -173,12 +249,15 @@ export function useWorkflowsPageFeed(enabled: boolean): void {
         refreshTimer = null;
         void loadRuns();
         void loadDefinitions();
-        for (const runId of changedRuns) if (state.details[runId]) void loadRun(runId);
+        for (const runId of changedRuns) {
+          if (state.details[runId] || openRuns.has(runId)) void loadRun(runId);
+        }
         changedRuns.clear();
       }, 120);
     });
     return () => {
       stop();
+      stopConnection();
       if (refreshTimer) clearTimeout(refreshTimer);
     };
   }, [enabled]);

@@ -41,7 +41,8 @@
     "active_other": "{{count, number}} activas",
     "activeQueued": "{{active, number}} activas, {{queued, number}} en cola",
     "version": "v{{version}}",
-    "run": "Ejecutar"
+    "run": "Ejecutar",
+    "scheduleIn": "{{schedule}} ({{zone}})"
   },
   "webhook": {
     "show": "Webhook",

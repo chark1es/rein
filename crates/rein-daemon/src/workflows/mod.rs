@@ -557,6 +557,8 @@ impl WorkflowService {
                     steps: Vec::new(),
                     payload: Vec::new(),
                     schedule: None,
+                    schedule_spec: None,
+                    schedule_timezone: None,
                     next_run_at: None,
                     webhook: false,
                     concurrency: 0,
@@ -564,8 +566,8 @@ impl WorkflowService {
                     queued_runs: queued,
                 }),
                 Ok(definition) => {
-                    let (schedule, next_run_at) = match &definition.trigger.schedule {
-                        None => (None, None),
+                    let (schedule, zone, next_run_at) = match &definition.trigger.schedule {
+                        None => (None, None, None),
                         Some(spec) => {
                             let zone = definition
                                 .trigger
@@ -579,6 +581,7 @@ impl WorkflowService {
                             };
                             (
                                 Some(format!("{} ({zone})", crate::schedules::describe(spec))),
+                                Some(zone),
                                 next,
                             )
                         }
@@ -597,6 +600,8 @@ impl WorkflowService {
                             .collect(),
                         payload: definition.payload.clone(),
                         schedule,
+                        schedule_spec: definition.trigger.schedule.clone(),
+                        schedule_timezone: zone,
                         next_run_at,
                         webhook: definition.trigger.webhook,
                         concurrency: definition.concurrency,

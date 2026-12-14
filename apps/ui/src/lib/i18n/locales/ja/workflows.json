@@ -35,7 +35,8 @@
     "active_other": "実行中 {{count, number}} 件",
     "activeQueued": "実行中 {{active, number}} 件、待機中 {{queued, number}} 件",
     "version": "v{{version}}",
-    "run": "実行"
+    "run": "実行",
+    "scheduleIn": "{{schedule}}（{{zone}}）"
   },
   "webhook": {
     "show": "Webhook",
