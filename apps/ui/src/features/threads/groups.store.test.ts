@@ -72,6 +72,7 @@ const fake = vi.hoisted(() => {
         handlers.groups.push(listener);
         return () => undefined;
       },
+      onMachineAppearance: () => () => undefined,
       replayReady(info: ReadyInfo) {
         for (const listener of handlers.ready) listener(info);
       },
