@@ -3,6 +3,20 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **See a dev server running on another computer, from any device.** When the agent or a terminal
+  in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
+  `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
+  through a local forward on the desktop and phone apps, which carry the page over the same
+  encrypted connection (hot reload included). The phone's button reads **Open on this device**.
+  The hosted web app lists the servers and says to open them in the desktop or phone app. Each
+  computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
+  opening a server from another device needs terminal access. Set `REIN_PORT_DISCOVERY=0` on a
+  computer to stop it looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers

@@ -10326,3 +10326,91 @@ page is the same at phone width; the existing group heading and row styles alrea
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
+
+## ADR-139: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
+
+**Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).
+
+**Problem.** "Viewing a dev server from another device." An agent that starts `npm run dev` on a
+desktop or a server leaves a page on `localhost:5173` of that computer, which no other device can
+reach: the Preview tab rendered workspace HTML files only, and the daemon knew nothing about the
+ports its threads opened. T3 Code lists such ports per thread, forwards them to the desktop and
+opens them on the phone; rein needed the same in its own terms: a Rust daemon, one typed protocol,
+clients that are views, and an end-to-end encrypted connection that may run through the relay.
+
+### Decision
+
+**The daemon discovers ports per thread, and only while someone looks.**
+`local_servers::LocalServerService` walks the process tree from each live harness session's
+process (`HarnessSession::process_id`, recorded with the session's generation when it goes live)
+and each running terminal's shell, and lists the loopback or every-interface TCP listeners those
+descendants own. The harness process's own ports are left out; a terminal's shell is kept, since
+`exec` replaces it with the server. Linux reads `/proc`, macOS runs `ps` and `lsof` (bounded, and
+only for the owned pids), Windows calls `GetExtendedTcpTable` and a Toolhelp snapshot; the parsers
+are pure and tested with fixtures on every platform, and each platform has a real-listener test
+(Windows runs in the Windows CI job). The scanner sleeps until a connection watches a thread, then
+scans every two seconds and publishes a new snapshot only when an answer changed.
+`REIN_PORT_DISCOVERY=0` turns it off.
+
+**The protocol is additive.** `ClientRequest::LocalServers { request }` carries `watch`,
+`open_tunnel`, `close_tunnel`, `get_settings` and `set_tunnel_enabled`. A watch answers with the
+thread's `LocalServersView` and pushes `local_servers_changed` until a newer watch or the
+connection ends; a replaced watch still answers its request. `hello.local_servers` says a daemon
+understands all of this; a client never sends it to one that does not and says to update that
+computer instead. `tunnel_closed` reports a tunnel's end. Watch and open run off the connection's
+request loop, since they wait on a scan or a dial.
+
+**A tunnel is raw bytes over the existing connection, to a listed port only.** `open_tunnel` names
+a thread and a port, never a host. The daemon refuses a port that the thread's current list (or one
+fresh scan) does not name, then dials `127.0.0.1`, then `::1`. Bytes travel as two new binary kinds,
+`tunnel_data` (7; an empty payload is a half-close) and `tunnel_ack` (8; `seq` is the running total
+consumed), each direction with a 256 KiB window. The daemon sends the server's bytes only after
+the client's first ack, which proves the client has the stream id, so nothing arrives before its
+stream. A client past its window loses the tunnel. Stream ids belong to the connection, and the
+`terminal` scope is checked on every frame, not only on open.
+
+**Who may do what.** Listing needs `view`. A tunnel needs `terminal`: it is a TCP connection into
+the computer, and a device that may type into a shell could reach the same port with `curl`
+anyway, so the per-thread list is what keeps the tunnel from being an open proxy, and the scope is
+what decides who gets one. View-only devices see the list and a note saying why they cannot open
+it. The **Preview tunnel** setting needs `admin` to change.
+
+**The computer decides with one switch.** Settings → Sharing & access → **Preview tunnel**, per
+computer, on by default (`preview-tunnel.json`; a file that exists but cannot be read is off, since
+the tunnel reaches into the machine). Off refuses new tunnels, closes every open one through a
+watch every tunnel follows, and tells watchers their availability changed.
+
+**Each client opens a page the way it can.**
+
+- Same computer (the plain loopback socket): `http://localhost:<port>/` in the Preview tab.
+- Desktop and phone apps: a **local forward**. `rein-port-forward`, a dependency-free crate both
+  Tauri shells use by path, listens on `127.0.0.1:<free port>`; the view carries each accepted
+  connection through its own tunnel (`features/servers/tunnelForward.ts`). Events reach the view by
+  a long-polled `forward_next` answered with raw bytes; the server's bytes go back as a raw
+  `forward_write` body. The shell's reader runs at most one window past the credit the daemon's
+  acks grant, so the page waits instead of the app buffering. The phone's button reads **Open on
+  this device** and shows the page in its panel sheet. The shells' CSP allows frames from
+  `http://127.0.0.1:*` and `http://localhost:*`.
+- Hosted web app: **no tunnel, a plain message.** A service worker could rewrite a page's fetches,
+  but not its WebSockets (hot reload), not absolute `localhost` URLs a dev server writes into its
+  own pages, and not a page opened in another tab; it would work for some servers and fail
+  confusingly for most. The list shows the servers and says to open the thread in the desktop or
+  phone app.
+- Demo mode lists two demo servers and draws a demo page; nothing is tunnelled.
+
+The page frame keeps the server's own origin (`allow-same-origin` there means the server's
+origin, never the app's) and has no top-navigation grant.
+
+### Consequences
+
+- A thread's dev server can be checked from a phone or a second computer without exposing a port
+  to the network; the relay sees only encrypted frames.
+- While a forward is open, any program on the device can connect to its port, as with `ssh -L`.
+  Forwards end when the server leaves the list, the tunnel is turned off, or the app quits.
+- A server that re-parents itself away from the thread (a daemonised `setsid`) is not listed. On
+  Windows a recycled parent pid could attribute an unrelated process to a thread; the list is
+  advisory and the tunnel is gated by the `terminal` scope, so this widens nothing.
+- The UI's Preview tab gains a Servers list and a page view; the phone shows the Preview segment
+  while the thread has servers.
+- The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
+  forward plumbing in the view.
