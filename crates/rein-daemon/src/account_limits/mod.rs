@@ -1153,6 +1153,53 @@ impl AccountLimitService {
     }
 }
 
+/// How full a limit window must be for its account to count as near its
+/// limit. Suggested prompts stop there (ADR-143): each one is a request
+/// against the same plan.
+pub const NEAR_LIMIT_PERCENT: f64 = 90.0;
+
+impl crate::threads::AccountLimitGauge for AccountLimitService {
+    /// Answers from this machine's last reads only; it never starts one. A
+    /// harness nothing has read yet is not near its limit.
+    fn near_limit(&self, harness: HarnessKind) -> bool {
+        let state = self.lock();
+        near_limit_in(
+            state.cache.values().filter_map(|cached| cached.read.as_ref()),
+            harness,
+            Utc::now(),
+        )
+    }
+}
+
+/// Whether every account `harness` can run on in `sources` is near or over a
+/// limit: a window other than credits at [`NEAR_LIMIT_PERCENT`] or more, or a
+/// cooldown that has not ended. A harness with no account read is not.
+///
+/// Every account, because a proxy rotates between the ones it holds: one
+/// full account does not stop the harness.
+fn near_limit_in<'a>(
+    sources: impl Iterator<Item = &'a AccountLimitSource>,
+    harness: HarnessKind,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let mut accounts = sources
+        .flat_map(|source| source.accounts.iter())
+        .filter(|account| account.harness == Some(harness) && account.state == AccountLimitState::Ok)
+        .peekable();
+    if accounts.peek().is_none() {
+        return false;
+    }
+    accounts.all(|account| {
+        account.cooling_until.is_some_and(|until| until > now)
+            || account.windows.iter().any(|window| {
+                window.kind != rein_protocol::LimitWindowKind::Credits
+                    && window
+                        .used_percent
+                        .is_some_and(|used| used >= NEAR_LIMIT_PERCENT)
+            })
+    })
+}
+
 /// The words shown for a local harness whose limit read failed, chosen by
 /// the kind of failure alone.
 fn local_failure(error: &HarnessError) -> &'static str {
@@ -1347,6 +1394,55 @@ fn provider_for(kind: HarnessKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(harness: HarnessKind, kind: rein_protocol::LimitWindowKind, used: f64) -> AccountLimit {
+        AccountLimit {
+            harness: Some(harness),
+            state: AccountLimitState::Ok,
+            windows: vec![rein_protocol::LimitWindow {
+                kind,
+                used_percent: Some(used),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn source(accounts: Vec<AccountLimit>) -> AccountLimitSource {
+        AccountLimitSource {
+            accounts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn near_a_limit_is_every_account_of_the_harness_at_ninety_percent() {
+        use rein_protocol::LimitWindowKind::{Credits, Session, Weekly};
+        let now = Utc::now();
+        let claude = HarnessKind::ClaudeCode;
+        let near = |sources: &[AccountLimitSource]| near_limit_in(sources.iter(), claude, now);
+        // Nothing read: not near.
+        assert!(!near(&[]));
+        assert!(!near(&[source(vec![account(claude, Session, 40.0)])]));
+        assert!(near(&[source(vec![account(claude, Weekly, 90.0)])]));
+        // Another harness's full account says nothing about this one.
+        assert!(!near(&[source(vec![account(HarnessKind::Codex, Session, 99.0)])]));
+        // Credits running low are not a plan limit.
+        assert!(!near(&[source(vec![account(claude, Credits, 99.0)])]));
+        // One full account of two: the other still serves the harness.
+        assert!(!near(&[source(vec![
+            account(claude, Session, 95.0),
+            account(claude, Session, 10.0),
+        ])]));
+        // A cooldown that has not ended counts as near.
+        let mut cooling = account(claude, Session, 0.0);
+        cooling.cooling_until = Some(now + chrono::Duration::minutes(5));
+        assert!(near(&[source(vec![cooling])]));
+        // A signed-out account is not one the harness runs on.
+        let mut signed_out = account(claude, Session, 99.0);
+        signed_out.state = AccountLimitState::SignedOut;
+        assert!(!near(&[source(vec![signed_out])]));
+    }
 
     #[test]
     fn the_local_key_names_its_harnesses() {

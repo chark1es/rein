@@ -489,3 +489,4 @@ export type * from "./WorktreeOrigin";
 export type * from "./WorktreeRequest";
 export type * from "./WorktreeSettings";
 export type * from "./WorktreeStatus";
+export type * from "./SuggestedPrompt";

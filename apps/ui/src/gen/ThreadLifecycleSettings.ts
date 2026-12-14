@@ -37,4 +37,13 @@ snooze_presets?: Array<SnoozePresetSetting>,
  * conversation. On by default; a thread can opt out on its own. A save
  * from a client that predates it turns it back on.
  */
-continue_after_restart?: boolean, };
+continue_after_restart?: boolean, 
+/**
+ * Suggest next prompt (ADR-143, T3 Code's setting of the same name):
+ * after a Claude Code or Codex turn completes, the harness predicts the
+ * person's next message and the empty composer offers it. On by default.
+ * The daemon always answers with it; an older daemon omits it, and a
+ * client then hides the switch. A save from a client that predates it
+ * turns it back on.
+ */
+suggest_next_prompt?: boolean, };

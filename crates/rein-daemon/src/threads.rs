@@ -295,6 +295,41 @@ pub trait LinkFactsSource: Send + Sync {
     fn end_watches(&self, _thread_id: &ThreadId) {}
 }
 
+/// How close a harness's account is to its limit, as the Usage page's
+/// metering last read it (ADR-064/065).
+///
+/// Asked from a harness adapter's reader task and under a thread's record
+/// lock, so it answers from memory and never starts a read.
+pub trait AccountLimitGauge: Send + Sync {
+    /// Whether the account `harness` runs on is near or over a limit.
+    fn near_limit(&self, harness: HarnessKind) -> bool;
+}
+
+/// The daemon's answer, for one thread's session, to "may the harness spend a
+/// request on a suggested prompt now?" (ADR-143): the machine's setting is on
+/// and the account is not near its limit.
+struct SuggestionPolicy {
+    settings: Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>,
+    gauge: Option<Arc<dyn AccountLimitGauge>>,
+    harness: HarnessKind,
+}
+
+impl SuggestionPolicy {
+    fn allows(
+        settings: &crate::thread_lifecycle::ThreadLifecycleSettingsStore,
+        gauge: Option<&Arc<dyn AccountLimitGauge>>,
+        harness: HarnessKind,
+    ) -> bool {
+        settings.suggest_next_prompt() && !gauge.is_some_and(|gauge| gauge.near_limit(harness))
+    }
+}
+
+impl rein_harness::PromptSuggestionPolicy for SuggestionPolicy {
+    fn allow(&self) -> bool {
+        Self::allows(&self.settings, self.gauge.as_ref(), self.harness)
+    }
+}
+
 /// One-shot wake-ups rein's scheduler will deliver into threads (ADR-078).
 ///
 /// Read under a thread's record lock, so it must answer from memory and never
@@ -1046,6 +1081,10 @@ struct Inner {
     link_facts: std::sync::OnceLock<Arc<dyn LinkFactsSource>>,
     /// Scheduled wake-ups, installed once by the daemon (ADR-078).
     wakeups: std::sync::OnceLock<Arc<dyn WakeupSource>>,
+    /// How close each harness's account is to its limit, installed once by
+    /// the daemon (ADR-064/065); suggested prompts skip one that is close
+    /// (ADR-143).
+    limit_gauge: std::sync::OnceLock<Arc<dyn AccountLimitGauge>>,
     /// How many working subagent children each parent has, by thread id, as
     /// the last tick counted them.
     working_children: std::sync::Mutex<HashMap<String, u32>>,
@@ -1807,6 +1846,10 @@ struct ThreadRecord {
     waits: crate::thread_waits::ThreadWaits,
     /// The title model is writing a new title now (ADR-112). Memory only.
     title_generating: bool,
+    /// The harness's prediction of the person's next message (ADR-143).
+    /// Memory only: set after a completed turn, cleared when the next turn
+    /// starts, on a rewind and on a harness switch.
+    suggested_prompt: Option<rein_protocol::SuggestedPrompt>,
     /// Bumped by every manual rename, so a regenerated title that finishes
     /// after one can tell it lost the race and is dropped.
     rename_epoch: u64,
@@ -3756,6 +3799,7 @@ impl ThreadRecord {
             steer: rein_harness::capabilities(self.meta.harness).steer,
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
+            suggested_prompt: self.suggested_prompt.clone(),
             previous_harnesses: self.meta.previous_harnesses.clone(),
             side_chat_of: self.meta.side_chat_of.clone(),
             pull_request: self.pull_request.clone(),
@@ -4103,6 +4147,9 @@ impl ThreadRecord {
         self.meta.restart.interrupted = None;
         self.transport_error_reported = None;
         self.transport_report = None;
+        // Whatever starts now answers the suggestion, or makes it stale
+        // (ADR-143).
+        self.suggested_prompt = None;
         // Read from the checkout's files, never by running git: this runs
         // with the thread locked (ADR-125). A layout the files do not settle
         // (reftable) keeps the branch the thread last knew.
@@ -5414,6 +5461,7 @@ impl ThreadManager {
             )),
             link_facts: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
+            limit_gauge: std::sync::OnceLock::new(),
             working_children: std::sync::Mutex::new(HashMap::new()),
             idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
             last_idle_check: std::sync::Mutex::new(None),
@@ -5700,6 +5748,9 @@ impl ThreadManager {
             .await
             .map_err(ManagerError::InvalidRequest)?;
         self.inner.request_settlement_sweep();
+        if !saved.suggest_next_prompt {
+            self.inner.clear_prompt_suggestions().await;
+        }
         Ok(saved)
     }
 
@@ -5731,6 +5782,12 @@ impl ThreadManager {
     /// Installs the scheduler's wake-ups; later calls are ignored.
     pub fn set_wakeup_source(&self, source: Arc<dyn WakeupSource>) {
         let _ = self.inner.wakeups.set(source);
+    }
+
+    /// Installs the account-limit gauge suggested prompts consult (ADR-143);
+    /// later calls are ignored.
+    pub fn set_limit_gauge(&self, gauge: Arc<dyn AccountLimitGauge>) {
+        let _ = self.inner.limit_gauge.set(gauge);
     }
 
     /// Adds a hook told whenever a thread settles (guest links, watches).
@@ -6809,6 +6866,7 @@ impl ThreadManager {
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
+            suggested_prompt: None,
             rename_epoch: 0,
             pull_request: None,
         };
@@ -7090,6 +7148,7 @@ impl ThreadManager {
             switch_lock: Arc::new(Mutex::new(())),
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
+            suggested_prompt: None,
             rename_epoch: 0,
             pull_request: None,
         };
@@ -7645,6 +7704,7 @@ impl ThreadManager {
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
+            suggested_prompt: None,
             rename_epoch: 0,
             pull_request: None,
         };
@@ -8096,6 +8156,9 @@ impl ThreadManager {
         for turn in &removed {
             record.meta.provider_turns.remove(turn.as_str());
         }
+        // A suggestion predicted from the turns being cut is about a
+        // conversation that no longer ends there (ADR-143).
+        record.suggested_prompt = None;
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -11551,6 +11614,8 @@ impl ThreadManager {
             // reports how full that is.
             record.context_window = None;
             record.meta.context = None;
+            // The old harness's prediction is not the new one's (ADR-143).
+            record.suggested_prompt = None;
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,
@@ -14287,6 +14352,79 @@ impl Inner {
         open
     }
 
+    /// The suggestion gate a session of this thread starts with (ADR-143),
+    /// or `None` when it never suggests.
+    ///
+    /// Only Claude Code and Codex suggest, and only for a thread someone types
+    /// in: a subagent's thread has nobody at its composer. Claude Code decides
+    /// for the life of the session (the CLI is started with the flag or
+    /// without), so it gets a gate only while the setting is on; Codex asks
+    /// the gate before every sample, so a switch flipped later applies to its
+    /// live session too.
+    fn prompt_suggestion_gate(&self, meta: &ThreadMeta) -> Option<rein_harness::PromptSuggestions> {
+        if !rein_harness::prompt_suggestions::supported(meta.harness)
+            || meta.parent_thread_id.is_some()
+        {
+            return None;
+        }
+        let settings = self.lifecycle_settings_store();
+        if meta.harness == HarnessKind::ClaudeCode && !settings.suggest_next_prompt() {
+            return None;
+        }
+        Some(rein_harness::PromptSuggestions::new(Arc::new(SuggestionPolicy {
+            settings,
+            gauge: self.limit_gauge.get().cloned(),
+            harness: meta.harness,
+        })))
+    }
+
+    /// Offers a suggestion the harness predicted on the thread's summary.
+    /// Answers whether the summary changed.
+    ///
+    /// Dropped when it can no longer be the next message: a turn runs or a
+    /// message waits in the queue, the thread is held by a limit, or the
+    /// setting was turned off or the account got close to its limit since the
+    /// harness was asked.
+    fn offer_prompt_suggestion(&self, record: &mut ThreadRecord, text: String) -> bool {
+        if record.closed
+            || record.active.is_some()
+            || !record.meta.queued.is_empty()
+            || record.limit.is_some()
+            || !SuggestionPolicy::allows(
+                &self.lifecycle_settings_store(),
+                self.limit_gauge.get(),
+                record.meta.harness,
+            )
+        {
+            return false;
+        }
+        let (Some(turn_id), Some(text)) = (
+            record.last_turn_id.clone(),
+            rein_harness::prompt_suggestions::clean(&text),
+        ) else {
+            return false;
+        };
+        let offered = rein_protocol::SuggestedPrompt { text, turn_id };
+        if record.suggested_prompt.as_ref() == Some(&offered) {
+            return false;
+        }
+        record.suggested_prompt = Some(offered);
+        true
+    }
+
+    /// Takes every thread's suggestion down (the setting was turned off).
+    async fn clear_prompt_suggestions(&self) {
+        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            let mut record = handle.lock().await;
+            if record.suggested_prompt.take().is_some()
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to take down a suggested prompt");
+            }
+        }
+    }
+
     /// Keeps the commands a thread's session just advertised.
     fn remember_advertised_commands(
         &self,
@@ -14469,6 +14607,7 @@ impl Inner {
                 closed: false,
                 waits: crate::thread_waits::ThreadWaits::default(),
                 title_generating: false,
+                suggested_prompt: None,
                 rename_epoch: 0,
                 pull_request: None,
             };
@@ -15535,6 +15674,7 @@ impl Inner {
             }
             let effort_named = record.meta.effort_named.unwrap_or(true);
             let spec = SessionSpec {
+                prompt_suggestions: self.prompt_suggestion_gate(&record.meta),
                 session_instructions: None,
                 effort_named,
                 workspace,
@@ -18212,6 +18352,16 @@ impl Inner {
                 self.remember_advertised_commands(&record.meta, commands);
                 continue;
             }
+            // A predicted next prompt describes the thread, not a turn: it is
+            // offered on the summary and never journalled (ADR-143).
+            if let HarnessEvent::PromptSuggestion { text } = event {
+                if self.offer_prompt_suggestion(&mut record, text) {
+                    if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
+                        tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to publish a suggested prompt");
+                    }
+                }
+                continue;
+            }
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
                     match record.active.as_mut() {
@@ -18528,7 +18678,7 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. } => {}
+                HarnessEvent::CommandsAdvertised { .. } | HarnessEvent::PromptSuggestion { .. } => {}
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again
@@ -22179,6 +22329,7 @@ mod tests {
     mod extras;
     mod lifecycle;
     mod restart_resume;
+    mod suggestions;
     mod write_path;
 
     use rein_harness::FakeHarness;

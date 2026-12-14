@@ -1011,6 +1011,11 @@ impl DaemonBuilder {
             }),
         );
 
+        // Suggested prompts stop near an account's limit (ADR-143).
+        manager.set_limit_gauge(
+            Arc::clone(&account_limits) as Arc<dyn crate::threads::AccountLimitGauge>
+        );
+
         // Updating this machine from another rein (ADR-095).
         // A restart stops running turns and harness installs (ADR-138).
         let host_updates = crate::host_update::HostUpdateService::production(

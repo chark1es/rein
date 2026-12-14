@@ -296,6 +296,12 @@
       "continue": "重启后继续线程",
       "continueHint": "更新、崩溃或重启电脑后，被 rein 打断的轮次会在智能体能恢复对话时自动继续。其余的会等你点“继续”。",
       "updateDaemon": "请在这台电脑上更新 rein，才能在重启后继续线程。"
+    },
+    "suggestions": {
+      "title": "建议",
+      "suggest": "建议下一条提示词",
+      "suggestHint": "Claude Code 或 Codex 的一轮结束后，空白的输入框会给出你接下来可能发送的消息。每条建议都是一次计入你套餐的缓存请求，账户接近限额时会跳过。需要 Claude Code 2.1.341 或 Codex 0.165 及以上版本；更早的版本不会给出建议。已打开的 Claude Code 对话在下次会话开始时应用更改。",
+      "updateDaemon": "在这台电脑上更新 rein 以获得建议的提示词。"
     }
   },
   "schedules": {

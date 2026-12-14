@@ -1878,6 +1878,49 @@ body {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+/* A suggested next prompt (ADR-143): the Tab keycap beside the composer's
+   footer actions takes it. Quiet like the stash button; it never takes focus. */
+.q-suggest-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--fg-3);
+}
+.q-suggest-tab kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+}
+.q-suggest-tab:hover {
+  background: var(--hover);
+  color: var(--fg-2);
+}
+/* The phone's tap target for the same: where the send button sits while the
+   box is empty. */
+.q-suggest-use {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  font-size: 13px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.q-suggest-use:active {
+  background: var(--hover);
+}
 /* A sidebar thread held over the composer it would be referenced in. */
 .q-composer.q-drop-ref {
   box-shadow: inset 0 0 0 1px var(--ring);

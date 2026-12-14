@@ -40,6 +40,7 @@ mod homes;
 pub mod models;
 mod opencode;
 pub mod process_job;
+pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
 pub mod stats;
@@ -78,9 +79,10 @@ pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
     Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
     SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
-    SettingChange, StartSpec, SteerCount, test_spec,
+    SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
+pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
@@ -211,6 +213,14 @@ pub struct SessionSpec {
     /// the channel ignores it; the daemon then sends the block with the first
     /// prompt instead.
     pub session_instructions: Option<String>,
+    /// The gate for suggested next prompts (ADR-143), when this session may
+    /// make them.
+    ///
+    /// Only Claude Code and Codex read it, and only on a CLI new enough for
+    /// it ([`prompt_suggestions::version_supported`]); an older one starts as
+    /// before, without suggestions. The adapter asks the gate before each
+    /// request it would spend on one.
+    pub prompt_suggestions: Option<PromptSuggestions>,
 }
 
 /// One message from the user or daemon to the harness.
@@ -362,6 +372,17 @@ pub enum HarnessEvent {
         tasks: Vec<NativeBackgroundTask>,
         /// When the harness will start a turn by itself, when it scheduled one.
         wakeup_at: Option<DateTime<Utc>>,
+    },
+    /// The harness predicted the person's next message after a completed
+    /// turn (ADR-143).
+    ///
+    /// Only sent by a session whose spec carried
+    /// [`SessionSpec::prompt_suggestions`]. The text is already cleaned
+    /// ([`prompt_suggestions::clean`]). The daemon offers it only while no
+    /// turn runs, and drops it when one starts.
+    PromptSuggestion {
+        /// The predicted message.
+        text: String,
     },
     /// The turn finished.
     TurnCompleted {

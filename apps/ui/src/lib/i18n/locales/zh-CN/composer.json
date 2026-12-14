@@ -293,5 +293,10 @@
     "serviceDown": "此浏览器的语音服务没有响应。请在 设置 → 语音 中选择“主机”。",
     "unavailable": "此设备尚未设置语音输入",
     "openSettings": "语音设置"
+  },
+  "suggestion": {
+    "use": "使用建议",
+    "useTitle": "使用建议的提示词（Tab）",
+    "announce": "建议的下一条提示词：{{text}}。按 Tab 使用，按 Escape 忽略。"
   }
 }

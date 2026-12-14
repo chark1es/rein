@@ -20,6 +20,9 @@ pub const LIFECYCLE_V2: &str = "lifecycle_v2";
 pub struct ThreadLifecycleSettingsStore {
     path: Option<PathBuf>,
     value: RwLock<ThreadLifecycleSettings>,
+    /// `suggest_next_prompt`, readable without waiting: a harness adapter
+    /// asks it from its reader task (ADR-143).
+    suggest_next_prompt: std::sync::atomic::AtomicBool,
 }
 
 impl ThreadLifecycleSettingsStore {
@@ -38,6 +41,7 @@ impl ThreadLifecycleSettingsStore {
         };
         Self {
             path: Some(path),
+            suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggest_next_prompt),
             value: RwLock::new(with_snooze_presets(value, None)),
         }
     }
@@ -46,6 +50,7 @@ impl ThreadLifecycleSettingsStore {
     pub fn in_memory(value: ThreadLifecycleSettings) -> Self {
         Self {
             path: None,
+            suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggest_next_prompt),
             value: RwLock::new(with_snooze_presets(value, None)),
         }
     }
@@ -53,6 +58,12 @@ impl ThreadLifecycleSettingsStore {
     /// The current settings.
     pub async fn get(&self) -> ThreadLifecycleSettings {
         self.value.read().await.clone()
+    }
+
+    /// Whether **Suggest next prompt** is on (ADR-143). Never waits.
+    pub fn suggest_next_prompt(&self) -> bool {
+        self.suggest_next_prompt
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The current settings, read-locked until the guard drops.
@@ -99,6 +110,10 @@ impl ThreadLifecycleSettingsStore {
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("could not save {}: {error}", path.display()))?;
         }
+        self.suggest_next_prompt.store(
+            settings.suggest_next_prompt,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         *value = settings.clone();
         Ok(settings)
     }
@@ -624,6 +639,7 @@ mod tests {
             keep_pull_requests: true,
             snooze_presets: Some(rein_protocol::default_snooze_presets()),
             continue_after_restart: true,
+            suggest_next_prompt: false,
         };
         store.set(never.clone()).await.unwrap();
         assert!(
@@ -637,5 +653,23 @@ mod tests {
         );
         let reloaded = ThreadLifecycleSettingsStore::load(path).await;
         assert_eq!(reloaded.get().await, never);
+        // The switch adapters read without waiting follows the saved value.
+        assert!(!store.suggest_next_prompt());
+        assert!(!reloaded.suggest_next_prompt());
+    }
+
+    /// A settings file written before suggested prompts (ADR-143) turns them on.
+    #[tokio::test]
+    async fn an_older_settings_file_suggests_next_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        std::fs::write(
+            &path,
+            br#"{"auto_settle_after_days":7,"settle_on_merge":true,"keep_pull_requests":false}"#,
+        )
+        .unwrap();
+        let store = ThreadLifecycleSettingsStore::load(path).await;
+        assert!(store.get().await.suggest_next_prompt);
+        assert!(store.suggest_next_prompt());
     }
 }
