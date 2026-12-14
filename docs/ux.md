@@ -454,12 +454,17 @@ view, where the thread's composer will be.
 On a phone the nav bar's back button names the screen under the draft:
 "‹ Inbox" over the inbox, "‹ Back" over a thread. The heading sits a third of
 the way down the free space with "on ‹machine› ›" under it (a monitor icon, as
-on T3's phone app), and Local or New worktree sits over the composer at the
-bottom. The box asks "Ask anything" and attaches with a plus. When the window
-is 440 px tall or less (under T3's 380 px of room once the nav bar is taken,
-as with the keyboard up), the draft goes compact like T3's: no heading, and
-the project and machine sit over the composer instead. The composer fits the
-room it has: attached files scroll and the box shrinks before Start's row.
+on T3's phone app). Local or New worktree sits over the composer at the
+bottom, as one tap that switches between them (its icon and the mode, no
+menu). The box asks "Ask anything" and attaches with a plus. Like T3's, the
+draft measures the room the heading has between the nav bar and the dock (the
+keyboard, files and a long prompt all take from it): when the heading, its
+row and its padding would not fit, it goes compact (no heading; the project
+and machine sit over the composer) and it comes back only with room to spare,
+so the two never alternate. The first paint guesses from the window (440 px
+or less is compact). The dock gives way in order: notices (capped, then
+scrolling), then attached files, then the text, never below the box's two
+lines and its controls row, so Start stays on screen.
 
 On a phone the chooser and the draft are full screen, and the composer's
 controls are one row that scrolls sideways so Start stays in reach.

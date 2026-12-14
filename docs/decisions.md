@@ -10368,8 +10368,12 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
 - **The phone is T3's new-task screen.** Nav bar "‹ Inbox · New thread" ("‹ Back" over a
   thread); the heading in two lines ("What should we build" / "in ‹project›?") a third of the way
   down the free space, "on ‹machine›" under it; Local or New worktree over the composer at the
-  bottom. A window of 440 px or less (T3's 380 px of room plus rein's nav bar) goes compact:
-  no heading, the project and machine over the composer.
+  bottom, a one-tap toggle as on T3's phone app. Like T3 (its 380 px of room after header and
+  keyboard), the draft measures the room the heading has and goes compact (no heading, the
+  project and machine over the composer) when the heading, its row and padding would not fit;
+  it comes back only with 16 px to spare, counting the row the dock gives up, so it never
+  alternates. A window of 440 px or less is only the first paint's guess. The dock gives way in
+  a fixed order: notices, then files, then text, never the box's two lines or its controls row.
 
 ### Consequences
 
