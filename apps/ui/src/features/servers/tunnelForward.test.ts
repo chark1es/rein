@@ -1,0 +1,249 @@
+import { describe, expect, it, vi } from "vitest";
+import type { LocalServersView } from "@/gen";
+import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
+import {
+  decodeForwardEvents,
+  type ForwardBridge,
+  type ForwardEvent,
+} from "@/lib/platform/portForward";
+import { openPlan } from "./openServer";
+import { startForward, type TunnelLink } from "./tunnelForward";
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A shell forward the test drives: events are pushed, calls are recorded. */
+function fakeBridge() {
+  let deliver: ((events: ForwardEvent[]) => void) | null = null;
+  const queued: ForwardEvent[][] = [];
+  const calls: string[] = [];
+  const writes: Array<{ conn: number; bytes: Uint8Array }> = [];
+  const bridge: ForwardBridge = {
+    listen: async () => ({ forward: 7, port: 54321 }),
+    next: () =>
+      new Promise((resolve) => {
+        const ready = queued.shift();
+        if (ready) resolve(ready);
+        else deliver = resolve;
+      }),
+    write: async (_forward, conn, bytes) => {
+      writes.push({ conn, bytes });
+    },
+    credit: async (_forward, conn, total) => {
+      calls.push(`credit ${conn} ${total}`);
+    },
+    eof: async (_forward, conn) => {
+      calls.push(`eof ${conn}`);
+    },
+    close: async (_forward, conn) => {
+      calls.push(`close ${conn}`);
+    },
+    stop: async (forward) => {
+      calls.push(`stop ${forward}`);
+    },
+  };
+  return {
+    bridge,
+    calls,
+    writes,
+    push(events: ForwardEvent[]) {
+      if (deliver) {
+        const resolve = deliver;
+        deliver = null;
+        resolve(events);
+      } else {
+        queued.push(events);
+      }
+    },
+  };
+}
+
+/** A client's tunnel side the test drives. */
+function fakeLink() {
+  const sent: ReturnType<typeof decodeBinaryFrame>[] = [];
+  const closedStreams: number[] = [];
+  let binary: ((data: ArrayBuffer) => void) | null = null;
+  let closed: ((streamId: number) => void) | null = null;
+  let down: (() => void) | null = null;
+  let nextStream = 40;
+  const link: TunnelLink = {
+    open: vi.fn(async () => ++nextStream),
+    close: (streamId) => closedStreams.push(streamId),
+    send: (frame) => sent.push(decodeBinaryFrame(frame)),
+    onBinary: (listener) => {
+      binary = listener;
+      return () => {
+        binary = null;
+      };
+    },
+    onClosed: (listener) => {
+      closed = listener;
+      return () => {
+        closed = null;
+      };
+    },
+    onDown: (listener) => {
+      down = listener;
+      return () => {
+        down = null;
+      };
+    },
+  };
+  return {
+    link,
+    sent,
+    closedStreams,
+    fromDaemon(kind: number, streamId: number, seq: number, payload = new Uint8Array()) {
+      const bytes = encodeBinaryFrame({
+        kind: kind as 7 | 8,
+        streamId,
+        seq,
+        payload,
+      });
+      binary?.(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    },
+    tunnelClosed: (streamId: number) => closed?.(streamId),
+    goDown: () => down?.(),
+  };
+}
+
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+describe("decodeForwardEvents", () => {
+  it("reads every kind and drops a torn tail", () => {
+    const raw = Uint8Array.from([
+      1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 0, 0, 0, 104, 105, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4,
+      2, 0, 0, 0, 5, 0, 0, 0, 114, 101, 115, 101, 116, 2, 9, 0, 0, 0, 9, 0, 0, 0, 1,
+    ]);
+    expect(decodeForwardEvents(raw.buffer)).toEqual([
+      { kind: "opened", conn: 1 },
+      { kind: "data", conn: 1, bytes: bytes("hi") },
+      { kind: "eof", conn: 1 },
+      { kind: "closed", conn: 2, message: "reset" },
+    ]);
+  });
+});
+
+describe("openPlan", () => {
+  const view = (patch: Partial<LocalServersView> = {}) =>
+    ({ discovery: "on", tunnel: "available", ...patch }) as LocalServersView;
+  const bridge = fakeBridge().bridge;
+  const base = { sameComputer: false, demo: false, hosted: false, bridge };
+
+  it("opens localhost on the same computer and a forward elsewhere", () => {
+    expect(openPlan({ ...base, view: view(), sameComputer: true }).kind).toBe("local");
+    expect(openPlan({ ...base, view: view() }).kind).toBe("tunnel");
+  });
+
+  it("says why a server cannot open", () => {
+    const reason = (plan: ReturnType<typeof openPlan>) =>
+      plan.kind === "blocked" ? plan.reason : plan.kind;
+    expect(reason(openPlan({ ...base, view: view(), hosted: true }))).toBe("hosted");
+    expect(reason(openPlan({ ...base, view: view(), bridge: null }))).toBe("noShell");
+    expect(reason(openPlan({ ...base, view: view({ tunnel: "turned_off" }) }))).toBe("turnedOff");
+    expect(reason(openPlan({ ...base, view: view({ tunnel: "not_permitted" }) }))).toBe(
+      "notPermitted",
+    );
+    expect(reason(openPlan({ ...base, view: view({ discovery: "off_by_environment" }) }))).toBe(
+      "discoveryOff",
+    );
+    // The same computer needs no tunnel, so its setting does not matter.
+    expect(
+      reason(openPlan({ ...base, view: view({ tunnel: "turned_off" }), sameComputer: true })),
+    ).toBe("local");
+  });
+});
+
+describe("startForward", () => {
+  it("opens a tunnel per connection, holds early bytes, and carries both ways with credit", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeLink();
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    expect(forward.localPort).toBe(54321);
+
+    // The page connects and writes before the tunnel is open.
+    shell.push([
+      { kind: "opened", conn: 1 },
+      { kind: "data", conn: 1, bytes: bytes("GET /") },
+    ]);
+    await flush();
+    await flush();
+    expect(daemon.link.open).toHaveBeenCalledWith("t1", 5173);
+    // The first ack (0), then the held request.
+    expect(daemon.sent.map((frame) => [frame?.kind, frame?.streamId, frame?.seq])).toEqual([
+      [BinaryKind.TunnelAck, 41, 0],
+      [BinaryKind.TunnelData, 41, 0],
+    ]);
+    expect(new TextDecoder().decode(daemon.sent[1]?.payload)).toBe("GET /");
+
+    // The server answers: written to the page, then acknowledged.
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 0, bytes("HTTP/1.1 200"));
+    await flush();
+    expect(shell.writes).toEqual([{ conn: 1, bytes: bytes("HTTP/1.1 200") }]);
+    expect(daemon.sent.at(-1)).toMatchObject({ kind: BinaryKind.TunnelAck, seq: 12 });
+
+    // The daemon's ack of page bytes becomes the shell's credit.
+    daemon.fromDaemon(BinaryKind.TunnelAck, 41, 5);
+    await flush();
+    expect(shell.calls).toContain("credit 1 5");
+
+    // The server's EOF reaches the page; the tunnel's close ends the socket.
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 12);
+    await flush();
+    expect(shell.calls).toContain("eof 1");
+    daemon.tunnelClosed(41);
+    await flush();
+    expect(shell.calls).toContain("close 1");
+    expect(forward.connections()).toBe(0);
+
+    forward.stop();
+    expect(shell.calls).toContain("stop 7");
+  });
+
+  it("closes the page's sockets when the connection drops, and the tunnel when the page closes", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeLink();
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    shell.push([
+      { kind: "opened", conn: 1 },
+      { kind: "opened", conn: 2 },
+    ]);
+    await flush();
+    await flush();
+    expect(forward.connections()).toBe(2);
+    shell.push([{ kind: "closed", conn: 1, message: null }]);
+    await flush();
+    expect(daemon.closedStreams).toEqual([41]);
+    daemon.goDown();
+    expect(shell.calls).toContain("close 2");
+    expect(forward.connections()).toBe(0);
+    forward.stop();
+  });
+
+  it("drops a connection whose tunnel is refused", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeLink();
+    vi.mocked(daemon.link.open).mockRejectedValueOnce(new Error("refused"));
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await flush();
+    await flush();
+    expect(shell.calls).toContain("close 1");
+    expect(daemon.sent).toEqual([]);
+    forward.stop();
+  });
+});

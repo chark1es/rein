@@ -37,6 +37,7 @@ import type {
   LimitStatus,
   LimitsReport,
   LimitWindow,
+  LocalServersRequest,
   McpImportPreview,
   McpRequest,
   McpServerInput,
@@ -2644,6 +2645,74 @@ class MockDaemon {
     return head;
   }
 
+  /** Demo mode's preview tunnel switch (ADR-139). */
+  private previewTunnelEnabled = true;
+
+  /**
+   * A thread's dev servers in demo mode (ADR-139): a Vite app the agent
+   * started and an API run from a terminal. Demo pages are drawn by the app
+   * itself; nothing is tunnelled.
+   */
+  private handleLocalServers(id: number, request: LocalServersRequest): void {
+    switch (request.type) {
+      case "watch": {
+        if (!request.thread_id) {
+          this.ok(id, { type: "ack" });
+          return;
+        }
+        const known = this.threads.has(request.thread_id);
+        this.ok(id, {
+          type: "local_servers",
+          view: {
+            thread_id: request.thread_id,
+            servers: known
+              ? [
+                  {
+                    port: 5173,
+                    all_interfaces: false,
+                    process_name: "node",
+                    pid: 48213,
+                    source: { kind: "agent" },
+                  },
+                  {
+                    port: 8787,
+                    all_interfaces: true,
+                    process_name: "python3",
+                    pid: 48377,
+                    source: { kind: "terminal", terminal_id: "term_demo" },
+                  },
+                ]
+              : [],
+            discovery: "on",
+            tunnel: this.previewTunnelEnabled ? "available" : "turned_off",
+          },
+        });
+        return;
+      }
+      case "open_tunnel":
+        this.err(id, "unsupported", "The demo has no dev servers to reach.", "");
+        return;
+      case "close_tunnel":
+        this.ok(id, { type: "ack" });
+        return;
+      case "get_settings":
+        this.ok(id, {
+          type: "preview_tunnel_settings",
+          settings: { enabled: this.previewTunnelEnabled },
+          editable: true,
+        });
+        return;
+      case "set_tunnel_enabled":
+        this.previewTunnelEnabled = request.enabled;
+        this.ok(id, {
+          type: "preview_tunnel_settings",
+          settings: { enabled: this.previewTunnelEnabled },
+          editable: true,
+        });
+        return;
+    }
+  }
+
   private handle(frame: ClientFrame): void {
     const { body } = frame;
     if (
@@ -2679,6 +2748,7 @@ class MockDaemon {
           prompt_enhancement: true,
           memory: true,
           usage_model_merges: true,
+          local_servers: true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
           self_update: {
@@ -3489,6 +3559,9 @@ class MockDaemon {
         this.handlers.onMessage(wire({ kind: "terminal_event", event: notice }));
         return;
       }
+      case "local_servers":
+        this.handleLocalServers(frame.id, body.request);
+        return;
       case "memory":
         this.memory.handle(body.request, {
           ok: (response) => this.ok(frame.id, response),

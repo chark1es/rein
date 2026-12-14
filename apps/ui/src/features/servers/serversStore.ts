@@ -57,7 +57,7 @@ function applyView(client: ReinClient, view: LocalServersView): void {
 async function watch(client: ReinClient, threadId: string): Promise<void> {
   const mine = ++generation;
   const known = states.get(threadId);
-  if (!known || known.status !== "ready") set(threadId, LOADING);
+  if (known?.status !== "ready") set(threadId, LOADING);
   try {
     const answer = (await client.request({
       type: "local_servers",

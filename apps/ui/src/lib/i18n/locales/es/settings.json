@@ -1558,6 +1558,14 @@
       "outsideOffHint": "Se revocaron todas las autorizaciones y se descartaron los inicios de sesión pendientes.",
       "outsideOnFailed": "No se pudieron activar los agentes externos.",
       "outsideOffFailed": "No se pudieron desactivar los agentes externos."
+    },
+    "previewTunnel": {
+      "title": "Túnel de vista previa",
+      "hint": "Permite que tus otros dispositivos abran los servidores de desarrollo que inician los hilos de este ordenador, por la misma conexión cifrada. Un dispositivo necesita acceso al terminal para usarlo.",
+      "label": "Túnel de vista previa",
+      "on": "Activado: otros dispositivos pueden abrir los servidores de desarrollo de este ordenador.",
+      "off": "Desactivado: los servidores de desarrollo solo se abren en este ordenador.",
+      "adminOnly": "Solo un dispositivo con acceso de administrador puede cambiar esto."
     }
   },
   "hostUpdate": {

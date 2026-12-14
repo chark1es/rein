@@ -94,13 +94,13 @@ function ServerRow({
           </div>
         ) : null}
       </div>
-      {!phone && plan.kind !== "demo" ? (
+      {!phone && plan.kind !== "demo" && !blocked ? (
         <Tip label={t("servers.openInBrowser")}>
           <button
             type="button"
             className="q-ibtn"
             aria-label={t("servers.openInBrowserLabel", { server: label })}
-            disabled={blocked || busy}
+            disabled={busy}
             onClick={() => void open("browser")}
           >
             <ExternalLinkIcon className="q-icon" strokeWidth={1.5} aria-hidden />
@@ -121,13 +121,7 @@ function ServerRow({
 }
 
 /** The thread's servers, or why they cannot be listed or opened here. */
-export function ServersList({
-  threadId,
-  state,
-}: {
-  threadId: string;
-  state: ServersState | null;
-}) {
+export function ServersList({ threadId, state }: { threadId: string; state: ServersState | null }) {
   const { t } = useTranslation("preview");
   if (!state) return null;
   const view: LocalServersView | null = state.view;
@@ -160,12 +154,7 @@ export function ServersList({
           ) : (
             <ul className="q-srv-list">
               {view.servers.map((server) => (
-                <ServerRow
-                  key={server.port}
-                  threadId={threadId}
-                  server={server}
-                  plan={plan}
-                />
+                <ServerRow key={server.port} threadId={threadId} server={server} plan={plan} />
               ))}
             </ul>
           )}
