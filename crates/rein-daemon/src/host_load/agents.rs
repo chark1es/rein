@@ -224,6 +224,7 @@ pub(crate) fn heaviest(usage: &[Usage], by_cpu: bool) -> Vec<LoadAgent> {
 
 /// Parses one `/proc/<pid>/stat` line (Linux). `page` is the page size and
 /// `tick_ms` the length of a clock tick in milliseconds.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_proc_stat(line: &str, page: u64, tick_ms: f64) -> Option<Proc> {
     let pid = line.split(' ').next()?.parse().ok()?;
     // The command name is in parentheses and may hold spaces or parentheses

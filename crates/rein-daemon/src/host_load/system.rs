@@ -119,7 +119,7 @@ fn memory() -> (Option<u64>, Option<u64>, Option<rein_protocol::LoadLevel>) {
             0,
         )
     };
-    let verdict = (result == 0).then(|| match level {
+    let verdict = (result == 0).then_some(match level {
         4 => LoadLevel::Severe,
         2 => LoadLevel::Elevated,
         _ => LoadLevel::None,

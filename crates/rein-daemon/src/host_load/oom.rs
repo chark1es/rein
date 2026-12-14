@@ -14,6 +14,9 @@
 //!   the daemon's own score unchanged it is what makes an agent go first.
 //!   Processes the harness starts afterwards inherit it.
 
+// Only Linux has an OOM score to change; elsewhere this is all unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 /// The daemon's own adjustment, where the kernel lets it lower one.
 pub(crate) const DAEMON_SCORE_ADJ: i32 = -500;
 /// An agent's adjustment: well above an ordinary process's 0.
