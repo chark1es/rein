@@ -493,5 +493,23 @@
     "previous": "上一个匹配项",
     "next": "下一个匹配项",
     "close": "关闭查找"
+  },
+  "mcpApp": {
+    "title": "{{server}} 应用",
+    "loading": "正在加载 {{server}} 应用…",
+    "failed": "无法加载 {{server}} 应用。",
+    "outdated": "{{server}} 应用需要此线程所在电脑上更新版本的 rein。请更新后再查看。",
+    "offline": "连接到此线程所在的电脑以查看 {{server}} 应用。",
+    "retry": "重试",
+    "stopped": "{{server}} 应用离开了自己的页面，已停止。",
+    "show": "显示应用",
+    "scriptsBlocked": "{{server}} 应用无法启动：此设备未运行它的脚本。",
+    "deviceWebView": "应用需要更新版本的 Android System WebView。请在 Google Play 中更新后重试。",
+    "askTool": "允许 {{server}} 运行 {{tool}}？",
+    "askLink": "在浏览器中打开 {{host}}？",
+    "askMessage": "将 {{server}} 的这条消息发送到线程？",
+    "allow": "允许",
+    "open": "打开",
+    "send": "发送"
   }
 }

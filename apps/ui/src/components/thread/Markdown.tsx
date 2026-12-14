@@ -19,8 +19,8 @@ import remarkGfm from "remark-gfm";
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/htmlPreview";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
-import { mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
+import { mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
 import { cn } from "@/lib/utils";
@@ -320,6 +320,7 @@ export function copyKeepingTex(event: ClipboardEvent<HTMLElement>): void {
   }
   const holder = document.createElement("div");
   holder.append(fragment);
+  // biome-ignore lint/performance/useDomNodeTextContent: innerText keeps the breaks between paragraphs
   event.clipboardData.setData("text/plain", holder.innerText || holder.textContent || "");
   event.preventDefault();
 }

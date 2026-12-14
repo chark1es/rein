@@ -101,12 +101,10 @@ export default function MathMarkdownBlock({
         // A ```math fence is display math.
         if (/\blanguage-math\b/.test(className ?? "")) {
           const tex = String(children ?? "").replace(/\n$/, "");
-          return (
-            <FormulaView formula={{ tex, source: `$$\n${tex}\n$$`, display: true }} />
-          );
+          return <FormulaView formula={{ tex, source: `$$\n${tex}\n$$`, display: true }} />;
         }
-        const base = components.code;
-        if (typeof base === "function") return base(props);
+        const Base = components.code;
+        if (Base && typeof Base !== "string") return <Base {...props} />;
         return <code className={className}>{children}</code>;
       },
     }),

@@ -402,6 +402,42 @@ export async function setMcpEnabled(
   }
 }
 
+/**
+ * Turns one server's MCP Apps on or off on this computer (ADR-149). The
+ * switch flips at once and goes back if the daemon refuses.
+ */
+export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise<boolean> {
+  const current = state.servers.find((server) => server.name === name);
+  if (!current) return false;
+  const key = `${name}:apps`;
+  set({
+    servers: replaceServer({ ...current, apps_enabled: enabled }),
+    pending: { ...state.pending, [key]: true },
+  });
+  try {
+    const response = await send({ type: "set_apps_enabled", name, enabled });
+    if (response.type !== "mcp_server") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the updated server.`);
+    }
+    set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    set({ servers: replaceServer({ ...current, apps_enabled: current.apps_enabled }) });
+    pushToast({
+      title: i18n.t("library:mcp.apps.failed", { name }),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending[key];
+    set({ pending });
+  }
+}
+
 /** One harness's answer when every harness is scanned at once. */
 export type McpHarnessScan =
   | { harness: HarnessKind; preview: McpImportPreview; error?: undefined }

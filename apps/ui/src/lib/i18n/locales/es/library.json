@@ -211,6 +211,13 @@
       "heldValuesTooLarge": "Este servidor no se sincroniza con tus otros ordenadores: sus valores secretos son demasiado grandes para enviarlos (48 KB como máximo).",
       "heldDefinitionTooLarge": "Este servidor no se sincroniza con tus otros ordenadores: su comando, sus argumentos o su URL son demasiado grandes para enviarlos. Acórtalos para sincronizarlo.",
       "needsUpdate": "El rein-connect que usa este ordenador aún no sincroniza servidores MCP; necesita la actualización. Los servidores siguen funcionando aquí."
+    },
+    "apps": {
+      "title": "Apps",
+      "label": "Mostrar sus apps en los hilos",
+      "hint": "Una herramienta que trae una app MCP la muestra bajo la llamada, aislada. Desactivado, no aparecen en los hilos de este ordenador; las herramientas siguen funcionando.",
+      "toggle": "Mostrar las apps de {{name}} en los hilos",
+      "failed": "No se pudieron cambiar las apps de {{name}}"
     }
   },
   "skills": {

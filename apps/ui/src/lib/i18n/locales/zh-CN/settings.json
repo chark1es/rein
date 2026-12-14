@@ -118,6 +118,8 @@
     "terminal": "终端",
     "terminalMatches": "与应用主题一致",
     "terminalToggle": "终端与应用主题一致",
+    "math": "回复中的数学公式",
+    "mathHint": "在此设备上排版回复和 Markdown 预览中的公式。关闭后按原样显示 TeX。",
     "language": "语言",
     "interfaceLanguage": "界面语言",
     "languageSystem": "系统",

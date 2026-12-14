@@ -525,5 +525,23 @@
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"
+  },
+  "mcpApp": {
+    "title": "App de {{server}}",
+    "loading": "Cargando la app de {{server}}…",
+    "failed": "No se pudo cargar la app de {{server}}.",
+    "outdated": "La app de {{server}} necesita un rein más reciente en el ordenador de este hilo. Actualízalo para ver la app.",
+    "offline": "Conéctate al ordenador de este hilo para ver la app de {{server}}.",
+    "retry": "Reintentar",
+    "stopped": "La app de {{server}} salió de su página y se detuvo.",
+    "show": "Mostrar app",
+    "scriptsBlocked": "La app de {{server}} no pudo iniciarse: este dispositivo no ejecutó sus scripts.",
+    "deviceWebView": "Las apps necesitan un Android System WebView más reciente. Actualízalo desde Google Play y vuelve a intentarlo.",
+    "askTool": "¿Dejar que {{server}} ejecute {{tool}}?",
+    "askLink": "¿Abrir {{host}} en el navegador?",
+    "askMessage": "¿Enviar este mensaje de {{server}} al hilo?",
+    "allow": "Permitir",
+    "open": "Abrir",
+    "send": "Enviar"
   }
 }

@@ -493,5 +493,23 @@
     "previous": "前の一致",
     "next": "次の一致",
     "close": "検索を閉じる"
+  },
+  "mcpApp": {
+    "title": "{{server}} アプリ",
+    "loading": "{{server}} アプリを読み込んでいます…",
+    "failed": "{{server}} アプリを読み込めませんでした。",
+    "outdated": "{{server}} アプリには、このスレッドのコンピュータで新しい rein が必要です。更新してから表示してください。",
+    "offline": "{{server}} アプリを表示するには、このスレッドのコンピュータに接続してください。",
+    "retry": "再試行",
+    "stopped": "{{server}} アプリは自分のページを離れたため停止しました。",
+    "show": "アプリを表示",
+    "scriptsBlocked": "{{server}} アプリを起動できませんでした。この端末はスクリプトを実行しませんでした。",
+    "deviceWebView": "アプリには新しい Android System WebView が必要です。Google Play で更新してから再試行してください。",
+    "askTool": "{{server}} に {{tool}} の実行を許可しますか？",
+    "askLink": "{{host}} をブラウザで開きますか？",
+    "askMessage": "{{server}} からのこのメッセージをスレッドに送信しますか？",
+    "allow": "許可",
+    "open": "開く",
+    "send": "送信"
   }
 }

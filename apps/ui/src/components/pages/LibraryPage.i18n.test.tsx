@@ -61,6 +61,7 @@ const github: McpServerView = {
   shared_to: [],
   imported_from: null,
   updated_at: "2026-11-13T10:00:00.000Z",
+  apps_enabled: true,
 };
 
 const inventory: SkillInventory = {

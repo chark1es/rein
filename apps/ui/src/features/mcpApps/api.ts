@@ -1,0 +1,169 @@
+/**
+ * MCP App requests to the thread's own computer (ADR-149).
+ *
+ * The daemon reads the app's `ui://` document and runs its tool calls; the
+ * client only asks, through the same connection as everything else, so an
+ * app works the same through the relay.
+ */
+import type { McpAppCsp, McpAppPermissions, McpAppRef, McpAppToolInfo, McpRequest } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
+import { threadTarget } from "@/lib/store/appStore";
+
+import type { AppToolResult } from "./bridge";
+
+/** Largest document the client puts together (the daemon caps it too). */
+const MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
+const MAX_PARTS = 64;
+
+export type AppDocument = {
+  html: string;
+  csp: McpAppCsp;
+  permissions: McpAppPermissions;
+  prefersBorder: boolean;
+};
+
+/** Why an app request failed, in the words the frame shows. */
+export class AppRequestError extends Error {
+  constructor(
+    message: string,
+    /** `outdated`: the computer's rein predates MCP Apps. */
+    readonly kind: "outdated" | "offline" | "refused",
+  ) {
+    super(message);
+  }
+}
+
+/** A refusal from a daemon that does not know the request at all. */
+export function isOutdatedRefusal(error: unknown): boolean {
+  if (!(error instanceof ReinRequestError)) return false;
+  const proto = error.proto as { code?: string; message?: string };
+  return (
+    proto.code === "invalid_request" && /unknown variant|unknown field/i.test(proto.message ?? "")
+  );
+}
+
+/** Test seam: replace the request path with a deterministic responder. */
+type Sender = (threadId: string, request: McpRequest) => Promise<{ type: string } & object>;
+let sender: Sender | null = null;
+
+export function setAppSenderForTests(next: Sender | null): void {
+  sender = next;
+}
+
+async function send(threadId: string, build: (own: string) => McpRequest) {
+  const { threadId: own, client } = threadTarget(threadId);
+  const request = build(own);
+  if (sender) return sender(threadId, request);
+  if (!client) throw new AppRequestError("not connected", "offline");
+  try {
+    return await client.request({ type: "mcp", request });
+  } catch (error) {
+    if (isOutdatedRefusal(error)) throw new AppRequestError("outdated", "outdated");
+    const message =
+      error instanceof ReinRequestError
+        ? ((error.proto as { message?: string }).message ?? error.message)
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    throw new AppRequestError(message, "refused");
+  }
+}
+
+/** Reads the whole document, a part at a time. */
+export async function loadAppDocument(threadId: string, app: McpAppRef): Promise<AppDocument> {
+  let html = "";
+  let offset = 0;
+  let digest: string | undefined;
+  let first: { csp: McpAppCsp; permissions: McpAppPermissions; prefers_border?: boolean } | null =
+    null;
+  for (let part = 0; part < MAX_PARTS; part += 1) {
+    const response = await send(threadId, (own) => ({
+      type: "read_app_document",
+      thread_id: own,
+      server: app.server,
+      resource_uri: app.resource_uri,
+      offset,
+      ...(digest ? { digest } : {}),
+    }));
+    if (response.type !== "mcp_app_document" || !("document" in response)) {
+      throw new AppRequestError("unexpected answer", "refused");
+    }
+    const document = response.document as {
+      html: string;
+      next_offset: number | null;
+      digest: string;
+      csp: McpAppCsp;
+      permissions: McpAppPermissions;
+      prefers_border?: boolean;
+    };
+    first ??= document;
+    digest = document.digest;
+    html += document.html;
+    if (html.length > MAX_DOCUMENT_BYTES) throw new AppRequestError("too large", "refused");
+    if (document.next_offset === null || document.next_offset === undefined) {
+      return {
+        html,
+        csp: first.csp,
+        permissions: first.permissions,
+        prefersBorder: first.prefers_border === true,
+      };
+    }
+    if (document.next_offset <= offset) throw new AppRequestError("bad part", "refused");
+    offset = Number(document.next_offset);
+  }
+  throw new AppRequestError("too many parts", "refused");
+}
+
+export async function appToolInfo(
+  threadId: string,
+  server: string,
+  tool: string,
+): Promise<McpAppToolInfo> {
+  const response = await send(threadId, (own) => ({
+    type: "get_app_tool",
+    thread_id: own,
+    server,
+    tool,
+  }));
+  if (response.type !== "mcp_app_tool" || !("info" in response)) {
+    throw new AppRequestError("unexpected answer", "refused");
+  }
+  return response.info as McpAppToolInfo;
+}
+
+export async function callAppTool(
+  threadId: string,
+  server: string,
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<AppToolResult> {
+  const response = await send(threadId, (own) => ({
+    type: "call_app_tool",
+    thread_id: own,
+    server,
+    tool,
+    arguments: args,
+  }));
+  if (response.type !== "mcp_app_tool_result" || !("result" in response)) {
+    throw new AppRequestError("unexpected answer", "refused");
+  }
+  const result = response.result as AppToolResult;
+  return { ...result, content: Array.isArray(result?.content) ? result.content : [] };
+}
+
+export async function readAppResource(
+  threadId: string,
+  server: string,
+  uri: string,
+): Promise<{ contents: unknown[] }> {
+  const response = await send(threadId, (own) => ({
+    type: "read_app_resource",
+    thread_id: own,
+    server,
+    uri,
+  }));
+  if (response.type !== "mcp_app_resource" || !("contents" in response)) {
+    throw new AppRequestError("unexpected answer", "refused");
+  }
+  return { contents: response.contents as unknown[] };
+}

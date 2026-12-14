@@ -39,6 +39,7 @@ function server(patch: Partial<McpServerView> = {}): McpServerView {
     shared_to: [],
     imported_from: "user",
     updated_at: "2026-11-13T10:00:00.000Z",
+    apps_enabled: true,
     ...patch,
   };
 }

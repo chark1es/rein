@@ -1,0 +1,84 @@
+/* MCP Apps inline in a thread (ADR-149). Loaded with the app frame. */
+
+.q-app {
+  margin: 4px 0 14px;
+  max-width: 100%;
+}
+
+.q-app-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+}
+
+/* The app asked for a border (`prefersBorder`). */
+.q-app.bordered .q-app-frame {
+  border: 1px solid var(--line);
+}
+
+/* Loading, failure and stopped states: one quiet line where the app goes. */
+.q-app-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+
+.q-app-note .q-btn {
+  margin-left: auto;
+}
+
+.q-app-detail {
+  flex-basis: 100%;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+
+/* What the app asks the person: a tool that changes things, a link, a
+   message. The app controls its frame, so the answer lives out here. */
+.q-app-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-sunk);
+}
+
+.q-app-ask-t {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg);
+}
+
+.q-app-ask-d {
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-app-ask .q-btn {
+  flex: none;
+}

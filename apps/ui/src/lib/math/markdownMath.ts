@@ -286,7 +286,8 @@ export function rehypeFormulas(formulas: Formula[]) {
           pieces.push(formulaElement(Number(match[1]), formula));
           last = at + match[0].length;
         }
-        if (last < child.value.length) pieces.push({ type: "text", value: child.value.slice(last) });
+        if (last < child.value.length)
+          pieces.push({ type: "text", value: child.value.slice(last) });
         children.splice(index, 1, ...pieces);
         index += pieces.length - 1;
         continue;
@@ -304,7 +305,10 @@ export function rehypeFormulas(formulas: Formula[]) {
 
 /** Puts formulas' sources back into a string. */
 export function restore(value: string, formulas: Formula[]): string {
-  return value.replace(PLACEHOLDER, (whole, index: string) => formulas[Number(index)]?.source ?? whole);
+  return value.replace(
+    PLACEHOLDER,
+    (whole, index: string) => formulas[Number(index)]?.source ?? whole,
+  );
 }
 
 function restoreText(node: HastNode, formulas: Formula[]) {
