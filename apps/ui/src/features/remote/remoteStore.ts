@@ -637,9 +637,31 @@ function mockDevice(id: string, name: string, kind: ConnectDevice["kind"]): Conn
  * Safe to call twice (React StrictMode runs effects twice); only the first call
  * performs work.
  */
+let namesFollowed = false;
+
+/**
+ * A computer renamed from any device (ADR-141), pushed by rein-connect or said
+ * by the computer itself over its own connection, renames it in the machine
+ * lists at once.
+ */
+function followComputerNames(): void {
+  if (namesFollowed) return;
+  namesFollowed = true;
+  onRelayMachineRenamed(({ machineId, name }) => {
+    applyComputerName(machineId, name);
+    noteMachineRenamed(keyForMachine(getAppState(), machineId), name);
+  });
+  onComputerNamed((key, name) => {
+    const machineId = key === LOCAL_MACHINE ? ownMachineIdOf(getAppState()) : machineIdOfKey(key);
+    if (machineId) applyComputerName(machineId, name);
+  });
+}
+
 export function initializeRemote(): void {
   if (booted) return;
   booted = true;
+  // Names follow every rename in every mode, the demo and mock ones too.
+  followComputerNames();
 
   const config = readBootConfig();
   if (isDemoMode()) {
@@ -784,16 +806,6 @@ export function initializeRemote(): void {
   if (!presenceSubscribed) {
     presenceSubscribed = true;
     onRelayPresence(applyRelayPresence);
-    // A computer renamed from any device (ADR-141): pushed by rein-connect,
-    // or said by the computer itself over its own connection.
-    onRelayMachineRenamed(({ machineId, name }) => {
-      applyComputerName(machineId, name);
-      noteMachineRenamed(keyForMachine(getAppState(), machineId), name);
-    });
-    onComputerNamed((key, name) => {
-      const machineId = key === LOCAL_MACHINE ? ownMachineIdOf(getAppState()) : machineIdOfKey(key);
-      if (machineId) applyComputerName(machineId, name);
-    });
     announceSignIns();
   }
 

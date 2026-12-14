@@ -317,55 +317,57 @@ export function MachineRows({
                   {ownConnection && online && on ? latencyText(ownConnection.latencyMs) : "—"}
                 </td>
                 <td className="r">
-                  <button
-                    type="button"
-                    className="q-ibtn q-host-rename"
-                    aria-label={t("hosts.rename.button", { name: machine.name })}
-                    title={t("hosts.rename.button", { name: machine.name })}
-                    onClick={() =>
-                      setRenaming({
-                        key: own !== null ? key : null,
-                        machineId: machine.id,
-                        name: machine.name,
-                      })
-                    }
-                  >
-                    <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  </button>
-                  {isPhone && facts && on ? (
-                    <HostVersionAction machine={facts} target={target} />
-                  ) : null}
-                  {!on ? null : thisComputer ? (
-                    <span className="q-muted">{t("hosts.thisComputer")}</span>
-                  ) : removedHere ? (
+                  <span className="q-tbl-actions">
                     <button
                       type="button"
-                      className="q-btn secondary"
-                      onClick={() => addMachineBack(machine.id)}
+                      className="q-ibtn q-host-rename"
+                      aria-label={t("hosts.rename.button", { name: machine.name })}
+                      title={t("hosts.rename.button", { name: machine.name })}
+                      onClick={() =>
+                        setRenaming({
+                          key: own !== null ? key : null,
+                          machineId: machine.id,
+                          name: machine.name,
+                        })
+                      }
                     >
-                      {t("hosts.addBack")}
+                      <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                     </button>
-                  ) : own !== null || active ? (
-                    <button
-                      type="button"
-                      className="q-btn ghost"
-                      onClick={() => removeMachine(machine.id)}
-                    >
-                      {t("hosts.removeHere")}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="q-btn secondary"
-                      disabled={!machine.online || busy !== null}
-                      onClick={() => void activateMachine(machine.id)}
-                    >
-                      {busy?.kind === "connecting" && busy.machineId === machine.id ? (
-                        <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                      ) : null}
-                      {t("hosts.connect")}
-                    </button>
-                  )}
+                    {isPhone && facts && on ? (
+                      <HostVersionAction machine={facts} target={target} />
+                    ) : null}
+                    {!on ? null : thisComputer ? (
+                      <span className="q-muted">{t("hosts.thisComputer")}</span>
+                    ) : removedHere ? (
+                      <button
+                        type="button"
+                        className="q-btn secondary"
+                        onClick={() => addMachineBack(machine.id)}
+                      >
+                        {t("hosts.addBack")}
+                      </button>
+                    ) : own !== null || active ? (
+                      <button
+                        type="button"
+                        className="q-btn ghost"
+                        onClick={() => removeMachine(machine.id)}
+                      >
+                        {t("hosts.removeHere")}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="q-btn secondary"
+                        disabled={!machine.online || busy !== null}
+                        onClick={() => void activateMachine(machine.id)}
+                      >
+                        {busy?.kind === "connecting" && busy.machineId === machine.id ? (
+                          <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                        ) : null}
+                        {t("hosts.connect")}
+                      </button>
+                    )}
+                  </span>
                 </td>
                 <td className="r pr-0">
                   {main ? (
