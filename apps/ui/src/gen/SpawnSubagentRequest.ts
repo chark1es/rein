@@ -43,6 +43,16 @@ workspace?: string,
  */
 model: string | null, 
 /**
+ * Reasoning effort, one of the model's levels. Absent: the parent's on
+ * the parent's harness, else the harness's own default.
+ */
+reasoning_effort?: string, 
+/**
+ * The harness's fast tier. Absent: the parent's on the parent's harness,
+ * else off.
+ */
+fast?: boolean, 
+/**
  * Shared workspace or isolated worktree.
  */
 isolation: SubagentIsolation, 

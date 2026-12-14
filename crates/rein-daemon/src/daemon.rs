@@ -987,6 +987,7 @@ impl DaemonBuilder {
         manager.set_reported_efforts(
             Arc::clone(&harness_models) as Arc<dyn crate::threads::ReportedEfforts>
         );
+        subagents.set_models(Arc::clone(&harness_models));
         // How long an agent process may sit idle before it is ended and
         // resumed on the next message (ADR-123).
         manager.set_idle_session_timeout(crate::config::idle_session_timeout(

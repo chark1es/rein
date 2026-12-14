@@ -17,6 +17,7 @@
 //! The parent agent reaches the same operations through the `rein__…` MCP tools
 //! in [`provider`], scoped by the session token to its own thread.
 
+mod capabilities;
 mod follow;
 mod followup;
 pub mod provider;
@@ -65,6 +66,10 @@ pub struct SubagentOptions {
     pub default_budget: SubagentBudget,
     /// Wall-clock refresh interval.
     pub tick_interval: Duration,
+    /// The most a child another computer asks for may run with here, when
+    /// this computer's owner set a limit (ADR-039). `None` lets a peer's
+    /// child run in its parent's mode, as every child does.
+    pub peer_mode_ceiling: Option<rein_protocol::RuntimeMode>,
 }
 
 impl Default for SubagentOptions {
@@ -77,6 +82,7 @@ impl Default for SubagentOptions {
                 max_tokens: Some(DEFAULT_MAX_TOKENS),
             },
             tick_interval: DEFAULT_TICK,
+            peer_mode_ceiling: None,
         }
     }
 }
@@ -183,6 +189,9 @@ struct Inner {
     /// The links to other computers this daemon's subagents run on
     /// (ADR-157).
     followers: follow::Followers,
+    /// The harnesses' model lists, which a target is checked against and
+    /// the capabilities tool reports.
+    models: std::sync::OnceLock<Arc<crate::harness_models::HarnessModelService>>,
 }
 
 /// The computer that asked for a child running here (ADR-157).
@@ -318,8 +327,16 @@ impl SubagentManager {
                 closed: AtomicBool::new(false),
                 projects: std::sync::OnceLock::new(),
                 followers: follow::Followers::default(),
+                models: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Lets the supervisor read the harnesses' model lists: a spawn's model,
+    /// effort and fast tier are checked against them, and the capabilities
+    /// tool lists them.
+    pub fn set_models(&self, models: Arc<crate::harness_models::HarnessModelService>) {
+        let _ = self.inner.models.set(models);
     }
 
     /// Lets a peer's child run in one of this computer's projects
@@ -760,7 +777,17 @@ impl Inner {
         }
 
         let host = request.host.unwrap_or(parent.host.clone());
-        let model = child_model(request.model, &parent.model, harness == parent.harness);
+        let same_harness = harness == parent.harness;
+        let model = child_model(request.model, &parent.model, same_harness);
+        let (reasoning_effort, fast) = child_options(
+            request.reasoning_effort,
+            request.fast,
+            (&parent.reasoning_effort, parent.fast),
+            same_harness,
+        );
+        // The parent chose the target; it must be one this computer runs.
+        self.check_target(harness, &model, reasoning_effort.as_deref(), fast)
+            .await?;
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
         let budget = resolve_budget(&request.budget, &self.options.default_budget);
 
@@ -897,8 +924,8 @@ impl Inner {
                     prompt,
                     attachments: Vec::new(),
                     runtime_mode,
-                    reasoning_effort: parent.reasoning_effort,
-                    fast: parent.fast,
+                    reasoning_effort,
+                    fast,
                     worktree: None,
                     start_from_origin: false,
                     chat: false,
@@ -1638,6 +1665,23 @@ fn short_id(id: &str) -> String {
 /// configuration), not the parent's model. An absent or blank model inherits
 /// the parent's only on the parent's harness; a model id from one harness means
 /// nothing to another, so a child on a different harness runs its default.
+/// A child's effort and fast tier: what the caller named, else the parent's
+/// while the child keeps its harness (another harness's levels are its own),
+/// else the harness's defaults.
+fn child_options(
+    effort: Option<String>,
+    fast: Option<bool>,
+    parent: (&Option<String>, bool),
+    same_harness: bool,
+) -> (Option<String>, bool) {
+    let effort = effort
+        .map(|effort| effort.trim().to_owned())
+        .filter(|effort| !effort.is_empty())
+        .or_else(|| same_harness.then(|| parent.0.clone()).flatten());
+    let fast = fast.unwrap_or(same_harness && parent.1);
+    (effort, fast)
+}
+
 fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> String {
     requested
         .map(|model| model.trim().to_owned())
@@ -1800,6 +1844,8 @@ mod tests {
             host: None,
             workspace: None,
             model: Some("child-model".into()),
+            reasoning_effort: None,
+            fast: None,
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),

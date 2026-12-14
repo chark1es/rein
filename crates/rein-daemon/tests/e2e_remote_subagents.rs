@@ -283,6 +283,8 @@ fn spawn_on(
         // Every test computer has a project named "api".
         workspace: Some("api".into()),
         model: None,
+        reasoning_effort: None,
+        fast: None,
         isolation: SubagentIsolation::Shared,
         context: Default::default(),
         budget: Default::default(),
@@ -416,13 +418,61 @@ async fn a_child_runs_on_another_computer_and_reports_back() {
         host_help.contains("Studio (host_studio, online)"),
         "the tool lists the account's computers: {host_help}"
     );
+    // The capabilities list this computer and Studio, from the harnesses'
+    // own model lists, and the mode every child runs in.
+    let capabilities = rpc(
+        "tools/call",
+        json!({"name": "rein__subagent_capabilities", "arguments": {}}),
+    )
+    .await;
+    let listed = &capabilities["result"]["structuredContent"];
+    assert_eq!(listed["runtime_mode"], "full_access", "{listed}");
+    let computers = listed["computers"].as_array().expect("computers");
+    let studio = computers
+        .iter()
+        .find(|computer| computer["name"] == "Studio")
+        .expect("Studio is listed");
+    assert_eq!(studio["reachable"], true, "{studio}");
+    assert_eq!(studio["here"], false, "{studio}");
+    let studio_codex = studio["harnesses"]
+        .as_array()
+        .expect("Studio's harnesses")
+        .iter()
+        .find(|harness| harness["harness"] == "codex")
+        .expect("codex on Studio");
+    assert_eq!(
+        studio_codex["models"][0]["id"], "fake-model",
+        "{studio_codex}"
+    );
+    assert_eq!(studio_codex["models"][0]["efforts"], json!(["low", "high"]));
+    assert!(
+        computers.iter().any(|computer| computer["here"] == true),
+        "{listed}"
+    );
+
+    // A model Studio does not list is refused there, naming its models.
+    let wrong = rpc(
+        "tools/call",
+        json!({"name": "rein__spawn_subagent", "arguments": {
+            "task": "x", "harness": "codex", "host": "studio", "workspace": "api",
+            "model": "no-such-model"
+        }}),
+    )
+    .await;
+    assert!(
+        wrong.to_string().contains("fake-model"),
+        "the refusal lists Studio's models: {wrong}"
+    );
+
     let spawned = rpc(
         "tools/call",
         json!({"name": "rein__spawn_subagent", "arguments": {
             "task": "reply with pong",
             "harness": "codex",
             "host": "studio",
-            "workspace": "api"
+            "workspace": "api",
+            "model": "fake-model",
+            "effort": "high"
         }}),
     )
     .await;
@@ -437,6 +487,11 @@ async fn a_child_runs_on_another_computer_and_reports_back() {
     // The child is a thread of its own on the other computer, listed there.
     let meta = a.manager.thread_meta(&child).await.expect("child on A");
     assert_eq!(meta.subagent_id.as_ref(), Some(&id));
+    // It runs in its parent's mode there, full access included, with the
+    // model and effort the parent chose.
+    assert_eq!(meta.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(meta.model, "fake-model");
+    assert_eq!(meta.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(meta.parent_thread_id, None);
     assert_eq!(meta.host, a.host);
     assert!(
@@ -765,6 +820,8 @@ async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
             host: None,
             workspace: None,
             model: None,
+            reasoning_effort: None,
+            fast: None,
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),

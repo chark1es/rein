@@ -4410,6 +4410,8 @@ async fn a_delegated_child_inherits_the_turns_ceiling_and_grant() {
         host: None,
         workspace: None,
         model: None,
+        reasoning_effort: None,
+        fast: None,
         isolation: SubagentIsolation::Shared,
         context: SubagentContext::None,
         budget: SubagentBudget::default(),

@@ -413,6 +413,16 @@ pub struct SpawnSubagentRequest {
     /// the harness's own default, as for a thread.
     #[serde(default)]
     pub model: Option<String>,
+    /// Reasoning effort, one of the model's levels. Absent: the parent's on
+    /// the parent's harness, else the harness's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+    /// The harness's fast tier. Absent: the parent's on the parent's harness,
+    /// else off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fast: Option<bool>,
     /// Shared workspace or isolated worktree.
     #[serde(default)]
     pub isolation: SubagentIsolation,

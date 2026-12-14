@@ -567,6 +567,84 @@ async fn subagents_round_trip_through_the_mcp_hub() {
 }
 
 #[tokio::test]
+async fn the_parent_chooses_the_target_and_the_child_inherits_its_permissions() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent_with(
+        &daemon,
+        repo.path(),
+        "parent thread",
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let hub = HubClient::new(&daemon, &parent);
+
+    // The capabilities come from the harnesses' own model lists.
+    let capabilities = hub.call("rein__subagent_capabilities", json!({})).await;
+    let listed = &capabilities["structuredContent"];
+    assert_eq!(listed["runtime_mode"], "full_access", "{listed}");
+    assert_eq!(listed["parent"]["harness"], "claude-code", "{listed}");
+    let here = &listed["computers"][0];
+    assert_eq!(here["here"], true, "{here}");
+    let codex = here["harnesses"]
+        .as_array()
+        .expect("harnesses")
+        .iter()
+        .find(|harness| harness["harness"] == "codex")
+        .expect("codex is installed");
+    assert_eq!(codex["models_status"], "ready", "{codex}");
+    assert_eq!(codex["models"][0]["id"], "fake-model", "{codex}");
+    assert_eq!(codex["models"][0]["default"], true, "{codex}");
+
+    // A different harness, model and effort, as the parent chose; the
+    // permission mode is the parent's, full access included.
+    let spawned = hub
+        .spawn(json!({
+            "task": "reply with pong",
+            "harness": "codex",
+            "model": "fake-model",
+            "effort": "high"
+        }))
+        .await;
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.harness, HarnessKind::Codex);
+    assert_eq!(meta.model, "fake-model");
+    assert_eq!(meta.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(meta.runtime_mode, RuntimeMode::FullAccess);
+
+    // A target the harness does not list is refused with what it does list.
+    let error = |arguments: Value| {
+        let hub = &hub;
+        async move {
+            hub.rpc(
+                "tools/call",
+                json!({"name": "rein__spawn_subagent", "arguments": arguments}),
+            )
+            .await
+            .to_string()
+        }
+    };
+    let unknown = error(json!({"task": "x", "harness": "codex", "model": "gpt-nope"})).await;
+    assert!(unknown.contains("fake-model"), "{unknown}");
+    assert!(unknown.contains("subagent_capabilities"), "{unknown}");
+    let effort = error(json!({"task": "x", "harness": "codex", "effort": "max"})).await;
+    assert!(effort.contains("low, high"), "{effort}");
+    let fast = error(json!({"task": "x", "fast": "yes"})).await;
+    assert!(fast.contains("fast must be true or false"), "{fast}");
+
+    // A supervised parent's child is supervised too.
+    let supervised = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &supervised);
+    let spawned = hub.spawn(json!({"task": "reply with pong"})).await;
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
     let repo = git_repo();
     let daemon = boot().await;

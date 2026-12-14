@@ -395,6 +395,7 @@ async fn answer(
             manager.stop_nested_in(&child, &nested_id).await?;
             Value::Null
         }
+        "capabilities" => to_value(&manager.inner.local_capabilities().await)?,
         "watch" => {
             let RemoteWatch { subagent_ids } = decode(params)?;
             let mut answer = RemoteWatched::default();
@@ -428,12 +429,14 @@ fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, SubagentError> {
     serde_json::to_value(value).map_err(|error| SubagentError::Internal(error.to_string()))
 }
 
-/// The most a child started for another computer may run with. This computer
-/// cannot see the parent's turn or its grant, so it never runs a peer's child
-/// unattended: full access is lowered to accepting edits, and commands still
-/// ask on the parent's card.
-pub(super) fn cap_peer_mode(requested: RuntimeMode) -> RuntimeMode {
-    requested.clamped_to(RuntimeMode::AutoAcceptEdits)
+/// The mode a child started for another computer runs in: its parent's, as
+/// every child's (the request comes from one of the account's own daemons,
+/// by its key), held to this computer's own limit when its owner set one.
+pub(super) fn peer_mode(requested: RuntimeMode, ceiling: Option<RuntimeMode>) -> RuntimeMode {
+    match ceiling {
+        Some(ceiling) => requested.clamped_to(ceiling),
+        None => requested,
+    }
 }
 
 /// Where a peer's child runs on this computer.
@@ -616,9 +619,17 @@ impl Inner {
                 }
             )));
         }
+        // The parent chose the target; it must be one this computer runs.
+        self.check_target(
+            harness,
+            &spawn.model,
+            spawn.reasoning_effort.as_deref(),
+            spawn.fast,
+        )
+        .await?;
         let folder = self.peer_folder(&spawn.workspace).await?;
         let budget = resolve_budget(&spawn.budget, &self.options.default_budget);
-        let runtime_mode = cap_peer_mode(spawn.runtime_mode);
+        let runtime_mode = peer_mode(spawn.runtime_mode, self.options.peer_mode_ceiling);
         let subagent_id = spawn.subagent_id.clone();
         let child_thread_id = ThreadId::new_uuid_v7();
         let host = self.threads.local_host();
@@ -1156,19 +1167,25 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_child_never_runs_with_full_access() {
+    fn a_peer_child_runs_in_its_parents_mode_under_this_computers_limit() {
+        // No limit set here: the parent's mode, full access included.
+        for mode in [
+            RuntimeMode::FullAccess,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::Plan,
+        ] {
+            assert_eq!(peer_mode(mode, None), mode);
+        }
+        // The owner's limit here still holds.
+        let limit = Some(RuntimeMode::AutoAcceptEdits);
         assert_eq!(
-            cap_peer_mode(RuntimeMode::FullAccess),
+            peer_mode(RuntimeMode::FullAccess, limit),
             RuntimeMode::AutoAcceptEdits
         );
         assert_eq!(
-            cap_peer_mode(RuntimeMode::AutoAcceptEdits),
-            RuntimeMode::AutoAcceptEdits
-        );
-        assert_eq!(
-            cap_peer_mode(RuntimeMode::ApprovalRequired),
+            peer_mode(RuntimeMode::ApprovalRequired, limit),
             RuntimeMode::ApprovalRequired
         );
-        assert_eq!(cap_peer_mode(RuntimeMode::Plan), RuntimeMode::Plan);
     }
 }

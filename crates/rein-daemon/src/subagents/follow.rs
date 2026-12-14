@@ -34,7 +34,7 @@ use super::wire::{
     RemoteState, RemoteStopNested, RemoteWatch, RemoteWatched, RemoteWorkspace, SubagentRef,
     WireError,
 };
-use super::{Inner, Record, SubagentError, child_model, compose_prompt, short_id};
+use super::{Inner, Record, SubagentError, child_model, child_options, compose_prompt, short_id};
 use crate::journal::ThreadMeta;
 use crate::mcp_peers::{Peer, PeerDirectory};
 use crate::remote::RelayDialer;
@@ -394,7 +394,15 @@ impl Inner {
             )));
         }
         let task = request.task.trim().to_owned();
-        let model = child_model(request.model, &parent.model, harness == parent.harness);
+        let same_harness = harness == parent.harness;
+        let model = child_model(request.model, &parent.model, same_harness);
+        // The other computer checks these against its own model lists.
+        let (reasoning_effort, fast) = child_options(
+            request.reasoning_effort.clone(),
+            request.fast,
+            (&parent.reasoning_effort, parent.fast),
+            same_harness,
+        );
         // The files a files context names are read here, from the parent's
         // workspace, and travel as text: the other computer never opens a
         // path from this one.
@@ -479,8 +487,8 @@ impl Inner {
             context: request.context,
             budget: request.budget,
             runtime_mode,
-            reasoning_effort: parent.reasoning_effort.clone(),
-            fast: parent.fast,
+            reasoning_effort,
+            fast,
             parent_depth: depth.saturating_sub(1),
             workspace,
         };
