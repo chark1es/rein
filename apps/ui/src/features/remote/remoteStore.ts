@@ -114,7 +114,7 @@ import {
   startLogin,
   writeCredentials,
 } from "./connect";
-import { removedWith } from "./deviceGroups";
+import { computerOfRow, removedWith } from "./deviceGroups";
 import { browserDeviceName, deviceLabel } from "./deviceName";
 import { keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
@@ -688,7 +688,7 @@ export function initializeRemote(): void {
         avatar_url: null,
       },
       device,
-      devices: [mockDevice("demo-daemon", "atlas", "daemon"), device],
+      devices: [mockDevice(`mock-daemon-${MOCK_MACHINE_ID}`, "atlas", "daemon"), device],
       machines: mockMachines("empty"),
       linkedMachines: mockMachines("empty"),
       linkedSupported: true,
@@ -721,7 +721,8 @@ export function initializeRemote(): void {
       user,
       device: mockDevice("mock-web", "rein web", "web"),
       devices: [
-        mockDevice("mock-daemon", "atlas", "daemon"),
+        // Its computer's current daemon (`daemon_device_id`), as on a real account.
+        mockDevice(`mock-daemon-${MOCK_MACHINE_ID}`, "atlas", "daemon"),
         mockDevice("mock-web", "rein web", "web"),
         mockDevice("mock-phone", "iPhone 16 Pro", "mobile"),
       ],
@@ -1174,7 +1175,7 @@ export async function refresh(): Promise<boolean> {
         phase: "signed_in",
         user: me.user,
         device,
-        devices: withPushedDeviceNames(me.devices, read.namePushes),
+        devices: withPushedDeviceNames(me.devices, read.namePushes, getRemoteState().machines),
         waiting,
         requireDeviceApproval,
         ...librarySync(),
@@ -1196,7 +1197,7 @@ export async function refresh(): Promise<boolean> {
       phase: "signed_in",
       user: me.user,
       device,
-      devices: withPushedDeviceNames(me.devices, read.namePushes),
+      devices: withPushedDeviceNames(me.devices, read.namePushes, machines),
       waiting,
       requireDeviceApproval,
       ...librarySync(),
@@ -1338,11 +1339,16 @@ function withPushedNames(machines: MachineSummary[], since: number): MachineSumm
  * A computer's daemon row under Settings → Devices carries the computer's
  * name (ADR-141), so it follows a name pushed after an account read began.
  */
-function withPushedDeviceNames(devices: ConnectDevice[], since: number): ConnectDevice[] {
+function withPushedDeviceNames(
+  devices: ConnectDevice[],
+  since: number,
+  machines: readonly MachineSummary[],
+): ConnectDevice[] {
   if (namePushes === since) return devices;
   return devices.map((device) => {
-    const pushed = device.machine_id ? pushedNames.get(device.machine_id) : undefined;
-    return device.kind === "daemon" && pushed && pushed.seq > since && pushed.name !== device.name
+    const machineId = computerOfRow(device, machines);
+    const pushed = machineId ? pushedNames.get(machineId) : undefined;
+    return pushed && pushed.seq > since && pushed.name !== device.name
       ? { ...device, name: pushed.name }
       : device;
   });
@@ -1363,8 +1369,11 @@ export function applyComputerName(machineId: string, name: string): void {
     machine.id === machineId && machine.name !== name ? { ...machine, name } : machine;
   const machines = state.machines.map(apply);
   const linkedMachines = state.linkedMachines.map(apply);
+  // Only the computer's current daemon carries its name; an old install's
+  // row with the same machine id keeps its own.
+  const owners = [...state.machines, ...state.linkedMachines];
   const devices = state.devices.map((device) =>
-    device.kind === "daemon" && device.machine_id === machineId && device.name !== name
+    computerOfRow(device, owners) === machineId && device.name !== name
       ? { ...device, name }
       : device,
   );

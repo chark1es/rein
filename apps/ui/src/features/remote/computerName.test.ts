@@ -58,7 +58,8 @@ function machine(id: string, name = id): MachineSummary {
     name,
     online: true,
     last_seen: null,
-    daemon_device_id: null,
+    // Its current daemon is `d1` for `m1`, as `daemonRow` names it.
+    daemon_device_id: id.replace(/^m/, "d"),
     hosts: [],
     addresses: [],
   };
@@ -107,6 +108,51 @@ describe("a computer's name (ADR-141)", () => {
     expect(state.linkedMachines[0]?.name).toBe("Studio");
     // Its daemon's row under Settings → Devices, and only that row.
     expect(state.devices.map((row) => row.name)).toEqual(["Studio", "m2", "Phone"]);
+  });
+
+  it("relabels only the current daemon's row when an old install's row shares its machine", () => {
+    remoteStore.setState({
+      ...initial,
+      machines: [machine("m1", "atlas")],
+      // `d_old` is a reinstalled computer's old daemon, never removed.
+      devices: [daemonRow("d_old", "m1", "Old atlas"), daemonRow("d1", "m1", "atlas")],
+    });
+    applyComputerName("m1", "Studio");
+    expect(remoteStore.getState().devices.map((row) => row.name)).toEqual(["Old atlas", "Studio"]);
+  });
+
+  it("lays a pushed name over the current daemon's row only when an account read lands", async () => {
+    remoteStore.setState({
+      ...initial,
+      phase: "signed_in",
+      machines: [machine("m1", "atlas")],
+      devices: [daemonRow("d_old", "m1", "Old atlas"), daemonRow("d1", "m1", "atlas")],
+    });
+    let answerMe: (me: unknown) => void = () => undefined;
+    const self = phoneRow();
+    setConnectClient({
+      device: self,
+      me: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            answerMe = resolve;
+          }),
+      ),
+      machines: vi.fn(() => Promise.resolve([machine("m1", "atlas")])),
+      linkedMachines: vi.fn(() => Promise.resolve(null)),
+      listPairings: vi.fn(() => Promise.resolve([])),
+    } as unknown as ConnectClient);
+
+    const reading = refresh();
+    await Promise.resolve();
+    applyComputerName("m1", "Studio");
+    answerMe({
+      user: { id: "u1", email: null, display_name: null, avatar_url: null },
+      devices: [daemonRow("d_old", "m1", "Old atlas"), daemonRow("d1", "m1", "atlas"), self],
+    });
+    await reading;
+    const names = remoteStore.getState().devices.map((row) => row.name);
+    expect(names).toEqual(["Old atlas", "Studio", "Phone"]);
   });
 
   it("keeps a new name on the Devices list when an older account read lands", async () => {

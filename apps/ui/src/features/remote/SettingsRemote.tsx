@@ -65,7 +65,7 @@ import {
 } from "./computerName";
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
-import { entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
+import { computerOfRow, entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
@@ -1390,6 +1390,8 @@ function PairedDevicesGroup() {
   const { t } = useTranslation(["settings", "common"]);
   const device = useRemote((state) => state.device);
   const devices = useRemote((state) => state.devices);
+  // Which daemon rows are their computer's current daemon (ADR-141).
+  const machines = useRemote((state) => state.machines);
   const now = useNow();
   // One entry per computer: its daemon and the rein app on it (ADR-100).
   const entries = useMemo(() => groupDevices(devices), [devices]);
@@ -1422,6 +1424,7 @@ function PairedDevicesGroup() {
           ) : null}
           {entries.map((entry) => {
             const current = entryHolds(entry, device?.id);
+            const computer = computerOfRow(entry.device, machines);
             return (
               <DeviceRow
                 key={entry.device.id}
@@ -1431,18 +1434,18 @@ function PairedDevicesGroup() {
                 current={current}
                 now={now}
                 // A computer's row renames the computer, on every device
-                // (ADR-141); any other device is renamed on rein-connect.
-                onRename={(name) => {
-                  const machineId = entry.device.machine_id;
-                  return entry.device.kind === "daemon" && machineId
+                // (ADR-141); any other device, an old install's daemon row
+                // among them, is renamed on rein-connect.
+                onRename={(name) =>
+                  computer
                     ? renameComputer(
-                        { key: connectedKeyFor(machineId), machineId },
+                        { key: connectedKeyFor(computer), machineId: computer },
                         name,
                         entry.device.name,
                       )
-                    : renameDevice(entry.device.id, name);
-                }}
-                nameLimit={entry.device.kind === "daemon" ? COMPUTER_NAME_MAX : undefined}
+                    : renameDevice(entry.device.id, name)
+                }
+                nameLimit={computer ? COMPUTER_NAME_MAX : undefined}
                 // On the computer itself the row signs this app out and keeps
                 // the computer reachable (ADR-096); elsewhere it removes the
                 // computer, and the relay takes its app with it.
