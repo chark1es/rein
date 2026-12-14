@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ReinClient } from "@/lib/client/client";
-import { rebind, resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { ensureNamespaces } from "@/lib/i18n";
+import { rebind } from "@/lib/keybindingLabels";
+import { resetAllBindings, resetBinding } from "@/lib/keybindings";
 import { expectSkeletonLoad } from "@/test/loading";
 
 // Stands in for the controller: like the real one it opens xterm inside the
@@ -25,6 +27,8 @@ vi.mock("./terminal-controller", () => ({
 }));
 
 import { TerminalView } from "./TerminalView";
+
+await ensureNamespaces(["commands", "settings"]);
 
 const client = {
   onStatus: () => () => undefined,

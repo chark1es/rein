@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-
 import type { HarnessKind, SkillDuplicate, SkillInventory, SkillPlace, SkillSummary } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { installPopupStubs } from "@/test/popups";
 import { lastToast } from "@/test/toasts";
 import { SkillsPage } from "./SkillsPage";
 import { resetSkillsStore, setSkillsRequesterForTests } from "./store";
+
+await ensureNamespaces(["dialogs", "library"]);
 
 beforeAll(() => {
   installPopupStubs();

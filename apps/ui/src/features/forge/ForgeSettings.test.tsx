@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ClientRequest, ForgeRemote, ResponseBody } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state = {
@@ -73,6 +74,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { ForgeSettings } from "./ForgeSettings";
+
+await ensureNamespaces(["pullRequests", "settings"]);
 
 /** Opens a ChipSelect's menu; Radix listens for the pointer down, not the click. */
 function openChip(trigger: HTMLElement) {

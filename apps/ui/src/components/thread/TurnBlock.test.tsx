@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-
 import type { Event, ThreadSummary, Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { createThreadLog, foldEvent, type StreamTurn } from "@/lib/store/projection";
 import { TurnBlock } from "./TurnBlock";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const usage: Usage = {
   input_tokens: 0,

@@ -184,16 +184,16 @@ export function PhoneBackButton({
  * list: a chevron and "Settings", returning to that list.
  */
 export function PhoneSettingsBack() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation("sidebar");
   return (
     <button
       type="button"
       className="navbtn"
-      aria-label={t("nav.backToSettings")}
+      aria-label={t("settingsNav.backToSettings")}
       onClick={() => navigate(SETTINGS_ROUTE)}
     >
       <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-      <span>{t("page.label")}</span>
+      <span>{t("footer.settings")}</span>
     </button>
   );
 }

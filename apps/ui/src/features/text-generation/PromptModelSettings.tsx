@@ -15,7 +15,7 @@ import {
 import { loadTextGenerators, useTextGeneration } from "./textGenerationStore";
 
 export function PromptModelSettings() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "sidebar"]);
   const machine = useApp((state) => state.focus);
   const online = useApp((state) => state.connection.status === "online");
   const catalogs = useModels((state) => state.catalogs);
@@ -106,7 +106,7 @@ export function PromptModelSettings() {
                 navigate({ kind: "placeholder", surface: "settings", path: "/settings/providers" })
               }
             >
-              {t("nav.sections.providers")}
+              {t("sidebar:settingsNav.sections.providers")}
             </button>
           )}
         </div>
@@ -117,7 +117,7 @@ export function PromptModelSettings() {
 }
 
 function PromptInstructions({ machine }: { machine: string | null }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "sidebar"]);
   const defaultPrompt = t("chat.defaultPrompt");
   const [custom, setCustom] = useState(() => readPromptInstructions(machine));
   const [failed, setFailed] = useState(false);

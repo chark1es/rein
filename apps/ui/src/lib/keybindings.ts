@@ -1,5 +1,4 @@
 import { useSyncExternalStore } from "react";
-import { i18n, type Locale } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
 
 /**
@@ -575,20 +574,6 @@ export const COMMAND_GROUPS: readonly CommandGroup[] = ["General", "Navigate", "
 
 const SPEC = new Map(COMMANDS.map((command) => [command.id, command]));
 
-/**
- * The command's name in the active language, or in `lng` when given. The
- * command palette also searches the English name (`commandName(id, "en")`),
- * so a shortcut found by its English name keeps working in any language.
- */
-export function commandName(id: CommandId, lng?: Locale): string {
-  return i18n.t(`commands:names.${id}`, lng ? { lng } : {});
-}
-
-/** A command group's heading in the active language. */
-export function commandGroupName(group: CommandGroup): string {
-  return i18n.t(`commands:groups.${group}`);
-}
-
 export function commandSpec(id: CommandId): CommandSpec {
   const spec = SPEC.get(id);
   // i18n-ignore-next-line: CommandId is typed, so an unknown one is a bug
@@ -783,27 +768,27 @@ export function commandForBinding(binding: string, except?: CommandId): CommandI
   return null;
 }
 
-export type RebindResult = { ok: true } | { ok: false; reason: string };
+export type ApplyRebindResult =
+  | { ok: true }
+  | { ok: false; code: "needsModifier" | "browserReserved" }
+  | { ok: false; code: "alreadyUsed"; taken: CommandId };
 
-export function rebind(id: CommandId, binding: string): RebindResult {
+export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
   const chord = parseChord(binding);
-  if (!chord) return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
+  if (!chord) return { ok: false, code: "needsModifier" };
   if (!chord.mod && !commandSpec(id).allowBareAlt) {
-    return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
+    return { ok: false, code: "needsModifier" };
   }
   if (!chord.mod && !chord.alt) {
-    return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
+    return { ok: false, code: "needsModifier" };
   }
   const normalized = formatChord(chord);
   if (isHostedWeb() && BROWSER_DENIED.has(normalized)) {
-    return { ok: false, reason: i18n.t("settings:shortcuts.browserReserved") };
+    return { ok: false, code: "browserReserved" };
   }
   const taken = commandForBinding(normalized, id);
   if (taken) {
-    return {
-      ok: false,
-      reason: i18n.t("settings:shortcuts.alreadyUsed", { command: commandName(taken) }),
-    };
+    return { ok: false, code: "alreadyUsed", taken };
   }
   const next = { ...overrides };
   if (normalized === defaultBinding(commandSpec(id))) delete next[id];

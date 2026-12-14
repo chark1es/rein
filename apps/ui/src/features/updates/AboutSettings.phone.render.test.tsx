@@ -3,7 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import type { OtaBridge, OtaStatus } from "@/lib/platform/phoneOta";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
@@ -21,6 +21,8 @@ vi.mock("@/features/hostUpdates/HostUpdates", () => ({ OtherMachinesField: () =>
 
 import { AboutSettings } from "./AboutSettings";
 import { resetPhoneOtaForTests, startPhoneOta } from "./phoneOtaStore";
+
+await ensureNamespaces(["settings"]);
 
 function bridge(enabled: boolean): OtaBridge {
   const status: OtaStatus = {

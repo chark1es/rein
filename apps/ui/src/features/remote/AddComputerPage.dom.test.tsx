@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const store = vi.hoisted(() => ({
   pickMachine: vi.fn(
@@ -49,6 +50,8 @@ import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
 import { remoteErrorText } from "./remoteError";
 import { remoteStore } from "./remoteStore";
+
+await ensureNamespaces(["pairing", "settings"]);
 
 const initialRemote = remoteStore.getState();
 const initialApp = getState();

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ensureNamespaces } from "./i18n";
+import { rebind } from "./keybindingLabels";
 import {
   bindingFor,
   COMMANDS,
@@ -10,10 +12,11 @@ import {
   formatChord,
   matchCommand,
   parseChord,
-  rebind,
   resetAllBindings,
   resetBinding,
 } from "./keybindings";
+
+await ensureNamespaces(["commands", "settings"]);
 
 const press = (code: string, key: string, mods: Partial<KeyboardEvent> = {}) => ({
   code,
@@ -179,15 +182,16 @@ describe("a saved binding on a chord that became another command's default", () 
     // The same module instance focus-controls reads (an earlier test reset
     // the module registry).
     const keys = await import("./keybindings");
+    const labels = await import("./keybindingLabels");
     const controls = await import("@/features/terminal/focus-controls");
     // Free F6, F7 and F8 by moving the command, give them away, then reset it.
-    expect(keys.rebind("terminal.focusControls", "mod+shift+f9")).toEqual({ ok: true });
-    expect(keys.rebind("sidebar.toggle", "mod+shift+f6")).toEqual({ ok: true });
-    expect(keys.rebind("panel.toggle", "mod+shift+f7")).toEqual({ ok: true });
+    expect(labels.rebind("terminal.focusControls", "mod+shift+f9")).toEqual({ ok: true });
+    expect(labels.rebind("sidebar.toggle", "mod+shift+f6")).toEqual({ ok: true });
+    expect(labels.rebind("panel.toggle", "mod+shift+f7")).toEqual({ ok: true });
     keys.resetBinding("terminal.focusControls");
     expect(keys.bindingFor("terminal.focusControls")).toBe("mod+shift+f8");
-    expect(keys.rebind("terminal.focusControls", "mod+shift+f9")).toEqual({ ok: true });
-    expect(keys.rebind("view.toggle", "mod+shift+f8")).toEqual({ ok: true });
+    expect(labels.rebind("terminal.focusControls", "mod+shift+f9")).toEqual({ ok: true });
+    expect(labels.rebind("view.toggle", "mod+shift+f8")).toEqual({ ok: true });
     keys.resetBinding("terminal.focusControls");
     expect(keys.bindingFor("terminal.focusControls")).toBe("");
     expect(controls.focusControlsText()).toBe("");
@@ -226,7 +230,11 @@ describe("shortcuts in the hosted web app (ADR-098)", () => {
     vi.unstubAllEnvs();
     if (hosted) vi.stubEnv("VITE_REIN_WEB_HOSTED", "1");
     vi.resetModules();
-    return import("./keybindings");
+    const [keys, labels] = await Promise.all([
+      import("./keybindings"),
+      import("./keybindingLabels"),
+    ]);
+    return { ...keys, rebind: labels.rebind };
   }
 
   afterEach(() => {

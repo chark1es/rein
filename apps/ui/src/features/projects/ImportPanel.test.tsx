@@ -2,6 +2,7 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -50,6 +51,8 @@ vi.mock("./importStore", () => ({
 }));
 
 import { ImportPanel } from "./ImportPanel";
+
+await ensureNamespaces(["dialogs"]);
 
 afterEach(cleanup);
 

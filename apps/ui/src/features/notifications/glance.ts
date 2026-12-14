@@ -91,26 +91,26 @@ export function buildGlance(
   const needsYou = listed.filter((entry) => entry.state !== "working").length;
   const working = listed.length - needsYou;
   const parts = [
-    needsYou > 0 ? t("settings:glance.needsYou", { count: needsYou }) : null,
-    working > 0 ? t("settings:glance.working", { count: working }) : null,
+    needsYou > 0 ? t("shell:glance.needsYou", { count: needsYou }) : null,
+    working > 0 ? t("shell:glance.working", { count: working }) : null,
   ].filter((part): part is string => part !== null);
   return {
     v: 1,
     at: now,
     needsYou,
     working,
-    headline: parts.length > 0 ? parts.join(" · ") : t("settings:glance.empty"),
+    headline: parts.length > 0 ? parts.join(" · ") : t("shell:glance.empty"),
     rows: listed.slice(0, GLANCE_ROWS).map(({ thread, state }) => ({
       id: thread.thread_id,
-      title: thread.title.trim() || t("settings:glance.untitled"),
-      detail: `${folder(thread.workspace_path)} · ${t(`settings:glance.state.${state}`)}`,
+      title: thread.title.trim() || t("shell:glance.untitled"),
+      detail: `${folder(thread.workspace_path)} · ${t(`shell:glance.state.${state}`)}`,
       state,
       url: `rein://thread/${encodeURIComponent(thread.thread_id)}`,
     })),
     words: {
-      empty: t("settings:glance.empty"),
-      stale: t("settings:glance.stale"),
-      title: t("settings:glance.title"),
+      empty: t("shell:glance.empty"),
+      stale: t("shell:glance.stale"),
+      title: t("shell:glance.title"),
     },
   };
 }

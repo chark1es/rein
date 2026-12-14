@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import type { Attachment, AttachmentId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { expectSkeletonLoad } from "@/test/loading";
 import { installPopupStubs } from "@/test/popups";
 
@@ -21,6 +22,8 @@ import { AttachmentTray } from "./AttachmentTray";
 import { MessageAttachments } from "./MessageAttachments";
 import { createUploadSnapshot } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
+
+await ensureNamespaces(["composer"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);
@@ -44,6 +47,7 @@ describe("attachments while their bytes load", () => {
   it("holds an image-shaped block in the preview instead of a Loading sentence", async () => {
     render(<MessageAttachments attachments={[image]} />);
     fireEvent.click(screen.getByRole("button", { name: /shot\.png/ }));
+    await screen.findByRole("heading", { name: "shot.png" });
     await expectSkeletonLoad("Loading shot.png…", screen.getByRole("dialog"));
   });
 

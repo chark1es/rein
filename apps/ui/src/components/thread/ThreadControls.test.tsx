@@ -2,11 +2,13 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
+
+await ensureNamespaces(["composer", "dialogs", "settings"]);
 
 const mock = vi.hoisted(() => ({
   actions: {

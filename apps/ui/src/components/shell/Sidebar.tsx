@@ -36,6 +36,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
+import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
 import { Button } from "@/components/ui/button";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
@@ -55,7 +56,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
-import { serverStatus } from "@/features/mcp/labels";
+import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
 import {
@@ -84,10 +85,7 @@ import {
   useFrontAsleep,
   useMachineStateSignature,
 } from "@/features/remote/machineStatus";
-import {
-  RenameComputerDialog,
-  type RenameComputerTarget,
-} from "@/features/remote/RenameComputerDialog";
+import type { RenameComputerTarget } from "@/features/remote/RenameComputerDialog";
 import {
   bringThisComputerToFront,
   forgetMachine,
@@ -982,7 +980,7 @@ function ThreadsSidebar() {
 }
 
 function SettingsSidebar() {
-  const { t } = useTranslation(["settings", "common", "sidebar"]);
+  const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
   const connection = useApp((state) => state.connection);
@@ -1035,8 +1033,8 @@ function SettingsSidebar() {
   const allSections = SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported);
   const visibleSections = needle
     ? allSections.filter((item) => {
-        const label = t(`nav.sections.${item.key}`).toLowerCase();
-        const groupLabel = item.group ? t(`nav.groups.${item.group}`).toLowerCase() : "";
+        const label = t(`settingsNav.sections.${item.key}`).toLowerCase();
+        const groupLabel = item.group ? t(`settingsNav.groups.${item.group}`).toLowerCase() : "";
         return (
           label.includes(needle) ||
           item.key.toLowerCase().includes(needle) ||
@@ -1047,27 +1045,27 @@ function SettingsSidebar() {
   const beforeAccount = visibleSections.filter((item) => item.group !== "Account");
   const accountSections = visibleSections.filter((item) => item.group === "Account");
 
-  const toolsGroupMatch = needle !== "" && t("nav.tools").toLowerCase().includes(needle);
+  const toolsGroupMatch = needle !== "" && t("settingsNav.tools").toLowerCase().includes(needle);
   const matchingMcpServers = needle
     ? mcpServers.filter((server) => server.name.toLowerCase().includes(needle))
     : mcpServers;
   const mcpLabelMatch =
     !needle ||
     toolsGroupMatch ||
-    t("nav.mcpServers").toLowerCase().includes(needle) ||
+    t("settingsNav.mcpServers").toLowerCase().includes(needle) ||
     "mcp".includes(needle);
   const showMcp = mcpLabelMatch || matchingMcpServers.length > 0;
   const showSkills =
     !needle ||
     toolsGroupMatch ||
-    t("nav.skills").toLowerCase().includes(needle) ||
+    t("settingsNav.skills").toLowerCase().includes(needle) ||
     "skills".includes(needle) ||
     skills.some((skill) => skill.name.toLowerCase().includes(needle));
   const showWorkflows =
     workflowsOn &&
     (!needle ||
       toolsGroupMatch ||
-      t("nav.workflows").toLowerCase().includes(needle) ||
+      t("settingsNav.workflows").toLowerCase().includes(needle) ||
       "workflows".includes(needle));
   const showTools = showMcp || showSkills || showWorkflows;
   const showMcpSubrows =
@@ -1105,7 +1103,7 @@ function SettingsSidebar() {
       <div key={item.key} style={{ display: "contents" }}>
         {header ? (
           <div className="q-side-h">
-            <span>{t(`nav.groups.${header}`)}</span>
+            <span>{t(`settingsNav.groups.${header}`)}</span>
           </div>
         ) : null}
         <button
@@ -1119,9 +1117,9 @@ function SettingsSidebar() {
           onClick={() => go(settingsPath(item.key))}
         >
           <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-          <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
+          <span className="lbl">{t(`settingsNav.sections.${item.key}`)}</span>
           {item.key === "harnesses" && harnessUpdates > 0 ? (
-            <Tip label={t("nav.harnessUpdates")}>
+            <Tip label={t("settingsNav.harnessUpdates")}>
               <span className="ct q-num inline-flex items-center gap-1">
                 <CircleArrowUpIcon className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden />
                 {harnessUpdates}
@@ -1131,9 +1129,9 @@ function SettingsSidebar() {
           {item.key === "hosts" ? (
             <span
               className="ct q-num"
-              title={t("nav.hostsCount", {
-                hosts: t("nav.hostCount", { count: rows.length }),
-                devices: t("nav.deviceCount", { count: deviceCount }),
+              title={t("settingsNav.hostsCount", {
+                hosts: t("settingsNav.hostCount", { count: rows.length }),
+                devices: t("settingsNav.deviceCount", { count: deviceCount }),
               })}
             >
               {rows.length}
@@ -1145,27 +1143,27 @@ function SettingsSidebar() {
   };
 
   return (
-    <nav className="q-side q-set-side" aria-label={t("page.label")}>
+    <nav className="q-side q-set-side" aria-label={t("footer.settings")}>
       <div className="q-side-hd">
         <div className="q-side-top">
-          <Tip label={t("nav.backTitle")}>
+          <Tip label={t("settingsNav.backTitle")}>
             <button
               type="button"
               className="q-ibtn"
-              aria-label={t("nav.back")}
+              aria-label={t("settingsNav.back")}
               onClick={() => navigate({ kind: "inbox" })}
             >
               <ChevronLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-          <span className="q-word">{t("page.label")}</span>
+          <span className="q-word">{t("footer.settings")}</span>
         </div>
         <label className="q-side-search">
           <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           <input
             value={query}
-            placeholder={t("nav.search")}
-            aria-label={t("nav.search")}
+            placeholder={t("settingsNav.search")}
+            aria-label={t("settingsNav.search")}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape" && query) {
@@ -1182,7 +1180,7 @@ function SettingsSidebar() {
             <button
               type="button"
               className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-              aria-label={t("nav.clearSearch")}
+              aria-label={t("settingsNav.clearSearch")}
               onClick={() => setQuery("")}
             >
               <XIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
@@ -1196,14 +1194,14 @@ function SettingsSidebar() {
         {showTools ? (
           <>
             <div className="q-side-h">
-              <span>{t("nav.tools")}</span>
-              <Tip label={t("nav.addMcp")}>
+              <span>{t("settingsNav.tools")}</span>
+              <Tip label={t("settingsNav.addMcp")}>
                 {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
                 <Button
                   variant="ghost"
                   size="icon-sm"
                   className="-me-1"
-                  aria-label={t("nav.addMcp")}
+                  aria-label={t("settingsNav.addMcp")}
                   onClick={() => {
                     setLibrarySelected("__new");
                     goLibrary("/library");
@@ -1225,7 +1223,7 @@ function SettingsSidebar() {
                   }}
                 >
                   <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                  <span className="lbl">{t("nav.mcpServers")}</span>
+                  <span className="lbl">{t("settingsNav.mcpServers")}</span>
                   <span className="ct q-num">{mcpServers.length}</span>
                 </button>
                 {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
@@ -1261,7 +1259,7 @@ function SettingsSidebar() {
                 }}
               >
                 <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                <span className="lbl">{t("nav.skills")}</span>
+                <span className="lbl">{t("settingsNav.skills")}</span>
                 <span className="ct q-num">{skills.length}</span>
               </button>
             ) : null}
@@ -1273,7 +1271,7 @@ function SettingsSidebar() {
                 onClick={() => goLibrary("/library/workflows")}
               >
                 <WorkflowIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                <span className="lbl">{t("nav.workflows")}</span>
+                <span className="lbl">{t("settingsNav.workflows")}</span>
                 {/* Questions waiting are the person's: the count is the accent. */}
                 {workflowAsks > 0 ? (
                   <span className="ct q-num" style={{ color: "var(--accent-tx)" }}>
@@ -1286,7 +1284,7 @@ function SettingsSidebar() {
         ) : null}
         {accountSections.map(renderSection)}
         {emptySearch ? (
-          <p className="px-2 py-3 text-xs text-muted-foreground">{t("nav.searchEmpty")}</p>
+          <p className="px-2 py-3 text-xs text-muted-foreground">{t("settingsNav.searchEmpty")}</p>
         ) : null}
       </div>
 

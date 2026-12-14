@@ -324,5 +324,59 @@
     "moveNote": "スレッドが作成したワークツリーを含め、ファイルはそのまま残ります。次のターンは、これまでの会話を引き継いだ新しいセッションでそこから始まります。",
     "moveChatNote": "チャットのフォルダーはそのまま残ります。そのフォルダーでプロジェクトとして続けるには、「プロジェクトにする」を選んでください。",
     "move": "移動"
+  },
+  "settingsNav": {
+    "back": "スレッドに戻る",
+    "backTitle": "スレッドに戻る  Esc",
+    "backToSettings": "設定に戻る",
+    "search": "設定を検索",
+    "clearSearch": "検索をクリア",
+    "searchEmpty": "一致する設定はありません",
+    "tools": "ツール",
+    "harnessUpdates": "harness のアップデートがあります",
+    "hostsCount": "{{hosts}}、{{devices}}",
+    "hostCount_other": "{{count, number}} 台のホスト",
+    "deviceCount_other": "{{count, number}} 台のデバイス",
+    "groups": {
+      "Machines": "マシン",
+      "Account": "アカウント"
+    },
+    "sections": {
+      "general": "一般",
+      "appearance": "外観",
+      "notifications": "通知",
+      "chat": "チャット",
+      "shortcuts": "ショートカット",
+      "threads": "スレッド",
+      "schedules": "スケジュールタスク",
+      "source-control": "ソース管理",
+      "hosts": "ホストとデバイス",
+      "harnesses": "Harness",
+      "worktrees": "Worktree",
+      "providers": "プロバイダー",
+      "resume": "自動再開",
+      "forges": "Forge",
+      "labs": "Labs",
+      "account": "アカウントとリレー",
+      "access": "共有とアクセス",
+      "memory": "メモリ",
+      "voice": "音声"
+    },
+    "addMcp": "MCP サーバーを追加",
+    "mcpServers": "MCP サーバー",
+    "skills": "スキル",
+    "workflows": "ワークフロー"
+  },
+  "mcpStatus": {
+    "unreachable": "到達できません",
+    "sharedFrom": "{{host}} から共有",
+    "needsCredential": "認証情報が必要",
+    "ready": "正常",
+    "starting": "起動中",
+    "error": "エラー",
+    "disabled": "オフ",
+    "remote": "リモート",
+    "stopped": "停止中",
+    "waiting": "シークレット待ち"
   }
 }

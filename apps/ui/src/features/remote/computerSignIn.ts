@@ -25,10 +25,9 @@ import type {
   RelaySignInError,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { readBootConfig } from "@/lib/client/config";
 import { clientSource, ReinRequestError } from "@/lib/client/errors";
-import { getClient, onClientChange, onConnectionReady } from "@/lib/store/appStore";
-import { type ConnectError, setLocalComputerMachine } from "./connect";
+import { getClient, onClientChange } from "@/lib/store/appStore";
+import type { ConnectError } from "./connect";
 import { ownWait } from "./deviceApprovalRules";
 import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLinkRow";
 import { RemoteFailure } from "./remoteError";
@@ -383,12 +382,13 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
 // The app's runner
 // ---------------------------------------------------------------------------
 
-/** Whether this app talks to its own computer's daemon over loopback. */
-export function attachedToLocalDaemon(): boolean {
-  if (shellKind() !== "desktop" || isDemoMode()) return false;
-  const config = readBootConfig();
-  return !config.mock && !config.remote && !config.secure;
-}
+import {
+  attachedToLocalDaemon,
+  startLocalComputerMachineWatch,
+  watchLocalComputerMachine,
+} from "./localDaemon";
+
+export { attachedToLocalDaemon, watchLocalComputerMachine };
 
 /** The sign-in provider for the computer: one that offers the device grant. */
 async function deviceGrantProvider(connectUrl: string): Promise<string | null> {
@@ -512,31 +512,7 @@ export function startComputerSignIn(): void {
   if (watching || shellKind() !== "desktop" || isDemoMode()) return;
   watching = true;
   watchComputerSignIn();
-  watchLocalComputerMachine();
-}
-
-/**
- * Tells the connect client which machine this computer's own daemon is
- * signed in as (its hello's `daemon_machine_id`, read from the daemon's own
- * stored session), so the app's next token refresh groups it with that
- * computer (ADR-100): a computer that signed in before ADR-100 shows once
- * without signing in again. Only while the app talks to its own daemon over
- * loopback; a remote computer is not the one the app runs on.
- */
-export function watchLocalComputerMachine(
-  hooks: {
-    onReady: (listener: (ready: { daemonMachineId: string | null }) => void) => () => void;
-    attached: () => boolean;
-    report: (machineId: string | null) => void;
-  } = {
-    onReady: onConnectionReady,
-    attached: attachedToLocalDaemon,
-    report: setLocalComputerMachine,
-  },
-): () => void {
-  return hooks.onReady(({ daemonMachineId }) => {
-    hooks.report(hooks.attached() ? daemonMachineId : null);
-  });
+  startLocalComputerMachineWatch();
 }
 
 /**

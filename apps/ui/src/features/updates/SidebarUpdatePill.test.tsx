@@ -16,6 +16,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   getClient: () => ({ request: listThreads }),
 }));
 
+import { AppUpdateRestartDialog } from "./AppUpdateRestartDialog";
 import {
   applyUpdateState,
   connectAppUpdateBridgeForTests,
@@ -23,7 +24,7 @@ import {
   requestAppRestart,
   resetAppUpdateStoreForTests,
 } from "./appUpdateStore";
-import { AppUpdateRestartDialog, SidebarUpdatePill } from "./SidebarUpdatePill";
+import { SidebarUpdatePill } from "./SidebarUpdatePill";
 
 function state(overrides: Partial<AppUpdateState> = {}): AppUpdateState {
   return {

@@ -12,7 +12,7 @@ import type {
   ForgeReviewComment,
   ForgeReviewThread,
 } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import {
   accountForRepo,
@@ -37,6 +37,8 @@ import {
   summaryChecksLabel,
   threadForLine,
 } from "./store";
+
+await ensureNamespaces(["pullRequests"]);
 
 const repo: ForgeRepoRef = {
   forge: "github",

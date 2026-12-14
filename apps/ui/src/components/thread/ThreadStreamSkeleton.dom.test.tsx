@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
+
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { expectSkeletonLoad } from "@/test/loading";
 import { ThreadStreamSkeleton } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 afterEach(cleanup);
 

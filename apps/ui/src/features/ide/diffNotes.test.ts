@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-
 import type { FsDiff } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { computeDiff } from "./diff";
 import { diffSummary } from "./diffNotes";
+
+await ensureNamespaces(["ide"]);
 
 function diff(before: string | null, after: string | null, extra: Partial<FsDiff> = {}): FsDiff {
   return {

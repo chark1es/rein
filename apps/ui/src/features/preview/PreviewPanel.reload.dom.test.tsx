@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
+
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ThreadSummary, Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { PreviewPanel } from "./PreviewPanel";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.previewPanel);
 
 type Capabilities = { platform: string; documentStartScripts: unknown };
 

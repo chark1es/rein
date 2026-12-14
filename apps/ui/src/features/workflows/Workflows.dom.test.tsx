@@ -1,15 +1,12 @@
 // @vitest-environment jsdom
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ResponseBody, WorkflowRequest } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockWorkflows } from "@/lib/client/mockWorkflows";
-import { ensureNamespace, i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n, STARTUP_NAMESPACES } from "@/lib/i18n";
 
 const navigate = vi.fn();
 const openThread = vi.fn();
@@ -64,7 +61,7 @@ function useBackend(): void {
 }
 
 beforeAll(async () => {
-  await ensureNamespace("workflows");
+  await ensureNamespaces(["workflows"]);
 });
 
 beforeEach(() => {
@@ -90,9 +87,7 @@ async function turnOn(): Promise<void> {
 
 describe("workflow strings", () => {
   it("stay out of the startup bundle and load with the page", async () => {
-    // The i18n module imports English catalogues statically; this one must not be.
-    const source = readFileSync(join(__dirname, "../../lib/i18n/index.ts"), "utf8");
-    expect(source).not.toMatch(/^import .*workflows\.json";$/m);
+    expect(STARTUP_NAMESPACES as readonly string[]).not.toContain("workflows");
     expect(i18n.t("workflows:title")).toBe("Workflows");
   });
 });

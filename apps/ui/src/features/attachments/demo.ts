@@ -1,4 +1,4 @@
-import { blake3Hex } from "./chunker";
+import { blake3Hex } from "./blake3";
 
 /**
  * Demo bytes for `?mock=1`.

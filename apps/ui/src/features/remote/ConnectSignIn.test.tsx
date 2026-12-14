@@ -8,10 +8,12 @@ vi.mock("./connect", () => ({
   onDeviceRevoked: () => undefined,
 }));
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import { busyText, ConnectSignIn, SignOutButton } from "./ConnectSignIn";
 import { type RemoteBusy, remoteStore } from "./remoteStore";
+
+await ensureNamespaces(["settings"]);
 
 const initial = remoteStore.getState();
 

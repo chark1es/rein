@@ -39,7 +39,7 @@ vi.mock("./store", () => ({ loadProjects }));
 
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { emitImportFrame, setFrameFront, setFrameMachine } from "@/lib/client/frames";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import {
   applyImportEvent,
@@ -55,6 +55,8 @@ import {
   toggleImportProject,
   visibleProjects,
 } from "./importStore";
+
+await ensureNamespaces(["dialogs"]);
 
 function project(overrides: Partial<ImportProject> = {}): ImportProject {
   return {

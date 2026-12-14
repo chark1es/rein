@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   threads: {} as Record<string, unknown>,
@@ -18,6 +19,10 @@ vi.mock("./usageStore", () => ({
 }));
 
 const { UsageFooter } = await import("./UsageFooter");
+
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
+});
 
 function usage(overrides: Partial<Usage> = {}): Usage {
   return {

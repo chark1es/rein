@@ -138,7 +138,7 @@ async function hostedApp(pathname: string, search = "", session = memoryStorage(
 function otherRelayNotice(url: string) {
   return {
     variant: "info",
-    title: i18n.t("pairing:errors.otherRelayApp", { url }),
+    title: i18n.t("shell:pairingErrors.otherRelayApp", { url }),
     ttlMs: 20_000,
   };
 }
@@ -364,7 +364,7 @@ describe("hosted web app sign-in", () => {
       for (const locale of ["es", "zh-CN", "ja"] as const) {
         await setLocalePreference(locale);
         expect(error && remoteErrorText(error), locale).toBe(
-          i18n.t("pairing:add.errors.notPairingLink"),
+          i18n.t("shell:pairingLinkErrors.notPairingLink"),
         );
         expect(error && remoteErrorText(error), locale).not.toMatch(/QR|二维码/);
       }
