@@ -485,6 +485,51 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("says to update a computer whose daemon cannot read rein.json", async () => {
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "Europe/Berlin",
+                ...extra,
+              });
+              return true;
+            }
+            if (frame.body.type !== "get_project_config_defaults") return false;
+            reply({ type: "project_config_defaults", defaults: {} });
+            return true;
+          }),
+        { requestTimeoutMs: 60_000 },
+      );
+    const ask = { type: "get_project_config_defaults", host: "host_test" } as const;
+
+    const older = helloWith({});
+    older.client.start();
+    const error = await older.client.request(ask).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("projectConfigUnsupported");
+    expect(older.client.projectConfig).toBe(false);
+    expect((older.transports[0]?.sent ?? []).map((frame) => frame.body.type)).not.toContain(
+      ask.type,
+    );
+    older.client.stop();
+
+    const current = helloWith({ project_config: true });
+    current.client.start();
+    expect((await current.client.request(ask)).type).toBe("project_config_defaults");
+    expect(current.client.projectConfig).toBe(true);
+    current.client.stop();
+  });
+
   it("refuses device requests from a daemon without the device hub and follows its Devices switch (ADR-153)", async () => {
     const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
       harness(

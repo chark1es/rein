@@ -511,6 +511,63 @@
     "next": "Next match",
     "close": "Close find"
   },
+  "projectActions": {
+    "title": "Project actions",
+    "unreadable": "rein.json can't be read. Check it in Settings → Projects.",
+    "trust": {
+      "changed": "Changed since you approved it",
+      "untrusted": "Not approved on this computer"
+    },
+    "reviewEllipsis": "Review rein.json…",
+    "review": "Review",
+    "none": "rein.json has no actions.",
+    "recent": "Recent runs",
+    "showOutput": "Show output",
+    "run": {
+      "finished": "Finished",
+      "running": "Running",
+      "stopped": "Stopped"
+    },
+    "toast": {
+      "settleSkipped": "{{name}} didn't run on settle: rein.json isn't approved",
+      "setupSkipped": "{{name}} didn't run for the new worktree: rein.json isn't approved",
+      "timedOut": "{{name}} was stopped after 10 minutes",
+      "notStarted": "{{name}} couldn't start",
+      "failed": "{{name}} failed with exit status {{status}}",
+      "skippedMany_one": "{{count, number}} command from rein.json didn't run: it isn't approved",
+      "skippedMany_other": "{{count, number}} commands from rein.json didn't run: it isn't approved",
+      "inThreads_one": "In {{count, number}} thread",
+      "inThreads_other": "In {{count, number}} threads"
+    },
+    "reviewDialog": {
+      "title": "Review rein.json",
+      "description": "These commands run on {{computer}} with your account. Approve them to run them from the actions menu, and on their own where marked.",
+      "loading": "Reading rein.json",
+      "gone": "This folder has no rein.json.",
+      "content": "content {{hash}}",
+      "changed": "This file changed since you approved it. Check every command again.",
+      "unreadable": "rein.json can't be read: {{error}}",
+      "ignored": "Ignored:",
+      "commands": "Commands",
+      "scope": "Approval covers this exact file on this computer. If the file changes, rein asks again before anything runs.",
+      "revoke": "Withdraw approval",
+      "approve": "Approve",
+      "approveAndRun": "Approve and run {{name}}"
+    },
+    "flags": {
+      "worktreeCreate": "Runs when a worktree is created",
+      "settle": "Runs when the thread settles",
+      "stopOnSettle": "Stops when the thread settles",
+      "preview": "Serves {{url}}"
+    },
+    "warning": {
+      "unknown_field": "unknown field",
+      "invalid_value": "invalid value",
+      "invalid_action": "action without a name or command",
+      "duplicate_action": "name already used",
+      "too_many_actions": "more than 50 actions"
+    }
+  },
   "attachmentsBlocked": {
     "uploading": "Wait for the attachments to finish uploading.",
     "failed": "Retry or remove the failed attachment.",

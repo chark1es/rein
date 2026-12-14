@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const actions = vi.hoisted(() => ({
   snoozeThread: vi.fn(async () => true),
+  runBulkThreadAction: vi.fn(async () => new Set<string>()),
   navigate: vi.fn(),
 }));
 
@@ -21,6 +22,7 @@ beforeEach(() => {
   // Wednesday 2026-12-02 10:00 local.
   vi.setSystemTime(new Date(2026, 11, 2, 10, 0, 0, 0));
   actions.snoozeThread.mockClear();
+  actions.runBulkThreadAction.mockClear();
   actions.navigate.mockClear();
 });
 
@@ -49,6 +51,22 @@ describe("Custom snooze", () => {
       new Date(2026, 11, 4, 7, 30).toISOString(),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("snoozes several picked threads in one bulk action, each on its own computer (ADR-146)", async () => {
+    render(<CustomSnoozeDialog />);
+    act(() => openCustomSnooze(["th_1", "th_2@@machine:m_laptop"]));
+    fireEvent.change(screen.getByLabelText("Date"), { target: { value: "2026-12-04" } });
+    fireEvent.change(screen.getByLabelText("Time"), { target: { value: "07:30" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Snooze" }));
+    });
+    expect(actions.snoozeThread).not.toHaveBeenCalled();
+    expect(actions.runBulkThreadAction).toHaveBeenCalledWith(
+      "snooze",
+      ["th_1", "th_2@@machine:m_laptop"],
+      { until: new Date(2026, 11, 4, 7, 30).toISOString() },
+    );
   });
 
   it("refuses a time in the past and says why", async () => {

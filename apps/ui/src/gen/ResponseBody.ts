@@ -96,7 +96,10 @@ import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
 import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
+import type { ProjectActionRun } from "./ProjectActionRun";
 import type { ProjectClone } from "./ProjectClone";
+import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
+import type { ProjectConfigView } from "./ProjectConfigView";
 import type { ProjectSettings } from "./ProjectSettings";
 import type { ProxyFailoverChoice } from "./ProxyFailoverChoice";
 import type { ProxyLimits } from "./ProxyLimits";
@@ -292,6 +295,12 @@ connect_sign_in?: boolean,
  * those actions instead of sending a request it cannot parse.
  */
 thread_extras?: boolean, 
+/**
+ * Whether the daemon reads `rein.json` and answers the project
+ * config requests (ADR-147). An older daemon omits it (`false`), so
+ * a client says to update that computer instead of asking.
+ */
+project_config?: boolean, 
 /**
  * Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
  */
@@ -1230,7 +1239,23 @@ clones: Array<ProjectClone>, } | { "type": "project_settings",
 /**
  * The settings.
  */
-settings: ProjectSettings, } | { "type": "directories", 
+settings: ProjectSettings, } | { "type": "project_config", 
+/**
+ * The view.
+ */
+view: ProjectConfigView, } | { "type": "project_config_defaults", 
+/**
+ * The settings.
+ */
+defaults: ProjectConfigDefaults, } | { "type": "project_action_run", 
+/**
+ * The run.
+ */
+run: ProjectActionRun, } | { "type": "project_action_runs", 
+/**
+ * The runs.
+ */
+runs: Array<ProjectActionRun>, } | { "type": "directories", 
 /**
  * The listing.
  */

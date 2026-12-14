@@ -23,6 +23,13 @@ import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 import { ThreadGroupDialogs } from "./ThreadGroupDialogs";
 
+// The rein.json review, the project actions menu's rows and what rein says
+// about a run (ADR-147) are thread extras too: they load in this chunk, the
+// first time one is needed.
+export { noticeProjectActionRun } from "@/features/projectConfig/notices";
+export { ProjectActionsItems } from "@/features/projectConfig/ProjectActionsItems";
+export { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog";
+
 /**
  * Mounted once by the shell: Move to project and Ask a side question (ADR-112).
  * Both are opened with a merged-list id, which may name a thread on a
