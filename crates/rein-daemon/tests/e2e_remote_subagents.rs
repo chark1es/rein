@@ -416,13 +416,25 @@ async fn a_child_runs_on_another_computer_and_reports_back() {
         "{waited}"
     );
 
-    // The parent's journal has the delegation row and the finish.
-    let events = b
-        .manager
-        .get_thread(&parent, 0)
-        .await
-        .expect("parent")
-        .events;
+    // The parent's journal has the delegation row and the finish (journaled
+    // just after the record turns terminal).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let events = b
+            .manager
+            .get_thread(&parent, 0)
+            .await
+            .expect("parent")
+            .events;
+        if events.iter().any(|wire| {
+            matches!(&wire.event,
+            Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)
+        }) || tokio::time::Instant::now() >= deadline
+        {
+            break events;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert!(events.iter().any(|wire| matches!(&wire.event,
         Event::ItemCompleted { item: Item::Delegated { subagent_id, host, .. }, .. }
             if subagent_id == &id && host == &a.host)));

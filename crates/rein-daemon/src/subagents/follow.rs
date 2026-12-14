@@ -39,6 +39,8 @@ use crate::mcp_peers::{Peer, PeerDirectory};
 use crate::remote::RelayDialer;
 use crate::threads::{ManagerError, RemoteApprovalSink};
 
+/// Why a link closed with nothing left to follow.
+const IDLE: &str = "nothing left to follow";
 /// How long a link waits for the other computer to accept the handshake.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a spawn waits for the other computer to start the child.
@@ -310,6 +312,15 @@ impl Inner {
                 timeout.as_secs()
             ))),
         }
+    }
+
+    /// Whether anything on `host` needs the link: a child to follow, a stop
+    /// it owes, or a spawn waiting for its answer.
+    async fn needs_link(&self, host: &HostId) -> bool {
+        let records = self.records.lock().await;
+        records
+            .values()
+            .any(|record| &record.view.host == host && needs_following(record))
     }
 
     /// Every subagent on `host` to follow, and those owing a stop there.
@@ -880,8 +891,7 @@ async fn run_link(inner: Weak<Inner>, host: HostId, mut calls: mpsc::UnboundedRe
         let Some(dial) = this.followers.dial.get() else {
             return;
         };
-        let (watch, owed) = this.follow_ids(&host).await;
-        if watch.is_empty() && owed.is_empty() && queued.is_empty() {
+        if !this.needs_link(&host).await && queued.is_empty() {
             drop(this);
             match calls.recv().await {
                 Some(call) => {
@@ -933,6 +943,9 @@ async fn run_link(inner: Weak<Inner>, host: HostId, mut calls: mpsc::UnboundedRe
         let Some(this) = inner.upgrade() else {
             return;
         };
+        if reason == IDLE {
+            continue;
+        }
         this.set_reachable(&host, false).await;
         drop(this);
         tokio::select! {
@@ -1128,6 +1141,11 @@ async fn session(
                     let Some(this) = inner.upgrade() else { break "the daemon is stopping".to_owned() };
                     let Some(incoming) = frame.as_text().and_then(wire::parse) else { continue };
                     handle(&this, &mut waiting, incoming).await;
+                    // Every child there finished and nothing is asked: the
+                    // link closes until something needs it again.
+                    if waiting.is_empty() && calls.is_empty() && !this.needs_link(host).await {
+                        break IDLE.to_owned();
+                    }
                 }
                 Some(ClientEvent::Closed { reason }) => break reason,
                 Some(ClientEvent::Status(status)) => {

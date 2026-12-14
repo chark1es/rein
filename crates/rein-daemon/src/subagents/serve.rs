@@ -112,6 +112,11 @@ impl PeerSubagents {
                         };
                         let _ = sender.send(AppFrame::text(wire::response(id, outcome)));
                         if let Some((subagent, child)) = started {
+                            // So is any change made before this session
+                            // followed it (a child that finished at once).
+                            if let Some(view) = manager.get(&subagent).await {
+                                push_view(&manager, &origin, &watched, &sender, view).await;
+                            }
                             push_approvals(&manager, &subagent, &child, &sender).await;
                         }
                     });
