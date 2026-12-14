@@ -92,10 +92,10 @@ function FailureNote({ failure, onRetry }: { failure: SshFailure; onRetry: () =>
             </CollapsiblePanel>
           </Collapsible>
         ) : null}
+        <button type="button" className="q-btn secondary sm q-ssh-retry" onClick={onRetry}>
+          {t("retry")}
+        </button>
       </div>
-      <button type="button" className="q-btn secondary sm" onClick={onRetry}>
-        {t("retry")}
-      </button>
     </div>
   );
 }

@@ -12274,7 +12274,7 @@ button.q-upd-notes {
   margin: 12px 16px 0;
 }
 .q-ssh-list {
-  margin: 0;
+  margin-block: 0;
   padding: 0;
   list-style: none;
 }
@@ -12405,6 +12405,9 @@ button.q-upd-notes {
 }
 .q-ssh-details {
   margin-top: 6px;
+}
+.q-ssh-retry {
+  margin-top: 10px;
 }
 .q-ssh-details-trigger {
   font-size: 12px;
