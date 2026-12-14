@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-
+import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
@@ -840,7 +840,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         {isPhone ? (
           <ArrowRightIcon className="q-icon s18" strokeWidth={1.75} aria-hidden />
         ) : (
-          <kbd aria-hidden>Tab</kbd>
+          <span aria-hidden>
+            <KeyCaps value={TAB} />
+          </span>
         )}
       </button>
     ) : null;
