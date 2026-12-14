@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   activeLocale,
+  englishResources,
+  ensureNamespaces,
   formatAge,
   formatClock,
   formatClockUnit,
@@ -14,6 +16,7 @@ import {
   localePreference,
   matchLocale,
   prepareI18n,
+  STARTUP_NAMESPACES,
   setLocalePreference,
   systemLocale,
 } from "./index";
@@ -215,5 +218,18 @@ describe("plurals and formatting", () => {
     expect(i18n.t("sidebar:showNeedsYou", { count: 1, lng: "es" })).toBe(
       "Mostrar barra lateral. 1 hilo te necesita",
     );
+  });
+});
+
+describe("lazy namespaces", () => {
+  it("bundles only the four startup English namespaces eagerly", () => {
+    expect(Object.keys(englishResources).sort()).toEqual([...STARTUP_NAMESPACES].sort());
+  });
+
+  it("loads a lazy namespace for both English and the active language", async () => {
+    await setLocalePreference("ja");
+    await ensureNamespaces(["usage", "pullRequests"]);
+    expect(i18n.t("usage:title")).toBe("使用量");
+    expect(i18n.t("usage:title", { lng: "en" })).toBe("Usage");
   });
 });

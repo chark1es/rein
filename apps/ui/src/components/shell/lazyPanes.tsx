@@ -16,6 +16,7 @@ import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
+import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /*
@@ -57,11 +58,15 @@ export type LazyPane<P> = {
   preload: () => void;
 };
 
-export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): LazyPane<P> {
+export function lazyPane<P>(
+  load: () => Promise<ComponentType<P> | undefined>,
+  namespaces: readonly Namespace[] = [],
+): LazyPane<P> {
   const imported = async () => {
     let loaded: ComponentType<P> | undefined;
     try {
-      loaded = await load();
+      const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
+      loaded = component;
     } catch (error) {
       throw new PaneLoadError(error);
     }
@@ -79,7 +84,7 @@ export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): 
     preload: () => {
       if (preloaded) return;
       preloaded = true;
-      void load().catch(() => {
+      void Promise.all([load(), ensureNamespaces(namespaces)]).catch(() => {
         preloaded = false;
       });
     },
@@ -87,55 +92,79 @@ export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): 
   return pane;
 }
 
-const ide = lazyPane(() => import("@/features/ide/IdePane").then((module) => module?.IdePane));
-const usage = lazyPane(() =>
-  import("@/features/usage/UsagePage").then((module) => module?.UsagePage),
+const ide = lazyPane(
+  () => import("@/features/ide/IdePane").then((module) => module?.IdePane),
+  ["ide", "dialogs"],
 );
-const terminal = lazyPane(() =>
-  import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
+const usage = lazyPane(
+  () => import("@/features/usage/UsagePage").then((module) => module?.UsagePage),
+  ["usage", "dialogs"],
 );
-const settings = lazyPane<{ section?: string | undefined }>(() =>
-  import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
+const terminal = lazyPane(
+  () => import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
+  ["commands"],
 );
-const threadExtras = lazyPane(() =>
-  import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+const settings = lazyPane<{ section?: string | undefined }>(
+  () => import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
+  ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage"],
 );
-const pullRequests = lazyPane(() =>
-  import("@/features/forge/PullRequestsPage").then((module) => module?.PullRequestsPage),
+const threadExtras = lazyPane(
+  () =>
+    import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+  ["dialogs"],
 );
-const issues = lazyPane(() =>
-  import("@/features/issues/IssuesPage").then((module) => module?.IssuesPage),
+const pullRequests = lazyPane(
+  () => import("@/features/forge/PullRequestsPage").then((module) => module?.PullRequestsPage),
+  ["pullRequests", "dialogs"],
 );
-const mcpPage = lazyPane(() => import("@/features/mcp/McpPage").then((module) => module?.McpPage));
-const skillsPage = lazyPane(() =>
-  import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
+const issues = lazyPane(
+  () => import("@/features/issues/IssuesPage").then((module) => module?.IssuesPage),
+  ["issues", "dialogs"],
 );
-const memory = lazyPane<{ path: string }>(() =>
-  import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
+const mcpPage = lazyPane(
+  () => import("@/features/mcp/McpPage").then((module) => module?.McpPage),
+  ["library", "dialogs", "settings"],
 );
-const pairing = lazyPane(() =>
-  import("@/components/pages/PairingPage").then((module) => module?.PairingPage),
+const skillsPage = lazyPane(
+  () => import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
+  ["library", "dialogs", "settings"],
 );
-const addComputer = lazyPane(() =>
-  import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
+const memory = lazyPane<{ path: string }>(
+  () => import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
+  ["memory", "dialogs", "settings"],
 );
-const approveComputer = lazyPane(() =>
-  import("@/features/remote/ApproveComputerPage").then((module) => module?.ApproveComputerPage),
+const pairing = lazyPane(
+  () => import("@/components/pages/PairingPage").then((module) => module?.PairingPage),
+  ["pairing", "settings"],
 );
-const welcome = lazyPane(() =>
-  import("@/features/welcome/WelcomePage").then((module) => module?.WelcomePage),
+const addComputer = lazyPane(
+  () => import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
+  ["pairing", "settings"],
 );
-const rightPanel = lazyPane(() =>
-  import("@/components/panel/RightPanel").then((module) => module?.RightPanel),
+const approveComputer = lazyPane(
+  () =>
+    import("@/features/remote/ApproveComputerPage").then((module) => module?.ApproveComputerPage),
+  ["pairing", "settings"],
 );
-const previewPanel = lazyPane(() =>
-  import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
+const welcome = lazyPane(
+  () => import("@/features/welcome/WelcomePage").then((module) => module?.WelcomePage),
+  ["welcome", "settings", "dialogs"],
 );
-const threadPane = lazyPane(() =>
-  import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
+const rightPanel = lazyPane(
+  () => import("@/components/panel/RightPanel").then((module) => module?.RightPanel),
+  ["ide", "preview", "dialogs"],
 );
-const newThreadView = lazyPane(() =>
-  import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
+const previewPanel = lazyPane(
+  () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
+  ["preview"],
+);
+const threadPane = lazyPane(
+  () => import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
+  ["composer", "dialogs", "commands", "memory", "usage", "pullRequests"],
+);
+const newThreadView = lazyPane(
+  () => import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
+  ["composer", "dialogs", "commands"],
 );
 
 export const preloadPanes = {
@@ -299,12 +328,11 @@ function TerminalArriving() {
 }
 
 export function IdePane() {
-  const { t } = useTranslation("ide");
   return (
     <PaneLoadBoundary
       retry={ide.retry}
       failed={(retry, retrying) => (
-        <main className="q-main" aria-label={t("label")} style={{ flex: 1 }}>
+        <main className="q-main" aria-label="IDE" style={{ flex: 1 }}>
           <LoadFailed retry={retry} retrying={retrying} />
         </main>
       )}
@@ -313,7 +341,7 @@ export function IdePane() {
         <Suspense
           key={attempt}
           fallback={
-            <main className="q-main" aria-label={t("label")} style={{ flex: 1 }}>
+            <main className="q-main" aria-label="IDE" style={{ flex: 1 }}>
               <EditorArriving />
             </main>
           }
@@ -326,12 +354,12 @@ export function IdePane() {
 }
 
 export function UsagePage() {
-  const { t } = useTranslation("usage");
+  const { t } = useTranslation("sidebar");
   return (
     <PaneLoadBoundary
       retry={usage.retry}
       failed={(retry, retrying) => (
-        <main className="q-main" aria-label={t("title")}>
+        <main className="q-main" aria-label={t("footer.usage")}>
           <LoadFailed retry={retry} retrying={retrying} />
         </main>
       )}
@@ -340,7 +368,7 @@ export function UsagePage() {
         <Suspense
           key={attempt}
           fallback={
-            <main className="q-main" aria-label={t("title")}>
+            <main className="q-main" aria-label={t("footer.usage")}>
               <PageArriving />
             </main>
           }
@@ -386,9 +414,9 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
 
 /** Settings, any section; its code loads when Settings first opens. */
 export function SettingsPage(props: { section?: string | undefined }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation("sidebar");
   const frame = (body: ReactNode) => (
-    <main className="q-main" aria-label={t("page.label")}>
+    <main className="q-main" aria-label={t("footer.settings")}>
       {body}
     </main>
   );

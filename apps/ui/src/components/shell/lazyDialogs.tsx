@@ -16,71 +16,99 @@ import { activeThread } from "@/lib/thread-selection";
  * bundle.
  */
 
-const commandPalette = lazyPane(() =>
-  import("@/components/dialogs/CommandPalette").then((module) => module?.CommandPalette),
+const commandPalette = lazyPane(
+  () => import("@/components/dialogs/CommandPalette").then((module) => module?.CommandPalette),
+  ["commands", "dialogs", "settings"],
 );
-const newThreadDialog = lazyPane(() =>
-  import("@/components/dialogs/NewThreadDialog").then((module) => module?.NewThreadDialog),
+const newThreadDialog = lazyPane(
+  () => import("@/components/dialogs/NewThreadDialog").then((module) => module?.NewThreadDialog),
+  ["dialogs", "commands"],
 );
-const shortcutsDialog = lazyPane(() =>
-  import("@/components/dialogs/ShortcutsDialog").then((module) => module?.ShortcutsDialog),
+const shortcutsDialog = lazyPane(
+  () => import("@/components/dialogs/ShortcutsDialog").then((module) => module?.ShortcutsDialog),
+  ["commands", "settings"],
 );
-const customSnoozeDialog = lazyPane(() =>
-  import("@/components/inbox/CustomSnoozeDialog").then((module) => module?.CustomSnoozeDialog),
+const customSnoozeDialog = lazyPane(
+  () =>
+    import("@/components/inbox/CustomSnoozeDialog").then((module) => module?.CustomSnoozeDialog),
+  ["dialogs"],
 );
-const threadArrangementSheet = lazyPane(() =>
-  import("@/components/inbox/ThreadArrangementSheet").then(
-    (module) => module?.ThreadArrangementSheet,
-  ),
+const threadArrangementSheet = lazyPane(
+  () =>
+    import("@/components/inbox/ThreadArrangementSheet").then(
+      (module) => module?.ThreadArrangementSheet,
+    ),
+  ["dialogs"],
 );
 const unpinConfirmDialog = lazyPane(() =>
   import("@/components/inbox/UnpinConfirmDialog").then((module) => module?.UnpinConfirmDialog),
 );
-const linkPullRequestDialog = lazyPane(() =>
-  import("@/features/forge/LinkPullRequestDialog").then((module) => module?.LinkPullRequestDialog),
+const linkPullRequestDialog = lazyPane(
+  () =>
+    import("@/features/forge/LinkPullRequestDialog").then(
+      (module) => module?.LinkPullRequestDialog,
+    ),
+  ["pullRequests", "dialogs"],
 );
-const guestShareDialog = lazyPane(() =>
-  import("@/features/guest/GuestShareDialog").then((module) => module?.GuestShareDialog),
+const guestShareDialog = lazyPane(
+  () => import("@/features/guest/GuestShareDialog").then((module) => module?.GuestShareDialog),
+  ["dialogs"],
 );
-const addProjectDialog = lazyPane(() =>
-  import("@/features/projects/AddProjectDialog").then((module) => module?.AddProjectDialog),
+const addProjectDialog = lazyPane(
+  () => import("@/features/projects/AddProjectDialog").then((module) => module?.AddProjectDialog),
+  ["dialogs"],
 );
 const appUpdateRestartDialog = lazyPane(() =>
   import("@/features/updates/AppUpdateRestartDialog").then(
     (module) => module?.AppUpdateRestartDialog,
   ),
 );
-const harnessSwitchSheet = lazyPane(() =>
-  import("@/components/thread/HarnessSwitch").then((module) => module?.HarnessSwitchSheet),
+const harnessSwitchSheet = lazyPane(
+  () => import("@/components/thread/HarnessSwitch").then((module) => module?.HarnessSwitchSheet),
+  ["dialogs", "composer"],
 );
-const mcpApprovalCard = lazyPane(() =>
-  import("@/features/mcp/McpApprovalCard").then((module) => module?.McpApprovalCard),
+const mcpApprovalCard = lazyPane(
+  () => import("@/features/mcp/McpApprovalCard").then((module) => module?.McpApprovalCard),
+  ["library"],
 );
-const phonePanelSheet = lazyPane(() =>
-  import("@/components/panel/PhonePanelSheet").then((module) => module?.PhonePanelSheet),
+const phonePanelSheet = lazyPane(
+  () => import("@/components/panel/PhonePanelSheet").then((module) => module?.PhonePanelSheet),
+  ["ide", "preview", "dialogs"],
 );
 const phoneApprovalSheet = lazyPane(() =>
   import("@/components/thread/PhoneApproval").then((module) => module?.PhoneApprovalSheet),
 );
-const rewindDialog = lazyPane(() =>
-  import("@/components/thread/RewindDialog").then((module) => module?.RewindDialog),
+const rewindDialog = lazyPane(
+  () => import("@/components/thread/RewindDialog").then((module) => module?.RewindDialog),
+  ["dialogs"],
 );
-const renameThreadDialog = lazyPane(() =>
-  import("@/components/thread/RenameThreadDialog").then((module) => module?.RenameThreadDialog),
+const renameThreadDialog = lazyPane(
+  () =>
+    import("@/components/thread/RenameThreadDialog").then((module) => module?.RenameThreadDialog),
+  ["dialogs"],
 );
-const gitActionsDialog = lazyPane(() =>
-  import("@/components/thread/GitActionsDialog").then((module) => module?.GitActionsDialog),
+const gitActionsDialog = lazyPane(
+  () => import("@/components/thread/GitActionsDialog").then((module) => module?.GitActionsDialog),
+  ["dialogs", "pullRequests"],
 );
-const createPullRequestDialog = lazyPane(() =>
-  import("@/components/thread/GitActionsDialog").then((module) => module?.CreatePullRequestDialog),
+const createPullRequestDialog = lazyPane(
+  () =>
+    import("@/components/thread/GitActionsDialog").then(
+      (module) => module?.CreatePullRequestDialog,
+    ),
+  ["dialogs", "pullRequests"],
 );
-const gitDefaultBranchConfirmDialog = lazyPane(() =>
-  import("@/components/thread/GitActionsDialog").then(
-    (module) => module?.GitDefaultBranchConfirmDialog,
-  ),
+const gitDefaultBranchConfirmDialog = lazyPane(
+  () =>
+    import("@/components/thread/GitActionsDialog").then(
+      (module) => module?.GitDefaultBranchConfirmDialog,
+    ),
+  ["dialogs"],
 );
-const renameComputerDialog = lazyPane(() =>
-  import("@/features/remote/RenameComputerDialog").then((module) => module?.RenameComputerDialog),
+const renameComputerDialog = lazyPane(
+  () =>
+    import("@/features/remote/RenameComputerDialog").then((module) => module?.RenameComputerDialog),
+  ["settings", "dialogs"],
 );
 
 export const preloadDialogs = {

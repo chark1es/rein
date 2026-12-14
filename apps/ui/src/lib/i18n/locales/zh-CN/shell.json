@@ -18,7 +18,8 @@
     "stillStarting": "仍在 {{host}} 上启动。",
     "stillStartingHint": "获取分支可能需要几分钟。准备好后线程会在这里打开，无需再次启动。",
     "stillStartingOfflineHint": "启动时连接断开了。重新连接后 rein 会再次询问服务器，无需再次启动。",
-    "goHome": "返回开始页"
+    "goHome": "返回开始页",
+    "chatTitle": "我们要做什么？"
   },
   "phoneIde": {
     "title": "IDE 是桌面视图。",

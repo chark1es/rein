@@ -18,7 +18,8 @@
     "stillStarting": "Still starting on {{host}}.",
     "stillStartingHint": "Getting the branch can take a few minutes. The thread opens here when it's ready; there's no need to start it again.",
     "stillStartingOfflineHint": "The connection dropped while it started. rein asks the server again when it reconnects; there's no need to start it again.",
-    "goHome": "Back to start"
+    "goHome": "Back to start",
+    "chatTitle": "What should we work on?"
   },
   "phoneIde": {
     "title": "The IDE is a desktop view.",

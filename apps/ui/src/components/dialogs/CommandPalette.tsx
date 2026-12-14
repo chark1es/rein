@@ -81,7 +81,8 @@ import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
-import { type englishResources, formatList, i18n } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
+import type enCommands from "@/lib/i18n/locales/en/commands.json";
 import { isWorking } from "@/lib/inbox";
 import { type CommandId, commandName } from "@/lib/keybindings";
 import { paletteScore } from "@/lib/palette";
@@ -148,7 +149,7 @@ const MESSAGE_RESULTS = 8;
 /** Recent searches offered while the box is empty. */
 const RECENT_SEARCHES = 3;
 
-type PaletteItemKey = keyof (typeof englishResources)["commands"]["palette"]["items"];
+type PaletteItemKey = keyof (typeof enCommands)["palette"]["items"];
 
 /** English text for a palette row, searched alongside the shown name. */
 const english = i18n.getFixedT("en", "commands");
