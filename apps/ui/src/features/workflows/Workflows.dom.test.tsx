@@ -186,6 +186,7 @@ describe("the Workflows page", () => {
 
   it("does not open a run the previous computer started after a switch", async () => {
     await turnOn();
+    ensureWorkflowEvents();
     render(
       <>
         <WorkflowsPage path="/library/workflows" />
