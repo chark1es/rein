@@ -415,6 +415,7 @@ export function NewThreadView() {
   /** The origin error's Retry / Start from local branch row. */
   const originActionsRef = useRef<HTMLDivElement | null>(null);
   const workspaceHintId = useId();
+  const workspaceWhereId = useId();
 
   const presetWorkspace = chat ? CHAT_DRAFT_SLOT : (preset?.workspace ?? undefined);
 
@@ -1537,16 +1538,16 @@ export function NewThreadView() {
   // does); on a desktop, T3's Local / New worktree menu.
   const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
   const workspacePicker = !gitProject ? null : isPhone ? (
-    // Named by the word it shows (WCAG 2.5.3), with New worktree as its
-    // pressed state and what a tap does as its description. Locked while a
-    // start runs, as T3 locks its draft controls.
+    // Named by the word it shows, which is its state (WCAG 2.5.3); no
+    // pressed state, which would read Local as "off". Its description says
+    // what it is and what a tap does. Locked while a start runs, as T3 locks
+    // its draft controls.
     <>
       <button
         type="button"
         className="q-model"
         data-picker="workspace"
-        aria-pressed={worktree}
-        aria-describedby={workspaceHintId}
+        aria-describedby={`${workspaceWhereId} ${workspaceHintId}`}
         disabled={starting}
         onClick={() => {
           setEnvMode((current) => (current === "local" ? "worktree" : "local"));
@@ -1560,6 +1561,9 @@ export function NewThreadView() {
         )}
         <span className="min-w-0 truncate">{workspaceLabel}</span>
       </button>
+      <span id={workspaceWhereId} className="sr-only">
+        {t("newThread.branch.where")}
+      </span>
       <span id={workspaceHintId} className="sr-only">
         {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
       </span>

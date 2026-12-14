@@ -2702,22 +2702,27 @@ describe("NewThreadView drafts", () => {
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     const toggle = () => screen.getByRole("button", { name: /^(Local|New worktree)$/ });
-    // Named by the word it shows; the state is its pressed state.
+    // Named by the word it shows, which is its state: no pressed state that
+    // would read Local as "off".
     expect(toggle().textContent).toBe("Local");
-    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(toggle().hasAttribute("aria-pressed")).toBe(false);
     expect(toggle().getAttribute("aria-label")).toBeNull();
     expect(toggle().getAttribute("aria-haspopup")).toBeNull();
     expect(toggle().querySelector(".lucide-chevron-down")).toBeNull();
     expect(toggle().querySelector(".lucide-folder")).toBeTruthy();
-    // Its description says what a tap does.
-    const hint = () => document.getElementById(toggle().getAttribute("aria-describedby") ?? "");
-    expect(hint()?.textContent).toBe("Switches to a new worktree");
+    // Its description says what it is and what a tap does.
+    const hint = () =>
+      (toggle().getAttribute("aria-describedby") ?? "")
+        .split(" ")
+        .map((id) => document.getElementById(id)?.textContent)
+        .join(" · ");
+    expect(hint()).toBe("Where the agent works · Switches to a new worktree");
 
     fireEvent.click(toggle());
     expect(screen.getByRole("button", { name: "New worktree" })).toBe(toggle());
-    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(toggle().hasAttribute("aria-pressed")).toBe(false);
     expect(toggle().querySelector(".lucide-folder-git-2")).toBeTruthy();
-    expect(hint()?.textContent).toBe("Switches to the project's own checkout");
+    expect(hint()).toBe("Where the agent works · Switches to the project's own checkout");
     expect(screen.queryByRole("menuitemradio")).toBeNull();
     // A worktree offers From origin.
     expect(
@@ -2725,9 +2730,7 @@ describe("NewThreadView drafts", () => {
     ).toBeTruthy();
 
     fireEvent.click(toggle());
-    expect(screen.getByRole("button", { name: "Local" }).getAttribute("aria-pressed")).toBe(
-      "false",
-    );
+    expect(screen.getByRole("button", { name: "Local" }).hasAttribute("aria-pressed")).toBe(false);
   });
 
   it("locks where the agent works while a start runs, as T3 locks its draft", async () => {
