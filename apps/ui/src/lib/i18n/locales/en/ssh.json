@@ -1,0 +1,144 @@
+{
+  "title": "Add over SSH",
+  "back": "Add",
+  "lead": "Use a computer you already reach with ssh. rein installs itself there and connects through an SSH tunnel.",
+  "field": {
+    "label": "Computer",
+    "placeholder": "user@host or SSH alias",
+    "hint": "rein runs your own ssh, with your config and keys. It never asks for or keeps a password."
+  },
+  "test": "Test connection",
+  "testing": "Testing…",
+  "add": "Add computer",
+  "adding": "Adding…",
+  "unavailable": "Adding a computer over SSH works in the desktop app.",
+  "hostKey": {
+    "title": "First connection to {{host}}",
+    "body": "rein hasn't seen this computer's key before. Check that the fingerprint matches before you trust it.",
+    "compare": "On the computer, <code>{{command}}</code> prints it.",
+    "trust": "Trust and continue",
+    "trusting": "Trusting…",
+    "cancel": "Cancel"
+  },
+  "report": {
+    "title": "Test results",
+    "ssh": "SSH",
+    "sshOk": "Signed in with your keys",
+    "system": "System",
+    "unsupported": "rein has no build for this computer",
+    "harnesses": "Harnesses",
+    "harnessesAll": "{{names}}",
+    "harnessesSome": "{{found}} · not found: {{missing}}",
+    "harnessesNone": "None found on the login shell's PATH",
+    "pathHint": "rein finds harness commands on the login shell's PATH. Check with <code>{{command}}</code>.",
+    "rein": "rein",
+    "reinKept": "rein {{version}} is there and stays",
+    "reinInstall": "Installs in ~/.rein/bin"
+  },
+  "stages": {
+    "checking": "Checking the computer",
+    "fetching": "Downloading and verifying rein",
+    "uploading": "Copying rein to the computer",
+    "starting": "Starting rein",
+    "pairing": "Pairing this app",
+    "forwarding": "Opening the SSH tunnel",
+    "skipped": "Not needed"
+  },
+  "done": {
+    "title": "{{name}} is added",
+    "body": "It connects through an SSH tunnel and is listed with your other computers.",
+    "open": "Open {{name}}",
+    "close": "Done"
+  },
+  "details": "Details",
+  "retry": "Try again",
+  "failure": {
+    "invalid_target": {
+      "title": "That address can't be used",
+      "hint": "Type user@host, a host name or an alias from your SSH config."
+    },
+    "already_added": {
+      "title": "That computer is already added",
+      "hint": "Find it in Settings → Hosts, under Over SSH."
+    },
+    "not_found": {
+      "title": "That computer isn't here any more",
+      "hint": "It was removed meanwhile."
+    },
+    "ssh_missing": {
+      "title": "ssh isn't installed",
+      "hint": "Install the OpenSSH client on this computer, then try again."
+    },
+    "host_key_unknown": {
+      "title": "The computer's key isn't trusted yet",
+      "hint": "Test the connection to check its fingerprint."
+    },
+    "host_key_changed": {
+      "title": "The computer's key has changed",
+      "hint": "Someone may be intercepting the connection. If you reinstalled the computer, remove its old key from your known_hosts, then try again."
+    },
+    "auth_needed": {
+      "title": "Signing in needs you",
+      "hint": "rein signs in with keys only, never a prompt. Add your key with ssh-copy-id; for a computer that asks for a code, open an SSH session in a terminal first with ControlMaster on."
+    },
+    "host_not_found": {
+      "title": "That computer wasn't found",
+      "hint": "Check the name, or its Host entry in your SSH config."
+    },
+    "unreachable": {
+      "title": "Couldn't reach the computer",
+      "hint": "Check that it's on and reachable from here, then try again."
+    },
+    "shell_unsupported": {
+      "title": "The computer didn't run rein's check",
+      "hint": "The account needs a shell that can run commands over SSH."
+    },
+    "unsupported": {
+      "title": "rein doesn't run on this computer",
+      "hint": "rein runs on Linux (x86_64 and ARM64) and macOS."
+    },
+    "release_unavailable": {
+      "title": "Couldn't get a signed rein release",
+      "hint": "Check this computer's internet connection. A development build of rein can't install it on another computer."
+    },
+    "install_failed": {
+      "title": "Couldn't install rein there",
+      "hint": "Check the free space in the computer's home folder, then try again."
+    },
+    "start_failed": {
+      "title": "rein didn't start there",
+      "hint": "~/.rein/service-install.log on the computer says why."
+    },
+    "forward_failed": {
+      "title": "The SSH tunnel didn't open",
+      "hint": "Check that the computer allows TCP forwarding (AllowTcpForwarding in its sshd_config)."
+    },
+    "pair_failed": {
+      "title": "Pairing didn't work",
+      "hint": "Update rein on the computer, then try again."
+    },
+    "other": {
+      "title": "Something went wrong",
+      "hint": "Details says what."
+    }
+  },
+  "settings": {
+    "heading": "Over SSH",
+    "add": "Add over SSH",
+    "empty": "Add a computer you reach with ssh. rein connects to it through an SSH tunnel this app keeps open.",
+    "status": {
+      "connected": "Connected",
+      "connecting": "Connecting…",
+      "retrying": "Reconnecting in {{seconds}} s",
+      "stopped": "Stopped"
+    },
+    "reconnect": "Reconnect",
+    "pairAgain": "Pair again",
+    "pairedAgain": "Paired {{name}} again",
+    "remove": "Remove",
+    "removeConfirm": "Remove {{name}}?",
+    "removeBody": "rein revokes this app on the computer and closes the tunnel. rein stays installed there.",
+    "removed": "Removed {{name}}",
+    "notRevoked": "rein couldn't reach {{name}} to revoke this app. On that computer, remove it from the paired devices under Settings → Hosts → This computer."
+  }
+}

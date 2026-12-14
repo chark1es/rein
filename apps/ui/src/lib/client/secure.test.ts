@@ -320,6 +320,66 @@ describe("secure transport cancellation", () => {
   });
 });
 
+describe("a computer added over SSH (ADR-142)", () => {
+  it("presents its one-time secret until a handshake succeeds, then never again", async () => {
+    const previous = globalThis.WebSocket;
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: FakeSocket,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      let pending: string | null = "bb".repeat(32);
+      const paired = vi.fn(() => {
+        pending = null;
+      });
+      const factory = createSecureTransportFactory({
+        remote: {
+          daemonPublic: "aa".repeat(32),
+          paths: [{ kind: "direct", endpoint: "ws://127.0.0.1:52011/secure" }],
+          machineId: "ssh:0123456789abcdef",
+          sessionKey: "test.ssh.session",
+          pendingPsk: async () => pending,
+          onPaired: paired,
+        },
+      });
+      const context = { url: "ws://127.0.0.1:52011/secure", token: null, attempt: 0 };
+      const handlers = {
+        onOpen: () => undefined,
+        onMessage: () => undefined,
+        onClose: () => undefined,
+        onError: () => undefined,
+      };
+      const before = cores.length;
+      const first = factory(context);
+      first.connect(handlers);
+      await waitFor(() => cores.length === before + 1);
+      const core = cores[before] as FakeCore & { config: { psk?: string } };
+      expect(core.config.psk).toBe("bb".repeat(32));
+      expect(paired).not.toHaveBeenCalled();
+      (core.callbacks.ticket as (token: string) => void)("ticket-1");
+      expect(paired).toHaveBeenCalledTimes(1);
+      // A later ticket on the same session is not a second pairing.
+      (core.callbacks.ticket as (token: string) => void)("ticket-2");
+      expect(paired).toHaveBeenCalledTimes(1);
+      first.close();
+
+      const second = factory({ ...context, attempt: 1 });
+      second.connect(handlers);
+      await waitFor(() => cores.length === before + 2);
+      const next = cores[before + 1] as FakeCore & { config: { psk?: string } };
+      expect(next.config.psk).toBeUndefined();
+      second.close();
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: previous,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});
+
 describe("secure transport close", () => {
   it("names the kind when every path closed, so a waiting request is worded by the client", async () => {
     FakeSocket.instances.length = 0;

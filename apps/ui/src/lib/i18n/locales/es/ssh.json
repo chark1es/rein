@@ -1,0 +1,144 @@
+{
+  "title": "Añadir por SSH",
+  "back": "Añadir",
+  "lead": "Usa un ordenador al que ya llegas con ssh. rein se instala allí y se conecta por un túnel SSH.",
+  "field": {
+    "label": "Ordenador",
+    "placeholder": "usuario@host o alias de SSH",
+    "hint": "rein usa tu propio ssh, con tu configuración y tus claves. Nunca pide ni guarda una contraseña."
+  },
+  "test": "Probar conexión",
+  "testing": "Probando…",
+  "add": "Añadir ordenador",
+  "adding": "Añadiendo…",
+  "unavailable": "Añadir un ordenador por SSH funciona en la aplicación de escritorio.",
+  "hostKey": {
+    "title": "Primera conexión a {{host}}",
+    "body": "rein no ha visto antes la clave de este ordenador. Comprueba que la huella coincide antes de confiar en ella.",
+    "compare": "En el ordenador, <code>{{command}}</code> la muestra.",
+    "trust": "Confiar y continuar",
+    "trusting": "Confiando…",
+    "cancel": "Cancelar"
+  },
+  "report": {
+    "title": "Resultados de la prueba",
+    "ssh": "SSH",
+    "sshOk": "Sesión iniciada con tus claves",
+    "system": "Sistema",
+    "unsupported": "rein no tiene una versión para este ordenador",
+    "harnesses": "Harnesses",
+    "harnessesAll": "{{names}}",
+    "harnessesSome": "{{found}} · no encontrados: {{missing}}",
+    "harnessesNone": "Ninguno en el PATH del shell de inicio de sesión",
+    "pathHint": "rein busca los comandos de los harnesses en el PATH del shell de inicio de sesión. Compruébalo con <code>{{command}}</code>.",
+    "rein": "rein",
+    "reinKept": "rein {{version}} ya está y se queda",
+    "reinInstall": "Se instala en ~/.rein/bin"
+  },
+  "stages": {
+    "checking": "Comprobando el ordenador",
+    "fetching": "Descargando y verificando rein",
+    "uploading": "Copiando rein al ordenador",
+    "starting": "Iniciando rein",
+    "pairing": "Emparejando esta aplicación",
+    "forwarding": "Abriendo el túnel SSH",
+    "skipped": "No hace falta"
+  },
+  "done": {
+    "title": "{{name}} está añadido",
+    "body": "Se conecta por un túnel SSH y aparece con tus otros ordenadores.",
+    "open": "Abrir {{name}}",
+    "close": "Listo"
+  },
+  "details": "Detalles",
+  "retry": "Reintentar",
+  "failure": {
+    "invalid_target": {
+      "title": "Esa dirección no sirve",
+      "hint": "Escribe usuario@host, un nombre de host o un alias de tu configuración de SSH."
+    },
+    "already_added": {
+      "title": "Ese ordenador ya está añadido",
+      "hint": "Lo encontrarás en Ajustes → Hosts, en Por SSH."
+    },
+    "not_found": {
+      "title": "Ese ordenador ya no está",
+      "hint": "Se quitó mientras tanto."
+    },
+    "ssh_missing": {
+      "title": "ssh no está instalado",
+      "hint": "Instala el cliente de OpenSSH en este ordenador y vuelve a intentarlo."
+    },
+    "host_key_unknown": {
+      "title": "La clave del ordenador aún no es de confianza",
+      "hint": "Prueba la conexión para comprobar su huella."
+    },
+    "host_key_changed": {
+      "title": "La clave del ordenador ha cambiado",
+      "hint": "Alguien podría estar interceptando la conexión. Si reinstalaste el ordenador, quita su clave antigua de tu known_hosts y vuelve a intentarlo."
+    },
+    "auth_needed": {
+      "title": "Iniciar sesión necesita tu ayuda",
+      "hint": "rein inicia sesión solo con claves, nunca con avisos. Añade tu clave con ssh-copy-id; si el ordenador pide un código, abre antes una sesión SSH en una terminal con ControlMaster activado."
+    },
+    "host_not_found": {
+      "title": "No se encontró ese ordenador",
+      "hint": "Revisa el nombre o su entrada Host en tu configuración de SSH."
+    },
+    "unreachable": {
+      "title": "No se pudo llegar al ordenador",
+      "hint": "Comprueba que está encendido y accesible desde aquí y vuelve a intentarlo."
+    },
+    "shell_unsupported": {
+      "title": "El ordenador no ejecutó la comprobación de rein",
+      "hint": "La cuenta necesita un shell que pueda ejecutar órdenes por SSH."
+    },
+    "unsupported": {
+      "title": "rein no funciona en este ordenador",
+      "hint": "rein funciona en Linux (x86_64 y ARM64) y macOS."
+    },
+    "release_unavailable": {
+      "title": "No se pudo obtener una versión firmada de rein",
+      "hint": "Revisa la conexión a internet de este ordenador. Una versión de desarrollo de rein no puede instalarlo en otro ordenador."
+    },
+    "install_failed": {
+      "title": "No se pudo instalar rein allí",
+      "hint": "Comprueba el espacio libre en la carpeta personal del ordenador y vuelve a intentarlo."
+    },
+    "start_failed": {
+      "title": "rein no se inició allí",
+      "hint": "~/.rein/service-install.log en el ordenador dice por qué."
+    },
+    "forward_failed": {
+      "title": "El túnel SSH no se abrió",
+      "hint": "Comprueba que el ordenador permite el reenvío TCP (AllowTcpForwarding en su sshd_config)."
+    },
+    "pair_failed": {
+      "title": "El emparejamiento no funcionó",
+      "hint": "Actualiza rein en el ordenador y vuelve a intentarlo."
+    },
+    "other": {
+      "title": "Algo salió mal",
+      "hint": "Detalles explica qué."
+    }
+  },
+  "settings": {
+    "heading": "Por SSH",
+    "add": "Añadir por SSH",
+    "empty": "Añade un ordenador al que llegas con ssh. rein se conecta a él por un túnel SSH que esta aplicación mantiene abierto.",
+    "status": {
+      "connected": "Conectado",
+      "connecting": "Conectando…",
+      "retrying": "Reconectando en {{seconds}} s",
+      "stopped": "Detenido"
+    },
+    "reconnect": "Reconectar",
+    "pairAgain": "Emparejar de nuevo",
+    "pairedAgain": "{{name}} emparejado de nuevo",
+    "remove": "Quitar",
+    "removeConfirm": "¿Quitar {{name}}?",
+    "removeBody": "rein revoca esta aplicación en el ordenador y cierra el túnel. rein sigue instalado allí.",
+    "removed": "{{name}} quitado",
+    "notRevoked": "rein no pudo llegar a {{name}} para revocar esta aplicación. En ese ordenador, quítala de los dispositivos emparejados en Ajustes → Hosts → Este equipo."
+  }
+}

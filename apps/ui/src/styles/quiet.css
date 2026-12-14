@@ -12254,3 +12254,221 @@ button.q-upd-notes {
   font-size: 12px;
   color: var(--fg-2);
 }
+
+/* Add over SSH (ADR-142): the Add a computer page's grouped lists, plus a
+   host-key card, the test results and the add's stages. */
+.q-ssh-lead {
+  margin: 0 32px 18px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-ssh-acts {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.q-ssh-main-acts {
+  margin: 12px 16px 0;
+}
+.q-ssh-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-ssh-row {
+  gap: 10px;
+  min-height: 44px;
+  font-size: 14px;
+}
+.q-ssh-row-label {
+  flex: none;
+  min-width: 96px;
+  color: var(--fg);
+}
+.q-ssh-stage .q-ssh-row-label {
+  min-width: 0;
+}
+.q-ssh-stage.pending .q-ssh-row-label,
+.q-ssh-stage.skipped .q-ssh-row-label {
+  color: var(--fg-3);
+}
+.q-ssh-row-value {
+  flex: 1;
+  min-width: 0;
+  text-align: end;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.q-ssh-mark {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--fg-3);
+}
+.q-ssh-mark.ok,
+.q-ssh-mark.done {
+  color: var(--ok);
+}
+.q-ssh-mark.warn {
+  color: var(--warn);
+}
+.q-ssh-mark.current {
+  color: var(--accent-tx);
+}
+.q-ssh-mark.failed {
+  color: var(--danger);
+}
+.q-ssh-card {
+  padding: 14px 16px;
+}
+.q-ssh-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg);
+}
+.q-ssh-card-head > h2 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.q-ssh-card-body,
+.q-ssh-card-note {
+  overflow-wrap: anywhere;
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-ssh-prints {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+.q-ssh-prints > li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--fill);
+}
+.q-ssh-print-type {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-ssh-print {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-ssh-card .q-ssh-acts {
+  margin-top: 14px;
+}
+.q-ssh-failure {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 16px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.q-ssh-failure-icon {
+  margin-top: 2px;
+  flex: none;
+}
+.q-ssh-failure-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.q-ssh-failure-hint {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-ssh-details {
+  margin-top: 6px;
+}
+.q-ssh-details-trigger {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-ssh-detail {
+  margin: 6px 0 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--fg-2);
+  font: 12px / 16px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-ssh-done {
+  margin: 0 16px;
+}
+.q-ssh-done-title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.q-ssh-done-body {
+  margin: 4px 0 14px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+/* Settings → Hosts → Over SSH. */
+.q-ssh-group-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+}
+.q-ssh-group-head > h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.q-ssh-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-3);
+}
+.q-ssh-empty > .desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-ssh-host-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-ssh-confirm {
+  color: var(--fg-2);
+}

@@ -1,0 +1,144 @@
+{
+  "title": "SSH で追加",
+  "back": "追加",
+  "lead": "すでに ssh で接続できるコンピューターを使います。rein はそこに自身をインストールし、SSH トンネル経由で接続します。",
+  "field": {
+    "label": "コンピューター",
+    "placeholder": "user@host または SSH エイリアス",
+    "hint": "rein はあなた自身の ssh を、あなたの設定と鍵で実行します。パスワードを尋ねたり保存したりすることはありません。"
+  },
+  "test": "接続をテスト",
+  "testing": "テスト中…",
+  "add": "コンピューターを追加",
+  "adding": "追加中…",
+  "unavailable": "SSH でのコンピューターの追加はデスクトップアプリで使えます。",
+  "hostKey": {
+    "title": "{{host}} への初めての接続",
+    "body": "rein はこのコンピューターの鍵をまだ見たことがありません。信頼する前に、フィンガープリントが一致することを確認してください。",
+    "compare": "そのコンピューターで <code>{{command}}</code> を実行すると表示されます。",
+    "trust": "信頼して続行",
+    "trusting": "信頼しています…",
+    "cancel": "キャンセル"
+  },
+  "report": {
+    "title": "テスト結果",
+    "ssh": "SSH",
+    "sshOk": "あなたの鍵でサインインしました",
+    "system": "システム",
+    "unsupported": "このコンピューター向けの rein はありません",
+    "harnesses": "ハーネス",
+    "harnessesAll": "{{names}}",
+    "harnessesSome": "{{found}} · 見つかりません：{{missing}}",
+    "harnessesNone": "ログインシェルの PATH に見つかりません",
+    "pathHint": "rein はログインシェルの PATH からハーネスのコマンドを探します。<code>{{command}}</code> で確認できます。",
+    "rein": "rein",
+    "reinKept": "rein {{version}} があり、そのまま使います",
+    "reinInstall": "~/.rein/bin にインストールします"
+  },
+  "stages": {
+    "checking": "コンピューターを確認",
+    "fetching": "rein をダウンロードして検証",
+    "uploading": "rein をコンピューターにコピー",
+    "starting": "rein を起動",
+    "pairing": "このアプリをペアリング",
+    "forwarding": "SSH トンネルを開く",
+    "skipped": "不要"
+  },
+  "done": {
+    "title": "{{name}} を追加しました",
+    "body": "SSH トンネル経由で接続し、ほかのコンピューターと一緒に表示されます。",
+    "open": "{{name}} を開く",
+    "close": "完了"
+  },
+  "details": "詳細",
+  "retry": "再試行",
+  "failure": {
+    "invalid_target": {
+      "title": "このアドレスは使えません",
+      "hint": "user@host、ホスト名、または SSH 設定のエイリアスを入力してください。"
+    },
+    "already_added": {
+      "title": "このコンピューターはすでに追加されています",
+      "hint": "設定 → ホスト の「SSH 経由」にあります。"
+    },
+    "not_found": {
+      "title": "このコンピューターはもうありません",
+      "hint": "その間に削除されました。"
+    },
+    "ssh_missing": {
+      "title": "ssh がインストールされていません",
+      "hint": "このコンピューターに OpenSSH クライアントをインストールしてから、もう一度お試しください。"
+    },
+    "host_key_unknown": {
+      "title": "コンピューターの鍵はまだ信頼されていません",
+      "hint": "接続をテストしてフィンガープリントを確認してください。"
+    },
+    "host_key_changed": {
+      "title": "コンピューターの鍵が変わっています",
+      "hint": "接続が傍受されている可能性があります。コンピューターを再インストールした場合は、known_hosts から古い鍵を削除してから、もう一度お試しください。"
+    },
+    "auth_needed": {
+      "title": "サインインにあなたの操作が必要です",
+      "hint": "rein は鍵だけでサインインし、入力を求めることはありません。ssh-copy-id で鍵を追加してください。コードを求めるコンピューターでは、先にターミナルで ControlMaster を有効にして SSH セッションを開いてください。"
+    },
+    "host_not_found": {
+      "title": "コンピューターが見つかりません",
+      "hint": "名前、または SSH 設定の Host エントリーを確認してください。"
+    },
+    "unreachable": {
+      "title": "コンピューターに接続できませんでした",
+      "hint": "電源が入っていて、ここから到達できることを確認してから、もう一度お試しください。"
+    },
+    "shell_unsupported": {
+      "title": "コンピューターが rein の確認を実行しませんでした",
+      "hint": "このアカウントには、SSH 経由でコマンドを実行できるシェルが必要です。"
+    },
+    "unsupported": {
+      "title": "rein はこのコンピューターで動きません",
+      "hint": "rein は Linux（x86_64 と ARM64）と macOS で動きます。"
+    },
+    "release_unavailable": {
+      "title": "署名済みの rein リリースを取得できませんでした",
+      "hint": "このコンピューターのインターネット接続を確認してください。開発ビルドの rein はほかのコンピューターにインストールできません。"
+    },
+    "install_failed": {
+      "title": "そこに rein をインストールできませんでした",
+      "hint": "コンピューターのホームフォルダーの空き容量を確認してから、もう一度お試しください。"
+    },
+    "start_failed": {
+      "title": "そこで rein が起動しませんでした",
+      "hint": "コンピューター上の ~/.rein/service-install.log に理由があります。"
+    },
+    "forward_failed": {
+      "title": "SSH トンネルが開きませんでした",
+      "hint": "コンピューターが TCP 転送を許可していること（sshd_config の AllowTcpForwarding）を確認してください。"
+    },
+    "pair_failed": {
+      "title": "ペアリングできませんでした",
+      "hint": "コンピューターの rein を更新してから、もう一度お試しください。"
+    },
+    "other": {
+      "title": "問題が発生しました",
+      "hint": "詳細に内容があります。"
+    }
+  },
+  "settings": {
+    "heading": "SSH 経由",
+    "add": "SSH で追加",
+    "empty": "ssh で接続できるコンピューターを追加します。rein は、このアプリが開いたままにする SSH トンネル経由で接続します。",
+    "status": {
+      "connected": "接続済み",
+      "connecting": "接続中…",
+      "retrying": "{{seconds}}秒後に再接続",
+      "stopped": "停止"
+    },
+    "reconnect": "再接続",
+    "pairAgain": "もう一度ペアリング",
+    "pairedAgain": "{{name}} をもう一度ペアリングしました",
+    "remove": "削除",
+    "removeConfirm": "{{name}} を削除しますか？",
+    "removeBody": "rein はそのコンピューターでこのアプリを取り消し、トンネルを閉じます。rein はそこにインストールされたままです。",
+    "removed": "{{name}} を削除しました",
+    "notRevoked": "rein は {{name}} に接続できず、このアプリを取り消せませんでした。そのコンピューターの 設定 → ホスト → このコンピューター で、ペアリング済みのデバイスから削除してください。"
+  }
+}

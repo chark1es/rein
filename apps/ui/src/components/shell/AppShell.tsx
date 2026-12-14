@@ -19,6 +19,7 @@ import {
 } from "@/components/shell/lazyDialogs";
 import {
   AddComputerPage,
+  AddSshPage,
   ApproveComputerPage,
   IdePane,
   IssuesPage,
@@ -87,7 +88,7 @@ function Surface({ surface, path }: { surface: string; path: string }) {
     case "pairing":
       return <PairingPage />;
     case "add":
-      return <AddComputerPage />;
+      return path === "/add/ssh" ? <AddSshPage /> : <AddComputerPage />;
     case "welcome":
       return <WelcomePage />;
     case "approve":

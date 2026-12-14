@@ -1,0 +1,144 @@
+{
+  "title": "通过 SSH 添加",
+  "back": "添加",
+  "lead": "使用一台你已经能用 ssh 连接的电脑。rein 会在那里安装自身，并通过 SSH 隧道连接。",
+  "field": {
+    "label": "电脑",
+    "placeholder": "user@host 或 SSH 别名",
+    "hint": "rein 运行你自己的 ssh，使用你的配置和密钥。它从不询问或保存密码。"
+  },
+  "test": "测试连接",
+  "testing": "正在测试…",
+  "add": "添加电脑",
+  "adding": "正在添加…",
+  "unavailable": "通过 SSH 添加电脑需要使用桌面应用。",
+  "hostKey": {
+    "title": "首次连接到 {{host}}",
+    "body": "rein 之前没有见过这台电脑的密钥。请先确认指纹一致，再信任它。",
+    "compare": "在那台电脑上，<code>{{command}}</code> 会显示它。",
+    "trust": "信任并继续",
+    "trusting": "正在信任…",
+    "cancel": "取消"
+  },
+  "report": {
+    "title": "测试结果",
+    "ssh": "SSH",
+    "sshOk": "已用你的密钥登录",
+    "system": "系统",
+    "unsupported": "rein 没有适用于这台电脑的版本",
+    "harnesses": "Harness",
+    "harnessesAll": "{{names}}",
+    "harnessesSome": "{{found}} · 未找到：{{missing}}",
+    "harnessesNone": "登录 shell 的 PATH 中一个都没有找到",
+    "pathHint": "rein 在登录 shell 的 PATH 中查找 harness 命令。可用 <code>{{command}}</code> 检查。",
+    "rein": "rein",
+    "reinKept": "已有 rein {{version}}，将保留",
+    "reinInstall": "将安装到 ~/.rein/bin"
+  },
+  "stages": {
+    "checking": "检查电脑",
+    "fetching": "下载并验证 rein",
+    "uploading": "把 rein 复制到电脑",
+    "starting": "启动 rein",
+    "pairing": "配对此应用",
+    "forwarding": "打开 SSH 隧道",
+    "skipped": "无需此步"
+  },
+  "done": {
+    "title": "已添加 {{name}}",
+    "body": "它通过 SSH 隧道连接，并和你的其他电脑列在一起。",
+    "open": "打开 {{name}}",
+    "close": "完成"
+  },
+  "details": "详细信息",
+  "retry": "重试",
+  "failure": {
+    "invalid_target": {
+      "title": "无法使用这个地址",
+      "hint": "请输入 user@host、主机名或 SSH 配置中的别名。"
+    },
+    "already_added": {
+      "title": "这台电脑已经添加过了",
+      "hint": "可在“设置 → 主机”的“通过 SSH”下找到它。"
+    },
+    "not_found": {
+      "title": "这台电脑已不在这里",
+      "hint": "它在此期间被移除了。"
+    },
+    "ssh_missing": {
+      "title": "未安装 ssh",
+      "hint": "请在这台电脑上安装 OpenSSH 客户端，然后重试。"
+    },
+    "host_key_unknown": {
+      "title": "这台电脑的密钥尚未受信任",
+      "hint": "请测试连接以核对它的指纹。"
+    },
+    "host_key_changed": {
+      "title": "这台电脑的密钥已改变",
+      "hint": "可能有人在拦截连接。如果你重装过这台电脑，请从 known_hosts 中删除旧密钥，然后重试。"
+    },
+    "auth_needed": {
+      "title": "登录需要你的操作",
+      "hint": "rein 只用密钥登录，从不弹出提示。请用 ssh-copy-id 添加你的密钥；对于需要验证码的电脑，请先在终端中开启 ControlMaster 并打开一个 SSH 会话。"
+    },
+    "host_not_found": {
+      "title": "找不到这台电脑",
+      "hint": "请检查名称，或 SSH 配置中它的 Host 条目。"
+    },
+    "unreachable": {
+      "title": "无法连接到这台电脑",
+      "hint": "请确认它已开机且从这里可以访问，然后重试。"
+    },
+    "shell_unsupported": {
+      "title": "这台电脑没有运行 rein 的检查",
+      "hint": "该帐户需要一个能通过 SSH 运行命令的 shell。"
+    },
+    "unsupported": {
+      "title": "rein 无法在这台电脑上运行",
+      "hint": "rein 支持 Linux（x86_64 和 ARM64）和 macOS。"
+    },
+    "release_unavailable": {
+      "title": "无法获取已签名的 rein 版本",
+      "hint": "请检查这台电脑的网络连接。开发版本的 rein 无法安装到其他电脑上。"
+    },
+    "install_failed": {
+      "title": "无法在那里安装 rein",
+      "hint": "请检查那台电脑主目录的可用空间，然后重试。"
+    },
+    "start_failed": {
+      "title": "rein 没有在那里启动",
+      "hint": "那台电脑上的 ~/.rein/service-install.log 记录了原因。"
+    },
+    "forward_failed": {
+      "title": "SSH 隧道没有打开",
+      "hint": "请确认那台电脑允许 TCP 转发（其 sshd_config 中的 AllowTcpForwarding）。"
+    },
+    "pair_failed": {
+      "title": "配对失败",
+      "hint": "请更新那台电脑上的 rein，然后重试。"
+    },
+    "other": {
+      "title": "出了点问题",
+      "hint": "详细信息中有说明。"
+    }
+  },
+  "settings": {
+    "heading": "通过 SSH",
+    "add": "通过 SSH 添加",
+    "empty": "添加一台你能用 ssh 连接的电脑。rein 通过此应用保持打开的 SSH 隧道连接它。",
+    "status": {
+      "connected": "已连接",
+      "connecting": "正在连接…",
+      "retrying": "{{seconds}} 秒后重新连接",
+      "stopped": "已停止"
+    },
+    "reconnect": "重新连接",
+    "pairAgain": "重新配对",
+    "pairedAgain": "已重新配对 {{name}}",
+    "remove": "移除",
+    "removeConfirm": "移除 {{name}}？",
+    "removeBody": "rein 会在那台电脑上撤销此应用并关闭隧道。rein 仍安装在那里。",
+    "removed": "已移除 {{name}}",
+    "notRevoked": "rein 无法连接 {{name}} 来撤销此应用。请在那台电脑的“设置 → 主机 → 这台电脑”下，从已配对的设备中移除它。"
+  }
+}

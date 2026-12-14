@@ -1,0 +1,149 @@
+/**
+ * The desktop shell's SSH commands, as the view sees them (ADR-142).
+ *
+ * Only the desktop app can add a computer over SSH: it runs the person's own
+ * `ssh` and owns the port forward to the computer's daemon. The phone, the
+ * hosted web app and a browser page have no bridge (`null`), and the option is
+ * not shown there. Kept small and free of React: the connection layer reads it
+ * at start to keep each SSH computer connected.
+ */
+
+import { MOCK_ALLOWED } from "@/lib/client/config";
+import { secretShell } from "@/lib/platform/secrets";
+import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
+
+/** Why an SSH step failed; the view words each kind (`ssh:failure.*`). */
+export type SshFailureKind =
+  | "invalid_target"
+  | "already_added"
+  | "not_found"
+  | "ssh_missing"
+  | "host_key_unknown"
+  | "host_key_changed"
+  | "auth_needed"
+  | "host_not_found"
+  | "unreachable"
+  | "shell_unsupported"
+  | "unsupported"
+  | "release_unavailable"
+  | "install_failed"
+  | "start_failed"
+  | "forward_failed"
+  | "pair_failed"
+  | "other";
+
+/** A failed step: its kind, and `ssh`'s or reind's own text for Details. */
+export type SshFailure = { kind: SshFailureKind; detail: string };
+
+/** The stages of an add, in order. */
+export type SshStage =
+  | "checking"
+  | "fetching"
+  | "uploading"
+  | "starting"
+  | "pairing"
+  | "forwarding"
+  | "ready"
+  | { failed: SshFailureKind };
+
+/** A forward's state. */
+export type SshForwardState =
+  | "connecting"
+  | "up"
+  | "stopped"
+  | { waiting: { retry_in_ms: number; reason: SshFailureKind } };
+
+/** What the host has. */
+export type SshHostReport = {
+  os: string;
+  arch: string;
+  target: string | null;
+  harnesses_found: string[];
+  harnesses_missing: string[];
+  reind: { path: string | null; version: string | null }[];
+};
+
+export type SshFingerprint = { key_type: string; sha256: string };
+
+/** What Test connection found. */
+export type SshCheckResult =
+  | { kind: "ready"; report: SshHostReport }
+  | { kind: "host_key"; token: string; host: string; fingerprints: SshFingerprint[] };
+
+/** A computer added over SSH. */
+export type SshComputer = {
+  id: string;
+  target: string;
+  label: string;
+  /** The daemon's Noise key, hex. */
+  daemon_key: string;
+  /** The loopback port the forward listens on here. */
+  port: number;
+  forward: SshForwardState;
+};
+
+export type SshAdded = { computer: SshComputer; pairing: string; report: SshHostReport };
+
+export type SshShell = {
+  check(target: string): Promise<SshCheckResult>;
+  trustHostKey(token: string): Promise<void>;
+  add(target: string): Promise<SshAdded>;
+  pairAgain(id: string): Promise<string>;
+  computers(): Promise<SshComputer[]>;
+  reconnect(id: string): Promise<void>;
+  remove(id: string): Promise<void>;
+  onProgress(
+    listener: (progress: { target: string; stage: SshStage }) => void,
+  ): Promise<() => void>;
+  onForward(
+    listener: (change: { id: string; port: number; forward: SshForwardState }) => void,
+  ): Promise<() => void>;
+};
+
+let override: SshShell | null = null;
+
+/** Tests and the dev mock (`?mock=1&ssh=…`) put a fake shell here. */
+export function setSshShellForTests(shell: SshShell | null): void {
+  override = shell;
+}
+
+/** Whether a value is an SSH failure the shell sent. */
+export function isSshFailure(value: unknown): value is SshFailure {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { kind?: unknown }).kind === "string" &&
+    typeof (value as { detail?: unknown }).detail === "string"
+  );
+}
+
+/** The desktop shell's SSH commands, or `null` where there are none. */
+export function sshShell(): SshShell | null {
+  if (override) return override;
+  if (typeof window === "undefined" || secretShell() !== "desktop") return null;
+  const shell = tauriInternals();
+  if (!shell) return null;
+  return {
+    check: (target) => shell.invoke<SshCheckResult>("ssh_check", { target }),
+    trustHostKey: (token) => shell.invoke<void>("ssh_trust_host_key", { token }),
+    add: (target) => shell.invoke<SshAdded>("ssh_add", { target }),
+    pairAgain: (id) => shell.invoke<string>("ssh_pair_again", { id }),
+    computers: () => shell.invoke<SshComputer[]>("ssh_computers"),
+    reconnect: (id) => shell.invoke<void>("ssh_reconnect", { id }),
+    remove: (id) => shell.invoke<void>("ssh_remove", { id }),
+    onProgress: (listener) => listenOnShell("rein://ssh-progress", listener),
+    onForward: (listener) => listenOnShell("rein://ssh-forward", listener),
+  };
+}
+
+/**
+ * Whether this app offers Add over SSH: the desktop app, or the dev mock
+ * with `?mock=1&ssh=<scenario>` (a build-time constant folds that away in a
+ * release bundle).
+ */
+export function sshAvailable(): boolean {
+  if (sshShell() !== null) return true;
+  if (!MOCK_ALLOWED || typeof window === "undefined") return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get("mock") === "1" && params.get("ssh") !== null;
+}

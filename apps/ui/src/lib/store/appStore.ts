@@ -117,6 +117,7 @@ import {
   readMachineColors,
   scopedThreadId,
   splitThreadId,
+  sshIdOf,
   writeAlwaysOn,
   writeLastNewThreadMachine,
   writeMachineColor,
@@ -2098,7 +2099,7 @@ function withMachineInfo(
   const next: MachineInfo = {
     key,
     name,
-    kind: machineId === null ? "local" : "account",
+    kind: machineId !== null ? "account" : sshIdOf(key) !== null ? "ssh" : "local",
     machineId,
     alwaysOn:
       patch.alwaysOn !== undefined
@@ -2603,6 +2604,9 @@ function cacheTargetFor(key: MachineKey): string | null {
   if (config.mock) return null;
   const machine = machineIdOf(key);
   if (machine) return `machine:${machine}`;
+  // A computer added over SSH is never this device's own pairing; its
+  // threads are not saved here (ADR-142).
+  if (sshIdOf(key) !== null) return null;
   if (config.pairing) return null;
   if (config.localSecure) {
     const pin = pinnedDaemonKey();

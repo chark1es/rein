@@ -13,6 +13,9 @@
  *   Hosts with the way in, as before;
  * - it is the desktop's own daemon, which is already connected directly.
  *
+ * The desktop also keeps each computer it added over SSH (ADR-142), through
+ * the forward its shell owns.
+ *
  * The phone with nothing in front brings a computer to the front by itself:
  * the one it last used if it is still there, else one that is online. Nobody
  * has to pick "the only computer" any more.
@@ -21,6 +24,9 @@
  * applies them whenever the account, the switches, the removals or the
  * desktop's own daemon change.
  */
+
+import { createSshClient } from "@/features/ssh/sshClient";
+import { onSshComputersChange, sshComputers, startSshComputers } from "@/features/ssh/sshComputers";
 import type { MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import {
@@ -39,7 +45,14 @@ import {
   releaseMachine,
   store,
 } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, type MachineKey, machineIdOf, machineKeyFor } from "@/lib/store/machines";
+import {
+  LOCAL_MACHINE,
+  type MachineKey,
+  machineIdOf,
+  machineKeyFor,
+  sshIdOf,
+  sshMachineKey,
+} from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
 import { machineTrusted, type TrustInput } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
@@ -143,6 +156,9 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
   return () => createMachineClient(machine.id);
 }
 
+/** The daemon key each SSH computer's client was made for. */
+const sshDaemonKeys = new Map<MachineKey, string>();
+
 let waitedForOwn = false;
 let ownTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -159,6 +175,23 @@ export function syncMachines(): void {
 
   if (local && app.focus !== LOCAL_MACHINE)
     keepMachine(LOCAL_MACHINE, { name: "" }, createLocalClient);
+
+  // The computers the desktop added over SSH (ADR-142): each one the shell
+  // lists is kept, through its forward; one removed here goes.
+  const ssh = new Set<MachineKey>();
+  for (const computer of sshComputers()) {
+    const key = sshMachineKey(computer.id);
+    ssh.add(key);
+    // Paired again with a daemon that has a new key: a new session.
+    const known = sshDaemonKeys.get(key);
+    if (known !== undefined && known !== computer.daemon_key) releaseMachine(key);
+    sshDaemonKeys.set(key, computer.daemon_key);
+    keepMachine(key, { name: computer.label }, () => createSshClient(computer.id));
+  }
+  for (const key of [...sshDaemonKeys.keys()]) if (!ssh.has(key)) sshDaemonKeys.delete(key);
+  for (const key of connectedMachines(getState())) {
+    if (sshIdOf(key) !== null && !ssh.has(key)) releaseMachine(key);
+  }
 
   // The desktop's own daemon is on the account too. Until it names itself on
   // a first start, the account's machines wait a moment, so it is never
@@ -302,6 +335,8 @@ export function startMachineSync(): void {
     if (changed) schedule();
   });
   onRemovedMachinesChange(schedule);
+  onSshComputersChange(schedule);
+  startSshComputers();
   schedule();
 }
 

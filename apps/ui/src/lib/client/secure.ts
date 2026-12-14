@@ -205,6 +205,14 @@ export type RemoteTransportConfig = {
    * session then adds new paths and withdraws stale ones.
    */
   watchPaths?: ((listener: () => void) => () => void) | null;
+  /**
+   * A one-time pairing secret still waiting for its first handshake: a
+   * computer the desktop added over SSH (ADR-142) pairs this way, through
+   * its forward, the first time. Read on every attempt; `null` once paired.
+   */
+  pendingPsk?: (() => Promise<string | null>) | null;
+  /** Called once a handshake that used `pendingPsk` succeeded. */
+  onPaired?: (() => void) | null;
 };
 
 export type SecureTransportOptions = {
@@ -686,6 +694,9 @@ export class SecureTransport implements Transport {
 
   private pinned: PairingPin | null = null;
 
+  /** Whether this attempt presents a remote machine's one-time secret. */
+  private pairingWithPsk = false;
+
   /**
    * Waits for Connect's verdict beside the dial: a machine switched off on
    * another device while this one was closed is left as soon as that is
@@ -811,10 +822,12 @@ export class SecureTransport implements Transport {
 
     this.sessionKey = remote.sessionKey ?? SESSION_KEY;
     const session = this.freshSession ? null : await readJson<StoredSession>(this.sessionKey);
+    const psk = (await remote.pendingPsk?.()) ?? undefined;
+    this.pairingWithPsk = psk !== undefined;
     return {
       identity: await ensureDeviceIdentity(),
       daemonPublic: remote.daemonPublic,
-      psk: undefined,
+      psk,
       sessionId: session?.sessionId ?? "00".repeat(16),
       resumeToken: session?.resumeToken ?? undefined,
       paths,
@@ -1547,6 +1560,10 @@ export class SecureTransport implements Transport {
       notePinReplaced(this.pinned.daemonPublic);
       void writeJson(PIN_KEY, this.pinned);
       forgetSecret(PENDING_KEY);
+    }
+    if (this.pairingWithPsk) {
+      this.pairingWithPsk = false;
+      this.options.remote?.onPaired?.();
     }
     if (!this.openedOnce) {
       this.openedOnce = true;

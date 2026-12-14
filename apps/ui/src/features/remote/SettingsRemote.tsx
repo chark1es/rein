@@ -17,6 +17,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SshComputersSection } from "@/components/shell/lazyPanes";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
@@ -44,6 +45,7 @@ import { rememberNeighbours } from "@/lib/focus";
 import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
+import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import {
   getState as getAppState,
@@ -508,9 +510,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
           type="button"
           className="q-btn secondary"
           onClick={() =>
-            // The phone adds a computer to use (ADR-083); a computer adds a
-            // host by signing that machine in to the relay.
-            phoneApp
+            // The phone adds a computer to use (ADR-083), and so does the
+            // desktop app, which can also add one over SSH (ADR-142); a page
+            // served by a daemon adds a host by signing that machine in.
+            phoneApp || sshAvailable()
               ? navigate(ADD_COMPUTER_ROUTE)
               : pushToast({
                   variant: "info",
@@ -545,6 +548,8 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       </div>
 
       <NetworkAccessSettings />
+
+      {!phoneApp && sshAvailable() ? <SshComputersSection /> : null}
 
       {active ? (
         <div className="q-group">

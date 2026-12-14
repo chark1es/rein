@@ -39,6 +39,7 @@ export const NAMESPACES = [
   "settings",
   "shell",
   "sidebar",
+  "ssh",
   "thread",
   "usage",
   "welcome",
