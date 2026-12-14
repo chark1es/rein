@@ -2737,6 +2737,7 @@ class MockDaemon {
             frame.id,
             "conflict",
             "That agent already ended; the thread's newer agent was left running.",
+            null,
           );
           return;
         }
