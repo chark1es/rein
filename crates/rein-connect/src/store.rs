@@ -2323,6 +2323,68 @@ impl Store {
         .ok_or_else(|| AppError::not_found("machine_not_found", "machine does not exist"))
     }
 
+    /// Renames one of the user's machines (ADR-141) and its daemon's device
+    /// row with it, so every list of the account names the computer the same.
+    /// `None` names it after the daemon's own host, the first host it
+    /// reported. Returns the name the machine has now.
+    ///
+    /// The name is the caller's, already checked against the computer name
+    /// rules.
+    pub async fn rename_machine(
+        &self,
+        user_id: Uuid,
+        machine_id: Uuid,
+        name: Option<&str>,
+    ) -> Result<String> {
+        let mut tx = self.pool.begin().await?;
+        let daemon: Option<(Option<Uuid>,)> = sqlx::query_as(
+            "SELECT daemon_device_id FROM machines WHERE id = $1 AND user_id = $2 FOR UPDATE",
+        )
+        .bind(machine_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((daemon_device_id,)) = daemon else {
+            return Err(AppError::not_found(
+                "machine_not_found",
+                "machine does not exist",
+            ));
+        };
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => sqlx::query_scalar::<_, String>(
+                "SELECT name FROM machine_hosts WHERE machine_id = $1
+                 ORDER BY ordinal ASC, created_at ASC, id ASC LIMIT 1",
+            )
+            .bind(machine_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                AppError::conflict(
+                    "machine_host_unknown",
+                    "the computer has not reported its host name yet",
+                )
+            })?,
+        };
+        sqlx::query("UPDATE machines SET name = $2, updated_at = now() WHERE id = $1")
+            .bind(machine_id)
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(device_id) = daemon_device_id {
+            sqlx::query(
+                "UPDATE devices SET name = $2, name_set_by_person = true
+                 WHERE id = $1 AND revoked_at IS NULL",
+            )
+            .bind(device_id)
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(name)
+    }
+
     /// Lists a user's machines with hosts. `online` is a snapshot of the relay
     /// hub's connected machines and when each connection opened, taken before
     /// this query.

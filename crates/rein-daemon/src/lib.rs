@@ -641,40 +641,11 @@ fn direct_pair(
 
 #[cfg(test)]
 mod tests {
-    use super::{computer_name, hosts, name_command};
-
-    #[test]
-    fn reind_name_shows_renames_and_resets_without_a_daemon() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = hosts::local_host_name();
-        assert_eq!(
-            name_command(dir.path(), None, false).unwrap(),
-            format!("{host} (the host name)")
-        );
-        name_command(dir.path(), Some("  Big box ".into()), false).unwrap();
-        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
-        let stored = computer_name::read(dir.path()).unwrap();
-        assert!(
-            stored.pending,
-            "the running daemon still has to tell rein-connect"
-        );
-
-        let too_long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
-        assert!(name_command(dir.path(), Some(too_long), false).is_err());
-        assert!(name_command(dir.path(), Some("   ".into()), false).is_err());
-        assert!(name_command(dir.path(), Some("a\nb".into()), false).is_err());
-        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
-
-        name_command(dir.path(), None, true).unwrap();
-        assert_eq!(
-            name_command(dir.path(), None, false).unwrap(),
-            format!("{host} (the host name)")
-        );
-    }
     use rein_protocol::PairScope;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::{computer_name, harnesses, hosts, name_command};
     use crate::remote::{ConnectClient, Credentials, ProofKey};
 
     /// A computer signed in to `connect` as `device-1` on `machine-1`.
@@ -862,5 +833,75 @@ mod tests {
             super::direct_scopes(&[]),
             vec![PairScope::View, PairScope::Approve]
         );
+    }
+
+    #[test]
+    fn reind_name_shows_renames_and_resets_without_a_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = hosts::local_host_name();
+        assert_eq!(
+            name_command(dir.path(), None, false).unwrap(),
+            format!("{host} (the host name)")
+        );
+        name_command(dir.path(), Some("  Big box ".into()), false).unwrap();
+        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
+        let stored = computer_name::read(dir.path()).unwrap();
+        assert!(
+            stored.pending,
+            "the running daemon still has to tell rein-connect"
+        );
+
+        let too_long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
+        assert!(name_command(dir.path(), Some(too_long), false).is_err());
+        assert!(name_command(dir.path(), Some("   ".into()), false).is_err());
+        assert!(name_command(dir.path(), Some("a\nb".into()), false).is_err());
+        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
+
+        name_command(dir.path(), None, true).unwrap();
+        assert_eq!(
+            name_command(dir.path(), None, false).unwrap(),
+            format!("{host} (the host name)")
+        );
+    }
+
+    /// A rename made here reaches rein-connect, and the answer marks the two
+    /// in step (ADR-141).
+    #[tokio::test]
+    async fn a_rename_made_here_is_given_to_rein_connect() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"name": "Big box"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "machine_id": "machine-1",
+                "name": "Big box",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = std::sync::Arc::new(signed_in_computer(dir.path(), &server.uri()));
+        let hosts = std::sync::Arc::new(
+            hosts::HostInventory::detect(std::sync::Arc::new(
+                harnesses::StaticHarnessCatalog::new(),
+            ))
+            .with_local(rein_protocol::HostId::new("host_box"), "box"),
+        );
+        let names = computer_name::ComputerNames::load(dir.path(), hosts);
+        names.rename(Some("Big box".into())).unwrap();
+        let task = tokio::spawn(std::sync::Arc::clone(&names).run(client));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stored = computer_name::read(dir.path()).unwrap();
+            if !stored.pending {
+                assert_eq!(stored.synced.as_deref(), Some("Big box"));
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never pushed");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        task.abort();
     }
 }
