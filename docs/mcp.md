@@ -332,10 +332,16 @@ on the desktop, the phone and the web app, and through the relay
   a harness cannot call them.
 - **The daemon resolves the app.** Every app request names only the thread and the tool call. The
   daemon finds that call in its own journal and takes the server and `ui://` resource from it, never
-  from the client. The server must still be the same one: a local server by its registry id (a
-  server removed and added again under the same name is another server), a shared one by the
-  computer it comes from. A call that showed no app, or a thread the computer does not have, is
-  refused.
+  from the client. The server must still be the same upstream. A local server is matched by its
+  registry id and the generation of its endpoint (a digest of the command, arguments, directory or
+  URL and which secrets it sends). A rename keeps the app. An edit or an import that gives it
+  another endpoint, or a server removed and added again under the same name, is another server. A
+  shared one is matched by the computer it comes from and the owner's generation, which the owner
+  sends with each grant, so an owner that shares another server under the same name stops the old
+  apps. A rotated secret value keeps the generation. A replaced server and a server whose apps are
+  off under the name it has now are both refused as a `conflict`, which the app shows as a quiet
+  line with nothing to retry. A call that showed no app, or a thread the computer does not have,
+  is refused.
 - **The daemon reads the view.** `ReadAppDocument` fetches that resource from the server, only when
   one of that server's tools declares it and the server answers with that exact URI in the
   `text/html;profile=mcp-app` type (plain HTML or another resource is refused), at most 5 MiB, in
@@ -347,7 +353,10 @@ on the desktop, the phone and the web app, and through the relay
   device features it asked for in `_meta.ui.permissions`. On the desktop and the phone the document
   is served from the `rein-preview` origin with a header policy wide enough for anything the app may
   declare (`https:`/`http:`/`wss:`/`ws:` connections, frames, `blob:` images), so the app's own
-  declared policy is the one that decides, as on the web.
+  declared policy is the one that decides. The hosted web app frames apps in a loader of their own,
+  `/app/mcp-app-frame.html`, which rein-connect serves in the same CSP sandbox under a header
+  policy just as wide for `https:`/`wss:` (an `https:` page cannot open `http:` or `ws:`). HTML
+  previews keep their own narrow loader.
 - **The bridge is bound to one document.** The document's first script hands rein a private
   `MessageChannel` port with a secret only that document knows. rein answers only over that port and
   acts on a message from the frame only once the port confirms the same document is still there.
@@ -359,7 +368,9 @@ on the desktop, the phone and the web app, and through the relay
   theme and width changes. An app may call `tools/call` and `resources/read` on its own server
   only, under the thread's scope, and only tools whose visibility includes `app` (a tool with no
   visibility list is visible to both, as the spec and T3 Code read it). `resources/read` reaches
-  only that server's `ui://` resources. A tool that is not annotated read-only, a link
+  only the app's own `ui://` resource, the exact URI it was shown from. Once an app is turned off or
+  closed, an answer still on its way (a document part, a tool lookup) is dropped: it never mounts
+  the app again or raises a question. A tool that is not annotated read-only, a link
   (`ui/open-link`) and a message to the thread (`ui/message`) each wait for your yes in a bar under
   the app. The bar names the real tool, shows the full arguments or message (scrolling, with
   **Show all** on a small screen), and its buttons take no click for half a second. Messages over 1 MiB, unknown methods and malformed
@@ -372,8 +383,9 @@ Each server's page in Settings → MCP has an **Apps** switch (**Show its apps i
 on by default and applies to this computer's threads only (it is stored in `mcp.db`, beside the
 synced definition, not in it). With it off the tools still run; their views are not recorded or
 served (`SetAppsEnabled`). The change reaches open apps of that server on that computer at once
-(`McpAppsChanged`); they close, and a thread opened later shows a quiet "Apps are off" line in
-their place. Removing a server drops its switch. A server waiting for its synced secrets cannot be switched, like its other
+(`McpAppsChanged`, which carries the server's identity, so an app shown before a rename closes
+when the server is switched off under its new name); they close, and a thread opened later shows a
+quiet "Apps are off" line in their place. Removing a server drops its switch. A server waiting for its synced secrets cannot be switched, like its other
 switches. An older daemon sends no switch, and the page hides it.
 
 ## Protocol operations

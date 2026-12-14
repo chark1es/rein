@@ -10726,6 +10726,34 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
   A top-level ```` ```math ```` fence keeps its fence as the copy source. Copying writes the
   block breaks explicitly instead of reading `innerText` on a detached node.
 
+### Review round 2 (2026-12-14)
+
+- **An app is bound to an upstream generation, not only a server id.** A local identity is
+  `<registry id>#<generation>`, where the generation is a digest of the id and the stored endpoint
+  (command, arguments, directory or URL, and which secrets it sends; never a secret's value). An
+  edit or an import that replaces the endpoint keeps the registry id but changes the generation,
+  and bumps the share grants. The owner sends its generation with each grant (`generation` on the
+  wire, empty from an older owner). The other computer binds `remote:<computer>/<name>#<generation>`
+  and binds the name again when the generation changes. An older owner's binding gets a fresh
+  generation each time it is bound. A mismatch is the typed `HubError::AppGone`.
+- **Typed refusals under the current name.** `app_server` resolves the server by identity first,
+  then checks the apps switch under the name it has now (`HubError::AppsOff`). Both are `conflict`s
+  the client shows as a quiet line. `McpAppsChanged` carries `server_id`, so an open app follows
+  its server through a rename.
+- **`ReadAppResource` reads only the journaled URI.**
+- **Late answers are dropped.** Each document load has an `AbortController` that turning apps off
+  or closing aborts, and no further part is asked for. A tool lookup that resolves after the frame
+  stopped raises no approval and runs nothing (`AppToolGate.live`).
+- **The hosted web app has an MCP App loader** (`/app/mcp-app-frame.html`): the same CSP sandbox,
+  with a header policy wide enough for the app's declared one (`https:`/`wss:`). HTML previews keep
+  the narrow loader.
+- **Math.** Link ranges (inline destinations, reference labels, the link's opening bracket,
+  autolinks, bare GFM URLs, tags and definitions) are found before any delimiter is matched, and a
+  formula may not reach into one. Inline TeX is copied exactly as written inside prose. Fences
+  behind list and quote markers are found, so a ```` ```math ```` fence there is display math with
+  the fence as its source, and a code fence there is never scanned. `toolInfo` needs an
+  `inputSchema` of `type: "object"`.
+
 ### Not done
 
 - Full-screen apps, `ui/update-model-context`, file downloads and per-app sign-in are not offered;
@@ -10734,8 +10762,8 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
   render apps.
 - A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
   bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
-- An app request on a server renamed since the call follows its registry id. The apps switch
-  itself is still keyed by name, so a rename starts with apps on.
+- The apps switch itself is still keyed by name, so a rename starts with apps on (an open app
+  follows the server's identity and is checked under its new name).
 
 ### Consequences
 

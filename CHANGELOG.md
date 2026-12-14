@@ -12,11 +12,13 @@ All notable changes to rein are recorded here. The format follows
   only the network it declared, can call only its own server's tools as far as the thread could,
   and asks you before a tool that changes things, a link or a message to the thread, showing the
   exact arguments. Your computer looks the app up in its own thread history, so a device can't
-  point it at another server. Turn a server's apps off in Settings → MCP; open apps close at once.
-  See [docs/mcp.md](docs/mcp.md#mcp-apps).
+  point it at another server, and an app stops for good once its server is given another endpoint
+  or replaced. Turn a server's apps off in Settings → MCP; open apps close at once, even after a
+  rename. See [docs/mcp.md](docs/mcp.md#mcp-apps).
 - **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
-  "$5 and $10", links and citations like `\[1\]` stay text, and copying keeps the TeX and the
-  paragraph breaks. Turn it off in Settings → Appearance to see the TeX as written. It loads only
+  "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text, and copying keeps
+  the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
+  quotes too. Turn it off in Settings → Appearance to see the TeX as written. It loads only
   when a reply has math.
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
