@@ -10326,3 +10326,65 @@ page is the same at phone width; the existing group heading and row styles alrea
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
+
+## ADR-140: Each computer warns when it runs short of memory, disk or CPU, and names the agents using the most
+
+**Status:** accepted · 2026-12-13
+
+### Context
+
+Agents run builds, test suites and language servers. On a laptop or a small server they can take
+most of the memory, fill the disk or keep every core busy; turns then crawl, fail with odd errors,
+or on Linux the OOM killer picks a process, which can be the daemon. Nothing told the person, and
+nothing said which thread was the cause. T3 Code shows a sidebar notice (a pill on mobile) for low
+memory, low disk and overload, names the heaviest agents with a force stop, flags their threads,
+and lets the notice be hidden until cleared, for an hour or until tomorrow.
+
+### Decision
+
+- **The daemon samples its own machine** every 5 s (`host_load`): available memory
+  (`MemAvailable` on Linux, the kernel's pressure level on macOS, `GlobalMemoryStatusEx` on
+  Windows), free space on each distinct volume under the data folder, the managed project root
+  and every project (`statvfs`, `GetDiskFreeSpaceExW`), and the one-minute load average per core,
+  gated by idle time from `/proc/stat` on Linux. Reads run on a blocking thread with a 10 s
+  deadline; a read that overruns skips samples until it returns, so a stuck network volume
+  never piles up threads.
+- **Levels are graded with hysteresis** (`levels.rs`, pure): none, elevated, severe per kind.
+  Thresholds are a share of the total capped in bytes (memory: 10 %/3 GiB and 5 %/1 GiB; disk:
+  10 %/10 GiB and 3 %/2 GiB) or load per core (1.5 and 3, counted only while under 10 % idle).
+  A level is left only 25 % past its threshold (load: below three quarters; idle: 25 %), a rise
+  must hold for 2 samples and a fall for 3. Each kind's problem is dated when it leaves none
+  (`since`), and the date survives elevated ↔ severe.
+- **Agents are attributed by process tree** (`agents.rs`, pure): the harness's pid is read once
+  as its session goes live (`HarnessSession::process_id`, kept on the live slot with its Linux
+  start time). While memory or CPU is elevated, and only then, the sampler reads the process
+  table (`/proc/<pid>/stat`, or `ps` on macOS) and sums resident memory and CPU-time deltas over
+  each harness's descendants by parent id. A harness nested in another's tree keeps its own
+  subtree; a reused pid (same pid, new start time) starts its rate from nothing. The three
+  heaviest by the resource that is short (memory on a tie, or before a CPU rate exists) are
+  sent, memory rounded up to within an eighth.
+- **One state, sent on change.** `HostLoad` is in `Hello` and, on change, a transient
+  `HostLoadChanged` frame on the `hosts` topic. A level change goes at once; a change only in the
+  figures or agents waits 30 s after the last update. Each computer reports its own; the client
+  keeps one state per connected computer and forgets a computer's when it goes offline.
+- **Force stop reuses the stop and retire paths.** `ForceStopAgent` (approve scope, like
+  `Interrupt`) interrupts a running turn and gives it 3 s to end, then retires the session as an
+  idle one is (ADR-123): the next start waits for the old process to be gone. A turn that does
+  not end has its harness's process group killed (`taskkill /T` on Windows), after the start
+  time confirms the pid still names it; the pump's exit handling then ends the turn.
+- **OOM protection on Linux.** Each harness is raised to `oom_score_adj` 300 as it goes live
+  (no privilege needed; later children inherit it). The daemon tries to lower itself to −500,
+  which needs `CAP_SYS_RESOURCE`; when refused it logs once and relies on the raised agents.
+- **The client notice is lazy.** The startup bundle holds a small store and a gate that asks
+  whether any computer warns; the notice, its words' logic, hide rules and styles load on first
+  use. Hides are per device (`localStorage`), per computer and kind, and record the level and
+  the problem's date: a worse level, a new date or an elapsed time shows it again. The row mark
+  is not hidden with the notice.
+
+### Consequences
+
+- A calm machine costs a handful of small reads every 5 s and no process-table scan.
+- Windows reports memory and disk only, and names no agents; macOS reports memory as a level
+  without a figure. Both are said in docs/load-warnings.md.
+- An older daemon sends no `host_load`, so no notice shows for it and Stop is never offered.
+- The protocol gains one request, one frame and one optional `Hello` field, all additive.

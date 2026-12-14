@@ -3,6 +3,17 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **A notice when a computer runs short.** When one of your computers is low on memory or disk
+  space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
+  and names the computer. It lists the agents using the most, with a **Stop** that ends one to
+  free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
+  until tomorrow; a worse problem shows again. On Linux, the kernel now picks an agent before the
+  daemon when memory runs out. See docs/load-warnings.md.
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers

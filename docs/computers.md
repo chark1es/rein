@@ -61,6 +61,11 @@ computer; the computer you chose takes over the rest of the app (settings, the s
 soon as you leave that thread or draft. Add project opened meanwhile shows the chosen computer's
 folders, and the thread or draft you had open comes back when the dialog closes.
 
+**Short of memory, disk or CPU.** Each computer also reports its own load. While one runs low on
+memory or disk space or is overloaded, a notice at the bottom of the sidebar (a pill on the
+phone) names it and the agents using the most, each with a Stop. See
+[load-warnings.md](load-warnings.md).
+
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
 **asleep** instead of offline. Nothing warns about it, and the app never waits for it: if it is
