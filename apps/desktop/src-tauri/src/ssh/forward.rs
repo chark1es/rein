@@ -242,7 +242,7 @@ fn dial(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     runner::hide_console(&mut command);
-    let mut child = match command.spawn() {
+    let mut child = match runner::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return Ended::Failed {

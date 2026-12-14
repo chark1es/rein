@@ -73,7 +73,7 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_console(&mut command);
-    let mut child = command.spawn()?;
+    let mut child = spawn(&mut command)?;
     let writer = stdin.and_then(|bytes| {
         let mut pipe = child.stdin.take()?;
         Some(std::thread::spawn(move || {
@@ -128,6 +128,25 @@ pub fn run(
         stderr: stderr.join().unwrap_or_default(),
         timed_out,
     })
+}
+
+/// Starts `command`. A program file another thread has just written can
+/// briefly refuse to run ("text file busy") while a sibling process forked
+/// in between still holds it open; that is retried a few times.
+pub fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    const TEXT_FILE_BUSY: i32 = 26;
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if cfg!(unix) && error.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 10 =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Keeps a console window from flashing up for each `ssh` on Windows.
@@ -779,8 +798,13 @@ mod tests {
 
     #[test]
     fn a_kept_port_is_reused_when_free() {
-        let port = free_port(None).unwrap();
-        assert_eq!(free_port(Some(port)).unwrap(), port);
+        // Another test may take a port between the two calls; one of a few
+        // tries must see the kept port come back.
+        let reused = (0..5).any(|_| {
+            let port = free_port(None).unwrap();
+            free_port(Some(port)).unwrap() == port
+        });
+        assert!(reused);
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let busy = held.local_addr().unwrap().port();
         assert_ne!(free_port(Some(busy)).unwrap(), busy);
