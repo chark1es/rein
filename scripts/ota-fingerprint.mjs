@@ -5,8 +5,10 @@
 // own fingerprint, the way Expo matches a runtimeVersion.
 //
 // Usage:
-//   node scripts/ota-fingerprint.mjs          # the fingerprint
-//   node scripts/ota-fingerprint.mjs --env    # KEY=value lines for $GITHUB_ENV
+//   node scripts/ota-fingerprint.mjs              # the fingerprint
+//   node scripts/ota-fingerprint.mjs --env        # KEY=value lines for $GITHUB_ENV
+//   node scripts/ota-fingerprint.mjs --self-test  # every native source the
+//                                                 # phone compiles is counted
 //
 // Runs under node or bun with no packages, so the Linux and macOS release jobs
 // compute the same value.
@@ -19,16 +21,22 @@
 //   apps/mobile/package.json   the Tauri plugin JS versions
 //   scripts/mobile-android.sh, scripts/mobile-ios-notifications.sh
 //                              they shape the generated native projects
+//   apps/desktop/src-tauri/src/port_forward.rs, crates/rein-port-forward/**
+//                              native code the phone compiles from outside its
+//                              folder (a `#[path]` module and a path dependency,
+//                              ADR-139); `--self-test` fails when another
+//                              such source is not listed here
 // What does not:
 //   apps/mobile/src-tauri/icons/**   artwork, not part of the JS<->native contract
-//   the app version in tauri.conf.json, Cargo.toml, Cargo.lock and package.json:
+//   the app version in tauri.conf.json, Cargo.toml, Cargo.lock and package.json
+//   (and rein-port-forward's, which follows it):
 //   a release bumps it without changing anything native, and phones that have
 //   not updated from the store should keep receiving interface updates.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,6 +48,8 @@ const INCLUDE = [
   "apps/mobile/package.json",
   "scripts/mobile-android.sh",
   "scripts/mobile-ios-notifications.sh",
+  "apps/desktop/src-tauri/src/port_forward.rs",
+  "crates/rein-port-forward",
 ];
 const EXCLUDE_PREFIXES = ["apps/mobile/src-tauri/icons/"];
 
@@ -74,13 +84,17 @@ function cargoTomlWithoutVersion(text) {
     .join("\n");
 }
 
-/** Drops the version line of the `rein-mobile` package entry. */
+/** rein's own packages in the phone's lock file, whose versions follow the app's. */
+const OWN_PACKAGES = ["rein-mobile", "rein-port-forward"];
+
+/** Drops the version line of rein's own package entries. */
 function cargoLockWithoutOwnVersion(text) {
   return text
     .split("\n[[package]]\n")
-    .map((block) =>
-      /^name = "rein-mobile"$/m.test(block) ? block.replace(/^version = ".*"\n?/m, "") : block,
-    )
+    .map((block) => {
+      const name = block.match(/^name = "(.*)"$/m)?.[1];
+      return OWN_PACKAGES.includes(name) ? block.replace(/^version = ".*"\n?/m, "") : block;
+    })
     .join("\n[[package]]\n");
 }
 
@@ -91,6 +105,7 @@ function normalise(path, text) {
     case "apps/mobile/src-tauri/tauri.conf.json":
       return withoutTopLevelVersion(lf);
     case "apps/mobile/src-tauri/Cargo.toml":
+    case "crates/rein-port-forward/Cargo.toml":
       return cargoTomlWithoutVersion(lf);
     case "apps/mobile/src-tauri/Cargo.lock":
       return cargoLockWithoutOwnVersion(lf);
@@ -115,7 +130,84 @@ function fingerprint() {
   return outer.digest("hex");
 }
 
+/** Repository-relative, with forward slashes. */
+function repoPath(absolute) {
+  return relative(ROOT, absolute).split(sep).join(posix.sep);
+}
+
+function counted(path) {
+  return INCLUDE.some((entry) => path === entry || path.startsWith(`${entry}/`));
+}
+
+/** `path = "…"` dependencies of a crate's build (not its dev-dependencies). */
+function pathDependencies(crateDir) {
+  let table = "";
+  const found = [];
+  for (const line of readFileSync(join(ROOT, crateDir, "Cargo.toml"), "utf8").split("\n")) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (header) table = header[1].trim();
+    if (/dev-dependencies/.test(table)) continue;
+    const path = line.match(/\bpath\s*=\s*"([^"]+)"/)?.[1];
+    if (path && /dependencies/.test(table)) found.push(repoPath(join(ROOT, crateDir, path)));
+  }
+  return found;
+}
+
+/** `#[path = "…"]` modules under a crate's `src`, resolved like rustc does for a root file. */
+function pathModules(crateDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".rs")) {
+        const text = readFileSync(join(ROOT, path), "utf8");
+        for (const match of text.matchAll(/#\[path\s*=\s*"([^"]+)"\]/g)) {
+          found.push(repoPath(join(ROOT, dir, match[1])));
+        }
+      }
+    }
+  };
+  walk(`${crateDir}/src`);
+  return found;
+}
+
+/**
+ * Every native source the phone compiles from outside its own folder must be
+ * counted, or a change there would ship an interface update to phones whose
+ * shell lacks it.
+ */
+function selfTest() {
+  const outside = [];
+  const seen = new Set();
+  const crates = ["apps/mobile/src-tauri"];
+  while (crates.length > 0) {
+    const crate = crates.pop();
+    if (seen.has(crate)) continue;
+    seen.add(crate);
+    for (const module of pathModules(crate)) outside.push(module);
+    for (const dependency of pathDependencies(crate)) {
+      outside.push(dependency);
+      crates.push(dependency);
+    }
+  }
+  const missing = outside.filter((path) => !counted(path));
+  if (missing.length > 0) {
+    console.error(`not counted in the phone's fingerprint (add to INCLUDE): ${missing.join(", ")}`);
+    process.exit(1);
+  }
+  if (!counted("apps/desktop/src-tauri/src/port_forward.rs") || outside.length === 0) {
+    console.error("the self-test found none of the phone's outside sources; is it reading them?");
+    process.exit(1);
+  }
+  console.log(`ok: ${outside.length} outside sources counted (${[...new Set(outside)].join(", ")})`);
+}
+
 function main() {
+  if (process.argv.includes("--self-test")) {
+    selfTest();
+    return;
+  }
   const value = fingerprint();
   if (!process.argv.includes("--env")) {
     process.stdout.write(`${value}\n`);

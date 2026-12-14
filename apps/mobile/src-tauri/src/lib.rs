@@ -791,6 +791,7 @@ pub fn run() {
             port_forward::forward_eof,
             port_forward::forward_close,
             port_forward::forward_stop,
+            port_forward::forward_stop_all,
             secret_get,
             secret_set,
             secret_delete,

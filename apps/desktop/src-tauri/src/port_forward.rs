@@ -8,15 +8,20 @@
 //!
 //! Events reach the app through `forward_next`, a long poll answered with raw
 //! bytes (`rein_port_forward::encode_events`). Bytes from the server arrive
-//! with `forward_write` as a raw body, naming the forward and connection in
-//! headers. Every command runs off the main thread: a socket write can block.
+//! with `forward_write`, naming the forward and connection in headers. The
+//! body is raw bytes on the desktop and iOS; Android's IPC always carries
+//! JSON, so there the same bytes arrive as an array of numbers (base64 text
+//! is accepted too). Every command runs off the main thread: a socket write
+//! can block.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rein_port_forward::{Forward, encode_events};
+use rein_port_forward::{
+    Forward, MAX_WRITE, bytes_from_base64, bytes_from_json_array, encode_events,
+};
 use serde::Serialize;
 
 /// Forwards one app may hold; each is one dev server.
@@ -59,6 +64,22 @@ fn header_u32(request: &tauri::ipc::Request<'_>, name: &str) -> Result<u32, Stri
         .ok_or_else(|| format!("the {name} header is missing"))
 }
 
+/// A `forward_write` body's bytes, in whichever form the platform's IPC
+/// delivered them (see the module docs).
+fn body_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, String> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(data) if data.len() <= MAX_WRITE => Ok(data.clone()),
+        tauri::ipc::InvokeBody::Raw(_) => {
+            Err(format!("a write may carry at most {MAX_WRITE} bytes"))
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(items)) => {
+            bytes_from_json_array(items.iter().map(serde_json::Value::as_u64))
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::String(text)) => bytes_from_base64(text),
+        tauri::ipc::InvokeBody::Json(_) => Err("the body must be bytes".into()),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -97,17 +118,14 @@ pub async fn forward_next(
     Ok(tauri::ipc::Response::new(encode_events(&events)))
 }
 
-/// Writes the server's bytes to one connection. The body is the raw bytes;
-/// `x-forward` and `x-conn` name the connection.
+/// Writes the server's bytes to one connection. The body is the bytes (raw,
+/// or JSON on Android); `x-forward` and `x-conn` name the connection.
 #[tauri::command]
 pub async fn forward_write(
     request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, Forwards>,
 ) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
-        return Err("the body must be raw bytes".into());
-    };
-    let data = data.clone();
+    let data = body_bytes(request.body())?;
     let forward = state.get(header_u32(&request, "x-forward")?)?;
     let connection = header_u32(&request, "x-conn")?;
     blocking(move || forward.write(connection, &data))
@@ -161,4 +179,27 @@ pub async fn forward_stop(forward: u32, state: tauri::State<'_, Forwards>) -> Re
         blocking(move || forward.stop()).await?;
     }
     Ok(())
+}
+
+/// Stops every forward. The app calls it once when its page loads: forwards
+/// a page started belong to that page, and a reload or an interface update
+/// leaves the old ones with nothing to serve them.
+#[tauri::command]
+pub async fn forward_stop_all(state: tauri::State<'_, Forwards>) -> Result<(), String> {
+    let stopped: Vec<Arc<Forward>> = state
+        .open
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, forward)| forward)
+        .collect();
+    if stopped.is_empty() {
+        return Ok(());
+    }
+    blocking(move || {
+        for forward in stopped {
+            forward.stop();
+        }
+    })
+    .await
 }

@@ -204,6 +204,7 @@ pub fn run() {
             port_forward::forward_eof,
             port_forward::forward_close,
             port_forward::forward_stop,
+            port_forward::forward_stop_all,
             commands::keychain_get,
             commands::keychain_set,
             commands::keychain_delete,

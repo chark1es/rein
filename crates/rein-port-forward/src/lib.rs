@@ -86,6 +86,66 @@ pub fn encode_events(events: &[Event]) -> Vec<u8> {
     out
 }
 
+/// Largest body one `forward_write` may carry. The app writes one tunnel
+/// frame at a time, at most [`CHUNK`] bytes; this leaves room and still
+/// bounds what a malformed call can make the shell allocate.
+pub const MAX_WRITE: usize = 4 * CHUNK;
+
+/// The bytes of a `forward_write` body that arrived as JSON.
+///
+/// Tauri delivers a `Uint8Array` as raw bytes on the desktop and on iOS, but
+/// Android's IPC always carries JSON, so the same body arrives there as an
+/// array of numbers. `numbers` is that array's items, each `None` when it is
+/// not a whole number. Anything past [`MAX_WRITE`] or outside `0..=255` is
+/// refused rather than truncated.
+pub fn bytes_from_json_array(
+    numbers: impl ExactSizeIterator<Item = Option<u64>>,
+) -> Result<Vec<u8>, String> {
+    if numbers.len() > MAX_WRITE {
+        return Err(format!("a write may carry at most {MAX_WRITE} bytes"));
+    }
+    numbers
+        .map(|number| {
+            number
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or_else(|| "the body must be an array of bytes".to_owned())
+        })
+        .collect()
+}
+
+/// The bytes of a `forward_write` body sent as standard base64 (with or
+/// without padding), the other form a JSON-only IPC can carry.
+pub fn bytes_from_base64(text: &str) -> Result<Vec<u8>, String> {
+    fn value(symbol: u8) -> Option<u32> {
+        Some(match symbol {
+            b'A'..=b'Z' => symbol - b'A',
+            b'a'..=b'z' => symbol - b'a' + 26,
+            b'0'..=b'9' => symbol - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let text = text.trim_end_matches('=').as_bytes();
+    if text.len() % 4 == 1 || text.len() / 4 * 3 > MAX_WRITE {
+        return Err("the body is not base64 of at most one write".to_owned());
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for group in text.chunks(4) {
+        let mut word = 0u32;
+        for (index, &symbol) in group.iter().enumerate() {
+            let bits = value(symbol).ok_or_else(|| "the body is not base64".to_owned())?;
+            word |= bits << (18 - 6 * index);
+        }
+        let bytes = word.to_be_bytes();
+        out.extend_from_slice(&bytes[1..group.len()]);
+    }
+    if out.len() > MAX_WRITE {
+        return Err(format!("a write may carry at most {MAX_WRITE} bytes"));
+    }
+    Ok(out)
+}
+
 struct Credit {
     /// Bytes the app has credited.
     total: Mutex<u64>,
@@ -432,6 +492,47 @@ mod tests {
         drop(browser);
         let events = events_until(&forward, |events| events.contains(&Event::Eof(1)));
         assert!(events.contains(&Event::Eof(1)));
+    }
+
+    /// Android's IPC turns the app's `Uint8Array` into a JSON array of
+    /// numbers; a binary answer must reach the browser byte for byte.
+    #[test]
+    fn a_binary_answer_sent_as_a_json_array_reaches_the_browser_intact() {
+        let answer: Vec<u8> = (0..=255u8).chain((0..=255u8).rev()).collect();
+        // What `serde_json::Value::as_u64` yields for each array item.
+        let numbers: Vec<Option<u64>> = answer.iter().map(|&byte| Some(u64::from(byte))).collect();
+        let decoded = bytes_from_json_array(numbers.into_iter()).unwrap();
+        assert_eq!(decoded, answer);
+
+        let forward = Forward::listen().unwrap();
+        let mut browser = connect(&forward);
+        events_until(&forward, |events| events.contains(&Event::Opened(1)));
+        forward.write(1, &decoded).unwrap();
+        forward.eof(1);
+        let mut received = Vec::new();
+        browser.read_to_end(&mut received).unwrap();
+        assert_eq!(received, answer);
+    }
+
+    #[test]
+    fn a_json_body_that_is_not_bytes_or_too_long_is_refused() {
+        let refuse = |numbers: Vec<Option<u64>>| bytes_from_json_array(numbers.into_iter());
+        assert!(refuse(vec![Some(1), Some(256)]).is_err());
+        // A negative, fractional or non-number item.
+        assert!(refuse(vec![Some(1), None]).is_err());
+        assert!(refuse(vec![Some(0); MAX_WRITE + 1]).is_err());
+        assert_eq!(refuse(Vec::new()).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_base64_body_decodes_with_or_without_padding() {
+        assert_eq!(bytes_from_base64("AAEC/w==").unwrap(), [0, 1, 2, 255]);
+        assert_eq!(bytes_from_base64("AAEC/w").unwrap(), [0, 1, 2, 255]);
+        assert_eq!(bytes_from_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(bytes_from_base64("").unwrap(), Vec::<u8>::new());
+        assert!(bytes_from_base64("a").is_err());
+        assert!(bytes_from_base64("a*bc").is_err());
+        assert!(bytes_from_base64(&"A".repeat(MAX_WRITE / 3 * 4 + 8)).is_err());
     }
 
     #[test]
