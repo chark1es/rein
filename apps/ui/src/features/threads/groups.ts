@@ -21,7 +21,9 @@ import {
   claimThreadUndo,
   clientFor,
   getState,
+  type NewThreadPlace,
   type NewThreadTarget,
+  openNewChat,
   openNewThreadOn,
   patchMachine,
   pinThread,
@@ -553,12 +555,31 @@ export function draftGroupOf(preset: NewThreadTarget | null): ThreadGroup | null
  * the note that it starts outside it, so a move back joins again.
  */
 export function draftGroupTo(
-  machine: MachineKey,
+  machine: MachineKey | undefined,
   state: AppState = getState(),
 ): Pick<NewThreadTarget, "group" | "groupSkipped"> {
   const group = state.ui.newThreadOpen ? draftGroupOf(state.ui.newThreadPreset) : null;
   if (!group) return {};
   return groupsOnDraft(machine, state) ? { group } : { groupSkipped: group };
+}
+
+/**
+ * Moves the open draft to another computer, project or a chat (or opens one
+ * from the chooser when none is open). Every such move in the new-thread
+ * screen goes through here or `moveDraftToChat`, so none leaves the draft's
+ * group behind (ADR-145); a draft the person took out of its group stays
+ * out. The group is not the caller's to pass.
+ */
+export function moveDraftTo(
+  place: NewThreadPlace,
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
+): boolean {
+  return openNewThreadOn(place, { ...extra, ...draftGroupTo(place.machine) });
+}
+
+/** A new chat on the computer new threads start on, taking the open draft's group along. */
+export function moveDraftToChat(): boolean {
+  return openNewChat(draftGroupTo);
 }
 
 // ---------------------------------------------------------------------------

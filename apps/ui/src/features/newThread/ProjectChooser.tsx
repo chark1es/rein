@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
-import { draftGroupTo } from "@/features/threads/groups";
+import { moveDraftTo, moveDraftToChat } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {
@@ -21,8 +21,6 @@ import {
   closeNewThreadChooser,
   connectedMachines,
   openAddProject,
-  openNewChat,
-  openNewThreadOn,
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
@@ -239,23 +237,20 @@ export function useProjectChooser(
         const machine = machineOf(row.project.host);
         // The draft offers the project's other computers (ADR-134).
         const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
-        openNewThreadOn(
+        // A draft moving to another project keeps its group (ADR-145).
+        moveDraftTo(
           {
             machine,
             host: splitThreadId(row.project.host).threadId,
             workspace: row.project.path,
           },
-          {
-            ...(group ? { places: placesOf(group), project: group.key } : {}),
-            // A draft moving to another project keeps its group (ADR-145).
-            ...draftGroupTo(machine),
-          },
+          group ? { places: placesOf(group), project: group.key } : {},
         );
         onClose();
         return;
       }
       case "chat":
-        openNewChat(draftGroupTo);
+        moveDraftToChat();
         onClose();
         return;
       case "add":

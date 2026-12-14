@@ -65,7 +65,12 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
-import { draftGroupOf, dropDraftGroup, groupsOnDraft } from "@/features/threads/groups";
+import {
+  draftGroupOf,
+  dropDraftGroup,
+  groupsOnDraft,
+  moveDraftTo,
+} from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
@@ -112,14 +117,13 @@ import {
   closeNewThread,
   getState,
   newStartId,
-  openNewThread,
   pushToast,
   startIdsSupported,
   startRunning,
   startThread,
   useApp,
 } from "@/lib/store/appStore";
-import { focusedComputerName } from "@/lib/store/machines";
+import { focusedComputerName, LOCAL_MACHINE } from "@/lib/store/machines";
 import { defaultThreadHostId, localOnlyHostOptions } from "@/lib/thread-hosts";
 import {
   isDefaultModelChoice,
@@ -1950,11 +1954,13 @@ export function NewThreadView() {
     mode: (chat ? "chat" : preset ? "project" : "choose") as DraftHeroMode,
     projectName: targetName,
   };
-  // A chat on this draft's host, as the chooser's "No project" would start.
+  // A chat on this draft's host, as the chooser's "No project" would start,
+  // in the draft's group (ADR-145).
   const startWithoutProject =
     !chat && boundHost
       ? () => {
-          focusPickerNext.current = openNewThread({ host: boundHost, chat: true }) !== false;
+          const machine = preset?.machine ?? getState().focus ?? LOCAL_MACHINE;
+          focusPickerNext.current = moveDraftTo({ machine, host: boundHost });
         }
       : undefined;
 
