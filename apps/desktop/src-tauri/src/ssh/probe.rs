@@ -234,8 +234,7 @@ mod tests {
 
     #[test]
     fn an_unsupported_computer_has_no_target() {
-        let report =
-            parse_report("rein-probe 1\nos Linux\narch armv7l\nrein-probe-end\n").unwrap();
+        let report = parse_report("rein-probe 1\nos Linux\narch armv7l\nrein-probe-end\n").unwrap();
         assert_eq!(report.target, None);
     }
 

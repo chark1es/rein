@@ -150,7 +150,12 @@ pub fn scan_args(target: &SshTarget, scan_file: &Path, empty_file: &Path) -> Vec
     ]
     .into_iter()
     .flat_map(|option| ["-o".to_owned(), option])
-    .chain(["-T".to_owned(), "--".to_owned(), target.as_str().to_owned(), "exit".to_owned()])
+    .chain([
+        "-T".to_owned(),
+        "--".to_owned(),
+        target.as_str().to_owned(),
+        "exit".to_owned(),
+    ])
     .collect()
 }
 

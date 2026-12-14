@@ -116,9 +116,7 @@ pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 /// doubling from [`RETRY_FIRST`] up to [`RETRY_MAX`].
 pub fn retry_delay(failures: u32) -> Duration {
     let exponent = failures.saturating_sub(1).min(16);
-    RETRY_FIRST
-        .saturating_mul(1u32 << exponent)
-        .min(RETRY_MAX)
+    RETRY_FIRST.saturating_mul(1u32 << exponent).min(RETRY_MAX)
 }
 
 /// Failures to count after a forward that ran for `uptime` ended: a forward

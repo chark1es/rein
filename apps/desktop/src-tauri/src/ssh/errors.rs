@@ -10,6 +10,12 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
+    /// What was typed is not a destination rein passes to `ssh`.
+    InvalidTarget,
+    /// This computer was already added over SSH with that destination.
+    AlreadyAdded,
+    /// No computer added over SSH has that id (it was removed meanwhile).
+    NotFound,
     /// No `ssh` program on this computer.
     SshMissing,
     /// The host's key is not known yet; the person may confirm it.

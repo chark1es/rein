@@ -37,6 +37,7 @@ mod remote_update;
 mod remote_updates;
 mod settings;
 mod shutdown;
+mod ssh;
 mod stall;
 mod takeover;
 mod title_bar;
@@ -183,6 +184,7 @@ pub fn run() {
         .manage(Quitting::default())
         .manage(preview::PreviewStore::default())
         .manage(remote_updates::RemoteUpdates::default())
+        .manage(ssh::SshState::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
@@ -213,6 +215,13 @@ pub fn run() {
             window_chrome::window_start_drag,
             window_chrome::window_press,
             window_chrome::window_touch_move,
+            ssh::ssh_check,
+            ssh::ssh_trust_host_key,
+            ssh::ssh_add,
+            ssh::ssh_pair_again,
+            ssh::ssh_computers,
+            ssh::ssh_reconnect,
+            ssh::ssh_remove,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -323,6 +332,10 @@ pub fn run() {
 
             updates::spawn_background_checks(handle.clone());
 
+            // The forwards of computers added over SSH (ADR-142) come up
+            // beside the local daemon; each keeps itself up from here.
+            ssh::start_all(&handle);
+
             tauri::async_runtime::spawn(async move {
                 daemon::bootstrap(handle).await;
             });
@@ -365,6 +378,8 @@ pub fn run() {
         // double the wait); after an update install the sidecar is gone and
         // this returns at once.
         RunEvent::Exit => {
+            // The SSH forwards this shell owns go with it (ADR-142).
+            handle.state::<ssh::SshState>().stop_all();
             let quitting = handle.state::<Quitting>();
             quitting.request_exit();
             if quitting.exit_stop_needed() {

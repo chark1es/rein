@@ -1,0 +1,674 @@
+//! Adding a computer over SSH from the desktop app (ADR-142).
+//!
+//! The person types `user@host` or an SSH alias. The shell signs in with
+//! their own `ssh`, config and keys (never a password), reads the host,
+//! installs or keeps a signed reind there, starts it, mints a one-time
+//! pairing on it through reind, and opens an SSH local forward to its
+//! loopback listener. The view then pairs over that forward, like a direct
+//! pairing, and the computer is one more connected computer. The shell owns
+//! each forward for the life of the app and dials it again when it drops.
+//!
+//! Everything the view can call is here; the rules live in the pure modules
+//! beside it, which the tests cover with a fake `ssh`.
+
+pub mod args;
+pub mod errors;
+pub mod flow;
+pub mod forward;
+pub mod hostkeys;
+pub mod probe;
+pub mod runner;
+pub mod store;
+pub mod target;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::diagnostics;
+use errors::{Failure, FailureKind};
+use flow::{Event, ForwardState, Stage};
+use forward::Forward;
+use probe::{HostReport, InstallPlan};
+use runner::{HostBinary, Programs, Ssh};
+use store::SshComputer;
+use target::SshTarget;
+
+/// The event a running add reports each stage on.
+pub const PROGRESS_EVENT: &str = "rein://ssh-progress";
+
+/// The event a forward reports its state on.
+pub const FORWARD_EVENT: &str = "rein://ssh-forward";
+
+/// The shell's SSH state: the forwards it keeps up, and host keys shown to
+/// the person and waiting for their answer.
+#[derive(Default)]
+pub struct SshState {
+    forwards: Mutex<HashMap<String, Forward>>,
+    pending_keys: Mutex<HashMap<String, (String, Vec<String>)>>,
+    /// One add (or pair again) at a time; a second is refused, not queued.
+    busy: Mutex<bool>,
+    /// Serialises reads and writes of the store file.
+    store_lock: Mutex<()>,
+}
+
+impl SshState {
+    /// Stops every forward; the app is quitting.
+    pub fn stop_all(&self) {
+        let forwards: Vec<Forward> = lock(&self.forwards)
+            .drain()
+            .map(|(_, forward)| forward)
+            .collect();
+        for forward in forwards {
+            forward.stop();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The folder the shell keeps its SSH files in.
+fn config_dir(app: &AppHandle) -> Result<PathBuf, Failure> {
+    app.path()
+        .app_config_dir()
+        .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))
+}
+
+fn ssh_for(app: &AppHandle) -> Result<Ssh, Failure> {
+    let config = config_dir(app)?;
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| config.join("cache"));
+    let reind = crate::leftovers::bundled_sidecar_path()
+        .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > 0))
+        .unwrap_or_else(|| PathBuf::from("reind"));
+    Ok(Ssh {
+        programs: Programs {
+            ssh: PathBuf::from("ssh"),
+            keygen: PathBuf::from("ssh-keygen"),
+            reind,
+        },
+        rein_known_hosts: config.join("ssh_known_hosts"),
+        scratch: cache.join("ssh"),
+    })
+}
+
+fn load_store(app: &AppHandle) -> Vec<SshComputer> {
+    match config_dir(app) {
+        Ok(dir) => store::load(&store::store_path(&dir)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Reads, changes and writes the store under its lock.
+fn edit_store<R>(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Vec<SshComputer>) -> R,
+) -> Result<R, Failure> {
+    let state = app.state::<SshState>();
+    let _guard = lock(&state.store_lock);
+    let path = store::store_path(&config_dir(app)?);
+    let mut computers = store::load(&path);
+    let result = change(&mut computers);
+    store::save(&path, &computers)
+        .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+    Ok(result)
+}
+
+/// A computer added over SSH, as the view lists it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ComputerView {
+    /// rein's id for it.
+    pub id: String,
+    /// The destination as typed.
+    pub target: String,
+    /// The name to show until its daemon says its own.
+    pub label: String,
+    /// The daemon's Noise key, hex.
+    pub daemon_key: String,
+    /// The loopback port the app dials.
+    pub port: u16,
+    /// The forward's state.
+    pub forward: ForwardState,
+}
+
+fn view(computer: &SshComputer, status: Option<(ForwardState, u16)>) -> ComputerView {
+    let (forward, port) = status.unwrap_or((ForwardState::Connecting, computer.local_port));
+    ComputerView {
+        id: computer.id.clone(),
+        target: computer.target.clone(),
+        label: computer.label.clone(),
+        daemon_key: computer.daemon_key.clone(),
+        port,
+        forward,
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct ForwardChange {
+    id: String,
+    port: u16,
+    forward: ForwardState,
+}
+
+/// Starts keeping `computer`'s forward up. Its port moving (the kept one was
+/// taken) is written back, and every change goes to the view.
+fn start_forward(app: &AppHandle, computer: &SshComputer) {
+    let Ok(target) = SshTarget::parse(&computer.target) else {
+        diagnostics::warn("ignoring an SSH computer whose stored address is not valid");
+        return;
+    };
+    let ssh = match ssh_for(app) {
+        Ok(ssh) => ssh,
+        Err(failure) => {
+            diagnostics::warn(&format!(
+                "could not set up SSH forwards: {}",
+                failure.detail
+            ));
+            return;
+        }
+    };
+    let remote_host = computer.remote_host.clone();
+    let remote_port = computer.remote_port;
+    let command_for: forward::CommandFor = Box::new(move |port| {
+        ssh.forward_command(&target, port, &remote_host, remote_port)
+            .map_err(|failure| failure.kind)
+    });
+    let id = computer.id.clone();
+    let kept_port = Arc::new(Mutex::new(computer.local_port));
+    let handle = app.clone();
+    let listener: forward::Listener = Arc::new(move |state, port| {
+        let moved = {
+            let mut kept = lock(&kept_port);
+            let moved = *kept != port;
+            *kept = port;
+            moved
+        };
+        if moved {
+            let id = id.clone();
+            let _ = edit_store(&handle, |computers| {
+                if let Some(computer) = computers.iter_mut().find(|computer| computer.id == id) {
+                    computer.local_port = port;
+                }
+            });
+        }
+        let _ = handle.emit(
+            FORWARD_EVENT,
+            ForwardChange {
+                id: id.clone(),
+                port,
+                forward: state,
+            },
+        );
+    });
+    let started = Forward::start(computer.local_port, command_for, listener);
+    let previous = lock(&app.state::<SshState>().forwards).insert(computer.id.clone(), started);
+    if let Some(previous) = previous {
+        previous.stop();
+    }
+}
+
+/// Starts the forward of every computer added over SSH. Runs once, at
+/// startup, off the main thread.
+pub fn start_all(app: &AppHandle) {
+    let computers = load_store(app);
+    if computers.is_empty() {
+        return;
+    }
+    diagnostics::info(&format!("starting {} SSH forward(s)", computers.len()));
+    for computer in &computers {
+        start_forward(app, computer);
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?
+}
+
+fn parse_target(raw: &str) -> Result<SshTarget, Failure> {
+    SshTarget::parse(raw)
+        .map_err(|error| Failure::new(FailureKind::InvalidTarget, error.to_string()))
+}
+
+/// What a check found.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckResult {
+    /// Signed in and read the host.
+    Ready {
+        /// What the host has.
+        report: HostReport,
+    },
+    /// The host's key is new: the person confirms it before anything runs.
+    HostKey {
+        /// Passed back to `ssh_trust_host_key`.
+        token: String,
+        /// `host` or `host:port`.
+        host: String,
+        /// The key's fingerprints.
+        fingerprints: Vec<hostkeys::Fingerprint>,
+    },
+}
+
+/// Checks SSH, the host's OS and its harness CLIs (Test connection).
+#[tauri::command]
+pub async fn ssh_check(app: AppHandle, target: String) -> Result<CheckResult, Failure> {
+    let target = parse_target(&target)?;
+    let ssh = ssh_for(&app)?;
+    let state_app = app.clone();
+    blocking(move || match ssh.probe(&target) {
+        Ok(report) => Ok(CheckResult::Ready { report }),
+        Err(failure) if failure.kind == FailureKind::HostKeyUnknown => {
+            let key = ssh.scan_host_key(&target)?;
+            let token = store::new_id();
+            lock(&state_app.state::<SshState>().pending_keys).insert(
+                token.clone(),
+                (target.as_str().to_owned(), key.lines.clone()),
+            );
+            Ok(CheckResult::HostKey {
+                token,
+                host: key.host,
+                fingerprints: key.fingerprints,
+            })
+        }
+        Err(failure) => Err(failure),
+    })
+    .await
+}
+
+/// Trusts the host key the person was shown under `token`.
+#[tauri::command]
+pub async fn ssh_trust_host_key(app: AppHandle, token: String) -> Result<(), Failure> {
+    let pending = lock(&app.state::<SshState>().pending_keys).remove(&token);
+    let Some((target, lines)) = pending else {
+        return Err(Failure::new(
+            FailureKind::NotFound,
+            "that host key is no longer waiting",
+        ));
+    };
+    let ssh = ssh_for(&app)?;
+    blocking(move || {
+        ssh.trust(&lines)
+            .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+        diagnostics::info(&format!("trusted a new SSH host key for {target}"));
+        Ok(())
+    })
+    .await
+}
+
+/// What an add gives the view.
+#[derive(Clone, Debug, Serialize)]
+pub struct Added {
+    /// The new computer.
+    pub computer: ComputerView,
+    /// The pairing link, with its one-time secret, for the first handshake.
+    pub pairing: String,
+    /// The host's harness check, for the summary.
+    pub report: HostReport,
+}
+
+/// One add's progress.
+#[derive(Clone, Serialize)]
+struct Progress {
+    target: String,
+    stage: Stage,
+}
+
+/// Reports stages in order; a step out of order is logged, never shown.
+struct Steps {
+    app: AppHandle,
+    target: String,
+    stage: Stage,
+}
+
+impl Steps {
+    fn new(app: &AppHandle, target: &SshTarget) -> Self {
+        let steps = Self {
+            app: app.clone(),
+            target: target.as_str().to_owned(),
+            stage: Stage::Checking,
+        };
+        steps.emit();
+        steps
+    }
+
+    fn emit(&self) {
+        let _ = self.app.emit(
+            PROGRESS_EVENT,
+            Progress {
+                target: self.target.clone(),
+                stage: self.stage,
+            },
+        );
+    }
+
+    fn step(&mut self, event: Event) {
+        match flow::advance(self.stage, event) {
+            Ok(next) => {
+                self.stage = next;
+                self.emit();
+            }
+            Err(out_of_order) => {
+                diagnostics::warn(&format!("SSH add step out of order: {out_of_order:?}"))
+            }
+        }
+    }
+
+    fn fail(&mut self, failure: Failure) -> Failure {
+        self.step(Event::Failed(failure.kind));
+        failure
+    }
+}
+
+/// Releases the one-add-at-a-time flag however the add ends.
+struct Busy<'a>(&'a Mutex<bool>);
+
+impl<'a> Busy<'a> {
+    fn take(flag: &'a Mutex<bool>) -> Option<Self> {
+        let mut busy = lock(flag);
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(Self(flag))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = false;
+    }
+}
+
+/// Ensures reind runs on the host and mints a pairing there.
+fn start_and_mint(
+    ssh: &Ssh,
+    target: &SshTarget,
+    binary: &HostBinary,
+    steps: &mut Steps,
+) -> Result<runner::Offer, Failure> {
+    let offer = match ssh.mint(target, binary, 0)? {
+        Some(offer) => offer,
+        None => {
+            ssh.start(target, binary)?;
+            ssh.mint(target, binary, runner::START_WAIT_SECS)?
+                .ok_or_else(|| {
+                    Failure::new(
+                        FailureKind::StartFailed,
+                        "reind did not answer after it was started",
+                    )
+                })?
+        }
+    };
+    steps.step(Event::Started);
+    steps.step(Event::Minted);
+    Ok(offer)
+}
+
+/// Waits for `id`'s forward to reach the daemon.
+fn wait_for_forward(app: &AppHandle, id: &str) -> Result<u16, Failure> {
+    let deadline =
+        std::time::Instant::now() + forward::REACH_TIMEOUT + std::time::Duration::from_secs(5);
+    loop {
+        let status = lock(&app.state::<SshState>().forwards)
+            .get(id)
+            .map(Forward::status);
+        match status {
+            Some((ForwardState::Up, port)) => return Ok(port),
+            Some((ForwardState::Waiting { reason, .. }, _)) => {
+                return Err(Failure::new(
+                    reason,
+                    "the forward to the computer's daemon did not stay up",
+                ));
+            }
+            None => {
+                return Err(Failure::new(
+                    FailureKind::ForwardFailed,
+                    "the forward stopped",
+                ));
+            }
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Failure::new(
+                FailureKind::ForwardFailed,
+                "the forward did not reach the computer's daemon in time",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The add itself, on a blocking thread.
+fn add_blocking(
+    app: &AppHandle,
+    ssh: &Ssh,
+    target: &SshTarget,
+    steps: &mut Steps,
+) -> Result<Added, Failure> {
+    let report = ssh.probe(target)?;
+    let release_target = report.target.clone().ok_or_else(|| {
+        Failure::new(
+            FailureKind::Unsupported,
+            format!("{} {}", report.os, report.arch),
+        )
+    })?;
+    let latest = ssh.latest_release(&release_target);
+    let plan = match &latest {
+        Ok(latest) => probe::plan_install(&report, latest),
+        // Offline here, or a build that reads no releases: keep a reind the
+        // host already has, else say why nothing can be installed.
+        Err(failure) => match report
+            .reind
+            .iter()
+            .find(|existing| existing.version.is_some())
+        {
+            Some(existing) => InstallPlan::Reuse(existing.clone()),
+            None => return Err(failure.clone()),
+        },
+    };
+    let binary = match plan {
+        InstallPlan::Reuse(existing) => {
+            steps.step(Event::Checked { reuse: true });
+            existing
+                .path
+                .map(HostBinary::At)
+                .unwrap_or(HostBinary::Ours)
+        }
+        InstallPlan::Install => {
+            steps.step(Event::Checked { reuse: false });
+            let version = latest.clone()?;
+            let (bytes, sha256) = ssh.fetch_release(&release_target, &version)?;
+            steps.step(Event::Fetched);
+            ssh.upload(target, bytes, &sha256)?;
+            steps.step(Event::Uploaded);
+            HostBinary::Ours
+        }
+    };
+    let offer = start_and_mint(ssh, target, &binary, steps)?;
+
+    let computer = SshComputer {
+        id: store::new_id(),
+        target: target.as_str().to_owned(),
+        label: offer
+            .label
+            .clone()
+            .unwrap_or_else(|| target.host().to_owned()),
+        remote_host: offer.host.clone(),
+        remote_port: offer.port,
+        local_port: runner::free_port(None).unwrap_or(0),
+        daemon_key: offer.daemon_key.clone(),
+        added_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or_default(),
+        binary: match &binary {
+            HostBinary::Ours => None,
+            HostBinary::At(path) => Some(path.clone()),
+        },
+    };
+    edit_store(app, |computers| computers.push(computer.clone()))?;
+    start_forward(app, &computer);
+    let port = match wait_for_forward(app, &computer.id) {
+        Ok(port) => port,
+        Err(failure) => {
+            // Nothing half-added stays behind.
+            remove_blocking(app, &computer.id);
+            return Err(failure);
+        }
+    };
+    steps.step(Event::Forwarded);
+    Ok(Added {
+        computer: view(&computer, Some((ForwardState::Up, port))),
+        pairing: offer.uri,
+        report,
+    })
+}
+
+/// Adds a computer over SSH. Progress goes out on [`PROGRESS_EVENT`].
+#[tauri::command]
+pub async fn ssh_add(app: AppHandle, target: String) -> Result<Added, Failure> {
+    let target = parse_target(&target)?;
+    if load_store(&app)
+        .iter()
+        .any(|computer| computer.target == target.as_str())
+    {
+        return Err(Failure::new(FailureKind::AlreadyAdded, target.as_str()));
+    }
+    let ssh = ssh_for(&app)?;
+    blocking(move || {
+        let state = app.state::<SshState>();
+        let Some(_busy) = Busy::take(&state.busy) else {
+            return Err(Failure::new(
+                FailureKind::Other,
+                "another computer is being added",
+            ));
+        };
+        let mut steps = Steps::new(&app, &target);
+        let result = add_blocking(&app, &ssh, &target, &mut steps);
+        match result {
+            Ok(added) => {
+                diagnostics::info(&format!(
+                    "added a computer over SSH ({})",
+                    added.computer.label
+                ));
+                Ok(added)
+            }
+            Err(failure) => {
+                diagnostics::warn(&format!(
+                    "adding a computer over SSH failed: {:?}",
+                    failure.kind
+                ));
+                Err(steps.fail(failure))
+            }
+        }
+    })
+    .await
+}
+
+/// Mints a new pairing for a computer already added (its first pairing did
+/// not finish, or it was revoked on the host). Returns the link.
+#[tauri::command]
+pub async fn ssh_pair_again(app: AppHandle, id: String) -> Result<String, Failure> {
+    let computer = load_store(&app)
+        .into_iter()
+        .find(|computer| computer.id == id)
+        .ok_or_else(|| Failure::new(FailureKind::NotFound, id.clone()))?;
+    let target = parse_target(&computer.target)?;
+    let ssh = ssh_for(&app)?;
+    blocking(move || {
+        let state = app.state::<SshState>();
+        let Some(_busy) = Busy::take(&state.busy) else {
+            return Err(Failure::new(
+                FailureKind::Other,
+                "another computer is being added",
+            ));
+        };
+        let binary = computer
+            .binary
+            .clone()
+            .map(HostBinary::At)
+            .unwrap_or(HostBinary::Ours);
+        let mut steps = Steps {
+            app: app.clone(),
+            target: target.as_str().to_owned(),
+            stage: Stage::Starting,
+        };
+        let offer = start_and_mint(&ssh, &target, &binary, &mut steps)?;
+        let moved = offer.port != computer.remote_port || offer.host != computer.remote_host;
+        edit_store(&app, |computers| {
+            if let Some(stored) = computers.iter_mut().find(|stored| stored.id == computer.id) {
+                stored.daemon_key = offer.daemon_key.clone();
+                stored.remote_host = offer.host.clone();
+                stored.remote_port = offer.port;
+            }
+        })?;
+        if moved
+            && let Some(updated) = load_store(&app)
+                .into_iter()
+                .find(|stored| stored.id == computer.id)
+        {
+            start_forward(&app, &updated);
+        }
+        Ok(offer.uri)
+    })
+    .await
+}
+
+/// Every computer added over SSH, with its forward's state.
+#[tauri::command]
+pub fn ssh_computers(app: AppHandle) -> Vec<ComputerView> {
+    let state = app.state::<SshState>();
+    let forwards = lock(&state.forwards);
+    load_store(&app)
+        .iter()
+        .map(|computer| view(computer, forwards.get(&computer.id).map(Forward::status)))
+        .collect()
+}
+
+/// Dials a computer's forward again now (the view woke, or the person asked).
+#[tauri::command]
+pub fn ssh_reconnect(app: AppHandle, id: String) -> Result<(), Failure> {
+    let state = app.state::<SshState>();
+    let forwards = lock(&state.forwards);
+    let forward = forwards
+        .get(&id)
+        .ok_or_else(|| Failure::new(FailureKind::NotFound, id.clone()))?;
+    forward.reconnect();
+    Ok(())
+}
+
+fn remove_blocking(app: &AppHandle, id: &str) {
+    let forward = lock(&app.state::<SshState>().forwards).remove(id);
+    if let Some(forward) = forward {
+        forward.stop();
+    }
+    let _ = edit_store(app, |computers| {
+        computers.retain(|computer| computer.id != id)
+    });
+}
+
+/// Forgets a computer added over SSH and stops its forward. The view revokes
+/// this device on the computer first, over the forward, while it still can.
+#[tauri::command]
+pub async fn ssh_remove(app: AppHandle, id: String) -> Result<(), Failure> {
+    if !store::valid_id(&id) {
+        return Err(Failure::new(FailureKind::NotFound, id));
+    }
+    blocking(move || {
+        remove_blocking(&app, &id);
+        diagnostics::info("removed a computer added over SSH");
+        Ok(())
+    })
+    .await
+}

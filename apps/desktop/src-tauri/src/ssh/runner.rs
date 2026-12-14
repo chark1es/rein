@@ -90,8 +90,18 @@ pub fn run(
             String::from_utf8_lossy(&text).into_owned()
         })
     };
-    let stdout = reader(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let stderr = reader(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let stdout = reader(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr = reader(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
@@ -151,10 +161,8 @@ pub fn health(port: u16, timeout: Duration) -> Option<String> {
     stream.set_write_timeout(Some(timeout)).ok()?;
     stream
         .write_all(
-            format!(
-                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
+            format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
         )
         .ok()?;
     let mut response = Vec::new();
@@ -244,7 +252,12 @@ pub struct Ssh {
 }
 
 impl Ssh {
-    fn ssh(&self, arguments: &[String], stdin: Option<Vec<u8>>, timeout: Duration) -> Result<Output, Failure> {
+    fn ssh(
+        &self,
+        arguments: &[String],
+        stdin: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Output, Failure> {
         run(&self.programs.ssh, arguments, stdin, timeout).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Failure::new(FailureKind::SshMissing, error.to_string())
@@ -288,7 +301,10 @@ impl Ssh {
             timeout,
         )?;
         if output.timed_out {
-            return Err(Failure::new(FailureKind::Unreachable, "the SSH call timed out"));
+            return Err(Failure::new(
+                FailureKind::Unreachable,
+                "the SSH call timed out",
+            ));
         }
         if output.code == Some(255) {
             return Err(Failure::new(classify(&output.stderr), output.stderr));
@@ -297,7 +313,12 @@ impl Ssh {
     }
 
     /// Runs a POSIX script on the host through `sh -s`.
-    pub fn script(&self, target: &SshTarget, script: &str, timeout: Duration) -> Result<Output, Failure> {
+    pub fn script(
+        &self,
+        target: &SshTarget,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Output, Failure> {
         self.exec(target, "sh -s", Some(script.as_bytes().to_vec()), timeout)
     }
 
@@ -315,15 +336,25 @@ impl Ssh {
     /// Reads the host's key without trusting it or signing in.
     pub fn scan_host_key(&self, target: &SshTarget) -> Result<UnknownHostKey, Failure> {
         let resolved = self.resolve(target)?;
-        let dir = self.scratch.join(format!("scan-{}", super::store::new_id()));
-        std::fs::create_dir_all(&dir).map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+        let dir = self
+            .scratch
+            .join(format!("scan-{}", super::store::new_id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
         let scanned = dir.join("known_hosts");
         let empty = dir.join("empty");
         let result = (|| {
-            std::fs::write(&scanned, b"").map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
-            std::fs::write(&empty, b"").map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
-            let output = self.ssh(&args::scan_args(target, &scanned, &empty), None, QUICK_TIMEOUT)?;
-            let lines = hostkeys::trusted_lines(&std::fs::read_to_string(&scanned).unwrap_or_default());
+            std::fs::write(&scanned, b"")
+                .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+            std::fs::write(&empty, b"")
+                .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+            let output = self.ssh(
+                &args::scan_args(target, &scanned, &empty),
+                None,
+                QUICK_TIMEOUT,
+            )?;
+            let lines =
+                hostkeys::trusted_lines(&std::fs::read_to_string(&scanned).unwrap_or_default());
             if lines.is_empty() {
                 return Err(Failure::new(classify(&output.stderr), output.stderr));
             }
@@ -395,7 +426,9 @@ impl Ssh {
     pub fn fetch_release(&self, target: &str, version: &str) -> Result<(Vec<u8>, String), Failure> {
         std::fs::create_dir_all(&self.scratch)
             .map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
-        let out = self.scratch.join(format!("reind-{}", super::store::new_id()));
+        let out = self
+            .scratch
+            .join(format!("reind-{}", super::store::new_id()));
         let output = run(
             &self.programs.reind,
             &[
@@ -412,11 +445,13 @@ impl Ssh {
         );
         let read = std::fs::read(&out);
         let _ = std::fs::remove_file(&out);
-        let output = output.map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        let output = output
+            .map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
         let fetched = parse_json_line::<Fetched>(&output.stdout)
             .filter(|_| output.code == Some(0))
             .ok_or_else(|| Failure::new(FailureKind::ReleaseUnavailable, output.stderr.clone()))?;
-        let bytes = read.map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        let bytes =
+            read.map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
         Ok((bytes, fetched.sha256))
     }
 
@@ -427,14 +462,20 @@ impl Ssh {
             return Err(Failure::new(FailureKind::InstallFailed, "bad checksum"));
         }
         let dir = probe::INSTALL_DIR;
-        let prepare = format!("umask 077\nmkdir -p \"$HOME/{dir}\" && rm -f \"$HOME/{dir}/reind.part\"\n");
+        let prepare =
+            format!("umask 077\nmkdir -p \"$HOME/{dir}\" && rm -f \"$HOME/{dir}/reind.part\"\n");
         let prepared = self.script(target, &prepare, QUICK_TIMEOUT)?;
         if prepared.code != Some(0) {
             return Err(Failure::new(FailureKind::InstallFailed, prepared.stderr));
         }
         // A plain redirect every login shell (sh, bash, zsh, fish, tcsh)
         // reads the same way; the bytes are the standard input.
-        let copied = self.exec(target, &format!("cat > ~/{dir}/reind.part"), Some(binary), UPLOAD_TIMEOUT)?;
+        let copied = self.exec(
+            target,
+            &format!("cat > ~/{dir}/reind.part"),
+            Some(binary),
+            UPLOAD_TIMEOUT,
+        )?;
         if copied.code != Some(0) {
             return Err(Failure::new(FailureKind::InstallFailed, copied.stderr));
         }
@@ -448,7 +489,11 @@ impl Ssh {
             expected = sh_quote(&sha256.to_ascii_lowercase()),
         );
         let finished = self.script(target, &finish, QUICK_TIMEOUT)?;
-        if finished.stdout.lines().any(|line| line.trim() == "installed") {
+        if finished
+            .stdout
+            .lines()
+            .any(|line| line.trim() == "installed")
+        {
             Ok(())
         } else {
             Err(Failure::new(
@@ -460,19 +505,33 @@ impl Ssh {
 
     /// Mints a pairing on the host; `Ok(None)` when no daemon answers there
     /// within `wait_secs`.
-    pub fn mint(&self, target: &SshTarget, binary: &HostBinary, wait_secs: u64) -> Result<Option<Offer>, Failure> {
+    pub fn mint(
+        &self,
+        target: &SshTarget,
+        binary: &HostBinary,
+        wait_secs: u64,
+    ) -> Result<Option<Offer>, Failure> {
         let script = format!(
             "exec {} pair --ssh --scope approve --scope terminal --scope files --scope admin --wait-secs {wait_secs}\n",
             binary.shell_word()
         );
-        let output = self.script(target, &script, QUICK_TIMEOUT + Duration::from_secs(wait_secs))?;
+        let output = self.script(
+            target,
+            &script,
+            QUICK_TIMEOUT + Duration::from_secs(wait_secs),
+        )?;
         if output.code == Some(3) {
             return Ok(None);
         }
         parse_json_line::<Offer>(&output.stdout)
             .filter(|_| output.code == Some(0))
             .map(Some)
-            .ok_or_else(|| Failure::new(FailureKind::PairFailed, format!("{}{}", output.stdout, output.stderr)))
+            .ok_or_else(|| {
+                Failure::new(
+                    FailureKind::PairFailed,
+                    format!("{}{}", output.stdout, output.stderr),
+                )
+            })
     }
 
     /// Starts reind on the host as the person's service, or in the
@@ -488,7 +547,10 @@ impl Ssh {
         if output.code == Some(0) {
             Ok(())
         } else {
-            Err(Failure::new(FailureKind::StartFailed, format!("{}{}", output.stdout, output.stderr)))
+            Err(Failure::new(
+                FailureKind::StartFailed,
+                format!("{}{}", output.stdout, output.stderr),
+            ))
         }
     }
 
@@ -503,7 +565,13 @@ impl Ssh {
         let resolved = self.resolve(target)?;
         Ok((
             self.programs.ssh.clone(),
-            args::forward_args(target, &self.known(&resolved), local_port, remote_host, remote_port),
+            args::forward_args(
+                target,
+                &self.known(&resolved),
+                local_port,
+                remote_host,
+                remote_port,
+            ),
         ))
     }
 }
@@ -544,8 +612,16 @@ mod tests {
                 log = log.display(),
             ),
         );
-        let keygen = fake(dir, "ssh-keygen", "echo '256 SHA256:fakefingerprint box.example.com (ED25519)'");
-        let reind = fake(dir, "reind", "echo '{\"version\":\"2.7.0\",\"target\":\"x\",\"sha256\":\"00\"}'");
+        let keygen = fake(
+            dir,
+            "ssh-keygen",
+            "echo '256 SHA256:fakefingerprint box.example.com (ED25519)'",
+        );
+        let reind = fake(
+            dir,
+            "reind",
+            "echo '{\"version\":\"2.7.0\",\"target\":\"x\",\"sha256\":\"00\"}'",
+        );
         Ssh {
             programs: Programs { ssh, keygen, reind },
             rein_known_hosts: dir.join("rein_known_hosts"),
@@ -578,7 +654,10 @@ mod tests {
             "echo 'me@box: Permission denied (publickey).' >&2; exit 255",
         );
         let target = SshTarget::parse("me@box").unwrap();
-        assert_eq!(ssh.probe(&target).unwrap_err().kind, FailureKind::AuthNeeded);
+        assert_eq!(
+            ssh.probe(&target).unwrap_err().kind,
+            FailureKind::AuthNeeded
+        );
 
         let missing = Ssh {
             programs: Programs {
@@ -587,15 +666,24 @@ mod tests {
             },
             ..ssh.clone()
         };
-        assert_eq!(missing.probe(&target).unwrap_err().kind, FailureKind::SshMissing);
+        assert_eq!(
+            missing.probe(&target).unwrap_err().kind,
+            FailureKind::SshMissing
+        );
     }
 
     #[test]
     fn a_shell_that_cannot_run_the_probe_is_named() {
         let dir = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(dir.path(), "cat > /dev/null; echo 'This account is currently not available.'; exit 1");
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat > /dev/null; echo 'This account is currently not available.'; exit 1",
+        );
         let target = SshTarget::parse("box").unwrap();
-        assert_eq!(ssh.probe(&target).unwrap_err().kind, FailureKind::ShellUnsupported);
+        assert_eq!(
+            ssh.probe(&target).unwrap_err().kind,
+            FailureKind::ShellUnsupported
+        );
     }
 
     #[test]
@@ -654,9 +742,14 @@ mod tests {
              case \"$last\" in 'sh -s') cat > /dev/null; echo mismatch abc;; *) cat > /dev/null;; esac",
         );
         let target = SshTarget::parse("box").unwrap();
-        let error = ssh.upload(&target, b"binary".to_vec(), &"a".repeat(64)).unwrap_err();
+        let error = ssh
+            .upload(&target, b"binary".to_vec(), &"a".repeat(64))
+            .unwrap_err();
         assert_eq!(error.kind, FailureKind::InstallFailed);
-        assert!(ssh.upload(&target, b"binary".to_vec(), "not-a-hash").is_err());
+        assert!(
+            ssh.upload(&target, b"binary".to_vec(), "not-a-hash")
+                .is_err()
+        );
     }
 
     #[test]
@@ -674,7 +767,10 @@ mod tests {
                 body.len()
             );
         });
-        assert_eq!(health(port, Duration::from_secs(2)).as_deref(), Some("2.7.0"));
+        assert_eq!(
+            health(port, Duration::from_secs(2)).as_deref(),
+            Some("2.7.0")
+        );
         server.join().unwrap();
         // Nothing listening is no daemon.
         let closed = free_port(None).unwrap();

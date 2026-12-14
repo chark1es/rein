@@ -32,6 +32,10 @@ pub struct SshComputer {
     pub daemon_key: String,
     /// When it was added, Unix seconds.
     pub added_at: i64,
+    /// The reind rein runs there: `None` for its own `~/.rein/bin/reind`,
+    /// else the absolute path of one the person installed and rein kept.
+    #[serde(default)]
+    pub binary: Option<String>,
 }
 
 /// The store's file under `dir`.
@@ -106,6 +110,7 @@ mod tests {
             local_port: 52011,
             daemon_key: "ab".repeat(32),
             added_at: 1_700_000_000,
+            binary: None,
         }
     }
 

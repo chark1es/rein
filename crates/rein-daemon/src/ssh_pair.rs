@@ -276,12 +276,37 @@ fn write_binary(path: &Path, bytes: &[u8]) -> Result<()> {
 pub async fn fetch_command(target: &str, version: Option<&str>, out: Option<&Path>) -> Result<()> {
     check_target(target)?;
     let client = ReleaseClient::new(ReleaseRepository::configured()?)?;
+    let Some(out) = out else {
+        // Only which release would be installed: nothing is downloaded, so
+        // the app can compare it with a reind the host already has.
+        let release = latest_installable(&client, target, version).await?;
+        println!(
+            "{}",
+            serde_json::json!({ "version": release, "target": target })
+        );
+        return Ok(());
+    };
     let fetched = fetch_verified(&client, update::configured_public_key(), target, version).await?;
-    if let Some(out) = out {
-        write_binary(out, &fetched.binary)?;
-    }
+    write_binary(out, &fetched.binary)?;
     println!("{}", serde_json::to_string(&fetched)?);
     Ok(())
+}
+
+/// The version of the release that would be installed for `target`, read
+/// from its metadata alone: it must carry the target's archive and signed
+/// checksums, or it is refused as an install would be.
+pub async fn latest_installable(
+    client: &ReleaseClient,
+    target: &str,
+    version: Option<&str>,
+) -> Result<String> {
+    check_target(target)?;
+    let release = match version {
+        Some(version) => client.release(version).await?,
+        None => client.latest().await?,
+    };
+    update::install_assets(&release, target)?;
+    Ok(release.version)
 }
 
 #[cfg(test)]

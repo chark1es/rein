@@ -26,7 +26,8 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Builds the `ssh` command line for a local port; resolving it reads the
 /// person's SSH config, which may have changed since the last dial.
-pub type CommandFor = Box<dyn Fn(u16) -> Result<(std::path::PathBuf, Vec<String>), FailureKind> + Send>;
+pub type CommandFor =
+    Box<dyn Fn(u16) -> Result<(std::path::PathBuf, Vec<String>), FailureKind> + Send>;
 
 /// Hears every change: the state and the local port.
 pub type Listener = Arc<dyn Fn(ForwardState, u16) + Send + Sync>;
@@ -43,7 +44,10 @@ impl Signal {
     /// it was stopped.
     fn sleep(&self, delay: Duration) -> bool {
         let deadline = Instant::now() + delay;
-        let mut kicked = self.kick.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut kicked = self
+            .kick
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         while !*kicked && !self.stop.load(Ordering::SeqCst) {
             let now = Instant::now();
             if now >= deadline {
@@ -60,12 +64,20 @@ impl Signal {
     }
 
     fn kick(&self) {
-        *self.kick.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+        *self
+            .kick
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = true;
         self.wake.notify_all();
     }
 
     fn take_kick(&self) -> bool {
-        std::mem::take(&mut *self.kick.lock().unwrap_or_else(|poison| poison.into_inner()))
+        std::mem::take(
+            &mut *self
+                .kick
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
     }
 }
 
@@ -98,7 +110,10 @@ impl Forward {
 
     /// The state and local port now.
     pub fn status(&self) -> (ForwardState, u16) {
-        *self.status.lock().unwrap_or_else(|poison| poison.into_inner())
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Dials again now: skips a back-off, or replaces a forward that no
@@ -127,7 +142,12 @@ impl Drop for Forward {
     }
 }
 
-fn publish(status: &Mutex<(ForwardState, u16)>, listener: &Listener, state: ForwardState, port: u16) {
+fn publish(
+    status: &Mutex<(ForwardState, u16)>,
+    listener: &Listener,
+    state: ForwardState,
+    port: u16,
+) {
     let mut current = status.lock().unwrap_or_else(|poison| poison.into_inner());
     if *current == (state, port) {
         return;
@@ -145,7 +165,10 @@ fn stop_child(child: &mut Child) {
 /// What ended one dial.
 enum Ended {
     Stopped,
-    Failed { reason: FailureKind, uptime: Duration },
+    Failed {
+        reason: FailureKind,
+        uptime: Duration,
+    },
 }
 
 fn supervise(
@@ -241,7 +264,9 @@ fn dial(
     });
     let reason_of = |child: &mut Child, stderr: Option<std::thread::JoinHandle<String>>| {
         stop_child(child);
-        let text = stderr.and_then(|thread| thread.join().ok()).unwrap_or_default();
+        let text = stderr
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default();
         match classify(&text) {
             FailureKind::Other => FailureKind::ForwardFailed,
             kind => kind,
@@ -421,7 +446,10 @@ mod tests {
         assert!(waiting.is_some());
         let stopped_at = Instant::now();
         forward.stop();
-        assert!(stopped_at.elapsed() < Duration::from_secs(2), "stop is prompt");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(2),
+            "stop is prompt"
+        );
         assert_eq!(received.try_iter().last(), Some(ForwardState::Stopped));
     }
 }

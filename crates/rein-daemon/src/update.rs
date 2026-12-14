@@ -3007,6 +3007,13 @@ mod tests {
         .unwrap();
         assert_eq!(fetched.version, "9.9.9");
         assert_eq!(fetched.binary, b"host binary");
+        // The version alone is read without a download.
+        assert_eq!(
+            crate::ssh_pair::latest_installable(&client, "x86_64-unknown-linux-musl", None)
+                .await
+                .unwrap(),
+            "9.9.9"
+        );
         assert_eq!(fetched.sha256, sha256_hex(b"host binary"));
     }
 
@@ -3056,6 +3063,12 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("SHA256SUMS.sig"), "{error:#}");
+        assert!(
+            crate::ssh_pair::latest_installable(&client, "x86_64-unknown-linux-musl", None)
+                .await
+                .is_err(),
+            "an unsigned release is never offered"
+        );
 
         // A tampered archive no longer matches the signed checksum.
         let tampered = tar_gz_with_entry(
