@@ -2175,6 +2175,53 @@ describe("NewThreadView drafts", () => {
     }
   });
 
+  it("measures the box again when its width changes, and not when only its height does", async () => {
+    let scroll = 20;
+    let width = 700;
+    let notify: () => void = () => undefined;
+    const observe = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          notify = callback;
+        }
+        observe = observe;
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const scrollSpy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => scroll);
+    const widthSpy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get")
+      .mockImplementation(() => width);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(observe).toHaveBeenCalledWith(textarea());
+      expect(textarea().style.height).toBe("52px");
+
+      // The window narrows: the same text now wraps to 110 px.
+      scroll = 110;
+      width = 300;
+      act(() => notify());
+      expect(textarea().style.height).toBe("110px");
+
+      // Its own height change comes back as a resize with the same width.
+      textarea().style.height = "77px";
+      act(() => notify());
+      expect(textarea().style.height).toBe("77px");
+    } finally {
+      scrollSpy.mockRestore();
+      widthSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("offers the local branch when the remote cannot be reached", async () => {
     mock.createThread.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mock.startError = {

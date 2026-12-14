@@ -200,6 +200,13 @@ function expandHome(path: string, home: string | null): string {
   return trimmed;
 }
 
+/** Sizes the draft's box to its text: two lines (44 px on a phone, 52 px) up to 208 px. */
+function fitDraftBox(element: HTMLTextAreaElement, phone: boolean): void {
+  const min = phone ? 44 : 52;
+  element.style.height = "auto";
+  element.style.height = `${Math.max(min, Math.min(element.scrollHeight, 208))}px`;
+}
+
 /** Something outside the draft that takes typing has the cursor. */
 function editableOutsideDraft(): boolean {
   const active = document.activeElement;
@@ -1212,11 +1219,23 @@ export function NewThreadView() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: `prompt` is what changes the height.
   useLayoutEffect(() => {
     const element = textareaRef.current;
-    if (!element) return;
-    const min = isPhone ? 44 : 52;
-    element.style.height = "auto";
-    element.style.height = `${Math.max(min, Math.min(element.scrollHeight, 208))}px`;
+    if (element) fitDraftBox(element, isPhone);
   }, [prompt, open, isPhone]);
+  // A narrower or wider box wraps the same text into more or fewer lines, so
+  // a width change measures it again. Only the width counts: the height this
+  // sets must not set it off again.
+  useEffect(() => {
+    const element = textareaRef.current;
+    if (!open || !element || typeof ResizeObserver === "undefined") return;
+    let width = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth === width) return;
+      width = element.clientWidth;
+      fitDraftBox(element, isPhone);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [open, isPhone]);
 
   if (!open) return null;
 
