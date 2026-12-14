@@ -44,6 +44,13 @@ pub(super) async fn handle(
             refuse_remote_confirm(conn.origin.is_remote())?;
             conn.state.mcp.handle(request).await
         }
+        ClientRequest::Mcp {
+            request:
+                request @ (McpRequest::ReadAppDocument { .. }
+                | McpRequest::GetAppTool { .. }
+                | McpRequest::CallAppTool { .. }
+                | McpRequest::ReadAppResource { .. }),
+        } => app_request(conn, request).await,
         ClientRequest::Mcp { request } => conn.state.mcp.handle(request).await,
         ClientRequest::McpList => conn.state.mcp.handle(McpRequest::ListServers).await,
         ClientRequest::McpUpsert { input } => {
@@ -53,6 +60,103 @@ pub(super) async fn handle(
             conn.state.mcp.handle(McpRequest::Remove { name }).await
         }
         other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+/// The app an MCP App request names, and the MCP scope it runs under
+/// (ADR-149).
+///
+/// The request names only the thread and the journaled tool call; the app's
+/// server, its identity and its `ui://` resource come from that record, so a
+/// client cannot point an app at another server or resource. The scope is
+/// the thread's harness's: an app reaches its server only as far as the
+/// thread's own agent could.
+async fn resolve_app(
+    conn: &Connection,
+    thread_id: &rein_protocol::ThreadId,
+    tool_call_id: &str,
+) -> Result<(rein_mcp::session::McpScope, rein_protocol::McpAppRef), ProtoError> {
+    let found = conn
+        .state
+        .manager
+        .mcp_app_for(thread_id, tool_call_id)
+        .await
+        .map_err(|error| match error {
+            crate::threads::ManagerError::NotFound(_) => ProtoError::plain(
+                rein_protocol::ProtoErrorCode::NotFound,
+                format!("thread {thread_id} is not on this computer"),
+            ),
+            other => other.into_proto(),
+        })?;
+    let Some((harness, app)) = found else {
+        return Err(ProtoError::plain(
+            rein_protocol::ProtoErrorCode::NotFound,
+            format!("tool call {tool_call_id} in thread {thread_id} showed no MCP App"),
+        ));
+    };
+    // Whether the server's apps are on is checked by the hub under the
+    // server's name *now* (a rename keeps the app), before anything reaches
+    // it; its refusal is the same quiet `conflict` (ADR-149).
+    let scope = rein_mcp::session::McpScope::harness(
+        harness,
+        conn.state.mcp.hub().local_host().clone(),
+        Some(thread_id.clone()),
+    );
+    Ok((scope, app))
+}
+
+/// Answers one MCP App request for the app its thread journaled.
+async fn app_request(conn: &Connection, request: McpRequest) -> Result<ResponseBody, ProtoError> {
+    let hub = conn.state.mcp.hub();
+    let error = rein_mcp::hub::HubError::into_proto;
+    match request {
+        McpRequest::ReadAppDocument {
+            thread_id,
+            tool_call_id,
+            offset,
+            digest,
+        } => {
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.read_app_document(&scope, &app, offset, digest.as_deref())
+                .await
+                .map(|document| ResponseBody::McpAppDocument { document })
+                .map_err(error)
+        }
+        McpRequest::GetAppTool {
+            thread_id,
+            tool_call_id,
+            tool,
+        } => {
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.app_tool_info(&scope, &app, &tool)
+                .await
+                .map(|info| ResponseBody::McpAppTool { info })
+                .map_err(error)
+        }
+        McpRequest::CallAppTool {
+            thread_id,
+            tool_call_id,
+            tool,
+            arguments,
+        } => {
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.call_app_tool(&scope, &app, &tool, arguments)
+                .await
+                .map(|result| ResponseBody::McpAppToolResult { result })
+                .map_err(error)
+        }
+        McpRequest::ReadAppResource {
+            thread_id,
+            tool_call_id,
+            uri,
+        } => {
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.read_app_resource(&scope, &app, &uri)
+                .await
+                .map(|contents| ResponseBody::McpAppResource { contents })
+                .map_err(error)
+        }
+        other => conn.state.mcp.handle(other).await,
     }
 }
 
@@ -135,6 +239,15 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             decision,
         },
         HubEvent::SyncChanged { status } => Event::McpSyncChanged { status },
+        HubEvent::AppsChanged {
+            server,
+            server_id,
+            enabled,
+        } => Event::McpAppsChanged {
+            server,
+            server_id,
+            enabled,
+        },
         // Cache invalidation is internal; the UI learns the new list when it
         // asks for it.
         HubEvent::ToolsChanged { .. } => return None,
@@ -148,6 +261,20 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_refusals_are_conflicts_clients_can_recognise() {
+        // The client reads these two to show a quiet line, not a failure.
+        let off = rein_mcp::hub::HubError::AppsOff("chart".into()).into_proto();
+        assert_eq!(off.code, rein_protocol::ProtoErrorCode::Conflict);
+        assert!(off.message.starts_with("MCP Apps are off"));
+        let gone = rein_mcp::hub::HubError::AppGone("chart".into()).into_proto();
+        assert_eq!(gone.code, rein_protocol::ProtoErrorCode::Conflict);
+        assert!(
+            gone.message
+                .contains("is not the server that showed this app")
+        );
+    }
 
     #[test]
     fn only_this_computers_app_confirms_a_machine_for_mcp_secrets() {

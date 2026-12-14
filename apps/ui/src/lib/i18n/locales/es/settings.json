@@ -77,6 +77,8 @@
     "terminal": "Terminal",
     "terminalMatches": "Igual que el tema de la app",
     "terminalToggle": "La terminal usa el tema de la app",
+    "math": "Matemáticas en las respuestas",
+    "mathHint": "Compone las fórmulas de las respuestas y de las vistas previas de Markdown en este dispositivo. Desactivado, muestra el TeX tal cual.",
     "language": "Idioma",
     "interfaceLanguage": "Idioma de la interfaz",
     "languageSystem": "Sistema",

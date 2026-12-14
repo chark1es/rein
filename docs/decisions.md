@@ -11271,6 +11271,232 @@ tab on the desktop, and in the Preview server list elsewhere.
   per-platform view code (an `NSView` hit-test override, a WebView2 input filter).
 - `file:` pages chosen explicitly by the person.
 
+## ADR-149: MCP Apps render inline through the hub; math in replies loads lazily
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code renders MCP Apps (the `io.modelcontextprotocol/ui` extension, revision
+2026-01-26) under their tool calls, and typesets LaTeX in agent replies. rein showed neither: the
+hub dropped every tool's `_meta`, so it could not even tell a tool had a view, and replies showed
+TeX as raw text. The startup bundle was within a few KB of its 900 KB gzip budget, so neither KaTeX nor
+an app renderer could load at startup.
+
+### Decision
+
+**The hub forwards apps, because it sees both halves.** Every harness reaches every server through
+rein's one hub (ADR-006). The hub now keeps `_meta` on tool definitions, results and resource
+contents and passes it through. When a harness calls a tool whose `_meta.ui.resourceUri` is a
+`ui://` resource, under a thread's token, the hub remembers the call (server, tool, resource,
+bounded arguments and result) for that thread. When the harness reports the finished call, the
+daemon takes it (once, by thread, harness name `mcp__rein__<server>__<tool>` and arguments) and
+attaches it to the `ToolCall` as `mcp_app`, which the journal keeps with the call. So an app
+survives a restart and needs no extra state. A tool marked app-only (`visibility: ["app"]`) is left
+out of a harness's `tools/list` and refused if the harness calls it by name.
+
+**The daemon reads the app, never the client.** `ReadAppDocument` fetches the `ui://` resource from
+the server (only a resource one of the server's tools declares, and only `text/html` with the
+`mcp-app` profile, at most 5 MiB). A document is sent in parts that each fit one secure-transport
+frame once JSON-escaped (384 KiB of escaped text), with a digest so every part comes from the same
+copy (kept two minutes). It works the same on the desktop, the phone, the web app and through the
+relay.
+
+**The app runs in a sandbox with only what it declared.** The client builds the document from a
+trusted prefix: our doctype, a CSP allowing only the origins the app declared in `_meta.ui.csp`
+(`default-src 'none'`, no `'self'`, `connect-src 'none'` when it declared none), and a bootstrap
+script. The app's HTML follows with its doctype dropped; nothing scans it, so it cannot get ahead
+of the policy. The daemon keeps declared origins to scheme-qualified hosts (an optional `*.`
+wildcard and a port), so a value like `'unsafe-eval'` never widens it. The frame is
+`sandbox="allow-scripts allow-forms"`, without same-origin, popups or top navigation, with `allow`
+listing only the features the app asked for. Like the HTML preview, the shells serve it from the
+`rein-preview` origin (a `srcdoc` would inherit the window's `script-src 'self'`), the hosted web
+app uses its loader page, and the browser build uses `srcdoc`. Android WebViews without
+document-start scripts get the preview's notice instead of an app whose scripts never run.
+
+**The bridge checks every message, and the hub checks again.** The host side of the MCP Apps
+JSON-RPC bridge accepts JSON-RPC 2.0 objects of at most 1 MiB with a known method; anything else
+gets a JSON-RPC error. It answers `ui/initialize` (theme, style variables, width, locale,
+platform), sends `tool-input` and `tool-result` once the app says it is ready, follows
+`size-changed` (80 to 2000 px), and sends host-context changes on theme and width. An app's
+`tools/call`, `resources/read`, `ui/open-link` and `ui/message` run with at most four waiting.
+`CallAppTool` runs a tool only of the app's own server, under the thread's MCP scope (the harness's
+enable matrix and allowed servers and tools), and only one whose `visibility` includes `app`. A tool
+not annotated read-only, every link and every message to the thread waits for the person's yes in
+a bar above the app. Fixing the read-only check exposed that `ToolAnnotations` read and wrote
+snake_case, so `readOnlyHint` from servers was dropped and rein's own hints never reached
+harnesses; they are camelCase now and the old spelling is still read. The bootstrap reports
+`pagehide`, and the bridge stops when the app leaves its page, so a page it navigates to never
+inherits the bridge.
+
+**A per-server switch, on each computer.** `SetAppsEnabled` turns a server's apps off on this
+computer (`mcp_apps_off` in `mcp.db`, beside but not in the synced definition; keyed by server,
+not name, since review round 4).
+With apps off the tools still run; the hub records no app, and refuses its document and tool calls.
+
+**Math loads only for blocks that may hold it.** A startup check (`mayContainMath`) lets through
+`\(`, `\[`, a ```` ```math ```` fence, or a `$` that a later `$` on the same line could close and
+that does not follow a space, so `$5 and $10` never loads anything. A block that passes renders
+plain until a lazy chunk arrives with the scanner and KaTeX. The scanner follows T3 Code's rules:
+`$…$` is one line, its opener is not followed by a space, tab or comma, its closer is not preceded
+by a space and not followed by a digit, and `\$` is a dollar; `$$…$$`, `\[…\]` and `\(…\)` may span
+lines; nothing in code is math. It swaps each formula for a private-use placeholder before
+Markdown parses (Markdown would turn `\{` into `{`) and a rehype step puts the formula back. KaTeX
+runs with `trust: false`, so a formula adds no links or attributes. Copying gives back the TeX as
+written. Settings → Appearance → **Math in replies** turns it off on this device; it is on by default
+(T3 Code's is off by default; rein's agents write math often enough that raw TeX reads worse).
+
+### Review round 1 (2026-12-14)
+
+- **The daemon resolves the app; it never trusts the client's server, URI or tool.** App requests
+  carry `thread_id` and `tool_call_id`. The daemon finds the journaled `ToolCall` (the SQLite
+  journal narrows the rows first) and takes `mcp_app.server` and `resource_uri` from it.
+  `McpAppRef.server_id` records the server's identity when the call ran: its registry id, or
+  `remote:<computer>/<name>` for a share. A request for a server that is no longer that one is
+  refused. `ReadAppResource` needs `approve` and reads only `ui://` resources of the app's own
+  server. A tool without a visibility list stays callable by its app, as the spec's default and
+  T3 Code's `mcpAppToolCallableByApp` read it.
+- **The bridge is bound to the document**, after T3 Code's `attachMcpAppDocumentLink`: a private
+  `MessagePort` with a per-document proof, a liveness probe before each delivery, and a stop on any
+  later load (two for the hosted loader page) or on the port's `closed`. The old
+  `pagehide`-only guard is gone.
+- **SDK compatibility.** `toolInfo` is sent only with a complete tool (`name` and an object
+  `inputSchema`), which the first document part now carries. A test checks `ui/initialize` against
+  the `McpUiInitializeResult` schema vendored from `@modelcontextprotocol/ext-apps@2.0.4`.
+- **Discovery and matching.** The hub advertises the extension in its client capabilities. A
+  document must come back under the exact URI asked for and in the `mcp-app` profile; plain
+  `text/html` and the first-content fallback are gone.
+- **Shared apps cross the tunnel in parts** (`rein/readAppDocument`). An older owner without the
+  method falls back to one `resources/read`.
+- **The switch reaches open apps** through the transient `McpAppsChanged` event, from that computer
+  only. A refused request with the apps off is a `conflict` that starts "MCP Apps are off", which
+  the client shows as a quiet line. Removing a server drops its row.
+- **The shells serve app frames with their own header policy** (`kind: "mcp-app"` on
+  `preview_prepare`). It is wide enough for any declared origin, so the meta policy decides. HTML
+  previews keep the narrow preview policy.
+- **The device cache leaves `mcp_app` out** (ADR-094).
+- **Math.** Link destinations, autolinks, HTML tags and reference definitions are never scanned.
+  `\[…\]` holding only digits, commas and spaces is a citation and stays text. With math off a
+  block keeps each formula's source, delimiters included, by loading the scanner but not KaTeX.
+  A top-level ```` ```math ```` fence keeps its fence as the copy source. Copying writes the
+  block breaks explicitly instead of reading `innerText` on a detached node.
+
+### Review round 2 (2026-12-14)
+
+- **An app is bound to an upstream generation, not only a server id.** (Replaced in review round
+  3 by a persisted revision the owner checks; see below.) A local identity is
+  `<registry id>#<generation>`, where the generation is a digest of the id and the stored endpoint
+  (command, arguments, directory or URL, and which secrets it sends; never a secret's value). An
+  edit or an import that replaces the endpoint keeps the registry id but changes the generation,
+  and bumps the share grants. The owner sends its generation with each grant (`generation` on the
+  wire, empty from an older owner). The other computer binds `remote:<computer>/<name>#<generation>`
+  and binds the name again when the generation changes. An older owner's binding gets a fresh
+  generation each time it is bound. A mismatch is the typed `HubError::AppGone`.
+- **Typed refusals under the current name.** `app_server` resolves the server by identity first,
+  then checks the apps switch under the name it has now (`HubError::AppsOff`). Both are `conflict`s
+  the client shows as a quiet line. `McpAppsChanged` carries `server_id`, so an open app follows
+  its server through a rename.
+- **`ReadAppResource` reads only the journaled URI.**
+- **Late answers are dropped.** Each document load has an `AbortController` that turning apps off
+  or closing aborts, and no further part is asked for. A tool lookup that resolves after the frame
+  stopped raises no approval and runs nothing (`AppToolGate.live`).
+
+### Review round 3 (2026-12-14): one persisted revision, checked by the owner
+
+The round-2 generation was a digest computed from the stored endpoint, secret storage keys
+included, published to peers and compared on the caller's side. That design broke three ways. Sync
+writes values under new keys on every write, a rename included, so a rename changed the digest. A
+new value for a variable or header (which can point a stdio server elsewhere) did not change it.
+And a peer could act on its own stale copy of the grants. It is replaced by:
+
+- **`ServerRecord.revision`**: an opaque id (`rev_` + UUID v7) persisted in `mcp_servers.revision`.
+  Rows from before it get one at migration. `registry::next_revision` keeps it only when the
+  server keeps its id and endpoint (command, arguments, directory or URL, and the same variable or
+  header names, wherever their values are stored) and no value changed. Otherwise it is new. The
+  hub compares the values it is given with the stored ones when it writes the record (`write_server`,
+  and sync's `apply_record`). Values are never hashed, stored with the revision or sent. A rename
+  and sync's new storage keys keep the revision. Remove-and-add is another id.
+- **The upstream that serves a request checks it.** Every `UpstreamManager` entry is built with
+  the revision it runs and is never changed in place. An app's document read, resource read, tool
+  lookup (`tools_at`) and tool call (`ToolCallContext.app_revision`) carry the journaled revision.
+  The entry that would serve the request refuses any other revision with the JSON-RPC code
+  `APP_GONE_CODE` (-32051), mapped to the typed `HubError::AppGone`. A request checked against an
+  entry runs on that entry, so a check never passes for one upstream while another serves.
+  An app is journaled with the revision of the entry that ran the call (`call_tool_at`), not the
+  one in the registry afterwards.
+- **For a shared server the owner decides.** The grant carries the owner's `revision` (the wire
+  field replaces round 2's `generation`). The other computer binds
+  `remote:<owner>/<name there>#<revision>` and sends `reinRevision` with every app request:
+  `tools/list`, `tools/call`, `resources/read` and `rein/readAppDocument`. The owner checks it
+  against the upstream it runs and refuses a mismatch with the same code. The other computer's copy
+  of the grants is only a quick early refusal. An owner from before revisions ignores the parameter.
+- **Grant changes are published only after the change is committed and the new upstream runs**
+  (`write_server`, `synced_committed`, `remove_record`). A peer that reads the instant it hears
+  reads the new revision.
+- **A share never takes a local server's name.** `register_shared` refuses a name a local server
+  holds, and `unregister_remote` never stops a local upstream. When a grant is bound again and a
+  server here took its alias since, the share moves to a free alias (`<name>-<owner host>`,
+  numbered after that). A withdrawal removes only that peer's own binding. A local server always
+  wins the name on reload.
+- **Math: reference links need a definition.** `[text][label]`, `[label][]` and `[label]` are
+  protected only when the message defines the label (case and spacing aside). The block splitter
+  keeps a message whole when it has definitions. So `$A[i][j]$` is math, and a defined label
+  stays as written.
+- **The hosted web app has an MCP App loader** (`/app/mcp-app-frame.html`): the same CSP sandbox,
+  with a header policy wide enough for the app's declared one (`https:`/`wss:`). HTML previews keep
+  the narrow loader.
+- **Math.** Link ranges (inline destinations, reference labels, the link's opening bracket,
+  autolinks, bare GFM URLs, tags and definitions) are found before any delimiter is matched, and a
+  formula may not reach into one. Inline TeX is copied exactly as written inside prose. Fences
+  behind list and quote markers are found, so a ```` ```math ```` fence there is display math with
+  the fence as its source, and a code fence there is never scanned. `toolInfo` needs an
+  `inputSchema` of `type: "object"`.
+
+### Not done
+
+- Full-screen apps, `ui/update-model-context`, file downloads and per-app sign-in are not offered;
+  an app asking for them is told so. A link opens in the system browser, never a thread route.
+- Apps from rein's own tool providers are not supported; only upstream servers (local or shared)
+  render apps.
+- A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
+  bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
+
+### Review round 4 (2026-12-14): the switch belongs to the server, not the name
+
+A switch saved by name followed the name. Turn a peer's `charts` off, add a local `charts`, and
+the share is bound again as an alias: its apps rendered again, and the local server took the off
+switch. Now:
+
+- **The switch is saved under a server key** in `mcp_apps_off (server_key)`: `local:<registry id>`
+  for a server configured here, `remote:<owner>/<name there>` for a share. Neither the alias here
+  nor the revision is part of it, so a share's switch survives a rebind under another alias and a
+  new upstream on its owner, and a local server keeps its switch across a rename. Removing a local
+  server deletes its row; a share's row stays (one short row) so a share that comes back is still
+  off.
+- **Replay checks the key from the journaled identity**, never the name the server has now.
+  `SetAppsEnabled` and the server list still take and show a name, which resolves to the key the
+  way a tool call resolves it (a local server wins the name).
+- **Rows from rounds 2 and 3 are dropped.** Those builds never shipped and kept switches by name,
+  which cannot be told apart from an alias, so the migration drops `mcp_apps_disabled` and every
+  switch starts on.
+- **A share never stands in for a local name in discovery.** `visible_records` checks a share's
+  name against every local server, not only the ones enabled for the scope, so a share still bound
+  under a disabled local server's name (until the next grant update moves it) does not bring that
+  name, or the local server's tools behind it, back.
+- The owner's revision check on `tools/call` has its own test: a stale call sent straight
+  through the tunnel is refused with -32051 and never reaches the upstream.
+
+### Consequences
+
+- Startup grows 1.6 KB gzip (898.1 to 899.7 KB against main with #258): the detection check,
+  the slot, the switch and its strings. After review round 1 the app frame's strings (the
+  `mcpApps` namespace) and the copy serializer load with their chunks. KaTeX is a plain
+  TypeScript chunk (`katexRender.ts`) nested in the scanner's chunk, so math turned off never
+  loads it and no React chunk splits off into startup.
+  The math chunk (78.6 KB gzip, plus 8.1 KB of CSS and fonts loaded on demand) and the app frame
+  (5.6 KB gzip) load only when a reply needs them.
+- The protocol gains `ToolCall.mcp_app`, `McpServerView.apps_enabled`, five MCP requests and four
+  responses, all optional for older peers; an older daemon never attaches an app, and the client
+  says to update a computer that refuses the new requests.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).

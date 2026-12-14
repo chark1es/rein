@@ -7,6 +7,7 @@ import type { McpServerInput } from "./McpServerInput";
 import type { McpSharePolicy } from "./McpSharePolicy";
 import type { McpSyncResolution } from "./McpSyncResolution";
 import type { OutsideAgentLevel } from "./OutsideAgentLevel";
+import type { ThreadId } from "./ThreadId";
 
 /**
  * One MCP operation from the UI.
@@ -169,4 +170,69 @@ decision: ApprovalDecision,
 /**
  * Level to grant, when approving.
  */
-level: OutsideAgentLevel | null, };
+level: OutsideAgentLevel | null, } | { "type": "set_apps_enabled", 
+/**
+ * Server name.
+ */
+name: string, 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "read_app_document", 
+/**
+ * Thread whose tool call rendered the app; its MCP scope applies.
+ */
+thread_id: ThreadId, 
+/**
+ * The journaled tool call that carries the app.
+ */
+tool_call_id: string, 
+/**
+ * Byte offset of the part to read; `0` fetches the document.
+ */
+offset: number, 
+/**
+ * The first part's digest; a later part is refused if the document
+ * changed in between.
+ */
+digest?: string, } | { "type": "get_app_tool", 
+/**
+ * Thread whose tool call rendered the app.
+ */
+thread_id: ThreadId, 
+/**
+ * The journaled tool call that carries the app.
+ */
+tool_call_id: string, 
+/**
+ * Unqualified tool name on the app's own server.
+ */
+tool: string, } | { "type": "call_app_tool", 
+/**
+ * Thread whose tool call rendered the app.
+ */
+thread_id: ThreadId, 
+/**
+ * The journaled tool call that carries the app.
+ */
+tool_call_id: string, 
+/**
+ * Unqualified tool name on the app's own server.
+ */
+tool: string, 
+/**
+ * JSON arguments.
+ */
+arguments: unknown, } | { "type": "read_app_resource", 
+/**
+ * Thread whose tool call rendered the app.
+ */
+thread_id: ThreadId, 
+/**
+ * The journaled tool call that carries the app.
+ */
+tool_call_id: string, 
+/**
+ * A `ui://` resource URI on the app's own server.
+ */
+uri: string, };

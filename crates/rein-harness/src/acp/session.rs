@@ -1762,6 +1762,7 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             started_at,
             completed_at,
             stats: call.stats(),
+            mcp_app: None,
         },
     }
 }

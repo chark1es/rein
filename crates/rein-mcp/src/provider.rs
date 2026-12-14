@@ -79,6 +79,10 @@ pub struct ToolCallContext {
     pub cancel: CancellationToken,
     /// Absolute deadline for the call.
     pub deadline: Option<Instant>,
+    /// For a call an MCP App makes: the upstream revision the app was shown
+    /// by (ADR-149). The upstream that would run the call refuses it unless
+    /// it runs that revision; across the peer link the owner checks it.
+    pub app_revision: Option<String>,
 }
 
 impl ToolCallContext {
@@ -91,7 +95,14 @@ impl ToolCallContext {
             progress: None,
             cancel: CancellationToken::new(),
             deadline: Some(Instant::now() + timeout),
+            app_revision: None,
         }
+    }
+
+    /// Binds the call to the upstream revision an MCP App was shown by.
+    pub fn for_app_revision(mut self, revision: impl Into<String>) -> Self {
+        self.app_revision = Some(revision.into());
+        self
     }
 
     /// Attaches the turn and grant the request was admitted under.
@@ -406,6 +417,7 @@ impl ToolProvider for EchoProvider {
                     "version": self.version,
                 })),
                 is_error: false,
+                meta: None,
             }),
             other => Err(ToolError::protocol(
                 crate::jsonrpc::METHOD_NOT_FOUND,

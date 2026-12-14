@@ -63,4 +63,10 @@ updated_at: string,
  * How the server relates to sync between the account's machines
  * (ADR-136); `None` when it does not sync.
  */
-sync?: McpServerSync, };
+sync?: McpServerSync, 
+/**
+ * Whether this server's MCP Apps render in threads on this computer
+ * (ADR-149). Older daemons omit it (clients read a missing value as
+ * on); they have no apps.
+ */
+apps_enabled: boolean, };

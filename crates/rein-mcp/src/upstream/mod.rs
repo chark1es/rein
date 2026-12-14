@@ -478,6 +478,10 @@ struct ManagedState {
 struct Managed {
     name: String,
     config: UpstreamConfig,
+    /// The upstream revision this entry runs (ADR-149): the registry's for a
+    /// local server, the owner's for a shared one. An entry is never changed
+    /// in place, so a request checked against this entry runs on it.
+    revision: Option<String>,
     /// Serialises connects. `state` is never held across one, so status reads
     /// (the server list) stay instant while a server is starting.
     connect_gate: tokio::sync::Mutex<()>,
@@ -521,6 +525,18 @@ impl UpstreamManager {
 
     /// Replaces the full configuration set, stopping servers that disappeared.
     pub async fn replace(&self, configs: BTreeMap<String, UpstreamConfig>) {
+        self.replace_at(
+            configs
+                .into_iter()
+                .map(|(name, config)| (name, (config, None)))
+                .collect(),
+        )
+        .await;
+    }
+
+    /// Replaces the whole configured set, each with the upstream revision it
+    /// runs (ADR-149).
+    pub async fn replace_at(&self, configs: BTreeMap<String, (UpstreamConfig, Option<String>)>) {
         let stale: Vec<Arc<Managed>> = {
             let mut entries = self.entries.write().await;
             let mut stale: Vec<Arc<Managed>> = entries
@@ -529,11 +545,11 @@ impl UpstreamManager {
                 .map(|(_, entry)| Arc::clone(entry))
                 .collect();
             entries.retain(|name, _| configs.contains_key(name));
-            for (name, config) in configs {
+            for (name, (config, revision)) in configs {
                 if let Some(previous) = entries.remove(&name) {
                     stale.push(previous);
                 }
-                entries.insert(name.clone(), Arc::new(Managed::new(name, config)));
+                entries.insert(name.clone(), Arc::new(Managed::new(name, config, revision)));
             }
             stale
         };
@@ -544,10 +560,20 @@ impl UpstreamManager {
 
     /// Adds or replaces one server.
     pub async fn upsert(&self, name: impl Into<String>, config: UpstreamConfig) {
+        self.upsert_at(name, config, None).await;
+    }
+
+    /// Adds or replaces one server that runs upstream `revision` (ADR-149).
+    pub async fn upsert_at(
+        &self,
+        name: impl Into<String>,
+        config: UpstreamConfig,
+        revision: Option<String>,
+    ) {
         let name = name.into();
         let previous = {
             let mut entries = self.entries.write().await;
-            entries.insert(name.clone(), Arc::new(Managed::new(name, config)))
+            entries.insert(name.clone(), Arc::new(Managed::new(name, config, revision)))
         };
         if let Some(previous) = previous {
             previous.stop().await;
@@ -604,6 +630,74 @@ impl UpstreamManager {
 
     async fn get_entry(&self, name: &str) -> Option<Arc<Managed>> {
         self.entries.read().await.get(name).cloned()
+    }
+
+    /// The upstream revision server `name` runs now (ADR-149).
+    pub async fn revision(&self, name: &str) -> Option<String> {
+        self.get_entry(name)
+            .await
+            .and_then(|entry| entry.revision.clone())
+    }
+
+    /// Calls one tool and says which upstream revision ran it (ADR-149).
+    pub async fn call_tool_at(
+        &self,
+        name: &str,
+        tool: &str,
+        arguments: Value,
+        context: &ToolCallContext,
+    ) -> Result<(CallToolResult, Option<String>), UpstreamError> {
+        let entry = self
+            .get_entry(name)
+            .await
+            .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        let result = entry.call_tool(self, tool, arguments, context).await?;
+        Ok((result, entry.revision.clone()))
+    }
+
+    /// Reads one resource for an MCP App shown by upstream `revision`
+    /// (ADR-149): refused unless the server runs it.
+    pub async fn read_resource_at(
+        &self,
+        name: &str,
+        uri: &str,
+        revision: &str,
+    ) -> Result<Vec<ResourceContents>, UpstreamError> {
+        let entry = self
+            .get_entry(name)
+            .await
+            .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        let params = entry.app_params(Some(revision), json!({"uri": uri}))?;
+        let upstream = entry.ensure(self).await?;
+        let result = upstream
+            .request("resources/read", params, self.limits.request_timeout)
+            .await?;
+        parse_resource_contents(&result).map_err(UpstreamError::Protocol)
+    }
+
+    /// The tools of a server for an MCP App shown by upstream `revision`
+    /// (ADR-149): refused unless the server runs it. A shared server's are
+    /// asked of its owner, which checks the revision too.
+    pub async fn tools_at(
+        &self,
+        name: &str,
+        revision: &str,
+    ) -> Result<Vec<ToolDefinition>, UpstreamError> {
+        let entry = self
+            .get_entry(name)
+            .await
+            .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        let params = entry.app_params(Some(revision), json!({}))?;
+        if !entry.config.is_remote() {
+            return entry.tools(self).await;
+        }
+        let upstream = entry.ensure(self).await?;
+        let result = upstream
+            .request("tools/list", params, self.limits.request_timeout)
+            .await?;
+        parse_tools(&result)
+            .map(|(tools, _)| tools)
+            .map_err(UpstreamError::Protocol)
     }
 
     /// Runtime status, or `Stopped` when configured but never started.
@@ -685,6 +779,27 @@ impl UpstreamManager {
             .await
             .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
         entry.read_resource(self, uri).await
+    }
+
+    /// Sends one request of a method the manager has no typed call for
+    /// (rein's own tunnel methods, such as an app document part), for an MCP
+    /// App shown by upstream `revision` when one is given (ADR-149).
+    pub async fn request(
+        &self,
+        name: &str,
+        method: &str,
+        params: Value,
+        revision: Option<&str>,
+    ) -> Result<Value, UpstreamError> {
+        let entry = self
+            .get_entry(name)
+            .await
+            .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        let params = entry.app_params(revision, params)?;
+        let upstream = entry.ensure(self).await?;
+        upstream
+            .request(method, params, self.limits.request_timeout)
+            .await
     }
 
     /// Lists prompts.
@@ -770,10 +885,11 @@ impl UpstreamManager {
 }
 
 impl Managed {
-    fn new(name: String, config: UpstreamConfig) -> Self {
+    fn new(name: String, config: UpstreamConfig, revision: Option<String>) -> Self {
         Self {
             name,
             config,
+            revision,
             connect_gate: tokio::sync::Mutex::new(()),
             state: tokio::sync::Mutex::new(ManagedState {
                 retired: false,
@@ -792,6 +908,32 @@ impl Managed {
                 summary: None,
             }),
         }
+    }
+
+    /// `params` for a request an MCP App shown by upstream `revision` makes
+    /// (ADR-149), or its refusal when this entry runs another revision. A
+    /// shared server's owner checks it again: the revision crosses the peer
+    /// link in [`crate::apps::PEER_REVISION_PARAM`].
+    fn app_params(
+        &self,
+        revision: Option<&str>,
+        mut params: Value,
+    ) -> Result<Value, UpstreamError> {
+        let Some(revision) = revision else {
+            return Ok(params);
+        };
+        if self.revision.as_deref() != Some(revision) {
+            return Err(UpstreamError::Rpc(crate::apps::app_gone_error(&self.name)));
+        }
+        if self.config.is_remote()
+            && let Some(object) = params.as_object_mut()
+        {
+            object.insert(
+                crate::apps::PEER_REVISION_PARAM.to_owned(),
+                Value::String(revision.to_owned()),
+            );
+        }
+        Ok(params)
     }
 
     fn emit(
@@ -998,8 +1140,11 @@ impl Managed {
         arguments: Value,
         context: &ToolCallContext,
     ) -> Result<CallToolResult, UpstreamError> {
+        let params = self.app_params(
+            context.app_revision.as_deref(),
+            json!({"name": tool, "arguments": arguments}),
+        )?;
         let upstream = self.ensure(manager).await?;
-        let params = json!({"name": tool, "arguments": arguments});
         let call = upstream.request("tools/call", params, manager.limits.tool_timeout);
         let result = tokio::select! {
             _ = context.cancel.cancelled() => return Err(UpstreamError::Cancelled),
@@ -1202,7 +1347,13 @@ pub async fn discover(
 pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": crate::LATEST_PROTOCOL_VERSION,
-        "capabilities": {},
+        // rein renders MCP Apps (ADR-149); a server that checks for the
+        // extension before it offers a `ui://` view sees it here.
+        "capabilities": {
+            "extensions": {
+                "io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}
+            }
+        },
         "clientInfo": {
             "name": crate::HUB_SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
@@ -1460,5 +1611,10 @@ mod tests {
         let params = initialize_params();
         assert_eq!(params["clientInfo"]["name"], "rein");
         assert_eq!(params["protocolVersion"], crate::LATEST_PROTOCOL_VERSION);
+        assert_eq!(
+            params["capabilities"]["extensions"][crate::apps::EXTENSION_ID]["mimeTypes"],
+            serde_json::json!([crate::apps::APP_MIME_TYPE]),
+            "rein says it renders MCP Apps"
+        );
     }
 }

@@ -106,6 +106,14 @@ import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
+import {
+  DEMO_APP,
+  DEMO_APP_SERVER,
+  DEMO_APP_TOOL_CALL_ID,
+  DEMO_MATH_REPLY,
+  demoAppResponse,
+  demoAppToolCall,
+} from "./mockMcpApps";
 import { MockMemory } from "./mockMemory";
 import { MockProjectConfig } from "./mockProjectConfig";
 import type { Transport, TransportHandlers } from "./types";
@@ -529,6 +537,46 @@ function buildHistory(thread: ThreadSummary): Event[] {
 
   if (thread.thread_id === "thr_c") {
     events.push({ type: "agent_state_changed", thread_id: thread.thread_id, state: "queued" });
+    return events;
+  }
+
+  // A reply with math and an MCP App under its tool call (ADR-149).
+  if (thread.thread_id === "thr_i") {
+    events[0] = userMessage(
+      thread.thread_id,
+      turnId,
+      `msg_${thread.thread_id}_u0`,
+      "Which harness used the most tokens this week? Chart it.",
+    );
+    events.push(
+      assistantMessage(
+        thread.thread_id,
+        turnId,
+        `msg_${thread.thread_id}_a0`,
+        "I grouped this week’s usage events by harness and charted the totals.",
+      ),
+      {
+        type: "tool_call",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        tool_call: demoAppToolCall(
+          toolCall({
+            tool_call_id: DEMO_APP_TOOL_CALL_ID,
+            name: `mcp__rein__${DEMO_APP_SERVER}__bar_chart`,
+            summary: "Tokens by harness, this week",
+          }),
+        ),
+      },
+      assistantMessage(thread.thread_id, turnId, `msg_${thread.thread_id}_a1`, DEMO_MATH_REPLY),
+      {
+        type: "turn_completed",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        usage: thread.usage,
+        status: "completed",
+      },
+      { type: "agent_state_changed", thread_id: thread.thread_id, state: "done" },
+    );
     return events;
   }
 
@@ -1198,11 +1246,15 @@ function allMockHosts(): HostSummary[] {
 const MOCK_HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
 function mcpServer(
-  view: Omit<McpServerView, "id" | "updated_at"> & { updated_at?: string },
+  view: Omit<McpServerView, "id" | "updated_at" | "apps_enabled"> & {
+    updated_at?: string;
+    apps_enabled?: boolean;
+  },
 ): McpServerView {
   return {
     id: `srv_${view.name.replace(/[^a-z0-9]+/gi, "_")}`,
     updated_at: iso(-2 * DAY),
+    apps_enabled: true,
     ...view,
   };
 }
@@ -1334,6 +1386,25 @@ function buildMcpServers(): McpServerView[] {
       runs_on: null,
       shared_to: [],
       imported_from: "claude_code",
+    }),
+    // A server whose tool renders an MCP App (ADR-149).
+    mcpServer({
+      name: DEMO_APP_SERVER,
+      transport: {
+        type: "stdio",
+        command: "mcp-charts",
+        args: [],
+        cwd: null,
+        env_keys: [],
+      },
+      tags: ["apps"],
+      enabled: { by_harness: [], by_machine: [] },
+      status: "ready",
+      tool_count: 2,
+      last_error: null,
+      runs_on: null,
+      shared_to: [],
+      imported_from: "user",
     }),
   ];
 }
@@ -5177,6 +5248,54 @@ class MockDaemon {
   }
 
   private handleMcp(id: number, request: McpRequest): void {
+    const appRequest =
+      request.type === "read_app_document" ||
+      request.type === "get_app_tool" ||
+      request.type === "call_app_tool" ||
+      request.type === "read_app_resource";
+    const charts = this.mcpServers.find((entry) => entry.name === DEMO_APP_SERVER);
+    if (appRequest && !charts) {
+      // As a daemon answers once the app's server was removed (ADR-149).
+      this.err(
+        id,
+        "conflict",
+        `"${DEMO_APP_SERVER}" is not the server that showed this app any more`,
+        "Run the tool again to show its app",
+      );
+      return;
+    }
+    if (appRequest && charts?.apps_enabled === false) {
+      // As a daemon answers for a server whose apps are off (ADR-149).
+      this.err(id, "conflict", `MCP Apps are off for "${DEMO_APP_SERVER}" on this computer`, null);
+      return;
+    }
+    try {
+      const app = demoAppResponse(request);
+      if (app) {
+        this.ok(id, app);
+        return;
+      }
+    } catch (error) {
+      this.err(id, "invalid_request", error instanceof Error ? error.message : String(error), null);
+      return;
+    }
+    if (request.type === "set_apps_enabled") {
+      const server = this.mcpServers.find((entry) => entry.name === request.name);
+      if (!server) {
+        this.err(id, "not_found", `no MCP server named "${request.name}" is configured`, null);
+        return;
+      }
+      server.apps_enabled = request.enabled;
+      this.ok(id, { type: "mcp_server", server });
+      this.sendTransient({
+        type: "mcp_apps_changed",
+        server: server.name,
+        // The identity the demo's app was journaled with (ADR-149).
+        server_id: (server.name === DEMO_APP_SERVER ? DEMO_APP.server_id : null) ?? server.id,
+        enabled: request.enabled,
+      });
+      return;
+    }
     switch (request.type) {
       case "list_servers": {
         this.ok(id, { type: "mcp_servers", servers: this.sortedMcp() });
@@ -5214,6 +5333,7 @@ class MockDaemon {
           shared_to: existing?.shared_to ?? [],
           imported_from: existing?.imported_from ?? "user",
           updated_at: iso(),
+          apps_enabled: existing?.apps_enabled ?? true,
         };
         this.mcpServers = [
           ...this.mcpServers.filter((server) => server.name !== input.name),
@@ -5310,6 +5430,7 @@ class MockDaemon {
             shared_to: [],
             imported_from: request.harness,
             updated_at: iso(),
+            apps_enabled: true,
           };
           this.mcpServers.push(server);
           added.push(server);
