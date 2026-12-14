@@ -3799,7 +3799,7 @@ impl ThreadRecord {
             steer: rein_harness::capabilities(self.meta.harness).steer,
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
-            suggested_prompt: self.suggested_prompt.clone(),
+            suggested_prompt: self.suggested_prompt.clone().map(Box::new),
             previous_harnesses: self.meta.previous_harnesses.clone(),
             side_chat_of: self.meta.side_chat_of.clone(),
             pull_request: self.pull_request.clone(),

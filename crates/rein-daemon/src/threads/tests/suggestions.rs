@@ -85,7 +85,7 @@ impl Setup {
             if let Event::ThreadUpserted(summary) = wire.event
                 && summary.thread_id == self.created.thread_id
             {
-                last = Some(summary.suggested_prompt);
+                last = Some(summary.suggested_prompt.map(|suggestion| *suggestion));
             }
         }
         last.flatten()

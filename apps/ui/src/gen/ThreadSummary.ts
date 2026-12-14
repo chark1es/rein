@@ -355,6 +355,9 @@ continue_after_restart?: boolean,
  * send, a queued message, a turn the harness starts itself), on a rewind
  * and on a harness switch. Daemon memory: a restart drops it. An older
  * daemon never sends it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
  */
 suggested_prompt?: SuggestedPrompt, 
 /**

@@ -1025,9 +1025,12 @@ pub struct ThreadSummary {
     /// send, a queued message, a turn the harness starts itself), on a rewind
     /// and on a harness switch. Daemon memory: a restart drops it. An older
     /// daemon never sends it.
+    ///
+    /// Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+    /// event) stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub suggested_prompt: Option<SuggestedPrompt>,
+    #[ts(optional, as = "Option<SuggestedPrompt>")]
+    pub suggested_prompt: Option<Box<SuggestedPrompt>>,
 }
 
 /// A predicted next message the empty composer offers (ADR-143).
