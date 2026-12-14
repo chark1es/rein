@@ -158,9 +158,10 @@ pub use memory::{
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use project_config::{
     MAX_PROJECT_ACTIONS, PROJECT_CONFIG_FILE, ProjectAction, ProjectActionEvent, ProjectActionIcon,
-    ProjectActionRun, ProjectActionSkip, ProjectActionTrigger, ProjectConfig, ProjectConfigDefaults,
-    ProjectConfigOverrides, ProjectConfigTrust, ProjectConfigView, ProjectConfigWarning,
-    ProjectConfigWarningKind, ProjectSettingSource, ResolvedProjectSettings, WorktreeSubmodules,
+    ProjectActionRun, ProjectActionSkip, ProjectActionTrigger, ProjectConfig,
+    ProjectConfigDefaults, ProjectConfigOverrides, ProjectConfigTrust, ProjectConfigView,
+    ProjectConfigWarning, ProjectConfigWarningKind, ProjectSettingSource, ResolvedProjectSettings,
+    WorktreeSubmodules,
 };
 pub use projects::{
     CloneStage, CloneState, DirectoryEntry, DirectoryListing, Project, ProjectClone,

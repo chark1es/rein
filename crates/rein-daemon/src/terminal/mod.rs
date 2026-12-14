@@ -413,7 +413,9 @@ impl TerminalManager {
         &self,
         terminal_id: &TerminalId,
     ) -> Option<tokio::sync::watch::Receiver<Option<rein_protocol::TerminalExit>>> {
-        self.session(terminal_id).ok().map(|session| session.exit_watch())
+        self.session(terminal_id)
+            .ok()
+            .map(|session| session.exit_watch())
     }
 
     /// Keeps `terminal_id` after it exits as long as a running terminal, so

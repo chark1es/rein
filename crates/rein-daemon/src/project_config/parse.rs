@@ -121,10 +121,9 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
                 if let Some(command) = worktree.get("setup") {
                     match command.as_str().and_then(valid_command) {
                         Some(command) => setup = Some(command),
-                        None => warnings.push(
-                            ProjectConfigWarningKind::InvalidValue,
-                            "worktree.setup",
-                        ),
+                        None => {
+                            warnings.push(ProjectConfigWarningKind::InvalidValue, "worktree.setup")
+                        }
                     }
                 }
             }
@@ -395,7 +394,10 @@ mod tests {
                 (ProjectConfigWarningKind::InvalidAction, "scripts[1]"),
                 (ProjectConfigWarningKind::InvalidAction, "scripts[2]"),
                 (ProjectConfigWarningKind::InvalidValue, "scripts[3].icon"),
-                (ProjectConfigWarningKind::InvalidValue, "scripts[3].runOnSettle"),
+                (
+                    ProjectConfigWarningKind::InvalidValue,
+                    "scripts[3].runOnSettle"
+                ),
                 (ProjectConfigWarningKind::DuplicateAction, "scripts[4]"),
             ]
         );

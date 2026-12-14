@@ -470,7 +470,8 @@ impl DaemonBuilder {
             Arc::clone(&terminals),
         ));
         project_actions.set_manager(&manager);
-        manager.set_settle_hook(Arc::clone(&project_actions) as Arc<dyn crate::threads::SettleHook>);
+        manager
+            .set_settle_hook(Arc::clone(&project_actions) as Arc<dyn crate::threads::SettleHook>);
         manager.set_worktree_hook(
             Arc::clone(&project_actions) as Arc<dyn crate::threads::WorktreeHook>
         );

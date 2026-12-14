@@ -289,11 +289,7 @@ impl ProjectConfigStore {
     pub fn view(&self, host: &HostId, folder: &FolderConfig) -> ProjectConfigView {
         let entry = self.entry(&folder.project);
         let (config, error, warnings) = match &folder.parsed {
-            Some(Ok(parsed)) => (
-                Some(parsed.config.clone()),
-                None,
-                parsed.warnings.clone(),
-            ),
+            Some(Ok(parsed)) => (Some(parsed.config.clone()), None, parsed.warnings.clone()),
             Some(Err(error)) => (None, Some(error.clone()), Vec::new()),
             None => (None, None, Vec::new()),
         };
@@ -425,8 +421,12 @@ fn icon_data_url(folder: &Path, relative: &str) -> Option<String> {
             text.contains("<svg").then_some("image/svg+xml")?
         }
         _ => match infer::get(&bytes)?.mime_type() {
-            mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            | "image/x-icon" | "image/vnd.microsoft.icon") => mime,
+            mime @ ("image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon") => mime,
             _ => return None,
         },
     };

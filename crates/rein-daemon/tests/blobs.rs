@@ -267,6 +267,7 @@ impl Client {
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::ProjectActionEvent { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }

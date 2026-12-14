@@ -6681,9 +6681,8 @@ impl ThreadManager {
         // checkout, so shutdown can wait for that outcome instead of taking it.
         // Only a thread a person started runs `rein.json`'s worktree setup
         // (ADR-147); a subagent's or an outside agent's never does.
-        let person_started = request.parent_thread_id.is_none()
-            && request.subagent_id.is_none()
-            && grant.is_none();
+        let person_started =
+            request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree

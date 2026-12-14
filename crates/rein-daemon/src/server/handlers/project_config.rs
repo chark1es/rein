@@ -76,16 +76,15 @@ pub(super) async fn handle(
             let folder = folder(conn, path).await?;
             let store = std::sync::Arc::clone(actions.store());
             let target = folder.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                store.set_trust(&target, hash.as_deref())
-            })
-            .await
-            .map_err(|error| {
-                ProtoError::plain(
-                    ProtoErrorCode::Internal,
-                    format!("could not save the approval: {error}"),
-                )
-            })?;
+            let result =
+                tokio::task::spawn_blocking(move || store.set_trust(&target, hash.as_deref()))
+                    .await
+                    .map_err(|error| {
+                        ProtoError::plain(
+                            ProtoErrorCode::Internal,
+                            format!("could not save the approval: {error}"),
+                        )
+                    })?;
             match result {
                 Ok(()) => {}
                 Err(RunRefusal::Changed) => {
@@ -120,9 +119,7 @@ pub(super) async fn handle(
             let target = folder.clone();
             tokio::task::spawn_blocking(move || store.set_overrides(&target, overrides))
                 .await
-                .map_err(|error| {
-                    ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
-                })?
+                .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?
                 .map_err(saved)?;
             Ok(ResponseBody::ProjectConfig {
                 view: actions.view(folder).await?,
@@ -143,9 +140,7 @@ pub(super) async fn handle(
             let store = std::sync::Arc::clone(actions.store());
             let defaults = tokio::task::spawn_blocking(move || store.set_defaults(defaults))
                 .await
-                .map_err(|error| {
-                    ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
-                })?
+                .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))?
                 .map_err(saved)?;
             Ok(ResponseBody::ProjectConfigDefaults { defaults })
         }

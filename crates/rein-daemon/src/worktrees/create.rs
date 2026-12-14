@@ -94,10 +94,7 @@ pub struct ProjectWorktreeOptions {
 
 impl ProjectWorktreeOptions {
     /// The options `folder`'s project resolves to on this computer.
-    pub fn resolve(
-        store: &crate::project_config::ProjectConfigStore,
-        folder: &Path,
-    ) -> Self {
+    pub fn resolve(store: &crate::project_config::ProjectConfigStore, folder: &Path) -> Self {
         let resolved = store.resolve(&crate::project_config::read_folder(folder));
         Self {
             base_branch: resolved.base_branch,
@@ -1525,6 +1522,7 @@ fn local_base(repo: &Path, branch: &str) -> Result<OriginBase, String> {
 
 /// The create itself. `origin` is the fetched commit a new branch starts
 /// from; `None` starts it from the main checkout's `HEAD`.
+#[allow(clippy::too_many_arguments)]
 fn create_at(
     workspace: &Path,
     request: &WorktreeRequest,
@@ -1825,11 +1823,8 @@ fn create_at(
     // against empty folders that look like real ones.
     if submodules != rein_protocol::WorktreeSubmodules::None
         && dest.join(".gitmodules").is_file()
-        && let Err(error) = git::run_with_timeout(
-            &dest,
-            submodule_args(&dest, submodules),
-            CREATE_TIMEOUT,
-        )
+        && let Err(error) =
+            git::run_with_timeout(&dest, submodule_args(&dest, submodules), CREATE_TIMEOUT)
     {
         let created = CreatedWorktree {
             registration,
@@ -3093,6 +3088,66 @@ mod tests {
         assert!(
             created.path.join("sub").join("inner.txt").is_file(),
             "the submodule is checked out in the worktree"
+        );
+    }
+
+    #[test]
+    fn a_project_can_skip_submodules_or_stop_at_the_top_level() {
+        assert_eq!(
+            submodule_args(
+                Path::new("/nowhere"),
+                rein_protocol::WorktreeSubmodules::TopLevel
+            ),
+            ["submodule", "update", "--init"]
+        );
+        assert_eq!(
+            submodule_args(
+                Path::new("/nowhere"),
+                rein_protocol::WorktreeSubmodules::Recursive
+            ),
+            ["submodule", "update", "--init", "--recursive"]
+        );
+
+        let sub = tempfile::tempdir().expect("submodule");
+        run(sub.path(), &["init", "-q", "-b", "main"]);
+        run(sub.path(), &["config", "user.email", "wt@example.invalid"]);
+        run(sub.path(), &["config", "user.name", "worktree test"]);
+        std::fs::write(sub.path().join("inner.txt"), "inside\n").expect("inner");
+        run(sub.path(), &["add", "inner.txt"]);
+        run(sub.path(), &["commit", "-q", "-m", "sub init"]);
+        let repo = repo();
+        run(repo.path(), &["config", "protocol.file.allow", "always"]);
+        run(
+            repo.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ],
+        );
+        run(repo.path(), &["commit", "-q", "-m", "add submodule"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking_with(
+            repo.path(),
+            &WorktreeRequest::Generated(true),
+            "without submodules",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &ProjectWorktreeOptions {
+                submodules: rein_protocol::WorktreeSubmodules::None,
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect("create");
+        assert!(
+            !created.path.join("sub").join("inner.txt").exists(),
+            "no submodule is checked out"
         );
     }
 
@@ -6136,6 +6191,91 @@ mod tests {
             .is_err(),
             "the thread's branch does not track the remote default branch"
         );
+    }
+
+    #[test]
+    fn a_project_base_branch_is_fetched_from_origin_instead_of_the_default() {
+        let fixture = Upstream::new();
+        run(&fixture.upstream, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(fixture.upstream.join("README.md"), "develop\n").expect("readme");
+        run(&fixture.upstream, &["commit", "-q", "-am", "develop"]);
+        run(&fixture.upstream, &["checkout", "-q", "trunk"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "On develop",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Origin,
+            &ProjectWorktreeOptions {
+                base_branch: Some("develop".into()),
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect("create");
+        assert_eq!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.upstream, "develop"),
+            "the branch starts at the remote's develop, not trunk"
+        );
+    }
+
+    #[test]
+    fn a_project_base_branch_without_origin_starts_from_the_local_branch() {
+        let fixture = Upstream::new();
+        run(&fixture.project, &["branch", "release", "HEAD"]);
+        run(
+            &fixture.project,
+            &["config", "user.email", "wt@example.invalid"],
+        );
+        run(&fixture.project, &["config", "user.name", "worktree test"]);
+        std::fs::write(fixture.project.join("README.md"), "local\n").expect("readme");
+        run(
+            &fixture.project,
+            &["commit", "-q", "-am", "ahead of release"],
+        );
+        let data = tempfile::tempdir().expect("data");
+        let options = ProjectWorktreeOptions {
+            base_branch: Some("release".into()),
+            ..ProjectWorktreeOptions::default()
+        };
+        let created = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "From release",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &options,
+        )
+        .expect("create");
+        assert_eq!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.project, "release")
+        );
+        assert_ne!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.project, "HEAD")
+        );
+
+        let missing = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "From nowhere",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &ProjectWorktreeOptions {
+                base_branch: Some("gone".into()),
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect_err("the base branch must exist");
+        assert!(String::from(missing).contains("gone"));
     }
 
     #[test]
