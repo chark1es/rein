@@ -1,7 +1,8 @@
 {
   "loading": "Looking for devices…",
   "picker": {
-    "label": "Choose a device"
+    "label": "Choose a device",
+    "lost": "{{name}} is no longer on this computer. Choose a device to watch."
   },
   "kind": {
     "emulator": "Emulator",
@@ -42,7 +43,8 @@
     "label": "{{name}} screen. {{hint}}",
     "hint": "Click to tap, drag to swipe, and type while the screen has focus.",
     "hintPhone": "Tap or drag on the screen to use the device.",
-    "viewOnly": "View only. Use the Simulator app on that Mac to tap and type."
+    "viewOnly": "View only. Use the Simulator app on that Mac to tap and type.",
+    "viewOnlyAndroid": "View only. This device doesn't take input from rein."
   },
   "tools": {
     "label": "Tools on this computer",
@@ -89,7 +91,7 @@
   "booting": "{{name}} is starting. This can take a minute.",
   "unauthorized": "Allow USB debugging on the phone, then it shows here.",
   "offline": "adb can see this device but can't talk to it. Reconnect it, then check again.",
-  "noControl": "This device can watch but not drive",
+  "noControl": "Watching and driving devices needs terminal access. Pair this device again with terminal access to use them.",
   "problems_one": "{{count, number}} problem while looking for devices",
   "problems_other": "{{count, number}} problems while looking for devices"
 }

@@ -1,7 +1,8 @@
 {
   "loading": "Buscando dispositivos…",
   "picker": {
-    "label": "Elegir un dispositivo"
+    "label": "Elegir un dispositivo",
+    "lost": "{{name}} ya no está en este ordenador. Elige un dispositivo para ver."
   },
   "kind": {
     "emulator": "Emulador",
@@ -42,7 +43,8 @@
     "label": "Pantalla de {{name}}. {{hint}}",
     "hint": "Haz clic para tocar, arrastra para deslizar y escribe con la pantalla enfocada.",
     "hintPhone": "Toca o arrastra en la pantalla para usar el dispositivo.",
-    "viewOnly": "Solo ver. Usa la app Simulator en ese Mac para tocar y escribir."
+    "viewOnly": "Solo ver. Usa la app Simulator en ese Mac para tocar y escribir.",
+    "viewOnlyAndroid": "Solo ver. Este dispositivo no acepta entradas de rein."
   },
   "tools": {
     "label": "Herramientas en este ordenador",
@@ -89,7 +91,7 @@
   "booting": "{{name}} se está iniciando. Puede tardar un minuto.",
   "unauthorized": "Permite la depuración USB en el teléfono y aparecerá aquí.",
   "offline": "adb ve este dispositivo pero no puede comunicarse con él. Vuelve a conectarlo y comprueba de nuevo.",
-  "noControl": "Este dispositivo puede ver, pero no controlar",
+  "noControl": "Ver y controlar dispositivos necesita acceso al terminal. Vuelve a emparejar este dispositivo con acceso al terminal para usarlos.",
   "problems_one": "{{count, number}} problema al buscar dispositivos",
   "problems_many": "{{count, number}} problemas al buscar dispositivos",
   "problems_other": "{{count, number}} problemas al buscar dispositivos"

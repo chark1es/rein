@@ -161,10 +161,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.q-dev-meta-s {
-  flex: none;
-  color: var(--fg-3);
-}
 .q-dev-err {
   flex: none;
   margin: 0;

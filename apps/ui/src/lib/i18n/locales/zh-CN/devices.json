@@ -1,7 +1,8 @@
 {
   "loading": "正在查找设备…",
   "picker": {
-    "label": "选择设备"
+    "label": "选择设备",
+    "lost": "{{name}} 已不在这台电脑上。请选择要查看的设备。"
   },
   "kind": {
     "emulator": "模拟器",
@@ -42,7 +43,8 @@
     "label": "{{name}} 的屏幕。{{hint}}",
     "hint": "点击即轻触，拖动即滑动；屏幕获得焦点时可直接输入。",
     "hintPhone": "在屏幕上轻触或拖动即可操作设备。",
-    "viewOnly": "仅可查看。请在那台 Mac 上用 Simulator 应用轻触和输入。"
+    "viewOnly": "仅可查看。请在那台 Mac 上用 Simulator 应用轻触和输入。",
+    "viewOnlyAndroid": "仅可查看。此设备不接受来自 rein 的输入。"
   },
   "tools": {
     "label": "这台电脑上的工具",
@@ -89,6 +91,6 @@
   "booting": "{{name}} 正在启动，可能需要一分钟。",
   "unauthorized": "请在手机上允许 USB 调试，之后它会显示在这里。",
   "offline": "adb 能看到这台设备，但无法与它通信。重新连接后再检查。",
-  "noControl": "此设备只能观看，不能操作",
+  "noControl": "查看和操作设备需要终端访问权限。请以终端访问权限重新配对此设备后使用。",
   "problems_other": "查找设备时出现 {{count, number}} 个问题"
 }

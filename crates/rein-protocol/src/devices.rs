@@ -88,6 +88,12 @@ pub struct DeviceSummary {
     /// are view-only.
     #[serde(default)]
     pub accepts_input: bool,
+    /// The Android Virtual Device behind an emulator, running or not, so a
+    /// view can follow `avd:<name>` to the emulator serial it starts as.
+    /// Absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub avd: Option<String>,
 }
 
 /// A command-line tool the device hub uses.

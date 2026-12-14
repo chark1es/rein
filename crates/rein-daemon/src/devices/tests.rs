@@ -257,6 +257,9 @@ async fn lists_phones_running_emulators_and_avds_that_can_start() {
     assert_eq!(running.kind, DeviceKind::Emulator);
     assert_eq!(running.state, DeviceState::Running);
     assert_eq!(running.os_version.as_deref(), Some("15"));
+    assert_eq!(running.avd.as_deref(), Some("Pixel_8_API_35"));
+    assert_eq!(listing.devices[2].avd.as_deref(), Some("Tablet_34"));
+    assert_eq!(listing.devices[1].avd, None);
     assert!(running.accepts_input);
     assert_eq!(listing.devices[2].state, DeviceState::Off);
     assert_eq!(listing.devices[1].state, DeviceState::Unauthorized);

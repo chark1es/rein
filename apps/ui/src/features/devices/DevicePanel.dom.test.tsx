@@ -4,12 +4,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
-import type { DeviceStreamEnd, DevicesView, ThreadSummary } from "@/gen";
+import type { DeviceStreamEnd, DeviceSummary, DevicesView, ThreadSummary } from "@/gen";
 import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
 import { DevicePanel, nothingInstalled, pickDevice } from "./DevicePanel";
-import { resetDevicesStore } from "./devicesStore";
+import { refreshDevices, resetDevicesStore } from "./devicesStore";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -54,6 +54,8 @@ const fake = vi.hoisted(() => {
   const state = {
     devices: true as boolean | null,
     view: null as DevicesView | null,
+    /** How long a listing takes, in ms. */
+    listDelay: 0,
     requests: [] as Body[],
     sent: [] as Uint8Array[],
     binary: new Set<(data: ArrayBuffer) => void>(),
@@ -66,6 +68,7 @@ const fake = vi.hoisted(() => {
     onDevicesChanged: () => () => undefined,
     noteDevicesEnabled: () => undefined,
     onSessionEnd: () => () => undefined,
+    onReady: () => () => undefined,
     onBinary(listener: (data: ArrayBuffer) => void) {
       state.binary.add(listener);
       return () => state.binary.delete(listener);
@@ -80,8 +83,13 @@ const fake = vi.hoisted(() => {
     request(body: Body) {
       state.requests.push(body);
       switch (body.request.type) {
-        case "list":
-          return Promise.resolve({ type: "devices", view: state.view });
+        case "list": {
+          const view = state.view;
+          if (state.listDelay === 0) return Promise.resolve({ type: "devices", view });
+          return new Promise((resolve) =>
+            setTimeout(() => resolve({ type: "devices", view }), state.listDelay),
+          );
+        }
         case "watch":
           return Promise.resolve({ type: "device_watch", stream_id: 7 });
         default:
@@ -119,6 +127,7 @@ async function render() {
 beforeEach(() => {
   fake.devices = true;
   fake.view = RUNNING;
+  fake.listDelay = 0;
   fake.requests = [];
   fake.sent = [];
   resetDevicesStore(client);
@@ -147,10 +156,21 @@ function still(seq: number) {
 }
 
 describe("pickDevice", () => {
-  it("keeps the picked device, else shows the first running one", () => {
-    expect(pickDevice(RUNNING.devices, "avd:Tablet")?.id).toBe("avd:Tablet");
-    expect(pickDevice(RUNNING.devices, "gone")?.id).toBe("emulator-5554");
-    expect(pickDevice([], null)).toBeNull();
+  it("keeps the picked device, shows the first running one before a pick, and never swaps a lost pick", () => {
+    const tablet = { id: "avd:Tablet", avd: "Tablet", name: "Tablet" };
+    expect(pickDevice(RUNNING.devices, tablet).device?.id).toBe("avd:Tablet");
+    expect(pickDevice(RUNNING.devices, null).device?.id).toBe("emulator-5554");
+    expect(pickDevice(RUNNING.devices, { id: "gone", avd: null, name: "Gone" })).toEqual({
+      device: null,
+      lost: true,
+    });
+    expect(pickDevice([], null)).toEqual({ device: null, lost: false });
+  });
+
+  it("follows an AVD to the emulator it starts as", () => {
+    const booted = [{ ...(RUNNING.devices[0] as DeviceSummary), id: "emulator-5556", avd: "Tablet" }];
+    const tablet = { id: "avd:Tablet", avd: "Tablet", name: "Tablet" };
+    expect(pickDevice(booted, tablet).device?.id).toBe("emulator-5556");
   });
 
   it("calls a computer with neither adb nor simctl empty-handed", () => {
@@ -271,13 +291,170 @@ describe("DevicePanel", () => {
     expect(fake.requests.some((r) => r.request.type === "start")).toBe(true);
   });
 
-  it("leaves a phone that can only watch without controls that drive", async () => {
+  it("shows a device paired without terminal access no screen and no controls that drive", async () => {
     fake.view = { ...RUNNING, control: false };
     await render();
     const home = container.querySelector('button[aria-label="Home"]') as HTMLButtonElement;
     expect(home.getAttribute("aria-disabled")).toBe("true");
     act(() => home.click());
     expect(fake.requests.some((r) => r.request.type === "input")).toBe(false);
-    expect(container.textContent).toContain("This device can watch but not drive");
+    // Watching a screen needs terminal access too: nothing is asked for.
+    expect(fake.requests.some((r) => r.request.type === "watch")).toBe(false);
+    expect(container.querySelector(".q-dev-screen")).toBeNull();
+    expect(container.textContent).toContain("Watching and driving devices needs terminal access");
+    // The Android emulator is not described in the Mac Simulator's words.
+    expect(container.textContent).not.toContain("Simulator app");
+  });
+
+  it("says an iOS Simulator is view-only in its own words, and an Android one in Android's", async () => {
+    const simulator: DeviceSummary = {
+      id: "A1B2C3D4-0000-4000-8000-000000000001",
+      name: "iPhone 16",
+      platform: "ios",
+      kind: "simulator",
+      state: "running",
+      os_version: "iOS 18.2",
+      accepts_input: false,
+    };
+    fake.view = { ...RUNNING, devices: [simulator] };
+    await render();
+    still(1);
+    expect(container.textContent).toContain("Use the Simulator app on that Mac");
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    resetDevicesStore(client);
+    const viewOnlyAndroid = { ...(RUNNING.devices[0] as DeviceSummary), accepts_input: false };
+    fake.view = { ...RUNNING, devices: [viewOnlyAndroid] };
+    await render();
+    still(1);
+    expect(container.textContent).toContain("This device doesn't take input from rein");
+    expect(container.textContent).not.toContain("Simulator app");
+  });
+
+  it("offers Rotate for an emulator and not for a phone", async () => {
+    const phone: DeviceSummary = {
+      id: "R58M123ABC",
+      name: "Galaxy S23",
+      platform: "android",
+      kind: "physical",
+      state: "running",
+      os_version: "14",
+      accepts_input: true,
+    };
+    fake.view = { ...RUNNING, devices: [phone] };
+    await render();
+    expect(container.querySelector('button[aria-label="Home"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Rotate"]')).toBeNull();
+  });
+
+  it("shows a listing that takes longer than the poll", async () => {
+    vi.useFakeTimers();
+    try {
+      fake.listDelay = 5000;
+      await act(async () => {
+        root.render(<DevicePanel thread={thread} />);
+      });
+      for (let elapsed = 0; elapsed < 5000; elapsed += 500) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(500);
+        });
+      }
+      expect(container.textContent).toContain("Pixel 8 API 35");
+      // One listing at a time: the poll waited for the slow one.
+      expect(fake.requests.filter((r) => r.request.type === "list")).toHaveLength(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000);
+      });
+      expect(fake.requests.filter((r) => r.request.type === "list")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an AVD picked through its start beside a running phone, and asks when a device goes", async () => {
+    const phone: DeviceSummary = {
+      id: "R58M123ABC",
+      name: "Galaxy S23",
+      platform: "android",
+      kind: "physical",
+      state: "running",
+      os_version: "14",
+      accepts_input: true,
+    };
+    const pixelOff: DeviceSummary = {
+      id: "avd:Pixel_8",
+      name: "Pixel 8",
+      platform: "android",
+      kind: "emulator",
+      state: "off",
+      os_version: null,
+      accepts_input: false,
+      avd: "Pixel_8",
+    };
+    fake.view = { ...RUNNING, devices: [phone, pixelOff] };
+    await render();
+    // The phone is running, so it is shown first; the person picks the AVD.
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Galaxy S23");
+    const trigger = container.querySelector(".q-dev-pick") as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+    await flush();
+    const option = [...document.querySelectorAll('[role="menuitemradio"]')].find((item) =>
+      item.textContent?.includes("Pixel 8"),
+    ) as HTMLElement;
+    await act(async () => {
+      option.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("Pixel 8 is off.");
+    const picked = fake.requests.length;
+
+    // It starts: the AVD becomes an emulator serial, still beside the phone.
+    fake.view = {
+      ...RUNNING,
+      devices: [
+        phone,
+        { ...pixelOff, id: "emulator-5556", state: "running", accepts_input: true },
+      ],
+    };
+    await act(async () => {
+      await refreshDevices(client);
+    });
+    await flush();
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Pixel 8");
+    const watches = fake.requests.slice(picked).filter((r) => r.request.type === "watch");
+    expect(watches.map((r) => r.request.device_id)).toEqual(["emulator-5556"]);
+
+    // It goes away: the view asks rather than showing the person's phone.
+    fake.view = { ...RUNNING, devices: [phone] };
+    const before = fake.requests.filter((r) => r.request.type === "watch").length;
+    await act(async () => {
+      await refreshDevices(client);
+    });
+    await flush();
+    expect(container.textContent).toContain("Pixel 8 is no longer on this computer");
+    expect(fake.requests.filter((r) => r.request.type === "watch")).toHaveLength(before);
+  });
+
+  it("stops watching while the page is hidden and watches again when it shows", async () => {
+    await render();
+    still(1);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(fake.requests.at(-1)?.request).toEqual({ type: "unwatch", stream_id: 7 });
+      visibility.mockReturnValue("visible");
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+      expect(fake.requests.at(-1)?.request).toEqual({ type: "watch", device_id: "emulator-5554" });
+    } finally {
+      visibility.mockRestore();
+    }
   });
 });

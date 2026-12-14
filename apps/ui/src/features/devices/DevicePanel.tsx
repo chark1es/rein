@@ -3,7 +3,13 @@
  * phone of the thread's computer, live, with a picker, Start and Stop, and
  * Home, Back, Recents and Rotate. Click to tap, drag to swipe, and type
  * while the screen has focus. iOS Simulators are view-only. On a phone the
- * same tab is in the panel sheet: view and tap.
+ * same tab is in the panel sheet: view and tap. Watching needs the same
+ * access as driving (a screen can show a person's own phone).
+ *
+ * The device shown is the one picked, or else the first running one, and
+ * then it stays: a later listing never moves the view to another device. An
+ * AVD keeps its place when it starts as an emulator serial (and back). A
+ * device that goes away leaves the picker asking for a new choice.
  */
 
 import "./devices.css";
@@ -79,14 +85,38 @@ function wordsOf(error: ProtoError): string {
   return words.hint ? `${words.message} ${words.hint}` : words.message;
 }
 
-/** The device to show: the one picked if it is still listed, else the first running one. */
-export function pickDevice(devices: DeviceSummary[], picked: string | null): DeviceSummary | null {
-  return (
-    devices.find((device) => device.id === picked) ??
-    devices.find((device) => device.state === "running") ??
-    devices[0] ??
-    null
-  );
+/** The device the view follows: its id, its AVD (an emulator's lasts across a start or stop) and its name. */
+export type Picked = { id: string; avd: string | null; name: string };
+
+/** The Android Virtual Device behind `device`, if it is one. */
+export function avdOf(device: DeviceSummary): string | null {
+  return device.avd ?? (device.id.startsWith("avd:") ? device.id.slice(4) : null);
+}
+
+export function pickedOf(device: DeviceSummary): Picked {
+  return { id: device.id, avd: avdOf(device), name: device.name };
+}
+
+/**
+ * The device to show. With nothing picked yet, the first running one (or the
+ * first listed). With a pick, that device, also under its other id when its
+ * AVD started or stopped; if it is gone, nothing, and `lost`, so the view
+ * asks instead of switching to some other device, such as a person's phone.
+ */
+export function pickDevice(
+  devices: DeviceSummary[],
+  picked: Picked | null,
+): { device: DeviceSummary | null; lost: boolean } {
+  if (!picked) {
+    return {
+      device: devices.find((device) => device.state === "running") ?? devices[0] ?? null,
+      lost: false,
+    };
+  }
+  const same =
+    devices.find((device) => device.id === picked.id) ??
+    (picked.avd ? devices.find((device) => avdOf(device) === picked.avd) : undefined);
+  return same ? { device: same, lost: false } : { device: null, lost: true };
 }
 
 /** Whether the computer has no way to reach any device at all. */
@@ -116,7 +146,7 @@ function Picker({
   onPick,
 }: {
   devices: DeviceSummary[];
-  current: DeviceSummary;
+  current: DeviceSummary | null;
   onPick: (id: string) => void;
 }) {
   const { t } = useTranslation("devices");
@@ -147,12 +177,15 @@ function Picker({
   return (
     <Menu>
       <MenuTrigger className="q-btn ghost sm q-dev-pick" aria-label={t("picker.label")}>
-        <span className={cn("q-dev-dot", current.state === "running" && "on")} aria-hidden="true" />
-        <span className="q-dev-pick-t">{current.name}</span>
+        <span
+          className={cn("q-dev-dot", current?.state === "running" && "on")}
+          aria-hidden="true"
+        />
+        <span className="q-dev-pick-t">{current ? current.name : t("picker.label")}</span>
         <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </MenuTrigger>
       <MenuContent align="start" className="w-64">
-        <MenuRadioGroup value={current.id} onValueChange={(id: string) => onPick(id)}>
+        <MenuRadioGroup value={current?.id ?? ""} onValueChange={(id: string) => onPick(id)}>
           {group(t("platform.android"), android)}
           {group(t("platform.ios"), ios)}
         </MenuRadioGroup>
@@ -303,7 +336,9 @@ function Screen({
     ? variant === "phone"
       ? t("screen.hintPhone")
       : t("screen.hint")
-    : t("screen.viewOnly");
+    : device.platform === "ios"
+      ? t("screen.viewOnly")
+      : t("screen.viewOnlyAndroid");
 
   return (
     <div className="q-dev-stage">
@@ -441,14 +476,26 @@ export function DevicePanel({
   const computer = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const state = useDevices(client, enabled === true);
   const labels = useDeviceLabels();
-  const [picked, setPicked] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Picked | null>(null);
   const [inputError, setInputError] = useState<ProtoError | null>(null);
   const view = state.view;
   const devices = view?.devices ?? [];
-  const device = useMemo(() => pickDevice(devices, picked), [devices, picked]);
+  const { device, lost } = useMemo(() => pickDevice(devices, picked), [devices, picked]);
+  // Pin what is shown, so a later listing never moves the view, and follow
+  // an emulator to the AVD it reports once it booted.
+  useEffect(() => {
+    if (!device) return;
+    const avd = avdOf(device);
+    if (picked?.id === device.id && (avd === null || picked.avd === avd)) return;
+    setPicked({ ...pickedOf(device), avd: avd ?? picked?.avd ?? null });
+  }, [device, picked]);
   // A message about one device's input does not follow the picker.
   // biome-ignore lint/correctness/useExhaustiveDependencies: clears on a new device only.
   useEffect(() => setInputError(null), [device?.id]);
+  const pick = (id: string) => {
+    const next = devices.find((candidate) => candidate.id === id);
+    if (next) setPicked(pickedOf(next));
+  };
 
   const refresh = () => void refreshDevices(client);
 
@@ -507,6 +554,22 @@ export function DevicePanel({
     );
   }
 
+  if (!device && lost && picked) {
+    return (
+      <div className={cn("q-dev", variant === "phone" && "phone")}>
+        <div className="q-dev-bar">
+          <Picker devices={devices} current={null} onPick={pick} />
+        </div>
+        <div className="q-dev-stage">
+          <div className="q-dev-note" role="status">
+            <p>{t("picker.lost", { name: picked.name })}</p>
+          </div>
+        </div>
+        <Problems view={view} />
+      </div>
+    );
+  }
+
   if (!device) {
     const none = nothingInstalled(view);
     return (
@@ -534,7 +597,7 @@ export function DevicePanel({
   return (
     <div className={cn("q-dev", variant === "phone" && "phone")}>
       <div className="q-dev-bar">
-        <Picker devices={devices} current={device} onPick={setPicked} />
+        <Picker devices={devices} current={device} onPick={pick} />
         {canDrive && (startable || stoppable) ? (
           <button
             type="button"
@@ -577,19 +640,28 @@ export function DevicePanel({
               disabled={!drivable}
               onPress={() => press("recents")}
             />
-            <KeyButton
-              label={t("keys.rotate")}
-              icon={<RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
-              disabled={!drivable}
-              onPress={() =>
-                void sendDeviceInput(client, device.id, { type: "rotate" }).then(setInputError)
-              }
-            />
+            {/* Rotating turns auto-rotate off, so rein only rotates emulators. */}
+            {device.kind === "physical" ? null : (
+              <KeyButton
+                label={t("keys.rotate")}
+                icon={<RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
+                disabled={!drivable}
+                onPress={() =>
+                  void sendDeviceInput(client, device.id, { type: "rotate" }).then(setInputError)
+                }
+              />
+            )}
           </span>
         ) : null}
       </div>
 
-      {device.state === "running" ? (
+      {device.state === "running" && !canDrive ? (
+        <div className="q-dev-stage">
+          <div className="q-dev-note" role="status">
+            <p>{t("noControl")}</p>
+          </div>
+        </div>
+      ) : device.state === "running" ? (
         <Screen
           key={device.id}
           client={client}
@@ -629,7 +701,6 @@ export function DevicePanel({
           {labels.platform(device)} · {labels.kind(device)}
           {device.state !== "running" ? ` · ${labels.state(device)}` : ""}
         </span>
-        {!canDrive ? <span className="q-dev-meta-s">{t("noControl")}</span> : null}
       </div>
       {inputError || state.error ? (
         <p className="q-dev-err" role="alert">

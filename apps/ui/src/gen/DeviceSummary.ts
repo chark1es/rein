@@ -36,4 +36,10 @@ os_version: string | null,
  * Whether rein can send it taps, swipes, text and keys. iOS Simulators
  * are view-only.
  */
-accepts_input: boolean, };
+accepts_input: boolean, 
+/**
+ * The Android Virtual Device behind an emulator, running or not, so a
+ * view can follow `avd:<name>` to the emulator serial it starts as.
+ * Absent from an older daemon.
+ */
+avd?: string, };

@@ -30,6 +30,8 @@ import {
 } from "./frames";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
+import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
+import { BinaryKind, encodeBinaryFrame } from "./binary";
 
 type Reply = (body: ResponseBody) => void;
 
@@ -579,6 +581,98 @@ describe("ReinClient", () => {
     });
     expect(ended).toEqual([3]);
     current.client.stop();
+  });
+
+  it("watches a device again on the next connection, also after a drop during setup, and holds an early still (ADR-153)", async () => {
+    vi.useFakeTimers();
+    const createUrl = URL.createObjectURL;
+    const revokeUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:still");
+    URL.revokeObjectURL = vi.fn();
+    try {
+      let nextStream = 0;
+      /** While false, watch requests get no answer, as if the link dropped first. */
+      let answerWatch = true;
+      /** A still sent on the stream about to be named, ahead of the answer. */
+      let earlyStill = false;
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                devices: true,
+              });
+              return true;
+            }
+            if (frame.body.type !== "devices") return false;
+            if (frame.body.request.type === "watch") {
+              if (!answerWatch) return true;
+              nextStream += 1;
+              if (earlyStill) transports.at(-1)?.handlers?.onBinary?.(stillOn(nextStream, 1));
+              reply({ type: "device_watch", stream_id: nextStream });
+              return true;
+            }
+            reply({ type: "ack" });
+            return true;
+          }),
+      );
+      const stillOn = (streamId: number, seq: number) =>
+        encodeBinaryFrame({
+          kind: BinaryKind.DeviceFrame,
+          streamId,
+          seq,
+          payload: new Uint8Array([0xff, 0xd8]),
+        }).buffer as ArrayBuffer;
+      const watches = (index: number) =>
+        (transports[index]?.sent ?? []).filter(
+          (frame) => frame.body.type === "devices" && frame.body.request.type === "watch",
+        ).length;
+      client.start();
+      await vi.advanceTimersByTimeAsync(5);
+      const states: DeviceStream[] = [];
+      const watching = watchDevice(client, "emulator-5554", (state) => states.push(state));
+      await vi.advanceTimersByTimeAsync(5);
+      transports[0]?.handlers?.onBinary?.(stillOn(1, 1));
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+
+      // The link drops with the watch live: the next connection watches
+      // again, once, and its stills show.
+      transports[0]?.drop();
+      expect(states.at(-1)?.status).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(1)).toBe(1);
+      transports[1]?.handlers?.onBinary?.(stillOn(2, 1));
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+
+      // It drops again while the watch is still on its way.
+      answerWatch = false;
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(2)).toBe(1);
+      transports[2]?.drop();
+      answerWatch = true;
+      earlyStill = true;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(3)).toBe(1);
+      expect(states.some((state) => state.status === "error")).toBe(false);
+      // The first still came before the answer that named its stream, and
+      // is shown rather than dropped.
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+      watching.stop();
+      client.stop();
+    } finally {
+      URL.createObjectURL = createUrl;
+      URL.revokeObjectURL = revokeUrl;
+      vi.useRealTimers();
+    }
   });
 
   it("keeps drafts on the client when the daemon predates prompt enhancement", async () => {

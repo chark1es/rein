@@ -166,6 +166,7 @@ pub fn simctl_devices(json: &str) -> Result<Vec<DeviceSummary>, String> {
                 state,
                 os_version: Some(version.clone()),
                 accepts_input: false,
+                avd: None,
             });
         }
     }

@@ -403,6 +403,7 @@ impl DeviceService {
                         state: device.state,
                         os_version: None,
                         accepts_input: device.state == DeviceState::Running,
+                        avd: None,
                     };
                     if device.state == DeviceState::Running {
                         let props = command::run(
@@ -430,6 +431,7 @@ impl DeviceService {
                                 .and_then(|output| parse::emu_avd_name(&output.text()))
                             {
                                 summary.name = name.replace('_', " ");
+                                summary.avd = Some(name.clone());
                                 running_avds.push(name);
                             }
                         }
@@ -456,6 +458,7 @@ impl DeviceService {
                         state: DeviceState::Off,
                         os_version: None,
                         accepts_input: false,
+                        avd: Some(name),
                     });
                 }
             }

@@ -4,14 +4,23 @@
  * The client asks its computer to watch a device; the daemon answers with a
  * stream id and sends JPEG stills as `device_frame` binary frames on it. The
  * view says when it has drawn a still (`drew`), and the daemon sends the
- * next only then, so a slow link or a hidden window drops stills instead of
- * queueing them. Unmounting unwatches; a dropped connection watches again
- * once it is back (requests wait for the next handshake).
+ * next only then, so a slow link drops stills instead of queueing them.
+ *
+ * A watch lives on one connection. When that connection ends, the watch is
+ * gone with it, and the next handshake watches again, once: also when the
+ * connection ended while the watch was still being set up. A still that
+ * arrives before the watch's answer names its stream is held until it does.
+ * While the page is hidden nothing is watched at all.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { DeviceStreamEnd, ProtoError, ResponseBody } from "@/gen";
-import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
+import {
+  type BinaryFrame,
+  BinaryKind,
+  decodeBinaryFrame,
+  encodeBinaryFrame,
+} from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 
@@ -25,7 +34,13 @@ export type DeviceStream = {
   error: ProtoError | null;
 };
 
-const IDLE: DeviceStream = { status: "idle", url: null, seq: 0, ended: null, error: null };
+export const IDLE_STREAM: DeviceStream = {
+  status: "idle",
+  url: null,
+  seq: 0,
+  ended: null,
+  error: null,
+};
 
 /** Tells the daemon the client drew stills up to `seq` on `streamId`. */
 export function ackStill(client: ReinClient, streamId: number, seq: number): void {
@@ -43,114 +58,196 @@ export function ackStill(client: ReinClient, streamId: number, seq: number): voi
   }
 }
 
+export type DeviceWatch = {
+  /** The view drew still `seq`. */
+  drew: (seq: number) => void;
+  /** Stops watching and releases every still. */
+  stop: () => void;
+};
+
+type WatchClient = Pick<
+  ReinClient,
+  "request" | "onBinary" | "onDeviceStreamEnded" | "onSessionEnd" | "onReady" | "sendBinary"
+>;
+
 /**
- * Watches `deviceId` on `client`'s computer while it is set. `drew(seq)` is
- * called by the view once a still is on screen. `restart` watches again after
- * an end or an error.
+ * Watches `deviceId` on `client`'s computer until stopped, telling
+ * `onChange` each new state.
+ */
+export function watchDevice(
+  client: WatchClient,
+  deviceId: string,
+  onChange: (stream: DeviceStream) => void,
+): DeviceWatch {
+  let active = true;
+  let state: DeviceStream = { ...IDLE_STREAM, status: "connecting" };
+  /** The stream this connection's watch answered with. */
+  let streamId: number | null = null;
+  /** Counts connections: an answer or error from an earlier one is stale. */
+  let session = 0;
+  /** A watch request is on its way. */
+  let asking = false;
+  /** The connection ended: watch again at the next handshake. */
+  let rewatch = false;
+  /** Between a connection's end and the next handshake. */
+  let down = false;
+  /** The newest still for a stream no answer has named yet. */
+  let held: BinaryFrame | null = null;
+  /** Object URLs made for this watch; all but the newest are released once it draws. */
+  let urls: string[] = [];
+
+  const set = (next: DeviceStream) => {
+    state = next;
+    if (active) onChange(next);
+  };
+
+  const show = (frame: BinaryFrame) => {
+    const url = URL.createObjectURL(
+      new Blob([new Uint8Array(frame.payload)], { type: "image/jpeg" }),
+    );
+    urls.push(url);
+    set({ status: "live", url, seq: frame.seq, ended: null, error: null });
+  };
+
+  const unwatch = (id: number) => {
+    void client
+      .request({ type: "devices", request: { type: "unwatch", stream_id: id } })
+      .catch(() => undefined);
+  };
+
+  const watch = async () => {
+    if (asking || !active) return;
+    asking = true;
+    rewatch = false;
+    const mine = session;
+    try {
+      const answer = (await client.request({
+        type: "devices",
+        request: { type: "watch", device_id: deviceId },
+      })) as ResponseBody;
+      if (answer.type !== "device_watch") return;
+      if (mine !== session) return;
+      if (!active) {
+        unwatch(answer.stream_id);
+        return;
+      }
+      streamId = answer.stream_id;
+      const early = held;
+      held = null;
+      if (early && early.streamId === streamId) show(early);
+    } catch (error) {
+      // The connection ended under the request: the next one watches again.
+      if (mine !== session || !active) return;
+      set({ ...IDLE_STREAM, status: "error", error: toProtoError(error) });
+    } finally {
+      asking = false;
+      // It ended after the request left and the next one is already up.
+      if (rewatch && active && !down) void watch();
+    }
+  };
+
+  const offBinary = client.onBinary((data) => {
+    const frame = decodeBinaryFrame(data);
+    if (!frame || frame.kind !== BinaryKind.DeviceFrame) return;
+    if (streamId === null) {
+      // Perhaps this watch's first still, ahead of the answer naming it.
+      if (asking) held = frame;
+      return;
+    }
+    if (frame.streamId === streamId) show(frame);
+  });
+  const offEnded = client.onDeviceStreamEnded(({ streamId: ended, reason }) => {
+    if (streamId === null || ended !== streamId) return;
+    streamId = null;
+    set({ ...state, status: "ended", ended: reason });
+  });
+  const offSession = client.onSessionEnd(() => {
+    session += 1;
+    down = true;
+    held = null;
+    const watching = streamId !== null || asking;
+    streamId = null;
+    if (!watching || state.status === "ended" || state.status === "error") return;
+    rewatch = true;
+    set({ ...state, status: "connecting" });
+  });
+  const offReady = client.onReady(() => {
+    down = false;
+    if (rewatch && !asking) void watch();
+  });
+
+  void watch();
+
+  return {
+    drew(seq) {
+      // Release every still older than the one on screen.
+      if (urls.length > 1) {
+        for (const url of urls.slice(0, -1)) URL.revokeObjectURL(url);
+        urls = urls.slice(-1);
+      }
+      if (streamId !== null) ackStill(client as ReinClient, streamId, seq);
+    },
+    stop() {
+      if (!active) return;
+      active = false;
+      offBinary();
+      offEnded();
+      offSession();
+      offReady();
+      if (streamId !== null) unwatch(streamId);
+      streamId = null;
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls = [];
+    },
+  };
+}
+
+function subscribeVisibility(listener: () => void): () => void {
+  if (typeof document === "undefined") return () => undefined;
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+}
+
+/** Whether the page can be seen. */
+export function usePageVisible(): boolean {
+  return useSyncExternalStore(
+    subscribeVisibility,
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+    () => true,
+  );
+}
+
+/**
+ * Watches `deviceId` on `client`'s computer while it is set and the page is
+ * visible. `drew(seq)` is called by the view once a still is on screen.
+ * `restart` watches again after an end or an error.
  */
 export function useDeviceStream(
   client: ReinClient,
   deviceId: string | null,
 ): DeviceStream & { drew: (seq: number) => void; restart: () => void } {
-  const [stream, setStream] = useState<DeviceStream>(IDLE);
+  const [stream, setStream] = useState<DeviceStream>(IDLE_STREAM);
   const [attempt, setAttempt] = useState(0);
-  const streamIdRef = useRef<number | null>(null);
-  /** Object URLs made for this watch; all but the newest are released once it draws. */
-  const urlsRef = useRef<string[]>([]);
+  const visible = usePageVisible();
+  const watchRef = useRef<DeviceWatch | null>(null);
 
   useEffect(() => {
     // `attempt` is read so Watch again starts a new watch.
     void attempt;
-    if (!deviceId) {
-      setStream(IDLE);
+    if (!deviceId || !visible) {
+      setStream(IDLE_STREAM);
       return;
     }
-    let active = true;
-    let streamId: number | null = null;
-    streamIdRef.current = null;
-    setStream({ ...IDLE, status: "connecting" });
-
-    const release = () => {
-      for (const url of urlsRef.current) URL.revokeObjectURL(url);
-      urlsRef.current = [];
-    };
-
-    const watch = async () => {
-      try {
-        const answer = (await client.request({
-          type: "devices",
-          request: { type: "watch", device_id: deviceId },
-        })) as ResponseBody;
-        if (answer.type !== "device_watch") return;
-        if (!active) {
-          void client
-            .request({
-              type: "devices",
-              request: { type: "unwatch", stream_id: answer.stream_id },
-            })
-            .catch(() => undefined);
-          return;
-        }
-        streamId = answer.stream_id;
-        streamIdRef.current = streamId;
-      } catch (error) {
-        if (active) setStream({ ...IDLE, status: "error", error: toProtoError(error) });
-      }
-    };
-
-    const offBinary = client.onBinary((data) => {
-      if (streamId === null) return;
-      const frame = decodeBinaryFrame(data);
-      if (!frame || frame.kind !== BinaryKind.DeviceFrame || frame.streamId !== streamId) return;
-      const payload = new Uint8Array(frame.payload);
-      const url = URL.createObjectURL(new Blob([payload], { type: "image/jpeg" }));
-      urlsRef.current.push(url);
-      setStream({ status: "live", url, seq: frame.seq, ended: null, error: null });
-    });
-    const offEnded = client.onDeviceStreamEnded(({ streamId: ended, reason }) => {
-      if (ended !== streamId) return;
-      streamId = null;
-      streamIdRef.current = null;
-      setStream((current) => ({ ...current, status: "ended", ended: reason }));
-    });
-    // The connection that held the watch is gone: watch again on the next.
-    const offSession = client.onSessionEnd(() => {
-      if (!active || streamId === null) return;
-      streamId = null;
-      streamIdRef.current = null;
-      setStream((current) => ({ ...current, status: "connecting" }));
-      void watch();
-    });
-
-    void watch();
+    setStream({ ...IDLE_STREAM, status: "connecting" });
+    const watching = watchDevice(client, deviceId, setStream);
+    watchRef.current = watching;
     return () => {
-      active = false;
-      offBinary();
-      offEnded();
-      offSession();
-      if (streamId !== null) {
-        void client
-          .request({ type: "devices", request: { type: "unwatch", stream_id: streamId } })
-          .catch(() => undefined);
-      }
-      streamIdRef.current = null;
-      release();
+      watching.stop();
+      if (watchRef.current === watching) watchRef.current = null;
     };
-  }, [client, deviceId, attempt]);
+  }, [client, deviceId, visible, attempt]);
 
-  const drew = useCallback(
-    (seq: number) => {
-      const streamId = streamIdRef.current;
-      // Release every still older than the one on screen.
-      const urls = urlsRef.current;
-      if (urls.length > 1) {
-        for (const url of urls.slice(0, -1)) URL.revokeObjectURL(url);
-        urlsRef.current = urls.slice(-1);
-      }
-      if (streamId !== null) ackStill(client, streamId, seq);
-    },
-    [client],
-  );
+  const drew = useCallback((seq: number) => watchRef.current?.drew(seq), []);
   const restart = useCallback(() => setAttempt((value) => value + 1), []);
   return { ...stream, drew, restart };
 }
