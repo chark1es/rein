@@ -49,6 +49,7 @@ pub mod import;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
+pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
@@ -141,6 +142,10 @@ pub use import::{
     path_keyed_source_size, path_source_key, source_key,
 };
 pub use issues::*;
+pub use local_servers::{
+    LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
+    PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
+};
 pub use mcp::{
     AgentToolSettings, McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle,
     McpImportCandidate, McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest,

@@ -186,6 +186,20 @@ pub enum ServerFrame {
         /// The clone's latest state.
         event: crate::projects::ProjectCloneEvent,
     },
+    /// The dev servers of the thread this connection watches changed
+    /// (ADR-158). Not replayed: a reconnecting client watches again.
+    LocalServersChanged {
+        /// The new list.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel this connection opened closed (ADR-158). Its stream id is
+    /// not reused on the connection.
+    TunnelClosed {
+        /// The tunnel's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::local_servers::TunnelCloseReason,
+    },
 }
 
 /// A device paired directly (LAN/tailnet) with this computer.
@@ -392,6 +406,13 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// Whether the daemon answers `LocalServers` requests and accepts
+        /// `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
+        /// daemon omits it (`false`); a client then says the computer needs an
+        /// update instead of sending a request it cannot parse.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_servers: bool,
         /// This machine's load warnings (ADR-140); later changes come as
         /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
         /// that predates them omits it, and answers no `ForceStopAgent`.
@@ -1502,6 +1523,26 @@ pub enum ResponseBody {
     },
     /// A request with no payload completed successfully.
     Ack,
+    /// One thread's dev servers, answering `LocalServers` `watch` (ADR-158).
+    LocalServers {
+        /// The list as this connection sees it.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel is connected to its server, answering `LocalServers`
+    /// `open_tunnel` (ADR-158). Bytes travel as `tunnel_data` binary frames
+    /// on `stream_id`.
+    TunnelOpened {
+        /// The binary stream id for this tunnel, unique on the connection.
+        stream_id: u32,
+    },
+    /// The preview tunnel setting (ADR-158).
+    PreviewTunnelSettings {
+        /// The setting.
+        settings: crate::local_servers::PreviewTunnelSettings,
+        /// Whether this connection may change it.
+        #[serde(default = "editable_by_default")]
+        editable: bool,
+    },
 }
 
 /// A protocol-level failure.
