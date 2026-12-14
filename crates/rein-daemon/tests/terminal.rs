@@ -621,6 +621,82 @@ async fn interactive_process_echoes_bytes() {
     daemon.stop().await;
 }
 
+/// `TerminalDetach` (a borrowed view going away, ADR-147) removes only that
+/// connection's viewer: the process keeps running, the other viewer keeps its
+/// size and input, the detached one hears nothing more, and it can attach to
+/// the same process again.
+#[tokio::test]
+async fn detaching_one_viewer_leaves_the_process_and_the_other_viewer() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd = cwd.path().to_string_lossy().to_string();
+
+    let mut first = Client::connect(&daemon).await;
+    first.hello().await;
+    let terminal = first
+        .open(host, &cwd, Some("/bin/sh"), Vec::new(), 60, 20)
+        .await;
+    first.attach(&terminal.terminal_id, 60, 20).await;
+    let mut second = Client::connect(&daemon).await;
+    second.hello().await;
+    second.attach(&terminal.terminal_id, 100, 30).await;
+
+    match first
+        .request(ClientRequest::TerminalDetach {
+            terminal_id: terminal.terminal_id.clone(),
+        })
+        .await
+        .expect("detach")
+    {
+        ResponseBody::Ack => {}
+        other => panic!("unexpected detach response: {other:?}"),
+    }
+
+    // Still running, viewed once, at the remaining viewer's size.
+    match second
+        .request(ClientRequest::TerminalList { thread_id: None })
+        .await
+        .expect("list")
+    {
+        ResponseBody::Terminals { terminals } => {
+            let info = terminals
+                .iter()
+                .find(|info| info.terminal_id == terminal.terminal_id)
+                .expect("the terminal is still listed");
+            assert!(info.alive);
+            assert_eq!(info.viewers, 1);
+            assert_eq!((info.cols, info.rows), (100, 30));
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    second
+        .send_input(terminal.stream_id, b"stty size; echo after-detach\n")
+        .await;
+    let output = second.output_until("30 100").await;
+    assert!(output.contains("30 100"), "stty size output was {output:?}");
+    second.output_until("after-detach").await;
+
+    // The detached connection gets no more frames for it.
+    let heard = tokio::time::timeout(
+        Duration::from_millis(500),
+        first.output_until("after-detach"),
+    )
+    .await;
+    assert!(heard.is_err(), "the detached viewer still got output");
+
+    // And attaches to the same process again, with what it missed.
+    let again = first.attach(&terminal.terminal_id, 100, 30).await;
+    assert_eq!(again.terminal.stream_id, terminal.stream_id);
+    assert!(again.terminal.alive);
+    assert!(
+        again.snapshot.contains("after-detach"),
+        "snapshot was {:?}",
+        again.snapshot
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn resize_uses_the_smallest_viewer() {
     let daemon = boot().await;

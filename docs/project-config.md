@@ -43,9 +43,9 @@ Each action:
 | Field | What it does |
 |---|---|
 | `name` | Shown in the actions menu. Names must differ, ignoring case. |
-| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd.exe` or PowerShell `-Command` on Windows. `cmd.exe` gets the command exactly as written, quotes included, through the `REIN_ACTION` variable; it expands variables only once, so a `%NAME%` inside the command stays as written (use PowerShell, or a script, for that). A command with invisible or text-reordering characters (control characters other than tab and line breaks, zero-width or bidi characters) is skipped with a warning, so the command you approve reads as it runs. |
+| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd.exe` or PowerShell `-Command` on Windows. `cmd.exe` gets the command exactly as written, quotes included, through the `REIN_ACTION` variable; it expands variables only once, so a `%NAME%` inside the command stays as written (use PowerShell, or a script, for that). `cmd.exe` stops at a line break, so a command of several lines runs from a temporary batch file instead, every line in order; there `%NAME%` does expand, and a literal `%` is written `%%`. A command with invisible or text-reordering characters (control characters other than tab and line breaks, zero-width or bidi characters) is skipped with a warning, so the command you approve reads as it runs. |
 | `icon` | `play` (default), `test`, `lint`, `configure`, `build` or `debug`. |
-| `runOnWorktreeCreate` | Runs when rein creates a worktree for a thread you started, in that worktree. Several run in file order, each after the previous one ends. The thread's first turn does not wait for them. |
+| `runOnWorktreeCreate` | Runs when rein creates a worktree for a thread you started, in that worktree. Several run in file order, each after the previous one ends. The thread's first turn does not wait for them. If the thread settles first, the ones still waiting their turn never start. |
 | `runOnSettle` | Runs in the thread's worktree each time the thread settles, by you or by auto-settle, for the same threads as setup: a thread you started, in a worktree rein made for it. Never in a main checkout, and never for a subagent (which shares or discards its parent's checkout) or an outside agent's thread. Settle actions run one at a time on each computer, and one still running after 10 minutes is stopped; its output stays readable. A settle never waits for them or fails because of them. |
 | `stopOnSettle` | When the thread settles, closes the terminals of this action that are still running for it (a dev server, say). |
 | `previewUrl` | The page the action serves, shown in the review. |
@@ -82,7 +82,9 @@ until you approve that exact file on that computer.**
 - An automatic action that was not approved is not run; you get a notice with **Review**. Many
   threads of one project skipped together get one notice.
 - **Withdraw approval** in the review, or in **Settings → Projects**, forgets every approved
-  content of the project.
+  content of the project. Settings offers it whenever the computer keeps any approval for the
+  project, even after the file changed or was deleted, since an older approved content still runs
+  in a worktree that has it. Restoring that content later asks for approval again.
 
 Approval is per computer: approving on your laptop does not approve the same file on your server.
 It needs the computer's admin scope, and running an action needs its terminal scope.
@@ -92,13 +94,15 @@ It needs the computer's admin scope, and running an action needs its terminal sc
 Each run opens its own terminal on the thread's computer, in the thread's workspace, so its output
 is viewable from any device like any other terminal. A run you start opens in the thread's terminal
 panel. Automatic runs appear under **Recent runs** in the menu. A failure (non-zero exit, could not
-start, stopped after 10 minutes) shows a notice with **Show output**, and its terminal is kept for
-an hour, as a running one is. A run that succeeds closes like any finished terminal after a minute
+start, stopped after 10 minutes) shows a notice with **Show output**, which opens the thread and its
+terminal panel from wherever you are (Settings included), and its terminal is kept for an hour, as a
+running one is. A run that succeeds closes like any finished terminal after a minute
 with no one viewing it.
 
 Closing an action's tab closes its terminal and stops the command. Switching to another thread
 only stops viewing it: the command keeps running, and the terminal closes like any other once
-nobody has viewed it for a while.
+nobody has viewed it for an hour. A dev server you stop watching therefore stops an hour later;
+open its tab again before then to keep it.
 
 ## Settings and where each value comes from
 
