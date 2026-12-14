@@ -335,6 +335,13 @@ thread_watch?: boolean,
  */
 daemon_boot_id?: string, 
 /**
+ * The name this computer goes by on every device (ADR-141): the one a
+ * person gave it, or else its host name. Present from a daemon that
+ * answers `SetComputerName`; an older daemon omits it, and a client
+ * then names the computer after its own host.
+ */
+computer_name?: string, 
+/**
  * Whether this daemon stores a computer colour and answers
  * [`crate::ClientRequest::SetMachineAppearance`] (ADR-150). An older
  * daemon omits it, and clients say to update it to pick a colour.
@@ -1294,4 +1301,13 @@ models: Array<string>, } | { "type": "harness_commands",
 /**
  * Every entry, without duplicates by invocation.
  */
-commands: Array<HarnessCommand>, } | { "type": "ack" };
+commands: Array<HarnessCommand>, } | { "type": "computer_name", 
+/**
+ * The name every device shows: the one a person gave it, or else its
+ * host name.
+ */
+name: string, 
+/**
+ * Whether a person named it; `false` when `name` is the host name.
+ */
+custom: boolean, } | { "type": "ack" };
