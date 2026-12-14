@@ -105,7 +105,7 @@ import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind 
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
-import { MockWorkflows } from "./mockWorkflows";
+import type { MockWorkflows } from "./mockWorkflows";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -2364,7 +2364,8 @@ class MockDaemon {
   private syncEmitted = false;
   private readonly forge = new MockForge();
   private readonly memory = new MockMemory();
-  private readonly workflows = new MockWorkflows();
+  /** The demo's workflows load on the first workflow request (ADR-152). */
+  private workflows: Promise<MockWorkflows> | null = null;
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -3597,11 +3598,14 @@ class MockDaemon {
         });
         return;
       case "workflow":
-        this.workflows.handle(body.request, {
-          ok: (response) => this.ok(frame.id, response),
-          err: (code, message, hint) => this.err(frame.id, code, message, hint),
-          transient: (event) => this.sendTransient(event),
-        });
+        this.workflows ??= import("./mockWorkflows").then((module) => new module.MockWorkflows());
+        void this.workflows.then((workflows) =>
+          workflows.handle(body.request, {
+            ok: (response) => this.ok(frame.id, response),
+            err: (code, message, hint) => this.err(frame.id, code, message, hint),
+            transient: (event) => this.sendTransient(event),
+          }),
+        );
         return;
       case "subagent": {
         const request = body.request;

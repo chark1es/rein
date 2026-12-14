@@ -7,6 +7,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Workflows (Labs).** Chain agent turns, shell commands and questions for you in a TOML file in
+  the daemon's `workflows` folder, then start it from **Settings → Tools → Workflows**, on a
+  schedule, from a webhook or with `reind workflow run`. Each finished step is saved, so a restart
+  picks the run up where it was; a command that was running when the computer stopped is marked
+  Interrupted and runs again only when you choose **Retry step**. Questions show at the top of the
+  page and raise a notification. Values from a form or a webhook reach commands as environment
+  variables, never as command text. Turn it on per computer in **Settings → Labs → Workflows**. See
+  [docs/workflows.md](docs/workflows.md) (ADR-152).
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.

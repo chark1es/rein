@@ -188,7 +188,7 @@ export function onWorkflowChanged(
 
 /**
  * A desktop or browser notification for a new question, under the same
- * "Approvals and questions" choice as an agent's question. It stays quiet
+ * Approvals notification choice as an agent's question. It stays quiet
  * while the person is looking at the Workflows page.
  */
 async function announce(ask: WorkflowAsk): Promise<void> {
