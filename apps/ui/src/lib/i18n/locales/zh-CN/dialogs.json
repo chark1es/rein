@@ -323,7 +323,9 @@
     "folderNew": "在那里新建文件夹",
     "folderLoading": "正在读取 {{computer}} 上的项目",
     "worktreeNeedsProject": "需要一个项目",
-    "note": "在另一台电脑上，子任务会在该电脑上此仓库的检出中运行（没有则在那里新建文件夹），且绝不会获得完全访问权限。留空的上限使用那台电脑的默认值（20 轮、15 分钟、5 万 token）。取消子任务会清理其 worktree。",
+    "permissions": "权限",
+    "permissionsInherited": "继承自此线程 · {{mode}}",
+    "note": "在另一台电脑上，子任务会在该电脑上此仓库的检出中运行（没有则在那里新建文件夹），除非那台电脑设有限制，否则使用此线程的权限模式。留空的上限使用那台电脑的默认值（20 轮、15 分钟、5 万 token）。取消子任务会清理其 worktree。",
     "submit": "委派"
   },
   "addProject": {

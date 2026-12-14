@@ -328,7 +328,9 @@
     "folderNew": "New folder there",
     "folderLoading": "Reading the projects on {{computer}}",
     "worktreeNeedsProject": "Needs a project",
-    "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) and never with full access. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
+    "permissions": "Permissions",
+    "permissionsInherited": "Inherited from this thread · {{mode}}",
+    "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) in this thread's permission mode unless that computer limits it. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
     "submit": "Delegate"
   },
   "addProject": {

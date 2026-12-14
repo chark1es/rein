@@ -58,6 +58,7 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     context_fill_percent: null,
     needs_attention: false,
     unread: false,
+    runtime_mode: "full_access",
     ...overrides,
   } as ThreadSummary;
 }
@@ -215,6 +216,13 @@ describe("DelegateDialog draft", () => {
       workspace: ":new",
       isolation: "shared",
     });
+  });
+
+  it("shows the permission mode as inherited from the parent, not a choice", () => {
+    render(<DelegateDialog thread={thread({ runtime_mode: "auto_accept_edits" })} />);
+    const permissions = document.querySelector("[data-delegate-permissions]");
+    expect(permissions?.textContent).toContain("Inherited from this thread · Auto-accept edits");
+    expect(screen.queryByRole("combobox", { name: /Permissions/ })).toBeNull();
   });
 
   it("keeps the task, summary and budget when the parent summary refreshes", () => {

@@ -398,6 +398,15 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
             </div>
           ) : null}
 
+          <div className="flex flex-col gap-1" data-delegate-permissions>
+            <span className="text-xs text-muted-foreground">{t("delegate.permissions")}</span>
+            <span className="text-sm">
+              {t("delegate.permissionsInherited", {
+                mode: t(`common:permissionModes.${thread.runtime_mode}`),
+              })}
+            </span>
+          </div>
+
           <p className="text-xs leading-[16px] text-muted-foreground">{t("delegate.note")}</p>
         </DialogBody>
         <DialogFooter>
