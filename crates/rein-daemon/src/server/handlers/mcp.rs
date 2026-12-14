@@ -63,79 +63,92 @@ pub(super) async fn handle(
     }
 }
 
-/// The thread an MCP App request names, and the MCP scope its harness has
-/// (ADR-149): an app reaches its server only as far as the thread's own agent
-/// could.
-async fn app_scope(
+/// The app an MCP App request names, and the MCP scope it runs under
+/// (ADR-149).
+///
+/// The request names only the thread and the journaled tool call; the app's
+/// server, its identity and its `ui://` resource come from that record, so a
+/// client cannot point an app at another server or resource. The scope is
+/// the thread's harness's: an app reaches its server only as far as the
+/// thread's own agent could.
+async fn resolve_app(
     conn: &Connection,
     thread_id: &rein_protocol::ThreadId,
-) -> Result<rein_mcp::session::McpScope, ProtoError> {
-    let meta = conn
+    tool_call_id: &str,
+) -> Result<(rein_mcp::session::McpScope, rein_protocol::McpAppRef), ProtoError> {
+    let found = conn
         .state
         .manager
-        .thread_meta(thread_id)
+        .mcp_app_for(thread_id, tool_call_id)
         .await
-        .ok_or_else(|| {
-            ProtoError::plain(
+        .map_err(|error| match error {
+            crate::threads::ManagerError::NotFound(_) => ProtoError::plain(
                 rein_protocol::ProtoErrorCode::NotFound,
                 format!("thread {thread_id} is not on this computer"),
-            )
+            ),
+            other => other.into_proto(),
         })?;
-    Ok(rein_mcp::session::McpScope::harness(
-        meta.harness,
+    let Some((harness, app)) = found else {
+        return Err(ProtoError::plain(
+            rein_protocol::ProtoErrorCode::NotFound,
+            format!("tool call {tool_call_id} in thread {thread_id} showed no MCP App"),
+        ));
+    };
+    let scope = rein_mcp::session::McpScope::harness(
+        harness,
         conn.state.mcp.hub().local_host().clone(),
         Some(thread_id.clone()),
-    ))
+    );
+    Ok((scope, app))
 }
 
-/// Answers one MCP App request under its thread's scope.
+/// Answers one MCP App request for the app its thread journaled.
 async fn app_request(conn: &Connection, request: McpRequest) -> Result<ResponseBody, ProtoError> {
     let hub = conn.state.mcp.hub();
     let error = rein_mcp::hub::HubError::into_proto;
     match request {
         McpRequest::ReadAppDocument {
             thread_id,
-            server,
-            resource_uri,
+            tool_call_id,
             offset,
             digest,
         } => {
-            let scope = app_scope(conn, &thread_id).await?;
-            hub.read_app_document(&scope, &server, &resource_uri, offset, digest.as_deref())
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.read_app_document(&scope, &app, offset, digest.as_deref())
                 .await
                 .map(|document| ResponseBody::McpAppDocument { document })
                 .map_err(error)
         }
         McpRequest::GetAppTool {
             thread_id,
-            server,
+            tool_call_id,
             tool,
         } => {
-            let scope = app_scope(conn, &thread_id).await?;
-            hub.app_tool_info(&scope, &server, &tool)
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.app_tool_info(&scope, &app, &tool)
                 .await
                 .map(|info| ResponseBody::McpAppTool { info })
                 .map_err(error)
         }
         McpRequest::CallAppTool {
             thread_id,
-            server,
+            tool_call_id,
             tool,
             arguments,
         } => {
-            let scope = app_scope(conn, &thread_id).await?;
-            hub.call_app_tool(&scope, &server, &tool, arguments)
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.call_app_tool(&scope, &app, &tool, arguments)
                 .await
                 .map(|result| ResponseBody::McpAppToolResult { result })
                 .map_err(error)
         }
         McpRequest::ReadAppResource {
             thread_id,
-            server,
+            tool_call_id,
             uri,
         } => {
-            let scope = app_scope(conn, &thread_id).await?;
-            hub.read_app_resource(&scope, &server, &uri)
+            let (scope, app) = resolve_app(conn, &thread_id, &tool_call_id).await?;
+            hub.read_app_resource(&scope, &app, &uri)
                 .await
                 .map(|contents| ResponseBody::McpAppResource { contents })
                 .map_err(error)

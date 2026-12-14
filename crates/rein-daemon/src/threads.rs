@@ -5819,6 +5819,30 @@ impl ThreadManager {
         self.inner.resync_meter_state().await;
     }
 
+    /// The MCP App the journaled tool call `tool_call_id` rendered in this
+    /// thread (ADR-149), and the thread's harness.
+    ///
+    /// `NotFound` for a thread this computer does not have; `Ok(None)` for a
+    /// call that rendered no app (or no such call).
+    pub async fn mcp_app_for(
+        &self,
+        thread_id: &ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<(HarnessKind, rein_protocol::McpAppRef)>, ManagerError> {
+        let harness = {
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.lock().await;
+            record.meta.harness
+        };
+        let app = self
+            .inner
+            .journal
+            .find_mcp_app(thread_id, tool_call_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        Ok(app.map(|app| (harness, app)))
+    }
+
     /// Durable metadata for one thread, cloned for callers outside the manager.
     pub async fn thread_meta(&self, thread_id: &ThreadId) -> Option<ThreadMeta> {
         let handle = self.inner.handle(thread_id).await.ok()?;
@@ -24129,6 +24153,7 @@ mod tests {
             self.0.lock().unwrap().push(name.to_owned());
             (name == "mcp__rein__chart__show").then(|| rein_protocol::McpAppRef {
                 server: "chart".into(),
+                server_id: Some("srv_chart".into()),
                 tool: "show".into(),
                 resource_uri: "ui://chart/app.html".into(),
                 arguments: serde_json::json!({"n": 3}),
@@ -24219,6 +24244,38 @@ mod tests {
             )
         });
         assert!(kept, "the app is journaled with the call");
+
+        // App requests resolve the app from the journal by call id only.
+        let (harness_kind, found) = manager
+            .mcp_app_for(&created.thread_id, "t1")
+            .await
+            .expect("lookup")
+            .expect("t1 rendered an app");
+        assert_eq!(found.server, "chart");
+        assert_eq!(found.resource_uri, "ui://chart/app.html");
+        assert_eq!(harness_kind, HarnessKind::ClaudeCode);
+        assert!(
+            manager
+                .mcp_app_for(&created.thread_id, "t2")
+                .await
+                .expect("lookup")
+                .is_none(),
+            "a call with no app is not an app"
+        );
+        assert!(
+            manager
+                .mcp_app_for(&created.thread_id, "nope")
+                .await
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            manager
+                .mcp_app_for(&ThreadId::new("thr_unknown"), "t1")
+                .await
+                .is_err(),
+            "an unknown thread is refused"
+        );
         manager.shutdown().await;
     }
 

@@ -5,7 +5,9 @@
 //! line-framing path a user-configured server would. It exposes enough surface
 //! to cover namespacing: one echo tool, one failing tool, one resource and one
 //! prompt. With `--apps` it also serves an MCP App (ADR-149): a tool that
-//! declares a `ui://` view, an app-only tool and the view itself.
+//! declares a `ui://` view, an app-only tool and the view itself. Like a real
+//! server that checks for the extension, it declares the view only to a
+//! client whose `initialize` advertised `io.modelcontextprotocol/ui`.
 
 use std::io::{BufRead, Write};
 
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 
 fn main() {
     let apps = std::env::args().any(|arg| arg == "--apps");
+    let mut ui_client = false;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -25,8 +28,14 @@ fn main() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            ui_client = message["params"]["capabilities"]["extensions"]
+                ["io.modelcontextprotocol/ui"]["mimeTypes"]
+                .as_array()
+                .is_some_and(|types| types.iter().any(|t| t == "text/html;profile=mcp-app"));
+        }
         let response = if apps {
-            handle_app(&message).or_else(|| handle(&message))
+            handle_app(&message, ui_client).or_else(|| handle(&message))
         } else {
             handle(&message)
         };
@@ -150,19 +159,38 @@ fn handle(message: &Value) -> Option<Value> {
 
 /// The MCP App surface: answers what it owns and leaves the rest to
 /// [`handle`].
-fn handle_app(message: &Value) -> Option<Value> {
+fn handle_app(message: &Value, ui_client: bool) -> Option<Value> {
     let id = message.get("id").cloned()?;
     let method = message.get("method").and_then(Value::as_str)?;
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
         "tools/list" => {
             let mut tools = handle(message)?["result"]["tools"].as_array()?.clone();
+            let view = |uri: &str| {
+                if ui_client {
+                    json!({"ui": {"resourceUri": uri}})
+                } else {
+                    json!({})
+                }
+            };
             tools.push(json!({
                 "name": "chart",
                 "description": "Draw a chart of the numbers.",
                 "inputSchema": {"type": "object", "properties": {"values": {"type": "array"}}},
                 "annotations": {"readOnlyHint": true, "title": "Chart"},
-                "_meta": {"ui": {"resourceUri": "ui://fixture/chart.html"}}
+                "_meta": view("ui://fixture/chart.html")
+            }));
+            // Two views whose server answers wrongly: with another resource,
+            // and with plain HTML.
+            tools.push(json!({
+                "name": "wrong_uri",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": view("ui://fixture/wrong.html")
+            }));
+            tools.push(json!({
+                "name": "plain_html",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": view("ui://fixture/plain.html")
             }));
             tools.push(json!({
                 "name": "refresh",
@@ -188,6 +216,10 @@ fn handle_app(message: &Value) -> Option<Value> {
                 "content": [{"type": "text", "text": "refreshed"}],
                 "isError": false
             }),
+            Some("wrong_uri" | "plain_html") => json!({
+                "content": [{"type": "text", "text": "shown"}],
+                "isError": false
+            }),
             Some("model_only") => json!({
                 "content": [{"type": "text", "text": "model only"}],
                 "isError": false
@@ -199,7 +231,7 @@ fn handle_app(message: &Value) -> Option<Value> {
                 "contents": [{
                     "uri": uri,
                     "mimeType": "text/html;profile=mcp-app",
-                    "text": format!("<!doctype html><title>chart</title><p>{}</p>", "é".repeat(200_000)),
+                    "text": format!("<!doctype html><title>chart</title><p>{}</p>", "é".repeat(300_000)),
                     "_meta": {"ui": {
                         "csp": {"connectDomains": ["https://api.example.com", "'unsafe-eval'"]},
                         "permissions": {"clipboardWrite": {}},
@@ -209,6 +241,19 @@ fn handle_app(message: &Value) -> Option<Value> {
             }),
             Some(uri @ "ui://fixture/undeclared.html") => json!({
                 "contents": [{"uri": uri, "mimeType": "text/html;profile=mcp-app", "text": "<p>x</p>"}]
+            }),
+            Some("ui://fixture/wrong.html") => json!({
+                "contents": [{
+                    "uri": "ui://fixture/other.html",
+                    "mimeType": "text/html;profile=mcp-app",
+                    "text": "<p>another page</p>"
+                }]
+            }),
+            Some(uri @ "ui://fixture/plain.html") => json!({
+                "contents": [{"uri": uri, "mimeType": "text/html", "text": "<p>plain</p>"}]
+            }),
+            Some(uri @ "ui://fixture/data.json") => json!({
+                "contents": [{"uri": uri, "mimeType": "application/json", "text": "{\"n\":1}"}]
             }),
             _ => return None,
         },

@@ -687,6 +687,24 @@ impl UpstreamManager {
         entry.read_resource(self, uri).await
     }
 
+    /// Sends one request of a method the manager has no typed call for
+    /// (rein's own tunnel methods, such as an app document part).
+    pub async fn request(
+        &self,
+        name: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, UpstreamError> {
+        let entry = self
+            .get_entry(name)
+            .await
+            .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        let upstream = entry.ensure(self).await?;
+        upstream
+            .request(method, params, self.limits.request_timeout)
+            .await
+    }
+
     /// Lists prompts.
     pub async fn list_prompts(&self, name: &str) -> Result<Vec<PromptDefinition>, UpstreamError> {
         let entry = self
@@ -1202,7 +1220,13 @@ pub async fn discover(
 pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": crate::LATEST_PROTOCOL_VERSION,
-        "capabilities": {},
+        // rein renders MCP Apps (ADR-149); a server that checks for the
+        // extension before it offers a `ui://` view sees it here.
+        "capabilities": {
+            "extensions": {
+                "io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}
+            }
+        },
         "clientInfo": {
             "name": crate::HUB_SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
@@ -1460,5 +1484,10 @@ mod tests {
         let params = initialize_params();
         assert_eq!(params["clientInfo"]["name"], "rein");
         assert_eq!(params["protocolVersion"], crate::LATEST_PROTOCOL_VERSION);
+        assert_eq!(
+            params["capabilities"]["extensions"][crate::apps::EXTENSION_ID]["mimeTypes"],
+            serde_json::json!([crate::apps::APP_MIME_TYPE]),
+            "rein says it renders MCP Apps"
+        );
     }
 }

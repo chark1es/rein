@@ -758,17 +758,18 @@ pub enum McpRequest {
     },
     /// Read one MCP App's document (ADR-149), a part at a time.
     ///
-    /// The daemon fetches the `ui://` resource from the server, never the
-    /// client, so an app renders the same through the relay. A document larger
-    /// than one transport frame comes in parts: ask again from `next_offset`
-    /// with the `digest` the first part gave until `next_offset` is `None`.
+    /// The app is the one the journaled tool call `tool_call_id` of
+    /// `thread_id` rendered: the daemon takes its server and `ui://` resource
+    /// from that record, never from the client. The daemon fetches the
+    /// document, so an app renders the same through the relay. A document
+    /// larger than one transport frame comes in parts: ask again from
+    /// `next_offset` with the `digest` the first part gave until
+    /// `next_offset` is `None`.
     ReadAppDocument {
         /// Thread whose tool call rendered the app; its MCP scope applies.
         thread_id: ThreadId,
-        /// Server namespace from [`McpAppRef::server`].
-        server: String,
-        /// `ui://` resource from [`McpAppRef::resource_uri`].
-        resource_uri: String,
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
         /// Byte offset of the part to read; `0` fetches the document.
         #[serde(default)]
         #[ts(type = "number")]
@@ -781,36 +782,36 @@ pub enum McpRequest {
     },
     /// What an app may do with one of its server's tools (ADR-149).
     GetAppTool {
-        /// Thread whose MCP scope applies.
+        /// Thread whose tool call rendered the app.
         thread_id: ThreadId,
-        /// The app's server.
-        server: String,
-        /// Unqualified tool name.
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// Unqualified tool name on the app's own server.
         tool: String,
     },
     /// An app calls one of its own server's tools (ADR-149).
     ///
-    /// Only tools of the app's server that the thread may use, and that the
-    /// server lets apps call, run. The client asks the person before a tool
-    /// that is not read-only.
+    /// Only tools of the app's server (taken from the journal) that the
+    /// thread may use, and whose visibility lets apps call them, run. The
+    /// client asks the person before a tool that is not read-only.
     CallAppTool {
-        /// Thread whose MCP scope applies.
+        /// Thread whose tool call rendered the app.
         thread_id: ThreadId,
-        /// The app's server.
-        server: String,
-        /// Unqualified tool name.
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// Unqualified tool name on the app's own server.
         tool: String,
         /// JSON arguments.
         #[ts(type = "unknown")]
         arguments: Value,
     },
-    /// An app reads one of its own server's resources (ADR-149).
+    /// An app reads one of its own server's `ui://` resources (ADR-149).
     ReadAppResource {
-        /// Thread whose MCP scope applies.
+        /// Thread whose tool call rendered the app.
         thread_id: ThreadId,
-        /// The app's server.
-        server: String,
-        /// Resource URI as the server names it.
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// A `ui://` resource URI on the app's own server.
         uri: String,
     },
 }
@@ -825,6 +826,13 @@ pub enum McpRequest {
 pub struct McpAppRef {
     /// Server namespace.
     pub server: String,
+    /// The server's identity when the call ran: its registry id, or the
+    /// sharing computer and name for a shared server. App requests are refused
+    /// once a server of that name is a different one (removed and re-added,
+    /// or replaced by another computer's share).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub server_id: Option<String>,
     /// Tool name inside the server.
     pub tool: String,
     /// The `ui://` resource the tool declares.
@@ -902,6 +910,12 @@ pub struct McpAppDocument {
     #[serde(default)]
     #[ts(optional)]
     pub prefers_border: Option<bool>,
+    /// The full MCP `Tool` definition (name, `inputSchema`, ...) of the call
+    /// that rendered the app, on the first part only, for the app's
+    /// `hostContext.toolInfo`. `None` when the server no longer lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown")]
+    pub tool: Option<Value>,
 }
 
 /// What an app may do with one of its server's tools (ADR-149).

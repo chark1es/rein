@@ -40,6 +40,18 @@ pub const PART_BUDGET: usize = 384 * 1024;
 /// Largest serialized result an app's own tool call or resource read returns
 /// to the client, for the same frame.
 pub const MAX_APP_REPLY_BYTES: usize = 384 * 1024;
+/// Most parts one document may come in (5 MiB at the smallest part size).
+pub const MAX_DOCUMENT_PARTS: usize = 64;
+/// The tunnel method a computer uses to read a shared server's app document
+/// from its owner a part at a time (ADR-149).
+pub const PEER_DOCUMENT_METHOD: &str = "rein/readAppDocument";
+/// The MCP Apps extension a host advertises in its client capabilities.
+pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
+
+/// Whether `uri` names an app resource (`ui://` and bounded).
+pub fn is_app_resource_uri(uri: &str) -> bool {
+    uri.starts_with(APP_SCHEME) && uri.len() > APP_SCHEME.len() && uri.len() <= MAX_RESOURCE_URI
+}
 
 const MAX_DOMAINS: usize = 32;
 const MAX_DOMAIN_LENGTH: usize = 256;
@@ -55,8 +67,7 @@ pub fn tool_resource_uri(meta: Option<&Value>) -> Option<String> {
         .and_then(|ui| ui.get("resourceUri"))
         .or_else(|| meta.get("ui/resourceUri"))?
         .as_str()?;
-    (uri.starts_with(APP_SCHEME) && uri.len() <= MAX_RESOURCE_URI && uri.len() > APP_SCHEME.len())
-        .then(|| uri.to_owned())
+    is_app_resource_uri(uri).then(|| uri.to_owned())
 }
 
 fn visibility(meta: Option<&Value>) -> Option<Vec<&str>> {
@@ -161,9 +172,10 @@ pub fn prefers_border(meta: Option<&Value>) -> Option<bool> {
     meta?.get("ui")?.get("prefersBorder")?.as_bool()
 }
 
-/// Whether a resource's MIME type is an app document. The profile parameter
-/// is what the spec requires; a plain `text/html` is accepted from servers
-/// that predate it.
+/// Whether a resource's MIME type is an app document:
+/// `text/html;profile=mcp-app`, with an optional charset. Plain `text/html`
+/// is not an app, so a server that answers with some other page never runs
+/// it with the app's data and bridge.
 pub fn is_app_mime(mime: Option<&str>) -> bool {
     let Some(mime) = mime else {
         return false;
@@ -175,12 +187,18 @@ pub fn is_app_mime(mime: Option<&str>) -> bool {
     {
         return false;
     }
-    parts.all(|parameter| {
-        parameter.is_empty()
-            || parameter.eq_ignore_ascii_case("profile=mcp-app")
+    let mut profile = false;
+    for parameter in parts {
+        if parameter.eq_ignore_ascii_case("profile=mcp-app")
             || parameter.eq_ignore_ascii_case("profile=\"mcp-app\"")
-            || parameter.to_ascii_lowercase().starts_with("charset=")
-    })
+        {
+            profile = true;
+        } else if !(parameter.is_empty() || parameter.to_ascii_lowercase().starts_with("charset="))
+        {
+            return false;
+        }
+    }
+    profile
 }
 
 /// The bytes one character takes once serialized as a JSON string.
@@ -270,6 +288,8 @@ pub fn bounded_arguments(arguments: &Value) -> Value {
 pub struct AppCall {
     /// Server namespace.
     pub server: String,
+    /// The server's identity when the call ran (see `McpAppRef::server_id`).
+    pub server_id: String,
     /// Unqualified tool name.
     pub tool: String,
     /// The name the model saw (`server__tool`).
@@ -287,6 +307,7 @@ impl AppCall {
     pub fn to_ref(&self) -> rein_protocol::McpAppRef {
         rein_protocol::McpAppRef {
             server: self.server.clone(),
+            server_id: Some(self.server_id.clone()),
             tool: self.tool.clone(),
             resource_uri: self.resource_uri.clone(),
             arguments: self.arguments.clone(),
@@ -405,10 +426,34 @@ pub struct CachedDocument {
     pub prefers_border: Option<bool>,
 }
 
+impl CachedDocument {
+    /// A document checked against the size limit, with its digest.
+    pub fn new(
+        html: String,
+        csp: McpAppCsp,
+        permissions: McpAppPermissions,
+        prefers_border: Option<bool>,
+    ) -> Result<Self, String> {
+        if html.len() > MAX_APP_HTML_BYTES {
+            return Err(format!(
+                "the app is larger than {} MiB",
+                MAX_APP_HTML_BYTES / 1_048_576
+            ));
+        }
+        Ok(Self {
+            digest: document_digest(&html),
+            html: html.into(),
+            csp,
+            permissions,
+            prefers_border,
+        })
+    }
+}
+
 const DOCUMENT_TTL: Duration = Duration::from_secs(120);
 const MAX_DOCUMENTS: usize = 8;
 
-/// Recently fetched documents by server and resource.
+/// Recently fetched documents by server identity and resource.
 #[derive(Default)]
 pub struct DocumentCache(Mutex<VecDeque<(Instant, String, String, CachedDocument)>>);
 
@@ -442,7 +487,8 @@ impl DocumentCache {
         entries.push_back((Instant::now(), server.to_owned(), uri.to_owned(), document));
     }
 
-    /// Forgets every document of `server` (its apps were turned off).
+    /// Forgets every document of `server` (its apps were turned off or it was
+    /// removed).
     pub fn forget_server(&self, server: &str) {
         self.0
             .lock()
@@ -534,7 +580,8 @@ mod tests {
         assert!(is_app_mime(Some(
             "text/html; profile=mcp-app; charset=utf-8"
         )));
-        assert!(is_app_mime(Some("text/html")));
+        assert!(!is_app_mime(Some("text/html")), "plain HTML is not an app");
+        assert!(!is_app_mime(Some("text/html; charset=utf-8")));
         assert!(!is_app_mime(Some("text/plain")));
         assert!(!is_app_mime(Some("text/html;profile=other")));
         assert!(!is_app_mime(None));
@@ -590,6 +637,7 @@ mod tests {
         let thread = ThreadId::new("thr_1");
         let call = |args: Value| AppCall {
             server: "chart".into(),
+            server_id: "srv_chart".into(),
             tool: "show".into(),
             qualified: "chart__show".into(),
             resource_uri: "ui://chart/app.html".into(),

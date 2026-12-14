@@ -275,6 +275,21 @@ async fn http_mcp(name: &str, body: &str) -> Response {
             "serverInfo": {"name": name, "version": "0.1.0"}
         }),
         "ping" => json!({}),
+        // The "apps" upstream also has an MCP App larger than one tunnel
+        // frame (ADR-149).
+        "tools/list" if name == "apps" => json!({
+            "tools": [{
+                "name": "chart",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": {"ui": {"resourceUri": "ui://apps/chart.html"}}
+            }]
+        }),
+        "resources/read" if name == "apps" => json!({"contents": [{
+            "uri": "ui://apps/chart.html",
+            "mimeType": "text/html;profile=mcp-app",
+            "text": big_app_html(),
+            "_meta": {"ui": {"prefersBorder": true}}
+        }]}),
         "tools/list" => json!({
             "tools": [{
                 "name": "echo",
@@ -338,6 +353,14 @@ async fn http_mcp(name: &str, body: &str) -> Response {
         json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
     )
         .into_response()
+}
+
+/// A 600 KiB app document: more than one 512 KiB tunnel frame.
+fn big_app_html() -> String {
+    format!(
+        "<!doctype html><title>big</title><p>{}</p>",
+        "ü".repeat(300 * 1024)
+    )
 }
 
 fn http_server(url: String) -> McpServerInput {

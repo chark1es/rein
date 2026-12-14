@@ -15,7 +15,7 @@ use rein_mcp::secrets::MemorySecretStore;
 use rein_mcp::session::McpScope;
 use rein_mcp::upstream::{DEFAULT_TOOL_TIMEOUT, UpstreamLimits};
 use rein_protocol::mcp::{McpEnabledMatrix, McpServerInput, McpTransportInput};
-use rein_protocol::{HarnessKind, HostId, ThreadId};
+use rein_protocol::{HarnessKind, HostId, McpAppRef, ThreadId};
 use serde_json::{Value, json};
 
 async fn hub() -> Arc<McpHub> {
@@ -45,6 +45,18 @@ async fn hub() -> Arc<McpHub> {
     .await
     .unwrap();
     hub
+}
+
+/// The app a `fixture` tool call rendered, as the daemon journals it.
+async fn app(hub: &McpHub, tool: &str, uri: &str) -> McpAppRef {
+    McpAppRef {
+        server: "fixture".into(),
+        server_id: hub.server_identity("fixture").await,
+        tool: tool.into(),
+        resource_uri: uri.into(),
+        arguments: json!({}),
+        result: json!({}),
+    }
 }
 
 fn thread_scope(thread: &str) -> McpScope {
@@ -146,6 +158,12 @@ async fn a_call_with_a_view_is_remembered_for_its_thread_once() {
         )
         .expect("the call is remembered");
     assert_eq!(app.server, "fixture");
+    assert_eq!(app.server_id, hub.server_identity("fixture").await);
+    assert!(
+        app.server_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("srv_"))
+    );
     assert_eq!(app.tool, "chart");
     assert_eq!(app.resource_uri, "ui://fixture/chart.html");
     assert_eq!(app.arguments, arguments);
@@ -171,31 +189,35 @@ async fn a_call_with_a_view_is_remembered_for_its_thread_once() {
 async fn the_document_comes_in_parts_with_its_declared_policy() {
     let hub = hub().await;
     let scope = thread_scope("thr_doc");
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
     let first = hub
-        .read_app_document(&scope, "fixture", "ui://fixture/chart.html", 0, None)
+        .read_app_document(&scope, &chart, 0, None)
         .await
         .unwrap();
     assert!(
         first.next_offset.is_some(),
-        "a 400 KB document needs more than one part"
+        "a 600 KB document needs more than one part"
     );
     assert_eq!(first.csp.connect_domains, vec!["https://api.example.com"]);
     assert!(first.csp.resource_domains.is_empty());
     assert!(first.permissions.clipboard_write && !first.permissions.camera);
     assert_eq!(first.prefers_border, Some(true));
+    // The first part names the full tool for the app's `toolInfo`, as the
+    // MCP Apps SDK requires (a name and an inputSchema).
+    let tool = first
+        .tool
+        .as_ref()
+        .expect("the rendering tool's definition");
+    assert_eq!(tool["name"], "chart");
+    assert_eq!(tool["inputSchema"]["type"], "object");
     let mut html = first.html.clone();
     let mut next = first.next_offset;
     while let Some(offset) = next {
         let part = hub
-            .read_app_document(
-                &scope,
-                "fixture",
-                "ui://fixture/chart.html",
-                offset,
-                Some(&first.digest),
-            )
+            .read_app_document(&scope, &chart, offset, Some(&first.digest))
             .await
             .unwrap();
+        assert!(part.tool.is_none(), "only the first part names the tool");
         assert!(
             serde_json::to_vec(&part).unwrap().len() < 512 * 1024,
             "one frame"
@@ -209,47 +231,145 @@ async fn the_document_comes_in_parts_with_its_declared_policy() {
     let stale = hub
         .read_app_document(
             &scope,
-            "fixture",
-            "ui://fixture/chart.html",
+            &chart,
             first.next_offset.unwrap(),
             Some("not-the-digest"),
         )
         .await;
     assert!(stale.is_err(), "a part of another version is refused");
 
-    let undeclared = hub
-        .read_app_document(&scope, "fixture", "ui://fixture/undeclared.html", 0, None)
-        .await;
+    let undeclared = app(&hub, "chart", "ui://fixture/undeclared.html").await;
     assert!(
-        undeclared.is_err(),
+        hub.read_app_document(&scope, &undeclared, 0, None)
+            .await
+            .is_err(),
         "only a resource a tool declares is an app"
     );
-    let other = hub
-        .read_app_document(&scope, "fixture", "fixture://greeting", 0, None)
-        .await;
-    assert!(other.is_err());
+    let other = app(&hub, "chart", "fixture://greeting").await;
+    assert!(
+        hub.read_app_document(&scope, &other, 0, None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn only_the_asked_resource_in_the_app_profile_is_an_app() {
+    let hub = hub().await;
+    let scope = thread_scope("thr_mime");
+    // The server answers with a different resource: never fall back to it.
+    let wrong = app(&hub, "wrong_uri", "ui://fixture/wrong.html").await;
+    let refused = hub.read_app_document(&scope, &wrong, 0, None).await;
+    assert!(
+        matches!(&refused, Err(HubError::Invalid(message)) if message.contains("did not return")),
+        "{refused:?}"
+    );
+    // The right resource, but plain HTML rather than the mcp-app profile.
+    let plain = app(&hub, "plain_html", "ui://fixture/plain.html").await;
+    let refused = hub.read_app_document(&scope, &plain, 0, None).await;
+    assert!(
+        matches!(&refused, Err(HubError::Invalid(message)) if message.contains("not an MCP App")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_app_is_bound_to_the_server_that_showed_it() {
+    let hub = hub().await;
+    let scope = thread_scope("thr_bound");
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert!(hub.read_app_document(&scope, &chart, 0, None).await.is_ok());
+
+    // No identity (or a made-up one) reaches nothing.
+    let mut unbound = chart.clone();
+    unbound.server_id = None;
+    assert!(
+        hub.read_app_document(&scope, &unbound, 0, None)
+            .await
+            .is_err()
+    );
+    let mut forged = chart.clone();
+    forged.server_id = Some("srv_someone_else".into());
+    assert!(
+        hub.call_app_tool(&scope, &forged, "refresh", json!({}))
+            .await
+            .is_err()
+    );
+    let mut renamed = chart.clone();
+    renamed.server = "other".into();
+    assert!(
+        hub.read_app_document(&scope, &renamed, 0, None)
+            .await
+            .is_ok(),
+        "the identity, not the name, picks the server"
+    );
+
+    // Removed and added again under the same name: another server.
+    hub.set_apps_enabled("fixture", false).await.unwrap();
+    hub.remove("fixture").await.unwrap();
+    hub.upsert(McpServerInput {
+        name: "fixture".into(),
+        transport: McpTransportInput::Stdio {
+            command: env!("CARGO_BIN_EXE_mcp-fixture").into(),
+            args: vec!["--apps".into()],
+            cwd: None,
+            env: Vec::new(),
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        hub.apps_enabled("fixture").await,
+        "the removed server's switch went with it"
+    );
+    assert!(
+        hub.read_app_document(&scope, &chart, 0, None)
+            .await
+            .is_err(),
+        "the old app does not reach the new server"
+    );
+    assert!(
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(
+        !hub.app_tool_info(&scope, &chart, "refresh")
+            .await
+            .unwrap()
+            .callable
+    );
+    let fresh = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert_ne!(fresh.server_id, chart.server_id);
+    assert!(hub.read_app_document(&scope, &fresh, 0, None).await.is_ok());
 }
 
 #[tokio::test]
 async fn an_app_calls_only_its_own_servers_app_visible_tools() {
     let hub = hub().await;
     let scope = thread_scope("thr_tools");
+    let chart_app = app(&hub, "chart", "ui://fixture/chart.html").await;
     let refresh = hub
-        .app_tool_info(&scope, "fixture", "refresh")
+        .app_tool_info(&scope, &chart_app, "refresh")
         .await
         .unwrap();
     assert!(refresh.callable && !refresh.read_only);
-    let chart = hub.app_tool_info(&scope, "fixture", "chart").await.unwrap();
+    let chart = hub
+        .app_tool_info(&scope, &chart_app, "chart")
+        .await
+        .unwrap();
     assert!(chart.callable && chart.read_only);
     assert_eq!(chart.title.as_deref(), Some("Chart"));
     let model_only = hub
-        .app_tool_info(&scope, "fixture", "model_only")
+        .app_tool_info(&scope, &chart_app, "model_only")
         .await
         .unwrap();
     assert!(!model_only.callable);
 
     let refreshed = hub
-        .call_app_tool(&scope, "fixture", "refresh", json!({}))
+        .call_app_tool(&scope, &chart_app, "refresh", json!({}))
         .await
         .unwrap();
     assert_eq!(refreshed["content"][0]["text"], "refreshed");
@@ -263,50 +383,60 @@ async fn an_app_calls_only_its_own_servers_app_visible_tools() {
     );
 
     assert!(
-        hub.call_app_tool(&scope, "fixture", "model_only", json!({}))
+        hub.call_app_tool(&scope, &chart_app, "model_only", json!({}))
             .await
             .is_err()
     );
     assert!(
-        hub.call_app_tool(&scope, "fixture", "refresh", json!([1]))
+        hub.call_app_tool(&scope, &chart_app, "refresh", json!([1]))
             .await
             .is_err()
     );
-    // rein's own tools are not the app's server.
+    // rein's own tools are not the app's server, whatever the app names.
     assert!(
-        hub.call_app_tool(&scope, "rein", "echo", json!({"message": "x"}))
+        hub.call_app_tool(&scope, &chart_app, "echo", json!({"message": "x"}))
+            .await
+            .is_ok(),
+        "the fixture's own echo is its server's tool"
+    );
+    let mut rein_app = chart_app.clone();
+    rein_app.server = "test".into();
+    rein_app.server_id = hub.server_identity("test").await;
+    assert!(rein_app.server_id.is_none(), "a provider has no identity");
+    assert!(
+        hub.call_app_tool(&scope, &rein_app, "echo", json!({"message": "x"}))
             .await
             .is_err()
-    );
-    assert!(
-        !hub.app_tool_info(&scope, "rein", "echo")
-            .await
-            .unwrap()
-            .callable
     );
 
     // A thread whose scope leaves the server out cannot reach it through an app.
     let narrowed = thread_scope("thr_tools").with_servers(vec!["other".into()]);
     assert!(
-        hub.call_app_tool(&narrowed, "fixture", "refresh", json!({}))
+        hub.call_app_tool(&narrowed, &chart_app, "refresh", json!({}))
             .await
             .is_err()
     );
     assert!(
-        hub.read_app_document(&narrowed, "fixture", "ui://fixture/chart.html", 0, None)
+        hub.read_app_document(&narrowed, &chart_app, 0, None)
             .await
             .is_err()
     );
     assert!(
-        hub.read_app_resource(&narrowed, "fixture", "fixture://greeting")
+        hub.read_app_resource(&narrowed, &chart_app, "ui://fixture/data.json")
+            .await
+            .is_err()
+    );
+    // Only the server's ui:// resources, never its other ones.
+    assert!(
+        hub.read_app_resource(&scope, &chart_app, "fixture://greeting")
             .await
             .is_err()
     );
     let contents = hub
-        .read_app_resource(&scope, "fixture", "fixture://greeting")
+        .read_app_resource(&scope, &chart_app, "ui://fixture/data.json")
         .await
         .unwrap();
-    assert_eq!(contents[0]["text"], "hello from the fixture");
+    assert_eq!(contents[0]["text"], "{\"n\":1}");
 }
 
 #[tokio::test]
@@ -325,13 +455,14 @@ async fn turning_apps_off_stops_the_view_but_not_the_tool() {
         hub.take_app_call(&ThreadId::new("thr_off"), "mcp__rein__fixture__chart", None)
             .is_none()
     );
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
     assert!(
-        hub.read_app_document(&scope, "fixture", "ui://fixture/chart.html", 0, None)
+        hub.read_app_document(&scope, &chart, 0, None)
             .await
             .is_err()
     );
     assert!(
-        hub.call_app_tool(&scope, "fixture", "refresh", json!({}))
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
             .await
             .is_err()
     );

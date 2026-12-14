@@ -17,7 +17,7 @@ use rein_protocol::{
     McpRequest, McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpSharePolicy,
     McpToolInfo, McpTransportInput, McpTransportView, ProtoError, ProtoErrorCode,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::import::{self, ImportError, ImportedServer, ImportedTransport};
@@ -230,6 +230,14 @@ pub struct ResolvedTool {
     pub definition: ToolDefinition,
     /// Where to execute it.
     pub source: ToolSource,
+}
+
+/// The server an app request reaches (ADR-149).
+struct AppServer {
+    /// Its current name.
+    name: String,
+    /// Its identity, as journaled with the app.
+    identity: String,
 }
 
 struct RemoteBinding {
@@ -571,6 +579,10 @@ impl McpHub {
         }
         self.registry.remove_shares_for(&record.id).await?;
         self.registry.remove(&record.id).await?;
+        // The apps switch is this computer's choice about this server; a new
+        // server added later under the same name starts with apps on.
+        self.registry.set_apps_disabled(&record.name, false).await?;
+        self.app_documents.forget_server(&record.id);
         self.grants.send_modify(|version| *version += 1);
         // Every grant for the server is gone; so is every card waiting on one.
         self.invalidate_approvals(&ApprovalFilter::server(record.name.clone()));
@@ -1512,8 +1524,8 @@ impl McpHub {
             return Err(HubError::NotFound(name));
         }
         self.registry.set_apps_disabled(&name, !enabled).await?;
-        if !enabled {
-            self.app_documents.forget_server(&name);
+        if !enabled && let Some(identity) = self.server_identity(&name).await {
+            self.app_documents.forget_server(&identity);
         }
         self.list_servers()
             .await?
@@ -1548,10 +1560,14 @@ impl McpHub {
         if !self.apps_enabled(&tool.server).await {
             return;
         }
+        let Some(server_id) = self.server_identity(&tool.server).await else {
+            return;
+        };
         self.app_calls.record(
             thread_id,
             crate::apps::AppCall {
                 server: tool.server.clone(),
+                server_id,
                 tool: tool.tool.clone(),
                 qualified: tool.qualified.clone(),
                 resource_uri,
@@ -1574,46 +1590,120 @@ impl McpHub {
             .map(|call| call.to_ref())
     }
 
-    /// The upstream tool `tool` of `server` an app may reach under `scope`.
+    /// The identity of the server a call under `name` reaches now: its
+    /// registry id, or `remote:<computer>/<name>` for another computer's
+    /// share. A local record wins over a remote binding of the same name,
+    /// as it does when tools are resolved.
+    pub async fn server_identity(&self, name: &str) -> Option<String> {
+        if let Ok(Some(record)) = self.registry.get(name).await {
+            return Some(record.id);
+        }
+        self.remote_identity(name)
+    }
+
+    fn remote_identity(&self, name: &str) -> Option<String> {
+        self.remotes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .map(|binding| format!("remote:{}/{name}", binding.machine))
+    }
+
+    /// The server an app may reach now (ADR-149), by the identity journaled
+    /// with the call that rendered it.
     ///
-    /// The server must be one the scope may use with its apps on, and the
-    /// tool one of that server's own (never a provider's or another
+    /// The name comes from the journal, never the client. A local server is
+    /// found by its registry id, so a rename keeps the app and a server
+    /// removed and re-added under the same name does not inherit it. A shared
+    /// server must still come from the same computer. The thread's scope must
+    /// still reach the server and its apps must be on.
+    async fn app_server(
+        &self,
+        scope: &McpScope,
+        app: &rein_protocol::McpAppRef,
+    ) -> Result<AppServer, HubError> {
+        let Some(identity) = app.server_id.as_deref() else {
+            return Err(HubError::Invalid(
+                "this app was shown by an older rein; run the tool again".into(),
+            ));
+        };
+        let records = self.visible_records(scope).await?;
+        let name = if identity.starts_with("remote:") {
+            let name = names::normalise_server_name(&app.server);
+            let local = matches!(self.registry.get(&name).await, Ok(Some(_)));
+            (!local
+                && self.remote_identity(&name).as_deref() == Some(identity)
+                && records.iter().any(|record| record.name == name))
+            .then_some(name)
+        } else {
+            records
+                .iter()
+                .find(|record| record.id == identity)
+                .map(|record| record.name.clone())
+        };
+        let Some(name) = name else {
+            return Err(HubError::Invalid(format!(
+                "\"{}\" is not the server that showed this app any more",
+                app.server
+            )));
+        };
+        if !self.apps_enabled(&name).await {
+            return Err(HubError::Invalid(format!(
+                "MCP Apps are off for \"{name}\" on this computer"
+            )));
+        }
+        Ok(AppServer {
+            name,
+            identity: identity.to_owned(),
+        })
+    }
+
+    /// The upstream tool `tool` of the app's own server under `scope`.
+    ///
+    /// The tool is one of that server's own (never a provider's or another
     /// server's), so an app can only drive the server that rendered it.
     async fn app_tool(
         &self,
         scope: &McpScope,
-        server: &str,
+        app: &rein_protocol::McpAppRef,
         tool: &str,
     ) -> Result<ResolvedTool, HubError> {
-        let server = names::normalise_server_name(server);
-        if !self.apps_enabled(&server).await {
-            return Err(HubError::Invalid(format!(
-                "MCP Apps are off for \"{server}\" on this computer"
-            )));
-        }
-        self.resolved_tools(scope)
+        let server = self.app_server(scope, app).await?;
+        self.server_tool(scope, &server.name, tool)
+            .await?
+            .ok_or_else(|| {
+                HubError::Invalid(format!(
+                    "\"{}\" has no tool \"{tool}\" this thread may use",
+                    server.name
+                ))
+            })
+    }
+
+    async fn server_tool(
+        &self,
+        scope: &McpScope,
+        server: &str,
+        tool: &str,
+    ) -> Result<Option<ResolvedTool>, HubError> {
+        Ok(self
+            .resolved_tools(scope)
             .await?
             .into_iter()
             .find(|candidate| {
                 candidate.server == server
                     && candidate.tool == tool
-                    && matches!(&candidate.source, ToolSource::Upstream(name) if *name == server)
-            })
-            .ok_or_else(|| {
-                HubError::Invalid(format!(
-                    "\"{server}\" has no tool \"{tool}\" this thread may use"
-                ))
-            })
+                    && matches!(&candidate.source, ToolSource::Upstream(name) if name == server)
+            }))
     }
 
     /// What an app may do with one of its server's tools (ADR-149).
     pub async fn app_tool_info(
         &self,
         scope: &McpScope,
-        server: &str,
+        app: &rein_protocol::McpAppRef,
         tool: &str,
     ) -> Result<rein_protocol::McpAppToolInfo, HubError> {
-        Ok(match self.app_tool(scope, server, tool).await {
+        Ok(match self.app_tool(scope, app, tool).await {
             Ok(resolved) => rein_protocol::McpAppToolInfo {
                 callable: crate::apps::callable_by_app(&resolved.definition),
                 read_only: resolved.definition.read_only(),
@@ -1635,17 +1725,19 @@ impl McpHub {
     /// Runs one of an app's own server's tools for it (ADR-149).
     ///
     /// The thread's scope applies as it does to the harness, the tool must
-    /// let apps call it (`visibility` includes `app`), and the result is
-    /// bounded to one transport frame. The client asks the person first for a
-    /// tool that is not read-only; the call is not remembered as a new app.
+    /// let apps call it (its `visibility` includes `app`; a tool without a
+    /// list is visible to both, as the spec and T3 Code read it), and the
+    /// result is bounded to one transport frame. The client asks the person
+    /// first for a tool that is not read-only; the call is not remembered as
+    /// a new app.
     pub async fn call_app_tool(
         &self,
         scope: &McpScope,
-        server: &str,
+        app: &rein_protocol::McpAppRef,
         tool: &str,
         arguments: Value,
     ) -> Result<Value, HubError> {
-        let resolved = self.app_tool(scope, server, tool).await?;
+        let resolved = self.app_tool(scope, app, tool).await?;
         if !crate::apps::callable_by_app(&resolved.definition) {
             return Err(HubError::Invalid(format!(
                 "\"{}\" does not let its MCP App call \"{tool}\"",
@@ -1675,21 +1767,30 @@ impl McpHub {
         serde_json::to_value(result).map_err(|error| HubError::Invalid(error.to_string()))
     }
 
-    /// Reads one of an app's own server's resources for it (ADR-149).
+    /// Reads one of an app's own server's `ui://` resources for it (ADR-149).
+    ///
+    /// Only `ui://` resources: an app never reaches its server's other
+    /// resources (files, databases) through the host.
     pub async fn read_app_resource(
         &self,
         scope: &McpScope,
-        server: &str,
+        app: &rein_protocol::McpAppRef,
         uri: &str,
     ) -> Result<Vec<Value>, HubError> {
-        let server = self.app_server(scope, server).await?;
+        if !crate::apps::is_app_resource_uri(uri) {
+            return Err(HubError::Invalid(
+                "an app may read only its server's ui:// resources".into(),
+            ));
+        }
+        let server = self.app_server(scope, app).await?;
         let contents = self
             .upstreams
-            .read_resource(&server, uri)
+            .read_resource(&server.name, uri)
             .await
             .map_err(HubError::Upstream)?;
         let contents = contents
             .into_iter()
+            .filter(|content| content.uri == uri)
             .map(|content| serde_json::to_value(content).unwrap_or(Value::Null))
             .collect::<Vec<_>>();
         let size = serde_json::to_vec(&contents).map_or(usize::MAX, |bytes| bytes.len());
@@ -1701,35 +1802,49 @@ impl McpHub {
         Ok(contents)
     }
 
-    /// The server an app request names, if the scope may use it and its
-    /// apps are on.
-    async fn app_server(&self, scope: &McpScope, server: &str) -> Result<String, HubError> {
-        let server = names::normalise_server_name(server);
-        let visible = self
-            .visible_records(scope)
-            .await?
-            .iter()
-            .any(|record| record.name == server);
-        if !visible {
-            return Err(HubError::Invalid(format!(
-                "\"{server}\" is not available to this thread"
-            )));
-        }
-        if !self.apps_enabled(&server).await {
-            return Err(HubError::Invalid(format!(
-                "MCP Apps are off for \"{server}\" on this computer"
-            )));
-        }
-        Ok(server)
-    }
-
     /// One part of an app's document (ADR-149).
     ///
-    /// The resource must be one a tool of `server` declares, so this reads
-    /// app views only, never arbitrary resources. Offset `0` fetches it from
-    /// the server; later parts come from the copy fetched then, and are
-    /// refused when `digest` no longer names that copy.
+    /// The resource is the one journaled with the call, and a tool of the
+    /// app's server must still declare it. Offset `0` fetches it from the
+    /// server; later parts come from the copy fetched then, and are refused
+    /// when `digest` no longer names that copy. The first part carries the
+    /// rendering tool's full definition for the app's `toolInfo`.
     pub async fn read_app_document(
+        &self,
+        scope: &McpScope,
+        app: &rein_protocol::McpAppRef,
+        offset: u64,
+        digest: Option<&str>,
+    ) -> Result<rein_protocol::McpAppDocument, HubError> {
+        let server = self.app_server(scope, app).await?;
+        let mut part = self
+            .document_part(
+                scope,
+                &server.name,
+                &server.identity,
+                &app.resource_uri,
+                offset,
+                digest,
+            )
+            .await?;
+        if offset == 0 {
+            part.tool = self
+                .server_tool(scope, &server.name, &app.tool)
+                .await?
+                .and_then(|tool| {
+                    let mut definition = tool.definition;
+                    // The app sees the tool under its own server's name.
+                    definition.name = tool.tool;
+                    serde_json::to_value(definition).ok()
+                });
+        }
+        Ok(part)
+    }
+
+    /// One part of a shared server's app document, for the computer it is
+    /// shared with (ADR-149). Its tunnel carries one 512 KiB frame per
+    /// message, so a large app crosses it in parts too.
+    pub async fn read_shared_app_document(
         &self,
         scope: &McpScope,
         server: &str,
@@ -1737,14 +1852,40 @@ impl McpHub {
         offset: u64,
         digest: Option<&str>,
     ) -> Result<rein_protocol::McpAppDocument, HubError> {
-        let server = self.app_server(scope, server).await?;
+        let server = names::normalise_server_name(server);
+        let Some(identity) = self.registry.get(&server).await?.map(|record| record.id) else {
+            return Err(HubError::NotFound(server));
+        };
+        if !self
+            .visible_records(scope)
+            .await?
+            .iter()
+            .any(|record| record.name == server)
+        {
+            return Err(HubError::Invalid(format!(
+                "\"{server}\" is not shared with this computer"
+            )));
+        }
+        self.document_part(scope, &server, &identity, resource_uri, offset, digest)
+            .await
+    }
+
+    async fn document_part(
+        &self,
+        scope: &McpScope,
+        server: &str,
+        identity: &str,
+        resource_uri: &str,
+        offset: u64,
+        digest: Option<&str>,
+    ) -> Result<rein_protocol::McpAppDocument, HubError> {
         let offset = usize::try_from(offset)
             .map_err(|_| HubError::Invalid("offset is out of range".into()))?;
         let cached = if offset == 0 {
             None
         } else {
             self.app_documents
-                .get(&server, resource_uri)
+                .get(identity, resource_uri)
                 .filter(|cached| Some(cached.digest.as_str()) == digest)
         };
         let document = match cached {
@@ -1755,11 +1896,9 @@ impl McpHub {
                 ));
             }
             None => {
-                let document = self
-                    .fetch_app_document(scope, &server, resource_uri)
-                    .await?;
+                let document = self.fetch_app_document(scope, server, resource_uri).await?;
                 self.app_documents
-                    .put(&server, resource_uri, document.clone());
+                    .put(identity, resource_uri, document.clone());
                 document
             }
         };
@@ -1776,6 +1915,7 @@ impl McpHub {
             csp: document.csp.clone(),
             permissions: document.permissions,
             prefers_border: document.prefers_border,
+            tool: None,
         })
     }
 
@@ -1785,7 +1925,7 @@ impl McpHub {
         server: &str,
         resource_uri: &str,
     ) -> Result<crate::apps::CachedDocument, HubError> {
-        if !resource_uri.starts_with(crate::apps::APP_SCHEME) {
+        if !crate::apps::is_app_resource_uri(resource_uri) {
             return Err(HubError::Invalid(
                 "an app document is a ui:// resource".into(),
             ));
@@ -1801,16 +1941,30 @@ impl McpHub {
                 "no tool of \"{server}\" declares {resource_uri}"
             )));
         }
+        let local = matches!(self.registry.get(server).await, Ok(Some(_)));
+        if !local && self.is_remote(server) {
+            match self.fetch_shared_app_document(server, resource_uri).await {
+                Ok(document) => return Ok(document),
+                // An owner from before ADR-149's peer parts answers only
+                // `resources/read`; a small app still fits one frame.
+                Err(HubError::Upstream(UpstreamError::Rpc(error)))
+                    if error.code == crate::jsonrpc::METHOD_NOT_FOUND => {}
+                Err(error) => return Err(error),
+            }
+        }
         let contents = self
             .upstreams
             .read_resource(server, resource_uri)
             .await
             .map_err(HubError::Upstream)?;
+        // Only the resource asked for, in the app profile: never another
+        // resource the answer happens to carry, and never plain HTML.
         let content = contents
             .iter()
             .find(|content| content.uri == resource_uri)
-            .or_else(|| contents.first())
-            .ok_or_else(|| HubError::Invalid(format!("{resource_uri} has no contents")))?;
+            .ok_or_else(|| {
+                HubError::Invalid(format!("the server did not return {resource_uri}"))
+            })?;
         if !crate::apps::is_app_mime(content.mime_type.as_deref()) {
             return Err(HubError::Invalid(format!(
                 "{resource_uri} is not an MCP App document"
@@ -1832,20 +1986,78 @@ impl McpHub {
                 return Err(HubError::Invalid(format!("{resource_uri} has no contents")));
             }
         };
-        if html.len() > crate::apps::MAX_APP_HTML_BYTES {
-            return Err(HubError::Invalid(format!(
-                "{resource_uri} is larger than {} MiB",
-                crate::apps::MAX_APP_HTML_BYTES / 1_048_576
-            )));
-        }
         let meta = content.meta.as_ref();
-        Ok(crate::apps::CachedDocument {
-            digest: crate::apps::document_digest(&html),
-            html: html.into(),
-            csp: crate::apps::parse_csp(meta),
-            permissions: crate::apps::parse_permissions(meta),
-            prefers_border: crate::apps::prefers_border(meta),
-        })
+        crate::apps::CachedDocument::new(
+            html,
+            crate::apps::parse_csp(meta),
+            crate::apps::parse_permissions(meta),
+            crate::apps::prefers_border(meta),
+        )
+        .map_err(HubError::Invalid)
+    }
+
+    /// Reads a shared server's app document from its owner a part at a time
+    /// (`rein/readAppDocument`), and puts it back together.
+    async fn fetch_shared_app_document(
+        &self,
+        server: &str,
+        resource_uri: &str,
+    ) -> Result<crate::apps::CachedDocument, HubError> {
+        let mut html = String::new();
+        let mut offset = 0u64;
+        let mut first: Option<rein_protocol::McpAppDocument> = None;
+        for _ in 0..crate::apps::MAX_DOCUMENT_PARTS {
+            let digest = first.as_ref().map(|first| first.digest.clone());
+            let value = self
+                .upstreams
+                .request(
+                    server,
+                    crate::apps::PEER_DOCUMENT_METHOD,
+                    json!({"uri": resource_uri, "offset": offset, "digest": digest}),
+                )
+                .await
+                .map_err(HubError::Upstream)?;
+            let part: rein_protocol::McpAppDocument = serde_json::from_value(value)
+                .map_err(|error| HubError::Invalid(format!("a bad app part: {error}")))?;
+            if part.offset != offset
+                || part.resource_uri != resource_uri
+                || first
+                    .as_ref()
+                    .is_some_and(|first| first.digest != part.digest)
+            {
+                return Err(HubError::Invalid(
+                    "the app changed while it was loading; open it again".into(),
+                ));
+            }
+            html.push_str(&part.html);
+            if html.len() > crate::apps::MAX_APP_HTML_BYTES {
+                return Err(HubError::Invalid(format!(
+                    "{resource_uri} is larger than {} MiB",
+                    crate::apps::MAX_APP_HTML_BYTES / 1_048_576
+                )));
+            }
+            let next = part.next_offset;
+            let first = first.get_or_insert(part);
+            match next {
+                None => {
+                    if crate::apps::document_digest(&html) != first.digest {
+                        return Err(HubError::Invalid(
+                            "the app arrived damaged; open it again".into(),
+                        ));
+                    }
+                    return crate::apps::CachedDocument::new(
+                        html,
+                        first.csp.clone(),
+                        first.permissions,
+                        first.prefers_border,
+                    )
+                    .map_err(HubError::Invalid);
+                }
+                Some(next) if next > offset => offset = next,
+                Some(_) => return Err(HubError::Invalid("a bad app part".into())),
+            }
+        }
+        Err(HubError::Invalid("the app has too many parts".into()))
     }
 
     /// Lists resources with upstream URIs namespaced so two servers cannot

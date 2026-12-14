@@ -864,6 +864,23 @@ impl McpService {
                     .map_err(hub_error)?;
                 Ok(json!({ "contents": contents }))
             }
+            // A shared app's document, a part at a time, so a large app
+            // crosses the 512 KiB tunnel frame (ADR-149).
+            rein_mcp::apps::PEER_DOCUMENT_METHOD => {
+                let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+                    RpcErrorObject::new(jsonrpc::INVALID_PARAMS, "the app document needs a uri")
+                })?;
+                let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                let digest = params.get("digest").and_then(Value::as_str);
+                let part = self
+                    .hub
+                    .read_shared_app_document(&scope, server, uri, offset, digest)
+                    .await
+                    .map_err(hub_error)?;
+                serde_json::to_value(part).map_err(|error| {
+                    RpcErrorObject::new(jsonrpc::INTERNAL_ERROR, error.to_string())
+                })
+            }
             "prompts/list" => {
                 let prompts = self
                     .hub
