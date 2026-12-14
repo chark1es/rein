@@ -8,7 +8,15 @@ import type { ConnectDevice, MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import type { AppState } from "@/lib/store/appStore";
-import { COMPUTER_NAME_MAX, checkComputerName, renameRoute } from "./computerName";
+import { ReinRequestError } from "@/lib/client/errors";
+import {
+  COMPUTER_NAME_MAX,
+  checkComputerName,
+  isOlderRelayAnswer,
+  type RenameRoute,
+  renameComputer,
+  renameRoute,
+} from "./computerName";
 import { applyComputerName, refresh, refreshMachines, remoteStore } from "./remoteStore";
 
 const initial = remoteStore.getState();
@@ -205,6 +213,70 @@ describe("a computer's name (ADR-141)", () => {
     expect(renameRoute({ key: null, machineId: "m1" }, connected(true), false)).toEqual({
       kind: "none",
       why: "unreachable",
+    });
+  });
+
+  it("tells an older rein-connect's bare 404 or 405 apart from a missing machine", async () => {
+    // What the connect client builds from a bare status (connect.ts).
+    const bare = (status: number) =>
+      Object.assign(new Error(`HTTP ${status}`), { status, code: "connect_error", hint: null });
+    expect(isOlderRelayAnswer(bare(404))).toBe(true);
+    expect(isOlderRelayAnswer(bare(405))).toBe(true);
+    expect(isOlderRelayAnswer({ status: 404 })).toBe(true);
+    const missing = Object.assign(new Error("machine does not exist"), {
+      status: 404,
+      code: "machine_not_found",
+      hint: null,
+    });
+    expect(isOlderRelayAnswer(missing)).toBe(false);
+    expect(isOlderRelayAnswer(bare(500))).toBe(false);
+    expect(isOlderRelayAnswer(null)).toBe(false);
+  });
+
+  describe("a computer that refuses the rename", () => {
+    const forbidden = () =>
+      new ReinRequestError({
+        code: "forbidden",
+        message: "renaming this computer needs the `admin` permission",
+        hint: "",
+      } as unknown as ConstructorParameters<typeof ReinRequestError>[0]);
+    const daemonRoute = (request: ReturnType<typeof vi.fn>): RenameRoute => ({
+      kind: "daemon",
+      key: "local",
+      client: { request } as unknown as ReinClient,
+    });
+    const ref = { key: "local", machineId: "m1" };
+
+    it("is renamed through rein-connect when this device is signed in", async () => {
+      remoteStore.setState({
+        ...initial,
+        phase: "signed_in",
+        user: { id: "u1", email: null, display_name: null, avatar_url: null },
+        machines: [machine("m1", "atlas")],
+      } as never);
+      const renameMachine = vi.fn(() =>
+        Promise.resolve({ machine_id: "m1", name: "Studio" }),
+      );
+      setConnectClient({ renameMachine } as unknown as ConnectClient);
+      const request = vi.fn(() => Promise.reject(forbidden()));
+      await expect(renameComputer(ref, "Studio", "atlas", daemonRoute(request))).resolves.toBe(
+        true,
+      );
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(renameMachine).toHaveBeenCalledTimes(1);
+      expect(renameMachine).toHaveBeenCalledWith("m1", "Studio");
+      expect(remoteStore.getState().machines[0]?.name).toBe("Studio");
+    });
+
+    it("says the computer refused when this device is signed out", async () => {
+      remoteStore.setState({ ...initial, user: null });
+      const renameMachine = vi.fn();
+      setConnectClient({ renameMachine } as unknown as ConnectClient);
+      const request = vi.fn(() => Promise.reject(forbidden()));
+      await expect(renameComputer(ref, "Studio", "atlas", daemonRoute(request))).resolves.toBe(
+        false,
+      );
+      expect(renameMachine).not.toHaveBeenCalled();
     });
   });
 });

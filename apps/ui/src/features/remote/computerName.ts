@@ -19,6 +19,7 @@ import {
   pushToast,
 } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { CONNECT_ERROR_NO_CODE } from "./connect";
 import { connectionOf, keyForMachine } from "./machineStatus";
 import { remoteErrorText, toRemoteError } from "./remoteError";
 import { getRemoteState, renameMachineOnRelay } from "./remoteStore";
@@ -127,18 +128,29 @@ export function renameRoute(
 }
 
 /**
+ * Whether rein-connect answered as one older than computer names does: no
+ * such route (404 or 405) and no error code of its own. The connect client
+ * gives such a bare status {@link CONNECT_ERROR_NO_CODE}; a current
+ * rein-connect's 404 says `machine_not_found`.
+ */
+export function isOlderRelayAnswer(error: unknown): boolean {
+  const { status, code } = (error ?? {}) as { status?: number; code?: string };
+  return (status === 404 || status === 405) && (!code || code === CONNECT_ERROR_NO_CODE);
+}
+
+/**
  * Renames a computer, or says why it couldn't. `raw` is what the person
  * typed; an empty name gives the computer its host name. Resolves whether it
- * was renamed.
+ * was renamed. `route` is where it goes, {@link renameRoute} unless given.
  */
 export async function renameComputer(
   ref: ComputerRef,
   raw: string,
   current: string,
+  route: RenameRoute = renameRoute(ref),
 ): Promise<boolean> {
   const check = checkComputerName(raw);
   if (!check.ok) return false;
-  const route = renameRoute(ref);
   const failed = (description: string) => {
     pushToast({
       variant: "error",
@@ -170,12 +182,8 @@ export async function renameComputer(
     return failed(i18n.t(`settings:hosts.rename.${route.why}`, { name: current }));
   } catch (error) {
     if (error instanceof ReinRequestError) return failed(error.proto.message);
-    const status = (error as { status?: number; code?: string } | null)?.status;
-    const code = (error as { code?: string } | null)?.code;
     // A rein-connect older than computer names has no such route.
-    if ((status === 404 || status === 405) && !code) {
-      return failed(i18n.t("settings:hosts.rename.olderRelay"));
-    }
+    if (isOlderRelayAnswer(error)) return failed(i18n.t("settings:hosts.rename.olderRelay"));
     return failed(remoteErrorText(toRemoteError(error)));
   }
 }
