@@ -338,6 +338,11 @@ export function CustomThemeEditor() {
   );
 }
 
+// i18n-ignore-next-line: CSS source, the same in every language
+const CSS_EXAMPLE = '[data-slot="button"] {\n  border-radius: 4px;\n}';
+// i18n-ignore-next-line: the URL flag itself, typed as is in every language
+const SAFE_MODE_FLAG = "?safe-mode";
+
 /** Custom CSS: what it is, what can go wrong, and the way back. */
 export function CustomCssSection() {
   const { t } = useTranslation(["settings", "common"]);
@@ -387,7 +392,7 @@ export function CustomCssSection() {
           className="q-css-input q-mono"
           value={draft}
           spellCheck={false}
-          placeholder={'[data-slot="button"] {\n  border-radius: 4px;\n}'}
+          placeholder={CSS_EXAMPLE}
           aria-invalid={problem ? true : undefined}
           aria-describedby={`${textId}-help`}
           onChange={(event) => {
@@ -412,7 +417,7 @@ export function CustomCssSection() {
           <p>{t("appearance.css.risks")}</p>
           <p>
             {t("appearance.css.recover")} <ShortcutCaps command="appearance.reset" />{" "}
-            {t("appearance.css.recoverUrl")} <code>?safe-mode</code>
+            {t("appearance.css.recoverUrl")} <code>{SAFE_MODE_FLAG}</code>
           </p>
         </div>
       </div>

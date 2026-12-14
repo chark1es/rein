@@ -154,6 +154,7 @@ export const UI_FLOOR = 3;
 
 function must(value: string): Oklch {
   const color = parseColor(value);
+  // i18n-ignore-next-line: a seed that does not parse is a bug, never shown to the person
   if (!color) throw new Error(`not a colour: ${value}`);
   return color;
 }

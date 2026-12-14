@@ -86,7 +86,7 @@ export function currentTerminalTheme(): ITheme {
   const base = terminalTheme(dark);
   const root = document.documentElement;
   if (root.getAttribute("data-terminal-theme") === "dark") return base;
-  const palette = root.dataset.palette;
+  const palette = root.getAttribute("data-palette");
   if (!palette || palette === "quiet") return base;
   const style = getComputedStyle(root);
   const read = (name: string): string | null => {
