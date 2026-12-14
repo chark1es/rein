@@ -364,7 +364,7 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     expect(calls.setThreadsGroup).not.toHaveBeenCalled();
   });
 
-  it("reads leaving from the pointer: an off-centre grab released just inside Settled stays", () => {
+  it("reads the pointer when the list does not reorder: an off-centre grab released just inside Settled stays", () => {
     // The row's centre is still above the Settled heading, but the pointer
     // is 8 px inside it: that is a release over Settled, not outside the group.
     if (!getThreadSettings().openSections.settled) toggleSection("settled");
@@ -398,6 +398,44 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     moveTo(over);
     expect(row("r1")?.textContent).not.toContain("Remove from group");
     release(over);
+    expect(calls.setThreadsGroup).not.toHaveBeenCalled();
+  });
+
+  it("reads one landing when the list reorders: a top-half grab settled by dragging keeps its group", () => {
+    // One computer, so the list reorders and the drop follows the row's
+    // centre. The centre has crossed the Settled heading while the pointer
+    // is still 5 px above it: the cue says Settle, and the release settles
+    // the thread and keeps it in its group, as the cue says.
+    if (!getThreadSettings().openSections.settled) toggleSection("settled");
+    renderList([
+      ...ROWS,
+      thread("done", {
+        title: "Done thread",
+        settled_override: "settled",
+        section: "settled",
+        tab: "settled",
+      }),
+    ]);
+    stubLayout(
+      () => document.querySelector("[data-group-drop='g1']"),
+      (y) => y < 40,
+    );
+    const measured = [...document.querySelectorAll("[data-drag-item], [data-drag-marker]")];
+    const heading = measured.findIndex(
+      (element) => element.getAttribute("data-drag-marker") === "settled-header",
+    );
+    const grabbed = measured.findIndex(
+      (element) => element.getAttribute("data-drag-item") === "r1",
+    );
+    expect(heading).toBeGreaterThan(grabbed);
+    // Grabbed 5 px below the row's top edge.
+    press(row("r1") as HTMLElement, grabbed * ROW + 5);
+    const above = heading * ROW - 5;
+    moveTo(above);
+    expect(row("r1")?.textContent).toContain("Settle");
+    expect(row("r1")?.textContent).not.toContain("Remove from group");
+    release(above);
+    expect(getState().dropOverlay?.threads.r1?.settled_override).toBe("settled");
     expect(calls.setThreadsGroup).not.toHaveBeenCalled();
   });
 

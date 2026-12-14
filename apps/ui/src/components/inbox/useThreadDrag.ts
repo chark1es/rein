@@ -326,9 +326,20 @@ export function useThreadDrag(input: {
         ? { top: current.rootTop, line: pinLine }
         : null;
     const centers = current.measured.map((entry) => entry.center);
-    const slot = slotAt(centers, draggedIndex, dropProbe(source.center + delta, pointer, edge));
     const inList = overList(scroller, current.clientX, current.clientY);
     const arrange = latest.current.arrange !== false;
+    // One reading says where the drop lands, and it decides everything a
+    // release does: the section move, its cue, and whether the thread leaves
+    // its group (ADR-145), so the cue can never disagree with the outcome.
+    // A list that reorders reads the row's centre, as T3 sorts, and opens
+    // the gap there; one that does not (rows of several computers) moves no
+    // row, so it reads the pointer.
+    const slot = slotAt(
+      centers,
+      draggedIndex,
+      dropProbe(arrange ? source.center + delta : pointer, pointer, edge),
+    );
+    const landing = inList ? resolveDropTarget(items, current.key, slot) : null;
     // A thread group under the pointer takes the drop (ADR-145): over
     // another group's block it joins that group; dragged off its own
     // group's block, it leaves it.
@@ -341,21 +352,8 @@ export function useThreadDrag(input: {
         ? groupUnder(root, current.row, current.clientX, current.clientY)
         : null;
     const joins = under !== null && under !== own ? under : null;
-    // Where the row lands when the list reorders: read from the row's
-    // centre, as T3 sorts.
-    const target =
-      arrange && joins === null && inList ? resolveDropTarget(items, current.key, slot) : null;
-    // Which section the pointer is over, whether or not this list reorders
-    // (with rows of several computers it does not): joining or leaving a
-    // group follows the pointer, so a row grabbed off-centre and released
-    // just inside Settled never counts as leaving its group (ADR-145).
-    const spot = inList
-      ? resolveDropTarget(
-          items,
-          current.key,
-          slotAt(centers, draggedIndex, dropProbe(pointer, pointer, edge)),
-        )
-      : null;
+    // A section move only where the list reorders and no group takes the drop.
+    const target = arrange && joins === null ? landing : null;
     const thread = threads[current.key];
     const plan =
       target && thread
@@ -375,14 +373,14 @@ export function useThreadDrag(input: {
           })
         : null;
     const valid = plan !== null && plan.kind !== "none";
-    // Only a release outside the group, in Pinned or Active, leaves it.
+    // Only a landing outside the group, in Pinned or Active, leaves it.
     // Settling by dragging keeps the thread in its group, as in T3, and so
     // does a release anywhere else.
     const leaves =
       own !== null &&
       joins === null &&
       under !== own &&
-      (spot?.section === "pinned" || spot?.section === "active");
+      (landing?.section === "pinned" || landing?.section === "active");
     current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
     current.plan = valid ? plan : null;
     current.dropSection = valid && target ? target.section : null;
