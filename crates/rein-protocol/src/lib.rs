@@ -64,6 +64,7 @@ mod terminal;
 mod text_generation;
 mod transport;
 mod usage;
+pub mod workflows;
 mod worktrees;
 
 pub use acp_agent::{
@@ -159,6 +160,12 @@ pub use memory::{
     MemoryRevision, MemoryScope, MemoryScopeInput, MemoryScopeKind, MemorySettings,
     MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView,
     MemoryTier, MemoryVerification,
+};
+pub use workflows::{
+    WORKFLOW_RUNS_PAGE_MAX, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
+    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
+    WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView, WorkflowStepInfo, WorkflowStepKind,
+    WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use projects::{

@@ -533,6 +533,8 @@ pub enum Topic {
     Proxy,
     /// Memory changes and injections (ADR-085).
     Memory,
+    /// Workflow definitions, runs and questions (ADR-152).
+    Workflows,
     /// Everything the connection is allowed to see.
     All,
 }

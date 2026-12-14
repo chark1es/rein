@@ -1969,6 +1969,7 @@ impl Connection {
                             usage_prices: true,
                             usage_hidden_models: true,
                             memory: true,
+                            workflows: true,
                             usage_model_merges: true,
                             journal_id: self.state.manager.journal_id().await,
                             self_update: Some(
