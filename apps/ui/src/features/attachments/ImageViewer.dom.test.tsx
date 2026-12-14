@@ -43,7 +43,8 @@ const images = [image("att_1", "one.png"), image("att_2", "two.png"), image("att
 async function openViewer(name: RegExp) {
   render(<MessageAttachments attachments={images} />);
   fireEvent.click(screen.getByRole("button", { name }));
-  return screen.findByRole("dialog");
+  await screen.findByRole("heading", { name });
+  return screen.getByRole("dialog");
 }
 
 describe("the image viewer", () => {
@@ -114,7 +115,8 @@ describe("the image viewer", () => {
       render(<MessageAttachments attachments={twice} />);
       expect(screen.getAllByRole("button", { name: /one\.png/ })).toHaveLength(2);
       fireEvent.click(screen.getAllByRole("button", { name: /one\.png/ })[1] as HTMLElement);
-      const viewer = await screen.findByRole("dialog");
+      await screen.findByRole("heading", { name: "one.png" });
+      const viewer = screen.getByRole("dialog");
       expect(within(viewer).getByText("2 of 3")).toBeTruthy();
       expect(viewer.querySelectorAll(".q-viewer-slide")).toHaveLength(3);
       fireEvent.click(within(viewer).getByRole("button", { name: "Previous image" }));
@@ -171,7 +173,7 @@ describe("the image viewer", () => {
   it("shows a lone image without a pager", async () => {
     render(<MessageAttachments attachments={[images[0] as Attachment]} />);
     fireEvent.click(screen.getByRole("button", { name: /one\.png/ }));
-    await screen.findByRole("dialog");
+    await screen.findByRole("heading", { name: "one.png" });
     expect(screen.queryByRole("button", { name: "Next image" })).toBeNull();
   });
 });
