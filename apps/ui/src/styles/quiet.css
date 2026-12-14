@@ -12454,6 +12454,13 @@ button.q-upd-notes {
   line-height: 20px;
   color: var(--fg-2);
 }
+/* The lingering note under it: the same column, smaller, before the buttons. */
+.q-ssh-done-note {
+  margin: -6px 0 14px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
 /* Settings → Hosts → Over SSH. */
 .q-ssh-group-head {
   display: flex;

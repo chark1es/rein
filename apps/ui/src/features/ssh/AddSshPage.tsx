@@ -186,10 +186,10 @@ function ReportRow({ label, value, ok }: { label: string; value: string; ok: boo
 }
 
 /** Says rein stops when the person signs out of `host`, where systemd says so. */
-function LingerNote({ host }: { host: string }) {
+function LingerNote({ host, className = "q-pair-note" }: { host: string; className?: string }) {
   const { t } = useTranslation(["ssh"]);
   return (
-    <p className="q-pair-note">
+    <p className={className}>
       <Trans
         t={t}
         i18nKey="report.lingerNote"
@@ -533,7 +533,7 @@ export function AddSshPage() {
               <h2 className="q-ssh-done-title">{t("done.title", { name })}</h2>
               <p className="q-ssh-done-body">{t("done.body")}</p>
               {phase.added.report.linger === false ? (
-                <LingerNote host={phase.added.computer.target} />
+                <LingerNote host={phase.added.computer.target} className="q-ssh-done-note" />
               ) : null}
               <div className="q-ssh-acts">
                 <button type="button" className="q-btn ghost" onClick={goBack}>
