@@ -15,6 +15,17 @@ All notable changes to rein are recorded here. The format follows
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
 
+### Changed
+
+- **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
+  should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
+  and "or start without a project" sits under it. When the sentence does not fit, it stacks. The
+  composer sits just above the middle of the view, so notices no longer move it, and it slides
+  down while the thread starts. The row under it holds the computer, **Local** or **New
+  worktree**, **From origin** and the permission mode. A draft opened over a thread gets the same
+  heading. On a phone the heading sits in the middle of the screen with the computer under it,
+  and the composer waits at the bottom. The box asks "Ask anything".
+
 ### Fixed
 
 - **Two computers with the same name stay two computers.** Signing a second computer in under a

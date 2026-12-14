@@ -14,6 +14,10 @@ const mock = vi.hoisted(() => {
     machines: Record<string, { name: string; named?: boolean }>;
     threads: Record<string, unknown>;
     logs: Record<string, unknown>;
+    /** One computer: the heading's project list reads these. */
+    focus: string | null;
+    elsewhere: Record<string, unknown>;
+    machines: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -29,6 +33,9 @@ const mock = vi.hoisted(() => {
     machines: {},
     threads: {},
     logs: {},
+    focus: null,
+    elsewhere: {},
+    machines: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
@@ -91,6 +98,8 @@ const mock = vi.hoisted(() => {
     running: new Set<string>(),
     /** The phone layout is on. */
     phone: false,
+    /** The window's height, which `(max-height: …)` queries answer from. */
+    height: 900,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
     /** Every tray matcher the draft asked to clear. */
@@ -100,14 +109,21 @@ const mock = vi.hoisted(() => {
   };
 });
 
-vi.mock("@/features/projects/store", async (importOriginal) => ({
-  shortPath: (await importOriginal<typeof import("@/features/projects/store")>()).shortPath,
-  useProjects: (selector: (value: unknown) => unknown) =>
-    selector({ projects: mock.projects, home: mock.home }),
-}));
+vi.mock("@/features/projects/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/features/projects/store")>();
+  return {
+    shortPath: real.shortPath,
+    placesOf: real.placesOf,
+    useProjects: (selector: (value: unknown) => unknown) =>
+      selector({ projects: mock.projects, home: mock.home, byMachine: {} }),
+    // The heading's project list has its own test (DraftHero.test.tsx).
+    useProjectGroups: () => [],
+  };
+});
 
 // The computer chip has its own test; with one computer it is the host chip.
-vi.mock("./DraftMachineChip", () => ({
+vi.mock("./DraftMachineChip", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./DraftMachineChip")>()),
   DraftMachineChip: ({ fallback }: { fallback: unknown }) => fallback,
 }));
 
@@ -130,6 +146,13 @@ vi.mock("@/lib/store/appStore", () => ({
   startRunning: (startId: string) => mock.running.has(startId),
   closeNewThread: mock.closeNewThread,
   openNewThread: mock.openNewThread,
+  // The heading's project list (`useProjectChooser`) with one computer.
+  connectedMachines: () => [],
+  sliceFor: (_key: string | null, state: unknown) => state,
+  openNewThreadOn: vi.fn(),
+  openNewChat: vi.fn(),
+  openAddProject: vi.fn(),
+  closeNewThreadChooser: vi.fn(),
   startIdsSupported: () => mock.startIds,
   newStartId: () => `start-${++mock.startCounter}`,
 }));
@@ -152,6 +175,12 @@ vi.mock("@/features/proxy/proxyStore", () => ({
 
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.phone,
+  // A short window (a phone with its keyboard up) is the only other query the draft asks.
+  useMediaQuery: (query: string) => {
+    const max = /max-height:\s*(\d+)px/.exec(query);
+    return max ? mock.height <= Number(max[1]) : false;
+  },
+  usePrefersReducedMotion: () => false,
 }));
 
 // Dictation stands in as a button that adds spoken words after the box's text,
@@ -254,6 +283,19 @@ const CLAUDE = native("claude_code", [
   listed("model-a", "Model A"),
 ]);
 const CODEX = native("codex", [listed("model-c", "Model C", true), listed("model-d")]);
+
+/** The Local / New worktree menu's trigger, when the draft offers it. */
+function workspaceTrigger(): HTMLElement | null {
+  return screen.queryByRole("button", { name: /^Where the agent works:/ });
+}
+
+/** Opens the Local / New worktree menu and picks New worktree. */
+async function chooseWorktree(): Promise<void> {
+  const trigger = workspaceTrigger();
+  if (!trigger) throw new Error("the draft offers a worktree");
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /New worktree/ }));
+}
 
 function textarea(): HTMLTextAreaElement {
   return document.getElementById("new-thread-task") as HTMLTextAreaElement;
@@ -415,6 +457,7 @@ describe("NewThreadView drafts", () => {
     mock.state.ui.newThreadChooserOpen = false;
     mock.state.ui.route = { kind: "thread" };
     mock.phone = false;
+    mock.height = 900;
     // The chooser (or a project's own action) names the folder.
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE };
     mock.harness.agents = [];
@@ -1998,22 +2041,22 @@ describe("NewThreadView drafts", () => {
 
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
 
     // A folder that is not a repository has no worktree to make.
     mock.projects = [{ host: "host_a", path: "/home/you/code", git: false }];
     view.rerender(<NewThreadView />);
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
     expect(screen.getByText("Runs in ~/code.")).toBeTruthy();
 
     mock.projects = [{ host: "host_a", path: "/home/you/code", git: true }];
     view.rerender(<NewThreadView />);
-    expect(screen.getByRole("radio", { name: "New worktree" })).toBeTruthy();
+    expect(workspaceTrigger()).toBeTruthy();
 
     // A project on another machine is not this thread's.
     mock.projects = [{ host: "host_b", path: "/home/you/code", git: true }];
     view.rerender(<NewThreadView />);
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
   });
 
   it("starts a new worktree from origin by default, with a daemon-named branch", async () => {
@@ -2027,7 +2070,7 @@ describe("NewThreadView drafts", () => {
     // Local is the default: the thread runs in the project's own checkout,
     // which needs no sentence spelling out its path.
     expect(screen.queryByText(/Works in your checkout/)).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     // No branch field: the daemon names the worktree's branch.
     expect(screen.queryByRole("textbox", { name: /branch/i })).toBeNull();
     const origin = screen.getByRole("switch", {
@@ -2060,7 +2103,7 @@ describe("NewThreadView drafts", () => {
 
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     fireEvent.click(
       screen.getByRole("switch", { name: "Start the worktree from the remote's default branch" }),
     );
@@ -2076,7 +2119,7 @@ describe("NewThreadView drafts", () => {
     view.unmount();
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     expect(
       screen
         .getByRole("switch", { name: "Start the worktree from the remote's default branch" })
@@ -2101,6 +2144,191 @@ describe("NewThreadView drafts", () => {
     });
   });
 
+  it("docks the composer while a start runs and brings the heading back when it is refused", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const stage = () => document.querySelector(".q-draft-stage");
+    expect(stage()?.hasAttribute("data-docked")).toBe(false);
+    await chooseWorktree();
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    // While the start runs, the composer sits at the bottom, as the thread's will.
+    await waitFor(() => expect(stage()?.hasAttribute("data-docked")).toBe(true));
+
+    await act(async () => answer(false));
+    await screen.findByRole("alert");
+    expect(stage()?.hasAttribute("data-docked")).toBe(false);
+    expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+  });
+
+  it("grows the box with its text, between two lines and about nine", async () => {
+    let scroll = 20;
+    const spy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => scroll);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(textarea().style.height).toBe("52px");
+      scroll = 120;
+      fireEvent.change(textarea(), { target: { value: "a\nb\nc\nd\ne" } });
+      expect(textarea().style.height).toBe("120px");
+      scroll = 900;
+      fireEvent.change(textarea(), { target: { value: "a long one" } });
+      expect(textarea().style.height).toBe("208px");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("measures the box again when its width changes, and not when only its height does", async () => {
+    let scroll = 20;
+    let width = 700;
+    let notify: () => void = () => undefined;
+    const observe = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          notify = callback;
+        }
+        observe = observe;
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const scrollSpy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => scroll);
+    const widthSpy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get")
+      .mockImplementation(() => width);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(observe).toHaveBeenCalledWith(textarea());
+      expect(textarea().style.height).toBe("52px");
+
+      // The window narrows: the same text now wraps to 110 px.
+      scroll = 110;
+      width = 300;
+      act(() => notify());
+      expect(textarea().style.height).toBe("110px");
+
+      // Its own height change comes back as a resize with the same width.
+      textarea().style.height = "77px";
+      act(() => notify());
+      expect(textarea().style.height).toBe("77px");
+    } finally {
+      scrollSpy.mockRestore();
+      widthSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("puts a phone's notices, files and rows in one scroll area over the box, and brings a refused start's actions into view", async () => {
+    mock.createThread.mockResolvedValueOnce(false);
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+    const scrolled: Element[] = [];
+    const scroll = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scroll,
+    });
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const above = screen.getByTestId("draft-above");
+      const composer = screen.getByRole("group", { name: "New thread message" });
+      // The box and its controls row are outside the area; the rows are in it.
+      expect(above.contains(composer)).toBe(false);
+      expect(above.contains(screen.getByRole("button", { name: /Local$/ }))).toBe(true);
+      expect(
+        above.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: /Local$/ }));
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      const alert = await screen.findByRole("alert");
+      expect(above.contains(alert)).toBe(true);
+      const actions = within(alert).getByRole("button", { name: "Start from local branch" })
+        .parentElement as Element;
+      await waitFor(() => expect(scrolled).toContain(actions));
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
+  it("brings a refused start's actions into view on a desktop too, without taking the cursor", async () => {
+    mock.createThread.mockResolvedValueOnce(false);
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    const scrolled: Element[] = [];
+    const scroll = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scroll,
+    });
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      await chooseWorktree();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      textarea().focus();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      const alert = await screen.findByRole("alert");
+      const actions = within(alert).getByRole("button", { name: "Start from local branch" })
+        .parentElement as Element;
+      await waitFor(() => expect(scrolled).toContain(actions), { timeout: 2000 });
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+      expect(alert.closest(".q-draft-stage")).toBeTruthy();
+      // Scrolling moved no focus onto the notice.
+      expect(alert.contains(document.activeElement)).toBe(false);
+    } finally {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
   it("offers the local branch when the remote cannot be reached", async () => {
     mock.createThread.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mock.startError = {
@@ -2114,7 +2342,7 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
+    await chooseWorktree();
     fireEvent.change(textarea(), { target: { value: "build it" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
 
@@ -2141,8 +2369,11 @@ describe("NewThreadView drafts", () => {
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(screen.getByRole("heading", { level: 1, name: "What should we work on?" })).toBeTruthy();
+    // One project picker: the heading's. The header only names the draft,
+    // as T3 Code's does, and the home view has nothing to close.
     expect(screen.getAllByRole("button", { name: /Change project/ })).toHaveLength(1);
-    expect(screen.queryByText("New chat")).toBeNull();
+    expect(screen.getByRole("heading", { level: 2, name: "New chat" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close new thread" })).toBeNull();
   });
 
   it("starts a chat with no folder and no branch controls", async () => {
@@ -2155,7 +2386,7 @@ describe("NewThreadView drafts", () => {
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(screen.getByRole("heading", { name: "New chat" })).toBeTruthy();
-    expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
+    expect(workspaceTrigger()).toBeNull();
     expect(screen.getByText("Runs in a new folder.")).toBeTruthy();
 
     fireEvent.change(textarea(), { target: { value: "plan a trip" } });
@@ -2183,16 +2414,38 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.change(textarea(), { target: { value: "api work" } });
 
-    // The header's project button reopens the chooser.
-    const header = document.querySelector("header");
-    if (!header) throw new Error("the draft has a header");
-    fireEvent.click(within(header).getByRole("button", { name: /Change project/ }));
-    expect(mock.openNewThread).toHaveBeenCalledWith();
+    // The project is picked in the heading: its picker opens the project list.
+    const picker = screen.getByRole("button", { name: /Change project/ });
+    await act(async () => {
+      fireEvent.pointerDown(picker);
+      fireEvent.click(picker);
+    });
+    expect(await screen.findByRole("listbox", { name: "New thread in…" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
 
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "~/code/web" };
     view.rerender(<NewThreadView />);
     await waitFor(() => expect(textarea().value).toBe("web work"));
     expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("api work");
+  });
+
+  it("leaves the cursor on the heading's picker after 'or start without a project'", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "or start without a project" }));
+    expect(mock.openNewThread).toHaveBeenCalledWith({ host: "host_a", chat: true });
+
+    mock.state.ui.newThreadPreset = { host: "host_a", chat: true };
+    view.rerender(<NewThreadView />);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Change project (No project)" }),
+      ),
+    );
   });
 
   it("keeps Start disabled until a project is chosen", async () => {
@@ -2243,8 +2496,392 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("button", { name: "Close new thread" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to inbox" }));
     expect(mock.closeNewThread).toHaveBeenCalled();
+  });
+
+  it("names the screen a phone's back button returns to", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.phone = true;
+    mock.state.ui.route = { kind: "inbox" };
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    // Its name holds the word it shows.
+    expect(screen.getByRole("button", { name: "Back to inbox" }).textContent).toBe("Inbox");
+    view.unmount();
+
+    // Over a thread it goes back to that thread, not the inbox.
+    mock.state.ui.route = { kind: "thread" };
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("button", { name: "Back" }).textContent).toBe("Back");
+    expect(screen.queryByRole("button", { name: "Close new thread" })).toBeNull();
+  });
+
+  it("drops the heading on a short phone and puts the project and computer over the composer", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+    // 390×375: under T3's 380 px of room once the nav bar is taken.
+    mock.height = 375;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    const context = screen.getByTestId("draft-context");
+    expect(within(context).getByRole("button", { name: "Change project (api)" })).toBeTruthy();
+    expect(within(context).getByRole("button", { name: "Host: on atlas" })).toBeTruthy();
+    // It sits over the composer.
+    const composer = screen.getByRole("group", { name: "New thread message" });
+    expect(
+      context.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("measures the heading's room, goes compact when it is short and comes back with a margin", async () => {
+    // The heading is 64 px of text: with its row (64) and padding (48) it
+    // needs 176 px of room.
+    let room = 300;
+    // Every observer the draft makes (the heading's room, the box's width).
+    const callbacks: Array<() => void> = [];
+    const notify = () => {
+      for (const callback of callbacks) callback();
+    };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const heights = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-draft-ph-room") ? room : 0;
+      });
+    const offsets = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === "H1") return 64;
+        return this.getAttribute("data-testid") === "draft-context" ? 44 : 0;
+      });
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const compact = () => screen.queryByTestId("draft-context") !== null;
+      expect(compact()).toBe(false);
+      expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+
+      // Files and a long prompt take the room: under 176 px, compact.
+      room = 150;
+      act(() => notify());
+      expect(compact()).toBe(true);
+      expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+
+      // Giving the row back would make 190 px: not the 192 it waits for.
+      room = 140;
+      act(() => notify());
+      expect(compact()).toBe(true);
+
+      // 150 + 50 = 200 px: the heading comes back, whole.
+      room = 150;
+      act(() => notify());
+      expect(compact()).toBe(false);
+      expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+    } finally {
+      heights.mockRestore();
+      offsets.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("counts the row under the heading as it is laid out, two lines when a chat's chips wrap", async () => {
+    const callbacks: Array<() => void> = [];
+    const notify = () => {
+      for (const callback of callbacks) callback();
+    };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    let row = 96;
+    const heights = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (!this.classList.contains("q-draft-ph-room")) return 0;
+        // Compact, the project and machine row (and its gap) take 50 px of it.
+        return document.querySelector("[data-testid=draft-context]") ? 150 : 200;
+      });
+    const offsets = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === "H1") return 64;
+        if (this.classList.contains("q-ph-hero-row")) return row;
+        return this.getAttribute("data-testid") === "draft-context" ? 44 : 0;
+      });
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = { host: "host_a", chat: true };
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      // Two rows of chips (96 px): 64 + 96 + 48 = 208 px, more than the 200
+      // px of room. One assumed row (64 px) would have called it a fit.
+      expect(screen.queryByTestId("draft-context")).not.toBeNull();
+      // While compact the row is not shown; the last measure still counts.
+      row = 0;
+      act(() => notify());
+      expect(screen.queryByTestId("draft-context")).not.toBeNull();
+    } finally {
+      heights.mockRestore();
+      offsets.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    [568, "a 320×568 phone"],
+    [508, "a 390×508 phone with its keyboard up"],
+    [441, "just over the compact height"],
+  ])("keeps the heading at %i px tall (%s)", async (height) => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+    mock.height = height;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("api");
+    expect(screen.queryByTestId("draft-context")).toBeNull();
+  });
+
+  it("names the computer as T3's phone does: 'on ‹machine›' with a right chevron", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    // Its name holds what it shows.
+    const chip = screen.getByRole("button", { name: "Host: on atlas" });
+    expect(chip.textContent).toBe("on atlas");
+    expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
+    expect(chip.querySelector(".lucide-chevron-right")).toBeTruthy();
+  });
+
+  it("keeps the stash, the model, the mic and Start in one trailing group", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const start = screen.getByRole("button", { name: "Start" });
+    const group = start.closest(".q-comp-r");
+    expect(group).toBeTruthy();
+    expect(group?.contains(modelTrigger())).toBe(true);
+    // The leading tools are outside it, so the group can wrap on its own.
+    expect(group?.contains(screen.getByRole("button", { name: "Attach files" }))).toBe(false);
+  });
+
+  it("marks the phone's controls row as scrolling while it is wider than its room", async () => {
+    let scroll = 400;
+    let left = 0;
+    const scrollWidth = vi
+      .spyOn(HTMLElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-tctrls") ? scroll : 0;
+      });
+    const clientWidth = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-tctrls") ? 200 : 0;
+      });
+    const scrollLeft = vi
+      .spyOn(HTMLElement.prototype, "scrollLeft", "get")
+      .mockImplementation(() => left);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const row = document.querySelector(".q-draft-comp .q-tctrls") as HTMLElement;
+      expect(row.hasAttribute("data-overflow")).toBe(true);
+      expect(row.hasAttribute("data-at-end")).toBe(false);
+      // Scrolled to its end: nothing more is hidden there.
+      left = 200;
+      fireEvent.scroll(row);
+      expect(row.hasAttribute("data-at-end")).toBe(true);
+      // Wide enough: no fade at all.
+      scroll = 200;
+      left = 0;
+      fireEvent.scroll(row);
+      expect(row.hasAttribute("data-overflow")).toBe(false);
+    } finally {
+      scrollWidth.mockRestore();
+      clientWidth.mockRestore();
+      scrollLeft.mockRestore();
+    }
+  });
+
+  it("asks just 'Ask anything' on a phone, with T3's plus to attach", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(textarea().placeholder).toBe("Ask anything");
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    expect(attach.querySelector(".lucide-plus")).toBeTruthy();
+    expect(attach.querySelector(".lucide-paperclip")).toBeNull();
+  });
+
+  it("switches Local and New worktree with one tap on a phone, as T3's phone app does", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const toggle = () => screen.getByRole("button", { name: /^(Local|New worktree)$/ });
+    // Named by the word it shows, which is its state: no pressed state that
+    // would read Local as "off".
+    expect(toggle().textContent).toBe("Local");
+    expect(toggle().hasAttribute("aria-pressed")).toBe(false);
+    expect(toggle().getAttribute("aria-label")).toBeNull();
+    expect(toggle().getAttribute("aria-haspopup")).toBeNull();
+    expect(toggle().querySelector(".lucide-chevron-down")).toBeNull();
+    expect(toggle().querySelector(".lucide-folder")).toBeTruthy();
+    // Its description says what it is and what a tap does.
+    const hint = () =>
+      (toggle().getAttribute("aria-describedby") ?? "")
+        .split(" ")
+        .map((id) => document.getElementById(id)?.textContent)
+        .join(" · ");
+    expect(hint()).toBe("Where the agent works · Switches to a new worktree");
+
+    fireEvent.click(toggle());
+    expect(screen.getByRole("button", { name: "New worktree" })).toBe(toggle());
+    expect(toggle().hasAttribute("aria-pressed")).toBe(false);
+    expect(toggle().querySelector(".lucide-folder-git-2")).toBeTruthy();
+    expect(hint()).toBe("Where the agent works · Switches to the project's own checkout");
+    expect(screen.queryByRole("menuitemradio")).toBeNull();
+    // A worktree offers From origin.
+    expect(
+      screen.getByRole("switch", { name: "Start the worktree from the remote's default branch" }),
+    ).toBeTruthy();
+
+    fireEvent.click(toggle());
+    expect(screen.getByRole("button", { name: "Local" }).hasAttribute("aria-pressed")).toBe(false);
+  });
+
+  it("locks where the agent works while a start runs, as T3 locks its draft", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const toggle = screen.getByRole("button", { name: "Local" }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(false);
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(toggle.disabled).toBe(true));
+    // The start answers, so nothing is left running for the next draft.
+    await act(async () => answer(true));
+  });
+
+  it("locks the desktop's Local / New worktree menu while a start runs", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(true));
+    await act(async () => answer(true));
+  });
+
+  it("keeps T3's Local / New worktree menu on a desktop", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(workspaceTrigger()?.getAttribute("aria-haspopup")).toBe("menu");
+    await chooseWorktree();
+    expect(workspaceTrigger()?.getAttribute("aria-label")).toBe(
+      "Where the agent works: New worktree",
+    );
+  });
+
+  it("names the computer plainly in the desktop row under the composer", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const chip = screen.getByRole("button", { name: "Host: atlas" });
+    expect(chip.textContent).toBe("atlas");
+    expect(chip.querySelector(".lucide-monitor")).toBeTruthy();
+  });
+
+  it("puts the cursor in the task box on a phone even when the chooser handed it to the back button", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadChooserOpen = true;
+    mock.phone = true;
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    // The full-screen chooser closes and returns focus to the nav bar.
+    act(() => screen.getByRole("button", { name: "Back" }).focus());
+
+    mock.state.ui.newThreadChooserOpen = false;
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(document.activeElement).toBe(textarea()));
   });
 
   it("leaves the cursor in a field the person is typing in elsewhere", async () => {
@@ -2860,19 +3497,34 @@ describe("NewThreadView drafts", () => {
     it("toggles Local and New worktree with the workspace mode chord on a git project", async () => {
       mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
       await ready();
-      const where = screen.getByRole("radiogroup", { name: /Where/ });
-      const checked = () =>
-        within(where)
-          .getAllByRole("radio")
-          .find((radio) => radio.getAttribute("aria-checked") === "true")?.textContent;
-      expect(checked()).toBe("Local");
+      const checked = () => workspaceTrigger()?.getAttribute("aria-label");
+      expect(checked()).toBe("Where the agent works: Local");
       // What the shortcut dispatcher sends for Cmd/Ctrl+Shift+X.
       let handled = false;
       act(() => {
         handled = requestComposerPicker("workspaceMode");
       });
       expect(handled).toBe(true);
-      expect(checked()).toBe("New worktree");
+      expect(checked()).toBe("Where the agent works: New worktree");
+    });
+
+    it("leaves the workspace and branch chords alone while a start runs", async () => {
+      let answer: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(true));
+      expect(requestComposerPicker("workspaceMode")).toBe(false);
+      expect(requestComposerPicker("branch")).toBe(false);
+      expect(workspaceTrigger()?.getAttribute("aria-label")).toBe("Where the agent works: Local");
+      await act(async () => answer(true));
     });
 
     it("leaves the chord alone where there is nothing to switch", async () => {

@@ -107,7 +107,8 @@ export function InboxStart() {
           >
             <h2
               id="inbox-start-title"
-              className="m-0 text-2xl font-medium tracking-[-0.02em] text-balance text-fg wrap-anywhere sm:text-3xl"
+              // The draft heading's type (T3 Code's): 24 px, 30 px from 640 px, regular.
+              className="q-hero-title text-balance"
             >
               {t("dialogs:newThread.hero.chat")}
             </h2>
