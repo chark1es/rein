@@ -10361,7 +10361,8 @@ by the id. Renaming a computer moves nothing. The name is a separate field.
 `Event::HostsChanged` gains `computer_name` too, and the daemon sends it whenever the name changes,
 through the same host-list broadcast as a host switch (ADR-057). A new client request,
 `SetComputerName { name }`, renames the computer and answers `ComputerName { name, custom }`. The
-scope gate lets it in with `approve`; the daemon then also requires `admin`, or a grant
+scope gate lets it in with `view`, which every client holds; the handler then requires `admin`
+(with or without `approve`), or a grant
 rein-connect holds for the device through the account (ADR-097), or a loopback client. That is
 rein-connect's rule (an app of the account), so a device paired directly with the default `view`
 and `approve`, which need not be on the account, can't rename the computer across the account by

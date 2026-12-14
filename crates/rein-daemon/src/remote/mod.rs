@@ -425,8 +425,9 @@ mod tests {
     }
 
     /// Renaming the computer follows rein-connect's rule (ADR-141): an app
-    /// of the account or a device with `admin`, never a device that holds
-    /// only the default `view` and `approve` a pairing gives.
+    /// of the account or a device with `admin` (with or without `approve`),
+    /// never a device that holds only the default `view` and `approve` a
+    /// pairing gives.
     #[test]
     fn only_admin_or_the_account_may_rename_the_computer() {
         let devices = DeviceRegistry::in_memory();
@@ -438,7 +439,11 @@ mod tests {
             )
             .expect("persist");
         devices
-            .insert_scoped("admin", [2u8; KEY_LEN], PairScope::ALL.to_vec())
+            .insert_scoped(
+                "admin",
+                [2u8; KEY_LEN],
+                vec![PairScope::View, PairScope::Admin],
+            )
             .expect("persist");
         devices
             .insert_account(
@@ -452,8 +457,16 @@ mod tests {
             name: Some("Studio".into()),
         };
         let paired = SessionOrigin::secure([1u8; KEY_LEN]);
-        // `approve` lets the request in; the rename itself is refused.
-        assert!(authorize_scopes(&devices, &paired, &rename).is_ok());
+        // `view` lets the request in at both gates, so `admin` alone (no
+        // `approve`) renames; `view` + `approve` alone is refused.
+        assert_eq!(rename.required_scope(), PairScope::View);
+        for origin in [
+            &paired,
+            &SessionOrigin::secure([2u8; KEY_LEN]),
+            &SessionOrigin::secure([3u8; KEY_LEN]),
+        ] {
+            assert!(authorize_scopes(&devices, origin, &rename).is_ok());
+        }
         assert_eq!(
             authorize_computer_rename(&devices, &paired)
                 .unwrap_err()

@@ -2703,7 +2703,11 @@ impl ClientRequest {
             | Self::GetThreadLifecycleSettings
             | Self::ListSchedules
             | Self::ListScheduleRuns { .. }
-            | Self::GitStatus { .. } => View,
+            | Self::GitStatus { .. }
+            // Every client holds `view`; the daemon's handler is the real
+            // check (`admin` or an app of the account, ADR-141), so `admin`
+            // alone works without `approve`.
+            | Self::SetComputerName { .. } => View,
             Self::CreateThread { .. }
             | Self::ForkThread { .. }
             | Self::SendMessage { .. }
@@ -2763,7 +2767,6 @@ impl ClientRequest {
             | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }
-            | Self::SetComputerName { .. }
             | Self::SendGuestRequest { .. }
             | Self::DismissGuestRequest { .. }
             | Self::ImportSessions { .. }

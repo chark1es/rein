@@ -2376,8 +2376,6 @@ impl Store {
         target: RenameTarget,
         name: Option<&str>,
     ) -> Result<Option<ComputerRenamed>> {
-        let name = rein_protocol::normalize_computer_name(name.unwrap_or_default())
-            .map_err(|error| AppError::bad_request("invalid_machine_name", error.to_string()))?;
         let mut tx = self.pool.begin().await?;
         let machine_id = match target {
             RenameTarget::Machine(id) => id,
@@ -2397,6 +2395,10 @@ impl Store {
                 machine
             }
         };
+        // The computer rule applies only once the target is known to be a
+        // computer: a plain device keeps its own rule in the caller.
+        let name = rein_protocol::normalize_computer_name(name.unwrap_or_default())
+            .map_err(|error| AppError::bad_request("invalid_machine_name", error.to_string()))?;
         let daemon: Option<(Option<Uuid>,)> = sqlx::query_as(
             "SELECT daemon_device_id FROM machines WHERE id = $1 AND user_id = $2 FOR UPDATE",
         )
@@ -2420,9 +2422,14 @@ impl Store {
         .bind(by.user_id)
         .fetch_optional(&mut *tx)
         .await?;
+        // A daemon must be the machine's current daemon, not only point at
+        // it: a daemon whose machine has since been taken by another sign-in
+        // keeps its stale `machine_id`.
         let allowed = caller.is_some_and(|(kind, own_machine)| {
             matches!(kind.as_str(), "desktop" | "mobile" | "web")
-                || (kind == "daemon" && own_machine == Some(machine_id))
+                || (kind == "daemon"
+                    && own_machine == Some(machine_id)
+                    && daemon_device_id == Some(by.device_id))
         });
         if !allowed {
             return Err(AppError::forbidden(
@@ -4942,10 +4949,18 @@ async fn attach_daemon_machine(
         .filter(|name| !name.is_empty())
         .unwrap_or(&new_device.name);
 
+    // A machine is found by its own daemon, or by name only when no live
+    // daemon holds it (none, revoked, or no live session): two computers
+    // whose default names match, such as two PCs' "Ubuntu" WSL distributions,
+    // each keep their own machine instead of the newcomer taking the other's.
     let existing: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT m.id, m.daemon_device_id FROM machines m
-         WHERE m.user_id = $1 AND (m.daemon_device_id = $2 OR m.name = $3)
-         ORDER BY (m.daemon_device_id = $2) DESC LIMIT 1 FOR UPDATE",
+         WHERE m.user_id = $1 AND (m.daemon_device_id = $2 OR (m.name = $3 AND NOT EXISTS (
+             SELECT 1 FROM devices d WHERE d.id = m.daemon_device_id AND d.revoked_at IS NULL
+             AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
+                 AND s.revoked_at IS NULL AND s.expires_at > now())
+         )))
+         ORDER BY (m.daemon_device_id = $2) DESC LIMIT 1 FOR UPDATE OF m",
     )
     .bind(user_id)
     .bind(device.id)

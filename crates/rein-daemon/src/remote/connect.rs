@@ -1741,15 +1741,16 @@ impl rein_mcp::sync::McpSyncApi for ConnectClient {
 }
 
 /// The name a computer signs in under when no `--name` was given (ADR-141):
-/// the one a person gave it, or else the name of the host its daemon runs
-/// on, its WSL distribution's inside WSL. That is the name it goes by when
-/// nobody named it, so the first reconcile finds the two agree rather than
-/// taking the Windows computer's name as a name a person chose.
+/// the one a person gave it, or else its host name, the Windows computer's
+/// inside WSL, as before computer names. A WSL distribution's name is the
+/// same on every PC ("Ubuntu"), so it is not what tells computers apart on
+/// rein-connect; the first reconcile treats the host name as no name
+/// (`computer_name::reconcile`) and pushes the distribution's.
 fn sign_in_name(data_dir: &std::path::Path) -> String {
     crate::computer_name::read(data_dir)
         .ok()
         .and_then(|stored| stored.name)
-        .unwrap_or_else(hosts::local_host_name)
+        .unwrap_or_else(hosts::hostname)
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
@@ -1782,17 +1783,17 @@ mod tests {
     use super::*;
     use rein_transport::keys::load_or_create;
 
-    /// A computer nobody named signs in under the host its daemon runs on,
-    /// its WSL distribution inside WSL, never the Windows computer's name a
-    /// first reconcile would take as a person's (ADR-141).
+    /// A computer nobody named signs in under its host name, the Windows
+    /// computer's inside WSL, which tells PCs apart where a distribution's
+    /// name does not (ADR-141).
     #[test]
-    fn a_computer_signs_in_under_its_own_name_or_its_own_host() {
+    fn a_computer_signs_in_under_its_own_name_or_its_host_name() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(sign_in_name(dir.path()), hosts::local_host_name());
+        assert_eq!(sign_in_name(dir.path()), hosts::hostname());
         crate::computer_name::rename_on_disk(dir.path(), Some("Studio".into())).unwrap();
         assert_eq!(sign_in_name(dir.path()), "Studio");
         crate::computer_name::rename_on_disk(dir.path(), None).unwrap();
-        assert_eq!(sign_in_name(dir.path()), hosts::local_host_name());
+        assert_eq!(sign_in_name(dir.path()), hosts::hostname());
     }
 
     #[test]

@@ -18,6 +18,13 @@
 //!   name: the computer goes back to its host name.
 //! - A rein-connect name equal to `synced` while this computer's name moved
 //!   (its host name changed) is brought up to date by a push.
+//! - Before the two have ever agreed (`synced` is `None`), a rein-connect name
+//!   equal to the name a daemon with no name signs in under
+//!   ([`crate::hosts::hostname`]) is no name either: inside WSL that is the
+//!   Windows computer's name, while the computer goes by its distribution's.
+//!   It is treated like case 3 and the computer's own name is pushed, so a
+//!   fresh WSL sign-in and an upgraded unnamed one never take the Windows
+//!   name as one a person chose.
 //!
 //! A machine list read that began before the name last changed here (a
 //! rename, a push rein-connect took, a name it pushed) is not reconciled: it
@@ -120,8 +127,9 @@ pub struct Reconciled {
 }
 
 /// Brings this computer's name and rein-connect's together (the rule is in the
-/// module docs). `relay` is the machine's name on rein-connect.
-pub fn reconcile(stored: &Stored, host_name: &str, relay: &str) -> Reconciled {
+/// module docs). `relay` is the machine's name on rein-connect; `sign_in_name`
+/// is the name a daemon with no name signs in under.
+pub fn reconcile(stored: &Stored, host_name: &str, sign_in_name: &str, relay: &str) -> Reconciled {
     let effective = stored.effective(host_name);
     if relay == effective {
         return Reconciled {
@@ -133,7 +141,10 @@ pub fn reconcile(stored: &Stored, host_name: &str, relay: &str) -> Reconciled {
             push: None,
         };
     }
-    if stored.pending || stored.synced.as_deref() == Some(relay) {
+    // Never agreed yet: the name this computer signed in under is the one
+    // the two last agreed on, as far as rein-connect knows.
+    let synced = stored.synced.as_deref().or(Some(sign_in_name));
+    if stored.pending || synced == Some(relay) {
         return Reconciled {
             stored: stored.clone(),
             push: Some(effective),
@@ -163,6 +174,9 @@ pub fn reconcile(stored: &Stored, host_name: &str, relay: &str) -> Reconciled {
 pub struct ComputerNames {
     data_dir: PathBuf,
     hosts: Arc<HostInventory>,
+    /// The name this daemon signs in under when nobody named the computer
+    /// ([`crate::hosts::hostname`]; the Windows computer's inside WSL).
+    sign_in_name: String,
     state: Mutex<State>,
     wake: Notify,
 }
@@ -190,6 +204,16 @@ impl ComputerNames {
     /// Reads the name file and gives the host inventory its name. A damaged
     /// file is logged and left alone until a rename replaces it.
     pub fn load(data_dir: &Path, hosts: Arc<HostInventory>) -> Arc<Self> {
+        Self::load_signing_in_as(data_dir, hosts, crate::hosts::hostname())
+    }
+
+    /// [`Self::load`] for a daemon that signs in under `sign_in_name` when
+    /// nobody named the computer.
+    fn load_signing_in_as(
+        data_dir: &Path,
+        hosts: Arc<HostInventory>,
+        sign_in_name: String,
+    ) -> Arc<Self> {
         let (stored, on_disk) = match read(data_dir) {
             Ok(stored) => (stored.clone(), Some(stored)),
             Err(error) => {
@@ -201,6 +225,7 @@ impl ComputerNames {
         Arc::new(Self {
             data_dir: data_dir.to_owned(),
             hosts,
+            sign_in_name,
             state: Mutex::new(State {
                 stored,
                 on_disk,
@@ -252,8 +277,9 @@ impl ComputerNames {
             tracing::debug!("dropped a machine list read older than this computer's name");
             return false;
         }
-        drop(state);
-        self.relay_name(relay);
+        // Reconciled under the same lock, so nothing can change the name
+        // between the check and the reconcile.
+        self.reconcile_locked(state, relay);
         true
     }
 
@@ -276,7 +302,17 @@ impl ComputerNames {
     pub fn relay_name(&self, relay: &str) {
         let mut state = self.lock();
         self.take_disk_changes(&mut state);
-        let reconciled = reconcile(&state.stored, self.hosts.local_name(), relay);
+        self.reconcile_locked(state, relay);
+    }
+
+    /// [`Self::relay_name`] with the lock held and the file already read.
+    fn reconcile_locked(&self, mut state: std::sync::MutexGuard<'_, State>, relay: &str) {
+        let reconciled = reconcile(
+            &state.stored,
+            self.hosts.local_name(),
+            &self.sign_in_name,
+            relay,
+        );
         if reconciled.stored != state.stored {
             if let Err(error) = write(&self.data_dir, &reconciled.stored) {
                 // Kept in memory: the next reconcile writes it again.
@@ -446,22 +482,27 @@ mod tests {
 
     #[test]
     fn agreeing_names_are_marked_in_step() {
-        let out = reconcile(&stored(Some("Studio"), None, true), "box", "Studio");
+        let out = reconcile(&stored(Some("Studio"), None, true), "box", "box", "Studio");
         assert_eq!(out.stored, stored(Some("Studio"), Some("Studio"), false));
         assert_eq!(out.push, None);
         // An unnamed computer whose machine carries the host name.
-        let out = reconcile(&Stored::default(), "box", "box");
+        let out = reconcile(&Stored::default(), "box", "box", "box");
         assert_eq!(out.stored, stored(None, Some("box"), false));
         assert_eq!(out.push, None);
     }
 
     #[test]
     fn a_rename_made_here_wins_over_one_made_through_rein_connect() {
-        let out = reconcile(&stored(Some("Studio"), Some("box"), true), "box", "Desk");
+        let out = reconcile(
+            &stored(Some("Studio"), Some("box"), true),
+            "box",
+            "box",
+            "Desk",
+        );
         assert_eq!(out.stored, stored(Some("Studio"), Some("box"), true));
         assert_eq!(out.push.as_deref(), Some("Studio"));
         // Going back to the host name is a rename too.
-        let out = reconcile(&stored(None, Some("Studio"), true), "box", "Studio");
+        let out = reconcile(&stored(None, Some("Studio"), true), "box", "box", "Studio");
         assert_eq!(out.push.as_deref(), Some("box"));
     }
 
@@ -470,18 +511,24 @@ mod tests {
         let out = reconcile(
             &stored(Some("Studio"), Some("Studio"), false),
             "box",
+            "box",
             "Desk",
         );
         assert_eq!(out.stored, stored(Some("Desk"), Some("Desk"), false));
         assert_eq!(out.push, None);
         // A computer named before this existed (`reind login --name`).
-        let out = reconcile(&Stored::default(), "box", "Desk");
+        let out = reconcile(&Stored::default(), "box", "box", "Desk");
         assert_eq!(out.stored, stored(Some("Desk"), Some("Desk"), false));
     }
 
     #[test]
     fn the_host_name_from_rein_connect_clears_the_name() {
-        let out = reconcile(&stored(Some("Studio"), Some("Studio"), false), "box", "box");
+        let out = reconcile(
+            &stored(Some("Studio"), Some("Studio"), false),
+            "box",
+            "box",
+            "box",
+        );
         assert_eq!(out.stored, stored(None, Some("box"), false));
         assert_eq!(out.push, None);
     }
@@ -489,16 +536,75 @@ mod tests {
     #[test]
     fn a_stale_rein_connect_name_is_brought_up_to_date() {
         // The host was renamed; rein-connect still has the old host name.
-        let out = reconcile(&stored(None, Some("old-box"), false), "new-box", "old-box");
+        let out = reconcile(
+            &stored(None, Some("old-box"), false),
+            "new-box",
+            "new-box",
+            "old-box",
+        );
         assert_eq!(out.push.as_deref(), Some("new-box"));
     }
 
     #[test]
     fn a_name_this_computer_could_not_have_is_not_taken() {
         let long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
-        let out = reconcile(&stored(Some("Studio"), Some("Studio"), false), "box", &long);
+        let out = reconcile(
+            &stored(Some("Studio"), Some("Studio"), false),
+            "box",
+            "box",
+            &long,
+        );
         assert_eq!(out.stored.name.as_deref(), Some("Studio"));
         assert_eq!(out.push.as_deref(), Some("Studio"));
+    }
+
+    /// A daemon on host "box" that signs in as "box" too, as off WSL.
+    fn load(data_dir: &Path, hosts: Arc<HostInventory>) -> Arc<ComputerNames> {
+        ComputerNames::load_signing_in_as(data_dir, hosts, "box".into())
+    }
+
+    /// Inside WSL a computer nobody named goes by its distribution's name
+    /// but signed in under the Windows computer's (ADR-141). Fresh or
+    /// upgraded, it never takes that name as one a person chose: it pushes
+    /// its own instead.
+    #[test]
+    fn a_wsl_computer_does_not_take_the_windows_name_as_its_own() {
+        let out = reconcile(&Stored::default(), "Ubuntu", "DESKTOP-1", "DESKTOP-1");
+        assert_eq!(out.stored, Stored::default());
+        assert_eq!(out.push.as_deref(), Some("Ubuntu"));
+        // Once the two agree, a rename through rein-connect is taken as ever,
+        // even to the Windows computer's name.
+        let agreed = stored(None, Some("Ubuntu"), false);
+        let out = reconcile(&agreed, "Ubuntu", "DESKTOP-1", "DESKTOP-1");
+        assert_eq!(out.stored.name.as_deref(), Some("DESKTOP-1"));
+        assert_eq!(out.push, None);
+        // Any other name from rein-connect is still a person's.
+        let out = reconcile(&Stored::default(), "Ubuntu", "DESKTOP-1", "Desk");
+        assert_eq!(out.stored.name.as_deref(), Some("Desk"));
+    }
+
+    /// An unnamed WSL daemon upgraded from before computer names: its
+    /// machine on rein-connect carries the Windows computer's name and its
+    /// name file does not exist yet.
+    #[test]
+    fn an_upgraded_unnamed_wsl_computer_keeps_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = Arc::new(
+            HostInventory::detect(Arc::new(crate::harnesses::StaticHarnessCatalog::new()))
+                .with_local(rein_protocol::HostId::new("host_ubuntu"), "Ubuntu"),
+        );
+        let names =
+            ComputerNames::load_signing_in_as(dir.path(), Arc::clone(&hosts), "DESKTOP-1".into());
+        assert!(names.relay_name_read("DESKTOP-1", names.generation()));
+        assert_eq!(hosts.computer_name(), "Ubuntu");
+        assert_eq!(hosts.custom_computer_name(), None, "no name a person chose");
+        assert_eq!(names.waiting().as_deref(), Some("Ubuntu"), "pushed instead");
+        names.pushed("Ubuntu", "Ubuntu");
+        assert_eq!(names.waiting(), None);
+        assert_eq!(
+            read(dir.path()).unwrap(),
+            stored(None, Some("Ubuntu"), false)
+        );
     }
 
     fn inventory() -> Arc<HostInventory> {
@@ -512,7 +618,7 @@ mod tests {
     fn the_name_survives_a_restart_and_reaches_the_host_inventory() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         assert_eq!(names.name(), "box");
         let mut changes = hosts.subscribe();
         names.rename(Some("Studio".into())).unwrap();
@@ -522,7 +628,7 @@ mod tests {
 
         // A new daemon on the same data directory.
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         assert_eq!(hosts.computer_name(), "Studio");
         assert_eq!(names.waiting().as_deref(), Some("Studio"), "still to push");
 
@@ -543,7 +649,7 @@ mod tests {
     fn a_name_the_cli_wrote_reaches_a_running_daemon() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         rename_on_disk(dir.path(), Some("Big box".into())).unwrap();
         assert!(names.reload());
         assert_eq!(hosts.computer_name(), "Big box");
@@ -554,7 +660,7 @@ mod tests {
     #[test]
     fn a_push_that_raced_a_rename_leaves_the_rename_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let names = ComputerNames::load(dir.path(), inventory());
+        let names = load(dir.path(), inventory());
         names.rename(Some("One".into())).unwrap();
         names.rename(Some("Two".into())).unwrap();
         names.pushed("One", "One");
@@ -565,7 +671,7 @@ mod tests {
     fn a_relay_read_that_began_before_the_name_changed_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         names.relay_name("One");
         assert_eq!(hosts.computer_name(), "One");
 
@@ -593,7 +699,7 @@ mod tests {
     fn a_relay_rename_is_taken_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         names.relay_name("box");
         assert_eq!(names.waiting(), None);
         names.relay_name("Desk");
@@ -607,7 +713,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(path(dir.path()), b"{not json").unwrap();
         let hosts = inventory();
-        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        let names = load(dir.path(), Arc::clone(&hosts));
         assert_eq!(hosts.computer_name(), "box");
         assert!(!names.reload());
         assert!(read(dir.path()).is_err(), "left as it was");

@@ -838,11 +838,9 @@ mod tests {
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0]["provider"], "orbit");
         assert_eq!(starts[0]["device"]["kind"], "daemon");
-        // Inside WSL the distribution's name, as the computer goes by when
-        // nobody named it (ADR-141), not the Windows computer's.
         assert_eq!(
             starts[0]["device"]["machine_name"],
-            crate::hosts::local_host_name()
+            crate::hosts::hostname()
         );
     }
 
