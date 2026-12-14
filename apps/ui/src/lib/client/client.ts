@@ -998,6 +998,10 @@ export class ReinClient {
   private readonly tunnelClosedListeners = new Set<
     (closed: { streamId: number; reason: TunnelCloseReason }) => void
   >();
+  /** A socket that finished its hello is open; its daemon connection lives. */
+  private sessionLive = false;
+  private readonly sessionEndListeners = new Set<() => void>();
+  private readonly stopListeners = new Set<() => void>();
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1060,6 +1064,8 @@ export class ReinClient {
 
   stop(): void {
     this.stopped = true;
+    this.endSession();
+    for (const listener of [...this.stopListeners]) listener();
     this.handshaken = false;
     this.removeWakeListeners();
     this.clearReconnect();
@@ -1276,6 +1282,29 @@ export class ReinClient {
     return this.options.transportLabel === "mock";
   }
 
+  /**
+   * The daemon connection behind this client ended: its socket closed, a new
+   * one replaced it, or the client stopped. Whatever lived on that connection
+   * (preview tunnels, ADR-139) is gone. A `degraded` path that keeps its
+   * encrypted session is not an end: the daemon still holds the connection.
+   */
+  onSessionEnd(listener: () => void): () => void {
+    this.sessionEndListeners.add(listener);
+    return () => this.sessionEndListeners.delete(listener);
+  }
+
+  /** The client was stopped for good (its computer was removed or replaced). */
+  onStop(listener: () => void): () => void {
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private endSession(): void {
+    if (!this.sessionLive) return;
+    this.sessionLive = false;
+    for (const listener of [...this.sessionEndListeners]) listener();
+  }
+
   /** A preview tunnel this client opened closed (ADR-139). */
   onTunnelClosed(
     listener: (closed: { streamId: number; reason: TunnelCloseReason }) => void,
@@ -1464,6 +1493,8 @@ export class ReinClient {
 
   private openSocket(): void {
     if (this.stopped || this.fatal) return;
+    // A new socket is a new daemon connection: the old one's state is gone.
+    this.endSession();
 
     this.socketOpen = false;
     this.transportDegraded = false;
@@ -1642,6 +1673,7 @@ export class ReinClient {
         // replays the same range. Reads and lists still work meanwhile.
       } finally {
         this.handshaken = true;
+        this.sessionLive = true;
         this.settleHandshakeWaiters(null);
         this.lastInboundAt = Date.now();
         this.scheduleLiveness();
@@ -2060,6 +2092,7 @@ export class ReinClient {
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
+    this.endSession();
     this.socketOpen = false;
     this.transportDegraded = false;
     this.transport = null;

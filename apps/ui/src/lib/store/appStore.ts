@@ -1893,6 +1893,11 @@ export function startConnection(): void {
 /** Each client's computer. */
 const clientKeys = new WeakMap<ReinClient, MachineKey>();
 
+/** The computer `app` was made for, whether or not it is still connected. */
+export function clientMachineKey(app: ReinClient): MachineKey | null {
+  return clientKeys.get(app) ?? null;
+}
+
 /**
  * The connected computer `app` is the client of, or null when it is no
  * longer one (a removed computer's late frame).

@@ -6,6 +6,11 @@
  * changes. Only one thread is watched at a time (the one whose panel is
  * open); a reconnect or a new connection watches it again, and when no panel
  * shows servers the watch is dropped so the computer stops scanning.
+ *
+ * Answers belong to the client they came from. Switching computers ends the
+ * old client's watch (so its daemon stops scanning) and never shows its list
+ * under the new one; the views then ask the new computer for their own
+ * thread.
  */
 
 import { useEffect, useSyncExternalStore } from "react";
@@ -13,7 +18,7 @@ import type { LocalServersView, ProtoError, ResponseBody } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import { onLocalServersFrame } from "@/lib/client/frames";
-import { getClient, onClientChange } from "@/lib/store/appStore";
+import { clientMachineKey, getClient, onClientChange } from "@/lib/store/appStore";
 import { stopAllForwards, stopGoneForwards } from "./openServer";
 
 export type ServersState = {
@@ -24,17 +29,24 @@ export type ServersState = {
 
 const LOADING: ServersState = { status: "loading", view: null, error: null };
 
-let states = new Map<string, ServersState>();
+/** Each thread's answer, with the client it came from. */
+let states = new Map<string, { client: ReinClient; state: ServersState }>();
 const listeners = new Set<() => void>();
 
-function set(threadId: string, next: ServersState): void {
-  states = new Map(states).set(threadId, next);
+function set(client: ReinClient, threadId: string, state: ServersState): void {
+  states = new Map(states).set(threadId, { client, state });
   for (const listener of [...listeners]) listener();
 }
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+/** `threadId`'s answer from the client in front, if it has one. */
+function stateOf(threadId: string): ServersState {
+  const entry = states.get(threadId);
+  return entry && entry.client === getClient() ? entry.state : LOADING;
 }
 
 /** The thread being watched, how many views want it, and the client it is on. */
@@ -45,7 +57,7 @@ let releaseTimer: ReturnType<typeof setTimeout> | null = null;
 let generation = 0;
 
 function applyView(client: ReinClient, view: LocalServersView): void {
-  set(view.thread_id, { status: "ready", view, error: null });
+  set(client, view.thread_id, { status: "ready", view, error: null });
   stopGoneForwards(
     client,
     view.thread_id,
@@ -57,7 +69,7 @@ function applyView(client: ReinClient, view: LocalServersView): void {
 async function watch(client: ReinClient, threadId: string): Promise<void> {
   const mine = ++generation;
   const known = states.get(threadId);
-  if (known?.status !== "ready") set(threadId, LOADING);
+  if (known?.client !== client || known.state.status !== "ready") set(client, threadId, LOADING);
   try {
     const answer = (await client.request({
       type: "local_servers",
@@ -69,7 +81,7 @@ async function watch(client: ReinClient, threadId: string): Promise<void> {
     if (mine !== generation) return;
     const proto = toProtoError(error);
     const unsupported = clientSource(proto)?.kind === "localServersUnsupported";
-    set(threadId, {
+    set(client, threadId, {
       status: unsupported ? "unsupported" : "error",
       view: null,
       error: unsupported ? null : proto,
@@ -77,6 +89,7 @@ async function watch(client: ReinClient, threadId: string): Promise<void> {
   }
 }
 
+/** Ends the watch, telling its daemon to stop scanning. */
 function unwatch(): void {
   if (!watched) return;
   const { client, offReady } = watched;
@@ -90,12 +103,12 @@ function unwatch(): void {
   }
 }
 
-function startWatching(threadId: string, client: ReinClient): void {
+function startWatching(threadId: string, client: ReinClient, refs: number): void {
   // Every reconnect starts a connection that watches nothing.
   const offReady = client.onReady(() => {
     if (watched?.client === client) void watch(client, watched.threadId);
   });
-  watched = { threadId, refs: 1, client, offReady };
+  watched = { threadId, refs, client, offReady };
   void watch(client, threadId);
 }
 
@@ -110,11 +123,17 @@ function hook(): void {
   });
   onClientChange((client) => {
     if (!watched || watched.client === client) return;
-    const { threadId, refs } = watched;
-    watched.offReady();
-    watched = null;
-    startWatching(threadId, client);
-    if (watched) (watched as { refs: number }).refs = refs;
+    const { threadId, refs, client: before } = watched;
+    unwatch();
+    // A new client for the same computer (a new pairing or transport) names
+    // the same threads: keep watching there. Another computer's thread ids
+    // name nothing on this one; its views ask for their own when they
+    // re-render.
+    const key = clientMachineKey(client);
+    if (refs > 0 && key !== null && key === clientMachineKey(before)) {
+      startWatching(threadId, client, refs);
+    }
+    for (const listener of [...listeners]) listener();
   });
 }
 
@@ -129,13 +148,16 @@ function acquire(threadId: string): void {
     watched.refs += 1;
     return;
   }
-  const refs = watched?.threadId === threadId ? watched.refs : 0;
+  if (watched && watched.client !== client) {
+    // Another computer's watch: end it there rather than leave it scanning.
+    unwatch();
+  }
+  // On the same computer the new watch replaces the old one in the daemon.
   if (watched) {
     watched.offReady();
     watched = null;
   }
-  startWatching(threadId, client);
-  if (watched) (watched as { refs: number }).refs = refs + 1;
+  startWatching(threadId, client, 1);
 }
 
 function release(threadId: string): void {
@@ -161,7 +183,7 @@ export function useThreadServers(threadId: string | null): ServersState | null {
   }, [threadId]);
   return useSyncExternalStore(
     subscribe,
-    () => (threadId ? (states.get(threadId) ?? LOADING) : null),
+    () => (threadId ? stateOf(threadId) : null),
     () => null,
   );
 }

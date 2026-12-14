@@ -27,6 +27,10 @@ vi.mock("@/lib/store/appStore", async (original) => {
         return client.transport === "mock";
       },
       localServers: false,
+      // A server page keeps its thread's list watched (ADR-139); this
+      // client never answers.
+      onReady: () => () => undefined,
+      request: () => new Promise(() => undefined),
     }),
   };
 });
@@ -144,5 +148,27 @@ describe("PreviewPanel with a server", () => {
     expect(frame?.getAttribute("sandbox")).not.toContain("allow-top-navigation");
     expect(container.textContent).toContain("localhost:5173");
     expect(container.textContent).toContain("through the preview tunnel");
+  });
+
+  it("names the tunnel only for a forwarded page, and not in the phone's narrow bar", () => {
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    const demo = render(
+      <PreviewPanel
+        thread={thread}
+        path="localhost:5173"
+        server={{ port: 5173, url: "http://localhost:5173/", via: "demo" }}
+      />,
+    );
+    expect(demo.textContent).not.toContain("through the preview tunnel");
+    const phone = render(
+      <PreviewPanel
+        thread={thread}
+        path="localhost:5173"
+        server={{ port: 5173, url: "http://127.0.0.1:54321/", via: "tunnel" }}
+        variant="phone"
+      />,
+    );
+    expect(phone.textContent).toContain("localhost:5173");
+    expect(phone.textContent).not.toContain("through the preview tunnel");
   });
 });

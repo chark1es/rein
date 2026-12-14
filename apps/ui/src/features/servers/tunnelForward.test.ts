@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import type { LocalServersView } from "@/gen";
+import type { LocalServersView, TunnelCloseReason } from "@/gen";
 import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
+import type { ReinClient } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
+import type { ConnectionSnapshot } from "@/lib/client/types";
 import {
   decodeForwardEvents,
   type ForwardBridge,
   type ForwardEvent,
 } from "@/lib/platform/portForward";
-import { openPlan } from "./openServer";
-import { startForward, type TunnelLink } from "./tunnelForward";
+import { openForwardKeys, openPlan, serverPreview } from "./openServer";
+import { linkFor, startForward, type TunnelLink } from "./tunnelForward";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -62,7 +65,7 @@ function fakeLink() {
   const sent: ReturnType<typeof decodeBinaryFrame>[] = [];
   const closedStreams: number[] = [];
   let binary: ((data: ArrayBuffer) => void) | null = null;
-  let closed: ((streamId: number) => void) | null = null;
+  let closed: ((streamId: number, reason: TunnelCloseReason) => void) | null = null;
   let down: (() => void) | null = null;
   let nextStream = 40;
   const link: TunnelLink = {
@@ -103,7 +106,7 @@ function fakeLink() {
         bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
       );
     },
-    tunnelClosed: (streamId: number) => closed?.(streamId),
+    tunnelClosed: (streamId: number) => closed?.(streamId, { kind: "closed" }),
     goDown: () => down?.(),
   };
 }
@@ -247,5 +250,176 @@ describe("startForward", () => {
     expect(shell.calls).toContain("close 1");
     expect(daemon.sent).toEqual([]);
     forward.stop();
+  });
+});
+
+/**
+ * A client as the tunnel and the forward registry use it: answers
+ * `open_tunnel` with the next stream id, and lets the test drive its status,
+ * session end, tunnel closes, stop and incoming frames.
+ */
+function fakeClient() {
+  const listeners = {
+    binary: new Set<(data: ArrayBuffer) => void>(),
+    closed: new Set<(closed: { streamId: number; reason: TunnelCloseReason }) => void>(),
+    status: new Set<(snapshot: ConnectionSnapshot) => void>(),
+    sessionEnd: new Set<() => void>(),
+    stop: new Set<() => void>(),
+  };
+  const on =
+    <T>(set: Set<T>) =>
+    (listener: T) => {
+      set.add(listener);
+      return () => set.delete(listener);
+    };
+  let nextStream = 60;
+  const sent: ReturnType<typeof decodeBinaryFrame>[] = [];
+  const requests: unknown[] = [];
+  const refuse = { next: null as ReinRequestError | null };
+  const client = {
+    request: vi.fn(async (body: { request: { type: string } }) => {
+      requests.push(body);
+      if (body.request.type !== "open_tunnel") return { type: "ack" };
+      const error = refuse.next;
+      refuse.next = null;
+      if (error) throw error;
+      return { type: "tunnel_opened", stream_id: ++nextStream };
+    }),
+    sendBinary: (frame: Uint8Array) => sent.push(decodeBinaryFrame(frame)),
+    onBinary: on(listeners.binary),
+    onTunnelClosed: on(listeners.closed),
+    onStatus: on(listeners.status),
+    onSessionEnd: on(listeners.sessionEnd),
+    onStop: on(listeners.stop),
+    getSnapshot: () => ({ status: "online" }),
+  };
+  return {
+    client: client as unknown as ReinClient,
+    sent,
+    requests,
+    refuse,
+    status(status: string) {
+      for (const listener of [...listeners.status]) {
+        listener({ status } as unknown as ConnectionSnapshot);
+      }
+    },
+    endSession: () => {
+      for (const listener of [...listeners.sessionEnd]) listener();
+    },
+    stop: () => {
+      for (const listener of [...listeners.stop]) listener();
+    },
+    tunnelClosed(streamId: number, reason: TunnelCloseReason) {
+      for (const listener of [...listeners.closed]) listener({ streamId, reason });
+    },
+    fromDaemon(kind: number, streamId: number, seq: number, payload = new Uint8Array()) {
+      const bytes = encodeBinaryFrame({ kind: kind as 7 | 8, streamId, seq, payload });
+      const buffer = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
+      for (const listener of [...listeners.binary]) listener(buffer);
+    },
+  };
+}
+
+const forbidden = () =>
+  new ReinRequestError({
+    code: "forbidden",
+    message: "port 5173 is not a server this thread started",
+    hint: null,
+  } as unknown as ConstructorParameters<typeof ReinRequestError>[0]);
+
+describe("a forward across a degraded path", () => {
+  it("keeps the page's socket and tunnel through degraded, and drops both when the session ends", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeClient();
+    const forward = await startForward({
+      link: linkFor(daemon.client),
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    // A page's WebSocket: open, and in use.
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await flush();
+    await flush();
+    expect(forward.connections()).toBe(1);
+
+    // The path degrades and comes back on the same encrypted session.
+    daemon.status("degraded");
+    daemon.status("online");
+    expect(forward.connections()).toBe(1);
+    expect(shell.calls).not.toContain("close 1");
+    // The socket still carries the server's bytes, and acknowledges them.
+    daemon.fromDaemon(BinaryKind.TunnelData, 61, 0, bytes("hmr"));
+    await flush();
+    expect(shell.writes).toEqual([{ conn: 1, bytes: bytes("hmr") }]);
+    expect(daemon.sent.at(-1)).toMatchObject({ kind: BinaryKind.TunnelAck, seq: 3 });
+
+    // The session itself ends: the daemon's streams are gone with it, so
+    // the page's socket closes here too.
+    daemon.endSession();
+    expect(shell.calls).toContain("close 1");
+    expect(forward.connections()).toBe(0);
+    forward.stop();
+  });
+});
+
+describe("forward lifetime with no panel watching", () => {
+  const server = {
+    port: 5173,
+    all_interfaces: false,
+    process_name: "node",
+    pid: 42,
+    source: { kind: "agent" as const },
+  };
+
+  async function opened(daemon: ReturnType<typeof fakeClient>, port = 5173) {
+    const shell = fakeBridge();
+    const preview = await serverPreview(
+      daemon.client,
+      "t1",
+      { ...server, port },
+      {
+        kind: "tunnel",
+        bridge: shell.bridge,
+      },
+    );
+    expect(preview.via).toBe("tunnel");
+    return shell;
+  }
+
+  it("stops a forward whose server the computer no longer lists", async () => {
+    const daemon = fakeClient();
+    const gone = await opened(daemon, 5173);
+    const kept = await opened(daemon, 3000);
+    expect(openForwardKeys(daemon.client).sort()).toEqual(["t1|3000", "t1|5173"]);
+    // The browser in another app reconnects to 5173; the server is gone.
+    daemon.refuse.next = forbidden();
+    gone.push([{ kind: "opened", conn: 1 }]);
+    await flush();
+    await flush();
+    await flush();
+    expect(gone.calls).toContain("stop 7");
+    expect(kept.calls).not.toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|3000"]);
+    daemon.stop();
+  });
+
+  it("stops every forward when the tunnel is turned off, and when the client stops", async () => {
+    const daemon = fakeClient();
+    const shell = await opened(daemon);
+    daemon.tunnelClosed(61, { kind: "turned_off" });
+    await flush();
+    expect(shell.calls).toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual([]);
+
+    const again = await opened(daemon);
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    daemon.stop();
+    await flush();
+    expect(again.calls).toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual([]);
   });
 });

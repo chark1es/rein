@@ -12,14 +12,17 @@
  *   acknowledged, and the first ack (0) tells the daemon the stream id is
  *   known here, so no byte arrives before its stream.
  *
- * A connection that drops takes its tunnels with it: they close in the shell
- * at once, and a page that retries opens new ones on the next connection.
- * The forward itself outlives reconnects.
+ * A daemon connection that ends takes its tunnels with it: they close in the
+ * shell at once, and a page that retries opens new ones on the next
+ * connection. A `degraded` path that keeps the same encrypted session is not
+ * an end, so its sockets and tunnels carry on once the path is back. The
+ * forward itself outlives reconnects.
  */
 
-import type { ResponseBody } from "@/gen";
+import type { ResponseBody, TunnelCloseReason } from "@/gen";
 import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import type { ForwardBridge, ForwardEvent } from "@/lib/platform/portForward";
 
 /** The parts of a client a forward uses. */
@@ -28,8 +31,8 @@ export type TunnelLink = {
   close(streamId: number): void;
   send(frame: Uint8Array): void;
   onBinary(listener: (data: ArrayBuffer) => void): () => void;
-  onClosed(listener: (streamId: number) => void): () => void;
-  /** The connection went down: every tunnel on it is gone. */
+  onClosed(listener: (streamId: number, reason: TunnelCloseReason) => void): () => void;
+  /** The daemon connection ended: every tunnel on it is gone. */
   onDown(listener: () => void): () => void;
 };
 
@@ -51,15 +54,10 @@ export function linkFor(client: ReinClient): TunnelLink {
     },
     send: (frame) => client.sendBinary(frame),
     onBinary: (listener) => client.onBinary(listener),
-    onClosed: (listener) => client.onTunnelClosed(({ streamId }) => listener(streamId)),
-    onDown(listener) {
-      let online = client.getSnapshot().status === "online";
-      return client.onStatus((snapshot) => {
-        const now = snapshot.status === "online";
-        if (online && !now) listener();
-        online = now;
-      });
-    },
+    onClosed: (listener) =>
+      client.onTunnelClosed(({ streamId, reason }) => listener(streamId, reason)),
+    // Not `onStatus`: a degraded path keeps the session and its tunnels.
+    onDown: (listener) => client.onSessionEnd(listener),
   };
 }
 
@@ -93,11 +91,18 @@ export async function startForward({
   bridge,
   threadId,
   port,
+  onRefused,
 }: {
   link: TunnelLink;
   bridge: ForwardBridge;
   threadId: string;
   port: number;
+  /**
+   * The computer refused a tunnel outright (`forbidden`): the server is no
+   * longer the thread's, or the tunnel was turned off. The forward has
+   * nothing left to serve; its owner stops it.
+   */
+  onRefused?: () => void;
 }): Promise<ActiveForward> {
   const { forward, port: localPort } = await bridge.listen();
   const byConn = new Map<number, Connection>();
@@ -158,8 +163,9 @@ export async function startForward({
         connection.pending = [];
         if (connection.pendingEof) sendData(connection, new Uint8Array());
       });
-    } catch {
+    } catch (error) {
       drop(connection, { tellDaemon: false });
+      if (!stopped && toProtoError(error).code === "forbidden") onRefused?.();
     }
   };
 

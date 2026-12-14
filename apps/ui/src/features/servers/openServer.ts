@@ -68,11 +68,61 @@ export function planFor(client: ReinClient, view: LocalServersView): OpenPlan {
   });
 }
 
-/** Open forwards, per client and `thread|port`, so a second Open reuses one. */
-const forwards = new WeakMap<ReinClient, Map<string, Promise<ActiveForward>>>();
+/**
+ * Open forwards, per client and `thread|port`, so a second Open reuses one.
+ *
+ * A forward lives on its own, apart from any list on screen: a page opened in
+ * the system browser keeps using it after the panel closes. So it is stopped
+ * by what ends its use, whether or not a view watches the thread:
+ *
+ * - its server is gone from the thread's list (`stopGoneForwards`, while a
+ *   view watches), or the computer refuses a tunnel to it outright;
+ * - the computer turns the tunnel off (a watched view says so, or any of the
+ *   client's tunnels closes as `turned_off`);
+ * - the client stops (its computer was removed or replaced);
+ * - the page reloads or the interface updates: the shell's forwards are
+ *   stopped when the bridge first starts (`shellForwardBridge`).
+ */
+type ClientForwards = {
+  open: Map<string, Promise<ActiveForward>>;
+  /** Unsubscribes from the client's stop and tunnel-close events. */
+  off: () => void;
+};
+
+const forwards = new WeakMap<ReinClient, ClientForwards>();
 
 function key(threadId: string, port: number): string {
   return `${threadId}|${port}`;
+}
+
+function stopStarted(started: Promise<ActiveForward>): void {
+  void started.then((forward) => forward.stop()).catch(() => undefined);
+}
+
+function forwardsOf(client: ReinClient): ClientForwards {
+  let entry = forwards.get(client);
+  if (entry) return entry;
+  const offStop = client.onStop(() => stopAllForwards(client));
+  const offClosed = client.onTunnelClosed(({ reason }) => {
+    if (reason.kind === "turned_off") stopAllForwards(client);
+  });
+  entry = {
+    open: new Map(),
+    off: () => {
+      offStop();
+      offClosed();
+    },
+  };
+  forwards.set(client, entry);
+  return entry;
+}
+
+/** Stops one forward, if it is still the one registered under `id`. */
+function stopForward(client: ReinClient, id: string, started: Promise<ActiveForward>): void {
+  const entry = forwards.get(client);
+  if (!entry || entry.open.get(id) !== started) return;
+  entry.open.delete(id);
+  stopStarted(started);
 }
 
 /** Where the page for `server` loads, starting a forward when it needs one. */
@@ -91,23 +141,23 @@ export async function serverPreview(
       // i18n-ignore-next-line: a programming error, never shown; the list disables Open first
       throw new Error(`a server cannot open here: ${plan.reason}`);
     case "tunnel": {
-      let open = forwards.get(client);
-      if (!open) {
-        open = new Map();
-        forwards.set(client, open);
-      }
+      const { open } = forwardsOf(client);
       const id = key(threadId, server.port);
       let started = open.get(id);
       if (!started) {
-        started = startForward({
+        const mine: Promise<ActiveForward> = startForward({
           link: linkFor(client),
           bridge: plan.bridge,
           threadId,
           port: server.port,
+          onRefused: () => stopForward(client, id, mine),
         });
-        open.set(id, started);
+        started = mine;
+        open.set(id, mine);
         // A forward that failed to start is not kept for the next Open.
-        started.catch(() => open?.delete(id));
+        mine.catch(() => {
+          if (open.get(id) === mine) open.delete(id);
+        });
       }
       const forward = await started;
       return { port: server.port, url: `http://127.0.0.1:${forward.localPort}/`, via: "tunnel" };
@@ -117,22 +167,26 @@ export async function serverPreview(
 
 /** Stops the forwards of `threadId`'s servers that are no longer listed. */
 export function stopGoneForwards(client: ReinClient, threadId: string, ports: number[]): void {
-  const open = forwards.get(client);
-  if (!open) return;
+  const entry = forwards.get(client);
+  if (!entry) return;
   const listed = new Set(ports.map((port) => key(threadId, port)));
-  for (const [id, started] of open) {
+  for (const [id, started] of entry.open) {
     if (!id.startsWith(`${threadId}|`) || listed.has(id)) continue;
-    open.delete(id);
-    void started.then((forward) => forward.stop()).catch(() => undefined);
+    entry.open.delete(id);
+    stopStarted(started);
   }
 }
 
-/** Stops every forward of `client`'s servers (a turned-off tunnel). */
+/** Stops every forward of `client`'s servers (a turned-off tunnel, a stopped client). */
 export function stopAllForwards(client: ReinClient): void {
-  const open = forwards.get(client);
-  if (!open) return;
+  const entry = forwards.get(client);
+  if (!entry) return;
   forwards.delete(client);
-  for (const started of open.values()) {
-    void started.then((forward) => forward.stop()).catch(() => undefined);
-  }
+  entry.off();
+  for (const started of entry.open.values()) stopStarted(started);
+}
+
+/** Test seam: the forwards `client` holds, by `thread|port`. */
+export function openForwardKeys(client: ReinClient): string[] {
+  return [...(forwards.get(client)?.open.keys() ?? [])];
 }

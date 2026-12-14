@@ -15,7 +15,6 @@ import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/she
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { useThreadServers } from "@/features/servers/serversStore";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import {
   loadSubagents,
@@ -29,7 +28,6 @@ import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/enti
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { openThread, setPanelTab, useApp } from "@/lib/store/appStore";
-import { frontThreadId } from "@/lib/store/machines";
 import { FileDiff } from "./FileDiff";
 import { usePanelChanges } from "./usePanelChanges";
 
@@ -199,16 +197,8 @@ export function PhonePanelSheet({
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
   const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
-  // The Preview segment also shows while the thread runs dev servers (ADR-139).
-  const servers = useThreadServers(frontThreadId(thread.thread_id));
-  const hasServers = (servers?.view?.servers.length ?? 0) > 0;
-  const showPreview = previewPath !== null || hasServers;
-  const tabState = tab === "preview" && !showPreview ? "changes" : tab;
 
   useEffect(() => setTab(initialTab), [initialTab]);
-  useEffect(() => {
-    if (!showPreview && tab === "preview") setTab("changes");
-  }, [showPreview, tab]);
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
@@ -236,7 +226,7 @@ export function PhonePanelSheet({
           </div>
           <Tabs
             className="shrink-0 px-4 pb-2.5"
-            value={tabState}
+            value={tab}
             onValueChange={(value) => {
               if (value !== "changes" && value !== "preview" && value !== "subagents") return;
               if (value !== "changes") setPanelTab(value);
@@ -252,7 +242,10 @@ export function PhonePanelSheet({
                 {t("panel.changes")}
                 {files.length > 0 ? <TabsCount>{formatNumber(files.length)}</TabsCount> : null}
               </TabsTab>
-              {showPreview ? <TabsTab value="preview">{t("panel.preview")}</TabsTab> : null}
+              {/* Always a segment: with nothing open it lists the thread's dev
+                  servers or says why it can't (none running, the tunnel off,
+                  a computer to update), ADR-139. */}
+              <TabsTab value="preview">{t("panel.preview")}</TabsTab>
               <TabsTab value="subagents">
                 {t("panel.subagents")}
                 {subagents.total > 0 ? (
@@ -265,7 +258,7 @@ export function PhonePanelSheet({
             </TabsList>
           </Tabs>
 
-          {tabState === "preview" ? (
+          {tab === "preview" ? (
             <PreviewPanel
               key={`${thread.thread_id}:${previewPath ?? "empty"}`}
               thread={thread}
@@ -273,7 +266,7 @@ export function PhonePanelSheet({
               server={previewServer}
               variant="phone"
             />
-          ) : tabState === "subagents" ? (
+          ) : tab === "subagents" ? (
             <div className="q-ph-body">
               <div className="q-ph-gh" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span>

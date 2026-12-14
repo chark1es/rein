@@ -1,0 +1,152 @@
+// @vitest-environment jsdom
+
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ServersState } from "@/features/servers/serversStore";
+import type { LocalServersView, ThreadSummary } from "@/gen";
+import { closePreview, getState, openPreview } from "@/lib/store/appStore";
+import { PhonePanelSheet } from "./PhonePanelSheet";
+
+// The sheet's dialog opens into a portal jsdom never shows; its contents are
+// what this tests.
+vi.mock("@/components/ui/sheet", () => {
+  const Pass = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
+  return { Sheet: Pass, SheetContent: Pass, SheetTitle: Pass, SheetClose: Pass };
+});
+
+const servers = vi.hoisted(() => ({ state: null as ServersState | null }));
+
+vi.mock("@/features/servers/serversStore", () => ({
+  useThreadServers: (threadId: string | null) => (threadId ? servers.state : null),
+}));
+
+vi.mock("./usePanelChanges", () => ({
+  usePanelChanges: () => ({
+    changes: { files: [] },
+    turns: [],
+    turnId: null,
+    selectTurn: () => undefined,
+    added: 0,
+    removed: 0,
+    error: null,
+    loading: false,
+    diffs: {},
+    diffsLoading: false,
+  }),
+}));
+
+vi.mock("@/features/subagents/subagentStore", async (original) => ({
+  ...(await original<typeof import("@/features/subagents/subagentStore")>()),
+  loadSubagents: async () => undefined,
+  useSubagentCount: () => ({ total: 0, waiting: 0 }),
+  useSubagentViews: () => [],
+}));
+
+vi.mock("@/lib/store/appStore", async (original) => {
+  const actual = await original<typeof import("@/lib/store/appStore")>();
+  return {
+    ...actual,
+    getClient: () => ({
+      sameComputer: false,
+      isMock: false,
+      localServers: true,
+      onReady: () => () => undefined,
+      onStatus: () => () => undefined,
+      request: () => new Promise(() => undefined),
+    }),
+  };
+});
+
+const thread = {
+  thread_id: "t1",
+  title: "Fix the build",
+  host: "h1",
+  workspace_path: "/w",
+} as ThreadSummary;
+
+function view(patch: Partial<LocalServersView> = {}): ServersState {
+  return {
+    status: "ready",
+    error: null,
+    view: {
+      thread_id: "t1",
+      servers: [],
+      discovery: "on",
+      tunnel: "available",
+      ...patch,
+    },
+  };
+}
+
+let root: Root | null = null;
+
+let container = document.createElement("div");
+
+async function sheet(initialTab: "changes" | "preview") {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () =>
+    root?.render(
+      <PhonePanelSheet thread={thread} initialTab={initialTab} onClose={() => undefined} />,
+    ),
+  );
+  return container;
+}
+
+const tab = (label: string) =>
+  [...document.querySelectorAll("[role=tab]")].find((element) => element.textContent === label);
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  closePreview();
+  servers.state = view();
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.innerHTML = "";
+});
+
+describe("the phone sheet's Preview segment", () => {
+  it("is there with no file open and no servers", async () => {
+    await sheet("changes");
+    expect(tab("Preview")).toBeDefined();
+  });
+
+  it("says when nothing runs, when the computer needs an update, and when the tunnel is off", async () => {
+    expect((await sheet("preview")).textContent).toContain("No servers running");
+    act(() => root?.unmount());
+
+    servers.state = { status: "unsupported", view: null, error: null };
+    expect((await sheet("preview")).textContent).toContain("Update rein on this computer");
+    act(() => root?.unmount());
+
+    servers.state = view({
+      tunnel: "turned_off",
+      servers: [
+        {
+          port: 5173,
+          all_interfaces: false,
+          process_name: "node",
+          pid: 1,
+          source: { kind: "agent" },
+        },
+      ],
+    });
+    expect((await sheet("preview")).textContent).toContain("preview tunnel is off");
+  });
+
+  it("goes back from an open file to the thread's servers", async () => {
+    act(() => openPreview("site/index.html", "t1"));
+    const body = await sheet("preview");
+    expect(body.textContent).not.toContain("No servers running");
+    const back = body.querySelector<HTMLButtonElement>('button[aria-label="Back to servers"]');
+    expect(back).not.toBeNull();
+    act(() => back?.click());
+    expect(getState().ui.preview).toBeNull();
+    expect(container.textContent).toContain("No servers running");
+  });
+});

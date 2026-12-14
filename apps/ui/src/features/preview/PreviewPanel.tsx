@@ -414,10 +414,12 @@ export function PreviewPanel({
   // asks again, and the nonce keeps the two in step.
   const capabilities = usePreviewCapabilities(path !== null && !server, preview.revision);
   const name = server ? path : path ? fileName(path) : null;
-  // The thread's dev servers, listed while nothing is open (ADR-139).
-  // A thread on a computer not in front names nothing on this connection.
+  // The thread's dev servers, listed while nothing is open (ADR-139). The
+  // watch also stays while one of its server pages is open, so a server that
+  // goes away stops its forward. A thread on a computer not in front names
+  // nothing on this connection.
   const serverThreadId = thread.thread_id ? frontThreadId(thread.thread_id) : null;
-  const servers = useThreadServers(!path ? serverThreadId : null);
+  const servers = useThreadServers(!path || server ? serverThreadId : null);
   const loading = !server && preview.loading;
   const BarIcon = server ? GlobeIcon : EyeIcon;
   const external =
@@ -433,8 +435,9 @@ export function PreviewPanel({
         </button>
       </Tip>
     ) : null;
+  // Only a forwarded page says how it arrives; the phone's bar has no room.
   const via =
-    server && server.via !== "local" ? (
+    server?.via === "tunnel" && variant !== "phone" ? (
       <span className="q-pv-via">{t("servers.viaTunnel")}</span>
     ) : null;
   const missing = preview.document?.missing.length ?? 0;
@@ -485,7 +488,8 @@ export function PreviewPanel({
           {via}
           <span className="grow" />
           <ReloadButton disabled={!path || loading} loading={loading} onClick={reload} />
-          {server ? (
+          {path ? (
+            // A file or a server page: back to the thread's Servers list.
             <button
               type="button"
               className="q-ibtn"

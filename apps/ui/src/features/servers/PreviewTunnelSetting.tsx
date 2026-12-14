@@ -4,12 +4,12 @@
  * daemon owns the setting; off refuses new tunnels and closes open ones.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import type { PreviewTunnelSettings, ResponseBody } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { getClient } from "@/lib/store/appStore";
+import { getClient, onClientChange } from "@/lib/store/appStore";
 
 type Loaded = { settings: PreviewTunnelSettings; editable: boolean };
 
@@ -18,8 +18,22 @@ export function PreviewTunnelSetting() {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Whether the daemon tunnels is known only after its hello, which may come
+  // after this mounts (just after launch, or during a reconnect); a new
+  // client for another computer may answer differently.
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
   const client = getClient();
   const supported = client.localServers;
+  useEffect(() => {
+    const offReady = client.onReady(rerender);
+    const offStatus = client.onStatus(rerender);
+    const offClient = onClientChange(rerender);
+    return () => {
+      offReady();
+      offStatus();
+      offClient();
+    };
+  }, [client]);
 
   useEffect(() => {
     if (!supported) return;

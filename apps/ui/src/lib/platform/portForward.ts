@@ -81,13 +81,42 @@ type RawInvoke = <T>(
   options?: { headers?: Record<string, string> },
 ) => Promise<T>;
 
+/**
+ * Stops the shell's forwards once per page load. Forwards belong to the page
+ * that started them: after a reload or an interface update nothing serves
+ * the old ones, so they would hold a port and a listener until the app quit.
+ * Every listen waits for it, so a new forward is never caught by it.
+ */
+let reset: Promise<void> | null = null;
+
+export function resetShellForwards(): Promise<void> {
+  if (reset) return reset;
+  const shell = tauriInternals();
+  reset = shell
+    ? shell.invoke<void>("forward_stop_all").then(
+        () => undefined,
+        // A shell older than the forwards has none to stop.
+        () => undefined,
+      )
+    : Promise.resolve();
+  return reset;
+}
+
+/** Test seam: the next page load. */
+export function forgetShellForwardsReset(): void {
+  reset = null;
+}
+
 /** The shell's forward commands, or null without a shell. */
 export function shellForwardBridge(): ForwardBridge | null {
   const shell = tauriInternals();
   if (!shell) return null;
   const invoke = shell.invoke.bind(shell) as unknown as RawInvoke;
   return {
-    listen: () => invoke<{ forward: number; port: number }>("forward_listen"),
+    listen: async () => {
+      await resetShellForwards();
+      return invoke<{ forward: number; port: number }>("forward_listen");
+    },
     next: async (forward) =>
       decodeForwardEvents(
         await invoke<ArrayBuffer | Uint8Array | number[]>("forward_next", { forward }),
