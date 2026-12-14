@@ -101,8 +101,8 @@ vi.mock("../projects/store", () => ({
 import { emitProjectActionFrame, setFrameFront } from "@/lib/client/frames";
 import { openThread } from "@/lib/store/appStore";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
-import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
+import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
 import { resetProjectConfigForTests, runProjectAction, showRunOutput } from "./store";
 
@@ -386,7 +386,9 @@ describe("project actions", () => {
         hash: null,
       }),
     );
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Withdraw approval" })).toBeNull());
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Withdraw approval" })).toBeNull(),
+    );
   });
 
   it("offers to withdraw an older approval after the file went", async () => {
