@@ -11185,9 +11185,72 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--accent-tx);
 }
-/* A range action sweeping over rows (press Settle and drag). */
-.q-row.swept {
+/* A range action sweeping over rows (press Settle and drag), and rows
+   picked for a bulk action (ADR-146): the accent's soft fill, with a hairline
+   accent edge so the range reads as one block against the open row's grey. */
+.q-row.swept,
+.q-row.picked {
   background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.q-row.swept::before,
+.q-row.swept + .q-row::before,
+.q-row.picked::before,
+.q-row.picked + .q-row::before {
+  opacity: 0;
+}
+/* Select mode's tick, in the state slot where the project's letters sit. */
+.q-row-pick {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--line-strong);
+  color: var(--accent-fg);
+}
+.q-row.picked .q-row-pick {
+  background: var(--accent);
+  box-shadow: none;
+}
+.q-ph-pg .q-row-pick {
+  width: 20px;
+  height: 20px;
+}
+/* The phone's Select bar, in the tab bar's place: Done and the count, then
+   the tab-shaped actions. */
+.q-ph-selbar {
+  align-items: center;
+  gap: 2px;
+  padding-inline: 4px 8px;
+}
+.q-ph-selbar-done {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--fg-2);
+  border-radius: 999px;
+}
+.q-ph-selbar-count {
+  flex: 1.4;
+  min-width: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ph-selbar .q-ph-tab {
+  color: var(--fg-2);
+}
+.q-ph-selbar .q-ph-tab:disabled,
+.q-ph-selbar .q-ph-tab[data-disabled] {
+  color: var(--fg-3);
+  opacity: 0.5;
 }
 .q-drag-bound {
   position: absolute;

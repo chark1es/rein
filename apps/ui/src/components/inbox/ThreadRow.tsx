@@ -1,5 +1,6 @@
 import {
   AlarmClockOffIcon,
+  CheckIcon,
   CircleCheckIcon,
   GitBranchIcon,
   Layers2Icon,
@@ -16,6 +17,7 @@ import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { MachineMark } from "@/components/common/MachineMark";
+import { BulkMenuItems } from "@/components/inbox/BulkThreadActions";
 import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
@@ -23,6 +25,15 @@ import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components
 import { Tip } from "@/components/ui/tooltip";
 import { RowLoadMark } from "@/features/hostLoad/RowLoadMark";
 import { settleAndAdvance } from "@/features/threads/flow";
+import {
+  clearThreadSelection,
+  pickThreadRange,
+  startThreadSelectMode,
+  toggleThreadPicked,
+  useSelectMode,
+  useThreadInBulk,
+  useThreadPicked,
+} from "@/features/threads/selection";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
 import { harnessLabel, machineSeed } from "@/lib/entities";
@@ -32,7 +43,7 @@ import { projectAbbreviation, projectName } from "@/lib/grouping";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
 import { isSettled, isSnoozed, isUnread, isWorking } from "@/lib/inbox";
-import type { CommandId } from "@/lib/keybindings";
+import { type CommandId, isApplePlatform } from "@/lib/keybindings";
 import { threadLifecycleSupported, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
@@ -176,6 +187,22 @@ function statusFor(
   }
 }
 
+/**
+ * What a click on a row does (ADR-146): in the phone's Select mode it picks
+ * the row; Cmd-click (Ctrl-click off Apple) adds or removes it from the
+ * selection and Shift-click picks the range from the anchor, as T3's
+ * sidebar does; a plain click lets go of any selection and opens the row.
+ */
+export function rowClickIntent(
+  event: Pick<MouseEvent, "metaKey" | "ctrlKey" | "shiftKey">,
+  selectMode: boolean,
+  apple: boolean = isApplePlatform,
+): "toggle" | "range" | "open" {
+  if (event.shiftKey) return "range";
+  if (selectMode || (apple ? event.metaKey : event.ctrlKey)) return "toggle";
+  return "open";
+}
+
 /** How long a mouse rests on a row before it counts as about to open it. */
 export const HOVER_INTENT_MS = 120;
 
@@ -240,6 +267,11 @@ export function ThreadRow({
   const { t } = useTranslation("sidebar");
   const intent = useOpenIntent(onIntent);
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
+  // Picked for a bulk action (ADR-146); a row re-renders only when its own
+  // answer changes.
+  const picked = useThreadPicked(thread.thread_id);
+  const selectMode = useSelectMode();
+  const bulkMenu = useThreadInBulk(thread.thread_id);
   const status = statusFor(thread, host?.online ?? false);
   const limited = thread.agent_state === "scheduled" || thread.agent_state === "rate_limited";
   // A host that went away is said over a snooze's wake time: nothing else on
@@ -327,6 +359,7 @@ export function ThreadRow({
           isSettled(thread) && "dim",
           lifted && "lifted",
           drag?.swept && "swept",
+          picked && "picked",
         )}
         {...(drag
           ? {
@@ -339,11 +372,21 @@ export function ThreadRow({
       >
         <MenuContextTrigger
           role="option"
-          aria-selected={selected}
+          aria-selected={selectMode ? picked : selected || picked}
           tabIndex={tabStop ? 0 : -1}
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={onOpen}
+          onClick={(event) => {
+            const intent = rowClickIntent(event, selectMode);
+            if (intent === "open") {
+              clearThreadSelection();
+              onOpen();
+              return;
+            }
+            event.preventDefault();
+            if (intent === "range") pickThreadRange(thread.thread_id);
+            else toggleThreadPicked(thread.thread_id);
+          }}
           onFocus={() => {
             onFocus?.();
             onIntent?.();
@@ -355,6 +398,12 @@ export function ThreadRow({
               // Cmd/Ctrl+Enter opens the row too, and goes no further: as a
               // shortcut it would approve the open thread's approval (ADR-110).
               event.stopPropagation();
+              // In Select mode the key picks the row, as a tap does.
+              if (selectMode) {
+                toggleThreadPicked(thread.thread_id);
+                return;
+              }
+              clearThreadSelection();
               onOpen();
               return;
             }
@@ -364,7 +413,11 @@ export function ThreadRow({
           }}
         >
           <span className="q-row-st">
-            {project ? (
+            {selectMode ? (
+              <span className="q-row-pick" aria-hidden="true">
+                {picked ? <CheckIcon className="q-icon s12" strokeWidth={2} /> : null}
+              </span>
+            ) : project ? (
               <span className="q-row-proj" title={project} aria-hidden="true">
                 {projectAbbreviation(project)}
               </span>
@@ -482,14 +535,20 @@ export function ThreadRow({
         </span>
       </div>
       <MenuContent align="end" className="min-w-56">
-        <ThreadMenuItems
-          thread={thread}
-          shortcuts={selected}
-          label={t("row.harnessOn", {
-            harness: harnessLabel(thread.harness),
-            host: host?.name ?? thread.host,
-          })}
-        />
+        {/* One of several picked rows acts on all of them (ADR-146). */}
+        {bulkMenu ? (
+          <BulkMenuItems />
+        ) : (
+          <ThreadMenuItems
+            thread={thread}
+            shortcuts={selected}
+            {...(selectMode ? {} : { onSelectMode: () => startThreadSelectMode(thread.thread_id) })}
+            label={t("row.harnessOn", {
+              harness: harnessLabel(thread.harness),
+              host: host?.name ?? thread.host,
+            })}
+          />
+        )}
       </MenuContent>
     </Menu>
   );

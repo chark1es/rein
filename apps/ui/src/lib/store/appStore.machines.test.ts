@@ -641,6 +641,62 @@ describe("every computer at once (ADR-115)", () => {
     expect(laptop.requests).toContainEqual({ type: "visit_thread", thread_id: "t_1" });
   });
 
+  it("settles a selection on each computer side by side and says once which did not (ADR-146)", async () => {
+    const { shownToasts } = await import("@/test/toasts");
+    const { ReinRequestError } = await import("@/lib/client/errors");
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    // The desktop holds its first answer: the laptop is asked meanwhile, and
+    // the desktop's second thread waits for its first.
+    let answerFirst: (value: unknown) => void = () => undefined;
+    local.request = vi.fn((body: Body) => {
+      local.requests.push(body);
+      if (body.type === "settle_thread" && body.thread_id === "t_1") {
+        return new Promise((resolve) => {
+          answerFirst = resolve;
+        });
+      }
+      return Promise.resolve({ type: "ok" });
+    });
+    laptop.request = vi.fn(async (body: Body) => {
+      laptop.requests.push(body);
+      if (body.type === "settle_thread") {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "A turn is running.",
+          retryable: false,
+        } as never);
+      }
+      return { type: "ok" };
+    });
+    const before = shownToasts().length;
+    const settling = store.runBulkThreadAction("settle", [
+      "t_1",
+      scopedThreadId(LAPTOP, "t_1"),
+      "t_2",
+    ]);
+    await settle();
+    const settles = (client: FakeClient) =>
+      client.requests.filter((body) => body.type === "settle_thread").map((body) => body.thread_id);
+    expect(settles(local)).toEqual(["t_1"]);
+    expect(settles(laptop)).toEqual(["t_1"]);
+    answerFirst({ type: "ok" });
+    const done = await settling;
+    expect(settles(local)).toEqual(["t_1", "t_2"]);
+    expect([...done]).toEqual(["t_1", "t_2"]);
+    const raised = shownToasts().slice(before);
+    // One notice for the failure, naming the computer and its reason, and no
+    // toast per thread; the settled ones still get their one Undo.
+    const failure = raised.filter((toast) => toast.variant === "error");
+    expect(failure).toEqual([
+      expect.objectContaining({
+        title: "2 of 3 threads settled",
+        description: "1 thread on Laptop did not change. A turn is running.",
+      }),
+    ]);
+    expect(raised.map((toast) => toast.title)).toContain("Settled 2 threads");
+  });
+
   it("hands the front to this device's own daemon when the computer in front goes", () => {
     store.focusMachine(LAPTOP);
     const laptop = clientNamed("laptop");

@@ -5,6 +5,7 @@ import {
   ArrowDownUpIcon,
   ArrowUpIcon,
   CircleCheckIcon,
+  CircleCheckBigIcon,
   FolderInputIcon,
   FolderPlusIcon,
   Layers2Icon,
@@ -82,12 +83,18 @@ export function ThreadMenuItems({
   thread,
   label,
   shortcuts,
+  onSelectMode,
 }: {
   thread: ThreadSummary;
   /** The group heading, like "Claude Code on atlas". */
   label?: string;
   /** Show the shortcut beside each item (the selected or open thread). */
   shortcuts: boolean;
+  /**
+   * The phone's **Select** (ADR-146), on a list row's menu: picks this row
+   * and starts Select mode. The desktop picks rows with Cmd/Ctrl-click.
+   */
+  onSelectMode?: () => void;
 }) {
   const { t } = useTranslation("sidebar");
   const now = useNow();
@@ -162,6 +169,11 @@ export function ThreadMenuItems({
     <>
       <MenuGroup>
         {label ? <MenuGroupLabel>{label}</MenuGroupLabel> : null}
+        {inline && onSelectMode ? (
+          <MenuItem icon={<CircleCheckBigIcon />} onSelect={onSelectMode}>
+            {t("select.select")}
+          </MenuItem>
+        ) : null}
         {model.pin === "pin" ? (
           <MenuItem
             icon={<PinIcon />}
