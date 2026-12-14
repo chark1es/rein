@@ -26,6 +26,11 @@ import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import { NativeTranscript } from "@/features/subagents/NativeTranscript";
 import {
+  openSubagentThread,
+  subagentComputer,
+  unreachableLabel,
+} from "@/features/subagents/remoteSubagents";
+import {
   elapsedLabel,
   type SubagentRow as Row,
   rowStatusLabel,
@@ -42,7 +47,7 @@ import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { openThread, setPanelTab, useApp } from "@/lib/store/appStore";
+import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import { usePanelChanges } from "./usePanelChanges";
 
@@ -130,7 +135,10 @@ function PhoneSubagent({
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
-  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
+  const hosts = useApp((state) => state.hosts);
+  const computer = subagentComputer(view, hosts);
+  const hostName = computer.name;
+  const unreachable = unreachableLabel(view);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
   return (
@@ -155,11 +163,11 @@ function PhoneSubagent({
             label={t("subagents.avatar")}
             size={14}
           />
-          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={hostName} size={14} />
+          <EntityAvatar seed={computer.seed} kind="machine" label={hostName} size={14} />
           {hostName} · {harnessLabel(view.harness)}
         </>
       }
-      status={phoneState(view)}
+      status={unreachable ? `${unreachable} · ${phoneState(view)}` : phoneState(view)}
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
       {waiting ? (
@@ -170,7 +178,7 @@ function PhoneSubagent({
             style={{ flex: 1 }}
             disabled={!view.child_thread_id}
             onClick={() => {
-              if (view.child_thread_id) openThread(view.child_thread_id);
+              openSubagentThread(view);
             }}
           >
             {t("approval.phone.details")}

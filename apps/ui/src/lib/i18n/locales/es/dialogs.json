@@ -314,9 +314,13 @@
   },
   "delegate": {
     "title": "Delegar en un subagente",
-    "description": "El subagente obtiene su propio hilo en el host de este hilo y le informa a este. Las aprobaciones siguen llegando a este hilo.",
+    "description": "El hijo obtiene su propio hilo en el ordenador que elijas e informa a este. Las aprobaciones siguen llegando a este hilo.",
     "taskPlaceholder": "Reproduce el test de autenticación que falla e informa de la condición de carrera.",
-    "hostLocalOnly": "Todavía no: la delegación se ejecuta en el host de este hilo",
+    "notOnAccount": "Inicia sesión en rein-connect en este ordenador para delegar en otros",
+    "otherNotOnAccount": "No está en tu cuenta de rein-connect",
+    "hostOff": "Desactivado",
+    "hostOffline": "Sin conexión",
+    "harnessMissing": "{{harness}} no está instalado allí",
     "isolated": "Worktree aislado",
     "shared": "Espacio compartido",
     "maxTurns": "Turnos máx.",
@@ -324,7 +328,9 @@
     "maxTokens": "Tokens máx.",
     "summary": "Resumen de contexto",
     "summaryPlaceholder": "Traspaso opcional",
-    "note": "La delegación entre hosts aún no está implementada: el subagente se ejecuta en el host de este hilo. Los límites en blanco usan los valores por defecto del daemon (20 turnos, 15 minutos, 50 000 tokens). Cancelar el subagente limpia su worktree.",
+    "folder": "Proyecto en {{computer}}",
+    "folderPlaceholder": "Su copia de este repositorio",
+    "note": "En otro ordenador, el hijo trabaja en su copia de este repositorio (si no, en una carpeta nueva allí) y nunca con acceso total. Los límites en blanco usan los valores de ese ordenador (20 turnos, 15 minutos, 50k tokens). Cancelar el hijo limpia su worktree.",
     "submit": "Delegar"
   },
   "addProject": {

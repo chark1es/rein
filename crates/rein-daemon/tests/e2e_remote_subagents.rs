@@ -1,0 +1,798 @@
+//! Subagents on another computer, end to end (ADR-157).
+//!
+//! Two real daemons boot in-process with their own host ids, data folders and
+//! Noise keys, and know each other as peers the way rein-connect would make
+//! them. The parent's daemon (B) delegates to the other (A) over the real
+//! `/secure-mcp` route: the child runs as a thread on A, B follows it, answers
+//! its approvals from the parent's card, stops it, and resyncs after either
+//! daemon restarts.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rein_core::LifecycleSettings;
+use rein_daemon::auth::TokenStore;
+use rein_daemon::config::Config;
+use rein_daemon::daemon::DaemonBuilder;
+use rein_daemon::harnesses::StaticHarnessCatalog;
+use rein_daemon::mcp_peers::Peer;
+use rein_daemon::subagents::SubagentManager;
+use rein_daemon::threads::{NewThread, ThreadManager, ThreadManagerOptions};
+use rein_harness::{FakeHarness, HarnessEvent};
+use rein_mcp::session::McpScope;
+use rein_protocol::{
+    ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion, ApprovalQuestionOption,
+    Event, HarnessKind, HostId, Item, RuntimeMode, SpawnSubagentRequest, SubagentId,
+    SubagentIsolation, SubagentState, SubagentView, ThreadFilter, ThreadId,
+};
+use rein_transport::keys::DeviceIdentity;
+use rein_transport::server::{SecureOptions, SecureService};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+struct TestDaemon {
+    addr: std::net::SocketAddr,
+    host: HostId,
+    name: String,
+    identity: DeviceIdentity,
+    manager: Arc<ThreadManager>,
+    subagents: Arc<SubagentManager>,
+    mcp: Arc<rein_daemon::mcp::McpService>,
+    /// A project on this computer, so a child never makes a folder in the
+    /// real home's chats folder.
+    project: tempfile::TempDir,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestDaemon {
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let _ = self.task.await;
+    }
+
+    fn as_peer(&self) -> Peer {
+        Peer {
+            host: self.host.clone(),
+            name: self.name.clone(),
+            noise_public: self.identity.public().noise_public,
+            endpoints: vec![self.addr.to_string()],
+            // No relay in tests: the daemons reach each other directly.
+            machine_id: None,
+            relay: None,
+            device_id: None,
+            online: true,
+        }
+    }
+}
+
+/// The question a Claude child on Studio asks first (ADR-156).
+fn color_question() -> ApprovalQuestion {
+    ApprovalQuestion {
+        id: "Which color?".into(),
+        header: Some("Color".into()),
+        question: "Which color?".into(),
+        options: vec![
+            ApprovalQuestionOption {
+                label: "Red".into(),
+                description: None,
+            },
+            ApprovalQuestionOption {
+                label: "Blue".into(),
+                description: None,
+            },
+        ],
+        multi_select: false,
+    }
+}
+
+fn catalog(name: &str) -> Arc<StaticHarnessCatalog> {
+    let mut catalog = StaticHarnessCatalog::new();
+    if name == "Studio" {
+        // Studio never runs a parent: its Claude child asks a structured
+        // question from one of its own harness subagents.
+        catalog.register(Arc::new(FakeHarness::with_events(vec![
+            HarnessEvent::ApprovalRequested {
+                approval_id: "q1".into(),
+                kind: ApprovalKind::Question,
+                prompt: "Color: Which color?".into(),
+                options: Vec::<ApprovalOption>::new(),
+                native_subagent: Some("agent_1".into()),
+                questions: vec![color_question()],
+            },
+        ])));
+    } else {
+        catalog.register(Arc::new(FakeHarness::new()));
+    }
+    catalog.register(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
+    // A child that asks once and then waits: it never finishes by itself.
+    catalog.register(Arc::new(
+        FakeHarness::with_events(vec![HarnessEvent::ApprovalRequested {
+            approval_id: "a1".into(),
+            kind: ApprovalKind::Command,
+            prompt: "run the remote command".into(),
+            options: Vec::<ApprovalOption>::new(),
+            native_subagent: None,
+            questions: Vec::new(),
+        }])
+        .with_kind(HarnessKind::Opencode),
+    ));
+    Arc::new(catalog)
+}
+
+async fn boot(name: &str, dir: std::path::PathBuf, identity: DeviceIdentity) -> TestDaemon {
+    let secure = Arc::new(SecureService::new(SecureOptions::new(identity.clone())));
+    let config = Config {
+        data_dir: dir.clone(),
+        bind: "127.0.0.1:0".parse().expect("bind"),
+        extra_bind: None,
+        log_level: "off".to_owned(),
+        tailscale: rein_daemon::remote::TailscaleMode::Off,
+        network_access: None,
+        network_port: 0,
+    };
+    let options = ThreadManagerOptions {
+        settings: LifecycleSettings::default()
+            .with_working_exit_grace(chrono::TimeDelta::milliseconds(200)),
+        tick_interval: Duration::from_millis(20),
+        clock: None,
+    };
+    let host = HostId::new(format!("host_{}", name.to_lowercase()));
+    let daemon = DaemonBuilder::new(config)
+        .without_title_agents()
+        .with_catalog(catalog(name))
+        .with_lifecycle(options)
+        .with_secure(secure)
+        .with_local_host(host.clone(), name)
+        .build()
+        .await
+        .expect("build daemon");
+    let _ = TokenStore::new(&dir).load();
+    let manager = daemon.manager();
+    let subagents = daemon.subagents();
+    let mcp = daemon.mcp();
+    let project = tempfile::tempdir().expect("project");
+    daemon
+        .projects()
+        .add(
+            rein_protocol::ProjectSource::Existing {
+                path: project.path().display().to_string(),
+            },
+            Some("api".into()),
+        )
+        .await
+        .expect("register the project");
+    let bound = daemon.bind().await.expect("bind daemon");
+    let addr = bound.local_addr();
+    let (shutdown, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+    TestDaemon {
+        addr,
+        host,
+        name: name.to_owned(),
+        identity,
+        manager,
+        subagents,
+        mcp,
+        project,
+        shutdown: Some(shutdown),
+        task,
+    }
+}
+
+/// Two computers of one account: each knows the other as a peer.
+async fn pair() -> (TestDaemon, TestDaemon, tempfile::TempDir, tempfile::TempDir) {
+    let a_dir = tempfile::tempdir().expect("a dir");
+    let b_dir = tempfile::tempdir().expect("b dir");
+    let a = boot(
+        "Studio",
+        a_dir.path().to_path_buf(),
+        DeviceIdentity::generate().expect("identity"),
+    )
+    .await;
+    let b = boot(
+        "Laptop",
+        b_dir.path().to_path_buf(),
+        DeviceIdentity::generate().expect("identity"),
+    )
+    .await;
+    link(&a, &b);
+    (a, b, a_dir, b_dir)
+}
+
+fn link(a: &TestDaemon, b: &TestDaemon) {
+    a.mcp.peers().replace_source("static", vec![b.as_peer()]);
+    b.mcp.peers().replace_source("static", vec![a.as_peer()]);
+}
+
+async fn create_parent(daemon: &TestDaemon, workspace: &std::path::Path) -> ThreadId {
+    daemon
+        .manager
+        .create_thread(NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: daemon.host.clone(),
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: workspace.display().to_string(),
+            model: "default".into(),
+            prompt: "parent thread".into(),
+            attachments: Vec::new(),
+            runtime_mode: RuntimeMode::FullAccess,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        })
+        .await
+        .expect("create parent")
+        .thread_id
+}
+
+fn spawn_on(
+    parent: &ThreadId,
+    host: &str,
+    harness: HarnessKind,
+    task: &str,
+) -> SpawnSubagentRequest {
+    SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: task.into(),
+        harness: Some(harness),
+        host: Some(HostId::new(host)),
+        // Every test computer has a project named "api".
+        workspace: Some("api".into()),
+        model: None,
+        isolation: SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    }
+}
+
+/// Polls `check` on `daemon`'s record of `id` until it holds.
+async fn wait_for(
+    subagents: &SubagentManager,
+    id: &SubagentId,
+    what: &str,
+    check: impl Fn(&SubagentView) -> bool,
+) -> SubagentView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(view) = subagents.get(id).await
+            && check(&view)
+        {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {:?}",
+            subagents.get(id).await
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The first parent card a subagent raised, by its id on the parent.
+async fn wait_for_parent_card(
+    manager: &ThreadManager,
+    parent: &ThreadId,
+    id: &SubagentId,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = manager.get_thread(parent, 0).await.expect("parent");
+        for wire in snapshot.events {
+            if let Event::ApprovalRequested {
+                approval_id,
+                subagent_id: Some(owner),
+                prompt,
+                ..
+            } = wire.event
+                && &owner == id
+            {
+                assert_eq!(prompt, "[Subagent] run the remote command");
+                return approval_id;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the remote approval never reached the parent's card"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn resolved(manager: &ThreadManager, thread: &ThreadId, approval_id: Option<&str>) -> usize {
+    manager
+        .get_thread(thread, 0)
+        .await
+        .expect("thread")
+        .events
+        .iter()
+        .filter(|wire| {
+            matches!(&wire.event, Event::ApprovalResolved { approval_id: id, .. }
+                if approval_id.is_none_or(|wanted| wanted == id))
+        })
+        .count()
+}
+
+async fn wait_resolved(manager: &ThreadManager, thread: &ThreadId, approval_id: Option<&str>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while resolved(manager, thread, approval_id).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "approval {approval_id:?} was never resolved on {thread}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_child_runs_on_another_computer_and_reports_back() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+
+    // Through the parent's own MCP tool, naming the computer as it is listed.
+    let token = b
+        .mcp
+        .hub()
+        .issue_session(McpScope::harness(
+            HarnessKind::ClaudeCode,
+            b.host.clone(),
+            Some(parent.clone()),
+        ))
+        .token;
+    let http = reqwest::Client::new();
+    let rpc = |method: &str, params: Value| {
+        let request = http
+            .post(format!("http://{}/mcp", b.addr))
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+        async move {
+            let body: Value = request
+                .send()
+                .await
+                .expect("MCP request")
+                .json()
+                .await
+                .expect("MCP body");
+            body
+        }
+    };
+    let tools = rpc("tools/list", json!({})).await;
+    let spawn_tool = tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "rein__spawn_subagent")
+        .expect("spawn tool")
+        .clone();
+    let host_help = spawn_tool["inputSchema"]["properties"]["host"]["description"]
+        .as_str()
+        .expect("host argument")
+        .to_owned();
+    assert!(
+        host_help.contains("Studio (host_studio, online)"),
+        "the tool lists the account's computers: {host_help}"
+    );
+    let spawned = rpc(
+        "tools/call",
+        json!({"name": "rein__spawn_subagent", "arguments": {
+            "task": "reply with pong",
+            "harness": "codex",
+            "host": "studio",
+            "workspace": "api"
+        }}),
+    )
+    .await;
+    assert_eq!(spawned["result"]["isError"], false, "{spawned}");
+    let view = spawned["result"]["structuredContent"]["subagent"].clone();
+    assert_eq!(view["host"], "host_studio", "{view}");
+    assert_eq!(view["remote"]["machine_name"], "Studio", "{view}");
+    assert_eq!(view["remote"]["reachable"], true, "{view}");
+    let id = SubagentId::new(view["subagent_id"].as_str().expect("id"));
+    let child = ThreadId::new(view["child_thread_id"].as_str().expect("child thread"));
+
+    // The child is a thread of its own on the other computer, listed there.
+    let meta = a.manager.thread_meta(&child).await.expect("child on A");
+    assert_eq!(meta.subagent_id.as_ref(), Some(&id));
+    assert_eq!(meta.parent_thread_id, None);
+    assert_eq!(meta.host, a.host);
+    assert!(
+        std::path::Path::new(&meta.workspace_path)
+            .ends_with(a.project.path().file_name().expect("project folder name")),
+        "the child runs in the named project there: {}",
+        meta.workspace_path
+    );
+    assert!(
+        a.manager
+            .list_threads(&ThreadFilter::default())
+            .await
+            .iter()
+            .any(|thread| thread.thread_id == child),
+        "the child is listed on its computer"
+    );
+    assert!(
+        b.manager.thread_meta(&child).await.is_none(),
+        "no copy of the child thread on the parent's computer"
+    );
+
+    // The parent follows it to the end and gets the handoff.
+    let done = wait_for(&b.subagents, &id, "the remote child to finish", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    assert!(
+        done.result
+            .as_ref()
+            .is_some_and(|result| result.text.contains("echo: reply with pong")),
+        "{done:?}"
+    );
+    let waited = rpc(
+        "tools/call",
+        json!({"name": "rein__get_subagent_result", "arguments": {"subagent_id": id, "wait_secs": 1}}),
+    )
+    .await;
+    assert_eq!(
+        waited["result"]["structuredContent"]["subagent"]["state"], "completed",
+        "{waited}"
+    );
+
+    // The parent's journal has the delegation row and the finish (journaled
+    // just after the record turns terminal).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let events = b
+            .manager
+            .get_thread(&parent, 0)
+            .await
+            .expect("parent")
+            .events;
+        if events.iter().any(|wire| {
+            matches!(&wire.event,
+            Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)
+        }) || tokio::time::Instant::now() >= deadline
+        {
+            break events;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(events.iter().any(|wire| matches!(&wire.event,
+        Event::ItemCompleted { item: Item::Delegated { subagent_id, host, .. }, .. }
+            if subagent_id == &id && host == &a.host)));
+    assert!(events.iter().any(|wire| matches!(&wire.event,
+        Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)));
+
+    // A computer the account does not have is refused with the list.
+    let error = b
+        .subagents
+        .spawn(spawn_on(&parent, "Nowhere", HarnessKind::Codex, "x"))
+        .await
+        .expect_err("an unknown computer");
+    assert!(
+        error.to_string().contains("Studio (host_studio)"),
+        "{error}"
+    );
+    // A harness the other computer lacks is refused there.
+    let error = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Antigravity, "x"))
+        .await
+        .expect_err("a missing harness");
+    assert!(error.to_string().starts_with("Studio: "), "{error}");
+    assert!(error.to_string().contains("not installed"), "{error}");
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_childs_approval_is_answered_from_the_parent_card() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "host_studio",
+            HarnessKind::Opencode,
+            "ask first",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+
+    // The hand is on the child's own thread there, and on the parent's card
+    // here, naming the subagent.
+    let card = wait_for_parent_card(&b.manager, &parent, &id).await;
+    assert!(card.starts_with("remote:"), "{card}");
+    let snapshot = a.manager.get_thread(&child, 0).await.expect("child");
+    assert!(snapshot.events.iter().any(|wire| matches!(&wire.event,
+        Event::ApprovalRequested { thread_id, .. } if thread_id == &child)));
+    wait_for(&b.subagents, &id, "awaiting approval", |view| {
+        view.state == SubagentState::AwaitingApproval
+    })
+    .await;
+
+    // Answering the parent's card resolves it there, then here.
+    b.manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer the remote approval");
+    wait_resolved(&a.manager, &child, None).await;
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+    wait_for(&b.subagents, &id, "running again", |view| {
+        view.state == SubagentState::Running
+    })
+    .await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_childs_question_is_answered_from_the_parent_card() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::ClaudeCode,
+            "pick a color",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+
+    // The parent's card carries the structured question and the harness
+    // subagent that asked, so it can be answered as on the child's thread.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let card = loop {
+        let snapshot = b.manager.get_thread(&parent, 0).await.expect("parent");
+        let found = snapshot
+            .events
+            .into_iter()
+            .find_map(|wire| match wire.event {
+                Event::ApprovalRequested {
+                    approval_id,
+                    subagent_id: Some(owner),
+                    kind,
+                    questions,
+                    native_subagent,
+                    ..
+                } if owner == id => Some((approval_id, kind, questions, native_subagent)),
+                _ => None,
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the remote question never reached the parent's card"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let (card, kind, questions, native) = card;
+    assert_eq!(kind, ApprovalKind::Question);
+    assert_eq!(questions, vec![color_question()]);
+    assert_eq!(native.as_deref(), Some("agent_1"));
+
+    // The answer travels as the question's answers, and resolves it there.
+    let answer = json!({"Which color?": "Blue"}).to_string();
+    b.manager
+        .respond_approval(
+            &parent,
+            &card,
+            ApprovalDecision::Approve,
+            Some(answer.clone()),
+            None,
+        )
+        .await
+        .expect("answer the remote question");
+    wait_resolved(&a.manager, &child, None).await;
+    let there = a.manager.get_thread(&child, 0).await.expect("child");
+    assert!(
+        there.events.iter().any(|wire| matches!(&wire.event,
+            Event::ApprovalResolved { option_id: Some(option), .. } if option == &answer)),
+        "the child's harness got the answers"
+    );
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_a_remote_child_stops_it_there() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Opencode,
+            "run forever",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let card = wait_for_parent_card(&b.manager, &parent, &id).await;
+
+    let stopped = b.subagents.cancel(&id).await.expect("cancel");
+    assert_eq!(stopped.state, SubagentState::Cancelled, "{stopped:?}");
+    let there = wait_for(&a.subagents, &id, "cancelled there", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(there.state, SubagentState::Cancelled, "{there:?}");
+    // The parent's card for it came down with it.
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_child_is_followed_again_after_its_computer_restarts() {
+    let (a, b, a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Opencode,
+            "wait for me",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let card = wait_for_parent_card(&b.manager, &parent, &id).await;
+
+    // The other computer drops off the account's list (in a real outage its
+    // socket dies; in-process, the stopped daemon's sessions would live on):
+    // the record says it is out of reach and keeps its state.
+    b.mcp.peers().replace_source("static", Vec::new());
+    let identity = a.identity.clone();
+    a.stop().await;
+    let away = wait_for(&b.subagents, &id, "out of reach", |view| {
+        view.remote.as_ref().is_some_and(|remote| !remote.reachable)
+    })
+    .await;
+    assert!(!away.is_terminal(), "{away:?}");
+
+    // It comes back (on a new port), its restart ended the child, and the
+    // parent learns that once the link is up again.
+    let a = boot("Studio", a_dir.path().to_path_buf(), identity).await;
+    link(&a, &b);
+    let ended = wait_for(&b.subagents, &id, "the restart's outcome", |view| {
+        view.is_terminal() && view.remote.as_ref().is_some_and(|remote| remote.reachable)
+    })
+    .await;
+    assert_eq!(ended.state, SubagentState::Failed, "{ended:?}");
+    assert!(
+        ended
+            .result
+            .as_ref()
+            .and_then(|result| result.error.as_deref())
+            .is_some_and(|error| error.contains("restarted")),
+        "{ended:?}"
+    );
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn the_parents_computer_restarting_resyncs_its_remote_children() {
+    let (a, b, _a_dir, b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Opencode,
+            "keep going",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    wait_for_parent_card(&b.manager, &parent, &id).await;
+
+    let identity = b.identity.clone();
+    b.stop().await;
+    let b = boot("Laptop", b_dir.path().to_path_buf(), identity).await;
+    // Restored as out of reach, not failed: it kept running there.
+    let restored = b.subagents.get(&id).await.expect("restored record");
+    assert!(!restored.is_terminal(), "{restored:?}");
+    assert!(
+        restored
+            .remote
+            .as_ref()
+            .is_some_and(|remote| !remote.reachable),
+        "{restored:?}"
+    );
+    link(&a, &b);
+    wait_for(&b.subagents, &id, "resynced", |view| {
+        view.state == SubagentState::AwaitingApproval
+            && view.remote.as_ref().is_some_and(|remote| remote.reachable)
+    })
+    .await;
+    // The waiting hand is back on the parent's card, and answering it works.
+    let card = wait_for_parent_card(&b.manager, &parent, &id).await;
+    // The card is raised again by the resync, a moment after the state.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match b
+            .manager
+            .respond_approval(&parent, &card, ApprovalDecision::Deny, None, None)
+            .await
+        {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "answering after the restart: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+    let child = view.child_thread_id.clone().expect("child");
+    wait_resolved(&a.manager, &child, None).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_computer_that_does_not_know_this_one_refuses_its_subagents() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    // Studio no longer lists the laptop as one of the account's computers.
+    a.mcp.peers().replace_source("static", Vec::new());
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let error = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "sneak in"))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("can't reach Studio"), "{error}");
+    assert!(
+        a.manager
+            .list_threads(&ThreadFilter::default())
+            .await
+            .is_empty(),
+        "nothing started on Studio"
+    );
+    assert!(b.subagents.list(Some(&parent), true).await.is_empty());
+
+    a.stop().await;
+    b.stop().await;
+}

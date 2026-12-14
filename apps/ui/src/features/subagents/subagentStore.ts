@@ -25,6 +25,7 @@ import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { getClient, onAppEvent, pushToast, threadTarget, useApp } from "@/lib/store/appStore";
 
+import { unreachableLabel } from "./remoteSubagents";
 import {
   groupSubagents,
   nativeSubagentsOf,
@@ -382,6 +383,8 @@ export type SpawnInput = {
   task: string;
   harness: HarnessKind | null;
   host: HostId | null;
+  /** On another computer, the project there to run in (ADR-157). */
+  workspace?: string | null;
   model: string | null;
   isolation: SubagentIsolation;
   maxTurns: number | null;
@@ -400,6 +403,7 @@ export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
     task,
     harness: input.harness,
     host: input.host,
+    ...(input.workspace?.trim() ? { workspace: input.workspace.trim() } : {}),
     model: input.model?.trim() ? input.model.trim() : null,
     isolation: input.isolation,
     context: input.contextSummary?.trim()
@@ -523,6 +527,47 @@ export function useApprovalAsker(
   });
   if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
   return reinTask ?? nativeTitle ?? null;
+}
+
+/**
+ * The line that names who asked an approval on the parent's card: the
+ * subagent, and the computer it runs on when that is another one (ADR-157).
+ * `undefined` when the thread's own agent asks.
+ */
+export function useApprovalAskerLine(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): string | undefined {
+  const asker = useApprovalAsker(threadId, approval);
+  const computer = useSubagentStore((state) =>
+    approval?.subagentId
+      ? state.byThread[threadId]?.views[approval.subagentId]?.remote?.machine_name
+      : undefined,
+  );
+  if (asker === undefined) return undefined;
+  if (computer) {
+    return asker
+      ? i18n.t("thread:approval.fromSubagentOn", { name: asker, computer })
+      : i18n.t("thread:approval.fromSubagentUnnamedOn", { computer });
+  }
+  return asker
+    ? i18n.t("thread:approval.fromSubagent", { name: asker })
+    : i18n.t("thread:approval.fromSubagentUnnamed");
+}
+
+/**
+ * "Can't reach <computer>" while the subagent that asked runs on another
+ * computer the parent's daemon cannot reach now (ADR-157): an answer would
+ * not get there, so the card says so.
+ */
+export function useApprovalUnreachable(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null } | undefined,
+): string | null {
+  const view = useSubagentStore((state) =>
+    approval?.subagentId ? state.byThread[threadId]?.views[approval.subagentId] : undefined,
+  );
+  return view ? unreachableLabel(view) : null;
 }
 
 /** A mirrored approval's prompt without the daemon's `[Subagent]` tag. */

@@ -8,6 +8,7 @@ import type { SubagentCredential } from "./SubagentCredential";
 import type { SubagentId } from "./SubagentId";
 import type { SubagentIsolation } from "./SubagentIsolation";
 import type { SubagentProgress } from "./SubagentProgress";
+import type { SubagentRemote } from "./SubagentRemote";
 import type { SubagentResult } from "./SubagentResult";
 import type { SubagentState } from "./SubagentState";
 import type { ThreadId } from "./ThreadId";
@@ -99,4 +100,9 @@ finished_at: string | null,
 /**
  * Result, once the child finished.
  */
-result: SubagentResult | null, };
+result: SubagentResult | null, 
+/**
+ * The other computer the child runs on, when it is not this daemon's
+ * (ADR-157). Absent for a child on the parent's own computer.
+ */
+remote?: SubagentRemote, };

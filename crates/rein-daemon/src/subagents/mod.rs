@@ -17,11 +17,16 @@
 //! The parent agent reaches the same operations through the `rein__…` MCP tools
 //! in [`provider`], scoped by the session token to its own thread.
 
+mod follow;
 pub mod provider;
+mod serve;
 mod store;
+pub mod wire;
 pub mod worktree;
 
+pub use follow::RemoteDial;
 pub use provider::SubagentProvider;
+pub use serve::PeerSubagents;
 use store::{StoredRecord, SubagentStore};
 
 use std::collections::HashMap;
@@ -172,6 +177,20 @@ struct Inner {
     events: broadcast::Sender<SubagentEvent>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
+    /// Registered projects, for picking a peer's child's folder (ADR-157).
+    projects: std::sync::OnceLock<Arc<crate::projects::ProjectService>>,
+    /// The links to other computers this daemon's subagents run on
+    /// (ADR-157).
+    followers: follow::Followers,
+}
+
+/// The computer that asked for a child running here (ADR-157).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteOrigin {
+    /// Its host id, as its authenticated daemon key names it.
+    pub machine: rein_protocol::HostId,
+    /// Its name, for this computer's log and thread.
+    pub machine_name: String,
 }
 
 #[derive(Clone)]
@@ -192,6 +211,12 @@ struct Record {
     paused: Duration,
     /// Start of the pause in progress.
     paused_since: Option<Instant>,
+    /// The computer whose thread asked for this child, when the child runs
+    /// here for another computer (ADR-157). Its parent thread is not here.
+    origin: Option<RemoteOrigin>,
+    /// This side stopped a child on another computer that has not confirmed
+    /// the stop yet; the link sends it again once that computer answers.
+    stop_owed: bool,
 }
 
 impl Record {
@@ -221,6 +246,8 @@ impl Record {
             paused_since_ms: self
                 .paused_since
                 .map(|since| (Utc::now() - since.elapsed()).timestamp_millis()),
+            origin: self.origin.clone(),
+            stop_owed: self.stop_owed,
         }
     }
 }
@@ -280,8 +307,16 @@ impl SubagentManager {
                 events,
                 watcher: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
+                projects: std::sync::OnceLock::new(),
+                followers: follow::Followers::default(),
             }),
         }
+    }
+
+    /// Lets a peer's child run in one of this computer's projects
+    /// (ADR-157). Called once by daemon assembly.
+    pub fn set_projects(&self, projects: Arc<crate::projects::ProjectService>) {
+        let _ = self.inner.projects.set(projects);
     }
 
     /// Subscribes to live progress updates.
@@ -341,6 +376,7 @@ impl SubagentManager {
         {
             handle.abort();
         }
+        self.inner.followers.stop();
         // Flush the live map: a terminal card may have become visible before
         // its background write landed, and a record written as still running
         // would be folded into `Failed` by the next daemon's restore.
@@ -444,6 +480,15 @@ impl SubagentManager {
 
     /// Cancels a child, interrupting its turn and deleting its worktree branch.
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
+        let remote = {
+            let records = self.inner.records.lock().await;
+            records
+                .get(subagent_id.as_str())
+                .is_some_and(|record| record.view.remote.is_some())
+        };
+        if remote {
+            return self.inner.cancel_remote(subagent_id).await;
+        }
         let (child, terminal) = {
             let mut records = self.inner.records.lock().await;
             let record = records
@@ -574,8 +619,15 @@ impl Inner {
                 worktree: stored.worktree,
                 paused: Duration::from_millis(stored.paused_ms),
                 paused_since,
+                origin: stored.origin,
+                stop_owed: stored.stop_owed,
             };
-            if !record.view.is_terminal() {
+            if let Some(remote) = record.view.remote.as_mut() {
+                // A child on another computer kept running there while this
+                // daemon was down: it is followed again once the link is up,
+                // and until then it reads as out of reach, not failed.
+                remote.reachable = false;
+            } else if !record.view.is_terminal() {
                 let scheduled = match record.view.child_thread_id.as_ref() {
                     Some(child) => self
                         .threads
@@ -658,6 +710,23 @@ impl Inner {
         // `acp` kind is not startable. Reject before a thread row or worktree
         // exists instead of failing later in `create_thread`.
         reject_bare_acp(harness)?;
+
+        // Another computer runs the child itself and decides what it may run
+        // there (ADR-157); this side only checks what it can see.
+        if let Some(host) = &request.host
+            && host != &parent.host
+        {
+            return self
+                .spawn_remote(request, parent, depth, harness, admission)
+                .await;
+        }
+        if request.workspace.is_some() {
+            return Err(SubagentError::Invalid(
+                "workspace names a folder on another computer; a child on this computer \
+                 runs in this thread's workspace"
+                    .into(),
+            ));
+        }
         if self.catalog.get(harness).is_none() {
             let available: Vec<&str> = self
                 .catalog
@@ -675,17 +744,6 @@ impl Inner {
             )));
         }
 
-        // TODO(remote-hosts): let the target daemon create the child and relay
-        // its events back. This phase only delegates on the local host, so an
-        // explicit remote request fails before any thread row exists.
-        if let Some(host) = &request.host
-            && host != &parent.host
-        {
-            return Err(SubagentError::Unsupported(format!(
-                "running a subagent on host {host} is not implemented; \
-                 this phase delegates on the local host only"
-            )));
-        }
         let host = request.host.unwrap_or(parent.host.clone());
         let model = child_model(request.model, &parent.model, harness == parent.harness);
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
@@ -771,6 +829,7 @@ impl Inner {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
         };
         {
             let mut records = self.records.lock().await;
@@ -789,6 +848,8 @@ impl Inner {
                     worktree: worktree_dir,
                     paused: Duration::ZERO,
                     paused_since: None,
+                    origin: None,
+                    stop_owed: false,
                 },
             );
         }
@@ -915,6 +976,17 @@ impl Inner {
 
     /// Number of parent links above `thread`.
     async fn depth_of(&self, thread: &ThreadId) -> u32 {
+        // A child's record knows its depth, also when its parent is on
+        // another computer and no parent link leads there (ADR-157).
+        {
+            let records = self.records.lock().await;
+            if let Some(record) = records
+                .values()
+                .find(|record| record.view.child_thread_id.as_ref() == Some(thread))
+            {
+                return record.view.depth;
+            }
+        }
         let mut depth = 0;
         let mut current = thread.clone();
         let limit = self.options.max_depth.saturating_add(2);
@@ -1177,7 +1249,9 @@ impl Inner {
             let records = self.records.lock().await;
             records
                 .iter()
-                .filter(|(_, record)| !record.view.is_terminal())
+                // A child on another computer is metered and held to its
+                // budget there (ADR-157).
+                .filter(|(_, record)| !record.view.is_terminal() && record.view.remote.is_none())
                 .map(|(id, record)| (id.clone(), record.view.child_thread_id.clone()))
                 .collect()
         };
@@ -1332,6 +1406,20 @@ impl Inner {
             record.view.clone()
         };
 
+        let origin = {
+            let records = self.records.lock().await;
+            records.get(id).and_then(|record| record.origin.clone())
+        };
+        if origin.is_some() {
+            // The parent is on the computer that asked; it hears of the end
+            // over the peer link. Only the child's own hands come down here.
+            if let Some(child) = &view.child_thread_id {
+                let _ = self.threads.clear_approvals_for_child(child, child).await;
+            }
+            self.persist_id(id).await;
+            self.broadcast(final_view);
+            return;
+        }
         if let Some(child) = &view.child_thread_id {
             let _ = self.threads.clear_approvals_for_child(&parent, child).await;
         }
@@ -1688,6 +1776,7 @@ mod tests {
             task: "look into it".into(),
             harness: Some(harness),
             host: None,
+            workspace: None,
             model: Some("child-model".into()),
             isolation: SubagentIsolation::Shared,
             context: Default::default(),

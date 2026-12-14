@@ -21,11 +21,12 @@ import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { openThread, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { DelegateDialog } from "./DelegateDialog";
 import { NativeTranscript } from "./NativeTranscript";
+import { openSubagentThread, subagentComputer, unreachableLabel } from "./remoteSubagents";
 import { SubagentHoverCard } from "./SubagentHoverCard";
 import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import {
@@ -146,9 +147,14 @@ function SubagentNode({
   const native = row.source.kind === "native" ? row.source.subagent : null;
   const host = view?.host ?? thread.host;
   const harness = view?.harness ?? thread.harness;
-  const hostName = useApp((state) => state.hosts[host]?.name ?? host);
+  const hosts = useApp((state) => state.hosts);
+  // A child on another computer names that computer and wears its face
+  // (ADR-157).
+  const computer = subagentComputer(view ?? { host }, hosts);
+  const hostName = computer.name;
   const percent = view ? budgetPercent(view) : 0;
   const waiting = row.status === "waiting";
+  const unreachable = view ? unreachableLabel(view) : null;
   const line = view ? progressLine(view) : native ? nativeLine(native, row) : "";
   const cancelling = useSubagentStore((state) => state.cancelling);
   const stopKey = view ? view.subagent_id : `native:${native?.task_id ?? ""}`;
@@ -185,7 +191,7 @@ function SubagentNode({
                   size={14}
                 />
               ) : null}
-              <EntityAvatar seed={machineSeed(host)} kind="machine" label={hostName} size={14} />
+              <EntityAvatar seed={computer.seed} kind="machine" label={hostName} size={14} />
               {hostName} ·{" "}
               <EntityAvatar
                 seed={harnessSeed(host, harness)}
@@ -197,6 +203,11 @@ function SubagentNode({
               {row.model ? <span className="q-mono"> · {row.model}</span> : null}
             </span>
             <span className="s q-num">
+              {unreachable ? (
+                <span className="q-faint" data-subagent-unreachable>
+                  {unreachable} ·{" "}
+                </span>
+              ) : null}
               {waiting ? (
                 <span className="q-accent" style={{ fontWeight: 500 }}>
                   {rowStatusLabel(row)}
@@ -351,7 +362,9 @@ function NativeDetails({
 
 function Details({ view }: { view: SubagentView }) {
   const { t } = useTranslation("thread");
-  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
+  const hosts = useApp((state) => state.hosts);
+  const hostName = subagentComputer(view, hosts).name;
+  const unreachable = unreachableLabel(view);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const confirming = confirmingId === view.subagent_id;
   const cancelling = useSubagentStore((state) => state.cancelling);
@@ -375,6 +388,7 @@ function Details({ view }: { view: SubagentView }) {
         <dt>{t("subagents.details.runsOn")}</dt>
         <dd>
           {hostName} · {harnessLabel(view.harness)}
+          {unreachable ? <span className="q-faint"> · {unreachable}</span> : null}
         </dd>
         <dt>{t("subagents.details.model")}</dt>
         <dd className="q-mono">{view.model || t("subagents.details.parentDefault")}</dd>
@@ -417,7 +431,7 @@ function Details({ view }: { view: SubagentView }) {
           className="q-btn secondary"
           disabled={!view.child_thread_id}
           onClick={() => {
-            if (view.child_thread_id) openThread(view.child_thread_id);
+            openSubagentThread(view);
           }}
         >
           {t("subagents.details.openThread")}

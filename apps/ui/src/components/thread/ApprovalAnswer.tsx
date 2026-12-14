@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalQuestion } from "@/gen";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -22,7 +23,7 @@ export function approvalQuestions(approval: ApprovalItem): {
       {
         id: "",
         header: null,
-        question: approval.prompt,
+        question: approvalPromptText(approval),
         options: approval.options.map((option) => ({ label: option.label, description: null })),
         multi_select: false,
       },
@@ -208,7 +209,7 @@ export function QuestionFields({
 export function PlanBody({ approval }: { approval: ApprovalItem }) {
   return (
     <div className="q-ask-plan" data-approval-plan>
-      <Markdown text={approval.prompt} />
+      <Markdown text={approvalPromptText(approval)} />
     </div>
   );
 }

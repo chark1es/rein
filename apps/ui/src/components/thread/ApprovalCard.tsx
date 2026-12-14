@@ -4,7 +4,11 @@ import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { Tip } from "@/components/ui/tooltip";
-import { approvalPromptText, useApprovalAsker } from "@/features/subagents/subagentStore";
+import {
+  approvalPromptText,
+  useApprovalAskerLine,
+  useApprovalUnreachable,
+} from "@/features/subagents/subagentStore";
 import { harnessLabel } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
@@ -62,7 +66,8 @@ function ApprovalCardBody({
   const summary = useApp((state) => state.threads[threadId]);
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection.status);
-  const asker = useApprovalAsker(threadId, first);
+  const asker = useApprovalAskerLine(threadId, first);
+  const unreachable = useApprovalUnreachable(threadId, first);
   const draft = useQuestionDraft(first);
   const [feedback, setFeedback] = useState("");
 
@@ -96,11 +101,12 @@ function ApprovalCardBody({
       {asker !== undefined ? (
         <div className="q-ask-who" data-approval-asker>
           <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <span>
-            {asker
-              ? t("approval.fromSubagent", { name: asker })
-              : t("approval.fromSubagentUnnamed")}
-          </span>
+          <span>{asker}</span>
+          {unreachable ? (
+            <span className="q-faint" data-approval-unreachable>
+              · {unreachable}
+            </span>
+          ) : null}
         </div>
       ) : null}
       {summary?.workspace_path ? (

@@ -154,6 +154,8 @@
     "agent": "エージェント",
     "fromSubagent": "サブエージェント「{{name}}」からの確認",
     "fromSubagentUnnamed": "サブエージェントからの確認",
+    "fromSubagentOn": "{{computer}} のサブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamedOn": "{{computer}} のサブエージェントからの確認",
     "wants": {
       "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
       "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
@@ -415,7 +417,8 @@
       "cancelled": "サブエージェントをキャンセルしました。",
       "cancelFailed": "キャンセルできませんでした。",
       "stopped": "サブエージェントを停止しました。",
-      "stopFailed": "サブエージェントを停止できませんでした。"
+      "stopFailed": "サブエージェントを停止できませんでした。",
+      "notConnected": "{{name}} に接続していません。"
     },
     "stopRow": "{{name}} を停止",
     "liveLabel": "作業中のサブエージェント",
@@ -434,6 +437,9 @@
       "truncated": "古いステップは省略しています。",
       "empty": "まだありません。",
       "unsupported": "OpenCode はまだサブエージェントの記録を rein と共有していません。行にはタスク、進捗、報告が残ります。"
+    },
+    "remote": {
+      "unreachable": "{{name}} に接続できません"
     }
   },
   "terminal": {

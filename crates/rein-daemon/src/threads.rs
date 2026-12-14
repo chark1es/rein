@@ -1019,6 +1019,8 @@ struct Inner {
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
     /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// Answers approvals a subagent on another computer asked (ADR-157).
+    remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
     memory_boot: String,
@@ -3134,6 +3136,51 @@ struct LimitObservation {
     auto_resume: bool,
 }
 
+/// One approval or question waiting on a thread, as a peer daemon following
+/// that thread's subagent shows it on the parent's card (ADR-157).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteApprovalCue {
+    /// The approval id on the thread that asked.
+    pub approval_id: String,
+    /// What kind of hand it is.
+    pub kind: ApprovalKind,
+    /// What the agent wants to do.
+    pub prompt: String,
+    /// Selectable answers, for a question.
+    #[serde(default)]
+    pub options: Vec<rein_protocol::ApprovalOption>,
+    /// The structured questions, when the child's agent asked some
+    /// (ADR-156): the parent's card answers them as it would its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<rein_protocol::ApprovalQuestion>,
+    /// The harness's own subagent inside the child that asked, when one did
+    /// (ADR-155), by its task id on the child's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_subagent: Option<String>,
+}
+
+/// Delivers an answer to a subagent's approval on another computer
+/// (ADR-157). The subagent supervisor implements it over the peer link.
+#[async_trait::async_trait]
+pub trait RemoteApprovalSink: Send + Sync {
+    /// Answers `approval_id` on the computer running `subagent`. An error
+    /// leaves the parent's card up.
+    async fn respond(
+        &self,
+        subagent: &SubagentId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+    ) -> Result<(), ManagerError>;
+}
+
+/// The parent's id for a hand another computer's subagent raised. It is
+/// derived from that computer's id, so resyncing after a dropped link finds
+/// the card it already raised instead of raising a second one.
+fn remote_cue_id(remote_approval_id: &str) -> String {
+    format!("remote:{remote_approval_id}")
+}
+
 struct PendingApproval {
     kind: ApprovalKind,
     /// Where this approval is mirrored when a subagent raised it.
@@ -3151,6 +3198,20 @@ struct PendingApproval {
     /// dropped rather than blocking a switch forever or being restored onto a
     /// session that never asked the question.
     generation: u64,
+    /// The subagent on another computer that asked, when one did (ADR-157):
+    /// `provider_id` is then that computer's approval id, and an answer
+    /// travels there instead of into a session here.
+    remote: Option<SubagentId>,
+    /// What the hand asks, kept so a peer following this thread's subagent
+    /// can show it on its parent's card (ADR-157).
+    prompt: String,
+    /// The answers it offers.
+    options: Vec<rein_protocol::ApprovalOption>,
+    /// The structured questions it asks (ADR-156), so a peer's card can
+    /// answer them too.
+    questions: Vec<rein_protocol::ApprovalQuestion>,
+    /// The harness's own subagent that asked, when one did (ADR-155).
+    native_subagent: Option<String>,
 }
 
 /// A mirrored approval that lets the parent inbox and the child session answer
@@ -4029,6 +4090,7 @@ impl ThreadRecord {
             .iter()
             .filter(|(_, pending)| {
                 pending.forward.is_none()
+                    && pending.remote.is_none()
                     && !current.is_some_and(|generation| pending.generation == generation)
             })
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
@@ -5427,6 +5489,7 @@ impl ThreadManager {
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
+            remote_approvals: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
             managed_root: std::sync::OnceLock::new(),
@@ -5588,6 +5651,164 @@ impl ThreadManager {
     /// exactly as they were sent.
     pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
         let _ = self.inner.memory.set(source);
+    }
+
+    /// Attaches the link that answers approvals a subagent on another
+    /// computer asked (ADR-157). Called once by daemon assembly.
+    pub fn set_remote_approvals(&self, sink: Arc<dyn RemoteApprovalSink>) {
+        let _ = self.inner.remote_approvals.set(sink);
+    }
+
+    /// The approvals and questions waiting on `thread_id`, as a peer following
+    /// its subagent shows them (ADR-157). Mirrored copies of a child's hand
+    /// are left out: the child's own thread lists it.
+    pub async fn pending_approval_cues(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<RemoteApprovalCue>, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let record = handle.lock().await;
+        Ok(record
+            .pending_approvals
+            .iter()
+            .filter(|(_, pending)| {
+                pending.remote.is_none()
+                    && (pending.forward.is_none() || record.meta.parent_thread_id.is_some())
+            })
+            .map(|(approval_id, pending)| RemoteApprovalCue {
+                approval_id: approval_id.clone(),
+                kind: pending.kind,
+                prompt: pending.prompt.clone(),
+                options: pending.options.clone(),
+                questions: pending.questions.clone(),
+                native_subagent: pending.native_subagent.clone(),
+            })
+            .collect())
+    }
+
+    /// Makes the parent's cards for one subagent on another computer match
+    /// `cues` exactly (ADR-157): a hand that computer reports is raised once,
+    /// and one it no longer reports comes down. Resyncing after a dropped
+    /// link calls this again with the full set, so it is idempotent.
+    pub async fn sync_remote_approvals(
+        &self,
+        parent_thread_id: &ThreadId,
+        subagent: &SubagentId,
+        cues: &[RemoteApprovalCue],
+    ) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(parent_thread_id).await?;
+        let mut record = handle.lock().await;
+        let now = self.now();
+        let mut domain = Vec::new();
+        let mut wire = Vec::new();
+        let gone: Vec<(String, ApprovalKind)> = record
+            .pending_approvals
+            .iter()
+            .filter(|(approval_id, pending)| {
+                pending.remote.as_ref() == Some(subagent)
+                    && !cues
+                        .iter()
+                        .any(|cue| remote_cue_id(&cue.approval_id) == **approval_id)
+            })
+            .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
+            .collect();
+        for (approval_id, kind) in gone {
+            record.pending_approvals.remove(&approval_id);
+            domain.push(if kind == ApprovalKind::Question {
+                ThreadEvent::QuestionAnswered { at: now }
+            } else {
+                ThreadEvent::ApprovalResolved { at: now }
+            });
+            wire.push(Event::ApprovalResolved {
+                thread_id: parent_thread_id.clone(),
+                approval_id,
+                option_id: None,
+                by_device: None,
+            });
+        }
+        for cue in cues {
+            let approval_id = remote_cue_id(&cue.approval_id);
+            if record.pending_approvals.contains_key(&approval_id) {
+                continue;
+            }
+            record.pending_approvals.insert(
+                approval_id.clone(),
+                PendingApproval {
+                    kind: cue.kind,
+                    forward: None,
+                    provider_id: cue.approval_id.clone(),
+                    generation: 0,
+                    remote: Some(subagent.clone()),
+                    prompt: cue.prompt.clone(),
+                    options: cue.options.clone(),
+                    questions: cue.questions.clone(),
+                    native_subagent: cue.native_subagent.clone(),
+                },
+            );
+            domain.push(if cue.kind == ApprovalKind::Question {
+                ThreadEvent::QuestionAsked { at: now }
+            } else {
+                ThreadEvent::ApprovalRequested { at: now }
+            });
+            wire.push(Event::ApprovalRequested {
+                thread_id: parent_thread_id.clone(),
+                turn_id: record.turn_id_for_event(),
+                approval_id,
+                subagent_id: Some(subagent.clone()),
+                // Names the remote child's own harness subagent; the card
+                // finds its title in the child's nested rows.
+                native_subagent: cue.native_subagent.clone(),
+                questions: cue.questions.clone(),
+                kind: cue.kind,
+                prompt: format!("[Subagent] {}", cue.prompt),
+                options: cue.options.clone(),
+            });
+        }
+        if wire.is_empty() {
+            return Ok(());
+        }
+        self.inner.emit(&mut record, domain, wire).await.map(|_| ())
+    }
+
+    /// Sends an answer to the computer whose subagent asked, then takes the
+    /// parent's card down (ADR-157).
+    #[allow(clippy::too_many_arguments)]
+    async fn respond_remote_approval(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        subagent: &SubagentId,
+        remote_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+        by_device: Option<DeviceId>,
+    ) -> Result<(), ManagerError> {
+        let Some(sink) = self.inner.remote_approvals.get().cloned() else {
+            return Err(ManagerError::Unsupported(
+                "this daemon cannot reach other computers".into(),
+            ));
+        };
+        sink.respond(subagent, remote_id, decision, option_id.clone())
+            .await?;
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        let Some(pending) = record.pending_approvals.remove(approval_id) else {
+            // The other computer's update took it down first.
+            return Ok(());
+        };
+        let now = self.now();
+        let domain = vec![if pending.kind == ApprovalKind::Question {
+            ThreadEvent::QuestionAnswered { at: now }
+        } else {
+            ThreadEvent::ApprovalResolved { at: now }
+        }];
+        let wire = vec![Event::ApprovalResolved {
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.to_owned(),
+            option_id,
+            by_device,
+        }];
+        self.inner.emit(&mut record, domain, wire).await.map(|_| ())
     }
 
     /// Attaches thread worktree creation. Called once by daemon assembly; a
@@ -10558,6 +10779,34 @@ impl ThreadManager {
         by_device: Option<DeviceId>,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
+        // A subagent on another computer asked: the answer goes there, over
+        // the peer link, and the card comes down once that computer took it
+        // (ADR-157).
+        let remote = {
+            let record = handle.lock().await;
+            record
+                .pending_approvals
+                .get(approval_id)
+                .and_then(|pending| {
+                    pending
+                        .remote
+                        .clone()
+                        .map(|subagent| (subagent, pending.provider_id.clone()))
+                })
+        };
+        if let Some((subagent, remote_id)) = remote {
+            return self
+                .respond_remote_approval(
+                    thread_id,
+                    approval_id,
+                    &subagent,
+                    &remote_id,
+                    decision,
+                    option_id,
+                    by_device,
+                )
+                .await;
+        }
         // Which record owns the live harness session, and which approval ids
         // does each side of the mirror use?
         let (is_child, target_thread, mirror) = {
@@ -13727,6 +13976,11 @@ impl Inner {
                 // The answer goes to the child's session, so the stamp names
                 // the child's generation rather than this parent's.
                 generation: request.generation,
+                remote: None,
+                prompt: request.prompt.clone(),
+                options: request.options.clone(),
+                questions: request.questions.clone(),
+                native_subagent: None,
             },
         );
         let now = self.now();
@@ -18974,6 +19228,11 @@ impl Inner {
                             forward: mirror.as_ref().map(|(forward, _)| forward.clone()),
                             provider_id: provider_id.clone(),
                             generation,
+                            remote: None,
+                            prompt: prompt.clone(),
+                            options: options.clone(),
+                            questions: questions.clone(),
+                            native_subagent: native_subagent.clone(),
                         },
                     );
                     if kind == ApprovalKind::Question {
@@ -22292,7 +22551,7 @@ pub type HarnessEventStream = futures::stream::BoxStream<'static, HarnessEvent>;
 
 /// Expands a leading `~` to the daemon user's home, so `~/code/api` from a
 /// client means the same folder it does in a shell on the host.
-fn expand_home(path: &str) -> String {
+pub(crate) fn expand_home(path: &str) -> String {
     let trimmed = path.trim();
     let Some(home) = dirs::home_dir() else {
         return trimmed.to_owned();
@@ -49199,6 +49458,11 @@ mod tests {
                     forward: None,
                     provider_id: "7".into(),
                     generation: 0,
+                    remote: None,
+                    prompt: String::new(),
+                    options: Vec::new(),
+                    questions: Vec::new(),
+                    native_subagent: None,
                 },
             );
             record.scheduled_limit = Some(ScheduledLimit {
@@ -49643,6 +49907,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
         };
         let usage = Usage {
             input_tokens: 20,
@@ -53640,6 +53905,11 @@ mod tests {
                 forward: None,
                 provider_id: "approval_1".into(),
                 generation,
+                remote: None,
+                prompt: String::new(),
+                options: Vec::new(),
+                questions: Vec::new(),
+                native_subagent: None,
             },
         );
         let refusal = manager

@@ -7,8 +7,8 @@ import "@/lib/i18n";
 import type { ThreadSummary } from "@/gen";
 
 const mock = vi.hoisted(() => {
-  const state = {
-    hosts: {} as Record<string, unknown>,
+  const state: Record<string, unknown> & { hosts: Record<string, unknown> } = {
+    hosts: {},
   };
   const subagents = {
     delegateOpen: true,
@@ -60,9 +60,11 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
 describe("DelegateDialog draft", () => {
   beforeEach(() => {
     cleanup();
+    for (const key of Object.keys(mock.state)) delete mock.state[key];
     mock.state.hosts = {
       host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["claude_code"] },
     };
+    mock.spawnSubagent.mockReset();
     mock.subagents.delegateOpen = true;
     mock.subagents.spawning = false;
   });
@@ -87,6 +89,57 @@ describe("DelegateDialog draft", () => {
     fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
     await screen.findByRole("option", { name: /atlas/ });
     expect(screen.queryByRole("option", { name: /Ubuntu/ })).toBeNull();
+  });
+
+  it("offers another computer of the account and sends the child there", async () => {
+    Object.assign(mock.state, {
+      focus: "local",
+      daemonMachineId: "m_atlas",
+      machines: { "machine:m_studio": { name: "Studio" } },
+      elsewhere: {
+        "machine:m_studio": {
+          localHostId: "host_studio",
+          daemonMachineId: "m_studio",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_studio: {
+              host_id: "host_studio",
+              name: "studio",
+              online: true,
+              harnesses: ["claude_code", "codex"],
+            },
+          },
+        },
+        "machine:m_nas": {
+          localHostId: "host_nas",
+          daemonMachineId: "m_nas",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_nas: { host_id: "host_nas", name: "NAS", online: true, harnesses: ["opencode"] },
+          },
+        },
+      },
+    });
+    mock.spawnSubagent.mockResolvedValue(true);
+    render(<DelegateDialog thread={thread()} />);
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Run the benchmarks" } });
+    const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+    fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    const nas = await screen.findByRole("option", { name: /NAS/ });
+    expect(nas.getAttribute("aria-disabled") ?? nas.getAttribute("data-disabled")).not.toBeNull();
+    fireEvent.click(await screen.findByRole("option", { name: /Studio/ }));
+    fireEvent.change(await screen.findByLabelText("Project on Studio"), {
+      target: { value: "api" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+    await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+    expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+      host: "host_studio",
+      workspace: "api",
+      harness: "claude_code",
+    });
   });
 
   it("keeps the task, summary and budget when the parent summary refreshes", () => {

@@ -18,7 +18,7 @@ use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
 use rein_protocol::{
-    HarnessKind, SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentId,
+    HarnessKind, HostId, SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentId,
     SubagentIsolation, SubagentView, ThreadId,
 };
 use serde_json::{Value, json};
@@ -56,13 +56,33 @@ impl ToolProvider for SubagentProvider {
         // Delegation only makes sense for a thread-scoped harness session;
         // a CLI client testing tools can still see the definitions.
         let _ = scope;
+        let computers = self.manager().computers();
+        let host_description = if computers.is_empty() {
+            "Another computer on this account to run the child on, by name or host id. \
+             Omit it to run here. No other computer is linked right now."
+                .to_owned()
+        } else {
+            format!(
+                "Another computer on this account to run the child on, by name or host id; omit \
+                 it to run here. The child runs there as a thread of its own, in that \
+                 computer's checkout of this repository when it has one. Computers: {}.",
+                computers
+                    .iter()
+                    .map(|(name, host, online)| format!(
+                        "{name} ({host}, {})",
+                        if *online { "online" } else { "offline" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         vec![
             tool(
                 "spawn_subagent",
-                "Delegate a task to a child thread on any harness this daemon can run. \
-                 Returns immediately with the subagent id; poll get_subagent_result for \
-                 the handoff. The child inherits this thread's approval policy and its \
-                 approvals appear on this thread.",
+                "Delegate a task to a child thread on any harness this daemon can run, here or \
+                 on another of this account's computers. Returns immediately with the subagent \
+                 id; poll get_subagent_result for the handoff. The child inherits this thread's \
+                 approval policy and its approvals appear on this thread.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -78,6 +98,14 @@ impl ToolProvider for SubagentProvider {
                         "model": {
                             "type": "string",
                             "description": "Model slug for the child; omit it to use this thread's model (on this thread's harness; another harness runs its own default). `default` runs the harness's own default model."
+                        },
+                        "host": {
+                            "type": "string",
+                            "description": host_description
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "description": "With host: a project's name or path on that computer to run in. Without it the child runs in that computer's checkout of this repository, else in a new folder there."
                         },
                         "isolation": {
                             "type": "string",
@@ -281,6 +309,21 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let host = text("host").map(HostId::new);
+    let workspace = text("workspace");
+    if workspace.is_some() && host.is_none() {
+        return Err(ToolError::invalid(
+            "workspace names a folder on another computer; pass host too",
+        ));
+    }
     let isolation = match arguments.get("isolation").and_then(Value::as_str) {
         None | Some("shared") => SubagentIsolation::Shared,
         Some("worktree") => SubagentIsolation::Worktree,
@@ -294,7 +337,8 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
         parent_thread: parent.clone(),
         task,
         harness,
-        host: None,
+        host,
+        workspace,
         model,
         isolation,
         context: parse_context(arguments.get("context"))?,

@@ -154,6 +154,8 @@
     "agent": "智能体",
     "fromSubagent": "由子智能体“{{name}}”请求",
     "fromSubagentUnnamed": "由子智能体请求",
+    "fromSubagentOn": "由 {{computer}} 上的子智能体“{{name}}”请求",
+    "fromSubagentUnnamedOn": "由 {{computer}} 上的子智能体请求",
     "wants": {
       "command": "{{host}} 上的 {{harness}} 想要运行命令",
       "file_change": "{{host}} 上的 {{harness}} 想要修改文件",
@@ -415,7 +417,8 @@
       "cancelled": "子智能体已取消。",
       "cancelFailed": "无法取消。",
       "stopped": "子智能体已停止。",
-      "stopFailed": "无法停止子智能体。"
+      "stopFailed": "无法停止子智能体。",
+      "notConnected": "未连接到 {{name}}。"
     },
     "stopRow": "停止 {{name}}",
     "liveLabel": "工作中的子代理",
@@ -434,6 +437,9 @@
       "truncated": "较早的步骤已省略。",
       "empty": "暂无内容。",
       "unsupported": "OpenCode 尚未与 rein 共享其子代理的记录。该行仍保留其任务、进度和报告。"
+    },
+    "remote": {
+      "unreachable": "无法连接 {{name}}"
     }
   },
   "terminal": {
