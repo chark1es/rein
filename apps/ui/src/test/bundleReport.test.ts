@@ -3,22 +3,33 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build as viteBuild } from "vite";
 import { afterEach, describe, expect, it } from "vitest";
+
+import { emitBundleModulesPlugin } from "../../vite.config";
 
 /*
  * The startup bundle budget (ADR-114) must measure what index.html really
  * loads, whatever base the build used, and fail when it cannot: a report that
- * found no files would otherwise pass at 0 KB.
+ * found no files would otherwise pass at 0 KB. It also verifies emitted module
+ * IDs in `.vite/bundle-modules.json` so forbidden heavy modules and non-startup
+ * i18n namespaces cannot leak into the static startup graph.
  */
 
 const script = fileURLToPath(new URL("../../scripts/bundle-report.mjs", import.meta.url));
 const made: string[] = [];
 
+type ChunkMeta = Record<string, { isEntry: boolean; imports: string[]; modules: string[] }>;
+
 /** A built app: index.html naming its files as `prefix` + `assets/…`. */
-function build(prefix: string, { entry = true }: { entry?: boolean } = {}): string {
+function buildFixture(
+  prefix: string,
+  { entry = true, chunks }: { entry?: boolean; chunks?: ChunkMeta } = {},
+): string {
   const dist = mkdtempSync(join(tmpdir(), "rein-bundle-"));
   made.push(dist);
   mkdirSync(join(dist, "assets"));
+  mkdirSync(join(dist, ".vite"));
   writeFileSync(join(dist, "assets", "index-abc.js"), "console.log('app');\n".repeat(200));
   writeFileSync(join(dist, "assets", "vendor-def.js"), "export const v = 1;\n".repeat(100));
   writeFileSync(join(dist, "assets", "index-ghi.css"), "body{margin:0}\n".repeat(50));
@@ -32,6 +43,19 @@ function build(prefix: string, { entry = true }: { entry?: boolean } = {}): stri
       "</head><body><div id=root></div></body></html>",
     ].join("\n"),
   );
+  const meta: ChunkMeta = chunks ?? {
+    "assets/index-abc.js": {
+      isEntry: true,
+      imports: ["assets/vendor-def.js"],
+      modules: ["src/main.tsx"],
+    },
+    "assets/vendor-def.js": {
+      isEntry: false,
+      imports: [],
+      modules: ["node_modules/react/index.js"],
+    },
+  };
+  writeFileSync(join(dist, ".vite", "bundle-modules.json"), JSON.stringify({ chunks: meta }));
   return dist;
 }
 
@@ -46,7 +70,7 @@ afterEach(() => {
 
 describe("bundle-report", () => {
   it("measures the entry, its preloads and its styles at the root base", () => {
-    const result = report(build("/"));
+    const result = report(buildFixture("/"));
     expect(result.status).toBe(0);
     expect(result.out).toContain("assets/index-abc.js");
     expect(result.out).toContain("assets/vendor-def.js");
@@ -54,46 +78,140 @@ describe("bundle-report", () => {
   });
 
   it("measures a build made under a sub-path when told its base", () => {
-    const dist = build("/app/");
+    const dist = buildFixture("/app/");
     const result = report(dist, "--base", "/app/");
     expect(result.status).toBe(0);
     expect(result.out).toContain("assets/index-abc.js");
   });
 
   it("measures a build with relative URLs", () => {
-    const result = report(build("./"), "--base", "./");
+    const result = report(buildFixture("./"), "--base", "./");
     expect(result.status).toBe(0);
     expect(result.out).toContain("assets/index-abc.js");
   });
 
   it("fails, rather than passing at 0 KB, when the URLs do not match the base", () => {
-    const result = report(build("/app/"));
+    const result = report(buildFixture("/app/"));
     expect(result.status).toBe(1);
     expect(result.err).toContain("--base");
   });
 
   it("fails when index.html has no entry script", () => {
-    const result = report(build("/", { entry: false }));
+    const result = report(buildFixture("/", { entry: false }));
     expect(result.status).toBe(1);
     expect(result.err).toContain("no module script");
   });
 
-  it("fails when a forbidden heavy module leaks into a startup chunk", () => {
-    const dist = build("/");
-    writeFileSync(join(dist, "assets", "vendor-def.js"), 'export const x = "cm-content";\n');
-    const result = report(dist);
-    expect(result.status).toBe(1);
-    expect(result.err).toContain("codemirror");
-    expect(result.err).toContain("assets/vendor-def.js");
+  it("fails when a forbidden module ID is in the static startup graph, and allows it in a lazy chunk", () => {
+    const badDist = buildFixture("/", {
+      chunks: {
+        "assets/index-abc.js": {
+          isEntry: true,
+          imports: ["assets/vendor-def.js"],
+          modules: ["src/main.tsx"],
+        },
+        "assets/vendor-def.js": {
+          isEntry: false,
+          imports: [],
+          modules: ["node_modules/react-markdown/lib/index.js"],
+        },
+      },
+    });
+    const bad = report(badDist);
+    expect(bad.status).toBe(1);
+    expect(bad.err).toContain("react-markdown");
+    expect(bad.err).toContain("assets/vendor-def.js");
+
+    const goodDist = buildFixture("/", {
+      chunks: {
+        "assets/index-abc.js": {
+          isEntry: true,
+          imports: ["assets/vendor-def.js"],
+          modules: ["src/main.tsx"],
+        },
+        "assets/vendor-def.js": {
+          isEntry: false,
+          imports: [],
+          modules: ["node_modules/react/index.js"],
+        },
+        "assets/lazy-md.js": {
+          isEntry: false,
+          imports: [],
+          modules: [
+            "node_modules/react-markdown/lib/index.js",
+            "src/features/attachments/ImageAnnotator.tsx",
+          ],
+        },
+      },
+    });
+    expect(report(goodDist).status).toBe(0);
   });
 
-  it("allows forbidden markers inside lazily loaded chunks outside index.html", () => {
-    const dist = build("/");
-    writeFileSync(
-      join(dist, "assets", "lazy-ide.js"),
-      'export const x = "cm-content xterm-viewport gfmTable CLIProxyAPI";\n',
+  it("catches a real forbidden static import in a Vite build while allowing a dynamic import of the same module", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "rein-vite-guard-"));
+    made.push(workspace);
+    const makeProject = async (name: string, entrySource: string) => {
+      const root = join(workspace, name);
+      const outDir = join(root, "dist");
+      mkdirSync(join(root, "src/features/attachments"), { recursive: true });
+      writeFileSync(
+        join(root, "index.html"),
+        '<!doctype html><html><body><script type="module" src="/src/main.ts"></script></body></html>',
+      );
+      writeFileSync(
+        join(root, "src/features/attachments/ImageAnnotator.tsx"),
+        "export function ImageAnnotator() { return 'annotator'; }\n",
+      );
+      writeFileSync(join(root, "src/main.ts"), entrySource);
+      await viteBuild({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [emitBundleModulesPlugin()],
+        build: { outDir, minify: true },
+      });
+      return { root, outDir };
+    };
+
+    // Real static import of ImageAnnotator fails even after minification strips identifiers.
+    const leaked = await makeProject(
+      "static-leak",
+      `import { ImageAnnotator } from "./features/attachments/ImageAnnotator.tsx";
+console.log(ImageAnnotator());\n`,
     );
-    const result = report(dist);
-    expect(result.status).toBe(0);
+    const leakedRes = report(leaked.outDir, "--src-root", leaked.root);
+    expect(leakedRes.status).toBe(1);
+    expect(leakedRes.err).toContain("ImageAnnotator");
+
+    // Dynamic import of the exact same module passes because it stays out of the static graph.
+    const lazy = await makeProject(
+      "lazy-ok",
+      `export const load = () => import("./features/attachments/ImageAnnotator.tsx");
+console.log(typeof load);\n`,
+    );
+    const lazyRes = report(lazy.outDir, "--src-root", lazy.root);
+    expect(lazyRes.status).toBe(0);
+  });
+
+  it("fails when a startup source module calls imperative i18n.t or useTranslation with a non-startup namespace", () => {
+    const srcRoot = mkdtempSync(join(tmpdir(), "rein-i18n-guard-"));
+    made.push(srcRoot);
+    mkdirSync(join(srcRoot, "src"), { recursive: true });
+    writeFileSync(
+      join(srcRoot, "src", "boot.ts"),
+      `export const label = () => i18n.t("settings:devices.autoName.browser");\n`,
+    );
+    const dist = buildFixture("/", {
+      chunks: {
+        "assets/index-abc.js": {
+          isEntry: true,
+          imports: [],
+          modules: ["src/boot.ts"],
+        },
+      },
+    });
+    const res = report(dist, "--src-root", srcRoot);
+    expect(res.status).toBe(1);
+    expect(res.err).toContain("settings:devices.autoName.browser");
   });
 });

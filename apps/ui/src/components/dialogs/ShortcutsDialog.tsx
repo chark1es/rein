@@ -9,7 +9,8 @@ import {
 } from "@/components/ui/dialog";
 import { ENTER, ESC, KeyCaps, SHIFT, ShortcutCaps } from "@/components/ui/kbd";
 
-import { COMMAND_GROUPS, COMMANDS, commandGroupName, commandName } from "@/lib/keybindings";
+import { commandGroupName, commandName } from "@/lib/keybindingLabels";
+import { COMMAND_GROUPS, COMMANDS } from "@/lib/keybindings";
 import { closeShortcuts, navigate, useApp } from "@/lib/store/appStore";
 
 type TypingKey =

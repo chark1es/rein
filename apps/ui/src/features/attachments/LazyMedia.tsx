@@ -1,32 +1,21 @@
-import { type ComponentProps, Suspense } from "react";
+import type { ComponentProps } from "react";
 
-import { lazyPane, PaneLoadBoundary } from "@/components/shell/lazyPanes";
+import { LazyTransientOverlay } from "@/components/shell/lazyDialogs";
+import { lazyPane } from "@/components/shell/lazyPanes";
 
-const imageViewer = lazyPane(() => import("./ImageViewer").then((module) => module?.ImageViewer));
-const imageAnnotator = lazyPane(() =>
-  import("./ImageAnnotator").then((module) => module?.ImageAnnotator),
+const imageViewer = lazyPane(
+  () => import("./ImageViewer").then((module) => module?.ImageViewer),
+  ["thread", "common"],
+);
+const imageAnnotator = lazyPane(
+  () => import("./ImageAnnotator").then((module) => module?.ImageAnnotator),
+  ["composer", "common"],
 );
 
 export function LazyImageViewer(props: ComponentProps<typeof imageViewer.current>) {
-  return (
-    <PaneLoadBoundary retry={imageViewer.retry} failed={() => null}>
-      {(attempt) => (
-        <Suspense key={attempt} fallback={null}>
-          <imageViewer.current {...props} />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
-  );
+  return <LazyTransientOverlay pane={imageViewer} props={props} onClose={props.onClose} />;
 }
 
 export function LazyImageAnnotator(props: ComponentProps<typeof imageAnnotator.current>) {
-  return (
-    <PaneLoadBoundary retry={imageAnnotator.retry} failed={() => null}>
-      {(attempt) => (
-        <Suspense key={attempt} fallback={null}>
-          <imageAnnotator.current {...props} />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
-  );
+  return <LazyTransientOverlay pane={imageAnnotator} props={props} onClose={props.onClose} />;
 }

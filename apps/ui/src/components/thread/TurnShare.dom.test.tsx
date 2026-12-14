@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
+
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { MessageItem, StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 import { TurnBlock } from "./TurnBlock";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const original = window.matchMedia;
 

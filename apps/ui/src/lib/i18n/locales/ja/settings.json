@@ -2,47 +2,6 @@
   "page": {
     "label": "設定"
   },
-  "nav": {
-    "back": "スレッドに戻る",
-    "backTitle": "スレッドに戻る  Esc",
-    "backToSettings": "設定に戻る",
-    "search": "設定を検索",
-    "clearSearch": "検索をクリア",
-    "searchEmpty": "一致する設定はありません",
-    "tools": "ツール",
-    "harnessUpdates": "harness のアップデートがあります",
-    "hostsCount": "{{hosts}}、{{devices}}",
-    "hostCount_other": "{{count}} 台のホスト",
-    "deviceCount_other": "{{count}} 台のデバイス",
-    "groups": {
-      "Machines": "マシン",
-      "Account": "アカウント"
-    },
-    "sections": {
-      "general": "一般",
-      "appearance": "外観",
-      "notifications": "通知",
-      "chat": "チャット",
-      "shortcuts": "ショートカット",
-      "threads": "スレッド",
-      "schedules": "スケジュールタスク",
-      "source-control": "ソース管理",
-      "hosts": "ホストとデバイス",
-      "harnesses": "Harness",
-      "worktrees": "Worktree",
-      "providers": "プロバイダー",
-      "resume": "自動再開",
-      "forges": "Forge",
-      "labs": "Labs",
-      "account": "アカウントとリレー",
-      "access": "共有とアクセス",
-      "memory": "メモリ",
-      "voice": "音声"
-    },
-    "addMcp": "MCP サーバーを追加",
-    "mcpServers": "MCP サーバー",
-    "skills": "スキル"
-  },
   "errors": {
     "didNotStick": "変更を反映できませんでした。"
   },
@@ -123,10 +82,6 @@
     "languageSystem": "システム",
     "languageFollowsSystem": "システムに従う：{{language}}",
     "languageThisDevice": "このデバイスに適用されます",
-    "resetToast": {
-      "title": "外観をリセットしました",
-      "body": "Quiet に戻し、カスタム CSS をオフにしました。自分のテーマと CSS は残っています。"
-    },
     "themes": {
       "label": "配色",
       "create": "テーマを作成",
@@ -214,7 +169,6 @@
       "title": "コンピューターの色",
       "lead": "コンピューターごとに色を付けます。色はそのコンピューターに保存されるので、すべてのデバイスでスレッドやフォルダーの横に表示されます。",
       "empty": "色を付けるには、コンピューターを接続してください。",
-      "offline": "このコンピューターは接続されていません。",
       "tint": "タイトルバーに色を付ける",
       "tintHint": "スレッドを開いている間、タイトルバーにそのコンピューターの色がうっすら付きます。このデバイスのみ。",
       "update": "色を付けるには、{{name}} の rein を更新してください。",
@@ -356,8 +310,7 @@
       "mergedHint": "リンクされたプルリクエストが最後のメッセージより後にマージされると、スレッドは整理されます。最後のメッセージより後にクローズされた場合は、これがオフでも「使われていないスレッドを整理」がオンなら整理されます。",
       "mergedUpdateDaemon": "プルリクエストのマージでスレッドを整理するには、このマシンの rein をアップデートしてください。",
       "note": "これらのルールはアプリを閉じていても、このマシンで毎分実行されます。変更しても、すでに整理されたスレッドは戻りません。",
-      "updateDaemon": "自動整理を変更するには、このマシンの rein をアップデートしてください。それまでは従来どおり、24 時間動きがないスレッドを整理します。",
-      "failed": "自動整理のルールを変更できませんでした"
+      "updateDaemon": "自動整理を変更するには、このマシンの rein をアップデートしてください。それまでは従来どおり、24 時間動きがないスレッドを整理します。"
     },
     "sidebar": {
       "title": "サイドバー",
@@ -395,8 +348,7 @@
       "add": "選択肢を追加",
       "max_other": "最大 {{count, number}} 件",
       "reset": "デフォルトに戻す",
-      "updateDaemon": "スヌーズの選択肢を選ぶには、このマシンの rein をアップデートしてください。それまでは、1 時間後、3 時間後、今晩、明日、来週がメニューに表示されます。",
-      "failed": "スヌーズの選択肢は変更されませんでした"
+      "updateDaemon": "スヌーズの選択肢を選ぶには、このマシンの rein をアップデートしてください。それまでは、1 時間後、3 時間後、今晩、明日、来週がメニューに表示されます。"
     },
     "restarts": {
       "title": "再起動",
@@ -640,7 +592,6 @@
     "connectedMachine": "接続中のマシン",
     "connectedTo": "rein-connect 経由で {{machine}} に接続中",
     "connectingTo": "{{machine}} に接続中…",
-    "cantReach": "{{target}} に接続できません。",
     "onlineMobile": "このアプリは接続を切ってもオフラインで作業を続けられます。",
     "onlineDesktop": "ローカルのデーモンも常に利用できます。",
     "downMobile": "リモート経路が切れています。別のマシンを選ぶか、接続を切ってください。",
@@ -754,8 +705,7 @@
       "lineBreak": "名前は 1 行で入力してください。",
       "save": "名前を保存",
       "failed": "{{name}} の名前を変更できませんでした",
-      "olderRelay": "この rein-connect はまだコンピューターの名前を変更できません。rein-connect を更新するか、そのコンピューターで reind name を実行してください。",
-      "signedOut": "接続していないコンピューターの名前を変更するには、rein-connect にサインインしてください。"
+      "olderRelay": "この rein-connect はまだコンピューターの名前を変更できません。rein-connect を更新するか、そのコンピューターで reind name を実行してください。"
     }
   },
   "network": {
@@ -866,38 +816,8 @@
       "noCode": "コードはまだありません",
       "generate": "ペアリングコードを生成"
     },
-    "toasts": {
-      "pairingFailed": "ペアリングを作成できませんでした。",
-      "renameFailed": "デバイスの名前を変更できませんでした。",
-      "revoked": "デバイスを取り消しました。次のリクエストから失敗します。",
-      "revokeFailed": "デバイスを取り消せませんでした。",
-      "approved": "デバイスを承認しました。",
-      "approveFailed": "デバイスを承認できませんでした。",
-      "settingFailed": "設定を変更できませんでした。"
-    },
-    "errors": {
-      "removeRefused": "この rein-connect は古いため、ここからデバイスを管理できません。コンピューターの rein アプリを使うか、rein-connect を更新してください。"
-    },
     "includesApp": "rein アプリを含む",
-    "autoName": {
-      "browser": "ブラウザー",
-      "browserOn": "{{system}} の {{browser}}",
-      "androidPhone": "Android スマートフォン",
-      "windowsPc": "Windows PC",
-      "computer": "コンピューター"
-    },
     "approval": {
-      "region": "アカウントの新しいデバイス",
-      "unnamed": "新しいデバイス",
-      "waitingTitle": "承認待ち",
-      "waitingBody": "アカウント {{account}} では新しいデバイスの承認が必要です。すでにサインインしているデバイスで rein を開き、このデバイスを承認してください。このコードが表示されているか確認してください:",
-      "expires": "あと {{time}} で期限切れ",
-      "cancel": "キャンセルしてサインアウト",
-      "waitingRow": "{{name}} がアカウントへの参加を求めています。コード {{code}}（残り {{time}}）。",
-      "signedInRow": "{{name}} がアカウントにサインインしました。",
-      "approve": "承認",
-      "remove": "削除",
-      "itsMe": "自分です",
       "require": "新しいデバイスに承認を求める",
       "requireHint": "新しいサインインは、サインイン済みのデバイスから承認されるまで最大 10 分間待機します。",
       "approveComputer": "コンピューターを承認",
@@ -918,8 +838,7 @@
     "librarySync": {
       "label": "スキルと MCP サーバーを同期",
       "hint": "このアカウントのすべてのコンピューターをそろえます。1 台で追加・変更・削除・オフにすると、数秒で他のコンピューターにも反映されます。",
-      "needsRelay": "rein-connect の更新が必要です。それまでは、すべてのコンピューターで同期が続きます。",
-      "notConfirmed": "rein-connect が変更を確認しなかったため、何も変更されていません。"
+      "needsRelay": "rein-connect の更新が必要です。それまでは、すべてのコンピューターで同期が続きます。"
     },
     "account": "アカウント",
     "signedIn": "サインイン済み",
@@ -943,9 +862,7 @@
       "typeLabel": "確認のため <code>{{word}}</code> と入力してください",
       "confirm": "アカウントを削除",
       "deleting": "削除しています…",
-      "failed": "アカウントは削除されませんでした。",
-      "done": "rein アカウントを削除しました。",
-      "signedOut": "このデバイスはサインインしていません。もう一度サインインしてからアカウントを削除してください。"
+      "failed": "アカウントは削除されませんでした。"
     }
   },
   "connect": {
@@ -979,28 +896,7 @@
       "connecting": "{{name}} に接続しています…",
       "claimingPairing": "ペアリングを確定しています…",
       "generatingCode": "コードを生成しています…"
-    },
-    "errors": {
-      "callbackState": "サインインのコールバックに state がありません。",
-      "denied": "サインインが拒否されました。",
-      "deviceRemoved": "このデバイスはアカウントから削除されました。使うにはもう一度サインインしてください。",
-      "expired": "コードの有効期限が切れました。",
-      "noSignInWindow": "このアプリではサインイン用のウィンドウを開けません。",
-      "revokedDuringSignIn": "サインイン中にこのデバイスがアカウントから削除されました。新しいキーに切り替えたので、もう一度サインインしてください。",
-      "status": "rein-connect が {{status}} を返しました。",
-      "sessionEnded": "rein-connect のセッションが終了しました。コンピューターにアクセスするには、もう一度サインインしてください。",
-      "signInNotSaved": "このデバイスにサインイン情報を保存できませんでした。rein を再起動するとサインアウトされる可能性があります。"
     }
-  },
-  "localMachine": {
-    "disconnect": "接続を切る",
-    "disconnectFrom": "{{name}} との接続を切る",
-    "useLocal": "ローカルを使う",
-    "useThis": "このマシンを使う",
-    "useLocalLabel": "ローカルを使う — {{name}} との接続を切る",
-    "useThisLabel": "このマシンを使う — {{name}} との接続を切る",
-    "mobileTitle": "{{name}} との接続を切ります。別のマシンを選ぶまで、このアプリはオフラインのままです。",
-    "desktopTitle": "{{name}} との接続を切り、このマシンのデーモンを使います"
   },
   "harnesses": {
     "title": "Harness",

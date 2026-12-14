@@ -2,6 +2,7 @@
 
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const uploads = vi.hoisted(() => ({ made: [] as Array<{ file: File; cancelled: boolean }> }));
 
@@ -58,6 +59,8 @@ import {
   replaceAttachmentFile,
   useAttachmentDrafts,
 } from "./use-attachments";
+
+await ensureNamespaces(["composer"]);
 
 let latest: ReturnType<typeof useAttachmentDrafts> | undefined;
 

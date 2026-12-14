@@ -11,8 +11,10 @@ import type {
   ThreadPullRequest,
 } from "@/gen";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { LinkedPullRequestsMenu } from "./ThreadPullRequestBadge";
+
+await ensureNamespaces(["issues", "pullRequests"]);
 
 const repo: ForgeRepoRef = {
   forge: "github",

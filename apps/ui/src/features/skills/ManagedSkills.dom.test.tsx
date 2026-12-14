@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-
 import type { ClientRequest, SkillInventory } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { ManagedReviewDialog } from "./ManagedSkills";
 import { SkillImportDialog } from "./SkillDialogs";
 import { loadSkills, resetSkillsStore, setSkillsRequesterForTests } from "./store";
+
+await ensureNamespaces(["dialogs", "library"]);
 
 beforeAll(() => {
   Object.defineProperty(window, "matchMedia", {

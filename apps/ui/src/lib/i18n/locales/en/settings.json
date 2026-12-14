@@ -2,49 +2,6 @@
   "page": {
     "label": "Settings"
   },
-  "nav": {
-    "back": "Back to threads",
-    "backTitle": "Back to threads  Esc",
-    "backToSettings": "Back to Settings",
-    "search": "Search settings",
-    "clearSearch": "Clear search",
-    "searchEmpty": "No matching settings",
-    "tools": "Tools",
-    "harnessUpdates": "Harness updates available",
-    "hostsCount": "{{hosts}}, {{devices}}",
-    "hostCount_one": "{{count}} host",
-    "hostCount_other": "{{count}} hosts",
-    "deviceCount_one": "{{count}} device",
-    "deviceCount_other": "{{count}} devices",
-    "groups": {
-      "Machines": "Machines",
-      "Account": "Account"
-    },
-    "sections": {
-      "general": "General",
-      "appearance": "Appearance",
-      "notifications": "Notifications",
-      "chat": "Chat",
-      "shortcuts": "Shortcuts",
-      "threads": "Threads",
-      "schedules": "Scheduled tasks",
-      "source-control": "Source control",
-      "hosts": "Hosts & devices",
-      "harnesses": "Harnesses",
-      "worktrees": "Worktrees",
-      "providers": "Providers",
-      "resume": "Auto-resume",
-      "forges": "Forges",
-      "labs": "Labs",
-      "account": "Account & relay",
-      "access": "Sharing & access",
-      "memory": "Memory",
-      "voice": "Voice"
-    },
-    "addMcp": "Add MCP server",
-    "mcpServers": "MCP servers",
-    "skills": "Skills"
-  },
   "errors": {
     "didNotStick": "The change did not stick."
   },
@@ -125,10 +82,6 @@
     "languageSystem": "System",
     "languageFollowsSystem": "Follows your system: {{language}}",
     "languageThisDevice": "Applies to this device",
-    "resetToast": {
-      "title": "Appearance reset",
-      "body": "Quiet is back and custom CSS is off. Your own theme and CSS are kept."
-    },
     "themes": {
       "label": "Palette",
       "create": "Create theme",
@@ -216,7 +169,6 @@
       "title": "Computer colors",
       "lead": "Give each computer a color. It is saved on that computer, so every device shows it next to its threads and folders.",
       "empty": "Connect a computer to give it a color.",
-      "offline": "This computer is not connected.",
       "tint": "Tint the title bar",
       "tintHint": "While a thread is open, the title bar takes a trace of its computer’s color. On this device only.",
       "update": "Update rein on {{name}} to give it a color.",
@@ -359,8 +311,7 @@
       "mergedHint": "A thread settles once its linked pull request merges after your last message. One closed after your last message settles it even with this off, as long as Settle inactive threads is on.",
       "mergedUpdateDaemon": "Update rein on this machine to settle threads when their pull request merges.",
       "note": "These rules run on this machine every minute, even while your apps are closed. Changing them does not bring back threads that already settled.",
-      "updateDaemon": "Update rein on this machine to change auto-settle. Until then it settles threads after 24 hours idle, as before.",
-      "failed": "The auto-settle rules did not change"
+      "updateDaemon": "Update rein on this machine to change auto-settle. Until then it settles threads after 24 hours idle, as before."
     },
     "sidebar": {
       "title": "Sidebar",
@@ -402,8 +353,7 @@
       "max_one": "Up to {{count, number}} option",
       "max_other": "Up to {{count, number}} options",
       "reset": "Reset to defaults",
-      "updateDaemon": "Update rein on this machine to choose the snooze options. Until then menus offer in 1 hour, in 3 hours, this evening, tomorrow and next week.",
-      "failed": "The snooze options did not change"
+      "updateDaemon": "Update rein on this machine to choose the snooze options. Until then menus offer in 1 hour, in 3 hours, this evening, tomorrow and next week."
     },
     "restarts": {
       "title": "Restarts",
@@ -649,7 +599,6 @@
     "connectedMachine": "Connected machine",
     "connectedTo": "Connected to {{machine}} through rein-connect",
     "connectingTo": "Connecting to {{machine}}…",
-    "cantReach": "Can’t reach {{target}}.",
     "onlineMobile": "This app can disconnect and keep working offline.",
     "onlineDesktop": "The local daemon is always available as well.",
     "downMobile": "The remote path is down. Pick another machine, or disconnect.",
@@ -763,8 +712,7 @@
       "lineBreak": "A name fits on one line.",
       "save": "Save name",
       "failed": "Couldn't rename {{name}}",
-      "olderRelay": "This rein-connect can't rename computers yet. Update rein-connect, or run reind name on the computer.",
-      "signedOut": "Sign in to rein-connect to rename a computer that isn't connected."
+      "olderRelay": "This rein-connect can't rename computers yet. Update rein-connect, or run reind name on the computer."
     }
   },
   "network": {
@@ -875,38 +823,8 @@
       "noCode": "No code yet",
       "generate": "Generate a pairing code"
     },
-    "toasts": {
-      "pairingFailed": "Could not create a pairing.",
-      "renameFailed": "Could not rename the device.",
-      "revoked": "Device revoked. Its next request fails.",
-      "revokeFailed": "Could not revoke the device.",
-      "approved": "Device approved.",
-      "approveFailed": "Could not approve the device.",
-      "settingFailed": "Could not change the setting."
-    },
-    "errors": {
-      "removeRefused": "This rein-connect is too old to manage devices from here. Use the rein app on your computer, or update rein-connect."
-    },
     "includesApp": "Includes the rein app",
-    "autoName": {
-      "browser": "Browser",
-      "browserOn": "{{browser}} on {{system}}",
-      "androidPhone": "Android phone",
-      "windowsPc": "Windows PC",
-      "computer": "Computer"
-    },
     "approval": {
-      "region": "New devices on your account",
-      "unnamed": "A new device",
-      "waitingTitle": "Waiting for approval",
-      "waitingBody": "Your account {{account}} asks for new devices to be approved. Open rein on a device that's already signed in and approve this one. Check that it shows this code:",
-      "expires": "Expires in {{time}}",
-      "cancel": "Cancel and sign out",
-      "waitingRow": "{{name}} wants to join your account, code {{code}} ({{time}} left).",
-      "signedInRow": "{{name}} signed in to your account.",
-      "approve": "Approve",
-      "remove": "Remove",
-      "itsMe": "It's me",
       "require": "Require approval for new devices",
       "requireHint": "A new sign-in waits up to 10 minutes for you to approve it from a device that's already signed in.",
       "approveComputer": "Approve a computer",
@@ -928,8 +846,7 @@
     "librarySync": {
       "label": "Sync skills and MCP servers",
       "hint": "Keep every computer on this account in step: adding, changing, removing or switching one off on one computer does the same on the others within seconds.",
-      "needsRelay": "This needs the rein-connect update. Until it's in, every computer keeps syncing.",
-      "notConfirmed": "rein-connect didn't confirm the change, so nothing was changed."
+      "needsRelay": "This needs the rein-connect update. Until it's in, every computer keeps syncing."
     },
     "account": "Account",
     "signedIn": "Signed in",
@@ -953,9 +870,7 @@
       "typeLabel": "Type <code>{{word}}</code> to confirm",
       "confirm": "Delete account",
       "deleting": "Deleting…",
-      "failed": "Your account was not deleted.",
-      "done": "Your rein account was deleted.",
-      "signedOut": "This device is not signed in. Sign in again to delete your account."
+      "failed": "Your account was not deleted."
     }
   },
   "connect": {
@@ -989,28 +904,7 @@
       "connecting": "Connecting to {{name}}…",
       "claimingPairing": "Claiming pairing…",
       "generatingCode": "Generating a code…"
-    },
-    "errors": {
-      "callbackState": "The sign-in callback is missing its state.",
-      "denied": "Sign-in was denied.",
-      "deviceRemoved": "This device was removed from your account. Sign in again to use it.",
-      "expired": "That code expired.",
-      "noSignInWindow": "This app cannot open a sign-in window.",
-      "revokedDuringSignIn": "This device was removed from your account while you were signing in. It has a new key now, so sign in again.",
-      "status": "rein-connect answered {{status}}.",
-      "sessionEnded": "Your rein-connect session ended. Sign in again to reach your computers.",
-      "signInNotSaved": "rein couldn't save your sign-in on this device. You may be signed out when you restart rein."
     }
-  },
-  "localMachine": {
-    "disconnect": "Disconnect",
-    "disconnectFrom": "Disconnect from {{name}}",
-    "useLocal": "Use local",
-    "useThis": "Use this machine",
-    "useLocalLabel": "Use local — disconnect from {{name}}",
-    "useThisLabel": "Use this machine — disconnect from {{name}}",
-    "mobileTitle": "Disconnect from {{name}}. This app stays offline until you pick another machine.",
-    "desktopTitle": "Disconnect from {{name}} and use the daemon on this machine"
   },
   "harnesses": {
     "title": "Harnesses",

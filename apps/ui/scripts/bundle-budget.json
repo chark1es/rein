@@ -1,80 +1,89 @@
 {
-  "$comment": "What index.html loads before the app draws, gzip. Budget stays at 900 KB (ADR-114); startup sits at ~445 KB gzip after lazy-loading secondary screens, dialogs, thread/draft views, forge HTML sanitization and non-startup locale namespaces. forbiddenInStartup keeps heavy modules from sneaking back into startup chunks.",
-  "startupGzipBytes": 921600,
+  "$comment": "What index.html loads before the app draws, gzip. Budget is 520 KB gzip (~75 KB headroom above ~445 KB for small shell features while failing CI on any accidental static import of a lazy pane or heavy library). forbiddenInStartup checks emitted module IDs in .vite/bundle-modules.json over the static startup graph.",
+  "startupGzipBytes": 532480,
+  "startupNamespaces": ["common", "shell", "sidebar", "thread"],
   "forbiddenInStartup": [
     {
       "id": "codemirror",
-      "pattern": "cm-content",
+      "modules": ["node_modules/@codemirror/"],
       "reason": "CodeMirror belongs in the lazy IDE / diff chunks"
     },
     {
       "id": "xterm",
-      "pattern": "xterm-viewport",
+      "modules": ["node_modules/@xterm/"],
       "reason": "xterm belongs in the lazy TerminalPanel chunk"
     },
     {
       "id": "shiki",
-      "pattern": "shiki-themes",
+      "modules": ["node_modules/shiki/", "node_modules/@shikijs/"],
       "reason": "Shiki syntax highlighting loads on demand when a code block settles"
     },
     {
       "id": "parse5",
-      "pattern": "frameset",
+      "modules": ["node_modules/parse5/"],
       "reason": "rehype-raw/parse5 belongs in ForgeMarkdown for Pull requests and Issues"
     },
     {
       "id": "react-markdown",
-      "pattern": "gfmTable",
+      "modules": ["node_modules/react-markdown/"],
       "reason": "Markdown rendering belongs in the lazy ThreadPane / ForgeMarkdown chunks"
     },
     {
       "id": "qrcode-generator",
-      "pattern": "Alphanumeric",
+      "modules": ["node_modules/qrcode-generator/"],
       "reason": "QR code generation belongs in the lazy pairing / Settings chunks"
     },
     {
       "id": "@tanstack/react-virtual",
-      "pattern": "scrollMargin",
+      "modules": ["node_modules/@tanstack/react-virtual/"],
       "reason": "Stream virtualization belongs in the lazy ThreadPane / IdePane chunks"
     },
     {
       "id": "@ui-sdk/core/tree",
-      "pattern": "aria-level",
+      "modules": [
+        "node_modules/@ui-sdk/core/dist/components/tree/",
+        "node_modules/@ui-sdk/core/tree"
+      ],
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
       "id": "ImageAnnotator",
-      "pattern": "ImageAnnotator",
+      "modules": ["src/features/attachments/ImageAnnotator.tsx"],
       "reason": "Image annotation canvas belongs in its own lazy chunk"
     },
     {
       "id": "i18n:en/settings",
-      "pattern": "CLIProxyAPI",
+      "modules": ["src/lib/i18n/locales/en/settings.json"],
       "reason": "Non-startup locale namespaces load with their lazy screens"
     },
     {
       "id": "i18n:en/dialogs",
-      "pattern": "Clone repository",
+      "modules": ["src/lib/i18n/locales/en/dialogs.json"],
       "reason": "Non-startup locale namespaces load with their lazy screens"
     },
     {
       "id": "i18n:en/pullRequests",
-      "pattern": "Re-run failed",
+      "modules": ["src/lib/i18n/locales/en/pullRequests.json"],
       "reason": "Non-startup locale namespaces load with their lazy screens"
     },
     {
       "id": "i18n:en/usage",
-      "pattern": "auto-resume",
+      "modules": ["src/lib/i18n/locales/en/usage.json"],
       "reason": "Non-startup locale namespaces load with their lazy screens"
     },
     {
       "id": "i18n:en/memory",
-      "pattern": "Cross-harness memory",
+      "modules": ["src/lib/i18n/locales/en/memory.json"],
+      "reason": "Non-startup locale namespaces load with their lazy screens"
+    },
+    {
+      "id": "i18n:en/pairing",
+      "modules": ["src/lib/i18n/locales/en/pairing.json"],
       "reason": "Non-startup locale namespaces load with their lazy screens"
     },
     {
       "id": "lib/client/mock",
-      "pattern": "Fix flaky auth test",
+      "modules": ["src/lib/client/mock.ts"],
       "reason": "Demo/mock daemon fixtures must stay in their dynamic chunk"
     }
   ]

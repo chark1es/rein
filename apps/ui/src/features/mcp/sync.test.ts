@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-
 import type { McpRequest, McpSyncStatus, ResponseBody } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { serverStatus } from "./labels";
 import {
@@ -10,6 +10,8 @@ import {
   resolveMcpSync,
   setMcpRequesterForTests,
 } from "./store";
+
+await ensureNamespaces(["library"]);
 
 function status(patch: Partial<McpSyncStatus> = {}): McpSyncStatus {
   return {

@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const summary = {
@@ -180,6 +181,17 @@ vi.mock("@/features/usage/AutoResumeCard", () => ({ AutoResumeCards: () => null 
 vi.mock("@/features/usage/UsageFooter", () => ({ UsageFooter: () => null }));
 
 import { ThreadPane } from "./ThreadPane";
+
+await ensureNamespaces([
+  "composer",
+  "dialogs",
+  "ide",
+  "issues",
+  "memory",
+  "pullRequests",
+  "settings",
+  "usage",
+]);
 
 function composer(): HTMLTextAreaElement {
   return screen.getByRole("textbox") as HTMLTextAreaElement;

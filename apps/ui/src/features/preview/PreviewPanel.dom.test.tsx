@@ -6,8 +6,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceFileRow } from "@/components/panel/WorkspaceFiles";
 import type { FileEntry } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewFrame, previewReadyTimeoutMs } from "./PreviewPanel";
+
+await ensureNamespaces(["ide", "preview"]);
 
 const bridgeTimeout = previewReadyTimeoutMs(new TextEncoder().encode("<p>hi</p>").length);
 

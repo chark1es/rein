@@ -1,12 +1,18 @@
 // Startup bundle report and budget (ADR-114).
 //
-//   node scripts/bundle-report.mjs [distDir] [--base <base>]
+//   node scripts/bundle-report.mjs [distDir] [--base <base>] [--src-root <dir>]
 //
 // Sums what the built index.html loads before the app can draw anything: its
 // module script, every modulepreload and every stylesheet. Prints raw and
 // gzip sizes, then fails when the gzip total passes the budget in
 // scripts/bundle-budget.json. Lazily loaded chunks (the editor, the terminal,
 // Shiki's grammars) are not counted: they load when used.
+//
+// Also reads `<distDir>/.vite/bundle-modules.json` (emitted by Vite during
+// `build`) to verify the exact module IDs in the static startup graph:
+//   1. No forbidden heavy module or non-startup locale JSON leaked into startup.
+//   2. No startup `src/` module calls `i18n.t("<non-startup ns>:…")` or
+//      `useTranslation("<non-startup ns>")`.
 //
 // `--base` is the base the build was made with (`vite build --base /app/`;
 // default `/`, and `./` for relative URLs). Every URL is resolved against it
@@ -22,6 +28,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 const args = process.argv.slice(2);
 let base = "/";
+let srcRoot = join(here, "..");
 const positional = [];
 for (let index = 0; index < args.length; index += 1) {
   if (args[index] === "--base") {
@@ -29,6 +36,11 @@ for (let index = 0; index < args.length; index += 1) {
     index += 1;
   } else if (args[index]?.startsWith("--base=")) {
     base = args[index].slice("--base=".length);
+  } else if (args[index] === "--src-root") {
+    srcRoot = args[index + 1] ?? srcRoot;
+    index += 1;
+  } else if (args[index]?.startsWith("--src-root=")) {
+    srcRoot = args[index].slice("--src-root=".length);
   } else {
     positional.push(args[index]);
   }
@@ -105,10 +117,9 @@ for (const url of urls) {
   const bytes = readFileSync(asset.file);
   rows.push({
     url,
-    path: asset.relative,
+    path: asset.relative.replace(/\\/g, "/"),
     raw: bytes.length,
     gzip: gzipSync(bytes).length,
-    text: asset.relative.endsWith(".js") ? bytes.toString("utf8") : "",
   });
 }
 if (errors.length > 0) {
@@ -137,20 +148,98 @@ if (total.gzip > limit) {
   );
 }
 
+// Verify the emitted static startup module graph against forbidden modules
+// and non-startup i18n namespace usage.
+const metaFile = join(dist, ".vite", "bundle-modules.json");
 const forbidden = Array.isArray(budget.forbiddenInStartup) ? budget.forbiddenInStartup : [];
+if (!existsSync(metaFile)) {
+  fail(
+    `Missing ${metaFile}: rebuild with Vite so the static startup module graph can be verified.`,
+  );
+}
+const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+const chunks = meta?.chunks ?? {};
+
+// Walk only static imports starting from every JS asset loaded by index.html.
+const visitedChunks = new Set();
+const stack = rows.filter((row) => row.path.endsWith(".js")).map((row) => row.path);
+while (stack.length > 0) {
+  const chunkFile = stack.pop();
+  if (!chunkFile || visitedChunks.has(chunkFile)) continue;
+  visitedChunks.add(chunkFile);
+  const info = chunks[chunkFile];
+  if (!info) continue;
+  for (const imported of info.imports ?? []) {
+    if (!visitedChunks.has(imported)) stack.push(imported);
+  }
+}
+
+/** Map from normalized emitted module ID -> startup chunk filename. */
+const startupModules = new Map();
+for (const chunkFile of visitedChunks) {
+  const info = chunks[chunkFile];
+  for (const moduleId of info?.modules ?? []) {
+    if (!startupModules.has(moduleId)) startupModules.set(moduleId, chunkFile);
+  }
+}
+
 const leaks = [];
 for (const rule of forbidden) {
-  for (const row of rows) {
-    if (row.text?.includes(rule.pattern)) {
-      leaks.push(`${rule.id} found in ${row.path} (${rule.reason})`);
+  const patterns = Array.isArray(rule.modules) ? rule.modules : rule.module ? [rule.module] : [];
+  for (const [moduleId, chunkFile] of startupModules) {
+    if (patterns.some((pattern) => moduleId.includes(pattern))) {
+      leaks.push(`${rule.id} (${moduleId}) in ${chunkFile} — ${rule.reason}`);
+      break;
     }
   }
 }
 if (leaks.length > 0) {
   fail(
-    "Heavy or lazy-only modules leaked into the startup bundle:\n" +
+    "Heavy or lazy-only modules leaked into the static startup graph:\n" +
       `  ${leaks.join("\n  ")}\n` +
       "Move the import behind a lazy boundary in lazyPanes.tsx or lazyDialogs.tsx (docs/performance.md).",
   );
 }
+
+// Guard against startup source files reading lazy i18n namespaces synchronously
+// via imperative `i18n.t("<ns>:…")` or eagerly via `useTranslation("<ns>")`.
+const startupNamespaces = new Set(
+  Array.isArray(budget.startupNamespaces)
+    ? budget.startupNamespaces
+    : ["common", "shell", "sidebar", "thread"],
+);
+const i18nViolations = [];
+for (const [moduleId, chunkFile] of startupModules) {
+  if (!moduleId.startsWith("src/") || moduleId === "src/lib/i18n/index.ts") continue;
+  if (!/\.(ts|tsx|js|jsx)$/.test(moduleId)) continue;
+  const fullPath = join(srcRoot, moduleId);
+  if (!existsSync(fullPath)) continue;
+  const source = readFileSync(fullPath, "utf8");
+  for (const match of source.matchAll(/\bi18n\.t\(\s*["'`]([a-zA-Z]+):([^"'`]+)["'`]/g)) {
+    const [, ns, key] = match;
+    if (!startupNamespaces.has(ns)) {
+      i18nViolations.push(
+        `${moduleId} (in ${chunkFile}) calls i18n.t("${ns}:${key}") — "${ns}" is not a startup namespace`,
+      );
+    }
+  }
+  for (const match of source.matchAll(/\buseTranslation\(\s*(\[[^\]]+\]|["'`][a-zA-Z]+["'`])/g)) {
+    for (const nsMatch of match[1].matchAll(/["'`]([a-zA-Z]+)["'`]/g)) {
+      const ns = nsMatch[1];
+      if (!startupNamespaces.has(ns)) {
+        i18nViolations.push(
+          `${moduleId} (in ${chunkFile}) calls useTranslation("${ns}") — "${ns}" is not a startup namespace`,
+        );
+      }
+    }
+  }
+}
+if (i18nViolations.length > 0) {
+  fail(
+    "Startup modules reference non-startup i18n namespaces (causes raw keys or eager catalogue fetches at boot):\n" +
+      `  ${i18nViolations.join("\n  ")}\n` +
+      "Move boot/shell keys into a startup namespace (common, shell, sidebar, thread) or use translateNamespace() in async paths.",
+  );
+}
+
 console.log(`Within the startup budget of ${kb(limit)} gzip.`);

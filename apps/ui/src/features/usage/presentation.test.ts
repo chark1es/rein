@@ -9,7 +9,7 @@ import type {
   UsageReport,
   UsageTotals,
 } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import {
   alsoOnText,
   blockingWindows,
@@ -29,6 +29,8 @@ import {
   windowUsedPercent,
 } from "./presentation";
 import { bucketFor, rangeFor, seriesTotals, totalsValue } from "./usageStore";
+
+await ensureNamespaces(["usage"]);
 
 const DAY = 24 * 60 * 60 * 1000;
 

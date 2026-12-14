@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
+
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 import { measuredOrViewport } from "./streamRect";
 import { ThreadStream } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 function turn(index: number): StreamTurn {
   return {

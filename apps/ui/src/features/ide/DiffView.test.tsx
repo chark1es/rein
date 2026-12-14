@@ -2,13 +2,15 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { FsDiff, FsDiffFiles, ThreadId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { expectSkeletonLoad } from "@/test/loading";
 
 import { DiffView, LINE_PAGE } from "./DiffView";
 import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
+
+await ensureNamespaces(["ide"]);
 
 const thread = "th_1" as ThreadId;
 

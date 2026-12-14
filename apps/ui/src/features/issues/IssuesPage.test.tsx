@@ -14,7 +14,7 @@ import type {
   ForgeRepoRef,
   ResponseBody,
 } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -457,6 +457,8 @@ vi.mock("@/features/projects/store", () => ({
 
 import { IssuesPage } from "./IssuesPage";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
+
+await ensureNamespaces(["ide", "issues", "pullRequests"]);
 
 function resetTracker(
   options: {

@@ -17,7 +17,7 @@ import type {
   Transport,
   TransportHandlers,
 } from "@/lib/client/types";
-import { i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n } from "@/lib/i18n";
 
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
@@ -164,6 +164,8 @@ import {
   updateMachineHarness,
   watchProviders,
 } from "./fleetHarnessStore";
+
+await ensureNamespaces(["settings"]);
 
 function summary(id: string, overrides: Partial<MachineSummary> = {}): MachineSummary {
   return {

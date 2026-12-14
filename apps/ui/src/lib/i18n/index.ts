@@ -193,6 +193,19 @@ export async function ensureNamespaces(namespaces: readonly Namespace[]): Promis
   await Promise.all(tasks);
 }
 
+/**
+ * Loads `namespace` before formatting `key`, for async startup paths that
+ * format a string from a non-startup catalogue on error.
+ */
+export async function translateNamespace(
+  namespace: Namespace,
+  key: string,
+  options?: Record<string, unknown>,
+): Promise<string> {
+  await ensureNamespaces([namespace]);
+  return String(i18n.t(`${namespace}:${key}` as never, options as never));
+}
+
 async function loadCatalogues(locale: Locale): Promise<void> {
   await Promise.all([...requestedNamespaces].map((namespace) => loadBundle(locale, namespace)));
 }

@@ -2,11 +2,13 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { RelayLinkStatus } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import "@/lib/i18n";
 import type { ComputerSignInPhase } from "./computerSignIn";
 import { RelayLinkView } from "./RelayLinkRow";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(cleanup);
 

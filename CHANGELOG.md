@@ -34,8 +34,9 @@ All notable changes to rein are recorded here. The format follows
   servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
   `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background
   watchers and non-startup translation namespaces now load on demand with skeletons and idle
-  preloading, cutting the startup bundle from 896.4 KB to 445.5 KB gzip (−50.3%). `bundle:check`
-  now also refuses heavy lazy-only modules in startup chunks ([docs/performance.md](docs/performance.md)).
+  preloading, cutting the startup bundle from 896.4 KB to 447.4 KB gzip (−50.1%). `bundle:check`
+  now enforces a 520 KB gzip startup budget, verifies emitted module IDs against lazy-only modules,
+  and guards startup code against non-startup i18n namespaces ([docs/performance.md](docs/performance.md)).
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
   and "or start without a project" sits under it. When the sentence does not fit, it stacks. The

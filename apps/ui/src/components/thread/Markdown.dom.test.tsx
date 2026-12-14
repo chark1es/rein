@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
+
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { closePreview, getState, navigate } from "@/lib/store/appStore";
 import { ForgeMarkdown } from "./ForgeMarkdown";
 import { Markdown } from "./Markdown";
+
+await ensureNamespaces(["ide"]);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

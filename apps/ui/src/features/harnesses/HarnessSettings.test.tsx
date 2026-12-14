@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 /** The app's front connection: `focus` is `local` or `machine:<id>`. */
 const app = vi.hoisted(() => ({
@@ -114,6 +115,8 @@ import {
 import type { HarnessVersionInfo, MachineSummary } from "@/gen";
 import { THIS_MACHINE } from "./fleetHarnessStore";
 import { HarnessSettings, statusText } from "./HarnessSettings";
+
+await ensureNamespaces(["settings"]);
 
 /** One machine's controller entry, ready and answering. */
 const entry = (overrides: Record<string, unknown> = {}) => ({

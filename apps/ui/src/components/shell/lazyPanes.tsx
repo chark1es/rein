@@ -8,11 +8,11 @@ import {
   lazy,
   type ReactNode,
   Suspense,
-  useEffect,
-  useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
+import { ThreadLoadingSkeleton } from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -54,8 +54,10 @@ export type LazyPane<P> = {
   current: LazyExoticComponent<ComponentType<P>>;
   /** Imports again; resolves once the code is in, rejects if it is not. */
   retry: () => Promise<void>;
-  /** Starts loading the chunk in the background (e.g. on hover or idle). */
-  preload: () => void;
+  /** Discards a cached rejected lazy wrapper so the next open tries afresh. */
+  reset: () => void;
+  /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
+  preload: () => Promise<void>;
 };
 
 export function lazyPane<P>(
@@ -68,25 +70,41 @@ export function lazyPane<P>(
       const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
       loaded = component;
     } catch (error) {
+      inFlight = null;
       throw new PaneLoadError(error);
     }
     // Vite resolves a failed import to nothing once a reload is under way.
-    if (!loaded) throw new PaneLoadError(undefined);
+    if (!loaded) {
+      inFlight = null;
+      throw new PaneLoadError(undefined);
+    }
     return { default: loaded };
   };
-  let preloaded = false;
+  let inFlight: Promise<void> | null = null;
   const pane: LazyPane<P> = {
     current: lazy(imported),
     retry: async () => {
+      inFlight = null;
       const ready = await imported();
       pane.current = lazy(async () => ready);
     },
+    reset: () => {
+      inFlight = null;
+      pane.current = lazy(imported);
+    },
     preload: () => {
-      if (preloaded) return;
-      preloaded = true;
-      void Promise.all([load(), ensureNamespaces(namespaces)]).catch(() => {
-        preloaded = false;
-      });
+      if (!inFlight) {
+        inFlight = imported().then(
+          (ready) => {
+            pane.current = lazy(async () => ready);
+          },
+          (error) => {
+            inFlight = null;
+            throw error;
+          },
+        );
+      }
+      return inFlight;
     },
   };
   return pane;
@@ -190,6 +208,8 @@ type BoundaryProps = {
   failed: (retry: () => void, retrying: boolean) => ReactNode;
   children: (attempt: number) => ReactNode;
   retry: () => Promise<void>;
+  /** Changing this key clears a caught error (e.g. closing and reopening a dialog). */
+  resetKey?: number | undefined;
 };
 type BoundaryState = { error: Error | null; attempt: number; retrying: boolean };
 
@@ -204,6 +224,12 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 
   static getDerivedStateFromError(error: unknown): Partial<BoundaryState> {
     return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  override componentDidUpdate(prevProps: BoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false }));
+    }
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
@@ -447,99 +473,41 @@ export function SettingsPage(props: { section?: string | undefined }) {
  * already shows its title, so the person sees their click land.
  */
 export function ThreadExtrasDialogs() {
+  const { t } = useTranslation(["sidebar", "thread"]);
   const moving = useMovingThread();
   const asking = useSideChatAsk();
   if (!moving && !asking) return null;
-  const frame = (body: ReactNode) => (
-    <ExtrasDialogFrame moving={moving !== null}>{body}</ExtrasDialogFrame>
-  );
-  return (
-    <PaneLoadBoundary
-      retry={threadExtras.retry}
-      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
-    >
-      {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<DialogArriving />)}>
-          <threadExtras.current />
-        </Suspense>
-      )}
-    </PaneLoadBoundary>
-  );
-}
-
-function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: ReactNode }) {
-  const { t } = useTranslation(["sidebar", "thread", "common"]);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    dialogRef.current?.focus({ preventScroll: true });
-  }, []);
+  const title = moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle");
   const close = () => {
     closeMoveThread();
     closeSideChatAsk();
   };
+  const dismissError = () => {
+    threadExtras.reset();
+    close();
+  };
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <button
-        type="button"
-        className="fixed inset-0 bg-scrim/60"
-        aria-label={t("common:close")}
-        onClick={close}
-      />
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        tabIndex={-1}
-        className="relative z-10 w-full max-w-sm rounded-xl border border-line bg-bg-raised p-5 shadow-dialog outline-none"
-        onKeyDown={(event) => {
-          if (event.key !== "Escape") return;
-          event.stopPropagation();
-          close();
-        }}
-      >
-        <h2 className="mb-3 text-title font-semibold text-fg">
-          {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
-        </h2>
-        <div className="flex flex-col gap-3">{children}</div>
-      </div>
-    </div>
-  );
-}
-
-/** Matches `ThreadPane`'s own loading skeleton so switching from chunk-load to data-load never flashes. */
-function ThreadArriving() {
-  const { t } = useTranslation("thread");
-  return (
-    <>
-      <header className="q-th-head">
-        <div className="q-th-titles q-skel-wait">
-          <Skeleton height={12} className="mb-2 w-60" />
-          <Skeleton height={10} className="w-90 max-w-full" />
-        </div>
-        <div className="q-th-state q-skel-wait">
-          <Skeleton width={72} height={10} />
-        </div>
-      </header>
-      <LoadingState label={t("pane.loading")} className="q-stream">
-        <div className="q-col">
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 32 }}>
-            <Skeleton shape="block" width="58%" height={62} style={{ borderRadius: 12 }} />
-          </div>
-          <Skeleton width={240} height={12} style={{ marginBottom: 10 }} />
-          <Skeleton width="92%" height={10} style={{ marginBottom: 10 }} />
-          <Skeleton width="84%" height={10} style={{ marginBottom: 10 }} />
-          <Skeleton width="66%" height={10} style={{ marginBottom: 14 }} />
-          <Skeleton shape="block" width="100%" height={76} style={{ marginBottom: 22 }} />
-          <Skeleton width="88%" height={10} style={{ marginBottom: 10 }} />
-          <Skeleton width="72%" height={10} />
-        </div>
-      </LoadingState>
-      <div className="q-dock">
-        <div className="q-col q-skel-wait" aria-hidden>
-          <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
-        </div>
-      </div>
-    </>
+    <PaneLoadBoundary
+      retry={threadExtras.retry}
+      failed={(retry, retrying) => (
+        <PendingModalFrame title={title} onClose={dismissError}>
+          <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+        </PendingModalFrame>
+      )}
+    >
+      {(attempt) => (
+        <Suspense
+          key={attempt}
+          fallback={
+            <PendingModalFrame title={title} onClose={close}>
+              <DialogArriving />
+            </PendingModalFrame>
+          }
+        >
+          <threadExtras.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
   );
 }
 
@@ -556,11 +524,40 @@ export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<ThreadArriving />)}>
+        <Suspense
+          key={attempt}
+          fallback={frame(<ThreadLoadingSkeleton threadId={props.threadId} />)}
+        >
           <threadPane.current {...props} />
         </Suspense>
       )}
     </PaneLoadBoundary>
+  );
+}
+
+/** Matches the home draft's hero heading and composer footprint so opening a draft never flashes blank. */
+function NewThreadArriving() {
+  const { t } = useTranslation(["shell", "common"]);
+  return (
+    <div className="q-center-empty">
+      <div className="flex w-full max-w-[680px] flex-col items-center gap-6 px-4 pb-[10vh]">
+        <h1 className="q-hero-title text-balance text-center">{t("shell:start.chatTitle")}</h1>
+        <LoadingState
+          label={t("common:loading")}
+          className="w-full"
+          bodyClassName="flex w-full flex-col gap-3"
+        >
+          <Skeleton shape="block" width="100%" height={116} style={{ borderRadius: 16 }} />
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex gap-2">
+              <Skeleton shape="block" width={92} height={24} style={{ borderRadius: 8 }} />
+              <Skeleton shape="block" width={76} height={24} style={{ borderRadius: 8 }} />
+            </div>
+            <Skeleton shape="block" width={64} height={28} style={{ borderRadius: 8 }} />
+          </div>
+        </LoadingState>
+      </div>
+    </div>
   );
 }
 
@@ -571,7 +568,7 @@ export function NewThreadView() {
       pane={newThreadView}
       props={{}}
       label={t("newThread")}
-      skeleton={<div className="q-center-empty" />}
+      skeleton={<NewThreadArriving />}
     />
   );
 }
@@ -803,7 +800,7 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
 }
 
 /** A dialog's form arriving: a field and a line of help. */
-function DialogArriving() {
+export function DialogArriving() {
   const { t } = useTranslation("common");
   return (
     <LoadingState label={t("loading")} bodyClassName="flex flex-col gap-3">

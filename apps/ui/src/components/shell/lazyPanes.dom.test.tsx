@@ -20,16 +20,26 @@ vi.mock("@/components/pages/SettingsPage", () => {
   throw new Error("Failed to fetch dynamically imported module");
 });
 vi.mock("@/features/threads/ThreadExtrasDialogs", () => new Promise(() => undefined));
+vi.mock("@/features/newThread/NewThreadView", () => new Promise(() => undefined));
+vi.mock("@/components/thread/ThreadPane", () => new Promise(() => undefined));
 
 import "@/lib/i18n";
+import {
+  clearThreadLoadStart,
+  markThreadLoadStart,
+  remainingThreadLoadDelay,
+  ThreadLoadingSkeleton,
+} from "@/components/thread/ThreadSkeletons";
 import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openMoveThread } from "@/features/threads/extras";
 import {
   lazyPane,
+  NewThreadView,
   PaneLoadBoundary,
   pageReload,
   SettingsPage,
   ThreadExtrasDialogs,
+  ThreadPane,
   UsagePage,
 } from "./lazyPanes";
 
@@ -69,19 +79,104 @@ describe("screens moved out of the startup bundle", () => {
     expect(screen.getByRole("main", { name: "Settings" })).toBeTruthy();
   });
 
-  it("loads the thread extras only when one is asked for, titled while it arrives", () => {
-    render(<ThreadExtrasDialogs />);
+  it("loads the thread extras only when one is asked for, titled, accessible and focus-trapped while pending", () => {
+    render(
+      <>
+        <button type="button">trigger</button>
+        <ThreadExtrasDialogs />
+      </>,
+    );
+    const trigger = screen.getByRole("button", { name: "trigger" });
+    trigger.focus();
     expect(screen.queryByRole("dialog")).toBeNull();
+
     act(() => openMoveThread("t_1"));
-    const dialog = screen.getByRole("dialog");
-    expect(dialog.textContent).toContain("Move to project");
+    const dialog = screen.getByRole("dialog", { name: "Move to project" });
+    expect(dialog.getAttribute("aria-labelledby")).toBeTruthy();
     expect(dialog.querySelector('[aria-busy="true"]')).toBeTruthy();
-    // Closing it closes the request, as the loaded form would.
-    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Tab and Shift+Tab keep focus strictly inside the pending dialog (never on backdrop or trigger).
+    const closeBtn = screen.getByRole("button", { name: "Close" });
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape closes even when focus is on the backdrop / document body, and returns focus to trigger.
+    const backdrop = document.querySelector('[data-slot="pending-modal-backdrop"]') as HTMLElement;
+    expect(backdrop).toBeTruthy();
+    fireEvent.keyDown(backdrop, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
     act(() => openSideChatAsk("t_1"));
-    expect(screen.getByRole("dialog").textContent).toContain("Ask a side question");
+    expect(screen.getByRole("dialog", { name: "Ask a side question" })).toBeTruthy();
     act(() => closeSideChatAsk());
+  });
+
+  it("presents the pending extras dialog as a bottom sheet at phone width", () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("max-width"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      onchange: null,
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      render(<ThreadExtrasDialogs />);
+      act(() => openMoveThread("t_phone"));
+      const dialog = screen.getByRole("dialog", { name: "Move to project" });
+      expect(dialog.getAttribute("data-presentation")).toBe("sheet");
+      expect(dialog.querySelector('[data-slot="sheet-grabber"]')).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it("renders a hero heading and composer skeleton while NewThreadView loads", () => {
+    render(<NewThreadView />);
+    const main = screen.getByRole("main");
+    expect(main.textContent).toContain("What should we work on?");
+    const busy = main.querySelector('[aria-busy="true"]');
+    expect(busy).toBeTruthy();
+    expect(busy?.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("matches ThreadStream's tool rows and shares the 180 ms delay across code and data loading", () => {
+    clearThreadLoadStart("th_shared");
+    render(<ThreadPane threadId="th_shared" />);
+    const main = screen.getByRole("main");
+    // Stream skeleton includes the two 14x14 tool-row icon bars from ThreadStream.
+    const toolIcons = [...main.querySelectorAll<HTMLElement>('[data-slot="skeleton"]')].filter(
+      (node) => node.style.width === "14px" && node.style.height === "14px",
+    );
+    expect(toolIcons).toHaveLength(2);
+
+    // After 100 ms of chunk loading, handing off to data loading continues with 80 ms left.
+    clearThreadLoadStart("th_delay");
+    markThreadLoadStart("th_delay", 1_000);
+    expect(remainingThreadLoadDelay("th_delay", 1_100)).toBe(80);
+    expect(remainingThreadLoadDelay("th_delay", 1_250)).toBe(0);
+
+    // Rendering the shared skeleton after 250 ms sets animationDelay to 0ms instead of restarting 180ms.
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_250);
+    try {
+      cleanup();
+      render(<ThreadLoadingSkeleton threadId="th_delay" />);
+      const busy = document.querySelector<HTMLElement>('[aria-busy="true"]');
+      expect(busy?.style.animationDelay).toBe("0ms");
+    } finally {
+      nowSpy.mockRestore();
+      clearThreadLoadStart("th_delay");
+      clearThreadLoadStart("th_shared");
+    }
   });
 });
 

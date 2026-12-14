@@ -6,7 +6,6 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type {
   FsDiff,
   FsDiffFiles,
@@ -19,6 +18,7 @@ import type {
   TurnId,
 } from "@/gen";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state = {
@@ -182,6 +182,8 @@ import { expectSkeletonLoad } from "@/test/loading";
 import { IdePane } from "./IdePane";
 import { listReviewComments, resetReviewComments } from "./reviewComments";
 import { sourceDescription } from "./sources";
+
+await ensureNamespaces(["composer", "dialogs", "ide", "issues", "memory", "pullRequests"]);
 
 const thread = "th_1" as ThreadId;
 const turn = "turn_1" as TurnId;

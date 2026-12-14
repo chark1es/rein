@@ -4,6 +4,7 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileEntry, FsListing } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   clearWorkspaceFilesCache,
@@ -16,6 +17,8 @@ import {
   walkWorkspace,
   workspaceIndexCount,
 } from "./workspaceFiles";
+
+await ensureNamespaces(["composer"]);
 
 function file(path: string): FileEntry {
   return {

@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientRequest, ForgeChecks, ForgeRepoRef, ResponseBody } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -175,6 +175,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { PullRequestsPage } from "./PullRequestsPage";
+
+await ensureNamespaces(["ide", "pullRequests"]);
 
 beforeEach(() => {
   window.history.replaceState(

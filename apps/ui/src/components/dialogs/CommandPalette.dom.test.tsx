@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { createThreadLog } from "@/lib/store/projection";
 
@@ -21,6 +22,8 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { forkThread, getState, store } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
+
+await ensureNamespaces(["commands", "settings"]);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

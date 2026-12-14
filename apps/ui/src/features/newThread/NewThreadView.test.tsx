@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog, HostSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const state: {
@@ -236,6 +237,8 @@ import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash
 import { installPopupStubs } from "@/test/popups";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
+
+await ensureNamespaces(["commands", "composer", "dialogs", "settings"]);
 
 function host(hostId: string, name: string): HostSummary {
   return {

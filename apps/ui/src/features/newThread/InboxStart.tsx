@@ -94,7 +94,7 @@ export function InboxStart() {
   // the home draft is seamless.
   useEffect(() => {
     if (import.meta.env.MODE === "test") return;
-    if (isHome) preloadPanes.newThread();
+    if (isHome) void preloadPanes.newThread().catch(() => undefined);
   }, [isHome]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `targetKey` is `target` by value.

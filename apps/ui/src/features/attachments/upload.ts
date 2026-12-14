@@ -261,7 +261,16 @@ export class AttachmentUploader {
           throw new Error(i18n.t("composer:attachments.errors.changed"));
         }
         const { blake3Hex } = await import("./blake3");
+        if (this.cancelled) {
+          this.transition({ type: "cancelled" });
+          return null;
+        }
         this.transition({ type: "hashed", digest: blake3Hex(this.bytes) });
+      }
+
+      if (this.cancelled) {
+        this.transition({ type: "cancelled" });
+        return null;
       }
 
       if (!this.bytes) {
@@ -301,6 +310,10 @@ export class AttachmentUploader {
       }
 
       if (!this.snapshot.uploadId) {
+        if (this.cancelled) {
+          this.transition({ type: "cancelled" });
+          return null;
+        }
         const started = await this.client.request({
           type: "begin_upload",
           name: this.file.name || "attachment",
@@ -309,6 +322,13 @@ export class AttachmentUploader {
         });
         if (started.type !== "upload_started") {
           throw new Error(i18n.t("composer:attachments.errors.noStream"));
+        }
+        if (this.cancelled) {
+          void this.client
+            .request({ type: "abort_upload", upload_id: started.upload.upload_id })
+            .catch(() => undefined);
+          this.transition({ type: "cancelled" });
+          return null;
         }
         this.transition({
           type: "begun",

@@ -223,9 +223,11 @@ import {
   writeReferences,
 } from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { Composer } from "./Composer";
+
+await ensureNamespaces(["composer", "dialogs", "settings"]);
 
 const HOST = "host_ui";
 const THREAD = "thread_ui";

@@ -12,7 +12,6 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
 import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
@@ -46,25 +45,13 @@ import { ThreadCite } from "./MessageActions";
 import { PhoneApprovalSummary } from "./PhoneApprovalSummary";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
-import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";
-
-/**
- * The header while the thread is first read: bars for the title, the meta
- * line and the state on the right. The stream below announces the load.
- */
-function HeaderSkeleton() {
-  return (
-    <header className="q-th-head">
-      <div className="q-th-titles q-skel-wait">
-        <Skeleton height={12} className="mb-2 w-60" />
-        <Skeleton height={10} className="w-90 max-w-full" />
-      </div>
-      <div className="q-th-state q-skel-wait">
-        <Skeleton width={72} height={10} />
-      </div>
-    </header>
-  );
-}
+import {
+  clearThreadLoadStart,
+  remainingThreadLoadDelay,
+  ThreadLoadingSkeleton,
+  ThreadStreamSkeleton,
+} from "./ThreadSkeletons";
+import { ThreadStream } from "./ThreadStream";
 
 function WaitingForTurn({
   threadId,
@@ -214,18 +201,17 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       />
     ) : null;
 
+  const loaded = log?.loaded ?? false;
+  useEffect(() => {
+    if (loaded || threadError) clearThreadLoadStart(threadId);
+  }, [threadId, loaded, threadError]);
+
   if (!summary && !log && !threadError) {
     return (
       <>
         {/* Not `aria-busy` itself: the stream's hidden status sits inside it. */}
         <main className="q-main" aria-label={t("pane.loading")}>
-          <HeaderSkeleton />
-          <ThreadStreamSkeleton />
-          <div className="q-dock">
-            <div className="q-col q-skel-wait" aria-hidden>
-              <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
-            </div>
-          </div>
+          <ThreadLoadingSkeleton threadId={threadId} />
         </main>
         {sheet}
       </>
@@ -284,7 +270,6 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       : absoluteTime(host?.last_seen ?? summary.last_activity);
   const turns = log?.turns ?? [];
   const pending = log?.pending ?? [];
-  const loaded = log?.loaded ?? false;
   const waiting =
     loaded &&
     turns.length === 0 &&
@@ -441,7 +426,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           </div>
         </div>
       ) : !loaded ? (
-        <ThreadStreamSkeleton />
+        <ThreadStreamSkeleton delayMs={remainingThreadLoadDelay(threadId)} />
       ) : waiting ? (
         <WaitingForTurn
           threadId={threadId}

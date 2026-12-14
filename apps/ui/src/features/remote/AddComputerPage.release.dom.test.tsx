@@ -2,6 +2,7 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 // A release `vite build` folds `DEV_CONNECT` to false (ADR-083).
 vi.mock("@/lib/platform/phoneStart", async (importOriginal) => {
@@ -19,6 +20,8 @@ import { installPopupStubs } from "@/test/popups";
 import { AddComputerPage } from "./AddComputerPage";
 import { readAddInput } from "./addComputer";
 import { remoteStore } from "./remoteStore";
+
+await ensureNamespaces(["pairing", "settings"]);
 
 const initial = remoteStore.getState();
 

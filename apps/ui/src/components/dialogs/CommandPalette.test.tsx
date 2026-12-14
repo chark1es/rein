@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const thread: ThreadSummary = {
@@ -99,6 +99,8 @@ vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
 
 import { openNewThread, snoozeThread } from "@/lib/store/appStore";
 import { CommandPalette, rankGroups } from "./CommandPalette";
+
+await ensureNamespaces(["commands", "settings"]);
 
 beforeEach(() => {
   cleanup();

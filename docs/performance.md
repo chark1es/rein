@@ -24,7 +24,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget and `forbiddenInStartup` guard in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, a forbidden heavy module leaks into a startup chunk, or the report could not find the files it names. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n guard in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module leaks into the static startup graph, a startup module references a non-startup i18n namespace, or the report could not find the files it names. |
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
@@ -116,22 +116,30 @@ first paint stays fast across desktop, phone and `/app/`:
    `lazyPane(loader, namespaces)` with a skeleton matching its shape (never a blank fallback) and
    a `PaneLoadBoundary`.
 2. **Every dialog, sheet or modal overlay goes through `lazyDialogs.tsx` (or a feature-local lazy
-   wrapper).** Subscribe to the open flag in the tiny wrapper and return `null` while closed so
-   the dialog's code and `@ui-sdk` primitives stay out of startup.
+   wrapper).** Latch mounted on first open and keep it mounted across close so exit transitions
+   (`data-ending-style`) and state lifetimes stay intact while `@ui-sdk` primitives remain out of
+   startup; show `PendingModalFrame` with Retry/Close while loading or on error.
 3. **Keep tiny helpers out of heavy modules.** Never import a 10-line helper from a large page or
    feature file (for example, `gitBadge` from `useIdeSession.ts`, `openMemory` from `MemoryPage.tsx`,
    or `previewPathFromLink` from `htmlPreview.ts`): static imports pull the whole file and its
    dependencies back into startup. Put shared routes and predicates in small leaf modules.
 4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
-   `apps/ui/scripts/bundle-budget.json` lists `forbiddenInStartup` markers checked on every
-   `bun run --cwd apps/ui bundle:check` run (CodeMirror, xterm, Shiki, `parse5`, `react-markdown`,
+   Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
+   `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`
+   in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, `parse5`, `react-markdown`,
    `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator`,
-   non-startup locale JSONs and `lib/client/mock.ts`).
+   non-startup locale JSONs and `lib/client/mock.ts`). The startup budget sits at **520 KB gzip**
+   (~75 KB of headroom above ~447 KB for small shell features, while failing CI immediately if a
+   large lazy screen such as `ThreadPane` or `SettingsPage` is imported statically).
 5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
-   Declare any other namespace on the `lazyPane(..., [...namespaces])` call that uses it so the
-   JSON chunk downloads in parallel with the component chunk.
+   `bundle:check` fails if any `src/` module in the static startup graph calls imperative
+   `i18n.t("<non-startup ns>:…")` or `useTranslation("<non-startup ns>")`. Put boot/shell/error
+   copy in a startup namespace (or use `translateNamespace` in async paths), and declare lazy screen
+   namespaces on `lazyPane(..., [...namespaces])` so they download in parallel with the screen chunk.
 6. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
    after `startConnection()` belong in `apps/ui/src/bootWatchers.ts`, not statically in `App.tsx`.
+   Keep handshake-sensitive listeners (such as local-daemon identity seeding) eager or seeded from
+   `currentConnectionReady()`.
 
 ## Measured on this change
 
@@ -146,7 +154,7 @@ phone's WebView is slower in absolute terms; the ratios hold.
 | Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
 | Startup bundle (gzip, ADR-114) | 1,100.6 KB | 843.7 KB |
-| Startup bundle (gzip, startup bundle diet) | 896.4 KB | 445.5 KB |
+| Startup bundle (gzip, startup bundle diet) | 896.4 KB | 447.4 KB |
 
 Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
 each; the status repository has an `origin`):

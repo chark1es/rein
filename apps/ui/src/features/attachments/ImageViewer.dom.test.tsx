@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import type { Attachment, AttachmentId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -21,6 +22,8 @@ vi.mock("./use-blob", () => ({
 }));
 
 import { MessageAttachments } from "./MessageAttachments";
+
+await ensureNamespaces(["composer"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

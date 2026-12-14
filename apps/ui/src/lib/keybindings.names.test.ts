@@ -2,8 +2,11 @@
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { i18n, LOCALES, setLocalePreference } from "./i18n";
-import { COMMANDS, commandName } from "./keybindings";
+import { ensureNamespaces, i18n, LOCALES, setLocalePreference } from "./i18n";
+import { commandName } from "./keybindingLabels";
+import { COMMANDS } from "./keybindings";
+
+await ensureNamespaces(["commands"]);
 
 /**
  * Every command's name resolves to real text in every language. The catalogue

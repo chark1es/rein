@@ -12,6 +12,7 @@ import {
   LinkPullRequestDialog,
   McpApprovalCard,
   NewThreadDialog,
+  preloadDialogs,
   ShortcutsDialog,
   ThreadArrangementSheet,
   UnpinConfirmDialog,
@@ -167,13 +168,17 @@ function ShellLayout() {
   useEffect(() => {
     ensureProjectSync();
   }, []);
-  // Warm the conversation and draft chunks once first paint is idle, so
-  // opening a thread or starting a draft feels instant without slowing boot.
+  // Warm the conversation, draft and common modal chunks once first paint is
+  // idle, so opening a thread, draft or palette feels instant without slowing boot.
   useEffect(() => {
     if (import.meta.env.MODE === "test") return;
     const warm = () => {
-      preloadPanes.thread();
-      if (!isPhone) preloadPanes.newThread();
+      void preloadPanes.thread().catch(() => undefined);
+      if (!isPhone) void preloadPanes.newThread().catch(() => undefined);
+      preloadDialogs.commandPalette();
+      preloadDialogs.newThread();
+      preloadDialogs.addProject();
+      preloadDialogs.phonePanel();
     };
     const idle = window.requestIdleCallback;
     if (typeof idle === "function") {

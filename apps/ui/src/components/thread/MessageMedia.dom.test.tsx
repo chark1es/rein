@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { AttachmentId, BlobInfo } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, navigate, takePendingIdePath } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 
@@ -41,6 +42,8 @@ vi.mock("@/features/attachments/use-blob", () => ({
 
 import { Markdown } from "./Markdown";
 import { MessageThreadContext } from "./MessageMedia";
+
+await ensureNamespaces(["ide"]);
 
 beforeAll(installPopupStubs);
 

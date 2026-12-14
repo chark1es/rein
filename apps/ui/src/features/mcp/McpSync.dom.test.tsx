@@ -29,9 +29,11 @@ vi.mock("@/lib/store/appStore", () => ({
   setLibrarySelected: vi.fn(),
 }));
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { McpPage } from "./McpPage";
 import { applyMcpEvent, loadMcpServers, resetMcpStore, setMcpRequesterForTests } from "./store";
+
+await ensureNamespaces(["dialogs", "library", "settings"]);
 
 const waiting: McpServerView = {
   id: "srv_9",

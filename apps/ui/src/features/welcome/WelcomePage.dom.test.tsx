@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { HarnessSetupInfo } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import "@/lib/i18n";
 import { getRemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { installPopupStubs } from "@/test/popups";
@@ -17,6 +17,8 @@ vi.mock("@/lib/store/appStore", async (original) => ({
 }));
 
 import { WelcomePage } from "./WelcomePage";
+
+await ensureNamespaces(["dialogs", "settings", "welcome"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

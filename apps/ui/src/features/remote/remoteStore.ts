@@ -2085,7 +2085,7 @@ export async function deleteAccount(): Promise<AccountDeletion> {
   // confirms as a real deletion does and leaves the demo, which drops every
   // trace of it, so a reviewer can see the whole path.
   if (isDemoMode()) {
-    pushToast({ variant: "success", title: i18n.t("settings:account.delete.done") });
+    pushToast({ variant: "success", title: i18n.t("shell:remoteToasts.accountDeleted") });
     exitDemoMode();
     return { ok: true };
   }
@@ -2101,7 +2101,7 @@ export async function deleteAccount(): Promise<AccountDeletion> {
   forgetDeviceAlertsOfDeletedAccount();
   endLocalSession();
   await clearCredentials();
-  pushToast({ variant: "success", title: i18n.t("settings:account.delete.done") });
+  pushToast({ variant: "success", title: i18n.t("shell:remoteToasts.accountDeleted") });
   return { ok: true };
 }
 
@@ -2691,7 +2691,7 @@ export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
 function sayOtherRelayApp(url: string): void {
   pushToast({
     variant: "info",
-    title: i18n.t("pairing:errors.otherRelayApp", { url }),
+    title: i18n.t("shell:pairingErrors.otherRelayApp", { url }),
     ttlMs: OTHER_RELAY_NOTICE_MS,
   });
 }
@@ -2803,7 +2803,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     patch({ error: describe(error) });
     pushToast({
       variant: "error",
-      title: i18n.t("pairing:errors.claimFailed"),
+      title: i18n.t("shell:pairingErrors.claimFailed"),
       description: remoteErrorText(describe(error)),
     });
     return false;
@@ -2894,7 +2894,7 @@ export async function createPairing(
     patch({ busy: null, error: describe(error) });
     pushToast({
       variant: "error",
-      title: i18n.t("settings:devices.toasts.pairingFailed"),
+      title: i18n.t("shell:remoteToasts.pairingFailed"),
       description: remoteErrorText(describe(error)),
     });
   }
@@ -3031,7 +3031,7 @@ export async function confirmPairingSas(): Promise<boolean> {
     });
     pushToast({
       variant: "success",
-      title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
+      title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),
     });
     navigate({ kind: "inbox" });
     return true;
@@ -3070,7 +3070,7 @@ export async function confirmPairingSas(): Promise<boolean> {
   if (!stillCurrent()) return false;
   pushToast({
     variant: "success",
-    title: i18n.t("pairing:toasts.paired", { name: pending.machineName }),
+    title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),
   });
   navigate({ kind: "inbox" });
   return true;
@@ -3217,7 +3217,7 @@ export async function renameMachineOnRelay(
   } else {
     const client = await loadConnectClient();
     if (!client) {
-      throw new RemoteFailure({ kind: "sent", text: i18n.t("settings:hosts.rename.signedOut") });
+      throw new RemoteFailure({ kind: "sent", text: i18n.t("shell:remoteErrors.renameSignedOut") });
     }
     renamed = (await client.renameMachine(machineId, name)).name;
   }
@@ -3253,7 +3253,7 @@ export async function renameDevice(id: string, name: string): Promise<boolean> {
     patch({ devices: before, error: remote });
     pushToast({
       variant: "error",
-      title: i18n.t("settings:devices.toasts.renameFailed"),
+      title: i18n.t("shell:remoteToasts.renameFailed"),
       description: remoteErrorText(remote),
     });
     return false;
@@ -3293,7 +3293,7 @@ export async function revokeDevice(id: string): Promise<boolean> {
     // This app goes too when the computer it runs on is removed.
     const self = getRemoteState().device?.id;
     const revokedSelf = self !== undefined && removed.has(self);
-    pushToast({ variant: "success", title: i18n.t("settings:devices.toasts.revoked") });
+    pushToast({ variant: "success", title: i18n.t("shell:remoteToasts.revoked") });
     if (revokedSelf) {
       // These credentials are the device that was just revoked. Keeping them
       // would only produce endless 401s, so drop them and return to a local
@@ -3307,7 +3307,7 @@ export async function revokeDevice(id: string): Promise<boolean> {
     patch({ devices: before, error: remote });
     pushToast({
       variant: "error",
-      title: i18n.t("settings:devices.toasts.revokeFailed"),
+      title: i18n.t("shell:remoteToasts.revokeFailed"),
       description: remoteErrorText(remote),
     });
     return false;
@@ -3322,13 +3322,13 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
   try {
     await client.approveWaitingDevice(id);
     patch({ waiting: getRemoteState().waiting.filter((entry) => entry.device_id !== id) });
-    pushToast({ variant: "success", title: i18n.t("settings:devices.toasts.approved") });
+    pushToast({ variant: "success", title: i18n.t("shell:remoteToasts.approved") });
     void refresh();
     return true;
   } catch (error) {
     pushToast({
       variant: "error",
-      title: i18n.t("settings:devices.toasts.approveFailed"),
+      title: i18n.t("shell:remoteToasts.approveFailed"),
       description: remoteErrorText(deviceActionError(error)),
     });
     void refresh();
@@ -3466,7 +3466,7 @@ async function writeLibrarySync(session: LibrarySyncSession, on: boolean): Promi
     if (!librarySyncLive(session)) return false;
     if (typeof stored?.library_sync !== "boolean") {
       // Not a relay with the switch: nothing was stored.
-      throw new Error(i18n.t("settings:account.librarySync.notConfirmed"));
+      throw new Error(i18n.t("shell:remoteErrors.librarySyncNotConfirmed"));
     }
     librarySyncRevisionIsNew(session, stored.revision);
     session.confirmed = stored.library_sync;
@@ -3481,7 +3481,7 @@ async function writeLibrarySync(session: LibrarySyncSession, on: boolean): Promi
   }
   pushToast({
     variant: "error",
-    title: i18n.t("settings:devices.toasts.settingFailed"),
+    title: i18n.t("shell:remoteToasts.settingFailed"),
     description: remoteErrorText(deviceActionError(failure)),
   });
   return false;
@@ -3504,7 +3504,7 @@ export async function setRequireDeviceApproval(on: boolean): Promise<boolean> {
     patch({ requireDeviceApproval: before });
     pushToast({
       variant: "error",
-      title: i18n.t("settings:devices.toasts.settingFailed"),
+      title: i18n.t("shell:remoteToasts.settingFailed"),
       description: remoteErrorText(deviceActionError(error)),
     });
     return false;

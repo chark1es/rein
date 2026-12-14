@@ -1,19 +1,39 @@
 import { type ComponentProps, Suspense, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 
-import { type LazyPane, lazyPane, PaneLoadBoundary } from "@/components/shell/lazyPanes";
-import { useGuest } from "@/features/guest/guestStore";
+import {
+  DialogArriving,
+  type LazyPane,
+  lazyPane,
+  PaneLoadBoundary,
+} from "@/components/shell/lazyPanes";
+import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
+import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
-import { useArrangeOpen } from "@/features/threads/arrange";
-import { useCustomSnooze } from "@/features/threads/customSnooze";
-import { startAppUpdates, useAppUpdate } from "@/features/updates/appUpdateStore";
-import { useApp } from "@/lib/store/appStore";
+import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
+import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSnooze";
+import {
+  setRestartConfirming,
+  startAppUpdates,
+  useAppUpdate,
+} from "@/features/updates/appUpdateStore";
+import {
+  closeNewThreadChooser,
+  closePalette,
+  closeShortcuts,
+  setUi,
+  useApp,
+} from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
 
 /*
  * Dialogs, sheets and overlays that are never open on first paint. Each
- * wrapper subscribes only to the state that opens it, returning `null` while
- * closed so its module (and its `@ui-sdk` primitives) stay out of the startup
- * bundle.
+ * wrapper subscribes only to the state that opens it, stays unmounted until
+ * opened for the first time, then remains mounted across close so exit
+ * transitions (`data-ending-style`) and dialog state lifetimes match the
+ * eager mounts. While a chunk is arriving or if it fails, a lightweight
+ * accessible frame owns focus, handles Escape/Close, and offers Retry without
+ * caching a rejected import.
  */
 
 const commandPalette = lazyPane(
@@ -112,17 +132,123 @@ const renameComputerDialog = lazyPane(
 );
 
 export const preloadDialogs = {
-  commandPalette: commandPalette.preload,
-  newThread: newThreadDialog.preload,
-  addProject: addProjectDialog.preload,
-  phonePanel: phonePanelSheet.preload,
+  commandPalette: () => {
+    void commandPalette.preload().catch(() => undefined);
+  },
+  newThread: () => {
+    void newThreadDialog.preload().catch(() => undefined);
+  },
+  addProject: () => {
+    void addProjectDialog.preload().catch(() => undefined);
+  },
+  phonePanel: () => {
+    void phonePanelSheet.preload().catch(() => undefined);
+  },
 };
 
-function LazyOverlay<P extends object>({ pane, props }: { pane: LazyPane<P>; props: P }) {
+/**
+ * Mounts a lazy modal dialog on first open, keeps it mounted across close so
+ * its exit transition and state lifetime run normally, and shows a focus-owning
+ * dismissible frame while loading or on load failure. Closing a failed load
+ * resets the lazy wrapper and unlatches so reopening tries a fresh import.
+ */
+export function LazyModalOverlay<P extends object>({
+  pane,
+  props,
+  open,
+  title,
+  onClose,
+}: {
+  pane: LazyPane<P>;
+  props: P;
+  open: boolean;
+  title?: string | undefined;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation("common");
+  const [mounted, setMounted] = useState(open);
+  const [resetKey, setResetKey] = useState(0);
+
+  useEffect(() => {
+    if (open) setMounted(true);
+  }, [open]);
+
+  if (!mounted) return null;
+
+  const heading = title ?? t("loading");
+  const dismissError = () => {
+    pane.reset();
+    setMounted(false);
+    setResetKey((key) => key + 1);
+    onClose();
+  };
+
   return (
-    <PaneLoadBoundary retry={pane.retry} failed={() => null}>
+    <PaneLoadBoundary
+      retry={pane.retry}
+      resetKey={resetKey}
+      failed={(retry, retrying) =>
+        open ? (
+          <PendingModalFrame title={heading} onClose={dismissError}>
+            <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+          </PendingModalFrame>
+        ) : null
+      }
+    >
       {(attempt) => (
-        <Suspense key={attempt} fallback={null}>
+        <Suspense
+          key={attempt}
+          fallback={
+            open ? (
+              <PendingModalFrame title={heading} onClose={onClose}>
+                <DialogArriving />
+              </PendingModalFrame>
+            ) : null
+          }
+        >
+          <pane.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/** Lazy modal wrapper for overlays that only mount while open (e.g. phone sheets). */
+export function LazyTransientOverlay<P extends object>({
+  pane,
+  props,
+  title,
+  onClose,
+}: {
+  pane: LazyPane<P>;
+  props: P;
+  title?: string | undefined;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation("common");
+  const heading = title ?? t("loading");
+  const dismissError = () => {
+    pane.reset();
+    onClose();
+  };
+  return (
+    <PaneLoadBoundary
+      retry={pane.retry}
+      failed={(retry, retrying) => (
+        <PendingModalFrame title={heading} onClose={dismissError}>
+          <ModalLoadFailed retry={retry} retrying={retrying} onClose={dismissError} />
+        </PendingModalFrame>
+      )}
+    >
+      {(attempt) => (
+        <Suspense
+          key={attempt}
+          fallback={
+            <PendingModalFrame title={heading} onClose={onClose}>
+              <DialogArriving />
+            </PendingModalFrame>
+          }
+        >
           <pane.current {...props} />
         </Suspense>
       )}
@@ -132,49 +258,77 @@ function LazyOverlay<P extends object>({ pane, props }: { pane: LazyPane<P>; pro
 
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
-  if (!open) return null;
-  return <LazyOverlay pane={commandPalette} props={{}} />;
+  return <LazyModalOverlay pane={commandPalette} props={{}} open={open} onClose={closePalette} />;
 }
 
 export function NewThreadDialog() {
+  const { t } = useTranslation("sidebar");
   const open = useApp((state) => state.ui.newThreadChooserOpen);
-  if (!open) return null;
-  return <LazyOverlay pane={newThreadDialog} props={{}} />;
+  return (
+    <LazyModalOverlay
+      pane={newThreadDialog}
+      props={{}}
+      open={open}
+      title={t("newThread")}
+      onClose={closeNewThreadChooser}
+    />
+  );
 }
 
 export function ShortcutsDialog() {
   const open = useApp((state) => state.ui.shortcutsOpen);
-  if (!open) return null;
-  return <LazyOverlay pane={shortcutsDialog} props={{}} />;
+  return (
+    <LazyModalOverlay pane={shortcutsDialog} props={{}} open={open} onClose={closeShortcuts} />
+  );
 }
 
 export function CustomSnoozeDialog() {
-  const threadIds = useCustomSnooze();
-  if (!threadIds) return null;
-  return <LazyOverlay pane={customSnoozeDialog} props={{}} />;
+  const open = useCustomSnooze() !== null;
+  return (
+    <LazyModalOverlay
+      pane={customSnoozeDialog}
+      props={{}}
+      open={open}
+      onClose={closeCustomSnooze}
+    />
+  );
 }
 
 export function ThreadArrangementSheet() {
   const open = useArrangeOpen();
-  if (!open) return null;
-  return <LazyOverlay pane={threadArrangementSheet} props={{}} />;
+  return (
+    <LazyModalOverlay pane={threadArrangementSheet} props={{}} open={open} onClose={closeArrange} />
+  );
 }
 
 export function UnpinConfirmDialog() {
   const open = useApp((state) => state.ui.unpinConfirm !== null);
-  if (!open) return null;
-  return <LazyOverlay pane={unpinConfirmDialog} props={{}} />;
+  return (
+    <LazyModalOverlay
+      pane={unpinConfirmDialog}
+      props={{}}
+      open={open}
+      onClose={() => setUi({ unpinConfirm: null })}
+    />
+  );
 }
 
 export function LinkPullRequestDialog(props: ComponentProps<typeof linkPullRequestDialog.current>) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={linkPullRequestDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={linkPullRequestDialog}
+      props={props}
+      open={props.open}
+      onClose={props.onClose}
+    />
+  );
 }
 
 export function GuestShareDialog() {
   const open = useGuest().dialogThreadId !== null;
-  if (!open) return null;
-  return <LazyOverlay pane={guestShareDialog} props={{}} />;
+  return (
+    <LazyModalOverlay pane={guestShareDialog} props={{}} open={open} onClose={closeGuestShare} />
+  );
 }
 
 /**
@@ -184,12 +338,14 @@ export function GuestShareDialog() {
  */
 export function AddProjectDialog() {
   const open = useApp((state) => state.ui.addProjectOpen);
-  const [mounted, setMounted] = useState(open);
-  useEffect(() => {
-    if (open) setMounted(true);
-  }, [open]);
-  if (!mounted) return null;
-  return <LazyOverlay pane={addProjectDialog} props={{}} />;
+  return (
+    <LazyModalOverlay
+      pane={addProjectDialog}
+      props={{}}
+      open={open}
+      onClose={() => setUi({ addProjectOpen: false })}
+    />
+  );
 }
 
 /**
@@ -202,8 +358,15 @@ export function AppUpdateRestartDialog() {
   }, []);
   const confirming = useAppUpdate((view) => view.confirming);
   const version = useAppUpdate((view) => view.update?.downloadedVersion ?? null);
-  if (!confirming || !version) return null;
-  return <LazyOverlay pane={appUpdateRestartDialog} props={{}} />;
+  const open = confirming && version !== null;
+  return (
+    <LazyModalOverlay
+      pane={appUpdateRestartDialog}
+      props={{}}
+      open={open}
+      onClose={() => setRestartConfirming(false)}
+    />
+  );
 }
 
 /** Listens for the palette's harness-switch event and loads the sheet on demand. */
@@ -221,57 +384,113 @@ export function HarnessSwitchCommand() {
 
   if (!open || !thread) return null;
   return (
-    <LazyOverlay
+    <LazyTransientOverlay
       pane={harnessSwitchSheet}
       props={{ summary: thread, onClose: () => setOpen(false) }}
+      onClose={() => setOpen(false)}
     />
   );
 }
 
 export function McpApprovalCard() {
+  const { t } = useTranslation("common");
   const approvals = useMcp((state) => state.approvals);
   if (pendingMcpApprovals(approvals).length === 0) return null;
-  return <LazyOverlay pane={mcpApprovalCard} props={{}} />;
+  return (
+    <PaneLoadBoundary
+      retry={mcpApprovalCard.retry}
+      failed={(retry, retrying) => (
+        <section className="q-ask" role="alert">
+          <span className="text-xs text-muted-foreground">{t("paneLoadFailed.title")}</span>
+          <button type="button" className="q-btn primary sm" onClick={retry} disabled={retrying}>
+            {t("retry")}
+          </button>
+        </section>
+      )}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={null}>
+          <mcpApprovalCard.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
 }
 
 export function PhonePanelSheet(props: ComponentProps<typeof phonePanelSheet.current>) {
-  return <LazyOverlay pane={phonePanelSheet} props={props} />;
+  return <LazyTransientOverlay pane={phonePanelSheet} props={props} onClose={props.onClose} />;
 }
 
 export function PhoneApprovalSheet(props: ComponentProps<typeof phoneApprovalSheet.current>) {
-  return <LazyOverlay pane={phoneApprovalSheet} props={props} />;
+  return <LazyTransientOverlay pane={phoneApprovalSheet} props={props} onClose={props.onClose} />;
 }
 
 export function RewindDialog(props: ComponentProps<typeof rewindDialog.current>) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={rewindDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={rewindDialog}
+      props={props}
+      open={props.open}
+      onClose={() => props.onOpenChange(false)}
+    />
+  );
 }
 
 export function RenameThreadDialog(props: ComponentProps<typeof renameThreadDialog.current>) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={renameThreadDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={renameThreadDialog}
+      props={props}
+      open={props.open}
+      onClose={() => props.onOpenChange(false)}
+    />
+  );
 }
 
 export function GitActionsDialog(props: ComponentProps<typeof gitActionsDialog.current>) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={gitActionsDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={gitActionsDialog}
+      props={props}
+      open={props.open}
+      onClose={() => props.onOpenChange(false)}
+    />
+  );
 }
 
 export function CreatePullRequestDialog(
   props: ComponentProps<typeof createPullRequestDialog.current>,
 ) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={createPullRequestDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={createPullRequestDialog}
+      props={props}
+      open={props.open}
+      onClose={() => props.onOpenChange(false)}
+    />
+  );
 }
 
 export function GitDefaultBranchConfirmDialog(
   props: ComponentProps<typeof gitDefaultBranchConfirmDialog.current>,
 ) {
-  if (!props.open) return null;
-  return <LazyOverlay pane={gitDefaultBranchConfirmDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={gitDefaultBranchConfirmDialog}
+      props={props}
+      open={props.open}
+      onClose={props.onCancel}
+    />
+  );
 }
 
 export function RenameComputerDialog(props: ComponentProps<typeof renameComputerDialog.current>) {
-  if (!props.target) return null;
-  return <LazyOverlay pane={renameComputerDialog} props={props} />;
+  return (
+    <LazyModalOverlay
+      pane={renameComputerDialog}
+      props={props}
+      open={props.target !== null}
+      onClose={props.onClose}
+    />
+  );
 }

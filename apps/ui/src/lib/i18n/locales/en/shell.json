@@ -53,7 +53,9 @@
     "autoSettle": "Changing auto-settle failed on {{host}}.",
     "reorder": "Restoring the thread’s place failed on {{host}}.",
     "continue": "Continuing the thread failed on {{host}}.",
-    "continueAfterRestart": "Changing Continue after restarts failed on {{host}}."
+    "continueAfterRestart": "Changing Continue after restarts failed on {{host}}.",
+    "snoozeSettingsFailed": "The snooze options did not change",
+    "autoSettleSettingsFailed": "The auto-settle rules did not change"
   },
   "approval": {
     "approveFailed": "Couldn't send Go to {{host}}.",
@@ -70,7 +72,9 @@
     "handoff": "A fresh session will continue from the kept conversation.",
     "leftAlone": "Ignored files left as they are: {{files}}.",
     "failed": "Couldn't rewind {{title}}.",
-    "failedUntitled": "Couldn't rewind the thread."
+    "failedUntitled": "Couldn't rewind the thread.",
+    "ignoredMore_one": "{{count, number}} more",
+    "ignoredMore_other": "{{count, number}} more"
   },
   "fork": {
     "failed": "Couldn't fork that turn."
@@ -96,7 +100,9 @@
     "checkServer": "Check the server status and arguments.",
     "approvalsFailed": "Couldn't read shared tool approvals.",
     "answerFailed": "Couldn't answer that approval.",
-    "callBlocked": "The call stays blocked."
+    "callBlocked": "The call stays blocked.",
+    "syncResolveFailed": "Couldn't settle the conflict",
+    "syncConfirmFailed": "Couldn't confirm the computer"
   },
   "skills": {
     "addFailed": "Couldn't add that skill.",
@@ -516,5 +522,127 @@
       "unsupportedVersion1": "Update rein on {{name}} and on this device so both run the same version."
     },
     "yourComputer": "your computer"
+  },
+  "deviceAutoName": {
+    "browser": "Browser",
+    "browserOn": "{{browser}} on {{system}}",
+    "androidPhone": "Android phone",
+    "windowsPc": "Windows PC",
+    "computer": "Computer"
+  },
+  "deviceApproval": {
+    "region": "New devices on your account",
+    "unnamed": "A new device",
+    "waitingTitle": "Waiting for approval",
+    "waitingBody": "Your account {{account}} asks for new devices to be approved. Open rein on a device that's already signed in and approve this one. Check that it shows this code:",
+    "expires": "Expires in {{time}}",
+    "cancel": "Cancel and sign out",
+    "waitingRow": "{{name}} wants to join your account, code {{code}} ({{time}} left).",
+    "signedInRow": "{{name}} signed in to your account.",
+    "approve": "Approve",
+    "remove": "Remove",
+    "itsMe": "It's me"
+  },
+  "localMachine": {
+    "disconnect": "Disconnect",
+    "disconnectFrom": "Disconnect from {{name}}",
+    "useLocal": "Use local",
+    "useThis": "Use this machine",
+    "useLocalLabel": "Use local — disconnect from {{name}}",
+    "useThisLabel": "Use this machine — disconnect from {{name}}",
+    "mobileTitle": "Disconnect from {{name}}. This app stays offline until you pick another machine.",
+    "desktopTitle": "Disconnect from {{name}} and use the daemon on this machine"
+  },
+  "remoteErrors": {
+    "connect": {
+      "callbackState": "The sign-in callback is missing its state.",
+      "denied": "Sign-in was denied.",
+      "deviceRemoved": "This device was removed from your account. Sign in again to use it.",
+      "expired": "That code expired.",
+      "noSignInWindow": "This app cannot open a sign-in window.",
+      "revokedDuringSignIn": "This device was removed from your account while you were signing in. It has a new key now, so sign in again.",
+      "status": "rein-connect answered {{status}}.",
+      "sessionEnded": "Your rein-connect session ended. Sign in again to reach your computers.",
+      "signInNotSaved": "rein couldn't save your sign-in on this device. You may be signed out when you restart rein."
+    },
+    "removeDeviceRefused": "This rein-connect is too old to manage devices from here. Use the rein app on your computer, or update rein-connect.",
+    "deleteSignedOut": "This device is not signed in. Sign in again to delete your account.",
+    "cantReach": "Can’t reach {{target}}.",
+    "renameSignedOut": "Sign in to rein-connect to rename a computer that isn't connected.",
+    "librarySyncNotConfirmed": "rein-connect didn't confirm the change, so nothing was changed."
+  },
+  "remoteToasts": {
+    "pairingFailed": "Could not create a pairing.",
+    "renameFailed": "Could not rename the device.",
+    "revoked": "Device revoked. Its next request fails.",
+    "revokeFailed": "Could not revoke the device.",
+    "approved": "Device approved.",
+    "approveFailed": "Could not approve the device.",
+    "settingFailed": "Could not change the setting.",
+    "accountDeleted": "Your rein account was deleted.",
+    "paired": "Paired with {{name}}."
+  },
+  "pairingErrors": {
+    "notPairingLink": "That QR code is not a rein pairing link.",
+    "expired": "That pairing code has expired. Generate a new one on the host.",
+    "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
+    "signInToScanWeb": "Sign in to rein-connect first, then open the pairing link again.",
+    "signInToType": "Sign in to rein-connect first, then enter the code again.",
+    "otherConnect": "This code belongs to {{url}}. Sign out and sign in there first.",
+    "otherRelayApp": "That link is for another rein-connect relay. This web app signs in only to the relay that serves it, so open {{url}} instead.",
+    "claimFailed": "Could not complete that pairing.",
+    "notApproved": "{{name}} has not approved this device yet. Open Settings → Devices on {{name}}, confirm the same code, then try again.",
+    "codesDiffer": "The codes did not match, so this device was revoked. Pair again from a network you trust.",
+    "missingDaemonOrToken": "This pairing link has no daemon address or token. Copy the whole link from the host again."
+  },
+  "pairingLinkErrors": {
+    "linkFailed": "Couldn't use that link",
+    "notPairingLink": "That isn't a rein pairing link or code.",
+    "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
+    "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link.",
+    "directLinkInsecure": "The web app can't open this link: it reaches the computer directly without encryption (ws://), and the web app only opens encrypted connections. Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
+    "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
+    "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead.",
+    "enterUrl": "Enter a daemon URL.",
+    "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
+  },
+  "appearanceReset": {
+    "title": "Appearance reset",
+    "body": "Quiet is back and custom CSS is off. Your own theme and CSS are kept."
+  },
+  "machineColors": {
+    "offline": "This computer is not connected."
+  },
+  "composerToasts": {
+    "unrecorded": {
+      "title": "Delivered, but this thread couldn’t record it.",
+      "description": "{{host}} has your message; its transcript row is missing.",
+      "descriptionAnyHost": "The host has your message; its transcript row is missing."
+    },
+    "unclear": {
+      "title": "Delivered, or maybe not.",
+      "draft": "{{message}} Your draft stays in the composer until its queue row appears, then clears.",
+      "queue": "{{message}} Check the turn before trying again."
+    },
+    "sendFailed": {
+      "title": "Couldn’t send the reply to {{host}}.",
+      "titleAnyHost": "Couldn’t send the reply to the host.",
+      "description": "{{message}} Your draft is still in the composer.",
+      "kept": "{{message}} It stays in the thread, marked Not sent, so you can retry it."
+    },
+    "notSent": {
+      "title": "A reply wasn’t sent.",
+      "description": "{{host}} stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it.",
+      "descriptionAnyHost": "The host stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it."
+    },
+    "outboxFull": "Too many replies are already waiting to be sent in this thread. Your draft is still in the composer.",
+    "outboxFullRetry": "Too many replies are already waiting to be sent in this thread. This one stays here; retry it once they are sent.",
+    "queueFailed": {
+      "edit": "Couldn’t edit the queued message.",
+      "remove": "Couldn’t remove the queued message.",
+      "move": "Couldn’t move the queued message.",
+      "send": "Couldn’t send the queued message.",
+      "steer": "Couldn’t steer the queued message."
+    }
   }
 }
