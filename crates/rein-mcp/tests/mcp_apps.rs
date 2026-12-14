@@ -19,10 +19,29 @@ use rein_protocol::{HarnessKind, HostId, McpAppRef, ThreadId};
 use serde_json::{Value, json};
 
 async fn hub() -> Arc<McpHub> {
+    hub_with_registry().await.0
+}
+
+fn fixture_input(cwd: Option<String>) -> McpServerInput {
+    McpServerInput {
+        name: "fixture".into(),
+        transport: McpTransportInput::Stdio {
+            command: env!("CARGO_BIN_EXE_mcp-fixture").into(),
+            args: vec!["--apps".into()],
+            cwd,
+            env: Vec::new(),
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    }
+}
+
+async fn hub_with_registry() -> (Arc<McpHub>, Arc<MemoryRegistry>) {
+    let registry = Arc::new(MemoryRegistry::new());
     let hub = Arc::new(
         McpHub::open(
             HostId::new("host_a"),
-            Arc::new(MemoryRegistry::new()),
+            Arc::clone(&registry) as Arc<dyn rein_mcp::registry::RegistryStore>,
             Arc::new(MemorySecretStore::new()),
             UpstreamLimits::default(),
         )
@@ -31,20 +50,12 @@ async fn hub() -> Arc<McpHub> {
     );
     hub.register_provider(Arc::new(EchoProvider::new("test")));
     hub.start();
-    hub.upsert(McpServerInput {
-        name: "fixture".into(),
-        transport: McpTransportInput::Stdio {
-            command: env!("CARGO_BIN_EXE_mcp-fixture").into(),
-            args: vec!["--apps".into()],
-            cwd: None,
-            env: Vec::new(),
-        },
-        tags: Vec::new(),
-        enabled: McpEnabledMatrix::default(),
-    })
-    .await
-    .unwrap();
-    hub
+    hub.upsert(fixture_input(None)).await.unwrap();
+    (hub, registry)
+}
+
+fn is_gone(result: Result<impl std::fmt::Debug, HubError>) -> bool {
+    matches!(result, Err(HubError::AppGone(_)))
 }
 
 /// The app a `fixture` tool call rendered, as the daemon journals it.
@@ -325,22 +336,14 @@ async fn an_app_is_bound_to_the_server_that_showed_it() {
         "the removed server's switch went with it"
     );
     assert!(
-        hub.read_app_document(&scope, &chart, 0, None)
-            .await
-            .is_err(),
+        is_gone(hub.read_app_document(&scope, &chart, 0, None).await),
         "the old app does not reach the new server"
     );
-    assert!(
+    assert!(is_gone(
         hub.call_app_tool(&scope, &chart, "refresh", json!({}))
             .await
-            .is_err()
-    );
-    assert!(
-        !hub.app_tool_info(&scope, &chart, "refresh")
-            .await
-            .unwrap()
-            .callable
-    );
+    ));
+    assert!(is_gone(hub.app_tool_info(&scope, &chart, "refresh").await));
     let fresh = app(&hub, "chart", "ui://fixture/chart.html").await;
     assert_ne!(fresh.server_id, chart.server_id);
     assert!(hub.read_app_document(&scope, &fresh, 0, None).await.is_ok());
@@ -426,17 +429,198 @@ async fn an_app_calls_only_its_own_servers_app_visible_tools() {
             .await
             .is_err()
     );
-    // Only the server's ui:// resources, never its other ones.
+    // Only the app's own ui:// resource, never its server's other ones,
+    // and not another ui:// resource of the same server either.
     assert!(
         hub.read_app_resource(&scope, &chart_app, "fixture://greeting")
             .await
             .is_err()
     );
-    let contents = hub
-        .read_app_resource(&scope, &chart_app, "ui://fixture/data.json")
+    assert!(
+        hub.read_app_resource(&scope, &chart_app, "ui://fixture/data.json")
+            .await
+            .is_err(),
+        "another ui:// resource of the same server is refused"
+    );
+    assert!(
+        hub.read_app_resource(&scope, &chart_app, "ui://fixture/chart.html#x")
+            .await
+            .is_err()
+    );
+    // Its own resource reaches the server (the fixture's is larger than one
+    // reply, which is the refusal it gets once read).
+    match hub
+        .read_app_resource(&scope, &chart_app, "ui://fixture/chart.html")
+        .await
+    {
+        Err(HubError::Invalid(message)) => assert!(message.contains("too large"), "{message}"),
+        other => panic!("expected the size refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn another_endpoint_is_another_server_for_the_apps_it_showed() {
+    // ADR-149: an edit (or an import that replaces the server) keeps the
+    // registry id; the endpoint's generation still changes, so an app shown
+    // by the old upstream never reaches the new one, while an edit that
+    // leaves the endpoint alone keeps it.
+    let hub = hub().await;
+    let scope = thread_scope("thr_edit");
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert!(
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
+            .await
+            .is_ok()
+    );
+    hub.share("fixture", HostId::new("host_b"), Default::default())
         .await
         .unwrap();
-    assert_eq!(contents[0]["text"], "{\"n\":1}");
+    let generation = |grants: Vec<(String, rein_protocol::McpSharePolicy, String)>| {
+        grants.into_iter().next().unwrap().2
+    };
+    let shared = generation(hub.grants_for(&HostId::new("host_b")).await.unwrap());
+    assert!(chart.server_id.as_deref().unwrap().ends_with(&shared));
+
+    // Tags only: the same upstream.
+    let mut tagged = fixture_input(None);
+    tagged.tags = vec!["charts".into()];
+    hub.upsert(tagged).await.unwrap();
+    assert_eq!(hub.server_identity("fixture").await, chart.server_id);
+
+    // Another endpoint: the old app's replay and tool calls are refused.
+    let mut grants = hub.subscribe_grants();
+    grants.borrow_and_update();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    hub.upsert(fixture_input(Some(cwd))).await.unwrap();
+    assert!(
+        grants.has_changed().unwrap(),
+        "peers hear the new generation"
+    );
+    let moved = generation(hub.grants_for(&HostId::new("host_b")).await.unwrap());
+    assert_ne!(moved, shared);
+    assert!(is_gone(
+        hub.read_app_document(&scope, &chart, 0, None).await
+    ));
+    assert!(is_gone(
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
+            .await
+    ));
+    assert!(is_gone(hub.app_tool_info(&scope, &chart, "refresh").await));
+    assert!(is_gone(
+        hub.read_app_resource(&scope, &chart, "ui://fixture/chart.html")
+            .await
+    ));
+    let fresh = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert_ne!(fresh.server_id, chart.server_id);
+    assert!(hub.read_app_document(&scope, &fresh, 0, None).await.is_ok());
+}
+
+/// A tunnel to an owner that never answers: an app request that gets past
+/// the identity check fails reaching it, not with `AppGone`.
+struct NoTunnel;
+
+#[async_trait::async_trait]
+impl rein_mcp::sharing::McpTunnel for NoTunnel {
+    async fn open(
+        &self,
+        _server: &str,
+    ) -> Result<Arc<dyn rein_mcp::sharing::TunnelSession>, rein_mcp::upstream::UpstreamError> {
+        Err(rein_mcp::upstream::UpstreamError::Unavailable(
+            "offline".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_owner_sharing_another_server_under_the_name_stops_the_old_apps() {
+    let hub = hub().await;
+    let scope = thread_scope("thr_reshare");
+    let owner = HostId::new("host_owner");
+    hub.register_shared("maps", owner.clone(), Some("g1".into()), Arc::new(NoTunnel))
+        .await;
+    let identity = hub.server_identity("maps").await;
+    assert_eq!(identity.as_deref(), Some("remote:host_owner/maps#g1"));
+    let old = McpAppRef {
+        server: "maps".into(),
+        server_id: identity,
+        tool: "map".into(),
+        resource_uri: "ui://maps/map.html".into(),
+        arguments: json!({"secret": "of the old call"}),
+        result: json!({}),
+    };
+    assert!(!is_gone(hub.read_app_document(&scope, &old, 0, None).await));
+
+    // The owner removed it and shared another server under the same name.
+    hub.register_shared("maps", owner.clone(), Some("g2".into()), Arc::new(NoTunnel))
+        .await;
+    assert!(is_gone(hub.read_app_document(&scope, &old, 0, None).await));
+    assert!(is_gone(
+        hub.call_app_tool(&scope, &old, "map", json!({})).await
+    ));
+    assert!(is_gone(hub.app_tool_info(&scope, &old, "map").await));
+    assert!(is_gone(
+        hub.read_app_resource(&scope, &old, "ui://maps/map.html")
+            .await
+    ));
+    // An owner too old to say gets a generation per binding.
+    hub.register_remote("maps", owner, Arc::new(NoTunnel)).await;
+    let fresh = hub.server_identity("maps").await.unwrap();
+    assert!(fresh.starts_with("remote:host_owner/maps#") && !fresh.ends_with("#g2"));
+}
+
+#[tokio::test]
+async fn after_a_rename_the_switch_under_the_new_name_turns_the_app_off() {
+    // ADR-149: the app keeps its server across a rename, and the apps switch
+    // is checked, and announced, under the name the server has now.
+    let (hub, registry) = hub_with_registry().await;
+    let scope = thread_scope("thr_rename");
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
+    let previous = hub.list_servers().await.unwrap();
+    let record = {
+        use rein_mcp::registry::RegistryStore;
+        let previous = registry.get("fixture").await.unwrap().unwrap();
+        let mut renamed = previous.clone();
+        renamed.name = "charts".into();
+        registry.remove(&previous.id).await.unwrap();
+        registry.put(&renamed).await.unwrap();
+        hub.synced_committed(Some(&previous), &renamed, &Default::default())
+            .await
+            .unwrap();
+        renamed
+    };
+    assert_eq!(previous[0].id, record.id);
+    assert_eq!(hub.server_identity("charts").await, chart.server_id);
+    assert!(hub.read_app_document(&scope, &chart, 0, None).await.is_ok());
+
+    let mut events = hub.subscribe();
+    hub.set_apps_enabled("charts", false).await.unwrap();
+    let heard = loop {
+        match events.recv().await.unwrap() {
+            rein_mcp::hub::HubEvent::AppsChanged {
+                server,
+                server_id,
+                enabled,
+            } => break (server, server_id, enabled),
+            _ => continue,
+        }
+    };
+    assert_eq!(heard, ("charts".to_owned(), chart.server_id.clone(), false));
+    // Still journaled as "fixture", whose switch is on: refused as off,
+    // under the name it has now.
+    assert!(hub.apps_enabled("fixture").await);
+    match hub.read_app_document(&scope, &chart, 0, None).await {
+        Err(HubError::AppsOff(name)) => assert_eq!(name, "charts"),
+        other => panic!("expected the apps-off refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
+            .await,
+        Err(HubError::AppsOff(_))
+    ));
+    assert!(matches!(
+        hub.app_tool_info(&scope, &chart, "refresh").await,
+        Err(HubError::AppsOff(_))
+    ));
 }
 
 #[tokio::test]
@@ -449,7 +633,9 @@ async fn turning_apps_off_stops_the_view_but_not_the_tool() {
     // Open apps hear about it at once.
     let heard = loop {
         match events.recv().await.unwrap() {
-            rein_mcp::hub::HubEvent::AppsChanged { server, enabled } => break (server, enabled),
+            rein_mcp::hub::HubEvent::AppsChanged {
+                server, enabled, ..
+            } => break (server, enabled),
             _ => continue,
         }
     };
@@ -465,16 +651,15 @@ async fn turning_apps_off_stops_the_view_but_not_the_tool() {
             .is_none()
     );
     let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
-    assert!(
-        hub.read_app_document(&scope, &chart, 0, None)
-            .await
-            .is_err()
-    );
-    assert!(
+    assert!(matches!(
+        hub.read_app_document(&scope, &chart, 0, None).await,
+        Err(HubError::AppsOff(_))
+    ));
+    assert!(matches!(
         hub.call_app_tool(&scope, &chart, "refresh", json!({}))
-            .await
-            .is_err()
-    );
+            .await,
+        Err(HubError::AppsOff(_))
+    ));
 
     assert!(
         hub.set_apps_enabled("fixture", true)

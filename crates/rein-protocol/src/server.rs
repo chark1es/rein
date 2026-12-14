@@ -1966,8 +1966,15 @@ pub enum Event {
     /// at once; a reconnecting client learns the switch from the app request
     /// it makes next.
     McpAppsChanged {
-        /// Server name.
+        /// Server name, as it is now.
         server: String,
+        /// The server's identity, as [`crate::McpAppRef::server_id`] records
+        /// it. A rename keeps it, so an open app finds its server by this
+        /// rather than by the name it was shown under. Absent from an older
+        /// daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        server_id: Option<String>,
         /// Whether its apps render now.
         enabled: bool,
     },

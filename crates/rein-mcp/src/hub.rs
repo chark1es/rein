@@ -64,6 +64,14 @@ pub enum HubError {
     /// A name collision.
     #[error("an MCP server named \"{0}\" already exists")]
     Conflict(String),
+    /// An MCP App's server has its apps turned off on this computer, under
+    /// the server's current name (ADR-149).
+    #[error("MCP Apps are off for \"{0}\" on this computer")]
+    AppsOff(String),
+    /// The server that showed an MCP App is gone or was replaced: removed,
+    /// given another endpoint, or shared again as another server (ADR-149).
+    #[error("\"{0}\" is not the server that showed this app any more")]
+    AppGone(String),
 }
 
 impl HubError {
@@ -89,6 +97,18 @@ impl HubError {
                 ProtoErrorCode::Conflict,
                 message,
                 "Choose a different name or remove the existing server first",
+            ),
+            // Both app refusals are `conflict`s the client shows as a quiet
+            // line, never as a failure to retry (ADR-149).
+            error @ Self::AppsOff(_) => ProtoError::new(
+                ProtoErrorCode::Conflict,
+                error.to_string(),
+                "Turn them on in Settings → MCP to show this app",
+            ),
+            error @ Self::AppGone(_) => ProtoError::new(
+                ProtoErrorCode::Conflict,
+                error.to_string(),
+                "Run the tool again to show its app",
             ),
             Self::Registry(error) => ProtoError::new(
                 ProtoErrorCode::Internal,
@@ -200,6 +220,9 @@ pub enum HubEvent {
     AppsChanged {
         /// Server name.
         server: String,
+        /// The server's identity (see [`McpHub::server_identity`]), which a
+        /// rename keeps, so an open app finds its server under a new name.
+        server_id: Option<String>,
         /// Whether its apps render now.
         enabled: bool,
     },
@@ -208,6 +231,28 @@ pub enum HubEvent {
         /// Where sync stands now.
         status: rein_protocol::McpSyncStatus,
     },
+}
+
+/// The generation of a local server's upstream (ADR-149): a digest of its
+/// registry id and its stored endpoint (command, arguments, directory or URL,
+/// and which secrets it sends), but not its name, tags or switches.
+///
+/// Editing the endpoint, by hand, by an import that replaces it or by sync,
+/// gives a new generation, so an app shown by the old upstream never reaches
+/// the new one; a rename keeps it. A secret's *value* is not part of it (it is
+/// never read for this), so a rotated token keeps the apps it showed.
+pub fn upstream_generation(record: &ServerRecord) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(record.id.as_bytes());
+    hasher.update([0]);
+    hasher.update(serde_json::to_vec(&record.transport).unwrap_or_default());
+    hex::encode(&hasher.finalize()[..12])
+}
+
+/// A local server's identity: its registry id and upstream generation.
+fn local_identity(record: &ServerRecord) -> String {
+    format!("{}#{}", record.id, upstream_generation(record))
 }
 
 /// Where a qualified tool lives.
@@ -250,6 +295,9 @@ struct AppServer {
 struct RemoteBinding {
     machine: HostId,
     tunnel: Arc<dyn McpTunnel>,
+    /// The owner's upstream generation for the server (ADR-149), or a fresh
+    /// one per binding when the owner is too old to send it.
+    generation: String,
 }
 
 /// The daemon-wide MCP hub.
@@ -532,7 +580,10 @@ impl McpHub {
             if previous.name != record.name {
                 self.upstreams.remove(&previous.name).await;
             }
-            if previous.id != record.id {
+            // Another endpoint is another upstream (ADR-149): the computers
+            // it is shared with hear the new generation at once.
+            if previous.id != record.id || local_identity(previous) != local_identity(record) {
+                self.app_documents.forget_server(&local_identity(previous));
                 self.grants.send_modify(|version| *version += 1);
             }
         }
@@ -589,7 +640,7 @@ impl McpHub {
         // The apps switch is this computer's choice about this server; a new
         // server added later under the same name starts with apps on.
         self.registry.set_apps_disabled(&record.name, false).await?;
-        self.app_documents.forget_server(&record.id);
+        self.app_documents.forget_server(&local_identity(record));
         self.grants.send_modify(|version| *version += 1);
         // Every grant for the server is gone; so is every card waiting on one.
         self.invalidate_approvals(&ApprovalFilter::server(record.name.clone()));
@@ -706,14 +757,34 @@ impl McpHub {
         config_of(record, resolve).map(Some)
     }
 
-    /// Registers a server that lives on another machine.
+    /// Registers a server that lives on another machine, from an owner that
+    /// does not say which upstream it is.
     pub async fn register_remote(
         &self,
         name: impl Into<String>,
         machine: HostId,
         tunnel: Arc<dyn McpTunnel>,
     ) {
+        self.register_shared(name, machine, None, tunnel).await;
+    }
+
+    /// Registers a server that lives on another machine, with the owner's
+    /// upstream `generation` for it (ADR-149). Registering a name again
+    /// replaces its binding, so the apps the old one showed stop.
+    ///
+    /// Without a generation (an owner too old to send one) each binding gets
+    /// a fresh one: an app then lasts as long as the binding does.
+    pub async fn register_shared(
+        &self,
+        name: impl Into<String>,
+        machine: HostId,
+        generation: Option<String>,
+        tunnel: Arc<dyn McpTunnel>,
+    ) {
         let name = name.into();
+        let generation = generation
+            .filter(|generation| !generation.is_empty())
+            .unwrap_or_else(|| format!("b{}", uuid::Uuid::now_v7().simple()));
         {
             let mut remotes = self
                 .remotes
@@ -724,6 +795,7 @@ impl McpHub {
                 RemoteBinding {
                     machine: machine.clone(),
                     tunnel: Arc::clone(&tunnel),
+                    generation,
                 },
             );
         }
@@ -750,6 +822,15 @@ impl McpHub {
     pub async fn has_local_server(&self, name: &str) -> bool {
         let name = names::normalise_server_name(name);
         matches!(self.registry.get(&name).await, Ok(Some(_)))
+    }
+
+    /// The owner's upstream generation for the remote binding `name`.
+    pub fn remote_generation(&self, name: &str) -> Option<String> {
+        self.remotes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .map(|binding| binding.generation.clone())
     }
 
     /// Whether `name` is a remote binding (not a local server).
@@ -930,6 +1011,13 @@ impl McpHub {
         };
         if let Some(previous) = &existing {
             self.delete_unreferenced_secrets(previous, &record.transport)?;
+            // Another endpoint is another upstream: the apps the old one
+            // showed stop (ADR-149), and its documents go.
+            // The computers it is shared with hear the new generation at once.
+            if local_identity(previous) != local_identity(&record) {
+                self.app_documents.forget_server(&local_identity(previous));
+                self.grants.send_modify(|version| *version += 1);
+            }
         }
         self.registry.put(&record).await?;
         self.changed(&record.id).await;
@@ -1287,21 +1375,29 @@ impl McpHub {
         }
     }
 
-    /// The servers shared with `machine` and the policy for each, by name.
+    /// The servers shared with `machine` by name, with the policy for each
+    /// and its upstream generation (ADR-149), which the other computer binds
+    /// its apps to.
     pub async fn grants_for(
         &self,
         machine: &HostId,
-    ) -> Result<Vec<(String, McpSharePolicy)>, HubError> {
+    ) -> Result<Vec<(String, McpSharePolicy, String)>, HubError> {
         let shares = self.registry.list_shares().await?;
         let records = self.registry.list().await?;
-        let mut grants: Vec<(String, McpSharePolicy)> = shares
+        let mut grants: Vec<(String, McpSharePolicy, String)> = shares
             .into_iter()
             .filter(|share| &share.machine == machine)
             .filter_map(|share| {
                 records
                     .iter()
                     .find(|record| record.id == share.server_id)
-                    .map(|record| (record.name.clone(), share.policy))
+                    .map(|record| {
+                        (
+                            record.name.clone(),
+                            share.policy,
+                            upstream_generation(record),
+                        )
+                    })
             })
             .collect();
         grants.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1531,11 +1627,13 @@ impl McpHub {
             return Err(HubError::NotFound(name));
         }
         self.registry.set_apps_disabled(&name, !enabled).await?;
-        if !enabled && let Some(identity) = self.server_identity(&name).await {
-            self.app_documents.forget_server(&identity);
+        let identity = self.server_identity(&name).await;
+        if !enabled && let Some(identity) = &identity {
+            self.app_documents.forget_server(identity);
         }
         let _ = self.events.send(HubEvent::AppsChanged {
             server: name.clone(),
+            server_id: identity,
             enabled,
         });
         self.list_servers()
@@ -1603,11 +1701,16 @@ impl McpHub {
 
     /// The identity of the server a call under `name` reaches now: its
     /// registry id, or `remote:<computer>/<name>` for another computer's
-    /// share. A local record wins over a remote binding of the same name,
-    /// as it does when tools are resolved.
+    /// share, then `#` and the upstream's generation (see
+    /// [`upstream_generation`]). A local record wins over a remote binding of
+    /// the same name, as it does when tools are resolved.
+    ///
+    /// A rename keeps the identity. Another endpoint, a server removed and
+    /// added again, or an owner sharing another server under the name each
+    /// make a new one, so an app shown before never reaches the replacement.
     pub async fn server_identity(&self, name: &str) -> Option<String> {
         if let Ok(Some(record)) = self.registry.get(name).await {
-            return Some(record.id);
+            return Some(local_identity(&record));
         }
         self.remote_identity(name)
     }
@@ -1617,51 +1720,53 @@ impl McpHub {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
-            .map(|binding| format!("remote:{}/{name}", binding.machine))
+            .map(|binding| format!("remote:{}/{name}#{}", binding.machine, binding.generation))
     }
 
     /// The server an app may reach now (ADR-149), by the identity journaled
     /// with the call that rendered it.
     ///
     /// The name comes from the journal, never the client. A local server is
-    /// found by its registry id, so a rename keeps the app and a server
-    /// removed and re-added under the same name does not inherit it. A shared
-    /// server must still come from the same computer. The thread's scope must
-    /// still reach the server and its apps must be on.
+    /// found by its registry id and upstream generation, so a rename keeps
+    /// the app, while another endpoint or a server removed and re-added under
+    /// the same name does not inherit it. A shared server must still come
+    /// from the same computer with the owner's same generation. The thread's
+    /// scope must still reach the server, and its apps must be on under the
+    /// name it has now.
+    ///
+    /// Both refusals are typed ([`HubError::AppGone`], [`HubError::AppsOff`]),
+    /// so the client shows a quiet line rather than a failure to retry.
     async fn app_server(
         &self,
         scope: &McpScope,
         app: &rein_protocol::McpAppRef,
     ) -> Result<AppServer, HubError> {
         let Some(identity) = app.server_id.as_deref() else {
-            return Err(HubError::Invalid(
-                "this app was shown by an older rein; run the tool again".into(),
-            ));
+            return Err(HubError::AppGone(app.server.clone()));
         };
         let records = self.visible_records(scope).await?;
         let name = if identity.starts_with("remote:") {
             let name = names::normalise_server_name(&app.server);
             let local = matches!(self.registry.get(&name).await, Ok(Some(_)));
-            (!local
-                && self.remote_identity(&name).as_deref() == Some(identity)
-                && records.iter().any(|record| record.name == name))
-            .then_some(name)
+            (!local && self.remote_identity(&name).as_deref() == Some(identity)).then_some(name)
         } else {
-            records
-                .iter()
-                .find(|record| record.id == identity)
-                .map(|record| record.name.clone())
+            self.registry
+                .list()
+                .await?
+                .into_iter()
+                .find(|record| local_identity(record) == identity)
+                .map(|record| record.name)
         };
         let Some(name) = name else {
-            return Err(HubError::Invalid(format!(
-                "\"{}\" is not the server that showed this app any more",
-                app.server
-            )));
+            return Err(HubError::AppGone(app.server.clone()));
         };
-        if !self.apps_enabled(&name).await {
+        if !records.iter().any(|record| record.name == name) {
             return Err(HubError::Invalid(format!(
-                "MCP Apps are off for \"{name}\" on this computer"
+                "this thread cannot reach \"{name}\""
             )));
+        }
+        if !self.apps_enabled(&name).await {
+            return Err(HubError::AppsOff(name));
         }
         Ok(AppServer {
             name,
@@ -1778,19 +1883,22 @@ impl McpHub {
         serde_json::to_value(result).map_err(|error| HubError::Invalid(error.to_string()))
     }
 
-    /// Reads one of an app's own server's `ui://` resources for it (ADR-149).
+    /// Reads an app's own `ui://` resource for it (ADR-149).
     ///
-    /// Only `ui://` resources: an app never reaches its server's other
-    /// resources (files, databases) through the host.
+    /// Only the one journaled with the call: an app never reaches its
+    /// server's other resources (files, databases, other apps) through the
+    /// host.
     pub async fn read_app_resource(
         &self,
         scope: &McpScope,
         app: &rein_protocol::McpAppRef,
         uri: &str,
     ) -> Result<Vec<Value>, HubError> {
-        if !crate::apps::is_app_resource_uri(uri) {
+        // Only the app's own document, exactly as journaled: never another
+        // of its server's resources, `ui://` or not.
+        if !crate::apps::is_app_resource_uri(uri) || uri != app.resource_uri {
             return Err(HubError::Invalid(
-                "an app may read only its server's ui:// resources".into(),
+                "an app may read only its own ui:// resource".into(),
             ));
         }
         let server = self.app_server(scope, app).await?;

@@ -404,6 +404,12 @@ pub(crate) struct WireGrant {
     server: String,
     #[serde(default)]
     policy: McpSharePolicy,
+    /// The owner's upstream generation for the server (ADR-149). It changes
+    /// when the owner gives the server another endpoint or shares another
+    /// server under the name, and the apps the old one showed stop. Empty
+    /// from an older owner.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    generation: String,
 }
 
 /// Owner side: serves one grants session until the peer goes away, is revoked
@@ -436,7 +442,11 @@ pub(crate) async fn serve_grants(
         let snapshot = match hub.grants_for(&machine).await {
             Ok(grants) => grants
                 .into_iter()
-                .map(|(server, policy)| WireGrant { server, policy })
+                .map(|(server, policy, generation)| WireGrant {
+                    server,
+                    policy,
+                    generation,
+                })
                 .collect::<Vec<_>>(),
             Err(error) => {
                 tracing::warn!(%error, "could not read the share grants");
@@ -750,11 +760,21 @@ async fn reconcile(
         }
     }
     for grant in grants {
-        if registered.contains_key(&grant.server) {
-            continue;
+        let existing = registered.get(&grant.server).cloned();
+        if let Some(alias) = &existing {
+            // The same upstream still: nothing to do. Another one under the
+            // same name (the owner replaced it) is bound again below, under
+            // the same alias, so the apps the old one showed stop.
+            let same = grant.generation.is_empty()
+                || hub.remote_generation(alias).as_deref() == Some(grant.generation.as_str());
+            if same {
+                continue;
+            }
         }
         // A local server, or another peer's server, may already own the name.
-        let alias = if hub.has_local_server(&grant.server).await || hub.is_remote(&grant.server) {
+        let alias = if let Some(alias) = existing {
+            alias
+        } else if hub.has_local_server(&grant.server).await || hub.is_remote(&grant.server) {
             format!(
                 "{}-{}",
                 grant.server,
@@ -776,8 +796,13 @@ async fn reconcile(
             }),
             remote: grant.server.clone(),
         };
-        hub.register_remote(alias.clone(), peer.host.clone(), Arc::new(tunnel))
-            .await;
+        hub.register_shared(
+            alias.clone(),
+            peer.host.clone(),
+            Some(grant.generation.clone()),
+            Arc::new(tunnel),
+        )
+        .await;
         tracing::info!(peer = %peer.host, server = %grant.server, %alias, "registered a shared MCP server");
         registered.insert(grant.server.clone(), alias);
     }
@@ -786,6 +811,73 @@ async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn memory_hub() -> Arc<McpHub> {
+        Arc::new(
+            McpHub::open(
+                HostId::new("host_b"),
+                Arc::new(rein_mcp::registry::MemoryRegistry::new()),
+                Arc::new(rein_mcp::secrets::MemorySecretStore::new()),
+                rein_mcp::upstream::UpstreamLimits::default(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    fn grant(server: &str, generation: &str) -> WireGrant {
+        WireGrant {
+            server: server.into(),
+            policy: McpSharePolicy::default(),
+            generation: generation.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_replacing_a_shared_server_rebinds_it_so_old_apps_stop() {
+        // ADR-149: the owner's generation crosses the peer link, and a new
+        // one under the same name binds the server again under its alias.
+        let hub = memory_hub().await;
+        let owner = peer("host_a", 9);
+        let identity = DeviceIdentity::generate().unwrap();
+        let registered = Arc::new(Mutex::new(HashMap::new()));
+        let local = HostId::new("host_b");
+        let sync = |grants: Vec<WireGrant>| {
+            let (hub, owner, identity, registered, local) = (
+                Arc::clone(&hub),
+                owner.clone(),
+                identity.clone(),
+                Arc::clone(&registered),
+                local.clone(),
+            );
+            async move {
+                reconcile(&owner, &hub, &identity, &local, &registered, &[], &grants).await;
+                hub.server_identity("charts").await
+            }
+        };
+        let first = sync(vec![grant("charts", "g1")]).await.unwrap();
+        assert_eq!(first, "remote:host_a/charts#g1");
+        // The same snapshot again (a policy change, a reconnect) keeps it.
+        assert_eq!(sync(vec![grant("charts", "g1")]).await.unwrap(), first);
+        // Another server under the same name is another identity.
+        let second = sync(vec![grant("charts", "g2")]).await.unwrap();
+        assert_eq!(second, "remote:host_a/charts#g2");
+        assert_eq!(
+            registered.lock().await.get("charts").map(String::as_str),
+            Some("charts")
+        );
+
+        // An older owner sends none: the binding keeps a generation of its own.
+        let old = serde_json::from_value::<WireGrant>(json!({"server": "charts"})).unwrap();
+        assert!(old.generation.is_empty());
+        assert_eq!(sync(vec![old]).await.unwrap(), second);
+        assert!(
+            !serde_json::to_string(&grant("x", ""))
+                .unwrap()
+                .contains("generation"),
+            "an older peer never sees the field empty"
+        );
+    }
 
     fn peer(host: &str, key: u8) -> Peer {
         Peer {

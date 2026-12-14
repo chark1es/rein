@@ -761,12 +761,30 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
         machine: b_host.clone(),
         device_id: Some("dev_b".into()),
     });
+    // The owner's generation for the share, as its grants carry it.
+    let (_, _, generation) = a
+        .mcp
+        .hub()
+        .grants_for(&b_host)
+        .await
+        .expect("grants")
+        .into_iter()
+        .next()
+        .expect("one grant");
     let hub = b.mcp.hub();
-    hub.register_remote("local", a_host.clone(), Arc::new(tunnel))
-        .await;
+    hub.register_shared(
+        "local",
+        a_host.clone(),
+        Some(generation.clone()),
+        Arc::new(tunnel),
+    )
+    .await;
 
     let identity = hub.server_identity("local").await;
-    assert_eq!(identity, Some(format!("remote:{a_host}/local")));
+    assert_eq!(
+        identity,
+        Some(format!("remote:{a_host}/local#{generation}"))
+    );
     let app = rein_protocol::McpAppRef {
         server: "local".into(),
         server_id: identity,
@@ -800,7 +818,7 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
 
     // A share from another computer under the same name is another server.
     let mut elsewhere = app.clone();
-    elsewhere.server_id = Some("remote:host_other/local".into());
+    elsewhere.server_id = Some(format!("remote:host_other/local#{generation}"));
     assert!(
         hub.read_app_document(&scope, &elsewhere, 0, None)
             .await
