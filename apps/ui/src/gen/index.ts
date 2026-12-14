@@ -206,6 +206,7 @@ export type * from "./LinkedIssueState";
 export type * from "./LoadAgent";
 export type * from "./LoadEpisodes";
 export type * from "./LoadLevel";
+export type * from "./LoadMeasure";
 export type * from "./LoginCompleteRequest";
 export type * from "./LoginCompleteResponse";
 export type * from "./LoginStartRequest";

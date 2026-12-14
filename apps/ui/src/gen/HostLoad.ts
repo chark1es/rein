@@ -2,6 +2,7 @@
 import type { LoadAgent } from "./LoadAgent";
 import type { LoadEpisodes } from "./LoadEpisodes";
 import type { LoadLevel } from "./LoadLevel";
+import type { LoadMeasure } from "./LoadMeasure";
 
 /**
  * What a daemon says about its machine's load (ADR-140).
@@ -38,4 +39,9 @@ disk_free_bytes?: number,
  * tie), heaviest first; empty while memory and CPU are fine, and where
  * the machine cannot attribute use to agents.
  */
-agents: Array<LoadAgent>, };
+agents: Array<LoadAgent>, 
+/**
+ * What [`Self::agents`] are ranked by; a client shows that figure for
+ * each and marks rows with it.
+ */
+agents_by: LoadMeasure, };
