@@ -1,3 +1,4 @@
+import "@/styles/appearance.css";
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import { CheckIcon, DownloadIcon, UploadIcon } from "lucide-react";
 import { type CSSProperties, useId, useMemo, useRef, useState } from "react";
