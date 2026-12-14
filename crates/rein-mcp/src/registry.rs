@@ -78,6 +78,50 @@ impl StoredTransport {
         }
     }
 
+    /// Whether `other` reaches the same endpoint: everything but where the
+    /// secret values are stored (ADR-149).
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        fn names(secrets: &[StoredSecret]) -> BTreeSet<&str> {
+            secrets.iter().map(|secret| secret.name.as_str()).collect()
+        }
+        match (self, other) {
+            (
+                Self::Stdio {
+                    command,
+                    args,
+                    cwd,
+                    env,
+                },
+                Self::Stdio {
+                    command: other_command,
+                    args: other_args,
+                    cwd: other_cwd,
+                    env: other_env,
+                },
+            ) => {
+                command == other_command
+                    && args == other_args
+                    && cwd == other_cwd
+                    && names(env) == names(other_env)
+            }
+            (
+                Self::Http { url, headers },
+                Self::Http {
+                    url: other_url,
+                    headers: other_headers,
+                },
+            )
+            | (
+                Self::Sse { url, headers },
+                Self::Sse {
+                    url: other_url,
+                    headers: other_headers,
+                },
+            ) => url == other_url && names(headers) == names(other_headers),
+            _ => false,
+        }
+    }
+
     /// The transport kind (`stdio`, `http`, `sse`).
     pub fn kind(&self) -> &'static str {
         match self {
@@ -110,6 +154,44 @@ pub struct ServerRecord {
     pub created_at: DateTime<Utc>,
     /// Last update time.
     pub updated_at: DateTime<Utc>,
+    /// Which upstream this is (ADR-149): an opaque id, new whenever the
+    /// endpoint changes (command, arguments, directory, URL, which variables
+    /// or headers it sends, or one of their values) and kept by a rename or a
+    /// move of its secrets to other storage keys. MCP Apps are bound to it,
+    /// and the computer that runs the server refuses an app whose revision is
+    /// no longer the one it runs. Never derived from a secret value.
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// A fresh upstream revision (ADR-149).
+pub fn new_revision() -> String {
+    format!("rev_{}", Uuid::now_v7().simple())
+}
+
+/// The revision a server written with `transport` gets (ADR-149).
+///
+/// It keeps `previous`'s when the server is the same one (same id) and its
+/// endpoint is the same: the same command, arguments, directory or URL and
+/// the same variable or header names, wherever their values are stored, and
+/// `values_changed` says no value changed. Anything else is a new upstream.
+pub fn next_revision(
+    previous: Option<&ServerRecord>,
+    id: &str,
+    transport: &StoredTransport,
+    values_changed: bool,
+) -> String {
+    match previous {
+        Some(previous)
+            if previous.id == id
+                && !values_changed
+                && !previous.revision.is_empty()
+                && previous.transport.same_endpoint(transport) =>
+        {
+            previous.revision.clone()
+        }
+        _ => new_revision(),
+    }
 }
 
 impl ServerRecord {
@@ -131,6 +213,7 @@ impl ServerRecord {
             imported_from,
             created_at: now,
             updated_at: now,
+            revision: new_revision(),
         }
     }
 }
@@ -253,7 +336,13 @@ impl RegistryStore for MemoryRegistry {
         {
             return Err(RegistryError::Conflict(record.name.clone()));
         }
-        servers.insert(record.name.clone(), record.clone());
+        // A rename: the row under the old name goes.
+        servers.retain(|_, other| other.id != record.id);
+        let record = ServerRecord {
+            revision: revision_of(record),
+            ..record.clone()
+        };
+        servers.insert(record.name.clone(), record);
         Ok(())
     }
 
@@ -276,8 +365,14 @@ impl RegistryStore for MemoryRegistry {
         {
             return Err(RegistryError::Conflict(record.name.clone()));
         }
-        servers.remove(old_id);
-        servers.insert(record.id.clone(), record.clone());
+        servers.retain(|_, other| other.id != old_id && other.id != record.id);
+        servers.insert(
+            record.name.clone(),
+            ServerRecord {
+                revision: revision_of(record),
+                ..record.clone()
+            },
+        );
         drop(servers);
         for share in self
             .shares
@@ -350,6 +445,16 @@ impl RegistryStore for MemoryRegistry {
     }
 }
 
+/// The revision written with `record`: its own, or a fresh one for a record
+/// built without one, so no row is ever stored without a revision.
+fn revision_of(record: &ServerRecord) -> String {
+    if record.revision.is_empty() {
+        new_revision()
+    } else {
+        record.revision.clone()
+    }
+}
+
 /// SQLite-backed registry.
 pub struct SqliteRegistry {
     pool: SqlitePool,
@@ -412,6 +517,29 @@ impl SqliteRegistry {
         )
         .execute(&self.pool)
         .await?;
+        // Each server's upstream revision (ADR-149). A row from before it
+        // gets one now, once, and keeps it.
+        let columns = sqlx::query("PRAGMA table_info(mcp_servers)")
+            .fetch_all(&self.pool)
+            .await?;
+        if !columns
+            .iter()
+            .any(|column| column.try_get::<String, _>("name").is_ok_and(|name| name == "revision"))
+        {
+            sqlx::query("ALTER TABLE mcp_servers ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+                .execute(&self.pool)
+                .await?;
+        }
+        for row in sqlx::query("SELECT id FROM mcp_servers WHERE revision = ''")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            sqlx::query("UPDATE mcp_servers SET revision = ? WHERE id = ? AND revision = ''")
+                .bind(new_revision())
+                .bind(row.try_get::<String, _>("id")?)
+                .execute(&self.pool)
+                .await?;
+        }
         // Servers whose MCP Apps are off on this computer (ADR-149).
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS mcp_apps_disabled (name TEXT PRIMARY KEY NOT NULL)",
@@ -460,11 +588,11 @@ impl SqliteRegistry {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
+            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at, revision)\
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
              tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at, revision = excluded.revision",
         )
         .bind(&record.id)
         .bind(&record.name)
@@ -474,6 +602,7 @@ impl SqliteRegistry {
         .bind(&record.imported_from)
         .bind(record.created_at)
         .bind(record.updated_at)
+        .bind(revision_of(record))
         .execute(&mut *conn)
         .await?;
         if let Some(old_id) = old_id {
@@ -500,6 +629,7 @@ impl SqliteRegistry {
             imported_from: row.try_get("imported_from")?,
             created_at: row.try_get::<DateTime<Utc>, _>("created_at")?,
             updated_at: row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            revision: row.try_get("revision")?,
         })
     }
 }

@@ -45,6 +45,23 @@ pub const MAX_DOCUMENT_PARTS: usize = 64;
 /// The tunnel method a computer uses to read a shared server's app document
 /// from its owner a part at a time (ADR-149).
 pub const PEER_DOCUMENT_METHOD: &str = "rein/readAppDocument";
+/// The parameter an app's request to a shared server carries across the
+/// peer link: the upstream revision the app was shown by (ADR-149). The
+/// owner refuses the request with [`APP_GONE_CODE`] unless it still runs
+/// that revision; an owner from before it ignores the parameter.
+pub const PEER_REVISION_PARAM: &str = "reinRevision";
+/// The JSON-RPC error code of "this app's upstream is gone" (ADR-149): the
+/// server was given another endpoint, removed or replaced since the app was
+/// shown. Used by the computer that runs it and across the peer link.
+pub const APP_GONE_CODE: i64 = -32051;
+
+/// The refusal of a request whose upstream revision is not the one running.
+pub fn app_gone_error(server: &str) -> crate::jsonrpc::RpcErrorObject {
+    crate::jsonrpc::RpcErrorObject::new(
+        APP_GONE_CODE,
+        format!("\"{server}\" is no longer the server that showed this app"),
+    )
+}
 /// The MCP Apps extension a host advertises in its client capabilities.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
 

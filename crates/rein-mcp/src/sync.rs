@@ -275,6 +275,9 @@ pub fn record_from(
         imported_from: None,
         created_at,
         updated_at,
+        // Set when it is written ([`McpSync::apply_record`]): this
+        // computer's own, never another's.
+        revision: String::new(),
     }
 }
 
@@ -1844,7 +1847,20 @@ impl McpSync {
         commit: Commit,
     ) -> Result<(), HubError> {
         let staged = format!("mcp/{}/sync-{}", record.id, uuid::Uuid::now_v7().simple());
-        let record = rekeyed(record, &record.id, Some(&staged));
+        let mut record = rekeyed(record, &record.id, Some(&staged));
+        // The upstream revision (ADR-149) stays when only the name, the
+        // switches or the storage keys of the values changed (sync makes new
+        // keys for every write), and is new for another endpoint or value.
+        // Values are compared here, never hashed or sent anywhere.
+        let values_changed = match previous {
+            Some(previous) => !matches!(
+                self.hub.secret_values(previous),
+                Ok(Some(old)) if old == *values
+            ),
+            None => true,
+        };
+        record.revision =
+            crate::registry::next_revision(previous, &record.id, &record.transport, values_changed);
         let loose: Vec<String> = record
             .transport
             .secrets()

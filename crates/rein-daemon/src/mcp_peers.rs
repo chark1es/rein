@@ -404,12 +404,13 @@ pub(crate) struct WireGrant {
     server: String,
     #[serde(default)]
     policy: McpSharePolicy,
-    /// The owner's upstream generation for the server (ADR-149). It changes
-    /// when the owner gives the server another endpoint or shares another
-    /// server under the name, and the apps the old one showed stop. Empty
-    /// from an older owner.
+    /// The owner's upstream revision for the server (ADR-149): an opaque id
+    /// it persists, new when it gives the server another endpoint or value
+    /// or shares another server under the name. Apps shown here are bound
+    /// to it and send it back with each request, and the owner refuses one
+    /// whose revision it no longer runs. Empty from an older owner.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    generation: String,
+    revision: String,
 }
 
 /// Owner side: serves one grants session until the peer goes away, is revoked
@@ -442,10 +443,10 @@ pub(crate) async fn serve_grants(
         let snapshot = match hub.grants_for(&machine).await {
             Ok(grants) => grants
                 .into_iter()
-                .map(|(server, policy, generation)| WireGrant {
+                .map(|(server, policy, revision)| WireGrant {
                     server,
                     policy,
-                    generation,
+                    revision,
                 })
                 .collect::<Vec<_>>(),
             Err(error) => {
@@ -755,36 +756,47 @@ async fn reconcile(
         .collect();
     for server in gone {
         if let Some(alias) = registered.remove(&server) {
-            hub.unregister_remote(&alias).await;
+            // Only this peer's binding goes: never a server configured here
+            // that took the name, nor another computer's share.
+            if hub.remote_owner(&alias) == Some((peer.host.clone(), server.clone())) {
+                hub.unregister_remote(&alias).await;
+            }
             tracing::info!(peer = %peer.host, %server, "a shared MCP server was withdrawn");
         }
     }
     for grant in grants {
         let existing = registered.get(&grant.server).cloned();
+        // A server configured here may have taken the alias since it was
+        // bound (ADR-149): the share then moves to a free one, and the
+        // server here keeps its name, its upstream and its identity.
+        let ours = match &existing {
+            Some(alias) => {
+                !hub.has_local_server(alias).await
+                    && hub.remote_owner(alias) == Some((peer.host.clone(), grant.server.clone()))
+            }
+            None => false,
+        };
         if let Some(alias) = &existing {
-            // The same upstream still: nothing to do. Another one under the
-            // same name (the owner replaced it) is bound again below, under
-            // the same alias, so the apps the old one showed stop.
-            let same = grant.generation.is_empty()
-                || hub.remote_generation(alias).as_deref() == Some(grant.generation.as_str());
-            if same {
+            // The same upstream still, under an alias it still owns: nothing
+            // to do. Another one under the same name (the owner replaced
+            // it) is bound again below, so the apps the old one showed stop.
+            let same = grant.revision.is_empty()
+                || hub.remote_revision(alias).as_deref() == Some(grant.revision.as_str());
+            if same && ours {
                 continue;
             }
+            if !ours {
+                // Drops only this peer's binding; a server here keeps
+                // running, and another computer's share stays.
+                if hub.remote_owner(alias) == Some((peer.host.clone(), grant.server.clone())) {
+                    hub.unregister_remote(alias).await;
+                }
+                registered.remove(&grant.server);
+            }
         }
-        // A local server, or another peer's server, may already own the name.
-        let alias = if let Some(alias) = existing {
-            alias
-        } else if hub.has_local_server(&grant.server).await || hub.is_remote(&grant.server) {
-            format!(
-                "{}-{}",
-                grant.server,
-                peer.host
-                    .as_str()
-                    .trim_start_matches("host_")
-                    .replace('_', "-")
-            )
-        } else {
-            grant.server.clone()
+        let alias = match existing {
+            Some(alias) if ours => alias,
+            _ => free_alias(hub, peer, &grant.server).await,
         };
         let tunnel = AliasTunnel {
             inner: TransportMcpTunnel::new(TunnelConnection {
@@ -796,16 +808,43 @@ async fn reconcile(
             }),
             remote: grant.server.clone(),
         };
-        hub.register_shared(
-            alias.clone(),
-            peer.host.clone(),
-            Some(grant.generation.clone()),
-            Arc::new(tunnel),
-        )
-        .await;
+        let bound = hub
+            .register_shared(
+                alias.clone(),
+                peer.host.clone(),
+                grant.server.clone(),
+                Some(grant.revision.clone()),
+                Arc::new(tunnel),
+            )
+            .await;
+        if !bound {
+            // A server here took the name between the check and the bind;
+            // the next snapshot binds the share under another alias.
+            continue;
+        }
         tracing::info!(peer = %peer.host, server = %grant.server, %alias, "registered a shared MCP server");
         registered.insert(grant.server.clone(), alias);
     }
+}
+
+/// A name for `peer`'s server `server` that nothing here holds: the name
+/// itself, then the name with the peer's host, then numbered.
+async fn free_alias(hub: &McpHub, peer: &Peer, server: &str) -> String {
+    let host = peer
+        .host
+        .as_str()
+        .trim_start_matches("host_")
+        .replace('_', "-");
+    let base = format!("{server}-{host}");
+    let candidates = std::iter::once(server.to_owned())
+        .chain(std::iter::once(base.clone()))
+        .chain((2..).map(|index| format!("{base}-{index}")));
+    for candidate in candidates.take(64) {
+        if !hub.has_local_server(&candidate).await && !hub.is_remote(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", uuid::Uuid::now_v7().simple())
 }
 
 #[cfg(test)]
