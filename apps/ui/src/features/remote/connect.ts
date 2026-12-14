@@ -29,6 +29,8 @@ import type {
   LoginCompleteResponse,
   LoginStartResponse,
   MachineHost,
+  MachineRenamed,
+  MachineRenameRequest,
   MachineSummary,
   PairingClaimResponse,
   PairingCreateResponse,
@@ -112,6 +114,13 @@ export type RemoteCredentials = {
 
 export type ConnectError = Error & { code: string; hint: string | null; status?: number };
 
+/**
+ * The code a {@link ConnectError} carries when the relay's answer had none
+ * of its own: a bare HTTP status, such as an older relay's 404 for a route it
+ * doesn't have.
+ */
+export const CONNECT_ERROR_NO_CODE = "connect_error";
+
 function errorFromBody(status: number, body: ConnectErrorBody | null): ConnectError {
   // The relay's own message is shown as sent; a bare status is the client's
   // words, kept as a kind so a language switch relabels it.
@@ -120,7 +129,7 @@ function errorFromBody(status: number, body: ConnectErrorBody | null): ConnectEr
       ? new Error(body.message)
       : new RemoteFailure({ kind: "connectStatus", params: { status } })
   ) as ConnectError;
-  error.code = body?.code ?? "connect_error";
+  error.code = body?.code ?? CONNECT_ERROR_NO_CODE;
   error.hint = body?.hint ?? null;
   error.status = status;
   return error;
@@ -745,6 +754,20 @@ export class ConnectClient {
 
   async renameDevice(id: string, name: string): Promise<ConnectDevice> {
     return this.authorizedJson<ConnectDevice>("PATCH", `/v1/devices/${id}`, { name });
+  }
+
+  /**
+   * Renames a computer of the account (ADR-141); `null` gives it its host
+   * name again. A rein-connect older than computer names answers 404 or 405
+   * without a code.
+   */
+  async renameMachine(id: string, name: string | null): Promise<MachineRenamed> {
+    const body: MachineRenameRequest = { name };
+    return this.authorizedJson<MachineRenamed>(
+      "PUT",
+      `/v1/machines/${encodeURIComponent(id)}/name`,
+      body,
+    );
   }
 
   async revokeDevice(id: string): Promise<void> {

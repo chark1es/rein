@@ -752,7 +752,26 @@
     "addBack": "Add back",
     "removeHere": "Remove from this device",
     "thisComputer": "This computer",
-    "asleep": "Asleep"
+    "asleep": "Asleep",
+    "rename": {
+      "button": "Rename {{name}}…",
+      "label": "Rename",
+      "title": "Rename {{name}}",
+      "field": "Computer name",
+      "everywhere": "Every device you use shows the new name.",
+      "later": "{{name}} is out of reach. It takes the new name the next time it connects.",
+      "othersOnly": "Your other devices show the new name. Update rein on {{name}} so it keeps it.",
+      "olderComputer": "Update rein on {{name}} to rename it from here.",
+      "unreachable": "Connect to {{name}}, or sign in to rein-connect, to rename it.",
+      "hint": "Leave it empty to use its host name, {{host}}.",
+      "hintNoHost": "Leave it empty to use its host name.",
+      "tooLong": "Use at most {{max}} characters, or {{wide}} in Chinese, Japanese or Korean.",
+      "lineBreak": "A name fits on one line.",
+      "save": "Save name",
+      "failed": "Couldn't rename {{name}}",
+      "olderRelay": "This rein-connect can't rename computers yet. Update rein-connect, or run reind name on the computer.",
+      "signedOut": "Sign in to rein-connect to rename a computer that isn't connected."
+    }
   },
   "network": {
     "title": "This computer",

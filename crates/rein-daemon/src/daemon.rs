@@ -1422,6 +1422,9 @@ impl Daemon {
         );
         self.alerts.start().await;
         let uptime = Arc::new(crate::uptime::UptimeTracker::open(&config.data_dir));
+        // The name every device shows for this computer (ADR-141).
+        let computer_names =
+            crate::computer_name::ComputerNames::load(&config.data_dir, Arc::clone(&hosts));
         let state = AppState {
             manager: Arc::clone(&self.manager),
             subagents: Arc::clone(&self.subagents),
@@ -1433,6 +1436,7 @@ impl Daemon {
             git_settings: Arc::clone(&self.git_settings),
             machine_appearance: Arc::clone(&self.machine_appearance),
             hosts,
+            computer_names: Arc::clone(&computer_names),
             terminals: Arc::clone(&self.terminals),
             blobs: Arc::clone(&self.blobs),
             message_images: Arc::new(crate::message_images::MessageImages::new(
@@ -1505,6 +1509,11 @@ impl Daemon {
         }
 
         let mut remote_tasks = Vec::new();
+        // Follows `reind name` and gives rein-connect each rename made here,
+        // whenever this computer is signed in (ADR-141).
+        remote_tasks.push(tokio::spawn(
+            Arc::clone(&computer_names).run(Arc::clone(&self.connect)),
+        ));
         // Marks every five minutes this daemon runs, so a client can tell a
         // machine that is usually on from one that is often offline (ADR-115).
         remote_tasks.push(tokio::spawn(Arc::clone(&uptime).run()));
@@ -1553,6 +1562,7 @@ impl Daemon {
                 mcp.peers(),
                 Arc::clone(&devices),
                 Arc::clone(&self.hosts),
+                Arc::clone(&computer_names),
             )));
             remote_tasks.push(tokio::spawn(crate::remote::run_grant_expiry(
                 Arc::clone(service),

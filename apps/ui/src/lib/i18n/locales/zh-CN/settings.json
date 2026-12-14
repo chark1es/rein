@@ -743,7 +743,26 @@
     "addBack": "重新添加",
     "removeHere": "从此设备移除",
     "thisComputer": "这台电脑",
-    "asleep": "休眠中"
+    "asleep": "休眠中",
+    "rename": {
+      "button": "重命名 {{name}}…",
+      "label": "重命名",
+      "title": "重命名 {{name}}",
+      "field": "电脑名称",
+      "everywhere": "你使用的所有设备都会显示新名称。",
+      "later": "现在无法连接 {{name}}。它下次连接时会使用新名称。",
+      "othersOnly": "你的其他设备会显示新名称。请更新 {{name}} 上的 rein，让它保留这个名称。",
+      "olderComputer": "请先更新 {{name}} 上的 rein，才能在这里重命名它。",
+      "unreachable": "连接到 {{name}}，或登录 rein-connect，才能重命名它。",
+      "hint": "留空则使用它的主机名 {{host}}。",
+      "hintNoHost": "留空则使用它的主机名。",
+      "tooLong": "最多 {{max}} 个字符；中文、日文或韩文最多 {{wide}} 个。",
+      "lineBreak": "名称只能有一行。",
+      "save": "保存名称",
+      "failed": "无法重命名 {{name}}",
+      "olderRelay": "此 rein-connect 还不能重命名电脑。请更新 rein-connect，或在那台电脑上运行 reind name。",
+      "signedOut": "登录 rein-connect 后才能重命名未连接的电脑。"
+    }
   },
   "network": {
     "title": "这台电脑",

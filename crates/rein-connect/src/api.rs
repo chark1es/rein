@@ -33,10 +33,11 @@ use rein_protocol::{
     DeviceRenameRequest, GuestHttpRequest, LibrarySyncKind, LoginCompleteRequest,
     LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
     MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
-    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
-    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
-    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
-    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
+    MachineRenameRequest, MachineRenamed, MachineSummary, PairScope, PairingClaimCodeRequest,
+    PairingClaimRequest, PairingClaimResponse, PairingCreateRequest, PairingCreateResponse,
+    PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest, RelayFrame, RelayFrameKind,
+    RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport, UsageScope, UsageSyncRequest,
+    UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -54,8 +55,8 @@ use crate::rate_limit::RateLimiter;
 use crate::relay::RelayHub;
 use crate::store::Authenticated;
 use crate::store::{
-    AuthFlowRow, DeviceGrantRow, DeviceRow, NewDevice, NewDeviceGrant, NewSkillEntry, SessionRow,
-    Store, UserRow, user_to_wire,
+    AuthFlowRow, ComputerRenamed, DeviceGrantRow, DeviceRow, NewDevice, NewDeviceGrant,
+    NewSkillEntry, RenameTarget, SessionRow, Store, UserRow, user_to_wire,
 };
 
 /// Shared process state.
@@ -173,6 +174,7 @@ pub fn router(state: AppState) -> Router {
             put(set_host_enabled),
         )
         .route("/v1/machines/{id}/addresses", put(update_addresses))
+        .route("/v1/machines/{id}/name", put(rename_machine))
         .route("/v1/pairings", get(list_pairings).post(create_pairing))
         .route("/v1/pairings/claim", post(claim_pairing))
         .route("/v1/pairings/claim-code", post(claim_pairing_code))
@@ -392,6 +394,14 @@ impl Authed {
             return Ok(());
         }
         self.require_admin_over_device(state, target).await
+    }
+
+    /// The caller, for a computer rename the store authorises (ADR-141).
+    pub fn rename_by(&self) -> crate::store::RenameBy {
+        crate::store::RenameBy {
+            user_id: self.user.id,
+            device_id: self.device.id,
+        }
     }
 
     /// Whether the caller is an app a person signed in to, not a daemon.
@@ -648,6 +658,14 @@ fn registration_to_device(registration: &DeviceRegistration) -> Result<NewDevice
             "a daemon must register a Noise static public key",
             "Generate an X25519 key on the daemon and include it in the login request.",
         ));
+    }
+    // A daemon signs in under its computer's name, which follows the one
+    // rule every rein checks a computer's name with (ADR-141): a name a
+    // rename took can always sign in again.
+    if registration.kind == rein_protocol::ConnectDeviceKind::Daemon {
+        for candidate in std::iter::once(name).chain(registration.machine_name.as_deref()) {
+            computer_name(Some(candidate))?;
+        }
     }
     Ok(NewDevice {
         kind: registration.kind,
@@ -1877,6 +1895,31 @@ async fn rename_device(
 ) -> Result<Json<ConnectDevice>> {
     let device_id = Uuid::parse_str(&id)
         .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
+    // A computer's daemon carries the computer's name (ADR-141): renaming
+    // its row renames the computer, in the one transaction and under the one
+    // rule `PUT /v1/machines/{id}/name` uses, so another computer can't do
+    // here what it may not do there.
+    if request.name.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "invalid_device_name",
+            "device name must be 1-120 characters",
+        ));
+    }
+    if let Some(renamed) = state
+        .store
+        .rename_computer(
+            &authed.rename_by(),
+            RenameTarget::Device(device_id),
+            Some(&request.name),
+        )
+        .await?
+    {
+        let device = renamed.device.clone();
+        computer_renamed(&state, &authed, renamed).await;
+        let device = device
+            .ok_or_else(|| AppError::not_found("device_not_found", "device does not exist"))?;
+        return Ok(Json(device.to_wire()));
+    }
     authed
         .require_account_device_action(&state, device_id)
         .await?;
@@ -2191,6 +2234,72 @@ async fn list_machines(
         machines.retain(is_linked);
     }
     Ok((machine_list_headers(query.linked), Json(machines)))
+}
+
+/// Checks a computer's name with the rules every rein follows (ADR-141).
+/// `None` and a blank name mean the host name.
+fn computer_name(name: Option<&str>) -> Result<Option<String>> {
+    rein_protocol::normalize_computer_name(name.unwrap_or_default())
+        .map_err(|error| AppError::bad_request("invalid_machine_name", error.to_string()))
+}
+
+/// Records a computer's new name and tells every device of the account,
+/// once the rename committed.
+async fn computer_renamed(
+    state: &AppState,
+    authed: &Authed,
+    renamed: ComputerRenamed,
+) -> MachineRenamed {
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "machine.renamed",
+            Some("machine"),
+            Some(&renamed.machine_id.to_string()),
+            serde_json::json!({"name": renamed.name}),
+        )
+        .await
+        .ok();
+    let renamed = MachineRenamed {
+        machine_id: renamed.machine_id.to_string(),
+        name: renamed.name,
+    };
+    state
+        .relay
+        .broadcast_user(
+            authed.user.id,
+            rein_protocol::RelayServerEvent::MachineRenamed {
+                renamed: renamed.clone(),
+            },
+        )
+        .await;
+    renamed
+}
+
+/// `PUT /v1/machines/{id}/name` (ADR-141): the machine's own daemon passing
+/// on a rename made through it, or any app the person signed in to renaming
+/// a computer of the account. Another daemon may not; the rule lives in
+/// [`crate::store::Store::rename_computer`], which the Devices route shares.
+async fn rename_machine(
+    State(state): State<AppState>,
+    authed: Authed,
+    Path(id): Path<String>,
+    Json(request): Json<MachineRenameRequest>,
+) -> Result<Json<MachineRenamed>> {
+    let not_found = || AppError::not_found("machine_not_found", "machine does not exist");
+    let machine_id = Uuid::parse_str(&id).map_err(|_| not_found())?;
+    let renamed = state
+        .store
+        .rename_computer(
+            &authed.rename_by(),
+            RenameTarget::Machine(machine_id),
+            request.name.as_deref(),
+        )
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(computer_renamed(&state, &authed, renamed).await))
 }
 
 async fn update_hosts(

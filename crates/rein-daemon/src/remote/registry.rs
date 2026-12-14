@@ -185,6 +185,7 @@ impl Entry {
             device_id: self.device_id.clone(),
             provenance: self.effective_provenance(now),
             machine: self.machine.clone().map(HostId::new),
+            account: self.account && self.grant_live(now),
         })
     }
 
@@ -286,6 +287,9 @@ pub struct Authorization {
     pub provenance: Provenance,
     /// Machine a host entry stands for.
     pub machine: Option<HostId>,
+    /// Admitted through an account grant that is live now: rein-connect
+    /// vouches the device is an app of this computer's account (ADR-097).
+    pub account: bool,
 }
 
 /// A device as reported by connect, for reconciliation.

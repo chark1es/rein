@@ -214,6 +214,8 @@ export type * from "./MachineHostEnabledUpdate";
 export type * from "./MachineHostInput";
 export type * from "./MachineHostKind";
 export type * from "./MachineHostsUpdate";
+export type * from "./MachineRenameRequest";
+export type * from "./MachineRenamed";
 export type * from "./MachineSummary";
 export type * from "./MatchUnit";
 export type * from "./McpCaller";
