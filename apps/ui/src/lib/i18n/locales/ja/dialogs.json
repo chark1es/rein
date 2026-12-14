@@ -91,7 +91,7 @@
     "changeProjectNamed": "プロジェクトを変更（{{name}}）",
     "chooseProject": "プロジェクトを選択",
     "chooseFirst": "先にプロジェクトを選択してください。",
-    "chatPlaceholder": "何でも聞いてください",
+    "askAnything": "何でも聞いてください",
     "composer": "新しいスレッドのメッセージ",
     "onMachine": "{{machine}} 上",
     "fetching": "リモートを取得中…",

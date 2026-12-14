@@ -93,7 +93,7 @@
     "changeProjectNamed": "Change project ({{name}})",
     "chooseProject": "Choose a project",
     "chooseFirst": "Choose a project first.",
-    "chatPlaceholder": "Ask anything",
+    "askAnything": "Ask anything",
     "composer": "New thread message",
     "onMachine": "on {{machine}}",
     "fetching": "Fetching the remote…",

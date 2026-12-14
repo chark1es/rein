@@ -2302,6 +2302,20 @@ describe("NewThreadView drafts", () => {
     expect(group?.contains(screen.getByRole("button", { name: "Attach files" }))).toBe(false);
   });
 
+  it("asks just 'Ask anything' on a phone, with T3's plus to attach", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(textarea().placeholder).toBe("Ask anything");
+    const attach = screen.getByRole("button", { name: "Attach files" });
+    expect(attach.querySelector(".lucide-plus")).toBeTruthy();
+    expect(attach.querySelector(".lucide-paperclip")).toBeNull();
+  });
+
   it("names the computer plainly in the desktop row under the composer", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";

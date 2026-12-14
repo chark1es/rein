@@ -91,7 +91,7 @@
     "changeProjectNamed": "更换项目（{{name}}）",
     "chooseProject": "选择项目",
     "chooseFirst": "请先选择项目。",
-    "chatPlaceholder": "问点什么",
+    "askAnything": "问点什么",
     "composer": "新对话消息",
     "onMachine": "在 {{machine}} 上",
     "fetching": "正在获取远程仓库…",

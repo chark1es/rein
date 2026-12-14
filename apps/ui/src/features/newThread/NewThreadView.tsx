@@ -5,6 +5,7 @@ import {
   FolderIcon,
   MessageSquareDashedIcon,
   PaperclipIcon,
+  PlusIcon,
   RefreshCwIcon,
   XIcon,
 } from "lucide-react";
@@ -1571,8 +1572,9 @@ export function NewThreadView() {
           placeholder={
             !boundHost
               ? t("newThread.connecting")
-              : chat
-                ? t("newThread.chatPlaceholder")
+              : // T3's phone app and a chat ask just "Ask anything".
+                chat || isPhone
+                ? t("newThread.askAnything")
                 : t("newThread.placeholder")
           }
         />
@@ -1590,7 +1592,12 @@ export function NewThreadView() {
             onClick={attachments.openPicker}
             aria-label={t("newThread.attachFiles")}
           >
-            <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            {/* A plus on the phone, as T3's phone composer has. */}
+            {isPhone ? (
+              <PlusIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            ) : (
+              <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            )}
           </button>
         </Tip>
         {isPhone ? null : (

@@ -95,7 +95,7 @@
     "changeProjectNamed": "Cambiar de proyecto ({{name}})",
     "chooseProject": "Elige un proyecto",
     "chooseFirst": "Elige primero un proyecto.",
-    "chatPlaceholder": "Pregunta lo que quieras",
+    "askAnything": "Pregunta lo que quieras",
     "composer": "Mensaje del nuevo hilo",
     "onMachine": "en {{machine}}",
     "fetching": "Obteniendo el remoto…",
