@@ -31606,6 +31606,69 @@ mod tests {
         );
     }
 
+    /// The auto-resume's prompt is named as a resume, not as a message the
+    /// person sent: a workflow step follows its own turn through it, and never
+    /// through the person's next turn (ADR-152).
+    #[tokio::test]
+    async fn an_auto_resume_names_its_prompt_as_a_resume() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, harness_events) = FakeHarness::new().with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        harness_events.emit(HarnessEvent::LimitHit {
+            reset_at: Some(chrono::Utc::now() + chrono::Duration::minutes(15)),
+            auto_resume: true,
+        });
+        loop {
+            let wire = tokio::time::timeout(Duration::from_secs(10), next_event(&mut events))
+                .await
+                .expect("the limit row arrived");
+            if matches!(wire.event, Event::UsageLimitHit { .. }) {
+                break;
+            }
+        }
+        let state = manager
+            .thread_turn_state(&created.thread_id)
+            .await
+            .expect("thread");
+        assert!(state.resume_armed && state.active.is_none());
+
+        manager
+            .resume_now(&created.thread_id)
+            .await
+            .expect("the armed schedule fires");
+        let (turn, item_id) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::ItemCompleted {
+                    turn_id,
+                    item:
+                        Item::Message {
+                            role: MessageRole::User,
+                            item_id,
+                            ..
+                        },
+                    ..
+                } = next_event(&mut events).await.event
+                    && turn_id != created.turn_id
+                {
+                    return (turn_id, item_id);
+                }
+            }
+        })
+        .await
+        .expect("the resume's prompt");
+        assert_eq!(item_id, resume_item_id(&turn));
+        assert_ne!(item_id, user_item_id(&turn));
+    }
+
     /// A cancelled resume stays cancelled even when the idle exit report is the
     /// first death report after the limit.
     ///
