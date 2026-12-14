@@ -55,6 +55,7 @@ const fake = vi.hoisted(() => {
       return () => undefined;
     },
     onHostUpdateAvailable: () => () => undefined,
+    onThreadGroupsChanged: () => () => undefined,
     onMachineAppearance: () => () => undefined,
     start: () => undefined,
     stop: () => undefined,

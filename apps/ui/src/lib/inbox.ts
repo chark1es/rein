@@ -240,6 +240,12 @@ export type PartitionOptions = {
   workingSection: boolean;
   /** Project folders list Active by the last send, as T3's grouped mode does. */
   sortActiveBySend?: boolean;
+  /**
+   * Whether a thread is in a thread group its computer lists (ADR-145). A
+   * grouped thread stays with its group in Active instead of moving to
+   * Working while it runs, as in T3.
+   */
+  inGroup?: (thread: ThreadSummary) => boolean;
 };
 
 /** Splits threads into the five sections and sorts each the way T3 does. */
@@ -251,7 +257,8 @@ export function partitionThreads(
   for (const thread of threads) {
     // A side chat lives under its thread, never as a row of its own (ADR-112).
     if (thread.side_chat_of != null) continue;
-    parts[threadSection(thread, options.now, options.workingSection)].push(thread);
+    const section = threadSection(thread, options.now, options.workingSection);
+    parts[section === "working" && options.inGroup?.(thread) ? "active" : section].push(thread);
   }
   return {
     pinned: sortPinnedByOrderKey(parts.pinned),
@@ -280,7 +287,12 @@ export function withDrop(
 }
 
 /** The sidebar's layout preferences that change the partition. */
-export type InboxLayout = { workingSection: boolean; groupByProject: boolean };
+export type InboxLayout = {
+  workingSection: boolean;
+  groupByProject: boolean;
+  /** Whether a row is in a thread group its computer lists (ADR-145). */
+  inGroup?: (thread: ThreadSummary) => boolean;
+};
 
 /**
  * The partition the sidebar and the phone inbox show for the current search
@@ -308,6 +320,8 @@ export function inboxForState(state: InboxInput, now: number, layout: InboxLayou
     now,
     workingSection: layout.workingSection && !layout.groupByProject,
     sortActiveBySend: layout.groupByProject,
+    // Project folders hold Active; thread groups list only in the one list.
+    ...(layout.inGroup && !layout.groupByProject ? { inGroup: layout.inGroup } : {}),
   });
 }
 
@@ -364,6 +378,11 @@ export type InboxView = {
    * they replace Active, and a closed folder contributes none.
    */
   folders?: ReadonlyArray<readonly ThreadSummary[]> | undefined;
+  /**
+   * With thread groups listed (ADR-145), Pinned's and Active's shown rows in
+   * group order, a closed group's rows left out.
+   */
+  grouped?: { pinned: readonly ThreadSummary[]; active: readonly ThreadSummary[] } | undefined;
 };
 
 /** The Settled rows the shelf shows: its tail while open, else only the open thread. */
@@ -386,8 +405,8 @@ export function settledShown(
 export function visibleInboxOrder(parts: InboxPartition, view: InboxView): ThreadSummary[] {
   const { open, selectedId } = view;
   return [
-    ...parts.pinned,
-    ...(view.folders ? view.folders.flat() : parts.active),
+    ...(view.grouped ? view.grouped.pinned : parts.pinned),
+    ...(view.folders ? view.folders.flat() : view.grouped ? view.grouped.active : parts.active),
     ...shelfRows(parts.working, open.working, selectedId),
     ...shelfRows(parts.snoozed, open.snoozed, selectedId),
     ...settledShown(parts.settled, open.settled, view.settledCount, selectedId),

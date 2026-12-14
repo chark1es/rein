@@ -1352,6 +1352,7 @@ async fn relay_pairing_failover_and_revocation() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create a thread over the relay");

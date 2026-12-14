@@ -260,6 +260,22 @@
 }
 
 @media (max-width: 639px) {
+  /* Thread groups (ADR-145): a section with groups is still one list. Its
+     runs of loose rows and its group blocks take none of the phone list's
+     end padding; a full-width hairline parts one block from the next, and
+     the 16 px end-of-list space comes once, after the section. */
+  .q-tg-sec > .q-rows,
+  .q-tg-sec .q-tg-rows {
+    padding-bottom: 0;
+  }
+  .q-tg-sec {
+    padding-bottom: 16px;
+  }
+  .q-tg-sec > * + .q-tg,
+  .q-tg-sec > * + .q-rows {
+    margin-top: 0;
+    border-top: 1px solid var(--line);
+  }
   /* The new-thread draft on a phone, after T3 Code's new-task screen: the
      heading centred in the space between the nav bar and the composer
      (a third above, two thirds below), and the workspace row over the
