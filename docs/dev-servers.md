@@ -54,7 +54,10 @@ decision record is ADR-158 in [decisions.md](decisions.md).
   page reloads or takes an interface update, or when the app quits. A page on screen while the
   tunnel is off says so, and opens a new forward once the tunnel is back on.
 - **Reload** on a server page opens it through a live forward: if the old one stopped (the server
-  was down for longer than the grace), it starts a new one and the page moves to its address. A forward
+  was down for longer than the grace), it starts a new one and the page moves to its address.
+  **Open in browser**, in the list or on the page's toolbar, does the same before it hands the
+  browser an address, so the browser never gets a closed port; it is off while the page can't open
+  (the tunnel is off, or the computer hasn't listed the thread's servers). A forward
   outlives a dropped connection: the page's next request opens a new tunnel on the new
   connection, and a connection that is only degraded (same encrypted session, path coming back)
   keeps its open sockets. Any program on your device can connect to a forward's port while it is
