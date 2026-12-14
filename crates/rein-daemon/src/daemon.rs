@@ -2241,6 +2241,16 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The thread manager as the load sampler's list of agents (ADR-140).
+struct ManagerAgents(Arc<ThreadManager>);
+
+#[async_trait::async_trait]
+impl crate::host_load::AgentSource for ManagerAgents {
+    async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
+        self.0.live_agents().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2372,15 +2382,5 @@ mod tests {
             Some(extra.0)
         );
         assert_eq!(outside_serving_socket(&[bound("192.168.1.5:47800")]), None);
-    }
-}
-
-/// The thread manager as the load sampler's list of agents (ADR-140).
-struct ManagerAgents(Arc<ThreadManager>);
-
-#[async_trait::async_trait]
-impl crate::host_load::AgentSource for ManagerAgents {
-    async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
-        self.0.live_agents().await
     }
 }
