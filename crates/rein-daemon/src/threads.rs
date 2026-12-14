@@ -1310,6 +1310,12 @@ struct Inner {
     /// must never mirror.
     #[cfg(test)]
     stop_pause: std::sync::Mutex<Option<Arc<StopPause>>>,
+    /// Pauses a force stop just before it saves the history handoff.
+    ///
+    /// Test-only: the turn being stopped can end in this window, and the
+    /// settlement can promote the next one.
+    #[cfg(test)]
+    handoff_pause: std::sync::Mutex<Option<Arc<ForkPublishPause>>>,
 }
 
 /// A test's hold on one rewind, between its workspace reservation and its
@@ -5607,6 +5613,8 @@ impl ThreadManager {
             approval_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             stop_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            handoff_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             claim_refused: tokio::sync::Notify::new(),
         });
@@ -10564,7 +10572,7 @@ impl ThreadManager {
     ) -> Result<(), ManagerError> {
         let deadline = tokio::time::Instant::now() + self.inner.force_stop_grace();
         let handle = self.inner.handle(thread_id).await?;
-        let (generation, running, owed) = {
+        let (generation, running, dispatch, owed) = {
             let mut record = handle.lock().await;
             let Some(generation) = record.live_generation() else {
                 return Ok(());
@@ -10577,13 +10585,16 @@ impl ThreadManager {
             }
             // A turn whose prompt has not been claimed yet is not running on
             // this session; it moves to the fresh one like a queued message.
+            // Its identity (turn and dispatch) is taken here, before any
+            // await: the Stop below goes to this dispatch only, never to
+            // whatever turn is active once the history is saved.
             let running = record
                 .active
                 .as_ref()
                 .filter(|active| active.dispatch.state() != DispatchState::Pending)
-                .map(|active| active.turn_id.clone());
+                .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
             record.force_stopping = Some(generation);
-            let Some(running) = running else {
+            let Some((running, dispatch)) = running else {
                 self.inner
                     .retire_force_stopped(&handle, record, generation)
                     .await;
@@ -10592,21 +10603,37 @@ impl ThreadManager {
             let owed = record
                 .owe_history_after_retiring()
                 .then(|| record.meta.clone());
-            (generation, running, owed)
+            (generation, running, dispatch, owed)
         };
         // Saved before the Stop: whatever ends the session from here on, the
         // next one starts owing the history, across a daemon restart too.
         let owed = match owed {
             Some(meta) => {
+                #[cfg(test)]
+                self.inner.pause_handoff_save().await;
                 self.inner.save_history_handoff(&meta).await;
                 true
             }
             None => false,
         };
-        match tokio::time::timeout_at(deadline, self.interrupt(thread_id)).await {
-            Ok(Ok(())) | Err(_) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(%thread_id, %error, "force stop: the turn's stop was refused");
+        // The turn may have ended during the save, and settlement may have
+        // promoted the next one (held off this session). Only the dispatch
+        // captured above is stopped; one that already ended needs no Stop,
+        // and the loop below retires its session with the history owed.
+        let still_running = {
+            let record = handle.lock().await;
+            record.live_generation() == Some(generation)
+                && record.active.as_ref().is_some_and(|active| {
+                    active.turn_id == running && Arc::ptr_eq(&active.dispatch, &dispatch)
+                })
+        };
+        if still_running {
+            let stop = self.stop_turn(handle.clone(), running.clone(), dispatch);
+            match tokio::time::timeout_at(deadline, stop).await {
+                Ok(Ok(())) | Err(_) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%thread_id, %error, "force stop: the turn's stop was refused");
+                }
             }
         }
         loop {
@@ -10740,6 +10767,18 @@ impl ThreadManager {
             };
             (active.turn_id.clone(), Arc::clone(&active.dispatch))
         };
+        self.stop_turn(handle, turn_id, dispatch).await
+    }
+
+    /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
+    /// never claimed, or cancels one a writer already sent. A turn that has
+    /// ended is left as it is, and so is any turn that took its place.
+    async fn stop_turn(
+        &self,
+        handle: ThreadHandle,
+        turn_id: TurnId,
+        dispatch: Arc<TurnDispatch>,
+    ) -> Result<(), ManagerError> {
         match dispatch.stop() {
             StopOutcome::StoppedBeforeSend => {
                 // Whether the slot is None, Starting or Live, no prompt was
@@ -21844,6 +21883,20 @@ impl Inner {
         }
     }
 
+    /// Waits before a force stop's handoff save when a test installed a gate.
+    #[cfg(test)]
+    async fn pause_handoff_save(&self) {
+        let pause = self
+            .handoff_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.appended.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+
     /// Waits at the sweep's decision gate when a test installed one.
     #[cfg(test)]
     async fn pause_sweep(&self) {
@@ -27337,6 +27390,105 @@ mod tests {
                 && prompt.contains("the options are red and blue"),
             "the fresh session got the conversation: {prompt}"
         );
+        gate.release();
+    }
+
+    /// A force stop picks its turn before it saves the history handoff. If
+    /// that turn ends during the save and the queued one is promoted, the
+    /// Stop never reaches the promoted turn: it runs exactly once, on a fresh
+    /// session, with the history (ADR-140).
+    #[tokio::test]
+    async fn a_turn_ending_during_the_handoff_save_never_stops_the_queued_one() {
+        let (harness, gate) = FakeHarness::new()
+            .with_ignored_interrupt()
+            .with_later_completion_gate();
+        let (harness, interrupts) = harness.with_interrupt_count();
+        let (harness, sessions) = harness.with_session_count();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let (harness, injector) = harness.with_event_injector();
+        let killer = Arc::new(FakeKiller::default());
+        let (manager, thread_id, mut events, _workspace) =
+            unresumable_acp_thread(harness, &killer, Duration::from_secs(30)).await;
+
+        manager
+            .send_message(&thread_id, "turn-a".into(), Vec::new())
+            .await
+            .expect("send A");
+        wait_until_running(&manager, &thread_id).await;
+        manager
+            .send_message(&thread_id, "apply the second option".into(), Vec::new())
+            .await
+            .expect("queue B");
+        let pause = Arc::new(ForkPublishPause::default());
+        *manager
+            .inner
+            .handoff_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        let stop = tokio::spawn({
+            let manager = manager.clone();
+            let thread_id = thread_id.clone();
+            async move { manager.force_stop_agent(&thread_id, None).await }
+        });
+        pause.appended.notified().await;
+
+        // A finishes on its own while the handoff is being saved; settlement
+        // promotes B, which the force stop holds off the old session.
+        injector.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        });
+        let (_, a) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("A ends");
+        assert_eq!(a, TurnStatus::Completed);
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let promoted = handle
+                .lock()
+                .await
+                .active
+                .as_ref()
+                .is_some_and(|active| active.dispatch.state() == DispatchState::Pending);
+            if promoted {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "B was never promoted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        pause.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("the stop retired the session without waiting out its grace")
+            .expect("join")
+            .expect("force stop");
+        let (_, b) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("B runs and ends");
+        assert_eq!(b, TurnStatus::Completed, "B ran instead of being stopped");
+        assert_eq!(interrupts.get(), 0, "no Stop reached any turn");
+        assert_eq!(sessions.get(), 2, "B ran on a fresh session");
+        let b_sends = prompts
+            .get()
+            .iter()
+            .filter(|prompt| prompt.contains("apply the second option"))
+            .count();
+        assert_eq!(b_sends, 1, "B was sent exactly once");
+        let prompt = prompt_for(&prompts, "apply the second option");
+        assert!(
+            prompt.contains("Earlier conversation history")
+                && prompt.contains("the options are red and blue"),
+            "the fresh session got the conversation: {prompt}"
+        );
+        assert!(killer.ended().is_empty(), "nothing needed killing");
+        assert_eq!(handle.lock().await.force_stopping, None);
         gate.release();
     }
 

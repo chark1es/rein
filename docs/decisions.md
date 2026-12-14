@@ -10440,7 +10440,10 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   `Interrupt`) first marks the live session's generation as retiring (`force_stopping`). While
   the slot holds that generation nothing is delivered to it (`advance_queue`, `deliver` and
   `claim_delivery` all check), so a message queued behind the stopped turn is promoted but held,
-  and runs once, on a fresh session. It then interrupts the running turn; the Stop and the turn's
+  and runs once, on a fresh session. It then interrupts the running turn, the one it captured
+  (turn and dispatch) under that first lock: if that turn ended while the history was being
+  saved and the next one was promoted, no Stop goes out and the session is simply retired, so
+  the promoted turn is never stopped in its place. The Stop and the turn's
   settlement share one 3 s deadline, so a wedged adapter holds the request for 3 s, not 6. If
   the turn ended, the session is retired as an idle one is (ADR-123), the hold is lifted and the
   held turn advances: the next start waits for the old process to be gone. If not, the harness's
