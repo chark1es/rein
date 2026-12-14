@@ -8224,7 +8224,10 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
     // ADR-141: a computer renamed under Devices before computer names is
     // renamed itself, so its daemon takes that name; one nobody renamed
     // keeps its machine's.
-    let renamed_machine = renamed_pc.device.machine_id.expect("a daemon has a machine");
+    let renamed_machine = renamed_pc
+        .device
+        .machine_id
+        .expect("a daemon has a machine");
     let plain_machine = plain_pc.device.machine_id.expect("a daemon has a machine");
     for _ in 0..2 {
         sqlx::raw_sql(include_str!(
@@ -8562,7 +8565,10 @@ async fn another_computer_renames_a_computer_by_neither_route() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
         assert_eq!(answer["code"], "machine_rename_forbidden", "{answer}");
     }
-    assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "atlas");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas"
+    );
     let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
     assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
 
@@ -8575,14 +8581,20 @@ async fn another_computer_renames_a_computer_by_neither_route() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["name"], "mine");
     let heard = next_event(&mut watcher, |event| {
-        matches!(event, rein_protocol::RelayServerEvent::MachineRenamed { .. })
+        matches!(
+            event,
+            rein_protocol::RelayServerEvent::MachineRenamed { .. }
+        )
     })
     .await;
     let rein_protocol::RelayServerEvent::MachineRenamed { renamed } = heard else {
         unreachable!()
     };
     assert_eq!(renamed.name, "mine", "a refused rename was broadcast");
-    assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "mine");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "mine"
+    );
 }
 
 /// A computer's name fits in what rein-connect keeps (ADR-141): 41 Chinese
@@ -8619,7 +8631,10 @@ async fn a_name_over_the_bytes_rein_connect_keeps_changes_nothing() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
         assert_eq!(answer["code"], "invalid_machine_name", "{answer}");
     }
-    assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "atlas");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas"
+    );
     let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
     assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
 
@@ -8639,7 +8654,10 @@ async fn a_name_over_the_bytes_rein_connect_keeps_changes_nothing() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["name"], fits.as_str());
     let heard = next_event(&mut watcher, |event| {
-        matches!(event, rein_protocol::RelayServerEvent::MachineRenamed { .. })
+        matches!(
+            event,
+            rein_protocol::RelayServerEvent::MachineRenamed { .. }
+        )
     })
     .await;
     let rein_protocol::RelayServerEvent::MachineRenamed { renamed } = heard else {
@@ -8739,7 +8757,10 @@ async fn signing_in_again_keeps_a_rename_made_while_signed_out() {
     let (status, answer) = send(&state, rename(&phone, "Studio")).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     sign_in_again().await;
-    assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "Studio");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Studio"
+    );
     let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
     assert_eq!(row["name"], "Studio", "{row}");
 
@@ -8755,6 +8776,8 @@ async fn signing_in_again_keeps_a_rename_made_while_signed_out() {
     };
     let (status, answer) = send(&state, rename(&pc_again, "Desk")).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "Desk");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Desk"
+    );
 }
-
