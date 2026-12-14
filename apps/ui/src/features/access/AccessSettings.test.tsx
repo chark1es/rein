@@ -6,7 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: vi.fn() }),
+  // The Preview tunnel section follows the client's hello (ADR-139).
+  getClient: () => ({
+    request: vi.fn(),
+    onReady: () => () => undefined,
+    onStatus: () => () => undefined,
+  }),
+  onClientChange: () => () => undefined,
   pushToast: vi.fn(),
   useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
 }));
