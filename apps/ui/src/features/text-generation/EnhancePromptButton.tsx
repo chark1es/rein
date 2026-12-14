@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import type { HarnessKind } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
+import { translateNamespace } from "@/lib/i18n";
 import { getClient, navigate, pushToast, threadTarget, useApp } from "@/lib/store/appStore";
 import { readPromptInstructions, readPromptModel } from "./promptModel";
 
@@ -28,7 +29,7 @@ export function EnhancePromptButton({
   disabled: boolean;
   onChange: (text: string) => void;
 }) {
-  const { t } = useTranslation(["composer", "settings"]);
+  const { t } = useTranslation("composer");
   const machine = useApp((state) => state.focus);
   const [status, setStatus] = useState<"idle" | "busy" | "retry">("idle");
   const busy = status === "busy";
@@ -74,7 +75,9 @@ export function EnhancePromptButton({
         {
           type: "enhance_prompt",
           prompt: text,
-          instructions: readPromptInstructions(key) ?? t("settings:chat.defaultPrompt"),
+          instructions:
+            readPromptInstructions(key) ??
+            (await translateNamespace("settings", "chat.defaultPrompt")),
           harness: choice && "harness" in choice ? choice.harness : harness,
           model: choice?.model ?? model,
           generator_id: choice && "generator_id" in choice ? choice.generator_id : null,

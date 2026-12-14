@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -10,6 +11,8 @@ const renameThread = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/lib/store/appStore", () => ({ renameThread }));
 
 import { RenameThreadDialog } from "./RenameThreadDialog";
+
+await ensureNamespaces(["dialogs"]);
 
 const THREAD = "th_1" as never;
 

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { inheritedModel } from "./DelegateDialog";
+
+await ensureNamespaces(["dialogs"]);
 
 describe("inheritedModel", () => {
   it("keeps the parent's model when the child keeps the parent's harness", () => {

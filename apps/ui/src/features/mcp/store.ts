@@ -32,7 +32,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
-import { MCP_HARNESSES } from "./labels";
+import { MCP_HARNESSES } from "./status";
 
 export type McpState = {
   servers: McpServerView[];
@@ -226,7 +226,7 @@ export async function resolveMcpSync(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("library:mcp.sync.resolveFailed"),
+      title: i18n.t("shell:mcp.syncResolveFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -261,7 +261,7 @@ export async function confirmMcpMachine(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("library:mcp.sync.confirmFailed"),
+      title: i18n.t("shell:mcp.syncConfirmFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });

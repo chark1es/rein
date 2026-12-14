@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { SnoozePresetSetting, ThreadLifecycleSettings } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   request: vi.fn(),
@@ -27,6 +27,8 @@ import {
 } from "@/features/threads/lifecycleSettings";
 import { DEFAULT_SNOOZE_PRESETS } from "@/lib/snooze";
 import { SnoozeOptionsSettings } from "./SnoozeOptionsSettings";
+
+await ensureNamespaces(["settings"]);
 
 const base = { auto_settle_after_days: 7, settle_on_merge: true, keep_pull_requests: false };
 let stored: ThreadLifecycleSettings;

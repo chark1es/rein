@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type {
   ClientRequest,
   ForgeAccount,
@@ -14,7 +14,7 @@ import type {
   ForgeRepoRef,
   ResponseBody,
 } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {
   forge: "github",
@@ -457,6 +457,9 @@ vi.mock("@/features/projects/store", () => ({
 
 import { IssuesPage } from "./IssuesPage";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.issues);
 
 function resetTracker(
   options: {

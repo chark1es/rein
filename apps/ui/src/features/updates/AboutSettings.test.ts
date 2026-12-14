@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import type { AppUpdateState } from "@/lib/platform/appUpdate";
 
 import { aboutStatus } from "./AboutSettings";
+
+await ensureNamespaces(["settings"]);
 
 function state(overrides: Partial<AppUpdateState> = {}): AppUpdateState {
   return {

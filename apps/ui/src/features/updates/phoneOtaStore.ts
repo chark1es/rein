@@ -112,9 +112,14 @@ async function refresh(): Promise<void> {
 
 /**
  * Connects to the shell once, from the app's first render. Does nothing off
- * the phone.
+ * the phone. When `waitForReady` is given, waits for it to resolve before
+ * confirming the OTA bundle so a broken lazy core chunk stays on probation
+ * and rolls back on the next launch (ADR-120).
  */
-export async function startPhoneOta(api: OtaBridge | null = phoneOtaBridge()): Promise<void> {
+export async function startPhoneOta(
+  api: OtaBridge | null = phoneOtaBridge(),
+  waitForReady?: () => Promise<unknown>,
+): Promise<void> {
   if (started || !api) return;
   started = true;
   bridge = api;
@@ -122,7 +127,16 @@ export async function startPhoneOta(api: OtaBridge | null = phoneOtaBridge()): P
   // is in the status read below, and one that lands after it raises the event.
   // The shell never relies on the page having listened (ADR-120).
   window.addEventListener(OTA_STAGED_EVENT, onStaged);
-  // The app shell has rendered: this interface works, keep it.
+  if (waitForReady) {
+    try {
+      await waitForReady();
+    } catch {
+      // Leave the bundle on probation so the next launch rolls it back.
+      await refresh();
+      return;
+    }
+  }
+  // The app shell and core thread view are ready: this interface works, keep it.
   await api.markHealthy().catch(() => undefined);
   await refresh();
 }

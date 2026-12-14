@@ -39,8 +39,10 @@ import {
   useSkills,
 } from "@/features/skills/store";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { LibraryErrorBanner } from "./LibraryErrorBanner";
+
+await ensureNamespaces(["dialogs", "library", "settings"]);
 
 const github: McpServerView = {
   id: "srv_1",

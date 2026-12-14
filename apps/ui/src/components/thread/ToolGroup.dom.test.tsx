@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
+
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-
 import type { ThreadSummary, ToolCall } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn, TurnItem } from "@/lib/store/projection";
 import { setToolCallMode } from "@/lib/toolCallMode";
 import { resetOpenRows } from "./ToolCard";
 import { TurnBlock } from "./TurnBlock";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

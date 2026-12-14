@@ -2,12 +2,14 @@
 
 import { act, cleanup, render, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-
 import type { MachineSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { getRemoteState, remoteStore } from "./remoteStore";
 import { LiveHostsForm } from "./SettingsRemote";
+
+await ensureNamespaces(["settings"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

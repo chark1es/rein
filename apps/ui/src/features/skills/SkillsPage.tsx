@@ -472,7 +472,7 @@ export function SkillsPage() {
   const loading = useSkills((state) => state.loading);
   const error = useSkills((state) => state.error);
   const errorAction = useSkills((state) => state.errorAction);
-  const { t } = useTranslation(["library", "settings", "dialogs", "common"]);
+  const { t } = useTranslation(["library", "sidebar", "dialogs", "common"]);
   const conflicts = useSkills((state) => state.conflicts);
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -501,10 +501,10 @@ export function SkillsPage() {
 
   return (
     <>
-      <main className="q-main" aria-label={t("settings:nav.skills")}>
+      <main className="q-main" aria-label={t("sidebar:settingsNav.skills")}>
         {isPhone ? (
           <PhoneLargeTitle
-            title={t("settings:nav.skills")}
+            title={t("sidebar:settingsNav.skills")}
             back={<PhoneSettingsBack />}
             summary={loading && !inventory ? <SummarySkeleton width={150} /> : summary}
             actions={
@@ -530,7 +530,7 @@ export function SkillsPage() {
             {isPhone ? null : (
               <div className="mb-5 flex flex-wrap items-start gap-3">
                 <div className="grow basis-0">
-                  <h1 className="text-xl font-semibold">{t("settings:nav.skills")}</h1>
+                  <h1 className="text-xl font-semibold">{t("sidebar:settingsNav.skills")}</h1>
                   <div className="q-muted mt-1">
                     {loading && !inventory ? <SummarySkeleton width={260} /> : summary}
                   </div>

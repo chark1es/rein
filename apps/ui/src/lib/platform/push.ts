@@ -8,7 +8,7 @@
  * here branches on the platform beyond detecting it.
  */
 
-import { i18n } from "@/lib/i18n";
+import { translateNamespace } from "@/lib/i18n";
 
 type TauriInternals = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -99,7 +99,7 @@ export async function nativeRequestPushPermission(): Promise<void> {
 export async function nativePushToken(): Promise<string> {
   const api = internals();
   if (!api || !deviceAlertsShell()) {
-    throw new Error(i18n.t("settings:notifications.phoneAppOnly"));
+    throw new Error(await translateNamespace("settings", "notifications.phoneAppOnly"));
   }
   try {
     return await api.invoke<string>("push_token");

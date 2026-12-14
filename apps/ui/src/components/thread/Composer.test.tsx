@@ -207,6 +207,7 @@ vi.mock("@/features/voice/DictationButton", () => ({
   ),
 }));
 
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { quoteBlock } from "@/features/composer/cite";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
@@ -224,9 +225,12 @@ import {
   writeReferences,
 } from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { Composer } from "./Composer";
+
+// The thread loader's own production list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const HOST = "host_ui";
 const THREAD = "thread_ui";
@@ -536,6 +540,8 @@ describe("Prompt enhancement", () => {
         <Composer summary={{ ...summary, model: "default", reported_model: "detected" }} />
       </WorkspaceFilesContext.Provider>,
     );
+    // Enhance reads the default prompt's catalogue before it sends.
+    await waitFor(() => expect(mock.request).toHaveBeenCalledTimes(1));
     await act(async () => resolve({ type: "prompt_enhanced", text: "revised" }));
     expect(textarea().value).toBe("revised");
   });
@@ -557,6 +563,7 @@ describe("Prompt enhancement", () => {
     );
     fireEvent.change(input, { target: { value: "new" } });
     fireEvent.change(input, { target: { value: "old" } });
+    await waitFor(() => expect(mock.request).toHaveBeenCalledTimes(1));
     await act(async () => resolve({ type: "prompt_enhanced", text: "too late" }));
     expect(input.value).toBe("old");
     expect(readThreadDraft(HOST, THREAD)).toBe("old");

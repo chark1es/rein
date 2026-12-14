@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-
 import type { FsFileContent } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import {
   PREVIEW_MAX_ASSET_BYTES,
   PREVIEW_MAX_DOCUMENT_BYTES,
@@ -9,6 +9,8 @@ import {
 } from "./htmlPreview";
 import { loadPreview, type PreviewLoad, type PreviewReader } from "./loadPreview";
 import { describePreviewFailure } from "./PreviewPanel";
+
+await ensureNamespaces(["ide", "preview"]);
 
 /** The failure as the panel words it, in English. */
 function words(load: PreviewLoad): { title: string; detail: string } | null {

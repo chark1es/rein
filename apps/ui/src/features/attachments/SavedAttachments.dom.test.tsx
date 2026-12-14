@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { Attachment, AttachmentId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const fetched = vi.hoisted(() => [] as string[]);
 
@@ -20,6 +21,8 @@ vi.mock("./use-blob", () => ({
 }));
 
 import { MessageAttachments } from "./MessageAttachments";
+
+await ensureNamespaces(["composer"]);
 
 afterEach(() => {
   cleanup();

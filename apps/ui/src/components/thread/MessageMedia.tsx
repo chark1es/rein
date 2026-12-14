@@ -22,7 +22,7 @@ import { useTranslation } from "react-i18next";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ImageViewer } from "@/features/attachments/ImageViewer";
+import { LazyImageViewer } from "@/features/attachments/LazyMedia";
 import {
   blobAsAttachment,
   type ResolvedImage,
@@ -111,7 +111,7 @@ export function MessageGallery({ children }: { children: ReactNode }) {
     <GalleryContext.Provider value={gallery}>
       {children}
       {open ? (
-        <ImageViewer
+        <LazyImageViewer
           images={open.images}
           index={open.index}
           client={client}

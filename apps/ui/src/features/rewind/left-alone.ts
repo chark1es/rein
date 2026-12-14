@@ -15,6 +15,6 @@ export function leftAloneList(paths: readonly string[] | undefined): string | nu
   const shown = paths.slice(0, 4);
   const rest = paths.length - shown.length;
   if (rest <= 0) return formatList(shown, "conjunction", "narrow");
-  const more = i18n.t("dialogs:rewind.ignoredMore", { count: rest });
+  const more = i18n.t("shell:rewind.ignoredMore", { count: rest });
   return formatList([...shown, more], "conjunction", "long");
 }

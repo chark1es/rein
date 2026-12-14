@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BlobInfo } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import {
+  type AttachmentUploader,
   createUploadSnapshot,
   describeUploadFailure,
   formatBytes,
@@ -12,6 +13,8 @@ import {
   type UploadSnapshot,
   validateFile,
 } from "./upload";
+
+await ensureNamespaces(["composer"]);
 
 function blob(overrides: Partial<BlobInfo> = {}): BlobInfo {
   return {
@@ -192,6 +195,48 @@ describe("formatBytes", () => {
     expect(formatBytes(1023)).toBe("1,023 B");
     expect(formatBytes(1024)).toBe("1.0 KiB");
     expect(formatBytes(1024 * 1024)).toBe("1.0 MiB");
+  });
+  it("never calls begin_upload when cancelled while the lazy blake3 hasher import is pending", async () => {
+    vi.resetModules();
+    let releaseHasher!: (mod: { blake3Hex: (bytes: Uint8Array) => string }) => void;
+    vi.doMock(
+      "./blake3",
+      () =>
+        new Promise<{ blake3Hex: (bytes: Uint8Array) => string }>((resolve) => {
+          releaseHasher = resolve;
+        }),
+    );
+    try {
+      const { AttachmentUploader: FreshUploader } = await import("./upload");
+      const request = vi.fn(async () => ({
+        type: "upload_started" as const,
+        upload: { upload_id: "u1", stream_id: 1, chunk_size: 4096 },
+      }));
+      const fakeClient = {
+        request,
+        sendBinary: vi.fn(),
+        onBinary: () => () => undefined,
+      } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
+
+      const uploader = new FreshUploader(fakeClient, new File(["hello"], "note.txt"));
+      const runPromise = uploader.start();
+
+      // Wait until file bytes are read and the lazy `./blake3` import is pending.
+      await vi.waitFor(() => expect(releaseHasher).toBeTypeOf("function"));
+
+      uploader.cancel();
+      expect(uploader.getSnapshot().phase).toBe("cancelled");
+
+      // Resolving the deferred hasher after cancellation must not start an upload.
+      releaseHasher({ blake3Hex: () => "ab".repeat(32) });
+      const result = await runPromise;
+      expect(result).toBeNull();
+      expect(uploader.getSnapshot().phase).toBe("cancelled");
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("./blake3");
+      vi.resetModules();
+    }
   });
 });
 

@@ -6,10 +6,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/store/appStore", () => ({ navigate: vi.fn() }));
 
 import { pairMachine, remoteStore } from "@/features/remote/remoteStore";
-import { i18n, setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 import { navigate } from "@/lib/store/appStore";
 
 import { PairingPage } from "./PairingPage";
+
+await ensureNamespaces(["pairing", "settings"]);
 
 const initial = remoteStore.getState();
 
@@ -146,7 +148,7 @@ describe("Pairing page", () => {
       ),
     ).toBeTruthy();
     await act(() => setLocalePreference("ja"));
-    expect(screen.getByText(i18n.t("pairing:errors.signInToScan"))).toBeTruthy();
+    expect(screen.getByText(i18n.t("shell:pairingErrors.signInToScan"))).toBeTruthy();
     expect(screen.queryByText(/Sign in to rein-connect first/)).toBeNull();
   });
 
@@ -204,12 +206,10 @@ describe("Pairing page", () => {
       ["ja", "ペアリングを完了できませんでした。"],
     ] as const) {
       await act(() => setLocalePreference(locale));
-      expect(i18n.t("pairing:errors.claimFailed"), locale).toBe(claimFailed);
+      expect(i18n.t("shell:pairingErrors.claimFailed"), locale).toBe(claimFailed);
     }
     await act(() => setLocalePreference("es"));
-    expect(i18n.t("settings:devices.toasts.pairingFailed")).toBe(
-      "No se pudo crear la vinculación.",
-    );
+    expect(i18n.t("shell:remoteToasts.pairingFailed")).toBe("No se pudo crear la vinculación.");
   });
 
   it("waits for the host in the active language", async () => {

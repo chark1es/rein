@@ -3,6 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const summary = {
@@ -109,6 +110,8 @@ vi.mock("@tanstack/react-virtual", () => ({
 }));
 
 import { ThreadStream } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 describe("ThreadStream queue rows", () => {
   afterEach(() => cleanup());

@@ -2,31 +2,19 @@ import i18n, { type Resource, type ResourceLanguage } from "i18next";
 import { useSyncExternalStore } from "react";
 import { initReactI18next } from "react-i18next";
 
-import enCommands from "./locales/en/commands.json";
 import enCommon from "./locales/en/common.json";
-import enComposer from "./locales/en/composer.json";
-import enDialogs from "./locales/en/dialogs.json";
-import enIde from "./locales/en/ide.json";
-import enIssues from "./locales/en/issues.json";
-import enLibrary from "./locales/en/library.json";
-import enMemory from "./locales/en/memory.json";
-import enPairing from "./locales/en/pairing.json";
-import enPreview from "./locales/en/preview.json";
-import enPullRequests from "./locales/en/pullRequests.json";
-import enSettings from "./locales/en/settings.json";
 import enShell from "./locales/en/shell.json";
 import enSidebar from "./locales/en/sidebar.json";
 import enThread from "./locales/en/thread.json";
-import enUsage from "./locales/en/usage.json";
-import enWelcome from "./locales/en/welcome.json";
 
 /**
  * UI translations.
  *
- * English is the source language and is bundled with the app, so a missing
- * key in any other language falls back to the English text, never to the raw
- * key. The other catalogues load on demand when the person (or their system)
- * picks that language, so switching applies at once without a reload.
+ * English is the source language, so a missing key in any other language falls
+ * back to the English text, never to the raw key. Only the four startup
+ * namespaces (`common`, `shell`, `sidebar`, `thread`) ship in the startup
+ * bundle; every other English namespace and every non-English catalogue loads
+ * on demand when its screen opens or when the person picks that language.
  *
  * See docs/i18n.md for how to add a string, an area or a language.
  */
@@ -58,6 +46,10 @@ export const NAMESPACES = [
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 
+/** Namespaces bundled at startup for first paint (shell, sidebar, thread frame). */
+export const STARTUP_NAMESPACES = ["common", "shell", "sidebar", "thread"] as const;
+export type StartupNamespace = (typeof STARTUP_NAMESPACES)[number];
+
 export const DEFAULT_LOCALE: Locale = "en";
 
 /** Each language in its own name, for the Language picker. */
@@ -74,35 +66,24 @@ export const LOCALE_NAMES: Record<Locale, string> = {
  */
 export const englishResources = {
   common: enCommon,
-  commands: enCommands,
-  composer: enComposer,
-  dialogs: enDialogs,
-  ide: enIde,
-  issues: enIssues,
-  library: enLibrary,
-  memory: enMemory,
-  pairing: enPairing,
-  preview: enPreview,
-  pullRequests: enPullRequests,
-  settings: enSettings,
   shell: enShell,
   sidebar: enSidebar,
   thread: enThread,
-  usage: enUsage,
-  welcome: enWelcome,
 } as const;
 
 const STORAGE_KEY = "rein.locale";
 
 /**
- * Lazily loaded catalogues for every language but English. Vite turns each
- * JSON file into its own chunk, so a person who never leaves English never
- * downloads the others. English is imported above and left out here, so it is
- * not also offered as a dynamic chunk.
+ * Lazily loaded catalogues for every non-startup English namespace and every
+ * other language. Vite turns each JSON file into its own chunk, so first paint
+ * only downloads the four startup namespaces for the active language.
  */
 const catalogueLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>([
   "./locales/*/*.json",
-  "!./locales/en/*.json",
+  "!./locales/en/common.json",
+  "!./locales/en/shell.json",
+  "!./locales/en/sidebar.json",
+  "!./locales/en/thread.json",
 ]);
 
 /**
@@ -172,20 +153,102 @@ export function resolveLocale(pref: LocalePreference): Locale {
   return pref === "system" ? systemLocale() : pref;
 }
 
-const loaded = new Set<Locale>([DEFAULT_LOCALE]);
+/** Namespaces the app has needed so far; a language switch reloads all of them. */
+const requestedNamespaces = new Set<Namespace>(STARTUP_NAMESPACES);
+const loadedBundles = new Set<string>(
+  STARTUP_NAMESPACES.map((namespace) => `${DEFAULT_LOCALE}/${namespace}`),
+);
+const inFlightBundles = new Map<string, Promise<void>>();
+
+function loadBundle(locale: Locale, namespace: Namespace): Promise<void> {
+  const key = `${locale}/${namespace}`;
+  if (loadedBundles.has(key)) return Promise.resolve();
+  const existing = inFlightBundles.get(key);
+  if (existing) return existing;
+  const loader = catalogueLoaders[`./locales/${locale}/${namespace}.json`];
+  if (!loader) {
+    loadedBundles.add(key);
+    return Promise.resolve();
+  }
+  const promise = loader()
+    .then((module) => {
+      i18n.addResourceBundle(locale, namespace, module.default, true, false);
+      loadedBundles.add(key);
+    })
+    .finally(() => {
+      inFlightBundles.delete(key);
+    });
+  inFlightBundles.set(key, promise);
+  return promise;
+}
+
+/**
+ * Loads `namespaces` for English (the fallback) and the active language so a
+ * lazily loaded screen renders with its translations ready on frame one.
+ */
+export async function ensureNamespaces(namespaces: readonly Namespace[]): Promise<void> {
+  if (namespaces.length === 0) return;
+  const locale = activeLocale();
+  const tasks: Promise<void>[] = [];
+  for (const namespace of namespaces) {
+    requestedNamespaces.add(namespace);
+    tasks.push(loadBundle(DEFAULT_LOCALE, namespace));
+    if (locale !== DEFAULT_LOCALE) tasks.push(loadBundle(locale, namespace));
+  }
+  await Promise.all(tasks);
+}
+
+/**
+ * Loads `namespace` before formatting `key`, for async startup paths that
+ * format a string from a non-startup catalogue on error.
+ */
+export async function translateNamespace(
+  namespace: Namespace,
+  key: string,
+  options?: Record<string, unknown>,
+): Promise<string> {
+  await ensureNamespaces([namespace]);
+  return String(i18n.t(`${namespace}:${key}` as never, options as never));
+}
 
 async function loadCatalogues(locale: Locale): Promise<void> {
-  if (loaded.has(locale)) return;
-  await Promise.all(
-    NAMESPACES.map(async (namespace) => {
-      const load = catalogueLoaders[`./locales/${locale}/${namespace}.json`];
-      if (!load) return;
-      const module = await load();
-      i18n.addResourceBundle(locale, namespace, module.default, true, true);
-    }),
-  );
-  loaded.add(locale);
+  await Promise.all([...requestedNamespaces].map((namespace) => loadBundle(locale, namespace)));
 }
+
+/**
+ * Safety net for components that call `useTranslation("settings")` outside a
+ * lazy-pane loader: i18next asks this backend for any namespace not yet in
+ * memory and re-renders once its JSON chunk arrives.
+ */
+const lazyBackend = {
+  type: "backend" as const,
+  init() {},
+  read(
+    language: string,
+    namespace: string,
+    callback: (error: unknown, data: ResourceLanguage[string] | false) => void,
+  ) {
+    if (!(LOCALES as readonly string[]).includes(language)) {
+      callback(null, false);
+      return;
+    }
+    const loader = catalogueLoaders[`./locales/${language}/${namespace}.json`];
+    if (!loader) {
+      callback(null, false);
+      return;
+    }
+    if ((NAMESPACES as readonly string[]).includes(namespace)) {
+      requestedNamespaces.add(namespace as Namespace);
+    }
+    void loader().then(
+      (module) => {
+        loadedBundles.add(`${language}/${namespace}`);
+        callback(null, module.default);
+      },
+      (error) => callback(error, false),
+    );
+  },
+};
 
 function setDocumentLanguage(locale: string): void {
   if (typeof document === "undefined") return;
@@ -212,28 +275,36 @@ async function applyLocale(locale: Locale): Promise<void> {
   await i18n.changeLanguage(locale);
 }
 
-i18n.use(initReactI18next).init({
-  lng: DEFAULT_LOCALE,
-  fallbackLng: DEFAULT_LOCALE,
-  supportedLngs: [...LOCALES],
-  // Keep `zh-CN` as one code; i18next would otherwise also look for `zh`.
-  load: "currentOnly",
-  ns: [...NAMESPACES],
-  defaultNS: "common",
-  resources: { en: englishResources } as unknown as Resource,
-  // English is bundled, so the first render never waits.
-  initAsync: false,
-  interpolation: {
-    // React escapes text already.
-    escapeValue: false,
-  },
-  returnNull: false,
-  // An empty value is deliberate (no second line, no space between Chinese
-  // or Japanese sentences), so it is returned as is, not replaced by English.
-  // The catalogue test allows "" only where English is empty too or the key
-  // is a sentence separator.
-  returnEmptyString: true,
-});
+i18n
+  .use(lazyBackend)
+  .use(initReactI18next)
+  .init({
+    lng: DEFAULT_LOCALE,
+    fallbackLng: DEFAULT_LOCALE,
+    supportedLngs: [...LOCALES],
+    // Keep `zh-CN` as one code; i18next would otherwise also look for `zh`.
+    load: "currentOnly",
+    ns: [...STARTUP_NAMESPACES],
+    defaultNS: "common",
+    resources: { en: { ...englishResources } } as unknown as Resource,
+    partialBundledLanguages: true,
+    // Startup English is bundled, so the first render never waits.
+    initAsync: false,
+    react: {
+      // Lazy namespaces never suspend components outside a pane boundary.
+      useSuspense: false,
+    },
+    interpolation: {
+      // React escapes text already.
+      escapeValue: false,
+    },
+    returnNull: false,
+    // An empty value is deliberate (no second line, no space between Chinese
+    // or Japanese sentences), so it is returned as is, not replaced by English.
+    // The catalogue test allows "" only where English is empty too or the key
+    // is a sentence separator.
+    returnEmptyString: true,
+  });
 
 i18n.on("languageChanged", (lng) => {
   setDocumentLanguage(lng);

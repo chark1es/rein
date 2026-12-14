@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   canRecord,
@@ -10,6 +11,8 @@ import {
 } from "./engine";
 import { insertTranscript } from "./insert";
 import { recordingMimeType } from "./session";
+
+await ensureNamespaces(["composer"]);
 
 const none: DictationAbilities = { browserSpeech: false, recorder: false, hostReady: false };
 

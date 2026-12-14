@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 
 const mock = vi.hoisted(() => ({
@@ -121,7 +122,10 @@ const prices: UsagePrices = {
   merged,
 };
 
-beforeAll(installPopupStubs);
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
+  installPopupStubs();
+});
 
 beforeEach(() => {
   mock.app.connection.status = "online";

@@ -35,7 +35,7 @@ export function UseThisMachineButton({
   onUseLocal?: () => void;
   className?: string;
 }) {
-  const { t } = useTranslation("settings", { keyPrefix: "localMachine" });
+  const { t } = useTranslation("shell", { keyPrefix: "localMachine" });
   const stored = useStoredRemoteName();
   const name = machineName ?? stored;
   if (!name) return null;

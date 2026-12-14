@@ -9,16 +9,11 @@ import {
 import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { CreatePullRequestDialog, GitActionsDialog } from "@/components/thread/GitActionsDialog";
-import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  CreatePullRequestDialog,
+  GitActionsDialog,
+  GitDefaultBranchConfirmDialog,
+} from "@/components/shell/lazyDialogs";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { CollapsedLabelTip, Tip } from "@/components/ui/tooltip";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
@@ -550,46 +545,37 @@ export function GitActions({
           void refresh(true);
         }}
       />
-      <Dialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("gitButton.confirm.title", { branch: confirmBranch })}</DialogTitle>
-            <DialogDescription>
-              {confirmUnknownRepo
-                ? t("gitButton.confirm.bodyUnknown", {
-                    branch: confirmBranch,
-                    repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
-                  })
-                : confirmRepo
-                  ? t("gitButton.confirm.bodyFork", {
-                      branch: confirmBranch,
-                      repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
-                    })
-                  : t("gitButton.confirm.body", { branch: confirmBranch })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirming(null)}>
-              {t("common:cancel")}
-            </Button>
-            <Button
-              onClick={() => {
-                const pending = confirming;
-                setConfirming(null);
-                if (pending) {
-                  void runChain(pending.action, {
-                    confirmed: true,
-                    pinned: pending.status,
-                    pinnedForge: pending.forge,
-                  });
-                }
-              }}
-            >
-              {t("gitButton.confirm.continue", { branch: confirmBranch })}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <GitDefaultBranchConfirmDialog
+        open={confirming !== null}
+        title={t("gitButton.confirm.title", { branch: confirmBranch })}
+        description={
+          confirmUnknownRepo
+            ? t("gitButton.confirm.bodyUnknown", {
+                branch: confirmBranch,
+                repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
+              })
+            : confirmRepo
+              ? t("gitButton.confirm.bodyFork", {
+                  branch: confirmBranch,
+                  repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                })
+              : t("gitButton.confirm.body", { branch: confirmBranch })
+        }
+        cancelLabel={t("common:cancel")}
+        continueLabel={t("gitButton.confirm.continue", { branch: confirmBranch })}
+        onCancel={() => setConfirming(null)}
+        onContinue={() => {
+          const pending = confirming;
+          setConfirming(null);
+          if (pending) {
+            void runChain(pending.action, {
+              confirmed: true,
+              pinned: pending.status,
+              pinnedForge: pending.forge,
+            });
+          }
+        }}
+      />
     </>
   );
 }

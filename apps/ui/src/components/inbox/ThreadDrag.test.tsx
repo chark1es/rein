@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import type { ThreadSummary } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 
 const actions = vi.hoisted(() => ({
@@ -24,6 +25,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 import { setWorkingSection } from "@/features/threads/settings";
 import { partitionThreads } from "@/lib/inbox";
 import { ThreadSections } from "./ThreadSections";
+
+await ensureNamespaces(["composer"]);
 
 const ROW = 30;
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
+import { preloadPanes } from "@/components/shell/lazyPanes";
 import { useProjects } from "@/features/projects/store";
 import type { HostId, Project } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
@@ -56,7 +57,7 @@ export function homeDraftTarget(
  * Until a host is online it shows that question with the way to pair one.
  */
 export function InboxStart() {
-  const { t } = useTranslation(["shell", "dialogs"]);
+  const { t } = useTranslation("shell");
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   const drafting = useApp((state) => state.ui.newThreadOpen);
@@ -89,6 +90,13 @@ export function InboxStart() {
     : null;
   const targetKey = target ? JSON.stringify(target) : "";
 
+  // Start fetching the draft view while hosts/projects load so switching into
+  // the home draft is seamless.
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    if (isHome) void preloadPanes.newThread().catch(() => undefined);
+  }, [isHome]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: `targetKey` is `target` by value.
   useEffect(() => {
     // The chooser, once open, decides where the draft goes; the palette
@@ -110,7 +118,7 @@ export function InboxStart() {
               // The draft heading's type (T3 Code's): 24 px, 30 px from 640 px, regular.
               className="q-hero-title text-balance"
             >
-              {t("dialogs:newThread.hero.chat")}
+              {t("start.chatTitle")}
             </h2>
             {startHost ? (
               isHome ? null : (

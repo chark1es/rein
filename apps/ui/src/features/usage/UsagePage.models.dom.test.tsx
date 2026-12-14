@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UsagePrices, UsageReport, UsageTotals } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 const mock = vi.hoisted(() => ({
@@ -112,7 +113,10 @@ const prices: UsagePrices = {
   hidden: ["local/scratch"],
 };
 
-beforeAll(installPopupStubs);
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
+  installPopupStubs();
+});
 
 beforeEach(() => {
   mock.app.connection.status = "online";

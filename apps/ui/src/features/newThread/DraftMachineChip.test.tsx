@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 import type { NewThreadPlace, NewThreadTarget } from "@/lib/store/appStore";
@@ -72,6 +73,8 @@ vi.mock("@/components/thread/CompactPicker", () => ({
 }));
 
 import { DraftMachineChip } from "./DraftMachineChip";
+
+await ensureNamespaces(["dialogs"]);
 
 const projectDraft: NewThreadTarget = {
   host: "host_mac",
