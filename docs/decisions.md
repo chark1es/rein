@@ -11011,6 +11011,134 @@ so, and joins again if it moves back. The phone can start a thread in a group.
 - The sync reads every connected computer's list on each change, which is the merged list the
   sidebar already builds.
 
+## ADR-147: rein.json project actions run only content this computer approved
+
+**Status:** Accepted (2026-12-13).
+
+**Problem.** T3 Code lets a repository check in `t3.json`: named actions (setup, dev, test,
+cleanup), worktree defaults and an icon, with actions run from a menu, when a worktree is created
+and when a thread settles. rein had nothing like it: every person retyped the same commands in a
+terminal, and a new worktree started without its dependencies. A checked-in command file is also
+someone else's code, and in rein an agent can edit the repository, so whatever runs on its own must
+be what the person agreed to, not what the branch says now.
+
+### Decision
+
+**The file.** `rein.json` at the folder's root (the project, or a thread's worktree): `icon`,
+`worktree { baseBranch, submodules, setup }` and up to 50 `scripts`
+(`name, command, icon, runOnWorktreeCreate, runOnSettle, stopOnSettle, previewUrl`). The schema is
+`docs/rein.schema.json`. The daemon parses it leniently (`project_config::parse`): unknown fields,
+wrong types, broken and duplicate actions are skipped with a warning naming the JSON path; only a
+non-object or a file over 256 KB is refused whole. It is read through the same inside-the-folder
+resolution as the IDE (`fs::paths::resolve_inside`), so a `rein.json` or icon that links outside the
+folder is not read. The icon is inlined as a `data:` URL only when it is an image (SVG by name and
+`<svg`, other formats by their bytes) of at most 64 KB.
+
+**Approval is by content, per project, per computer.** `<data_dir>/project-config.json` keeps the
+last four approved SHA-256s per project key (newest first; a first-version `trusted_hash` is read
+into the list). More than one, so the main checkout and a worktree on a branch whose file differs
+do not undo each other's approval; withdrawing forgets them all. The key is the folder's place in its repository's main checkout,
+so every worktree of a repository shares its project's approval and overrides. `rein.json` itself
+is read from disk on every use, never cached, so any change is seen at once:
+
+- `SetProjectConfigTrust` carries the hash the client showed; the daemon reads the file again and
+  refuses (`conflict`) when the content is no longer that, so an approval can only name what the
+  person saw. `None` withdraws it. It needs the admin scope.
+- `RunProjectAction` carries the hash the client showed and runs only when that is the file's
+  current content **and** the approved one (`conflict` / `forbidden` otherwise). It needs the
+  terminal scope, like opening a terminal.
+- Automatic runs need the file's current content to be the approved one. A worktree branch whose
+  agent edited `rein.json` therefore runs nothing until the person reviews it again. A refused
+  automatic run is recorded as skipped (`untrusted`) so the client can say what did not happen.
+- **One gate, right before every spawn** (`ProjectActions::launch_approved`): a manual run, each
+  setup command and each settle command reads the folder again, and starts only when the project
+  is the same and the content is still the one the run or batch was approved as, and that content
+  is still approved. A file edited or an approval withdrawn while an earlier command runs, or while
+  a settle waits for the daemon-wide queue, stops every later command. The command passed to the
+  shell is the one just read, so nothing between the check and the spawn reads the file.
+- A command or action name with invisible or reordering characters (C0/C1 controls other than
+  tab and line breaks, U+2028/2029, Unicode Cf: bidi overrides and isolates, zero-width
+  characters, the BOM, tag characters) is skipped with a warning: the review shows exactly what
+  runs.
+
+Manual runs need approval too (T3 asks the person to import a file's scripts before they run), so
+one rule covers every path and there is no "it was only a click" exception for a command the menu
+showed in a truncated line.
+
+**Requests are scoped to folders the daemon already serves.** Every project-config request names a
+folder, which must pass `FsService::workspace`: a registered project or a thread's workspace. A
+paired device cannot point the daemon at an arbitrary folder to read a file or run commands from it.
+A manual run for a thread must be in that thread's workspace.
+
+**Runs are terminals.** `ProjectActions` opens a daemon terminal with the host's default shell
+running the command once (`-l -c` for POSIX shells so the person's profile sets `PATH`; PowerShell
+`-Command` on Windows; `launch`). `cmd.exe` cannot take the command as an argument: the PTY builds
+the Windows command line with MSVCRT quoting (`\"`), which `cmd.exe` does not read, so
+`node "a b.js"` would break. The command travels in the `REIN_ACTION` variable and the arguments are
+`/d /v:off /s /c %REIN_ACTION%`, which contain no space or quote and so are never re-quoted;
+`cmd.exe` expands the variable once and parses the text exactly as typed. A `%NAME%` inside the
+command is not expanded a second time (documented). Output is therefore viewable
+from every client through the existing terminal protocol (ADR-007); the client attaches to the
+run's terminal instead of opening one. Sessions gained an exit watch, which the runner awaits, and
+a keep-after-exit flag: a failed run's terminal is reaped like a running one (an hour without a
+viewer), a successful one after the usual minute (ADR-123). A settle action that times out is
+stopped with `TerminalManager::stop`, which ends the shell as a close does but keeps the session,
+its viewers and its output, so **Show output** still attaches. A client showing a run's terminal it
+did not open sends `TerminalDetach` when its last view of it goes (a thread switch): the
+connection's viewer is removed and the command keeps running, so the terminal is reaped once nobody
+views it and an old viewport no longer sizes it. An older daemon answers with an error the client
+ignores. Runs are announced by a transient `project_action_event` frame and listed by
+`ListProjectActionRuns` for a client that reconnects; runs still going are kept apart from the
+bounded history of 200 finished ones, so a long-running dev server is never dropped from the
+`stopOnSettle` scan or loses its exit. Each run carries its project and file hash, so a client
+says once that one unapproved file's commands were skipped across many threads. Nothing is
+journaled.
+
+**Hooks.**
+
+- `runOnWorktreeCreate`: a new `WorktreeHook` on the thread manager fires after a thread a person
+  started (no parent, no subagent, no outside grant, as T3 skips agent-initiated worktrees) adopted
+  its new checkout. It runs in its own task, actions in file order, each after the previous ends;
+  the first turn never waits (T3's `async: false` is not supported).
+- `runOnSettle` and `stopOnSettle`: `SettleHook` gained `settled_now`, called only for a settle
+  that just happened (by hand or by the sweep), never for the restart catch-up that `settled`
+  also covers, so a restart does not run cleanup again. `settled_now` only spawns the work and
+  returns: closing terminals, reading the thread, the git probe and the file read all happen in
+  that task, so a slow checkout never delays a settle or the auto-settle sweep. Settle actions run
+  for the same threads as setup (`ThreadManager::settle_actions_workspace`: no parent, no subagent,
+  a worktree rein made at the person's request, which an outside grant's thread never has), so a
+  parent and its shared subagents run cleanup once, and an isolated subagent's discarded checkout
+  never runs it. Only in a linked worktree (never a main checkout, as T3), one action at a time
+  across the daemon, each stopped after 10 minutes and recorded as `timed_out`. The settle has
+  already been stored when the hook runs, so a failing action never blocks or undoes it.
+
+**Settings resolve per setting: project override, computer, file, default** (T3's order). Two
+settings map cleanly to rein: the base branch (project, file, default: there is no meaningful
+computer-wide branch name) and submodule checkout (all four tiers). `WorktreeCreator` resolves them
+for the workspace at create time (`ProjectWorktreeOptions`). A base branch changes where a branch
+rein makes starts: `<remote>/<branch>` fetched with From origin, the local branch otherwise (which
+must exist). Computer settings live in the same file, not in `WorktreeSettings`, so an older client
+saving Settings → Worktrees cannot wipe them.
+
+**Clients.** `hello.project_config` gates the requests; an older daemon gets "update rein on that
+computer" without the request being sent. A client reads a folder's file again on first use, each
+time the thread showing it becomes active, when the phone's thread menu opens and after a
+reconnect, so a file added or changed since is never hidden by a cached answer; a read that a newer
+answer (an approval) overtook is dropped. The thread header has a ▷ menu (the phone shows the same
+rows at the top of the ⋯ menu), the review dialog shows every command in full with what runs on its
+own, and Settings → Projects shows each project's status, overrides and computer settings with the
+source of each value.
+
+### Consequences
+
+- A repository can share setup and cleanup safely: nothing runs on a computer until someone there
+  read it, and any later change asks again.
+- The approval proves the content, not the commands' effects; the review says the commands run with
+  the person's account.
+- Not supported yet: T3's `iconPath`, `defaultThreadEnvMode`, sparse checkout, multi-repo fields,
+  `async: false`, opening `previewUrl`, per-computer local actions, per-action keybindings, and the
+  icon in the sidebar.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).

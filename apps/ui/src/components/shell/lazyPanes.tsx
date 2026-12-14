@@ -21,6 +21,7 @@ import {
   ThreadLoadingSkeleton,
 } from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
@@ -41,7 +42,10 @@ import { cn } from "@/lib/utils";
  *
  * Rarely opened screens without a large library load the same way, to keep
  * the startup bundle in its budget: Settings (every page, Hosts & devices
- * included) and the Move to project and side question dialogs.
+ * included), the Move to project and side question dialogs, and with them
+ * the rein.json review, the project actions menu's rows and what rein says
+ * about a run (ADR-147). Those ride in the thread extras chunk, which already
+ * holds what they use, so they add no chunk of their own.
  */
 
 /** A screen's code could not be fetched. */
@@ -183,6 +187,14 @@ const settings = lazyPane<{ section?: string | undefined }>(
 const threadExtras = lazyPane(
   () =>
     import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+  PANE_NAMESPACES.threadExtras,
+);
+// The rein.json review (ADR-147) rides in the thread extras chunk.
+const projectConfigReview = lazyPane(
+  () =>
+    import("@/features/threads/ThreadExtrasDialogs").then(
+      (module) => module?.ProjectConfigReviewDialog,
+    ),
   PANE_NAMESPACES.threadExtras,
 );
 const pullRequests = lazyPane(
@@ -619,6 +631,47 @@ export function ThreadExtrasDialogs() {
           }
         >
           <threadExtras.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/**
+ * The review of a `rein.json` (ADR-147). Nothing mounts until a review is
+ * asked for; while the code arrives, or when it did not, the dialog already
+ * shows its title. The review rides in the thread extras chunk, so it awaits
+ * the same namespaces.
+ */
+export function ProjectConfigReviewDialog() {
+  const { t } = useTranslation("thread");
+  const reviewing = useProjectConfigState((state) => state.reviewing !== null);
+  const opener = useModalOpener(reviewing);
+  if (!reviewing) return null;
+  const title = t("projectActions.reviewDialog.title");
+  const dismissError = () => {
+    projectConfigReview.reset();
+    closeReview();
+  };
+  return (
+    <PaneLoadBoundary
+      retry={projectConfigReview.retry}
+      failed={(retry, retrying) => (
+        <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
+          <ModalLoadFailed retry={retry} retrying={retrying} />
+        </PendingModalFrame>
+      )}
+    >
+      {(attempt) => (
+        <Suspense
+          key={attempt}
+          fallback={
+            <PendingModalFrame title={title} onClose={closeReview} opener={opener}>
+              <DialogArriving />
+            </PendingModalFrame>
+          }
+        >
+          <projectConfigReview.current />
         </Suspense>
       )}
     </PaneLoadBoundary>

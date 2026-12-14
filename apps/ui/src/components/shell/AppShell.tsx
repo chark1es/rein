@@ -28,6 +28,7 @@ import {
   NewThreadView,
   PairingPage,
   PreviewPanel,
+  ProjectConfigReviewDialog,
   PullRequestsPage,
   preloadPanes,
   RightPanel,
@@ -256,6 +257,7 @@ function ShellLayout() {
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
         <ThreadExtrasDialogs />
+        <ProjectConfigReviewDialog />
       </div>
     );
   }
@@ -357,6 +359,7 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      <ProjectConfigReviewDialog />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       <WindowControls />
     </div>

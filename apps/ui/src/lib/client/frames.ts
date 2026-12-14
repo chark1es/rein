@@ -5,6 +5,7 @@ import type {
   HarnessUpdateEvent,
   ImportEvent,
   LocalServersView,
+  ProjectActionEvent,
   ProjectCloneEvent,
   ProxyEvent,
   ScheduleEvent,
@@ -93,6 +94,8 @@ const schedule = frameChannel<ScheduleEvent>();
 const importRun = frameChannel<ImportEvent>({ everyComputer: true });
 const projectClone = frameChannel<ProjectCloneEvent>({ everyComputer: true });
 const harnessModels = frameChannel<HarnessModelCatalog>();
+// A rein.json action's run (ADR-147): the thread view in front shows it.
+const projectAction = frameChannel<ProjectActionEvent>();
 // A thread's dev servers. A forward to a page kept open in the system browser
 // follows its thread on its own computer's client, in front or not, and the
 // store keys every answer by that client (ADR-158).
@@ -127,6 +130,9 @@ export const emitProjectCloneFrame = projectClone.emit;
 export const onHarnessModelsFrame = harnessModels.on;
 export const emitHarnessModelsFrame = harnessModels.emit;
 
+/** A `rein.json` action started, ended or was skipped (ADR-147). */
+export const onProjectActionFrame = projectAction.on;
+export const emitProjectActionFrame = projectAction.emit;
 /** A watched thread's dev servers changed (ADR-158). */
 export const onLocalServersFrame = localServers.on;
 export const emitLocalServersFrame = localServers.emit;
