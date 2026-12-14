@@ -10548,8 +10548,12 @@ impl ThreadManager {
     ///
     /// A harness that cannot resume its conversation starts the next session
     /// blank, so retiring it owes the thread's history to the next turn,
-    /// exactly as a harness switch does. That is set before any turn can run
-    /// on the fresh session.
+    /// exactly as a harness switch does. That is set before the Stop goes
+    /// out, under the same lock that holds turns off the session: the Stop
+    /// alone may end the agent (an ACP adapter that exits on Cancel), and
+    /// its exit handling then moves the waiting turn to a fresh session with
+    /// no further word from here. It is taken back only when the stop is
+    /// refused and the same session keeps running.
     ///
     /// A thread with no live agent has nothing to stop; that is not an error.
     /// A process that cannot be verified is left alone, and so is reported.
@@ -10560,7 +10564,7 @@ impl ThreadManager {
     ) -> Result<(), ManagerError> {
         let deadline = tokio::time::Instant::now() + self.inner.force_stop_grace();
         let handle = self.inner.handle(thread_id).await?;
-        let (generation, running) = {
+        let (generation, running, owed) = {
             let mut record = handle.lock().await;
             let Some(generation) = record.live_generation() else {
                 return Ok(());
@@ -10579,16 +10583,25 @@ impl ThreadManager {
                 .filter(|active| active.dispatch.state() != DispatchState::Pending)
                 .map(|active| active.turn_id.clone());
             record.force_stopping = Some(generation);
-            if running.is_none() {
+            let Some(running) = running else {
                 self.inner
                     .retire_force_stopped(&handle, record, generation)
                     .await;
                 return Ok(());
-            }
-            (generation, running)
+            };
+            let owed = record
+                .owe_history_after_retiring()
+                .then(|| record.meta.clone());
+            (generation, running, owed)
         };
-        let Some(running) = running else {
-            return Ok(());
+        // Saved before the Stop: whatever ends the session from here on, the
+        // next one starts owing the history, across a daemon restart too.
+        let owed = match owed {
+            Some(meta) => {
+                self.inner.save_history_handoff(&meta).await;
+                true
+            }
+            None => false,
         };
         match tokio::time::timeout_at(deadline, self.interrupt(thread_id)).await {
             Ok(Ok(())) | Err(_) => {}
@@ -10599,8 +10612,9 @@ impl ThreadManager {
         loop {
             let record = handle.lock().await;
             if record.live_generation() != Some(generation) {
-                // The session went away on its own (it died, or a restart
-                // replaced it): nothing is left to retire.
+                // The session went away on its own (it died, the Stop ended
+                // it, or a restart replaced it): nothing is left to retire,
+                // and the handoff armed above stays owed to the next one.
                 drop(record);
                 self.inner.release_force_stop(&handle, generation).await;
                 return Ok(());
@@ -10629,35 +10643,31 @@ impl ThreadManager {
             let next = (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
             tokio::time::sleep_until(next).await;
         }
-        self.end_stuck_agent(&handle, thread_id, generation).await
+        self.end_stuck_agent(&handle, thread_id, generation, owed)
+            .await
     }
 
     /// Ends the processes of `generation`'s harness for a force stop whose
     /// turn did not end in time, provided they are provably that harness's.
+    ///
+    /// `owed` says the force stop armed the thread's history handoff; it is
+    /// taken back when nothing is ended and the session keeps running.
     async fn end_stuck_agent(
         &self,
         handle: &ThreadHandle,
         thread_id: &ThreadId,
         generation: u64,
+        owed: bool,
     ) -> Result<(), ManagerError> {
         use crate::host_load::kill::{KillOutcome, KillRefusal, verify};
-        // A harness that cannot resume owes its history to the next session
-        // before its end can let a turn reach one; the hold keeps turns off
-        // this session meanwhile. Taken back below if nothing is ended.
-        let (process, owed) = {
-            let mut record = handle.lock().await;
+        let process = {
+            let record = handle.lock().await;
             match &record.session {
                 SessionSlot::Live {
                     generation: current,
                     process,
                     ..
-                } if *current == generation => {
-                    let process = *process;
-                    let owed = record
-                        .owe_history_after_retiring()
-                        .then(|| record.meta.clone());
-                    (process, owed)
-                }
+                } if *current == generation => *process,
                 // Gone in the meantime: nothing of this session to end.
                 SessionSlot::Live { .. } | SessionSlot::None | SessionSlot::Starting(_) => {
                     drop(record);
@@ -10671,15 +10681,6 @@ impl ThreadManager {
             None => Err(KillRefusal::NoProcess),
             Some(process) => verify(process.pid, process.identity, killer.identify(process.pid))
                 .map(|identity| identity.map(|identity| (process.pid, identity))),
-        };
-        let owed = match owed {
-            Some(meta) => {
-                if target.is_ok() {
-                    self.inner.save_history_handoff(&meta).await;
-                }
-                true
-            }
-            None => false,
         };
         let outcome = match target {
             Ok(Some((pid, identity))) => {
@@ -10705,7 +10706,7 @@ impl ThreadManager {
                 // Nothing was ended: the session keeps its turns, and its
                 // history, as before.
                 if owed {
-                    self.inner.forgive_history(handle).await;
+                    self.inner.forgive_history(handle, generation).await;
                 }
                 self.inner.release_force_stop(handle, generation).await;
                 tracing::warn!(%thread_id, %refusal, "force stop: the agent's processes were left running");
@@ -21369,12 +21370,14 @@ impl Inner {
         }
     }
 
-    /// Takes back a handoff [`Self::end_stuck_agent`] set for a kill that did
-    /// not happen: the session that holds the conversation keeps running.
-    async fn forgive_history(&self, handle: &ThreadHandle) {
+    /// Takes back the handoff a force stop armed for a kill that did not
+    /// happen, while `generation`'s session, which holds the conversation,
+    /// is still the live one. A session that ended meanwhile took the
+    /// conversation with it, so the next one still owes the history.
+    async fn forgive_history(&self, handle: &ThreadHandle, generation: u64) {
         let meta = {
             let mut record = handle.lock().await;
-            if !record.meta.handoff_pending {
+            if !record.meta.handoff_pending || record.live_generation() != Some(generation) {
                 return;
             }
             record.meta.handoff_pending = false;
@@ -27027,7 +27030,8 @@ mod tests {
 
     /// An adapter that never answers the Stop holds a force stop for one
     /// grace period in all, not one for the Stop and another for the turn
-    /// (ADR-140). Measured on a paused clock, so load cannot skew it.
+    /// (ADR-140). The clock is held still and moved by hand from the moment
+    /// the Stop goes out, so only the force stop's own deadline is measured.
     #[tokio::test]
     async fn a_hung_adapter_holds_a_force_stop_for_one_grace_period() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -27035,6 +27039,7 @@ mod tests {
             .with_hung_interrupt()
             .with_process_ids(6000)
             .with_later_completion_gate();
+        let (harness, interrupts) = harness.with_interrupt_count();
         let killer = Arc::new(FakeKiller::default());
         killer.set(6000, Some(1));
         let manager = force_stop_manager(harness, &killer, FORCE_STOP_GRACE).await;
@@ -27055,19 +27060,44 @@ mod tests {
             .expect("send");
         wait_until_running(&manager, &thread_id).await;
 
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        manager
-            .force_stop_agent(&thread_id, None)
-            .await
-            .expect("force stop");
-        let held = started.elapsed();
-        tokio::time::resume();
+        // Real-time bound on how long the runtime may take to act on a step
+        // of the held clock; the clock itself only moves when told.
+        async fn settle_until(what: &str, done: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let mut clock = HeldClock::hold();
+        let stopping = tokio::spawn({
+            let manager = manager.clone();
+            let thread_id = thread_id.clone();
+            async move { manager.force_stop_agent(&thread_id, None).await }
+        });
+        settle_until("the Stop never went out", || interrupts.get() == 1).await;
+        // The deadline was taken before the Stop went out, so it is at most
+        // one grace period from here.
+        let step = Duration::from_millis(10);
+        tokio::time::advance(FORCE_STOP_GRACE - step).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
         assert!(
-            held >= FORCE_STOP_GRACE && held < 2 * FORCE_STOP_GRACE,
-            "held for {held:?}"
+            killer.ended().is_empty() && !stopping.is_finished(),
+            "the agent was ended before its grace period ran out"
         );
-        assert_eq!(killer.ended(), [6000]);
+        tokio::time::advance(2 * step).await;
+        settle_until(
+            "the agent was not ended once its grace period ran out",
+            || stopping.is_finished(),
+        )
+        .await;
+        clock.release();
+        stopping.await.expect("join").expect("force stop");
+        assert_eq!(killer.ended(), [6000], "ended exactly once");
         gate.release();
     }
 
@@ -27307,6 +27337,115 @@ mod tests {
                 && prompt.contains("the options are red and blue"),
             "the fresh session got the conversation: {prompt}"
         );
+        gate.release();
+    }
+
+    /// The same when the Stop itself ends the agent: an ACP adapter that
+    /// exits on Cancel closes its transport before any kill, and the session's
+    /// exit handling moves the queued turn to a fresh session on its own. The
+    /// handoff was owed before the Stop went out (ADR-140).
+    #[tokio::test]
+    async fn an_agent_that_exits_on_cancel_still_hands_its_history_to_the_queued_turn() {
+        let (harness, gate) = FakeHarness::new()
+            .with_ignored_interrupt()
+            .with_process_ids(7400)
+            .with_later_completion_gate();
+        let (harness, interrupts) = harness.with_interrupt_count();
+        let (harness, sessions) = harness.with_session_count();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let (harness, injector) = harness.with_event_injector();
+        let killer = Arc::new(FakeKiller::default());
+        killer.set(7400, Some(1));
+        let (manager, thread_id, _events, _workspace) =
+            unresumable_acp_thread(harness, &killer, Duration::from_secs(30)).await;
+
+        manager
+            .send_message(&thread_id, "stuck".into(), Vec::new())
+            .await
+            .expect("send");
+        wait_until_running(&manager, &thread_id).await;
+        manager
+            .send_message(&thread_id, "apply the second option".into(), Vec::new())
+            .await
+            .expect("queue");
+        // The adapter exits as soon as it gets the Cancel.
+        let exit = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while interrupts.get() == 0 {
+                assert!(tokio::time::Instant::now() < deadline, "no Cancel was sent");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            injector.close_transport();
+            injector.emit(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                usage: Usage::default(),
+            });
+            injector.emit(HarnessEvent::TransportClosed {
+                message: "the peer exited".into(),
+                retryable: false,
+                kind: TransportCloseKind::Exit,
+                reset_at: None,
+            });
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.force_stop_agent(&thread_id, None),
+        )
+        .await
+        .expect("the stop ended with the session, not at its grace period")
+        .expect("force stop");
+        exit.await.expect("exit");
+        assert!(killer.ended().is_empty(), "nothing needed killing");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while prompts
+            .get()
+            .iter()
+            .all(|prompt| !prompt.contains("apply the second option"))
+        {
+            assert!(tokio::time::Instant::now() < deadline, "B never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sessions.get(), 2, "B ran on a fresh session");
+        let prompt = prompt_for(&prompts, "apply the second option");
+        assert!(
+            prompt.contains("Earlier conversation history")
+                && prompt.contains("the options are red and blue"),
+            "the fresh session got the conversation: {prompt}"
+        );
+        gate.release();
+    }
+
+    /// A force stop that ends nothing takes back the handoff it armed: the
+    /// agent that holds the conversation keeps running, so the thread owes it
+    /// no history, in memory or on disk (ADR-140).
+    #[tokio::test]
+    async fn a_refused_force_stop_leaves_an_agent_that_cannot_resume_its_history() {
+        let (harness, gate) = FakeHarness::new()
+            .with_ignored_interrupt()
+            .with_process_ids(7500)
+            .with_later_completion_gate();
+        let killer = Arc::new(FakeKiller::default());
+        let (manager, thread_id, _events, _workspace) =
+            unresumable_acp_thread(harness, &killer, Duration::from_millis(100)).await;
+        manager
+            .send_message(&thread_id, "stuck".into(), Vec::new())
+            .await
+            .expect("send");
+        wait_until_running(&manager, &thread_id).await;
+        // Never identified as it went live, so it is never signalled.
+        let refused = manager.force_stop_agent(&thread_id, None).await;
+        assert!(
+            matches!(refused, Err(ManagerError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert!(killer.ended().is_empty());
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        assert!(
+            handle.lock().await.session.live().is_some(),
+            "the agent keeps running"
+        );
+        assert!(!handle.lock().await.meta.handoff_pending);
+        assert!(!thread_row(&manager, &thread_id).await.handoff_pending);
         gate.release();
     }
 

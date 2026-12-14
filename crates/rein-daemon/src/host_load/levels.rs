@@ -134,10 +134,7 @@ pub(crate) fn disk_grade(previous: LoadLevel, sample: &Sample) -> Option<LoadLev
 /// The volume that earns disk its level, with that level: the worst graded,
 /// and of those the one nearest its own warning line (free space over the
 /// space at which it warns). Its figures are the ones shown, so a warning
-/// never quotes a healthy volume's free space. That holds while a warning
-/// clears too: with every volume graded fine again, the one that warned is
-/// still the nearest to its line, where a small healthy volume may well have
-/// less free space.
+/// never quotes a healthy volume's free space.
 pub(crate) fn worst_volume(previous: LoadLevel, sample: &Sample) -> Option<(LoadLevel, Volume)> {
     sample
         .volumes
@@ -281,8 +278,15 @@ impl Grader {
     }
 
     /// The volume whose free space the disk warning quotes now.
+    ///
+    /// None while a warning clears: with every volume graded fine again, no
+    /// volume earns the warning, and the nearest to its own line may be a
+    /// different one from the volume that warned, so quoting it would switch
+    /// the figure to an unrelated disk.
     pub(crate) fn shown_volume(&self, sample: &Sample) -> Option<Volume> {
-        worst_volume(self.disk.level, sample).map(|(_, volume)| volume)
+        worst_volume(self.disk.level, sample)
+            .filter(|(level, _)| *level > LoadLevel::None)
+            .map(|(_, volume)| volume)
     }
 
     /// Takes one sample; returns whether any reported level changed.
@@ -586,34 +590,45 @@ mod tests {
     }
 
     #[test]
-    fn a_clearing_disk_warning_keeps_quoting_the_volume_it_was_about() {
-        // The 1 TiB volume warned and is recovering: 20 GiB free is past its
-        // 10 GiB line, so every volume grades fine. The small 4 GiB volume
-        // has less free space (1 GiB) but is far from its own line, so the
-        // clearing notice still quotes the large one.
-        let clearing = Sample {
+    fn a_clearing_disk_warning_never_quotes_another_volume() {
+        // A 4 GiB volume with 1 GiB free is fine; a 1 TiB one with 8 GiB free
+        // is short, and the warning quotes it.
+        let disks = |large_free| Sample {
             volumes: vec![
                 Volume {
                     free: GIB,
                     total: 4 * GIB,
                 },
                 Volume {
-                    free: 20 * GIB,
+                    free: large_free,
                     total: 1024 * GIB,
                 },
             ],
             ..Sample::default()
         };
+        let mut grader = Grader::default();
+        for step in 0..RISE_SAMPLES {
+            grader.step(&disks(8 * GIB), at(i64::from(step) * 5));
+        }
+        assert_eq!(grader.level(LoadKind::Disk), LoadLevel::Elevated);
         assert_eq!(
-            worst_volume(LoadLevel::Elevated, &clearing),
-            Some((
-                LoadLevel::None,
-                Volume {
-                    free: 20 * GIB,
-                    total: 1024 * GIB,
-                }
-            ))
+            grader
+                .shown_volume(&disks(8 * GIB))
+                .map(|volume| volume.free),
+            Some(8 * GIB)
         );
+        // It recovers to 40 GiB free: every volume grades fine, and the
+        // warning holds for a few samples before it clears. Meanwhile the
+        // small volume is the nearer to its own line, but it never warned,
+        // so its 1 GiB is not quoted; nor is the large one, now healthy.
+        let recovered = disks(40 * GIB);
+        for step in 1..FALL_SAMPLES {
+            assert!(!grader.step(&recovered, at(100 + i64::from(step) * 5)));
+            assert_eq!(grader.level(LoadKind::Disk), LoadLevel::Elevated);
+            assert_eq!(grader.shown_volume(&recovered), None);
+        }
+        assert!(grader.step(&recovered, at(200)));
+        assert_eq!(grader.level(LoadKind::Disk), LoadLevel::None);
     }
 
     #[test]
