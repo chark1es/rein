@@ -18,11 +18,12 @@ pub(crate) mod scan;
 pub(crate) mod tunnel;
 pub(crate) mod windows;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use rein_protocol::{
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
-use scan::{Listening, ProcessRow, Root};
+use scan::{Found, Listening, ProcessRow, Root};
 
 /// The environment variable that turns discovery off when set to `0`.
 pub const PORT_DISCOVERY_ENV: &str = "REIN_PORT_DISCOVERY";
@@ -48,6 +49,10 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long a request that needs a fresh answer waits for it.
 const FRESH_WAIT: Duration = Duration::from_secs(10);
+
+/// How old a watched snapshot may be for a tunnel to trust it without a scan
+/// of its own: two intervals, so one slow scan does not force another.
+const TRUSTED_AGE: Duration = Duration::from_secs(4);
 
 /// Reads the process table and the listening sockets.
 pub(crate) trait Probe: Send + Sync + 'static {
@@ -123,8 +128,18 @@ pub(crate) fn daemon_roots(
     })
 }
 
-/// Every thread's servers at one moment.
-pub(crate) type Snapshot = Arc<HashMap<ThreadId, Vec<LocalServer>>>;
+/// Every thread's servers at one moment, with the addresses each can be
+/// dialled on.
+pub(crate) type Snapshot = Arc<Found>;
+
+/// The last scan that finished: when it started and whether it read the
+/// computer. A failed scan keeps the snapshot before it, which is fine for
+/// a list on screen but never for a tunnel's ownership check.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScanMark {
+    started: Option<Instant>,
+    ok: bool,
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct TunnelFile {
@@ -172,9 +187,9 @@ pub struct LocalServerService {
     daemon_pid: u32,
     data_dir: PathBuf,
     snapshot: watch::Sender<Snapshot>,
-    /// Counts finished scans, so a request can wait for one that started
-    /// after it asked.
-    scans: watch::Sender<u64>,
+    /// The last finished scan, so a request can wait for one that started
+    /// after it asked and know whether it worked.
+    scans: watch::Sender<ScanMark>,
     watchers: AtomicUsize,
     rescan: AtomicBool,
     wake: Notify,
@@ -218,7 +233,7 @@ impl LocalServerService {
             daemon_pid: std::process::id(),
             data_dir,
             snapshot: watch::channel(Arc::default()).0,
-            scans: watch::channel(0).0,
+            scans: watch::channel(ScanMark::default()).0,
             watchers: AtomicUsize::new(0),
             rescan: AtomicBool::new(false),
             wake: Notify::new(),
@@ -268,12 +283,13 @@ impl LocalServerService {
     }
 
     async fn scan_once(&self) {
+        let started = Instant::now();
         let roots = (self.roots)().await;
         let probe = self.probe.clone();
         let daemon_pid = self.daemon_pid;
         let result = if roots.is_empty() {
             // Nothing a thread started is running: no process is read.
-            Some(HashMap::new())
+            Some(Found::default())
         } else if let Some(probe) = probe {
             let work = tokio::task::spawn_blocking(move || scan(&*probe, &roots, daemon_pid));
             match tokio::time::timeout(SCAN_TIMEOUT, work).await {
@@ -292,8 +308,9 @@ impl LocalServerService {
                 }
             }
         } else {
-            Some(HashMap::new())
+            Some(Found::default())
         };
+        let ok = result.is_some();
         if let Some(found) = result {
             self.snapshot.send_if_modified(|current| {
                 if **current == found {
@@ -304,7 +321,10 @@ impl LocalServerService {
                 }
             });
         }
-        self.scans.send_modify(|count| *count += 1);
+        self.scans.send_replace(ScanMark {
+            started: Some(started),
+            ok,
+        });
     }
 
     /// Whether ports are looked for.
@@ -328,35 +348,81 @@ impl LocalServerService {
     pub fn servers(&self, thread_id: &ThreadId) -> Vec<LocalServer> {
         self.snapshot
             .borrow()
+            .servers
             .get(thread_id)
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Scans now and returns the answer, for a request that must not act on
-    /// a stale one (a tunnel to a port that just opened).
-    pub async fn fresh(&self, thread_id: &ThreadId) -> Vec<LocalServer> {
+    /// Asks for a scan that starts after this call and waits for it. `false`
+    /// when it failed, took too long, or discovery is off.
+    async fn scan_now(&self) -> bool {
         if self.discovery != LocalServerDiscovery::On {
-            return Vec::new();
+            return false;
         }
+        let asked = Instant::now();
         let mut scans = self.scans.subscribe();
-        let seen = *scans.borrow_and_update();
-        self.rescan.store(true, Ordering::SeqCst);
-        self.wake.notify_one();
-        // Two finished scans: the first may have started before this asked.
-        let _ = tokio::time::timeout(FRESH_WAIT, async {
-            while *scans.borrow_and_update() < seen + 2 {
-                if scans.changed().await.is_err() {
-                    break;
+        let wait = async {
+            loop {
+                let mark = *scans.borrow_and_update();
+                if mark.started.is_some_and(|started| started >= asked) {
+                    return mark.ok;
                 }
                 // The scanner sleeps between scans while nobody watches; ask
-                // again so the second scan starts at once.
+                // every time, so the scan after one already under way starts
+                // at once.
                 self.rescan.store(true, Ordering::SeqCst);
                 self.wake.notify_one();
+                if scans.changed().await.is_err() {
+                    return false;
+                }
             }
-        })
-        .await;
+        };
+        tokio::time::timeout(FRESH_WAIT, wait)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Scans now and returns the answer, for a list that should not show a
+    /// stale one. A failed scan answers with the last list.
+    pub async fn fresh(&self, thread_id: &ThreadId) -> Vec<LocalServer> {
+        self.scan_now().await;
         self.servers(thread_id)
+    }
+
+    /// The addresses a tunnel to `thread_id`'s `port` may dial, from a
+    /// current answer (ADR-139).
+    ///
+    /// The snapshot is trusted only while something watches (so the scanner
+    /// keeps it current), its last scan worked, and that scan is younger than
+    /// [`TRUSTED_AGE`]. Otherwise, or when the port is not in it, this scans
+    /// again, and a scan that fails or times out answers `None`: a port is
+    /// never reached on the word of an old list, because another thread or
+    /// process may have taken it since.
+    pub(crate) async fn verified_endpoints(
+        &self,
+        thread_id: &ThreadId,
+        port: u16,
+    ) -> Option<Vec<SocketAddr>> {
+        if self.discovery != LocalServerDiscovery::On {
+            return Some(Vec::new());
+        }
+        let mark = *self.scans.borrow();
+        let current = self.watchers.load(Ordering::SeqCst) > 0
+            && mark.ok
+            && mark
+                .started
+                .is_some_and(|started| started.elapsed() <= TRUSTED_AGE);
+        if current {
+            let endpoints = self.snapshot.borrow().endpoints(thread_id, port);
+            if !endpoints.is_empty() {
+                return Some(endpoints);
+            }
+        }
+        if !self.scan_now().await {
+            return None;
+        }
+        Some(self.snapshot.borrow().endpoints(thread_id, port))
     }
 
     /// The preview tunnel setting.
@@ -415,15 +481,11 @@ impl ConnectionServers {
 }
 
 /// One scan: the processes threads own, then only their sockets.
-fn scan(
-    probe: &dyn Probe,
-    roots: &[Root],
-    daemon_pid: u32,
-) -> std::io::Result<HashMap<ThreadId, Vec<LocalServer>>> {
+fn scan(probe: &dyn Probe, roots: &[Root], daemon_pid: u32) -> std::io::Result<Found> {
     let processes = probe.processes()?;
     let owners = scan::owners(&processes, roots, daemon_pid);
     if owners.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Found::default());
     }
     let pids: HashSet<u32> = owners.keys().copied().collect();
     let listening = probe.listening(&pids)?;
@@ -440,11 +502,21 @@ pub(crate) mod tests {
         pub(crate) processes: Mutex<Vec<ProcessRow>>,
         pub(crate) listening: Mutex<Vec<Listening>>,
         pub(crate) reads: AtomicUsize,
+        /// Scans fail while set.
+        pub(crate) fail: AtomicBool,
+        /// Scans wait while set.
+        pub(crate) paused: AtomicBool,
     }
 
     impl Probe for FixedProbe {
         fn processes(&self) -> std::io::Result<Vec<ProcessRow>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            while self.paused.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("the table could not be read"));
+            }
             Ok(self.processes.lock().unwrap().clone())
         }
 
@@ -497,9 +569,36 @@ pub(crate) mod tests {
         *probe.listening.lock().unwrap() = vec![Listening {
             pid: 101,
             port,
-            all_interfaces: false,
+            bind: scan::Bind::Loopback4,
         }];
         probe
+    }
+
+    /// `vite_probe` plus a second thread, t2 (root 200), whose server 201
+    /// listens on nothing yet.
+    pub(crate) fn two_thread_probe(port: u16) -> Arc<FixedProbe> {
+        let probe = vite_probe(port);
+        probe.processes.lock().unwrap().extend([
+            ProcessRow {
+                pid: 200,
+                ppid: 1,
+                name: Some("codex".into()),
+            },
+            ProcessRow {
+                pid: 201,
+                ppid: 200,
+                name: Some("python3".into()),
+            },
+        ]);
+        probe
+    }
+
+    pub(crate) fn root(thread: &str, pid: u32) -> Root {
+        Root {
+            thread_id: ThreadId::new(thread),
+            pid,
+            source: LocalServerSource::Agent,
+        }
     }
 
     pub(crate) fn agent_root(thread: &str) -> Root {
@@ -594,6 +693,34 @@ pub(crate) mod tests {
         service.start();
         let servers = service.fresh(&ThreadId::new("t1")).await;
         assert_eq!(servers[0].port, 5173);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_trusts_only_a_current_watched_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        let t1 = ThreadId::new("t1");
+        let v4: SocketAddr = "127.0.0.1:5173".parse().unwrap();
+        let (guard, _rx) = service.watch();
+        assert_eq!(service.fresh(&t1).await.len(), 1);
+        // Watched and current: answered from the snapshot, no scan.
+        let reads = probe.reads.load(Ordering::SeqCst);
+        assert_eq!(service.verified_endpoints(&t1, 5173).await, Some(vec![v4]));
+        assert!(probe.reads.load(Ordering::SeqCst) <= reads + 1);
+        drop(guard);
+        // Nobody watches: the snapshot is old news, so a scan decides, and a
+        // scan that fails refuses rather than trusting the old list.
+        probe.fail.store(true, Ordering::SeqCst);
+        assert_eq!(service.verified_endpoints(&t1, 5173).await, None);
+        probe.fail.store(false, Ordering::SeqCst);
+        probe.listening.lock().unwrap().clear();
+        assert_eq!(
+            service.verified_endpoints(&t1, 5173).await,
+            Some(Vec::new())
+        );
         service.stop();
     }
 

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::scan::ProcessRow;
+use super::scan::{Bind, ProcessRow};
 
 /// `TCP_LISTEN` in the `st` column.
 const LISTEN_STATE: &str = "0A";
@@ -37,31 +37,28 @@ pub(crate) fn parse_stat(raw: &str) -> Option<ProcessRow> {
     })
 }
 
-/// Whether a `/proc/net/tcp{,6}` local address is reachable as `localhost`,
-/// and if so whether it is every interface.
+/// What a `/proc/net/tcp{,6}` local address is bound to, when a tunnel can
+/// reach it on loopback.
 ///
 /// Each 32-bit word is printed in host (little-endian) order: `0100007F` is
-/// `127.0.0.1`. Any `127.x.x.x` counts as loopback. An address bound to one
-/// LAN interface only is not reachable on loopback and is left out.
-fn classify(hex: &str) -> Option<bool> {
+/// `127.0.0.1`. Only `127.0.0.1` and `::1` count as loopback (another
+/// `127.x.x.x` is not where the tunnel dials), and an address bound to one LAN
+/// interface is left out too.
+fn classify(hex: &str) -> Option<Bind> {
     let hex = hex.to_ascii_uppercase();
     match hex.len() {
-        8 => {
-            if hex == "00000000" {
-                Some(true)
-            } else if hex.ends_with("7F") {
-                Some(false)
-            } else {
-                None
-            }
-        }
+        8 => match hex.as_str() {
+            "00000000" => Some(Bind::Any4),
+            "0100007F" => Some(Bind::Loopback4),
+            _ => None,
+        },
         32 => {
             if hex.bytes().all(|byte| byte == b'0') {
-                Some(true)
+                Some(Bind::Any6)
             } else if hex == format!("{}01000000", "0".repeat(24)) {
-                Some(false)
+                Some(Bind::Loopback6)
             } else if hex.starts_with(&format!("{}FFFF0000", "0".repeat(16))) {
-                // An IPv4-mapped address.
+                // An IPv4-mapped address: the socket answers IPv4.
                 classify(&hex[24..])
             } else {
                 None
@@ -72,8 +69,8 @@ fn classify(hex: &str) -> Option<bool> {
 }
 
 /// Listening loopback or wildcard sockets in `/proc/net/tcp` or `tcp6`:
-/// inode → (port, every interface).
-pub(crate) fn parse_net_tcp(raw: &str) -> HashMap<u64, (u16, bool)> {
+/// inode → (port, bind).
+pub(crate) fn parse_net_tcp(raw: &str) -> HashMap<u64, (u16, Bind)> {
     let mut sockets = HashMap::new();
     for line in raw.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -83,7 +80,7 @@ pub(crate) fn parse_net_tcp(raw: &str) -> HashMap<u64, (u16, bool)> {
         let Some((address, port)) = fields[1].split_once(':') else {
             continue;
         };
-        let Some(all_interfaces) = classify(address) else {
+        let Some(bind) = classify(address) else {
             continue;
         };
         let Ok(port) = u16::from_str_radix(port, 16) else {
@@ -95,7 +92,7 @@ pub(crate) fn parse_net_tcp(raw: &str) -> HashMap<u64, (u16, bool)> {
         if port == 0 || inode == 0 {
             continue;
         }
-        sockets.insert(inode, (port, all_interfaces));
+        sockets.insert(inode, (port, bind));
     }
     sockets
 }
@@ -164,12 +161,8 @@ impl super::Probe for Proc {
                 let Some(inode) = link.to_str().and_then(socket_inode) else {
                     continue;
                 };
-                if let Some(&(port, all_interfaces)) = sockets.get(&inode) {
-                    found.push(super::scan::Listening {
-                        pid,
-                        port,
-                        all_interfaces,
-                    });
+                if let Some(&(port, bind)) = sockets.get(&inode) {
+                    found.push(super::scan::Listening { pid, port, bind });
                 }
             }
         }
@@ -195,18 +188,21 @@ mod tests {
    1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222 1 0000000000000000 100 0 0 10 0
    2: 0501A8C0:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0000000000000000 100 0 0 10 0
    3: 0100007F:1435 0100007F:D2F0 01 00000000:00000000 00:00000000 00000000  1000        0 444 1 0000000000000000 20 4 30 10 -1
-   4: 0100007F:2328 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0";
+   4: 0100007F:2328 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0
+   5: 0200007F:2329 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 666 1 0000000000000000 100 0 0 10 0";
 
     #[test]
     fn only_listening_loopback_and_wildcard_sockets_are_read() {
         let sockets = parse_net_tcp(TCP);
-        assert_eq!(sockets.get(&111), Some(&(5173, false)));
-        assert_eq!(sockets.get(&222), Some(&(3000, true)));
+        assert_eq!(sockets.get(&111), Some(&(5173, Bind::Loopback4)));
+        assert_eq!(sockets.get(&222), Some(&(3000, Bind::Any4)));
         // 192.168.1.5 only: not reachable as localhost.
         assert_eq!(sockets.get(&333), None);
         // An established connection, not a listener.
         assert_eq!(sockets.get(&444), None);
-        assert_eq!(sockets.get(&555), Some(&(9000, false)));
+        assert_eq!(sockets.get(&555), Some(&(9000, Bind::Loopback4)));
+        // 127.0.0.2: loopback, but not where a tunnel dials.
+        assert_eq!(sockets.get(&666), None);
     }
 
     const TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -219,9 +215,9 @@ mod tests {
     #[test]
     fn ipv6_loopback_wildcard_and_mapped_loopback_are_read() {
         let sockets = parse_net_tcp(TCP6);
-        assert_eq!(sockets.get(&601), Some(&(5173, false)));
-        assert_eq!(sockets.get(&602), Some(&(3000, true)));
-        assert_eq!(sockets.get(&603), Some(&(8080, false)));
+        assert_eq!(sockets.get(&601), Some(&(5173, Bind::Loopback6)));
+        assert_eq!(sockets.get(&602), Some(&(3000, Bind::Any6)));
+        assert_eq!(sockets.get(&603), Some(&(8080, Bind::Loopback4)));
         assert_eq!(sockets.get(&604), None);
         assert_eq!(sockets.get(&605), None);
     }
@@ -242,9 +238,9 @@ mod tests {
         let pid = std::process::id();
         let found = Proc.listening(&[pid].into_iter().collect()).unwrap();
         assert!(
-            found
-                .iter()
-                .any(|socket| socket.pid == pid && socket.port == port && !socket.all_interfaces),
+            found.iter().any(|socket| socket.pid == pid
+                && socket.port == port
+                && socket.bind == Bind::Loopback4),
             "{found:?}"
         );
         let me = Proc

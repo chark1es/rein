@@ -6,27 +6,28 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use super::scan::Listening;
+use super::scan::{Bind, Listening};
 
-/// Whether an IPv4 address (in network order) is reachable as `localhost`,
-/// and if so whether it is every interface.
-pub(crate) fn classify_v4(address: [u8; 4]) -> Option<bool> {
+/// What an IPv4 address (in network order) is bound to, when a tunnel can
+/// reach it on loopback: only `127.0.0.1` counts, because another
+/// `127.x.x.x` is not where the tunnel dials.
+pub(crate) fn classify_v4(address: [u8; 4]) -> Option<Bind> {
     match address {
-        [0, 0, 0, 0] => Some(true),
-        [127, ..] => Some(false),
+        [0, 0, 0, 0] => Some(Bind::Any4),
+        [127, 0, 0, 1] => Some(Bind::Loopback4),
         _ => None,
     }
 }
 
 /// The same for an IPv6 address, including IPv4-mapped ones.
-pub(crate) fn classify_v6(address: [u8; 16]) -> Option<bool> {
+pub(crate) fn classify_v6(address: [u8; 16]) -> Option<Bind> {
     if address == [0; 16] {
-        return Some(true);
+        return Some(Bind::Any6);
     }
     let mut loopback = [0u8; 16];
     loopback[15] = 1;
     if address == loopback {
-        return Some(false);
+        return Some(Bind::Loopback6);
     }
     if address[..10] == [0; 10] && address[10..12] == [0xff, 0xff] {
         return classify_v4([address[12], address[13], address[14], address[15]]);
@@ -54,17 +55,13 @@ pub(crate) fn exe_name(wide: &[u16]) -> Option<String> {
 }
 
 /// One listening row, when its address is reachable as `localhost`.
-pub(crate) fn listening_row(
-    pid: u32,
-    port_field: u32,
-    all_interfaces: Option<bool>,
-) -> Option<Listening> {
+pub(crate) fn listening_row(pid: u32, port_field: u32, bind: Option<Bind>) -> Option<Listening> {
     let port = port_of(port_field);
     (port != 0).then_some(())?;
     Some(Listening {
         pid,
         port,
-        all_interfaces: all_interfaces?,
+        bind: bind?,
     })
 }
 
@@ -213,9 +210,10 @@ mod tests {
 
     #[test]
     fn ipv4_loopback_and_any_are_reachable_and_a_lan_address_is_not() {
-        assert_eq!(classify_v4([0, 0, 0, 0]), Some(true));
-        assert_eq!(classify_v4([127, 0, 0, 1]), Some(false));
-        assert_eq!(classify_v4([127, 1, 2, 3]), Some(false));
+        assert_eq!(classify_v4([0, 0, 0, 0]), Some(Bind::Any4));
+        assert_eq!(classify_v4([127, 0, 0, 1]), Some(Bind::Loopback4));
+        // Loopback, but not where a tunnel dials.
+        assert_eq!(classify_v4([127, 1, 2, 3]), None);
         assert_eq!(classify_v4([192, 168, 1, 5]), None);
     }
 
@@ -223,10 +221,10 @@ mod tests {
     fn ipv6_loopback_any_and_mapped_addresses_are_classified() {
         let mut loopback = [0u8; 16];
         loopback[15] = 1;
-        assert_eq!(classify_v6([0; 16]), Some(true));
-        assert_eq!(classify_v6(loopback), Some(false));
+        assert_eq!(classify_v6([0; 16]), Some(Bind::Any6));
+        assert_eq!(classify_v6(loopback), Some(Bind::Loopback6));
         let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
-        assert_eq!(classify_v6(mapped), Some(false));
+        assert_eq!(classify_v6(mapped), Some(Bind::Loopback4));
         let lan = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2];
         assert_eq!(classify_v6(lan), None);
         let global = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -247,15 +245,15 @@ mod tests {
     fn a_row_on_a_lan_address_or_port_zero_is_dropped() {
         let field = u32::from(5173u16.to_be());
         assert_eq!(
-            listening_row(7, field, Some(false)),
+            listening_row(7, field, Some(Bind::Loopback4)),
             Some(Listening {
                 pid: 7,
                 port: 5173,
-                all_interfaces: false
+                bind: Bind::Loopback4
             })
         );
         assert_eq!(listening_row(7, field, None), None);
-        assert_eq!(listening_row(7, 0, Some(true)), None);
+        assert_eq!(listening_row(7, 0, Some(Bind::Any4)), None);
     }
 
     #[cfg(windows)]
@@ -267,9 +265,9 @@ mod tests {
         let pid = std::process::id();
         let found = IpHelper.listening(&[pid].into_iter().collect()).unwrap();
         assert!(
-            found
-                .iter()
-                .any(|socket| socket.pid == pid && socket.port == port && !socket.all_interfaces),
+            found.iter().any(|socket| socket.pid == pid
+                && socket.port == port
+                && socket.bind == Bind::Loopback4),
             "{found:?}"
         );
         let me = IpHelper

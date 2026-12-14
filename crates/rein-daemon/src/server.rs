@@ -4348,6 +4348,122 @@ mod tests {
         (connection, rx)
     }
 
+    /// A listener that accepts and holds every connection, for tunnels.
+    async fn holding_listener() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        address
+    }
+
+    /// The tunnel frame `kind` for `stream_id`, as a client sends it.
+    fn tunnel_frame(kind: BinaryKind, stream_id: u32) -> Vec<u8> {
+        let mut frame = BinaryFrame::new(kind, stream_id, 0);
+        if kind == BinaryKind::TunnelData {
+            frame.payload = b"GET / HTTP/1.1\r\n".to_vec();
+        }
+        frame.encode()
+    }
+
+    /// Asserts `reply` is the binary error a missing `terminal` scope gets,
+    /// and that the tunnel's close frame followed.
+    async fn assert_refused_and_closed(
+        reply: Option<Outbound>,
+        rx: &mut mpsc::Receiver<Outbound>,
+        stream_id: u32,
+    ) {
+        let Some(Outbound::Text(text)) = reply else {
+            panic!("expected an error frame, got {reply:?}");
+        };
+        match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+            ServerFrame::Event {
+                event: Event::Error { message, .. },
+                ..
+            } => assert!(message.contains("`terminal` permission"), "{message}"),
+            other => panic!("expected an error event, got {other:?}"),
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(Outbound::Text(text)) => {
+                        if let Ok(ServerFrame::TunnelClosed { stream_id: id, .. }) =
+                            serde_json::from_str::<ServerFrame>(&text)
+                        {
+                            return id;
+                        }
+                    }
+                    Some(Outbound::Binary(_)) => {}
+                    None => panic!("the connection closed"),
+                }
+            }
+        })
+        .await
+        .expect("a close frame");
+        assert_eq!(closed, stream_id);
+    }
+
+    #[tokio::test]
+    async fn tunnel_frames_from_a_device_without_terminal_are_refused_and_close_it() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let viewer = [21u8; 32];
+        state
+            .devices
+            .insert_scoped("dev_view", viewer, vec![PairScope::View])
+            .unwrap();
+        let address = holding_listener().await;
+        for kind in [BinaryKind::TunnelData, BinaryKind::TunnelAck] {
+            let (mut connection, mut rx) = replay_connection(&state, 64);
+            connection.origin = SessionOrigin::secure(viewer);
+            // A tunnel the connection holds, however it came to hold it.
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let tunnels = &connection.local_servers.tunnels;
+            let id = tunnels.start(stream, state.local_servers.tunnel_watch());
+            let reply = connection.handle_binary(&tunnel_frame(kind, id));
+            assert_refused_and_closed(reply, &mut rx, id).await;
+            assert_eq!(connection.local_servers.tunnels.open_count(), 0, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_closes_on_its_next_frame_once_terminal_is_taken_away() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let operator = [22u8; 32];
+        let grant = |scopes| {
+            state
+                .devices
+                .insert_scoped("dev_operator", operator, scopes)
+                .unwrap();
+        };
+        let address = holding_listener().await;
+        for kind in [BinaryKind::TunnelData, BinaryKind::TunnelAck] {
+            grant(vec![PairScope::View, PairScope::Terminal]);
+            let (mut connection, mut rx) = replay_connection(&state, 64);
+            connection.origin = SessionOrigin::secure(operator);
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let id = connection
+                .local_servers
+                .tunnels
+                .start(stream, state.local_servers.tunnel_watch());
+            // Allowed while the grant holds.
+            assert!(
+                connection
+                    .handle_binary(&tunnel_frame(BinaryKind::TunnelData, id))
+                    .is_none()
+            );
+            assert_eq!(connection.local_servers.tunnels.open_count(), 1);
+            // Paired again without `terminal`: the open tunnel goes with it.
+            grant(vec![PairScope::View]);
+            let reply = connection.handle_binary(&tunnel_frame(kind, id));
+            assert_refused_and_closed(reply, &mut rx, id).await;
+            assert_eq!(connection.local_servers.tunnels.open_count(), 0, "{kind:?}");
+        }
+    }
+
     #[tokio::test]
     async fn only_the_local_socket_may_sign_this_computer_in() {
         let (_data, state, _thread) = replay_fixture().await;
