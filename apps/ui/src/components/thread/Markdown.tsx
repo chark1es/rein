@@ -11,6 +11,8 @@ import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/file
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
+import { useAppearance } from "@/lib/theme/appearance";
+import { paletteCodeTheme } from "@/lib/theme/palette";
 import { cn } from "@/lib/utils";
 import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
@@ -28,8 +30,11 @@ const StreamingBlock = createContext(false);
 
 function CodeBlock({ code, language }: { code: string; language: string | null }) {
   const theme = useApp((state) => state.ui.theme);
-  const shikiTheme =
-    resolvedTheme(theme) === "dark" ? "github-dark-default" : "github-light-default";
+  // Follows the theme too (ADR-150): High contrast uses GitHub's
+  // high-contrast pair.
+  const appearance = useAppearance();
+  const palette = appearance.safeMode ? "quiet" : appearance.palette;
+  const shikiTheme = paletteCodeTheme(palette, resolvedTheme(theme));
   const streaming = useContext(StreamingBlock);
   // A block seen before paints highlighted at once instead of plain first.
   const [html, setHtml] = useState<string | null>(() =>

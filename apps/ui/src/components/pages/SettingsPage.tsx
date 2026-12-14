@@ -11,6 +11,12 @@ import { LoadingState, Skeleton, SwitchSkeleton } from "@/components/ui/skeleton
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AccessSettings } from "@/features/access/AccessSettings";
+import {
+  CustomCssSection,
+  CustomThemeEditor,
+  MachineColorsSection,
+  ThemePicker,
+} from "@/features/appearance/AppearanceSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
@@ -544,6 +550,7 @@ function AppearanceForm() {
       <p className="lead">{t("appearance.lead")}</p>
       <div className="q-group">
         <h2>{t("appearance.theme")}</h2>
+        <ThemePicker />
         <div className="q-field">
           <div className="lab">
             <div className="t" id="color-scheme-label">
@@ -589,6 +596,9 @@ function AppearanceForm() {
           </div>
         </div>
       </div>
+      <CustomThemeEditor />
+      <MachineColorsSection />
+      <CustomCssSection />
       <div className="q-group">
         <h2>{t("appearance.language")}</h2>
         <LanguageField />

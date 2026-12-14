@@ -1,5 +1,7 @@
 import type { ITheme } from "@xterm/xterm";
 
+import { parseColor, toHex } from "@/lib/theme/color";
+
 /**
  * Maps the Quiet native palette onto xterm's ANSI slots.
  *
@@ -65,4 +67,41 @@ export function isDarkTheme(): boolean {
   if (root.classList.contains("dark")) return true;
   if (root.classList.contains("light")) return false;
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+}
+
+/** `#rrggbb` as `rgba()` at `alpha`. */
+function withAlpha(hex: string, alpha: number): string {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+/**
+ * The terminal's palette for the page as it is now. Quiet keeps the
+ * hand-tuned palette above; any other theme (ADR-150) gives the terminal its
+ * sunk surface, text, dim text and accent, so the drawer matches the page.
+ * A terminal pinned dark keeps the dark palette whatever the theme.
+ */
+export function currentTerminalTheme(): ITheme {
+  const dark = isDarkTheme();
+  const base = terminalTheme(dark);
+  const root = document.documentElement;
+  if (root.getAttribute("data-terminal-theme") === "dark") return base;
+  const palette = root.dataset.palette;
+  if (!palette || palette === "quiet") return base;
+  const style = getComputedStyle(root);
+  const read = (name: string): string | null => {
+    const color = parseColor(style.getPropertyValue(name));
+    return color ? toHex(color) : null;
+  };
+  const background = read("--bg-sunk");
+  const foreground = read("--fg");
+  const cursor = read("--accent-tx");
+  const dim = read("--fg-3");
+  return {
+    ...base,
+    ...(background ? { background, cursorAccent: background } : {}),
+    ...(foreground ? { foreground } : {}),
+    ...(cursor ? { cursor, selectionBackground: withAlpha(cursor, dark ? 0.26 : 0.18) } : {}),
+    ...(dim ? { brightBlack: dim } : {}),
+  };
 }

@@ -1,0 +1,391 @@
+/*
+ * Settings → Appearance (ADR-150): theme cards, the theme editor, custom CSS
+ * and computer colours. Everything here draws from tokens; the theme
+ * preview sets its own token values on its box.
+ */
+
+.q-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.q-theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  text-align: left;
+  color: var(--fg-2);
+  transition:
+    border-color var(--duration-micro) var(--ease-enter),
+    background var(--duration-micro) var(--ease-enter);
+}
+@media (hover: hover) {
+  .q-theme-card:hover {
+    background: var(--hover);
+  }
+}
+.q-theme-card[data-checked] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--fg);
+}
+.q-theme-card .pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.q-theme-card .nm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 4px;
+  font-weight: 500;
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-theme-card .nm .q-icon {
+  color: var(--accent-tx);
+  flex: none;
+}
+.q-theme-sw {
+  position: relative;
+  display: flex;
+  height: 44px;
+}
+.q-theme-sw .side {
+  width: 30%;
+}
+.q-theme-sw .lines {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 6px;
+}
+.q-theme-sw .lines > span {
+  height: 3px;
+  border-radius: 2px;
+  width: 80%;
+}
+.q-theme-sw .lines > span + span {
+  width: 55%;
+}
+.q-theme-sw .dot {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+.q-theme-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--warn);
+}
+
+/* The editor: the four colours beside a miniature of the app. */
+.q-theme-name {
+  max-width: 280px;
+}
+.q-theme-edit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 20px;
+  align-items: start;
+}
+.q-theme-edit .seeds {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+.q-theme-edit .seeds > [role="radiogroup"],
+.q-theme-edit .seeds > div:first-child {
+  align-self: flex-start;
+  margin-bottom: 4px;
+}
+.q-seed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+}
+.q-seed .well {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+.q-seed .well::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+.q-seed .well::-webkit-color-swatch {
+  border: none;
+  border-radius: 4px;
+}
+.q-seed .well::-moz-color-swatch {
+  border: none;
+  border-radius: 4px;
+}
+.q-seed .nm {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+}
+.q-seed .hex {
+  width: 92px;
+  flex: none;
+}
+.q-theme-ratio {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-theme-ratio.low {
+  color: var(--warn);
+}
+.q-theme-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+.q-theme-actions .grow {
+  flex: 1;
+}
+
+/* A miniature of the app, drawn only from the edited mode's tokens. */
+.q-theme-preview {
+  display: grid;
+  grid-template-columns: 38% 1fr;
+  min-height: 168px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 16px;
+}
+.q-theme-preview .side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 6px;
+  background: var(--bg-side);
+  border-right: 1px solid var(--line);
+}
+.q-theme-preview .row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px;
+  border-radius: 5px;
+}
+.q-theme-preview .row.sel {
+  background: var(--sel);
+}
+.q-theme-preview .ttl {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-theme-preview .ttl.dim {
+  color: var(--fg-2);
+}
+.q-theme-preview .you {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex: none;
+}
+.q-theme-preview .main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  min-width: 0;
+}
+.q-theme-preview .h {
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-theme-preview .meta {
+  color: var(--fg-3);
+}
+.q-theme-preview .code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--bg-sunk);
+  border: 1px solid var(--line);
+  color: var(--syn-fn);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-theme-preview .acts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+}
+.q-theme-preview .link {
+  color: var(--accent-tx);
+  font-weight: 500;
+}
+.q-theme-preview .btn {
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 500;
+}
+
+/* Custom CSS. */
+.q-css-label {
+  display: block;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+.q-css-input {
+  min-height: 140px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-css-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 8px;
+}
+.q-css-help {
+  flex: 1;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.q-css-help.err {
+  color: var(--danger);
+}
+.q-css-risk {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--fill);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-css-risk p {
+  margin: 0;
+  text-wrap: pretty;
+}
+.q-css-risk p + p {
+  margin-top: 6px;
+}
+.q-css-risk code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--fg);
+}
+
+/* Computer colours: each computer with its six swatches and "none". */
+.q-mc-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.q-mc-name > span:last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-mc-pick {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.q-mc-opt {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--mc);
+  box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.08);
+  transition: box-shadow var(--duration-micro) var(--ease-enter);
+}
+.q-mc-opt.none {
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+/* "None" is a square with one diagonal stroke. */
+.q-mc-opt.none::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  background: linear-gradient(
+    to top right,
+    transparent calc(50% - 0.75px),
+    var(--fg-3) calc(50% - 0.75px),
+    var(--fg-3) calc(50% + 0.75px),
+    transparent calc(50% + 0.75px)
+  );
+}
+.q-mc-opt[data-checked] {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 3.5px var(--fg);
+}
+.q-mc-opt[data-disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.q-err-text {
+  color: var(--danger);
+}
+
+@media (max-width: 639px) {
+  .q-theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .q-theme-edit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .q-mc-opt {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+  }
+  .q-mc-pick {
+    justify-content: flex-start;
+    gap: 10px;
+  }
+}
