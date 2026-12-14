@@ -48,6 +48,16 @@ export type MachineInfo = {
    */
   alwaysOn: boolean | null;
   /**
+   * The computer said its own name (ADR-141): its `hello` or a
+   * `hosts_changed` named it. Connect's machine list, which can be older, no
+   * longer replaces that name; a rename pushed by rein-connect still does.
+   */
+  named?: boolean;
+  /** The daemon's own host name, which the computer goes by when nobody named it. */
+  hostName?: string | null;
+  /** Whether its daemon renames the computer itself (`set_computer_name`). */
+  renameable?: boolean;
+  /**
    * Its colour (ADR-150), from its daemon's `hello` and pushes, remembered
    * on this device for when it cannot be reached. `null`: none picked.
    */
@@ -58,6 +68,19 @@ export type MachineInfo = {
    */
   colorSupported?: boolean;
 };
+
+/**
+ * The name the computer in front goes by once it said one (ADR-141), for
+ * the places that show its own host: null for an older daemon, which keeps
+ * its host's name.
+ */
+export function focusedComputerName(state: {
+  focus: MachineKey | null;
+  machines: Record<MachineKey, MachineInfo>;
+}): string | null {
+  const front = state.focus === null ? undefined : state.machines[state.focus];
+  return front?.named && front.name ? front.name : null;
+}
 
 // ---------------------------------------------------------------------------
 // Scoped thread ids

@@ -31,6 +31,7 @@ import { monogram } from "@/lib/grouping";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { needsAttention, shelfRows } from "@/lib/inbox";
 import { openAddProject, pushToast, sliceFor, toggleProject, useApp } from "@/lib/store/appStore";
+import { focusedComputerName } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import {
   addProject,
@@ -452,8 +453,10 @@ export function useProjectDrag(): [string | null, (key: string | null) => void] 
 
 /**
  * Where a folder is, as its header says it: with one computer connected, the
- * host as before; with more, the computers the project is on (ADR-134), so
- * the same repository on two computers reads "Mac and Studio".
+ * host as before, and the computer's own host by the computer's name once
+ * it has one (ADR-141), so a rename reaches the headers while a WSL host
+ * keeps its own name; with more, the computers the project is on (ADR-134),
+ * so the same repository on two computers reads "Mac and Studio".
  */
 /**
  * The colours of the computers a folder is on (ADR-150), each once, in the
@@ -477,7 +480,12 @@ export function useGroupPlace(
 ): string {
   const machines = useApp((state) => state.machines);
   const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
-  if (!many) return hosts[group.host]?.name ?? group.host;
+  const localHostId = useApp((state) => state.localHostId);
+  const computerName = useApp(focusedComputerName);
+  if (!many) {
+    if (computerName !== null && group.host === localHostId) return computerName;
+    return hosts[group.host]?.name ?? group.host;
+  }
   const names: string[] = [];
   for (const member of group.members) {
     const name = machineName(member.machine, machines[member.machine]?.name);

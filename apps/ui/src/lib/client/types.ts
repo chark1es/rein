@@ -88,6 +88,12 @@ export type ReadyInfo = {
    */
   alwaysOn?: boolean | null;
   /**
+   * The name the computer goes by on every device (ADR-141), from its
+   * `hello`: the one a person gave it, or else its host name. `null` from a
+   * daemon older than the name, which can't be renamed through it.
+   */
+  computerName?: string | null;
+  /**
    * Whether the daemon stores a computer colour (ADR-150), from its
    * `hello`; `false` for an older daemon, which must be updated first.
    */

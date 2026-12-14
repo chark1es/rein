@@ -93,7 +93,8 @@
     "errors": {
       "noNoiseKey": "{{name}} 尚未发布其连接密钥。请在该机器上重新运行 {{command}}。"
     },
-    "removeHere": "从此设备移除 {{name}}"
+    "removeHere": "从此设备移除 {{name}}",
+    "rename": "重命名 {{name}}…"
   },
   "snoozed": {
     "wakesIn": "{{age}}后提醒",

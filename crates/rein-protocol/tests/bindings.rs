@@ -14,10 +14,10 @@ use rein_protocol::connect::{
     DeviceGrantLookupResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
     DeviceRenameRequest, LibrarySyncRequest, LibrarySyncResponse, LoginCompleteRequest,
     LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest, MachineHost,
-    MachineHostEnabledUpdate, MachineHostInput, MachineHostsUpdate, MachineSummary,
-    PairingClaimRequest, PairingClaimResponse, PairingCreateRequest, PairingCreateResponse,
-    PairingInfo, PairingPayload, PresenceUpdate, ProviderInfo, PushDeviceRegistration,
-    RefreshRequest, RelayFrame, RelayServerEvent, UsageEvent,
+    MachineHostEnabledUpdate, MachineHostInput, MachineHostsUpdate, MachineRenameRequest,
+    MachineRenamed, MachineSummary, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, PairingPayload, PresenceUpdate,
+    ProviderInfo, PushDeviceRegistration, RefreshRequest, RelayFrame, RelayServerEvent, UsageEvent,
 };
 use rein_protocol::skills::{
     SkillSyncAck, SkillSyncConflict, SkillSyncEntry, SkillSyncPull, SkillSyncPullResponse,
@@ -109,6 +109,8 @@ fn export_typescript_bindings() {
     AccountDeleteRequest::export_all_to(&dir).expect("export account delete");
     MachineHost::export_all_to(&dir).expect("export machine host");
     MachineHostEnabledUpdate::export_all_to(&dir).expect("export machine host enabled update");
+    MachineRenameRequest::export_all_to(&dir).expect("export machine rename request");
+    MachineRenamed::export_all_to(&dir).expect("export machine renamed");
     MachineHostInput::export_all_to(&dir).expect("export machine host input");
     MachineHostsUpdate::export_all_to(&dir).expect("export machine hosts update");
     MachineSummary::export_all_to(&dir).expect("export machine summary");

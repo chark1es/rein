@@ -117,6 +117,7 @@ import {
   startThread,
   useApp,
 } from "@/lib/store/appStore";
+import { focusedComputerName } from "@/lib/store/machines";
 import { defaultThreadHostId, localOnlyHostOptions } from "@/lib/thread-hosts";
 import {
   isDefaultModelChoice,
@@ -302,6 +303,8 @@ export function NewThreadView() {
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
+  // The computer's own host goes by the computer's name (ADR-141).
+  const computerName = useApp(focusedComputerName);
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
   // The phone's heading or T3 Code's compact draft, decided by the room the
@@ -1366,7 +1369,12 @@ export function NewThreadView() {
       ? (project?.name ?? projectName(effectiveWorkspace))
       : t("newThread.chooseProject");
   const shownPath = shortPath(effectiveWorkspace, hostHome);
-  const hostOptions = localOnlyHostOptions(onlineHosts, localHostId, t("newThread.hostLocalOnly"));
+  const hostOptions = localOnlyHostOptions(
+    onlineHosts,
+    localHostId,
+    t("newThread.hostLocalOnly"),
+    computerName,
+  );
 
   // The host starts the row under the composer, as T3 Code's machine picker.
   const hostChip =
