@@ -1544,6 +1544,7 @@ fn register_approval(
         prompt,
         options,
         native_subagent: None,
+        questions: Vec::new(),
     }
 }
 

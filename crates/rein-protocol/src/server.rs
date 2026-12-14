@@ -1140,6 +1140,11 @@ pub enum ResponseBody {
         /// The current schedule, or `None` when none remains.
         schedule: Option<crate::usage::ResumeSchedule>,
     },
+    /// One of the harness's own subagents' transcript (ADR-156).
+    NativeSubagentTranscript {
+        /// What it did.
+        transcript: crate::NativeSubagentTranscript,
+    },
     /// Subagent children of one parent (or the whole daemon).
     Subagents {
         /// Matching subagents, newest first.
@@ -1628,6 +1633,11 @@ pub enum Event {
         prompt: String,
         /// Selectable answers, when the hand is a question.
         options: Vec<ApprovalOption>,
+        /// The questions themselves, when the agent asked structured ones
+        /// (ADR-156). Empty for every other hand.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::ApprovalQuestion>>", optional)]
+        questions: Vec<crate::ApprovalQuestion>,
     },
     /// An approval or question was answered.
     ///

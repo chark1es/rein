@@ -1647,6 +1647,11 @@ struct ThreadRecord {
     /// its later updates stay with that turn. Daemon memory: after a restart
     /// a late update joins the thread's latest turn.
     native_subagent_turns: HashMap<String, TurnId>,
+    /// The harness's own subagents still working, as last reported, with
+    /// their turn (ADR-156). When the session ends they cannot outlive it.
+    native_live: HashMap<String, (TurnId, rein_protocol::NativeSubagent)>,
+    /// Their final `stopped` records, written with the record's next append.
+    native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
     last_signature: Option<SummarySignature>,
     /// A fingerprint of the summary this thread last published (ADR-124).
     ///
@@ -3170,6 +3175,8 @@ struct ForwardedRequest {
     kind: ApprovalKind,
     prompt: String,
     options: Vec<rein_protocol::ApprovalOption>,
+    /// Structured questions, when the child's agent asked some (ADR-156).
+    questions: Vec<rein_protocol::ApprovalQuestion>,
     /// The child session generation that raised the approval.
     generation: u64,
 }
@@ -4507,6 +4514,18 @@ impl ThreadRecord {
     /// Unlike [`Self::detach_session`] this leaves the pump alone: the pump
     /// itself calls it when it notices its own transport died, and aborting the
     /// task that is running this code would skip the settlement after it.
+    /// The session that ran the harness's own subagents is gone: each one
+    /// still marked working gets a final `stopped` record (ADR-156), written
+    /// with this record's next append.
+    fn orphan_native_subagents(&mut self, now: DateTime<Utc>) {
+        for (_, (turn_id, mut subagent)) in self.native_live.drain() {
+            subagent.status = rein_protocol::NativeSubagentStatus::Stopped;
+            subagent.finished_at.get_or_insert(now);
+            subagent.activity = None;
+            self.native_orphans.push((turn_id, subagent));
+        }
+    }
+
     fn clear_session(&mut self, generation: u64) -> Option<SharedSession> {
         match &self.session {
             SessionSlot::Live {
@@ -4517,6 +4536,7 @@ impl ThreadRecord {
                 return None;
             }
         }
+        self.orphan_native_subagents(Utc::now());
         self.advertised_efforts = None;
         self.controls_version = 0;
         self.controls_refresh_queued = Arc::new(AtomicBool::new(false));
@@ -6785,6 +6805,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_orphans: Vec::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7067,6 +7089,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_orphans: Vec::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7623,6 +7647,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_orphans: Vec::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -13715,6 +13741,7 @@ impl Inner {
             approval_id: request.parent_approval_id,
             subagent_id: request.subagent_id,
             native_subagent: None,
+            questions: request.questions,
             kind: request.kind,
             prompt: format!("[Subagent] {}", request.prompt),
             options: request.options,
@@ -13904,6 +13931,21 @@ impl Inner {
     {
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
+        // Subagents whose session ended are written as stopped first, so the
+        // journal never leaves one working forever (ADR-156).
+        if !record.native_orphans.is_empty() {
+            let thread_id = record.meta.thread_id.clone();
+            let orphans: Vec<Event> = record
+                .native_orphans
+                .drain(..)
+                .map(|(turn_id, subagent)| Event::NativeSubagentUpdated {
+                    thread_id: thread_id.clone(),
+                    turn_id,
+                    subagent,
+                })
+                .collect();
+            wire.splice(0..0, orphans);
+        }
         for event in &domain {
             record.state = record.state.clone().apply(event);
         }
@@ -14506,6 +14548,8 @@ impl Inner {
                 pump: None,
                 pending_approvals: BTreeMap::new(),
                 native_subagent_turns: HashMap::new(),
+                native_live: HashMap::new(),
+                native_orphans: Vec::new(),
                 last_signature: None,
                 last_published: None,
                 quiet_since_epoch: None,
@@ -14621,6 +14665,20 @@ impl Inner {
                     "Send the message again to resume the work"
                 };
                 record.meta.restart.interrupted = mark;
+                // The harness's own subagents of that session ended with it.
+                match self
+                    .journal
+                    .read_wire_since(&record.meta.thread_id, 0)
+                    .await
+                {
+                    Ok(events) => {
+                        record.native_live = live_native_subagents(&events);
+                        record.orphan_native_subagents(now);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not find subagents a restart stopped");
+                    }
+                }
                 let mut domain = Vec::new();
                 let mut wire = vec![Event::Error {
                     thread_id: Some(record.meta.thread_id.clone()),
@@ -18892,6 +18950,7 @@ impl Inner {
                     prompt,
                     options,
                     native_subagent,
+                    questions,
                 } => {
                     let turn_id = record.turn_id_for_event();
                     let parent_thread_id = record.meta.parent_thread_id.clone();
@@ -18928,6 +18987,7 @@ impl Inner {
                         approval_id: cue_id.clone(),
                         subagent_id,
                         native_subagent,
+                        questions: questions.clone(),
                         kind,
                         prompt: prompt.clone(),
                         options: options.clone(),
@@ -18945,6 +19005,7 @@ impl Inner {
                             kind,
                             prompt,
                             options,
+                            questions,
                             generation,
                         });
                     }
@@ -18999,6 +19060,14 @@ impl Inner {
                     };
                     if let Some(active) = record.active.as_mut() {
                         active.saw_work = true;
+                    }
+                    if subagent.status.is_terminal() {
+                        record.native_live.remove(&subagent.task_id);
+                    } else {
+                        record.native_live.insert(
+                            subagent.task_id.clone(),
+                            (turn_id.clone(), (*subagent).clone()),
+                        );
                     }
                     wire.push(Event::NativeSubagentUpdated {
                         thread_id: thread_id.clone(),
@@ -21808,6 +21877,27 @@ fn normalize_effort(effort: Option<String>) -> Option<String> {
 }
 
 /// A human label for one permission mode, used in refusals.
+/// The harness's own subagents a thread's journal still shows working: the
+/// newest record of each, when it is not a final one (ADR-156).
+fn live_native_subagents(
+    events: &[crate::journal::WireEvent],
+) -> HashMap<String, (TurnId, rein_protocol::NativeSubagent)> {
+    let mut latest: HashMap<String, (TurnId, rein_protocol::NativeSubagent)> = HashMap::new();
+    for wire in events {
+        if let Event::NativeSubagentUpdated {
+            turn_id, subagent, ..
+        } = &wire.event
+        {
+            latest.insert(
+                subagent.task_id.clone(),
+                (turn_id.clone(), subagent.clone()),
+            );
+        }
+    }
+    latest.retain(|_, (_, subagent)| !subagent.status.is_terminal());
+    latest
+}
+
 fn runtime_mode_label(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "approval required",
@@ -28216,6 +28306,7 @@ mod tests {
             prompt: "run the tests?".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         });
         harness_events.emit(HarnessEvent::TransportClosed {
             message: "agy exited (exit status: 0)".into(),
@@ -54384,6 +54475,7 @@ mod tests {
             prompt: "run the tests".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -54444,6 +54536,200 @@ mod tests {
         );
         manager.shutdown().await;
     }
+    /// A harness subagent still marked working when its session dies is
+    /// written as stopped by the daemon, not left for the UI to guess
+    /// (ADR-156).
+    #[tokio::test]
+    async fn a_subagent_left_working_when_its_session_ends_is_recorded_stopped() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (claude, injector) = FakeHarness::new().with_event_injector();
+        let manager =
+            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(rein_protocol::NativeSubagent {
+                task_id: "bg1".into(),
+                tool_call_id: None,
+                title: "Background research".into(),
+                prompt: None,
+                agent_type: None,
+                model: None,
+                status: rein_protocol::NativeSubagentStatus::Running,
+                background: true,
+                depth: 1,
+                parent_task_id: None,
+                started_at: Utc::now(),
+                finished_at: None,
+                activity: Some("Reading".into()),
+                tool_uses: 0,
+                tokens: 0,
+                summary: None,
+                harness: Some(HarnessKind::ClaudeCode),
+                session_id: Some("sess".into()),
+            }),
+        });
+        loop {
+            if let Event::NativeSubagentUpdated { subagent, .. } =
+                next_event(&mut events).await.event
+            {
+                assert_eq!(
+                    subagent.status,
+                    rein_protocol::NativeSubagentStatus::Running
+                );
+                break;
+            }
+        }
+        injector.emit(HarnessEvent::TransportClosed {
+            message: "claude exited (exit status: 1)".into(),
+            retryable: false,
+            kind: TransportCloseKind::Exit,
+            reset_at: None,
+        });
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::NativeSubagentUpdated { subagent, .. } =
+                    next_event(&mut events).await.event
+                {
+                    return subagent;
+                }
+            }
+        })
+        .await
+        .expect("a final record for the subagent");
+        assert_eq!(stopped.task_id, "bg1");
+        assert_eq!(stopped.status, rein_protocol::NativeSubagentStatus::Stopped);
+        assert!(stopped.finished_at.is_some());
+        assert!(stopped.activity.is_none());
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        assert!(handle.lock().await.native_live.is_empty());
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn the_journal_names_the_subagents_still_working() {
+        let view = |task: &str, status| rein_protocol::NativeSubagent {
+            task_id: task.into(),
+            tool_call_id: None,
+            title: task.into(),
+            prompt: None,
+            agent_type: None,
+            model: None,
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: None,
+            session_id: None,
+        };
+        let wire = |seq, subagent| crate::journal::WireEvent {
+            seq,
+            thread_id: ThreadId::new("th"),
+            event: Event::NativeSubagentUpdated {
+                thread_id: ThreadId::new("th"),
+                turn_id: TurnId::new("turn_1"),
+                subagent,
+            },
+        };
+        use rein_protocol::NativeSubagentStatus::{AwaitingApproval, Completed, Running};
+        let live = live_native_subagents(&[
+            wire(1, view("done", Running)),
+            wire(2, view("waiting", AwaitingApproval)),
+            wire(3, view("done", Completed)),
+            wire(4, view("working", Running)),
+        ]);
+        let mut names: Vec<_> = live.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["waiting", "working"]);
+    }
+
+    /// Claude's `AskUserQuestion` reaches every client with its questions,
+    /// and the person's answer text reaches the session that asked (ADR-156).
+    #[tokio::test]
+    async fn a_question_card_carries_its_questions_and_the_answer_reaches_the_harness() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (claude, injector) = FakeHarness::new().with_event_injector();
+        let manager =
+            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        let question = rein_protocol::ApprovalQuestion {
+            id: "Which color?".into(),
+            header: Some("Color".into()),
+            question: "Which color?".into(),
+            options: vec![rein_protocol::ApprovalQuestionOption {
+                label: "Red".into(),
+                description: None,
+            }],
+            multi_select: false,
+        };
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-q".into(),
+            kind: ApprovalKind::Question,
+            prompt: "Color: Which color?".into(),
+            options: Vec::new(),
+            native_subagent: None,
+            questions: vec![question.clone()],
+        });
+        let cue = approval_cue(&handle, "req-q").await;
+        loop {
+            if let Event::ApprovalRequested {
+                approval_id,
+                questions,
+                ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                assert_eq!(questions, vec![question]);
+                break;
+            }
+        }
+        let answer = r#"{"Which color?":"dark green"}"#;
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some(answer.into()),
+                None,
+            )
+            .await
+            .expect("answered");
+        loop {
+            if let Event::MessageDelta { text, .. } = next_event(&mut events).await.event
+                && text.starts_with("approval req-q")
+            {
+                assert_eq!(text, format!("approval req-q: Approve ({answer})"));
+                break;
+            }
+        }
+        manager.shutdown().await;
+    }
 
     /// One of the harness's own subagents asks on its parent thread's card,
     /// naming itself; its views are journaled so a reload lists it; and a
@@ -54485,6 +54771,8 @@ mod tests {
             tool_uses: 0,
             tokens: 0,
             summary: None,
+            harness: Some(HarnessKind::ClaudeCode),
+            session_id: None,
         };
         injector.emit(HarnessEvent::NativeSubagent {
             subagent: Box::new(view(rein_protocol::NativeSubagentStatus::AwaitingApproval)),
@@ -54495,6 +54783,7 @@ mod tests {
             prompt: "Write /w/index.html".into(),
             options: Vec::new(),
             native_subagent: Some("a1".into()),
+            questions: Vec::new(),
         });
         let cue = approval_cue(&handle, "req-1").await;
         loop {
@@ -54573,6 +54862,7 @@ mod tests {
             prompt: "run the tests".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         };
         let manager = Arc::new(
             open_test_manager(FakeHarness::with_events(vec![approval]), host.clone()).await,
@@ -54694,6 +54984,7 @@ mod tests {
             prompt: "run the tests".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -54930,6 +55221,7 @@ mod tests {
             prompt: "run the tests".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         });
         let old_cue = approval_cue(&handle, "7").await;
         assert!(old_cue.starts_with("ap_"), "the cue is daemon-minted");
@@ -54968,6 +55260,7 @@ mod tests {
             prompt: "run the tests again".into(),
             options: Vec::new(),
             native_subagent: None,
+            questions: Vec::new(),
         });
         let new_cue = approval_cue(&handle, "7").await;
         assert_ne!(old_cue, new_cue, "each cue has its own client-facing id");

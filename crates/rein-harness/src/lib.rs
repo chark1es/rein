@@ -38,6 +38,7 @@ mod controls;
 mod fake;
 mod homes;
 pub mod models;
+pub mod native_transcript;
 mod opencode;
 pub mod process_job;
 pub mod registry;
@@ -311,6 +312,9 @@ pub enum HarnessEvent {
         /// under. `None` is the thread's own agent.
         #[serde(default)]
         native_subagent: Option<String>,
+        /// Structured questions, when the agent asked some (ADR-156).
+        #[serde(default)]
+        questions: Vec<rein_protocol::ApprovalQuestion>,
     },
     /// The harness withdrew an approval it raised before anyone answered it
     /// (a Stop, or the subagent that asked was stopped).

@@ -1882,6 +1882,7 @@ async fn approvals_are_answered_through_the_stream() {
                 label: "Go".into(),
             }],
             native_subagent: None,
+            questions: Vec::new(),
         },
         HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,

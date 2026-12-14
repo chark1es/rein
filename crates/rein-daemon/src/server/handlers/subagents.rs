@@ -74,6 +74,73 @@ pub(super) async fn handle(
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::threads::ManagerError::into_proto),
+        SubagentRequest::GetNativeSubagentTranscript {
+            thread_id,
+            task_id,
+            harness,
+            session_id,
+            started_at,
+        } => native_transcript(conn, thread_id, task_id, harness, session_id, started_at).await,
+    }
+}
+
+/// Reads one of the harness's own subagents' transcript from the harness's
+/// own record of it on this computer (ADR-156).
+async fn native_transcript(
+    conn: &Connection,
+    thread_id: rein_protocol::ThreadId,
+    task_id: String,
+    harness: Option<rein_protocol::HarnessKind>,
+    session_id: Option<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<ResponseBody, ProtoError> {
+    let Some(summary) = conn.state.manager.thread_summary(&thread_id).await else {
+        return Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::NotFound,
+            format!("thread {thread_id} does not exist"),
+            "Open the thread again from the list.",
+        ));
+    };
+    let harness = harness.unwrap_or(summary.harness);
+    let empty = rein_protocol::NativeSubagentTranscript {
+        task_id: task_id.clone(),
+        entries: Vec::new(),
+        found: false,
+        truncated: false,
+    };
+    let Some(home) = conn
+        .state
+        .import
+        .harness_home(harness)
+        .map(std::path::Path::to_path_buf)
+    else {
+        return Ok(ResponseBody::NativeSubagentTranscript { transcript: empty });
+    };
+    let workspace = std::path::PathBuf::from(summary.workspace_path);
+    let read = tokio::task::spawn_blocking(move || {
+        rein_harness::native_transcript::read_native_transcript(
+            &home,
+            &rein_harness::native_transcript::TranscriptLookup {
+                harness,
+                task_id: &task_id,
+                session_id: session_id.as_deref(),
+                workspace: Some(&workspace),
+                started_at,
+            },
+        )
+    })
+    .await;
+    match read {
+        Ok(Ok(transcript)) => Ok(ResponseBody::NativeSubagentTranscript { transcript }),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not read a subagent's transcript");
+            Ok(ResponseBody::NativeSubagentTranscript { transcript: empty })
+        }
+        Err(error) => Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::Internal,
+            format!("reading the transcript failed: {error}"),
+            "Try again.",
+        )),
     }
 }
 

@@ -311,6 +311,43 @@ pub struct NativeSubagent {
     /// Its final report, shortened, once it finished.
     #[serde(default)]
     pub summary: Option<String>,
+    /// The harness that runs it (ADR-156). A thread can change harness, so
+    /// each subagent names its own; older records leave it out.
+    #[serde(default)]
+    #[ts(optional, as = "Option<HarnessKind>")]
+    pub harness: Option<HarnessKind>,
+    /// The harness session it ran in, which is where its transcript lives
+    /// (ADR-156): Claude's session id, or the parent's Codex thread id.
+    #[serde(default)]
+    #[ts(optional, as = "Option<String>")]
+    pub session_id: Option<String>,
+}
+
+/// One entry of a harness's own subagent's transcript (ADR-156): a message
+/// or a tool call, as a thread shows them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct NativeTranscriptEntry {
+    /// The message or tool call.
+    pub item: crate::Item,
+    /// When the harness wrote it, when it said.
+    #[serde(default)]
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// What a harness's own subagent did, read from the harness's own record of
+/// it (ADR-156).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct NativeSubagentTranscript {
+    /// The subagent.
+    pub task_id: String,
+    /// Its messages and tool calls, oldest first.
+    pub entries: Vec<NativeTranscriptEntry>,
+    /// Whether the harness's record of it was found. `false` means it was
+    /// never written (yet) or has been cleaned up by the harness.
+    pub found: bool,
+    /// Whether older entries were left out to keep the answer small.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// A request to spawn a child thread.
@@ -379,6 +416,23 @@ pub enum SubagentRequest {
         thread_id: ThreadId,
         /// The harness's id for the subagent.
         task_id: String,
+    },
+    /// Read what one of the harness's own subagents did (ADR-156), from the
+    /// harness's own record of it on the thread's computer.
+    GetNativeSubagentTranscript {
+        /// Thread whose harness ran it.
+        thread_id: ThreadId,
+        /// The harness's id for the subagent.
+        task_id: String,
+        /// The harness that ran it; the thread's own when absent.
+        #[serde(default)]
+        harness: Option<HarnessKind>,
+        /// The harness session it ran in, from its record.
+        #[serde(default)]
+        session_id: Option<String>,
+        /// When it started, from its record: narrows the search.
+        #[serde(default)]
+        started_at: Option<DateTime<Utc>>,
     },
 }
 

@@ -195,6 +195,15 @@ impl OpenCodeParser {
     }
 
     fn ensure_session(&mut self, session_id: &str) -> Option<HarnessEvent> {
+        // The stream carries every session on the server, a subagent's child
+        // sessions included (ADR-156): only the first id is this session's.
+        if self
+            .session_id
+            .as_deref()
+            .is_some_and(|own| own != session_id)
+        {
+            return None;
+        }
         if self.adopt_session(session_id) {
             Some(HarnessEvent::SessionStarted {
                 session_id: session_id.to_string(),
@@ -499,6 +508,7 @@ impl OpenCodeParser {
                 },
             ],
             native_subagent: None,
+            questions: Vec::new(),
         }]
     }
 

@@ -21,7 +21,9 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, TimeZone, Utc};
-use rein_protocol::{AgentState, ApprovalKind, ToolCall, ToolCallStatus, TurnStatus, Usage};
+use rein_protocol::{
+    AgentState, ApprovalKind, ApprovalOption, ToolCall, ToolCallStatus, TurnStatus, Usage,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -252,6 +254,8 @@ pub struct ClaudeStreamParser {
 /// One unanswered `can_use_tool` request.
 #[derive(Clone, Debug)]
 struct PermissionAsk {
+    /// The tool that asks (`Write`, `AskUserQuestion`, `ExitPlanMode`).
+    tool: String,
     /// The tool input, sent back unchanged with an approval.
     input: Value,
     /// The subagent that asked, when one did.
@@ -362,10 +366,19 @@ impl ClaudeStreamParser {
         self.permission_mode = Some(mode.to_owned());
     }
 
-    /// The tool input of an unanswered permission prompt: an approval sends
-    /// it back as the call's `updatedInput`.
-    pub fn permission_input(&self, request_id: &str) -> Option<&Value> {
-        self.permissions.get(request_id).map(|ask| &ask.input)
+    /// The tool and input of an unanswered permission prompt: an approval
+    /// sends the input back as the call's `updatedInput`, and the tool
+    /// decides how an answer is shaped (ADR-156).
+    pub fn permission_request(&self, request_id: &str) -> Option<(&str, &Value)> {
+        self.permissions
+            .get(request_id)
+            .map(|ask| (ask.tool.as_str(), &ask.input))
+    }
+
+    /// The CLI's permission mode, as it last reported (an `EnterPlanMode`
+    /// or an approved plan moves it) or was told.
+    pub fn permission_mode(&self) -> Option<&str> {
+        self.permission_mode.as_deref()
     }
 
     /// Records that rein answered a permission prompt. Returns the subagent
@@ -515,6 +528,7 @@ impl ClaudeStreamParser {
 
     fn on_system(&mut self, frame: SystemFrame) -> Vec<HarnessEvent> {
         if let Some(session_id) = frame.session_id {
+            self.subagents.set_session(&session_id);
             self.session_id = Some(session_id);
         }
         if let Some(model) = frame.model {
@@ -599,6 +613,19 @@ impl ClaudeStreamParser {
             .and_then(Value::as_str)
             .filter(|agent| !agent.is_empty())
             .map(str::to_owned);
+        // Entering plan mode only narrows what the agent may do; it is allowed
+        // as T3 Code allows it (2.1.346 does not even ask for it).
+        if tool_name == ENTER_PLAN_TOOL {
+            self.auto_answers.push(serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": { "behavior": "allow", "updatedInput": input },
+                },
+            }));
+            return Vec::new();
+        }
         let kind = permission_kind(&tool_name);
 
         // Plan mode keeps the workspace as it is until the plan is approved:
@@ -618,10 +645,34 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
 
-        let prompt = permission_prompt(&display, &tool_name, &input, &request);
+        let (prompt, options, questions) = match tool_name.as_str() {
+            ASK_TOOL => {
+                let questions = ask_questions(&input);
+                let options = match questions.as_slice() {
+                    // One question: its suggestions are the card's buttons.
+                    [only] if !only.multi_select => only
+                        .options
+                        .iter()
+                        .map(|option| ApprovalOption {
+                            id: option.label.clone(),
+                            label: option.label.clone(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (questions_prompt(&questions), options, questions)
+            }
+            EXIT_PLAN_TOOL => (plan_text(&input), Vec::new(), Vec::new()),
+            _ => (
+                permission_prompt(&display, &tool_name, &input, &request),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         self.permissions.insert(
             request_id.clone(),
             PermissionAsk {
+                tool: tool_name.clone(),
                 input,
                 agent: agent.clone(),
             },
@@ -637,8 +688,9 @@ impl ClaudeStreamParser {
             approval_id: request_id,
             kind,
             prompt,
-            options: Vec::new(),
+            options,
             native_subagent: agent.filter(|agent| self.subagents.knows(agent)),
+            questions,
         });
         events
     }
@@ -1298,8 +1350,107 @@ struct ControlCancelFrame {
     request_id: String,
 }
 
+/// The tool Claude asks the person questions with (ADR-156).
+pub(crate) const ASK_TOOL: &str = "AskUserQuestion";
+/// The tool Claude presents a finished plan with (ADR-156).
+pub(crate) const EXIT_PLAN_TOOL: &str = "ExitPlanMode";
+/// The tool Claude enters plan mode with by itself.
+const ENTER_PLAN_TOOL: &str = "EnterPlanMode";
+
+/// The most questions one `AskUserQuestion` card shows.
+const MAX_QUESTIONS: usize = 8;
+/// The most suggested answers one question shows.
+const MAX_QUESTION_OPTIONS: usize = 16;
+
+/// Reads `AskUserQuestion`'s questions (probed against 2.1.346:
+/// `{questions: [{question, header, options: [{label, description}],
+/// multiSelect}]}`). The answer goes back keyed by the question's text.
+fn ask_questions(input: &Value) -> Vec<rein_protocol::ApprovalQuestion> {
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|questions| {
+            questions
+                .iter()
+                .filter_map(|question| {
+                    let id = question.get("question").and_then(Value::as_str)?;
+                    let options = question
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|options| {
+                            options
+                                .iter()
+                                .filter_map(|option| {
+                                    Some(rein_protocol::ApprovalQuestionOption {
+                                        label: text(option.get("label"))?,
+                                        description: text(option.get("description")),
+                                    })
+                                })
+                                .take(MAX_QUESTION_OPTIONS)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(rein_protocol::ApprovalQuestion {
+                        id: id.to_owned(),
+                        header: text(question.get("header")),
+                        question: id.trim().to_owned(),
+                        options,
+                        multi_select: question
+                            .get("multiSelect")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .filter(|question| !question.question.is_empty())
+                .take(MAX_QUESTIONS)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The card's text for a set of questions: each on its own line, after its
+/// header when it has one.
+fn questions_prompt(questions: &[rein_protocol::ApprovalQuestion]) -> String {
+    let text = questions
+        .iter()
+        .map(|question| match &question.header {
+            Some(header) => format!("{header}: {}", question.question),
+            None => question.question.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        "Claude has a question".to_owned()
+    } else {
+        text
+    }
+}
+
+/// The plan `ExitPlanMode` presents, as the Markdown Claude wrote.
+fn plan_text(input: &Value) -> String {
+    input
+        .get("plan")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+        .unwrap_or("Claude finished planning and asks to start.")
+        .to_owned()
+}
+
 /// What kind of hand a tool's permission prompt is.
 fn permission_kind(tool_name: &str) -> ApprovalKind {
+    match tool_name {
+        ASK_TOOL => return ApprovalKind::Question,
+        EXIT_PLAN_TOOL => return ApprovalKind::Plan,
+        _ => {}
+    }
     match short_tool_name(tool_name).as_str() {
         "bash" | "shell" | "powershell" => ApprovalKind::Command,
         "write" | "edit" | "multiedit" | "notebookedit" => ApprovalKind::FileChange,
@@ -1927,8 +2078,11 @@ mod tests {
         assert_eq!(approval.3.as_deref(), Some("a5cf"));
         assert_eq!(parser.agent_state(), AgentState::AwaitingApproval);
         assert_eq!(
-            parser.permission_input("req-1"),
-            Some(&serde_json::json!({ "file_path": "/w/hello.txt", "content": "hi" }))
+            parser.permission_request("req-1"),
+            Some((
+                "Write",
+                &serde_json::json!({ "file_path": "/w/hello.txt", "content": "hi" })
+            ))
         );
 
         // Answered: the subagent works again and the prompt is gone.
@@ -1938,7 +2092,7 @@ mod tests {
             [HarnessEvent::NativeSubagent { subagent }]
                 if subagent.status == rein_protocol::NativeSubagentStatus::Running
         ));
-        assert!(parser.permission_input("req-1").is_none());
+        assert!(parser.permission_request("req-1").is_none());
     }
 
     #[test]
@@ -1952,6 +2106,106 @@ mod tests {
             [HarnessEvent::ApprovalRequested { kind: ApprovalKind::Command, prompt, native_subagent: None, .. }]
                 if prompt == "rm -rf build"
         ));
+    }
+
+    // Frames copied from a Claude Code 2.1.346 probe, trimmed (ADR-156).
+    const ASKS_A_QUESTION: &str = r#"{"type":"control_request","request_id":"req-q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which color do you prefer for the file?","header":"Color","options":[{"label":"Red","description":"Write \"red\" to color.txt"},{"label":"Blue","description":"Write \"blue\" to color.txt"}],"multiSelect":false}]},"tool_use_id":"toolu_Q","requires_user_interaction":true}}"#;
+    const PRESENTS_A_PLAN: &str = r##"{"type":"control_request","request_id":"req-p","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","display_name":"ExitPlanMode","input":{"plan":"# Plan: create x.txt\n\n## Steps\n1. Write it.","planFilePath":"/home/u/.claude/plans/p.md"},"tool_use_id":"toolu_P","auto_mode_offered":true,"requires_user_interaction":true}}"##;
+
+    #[test]
+    fn a_question_becomes_a_question_card_with_its_suggestions() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(ASKS_A_QUESTION);
+        let [
+            HarnessEvent::ApprovalRequested {
+                approval_id,
+                kind,
+                prompt,
+                options,
+                questions,
+                native_subagent: None,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(approval_id, "req-q");
+        assert_eq!(*kind, ApprovalKind::Question);
+        assert_eq!(prompt, "Color: Which color do you prefer for the file?");
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Red", "Blue"]
+        );
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "Which color do you prefer for the file?");
+        assert_eq!(questions[0].header.as_deref(), Some("Color"));
+        assert_eq!(
+            questions[0].options[0].description.as_deref(),
+            Some("Write \"red\" to color.txt")
+        );
+        assert!(!questions[0].multi_select);
+        assert_eq!(
+            parser.permission_request("req-q").map(|(tool, _)| tool),
+            Some("AskUserQuestion")
+        );
+    }
+
+    #[test]
+    fn several_questions_leave_the_buttons_to_each_question() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"control_request","request_id":"req-q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Color?","header":"Color","options":[{"label":"red"},{"label":"blue"}],"multiSelect":false},{"question":"Name?","options":[{"label":"a.txt"}],"multiSelect":true}]}}}"#,
+        );
+        let [
+            HarnessEvent::ApprovalRequested {
+                prompt,
+                options,
+                questions,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(prompt, "Color: Color?\nName?");
+        assert!(options.is_empty());
+        assert_eq!(questions.len(), 2);
+        assert!(questions[1].multi_select);
+    }
+
+    #[test]
+    fn a_finished_plan_becomes_a_plan_card_with_its_markdown() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(PRESENTS_A_PLAN);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [HarnessEvent::ApprovalRequested { kind: ApprovalKind::Plan, prompt, options, questions, .. }]
+                    if prompt == "# Plan: create x.txt\n\n## Steps\n1. Write it."
+                        && options.is_empty()
+                        && questions.is_empty()
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn entering_plan_mode_is_allowed_without_a_card_and_tracked() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"control_request","request_id":"req-e","request":{"subtype":"can_use_tool","tool_name":"EnterPlanMode","input":{}}}"#,
+        );
+        assert!(events.is_empty(), "{events:?}");
+        let answers = parser.take_auto_answers();
+        assert_eq!(answers[0]["response"]["request_id"], "req-e");
+        assert_eq!(answers[0]["response"]["response"]["behavior"], "allow");
+        parser.push_line(
+            r#"{"type":"system","subtype":"status","status":null,"permissionMode":"plan","session_id":"s"}"#,
+        );
+        assert_eq!(parser.permission_mode(), Some("plan"));
     }
 
     #[test]

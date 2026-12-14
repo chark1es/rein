@@ -62,6 +62,7 @@ use crate::{
 
 mod limit;
 mod protocol;
+mod subagents;
 
 pub(crate) use limit::parse_reset_time as parse_codex_reset;
 
@@ -419,6 +420,12 @@ struct SharedState {
     /// `thread/revert` names one of these, and `thread/resume` reports the
     /// history again, so a restarted daemon can still land on the same turn.
     turns: Vec<String>,
+    /// Each live subagent thread's open turn, which a stop interrupts
+    /// (ADR-156).
+    child_turns: HashMap<String, String>,
+    /// Approvals rein answered since the stdout task last looked, so a
+    /// subagent that asked reads as working again.
+    answered_approvals: Vec<String>,
 }
 
 impl SharedState {
@@ -431,6 +438,8 @@ impl SharedState {
             touched_paths: Vec::new(),
             turn_id: None,
             turns: Vec::new(),
+            child_turns: HashMap::new(),
+            answered_approvals: Vec::new(),
         }
     }
 }
@@ -1006,7 +1015,29 @@ impl HarnessSession for CodexSession {
             decision,
             option_id,
         );
-        self.write_frame(frame).await
+        self.write_frame(frame).await?;
+        lock(&self.shared)
+            .answered_approvals
+            .push(approval_id.to_owned());
+        Ok(())
+    }
+
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        // A subagent is its own Codex thread: interrupting its open turn
+        // stops it, and the parent hears `subAgentActivity` `interrupted`.
+        let turn = lock(&self.shared).child_turns.get(task_id).cloned();
+        let Some(turn) = turn else {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "stopping a subagent that is not working".into(),
+            });
+        };
+        self.request(
+            "turn/interrupt",
+            json!({ "threadId": task_id, "turnId": turn }),
+        )
+        .await
+        .map(|_| ())
     }
 
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
@@ -1096,6 +1127,7 @@ fn spawn_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = CodexParser::new();
+        let mut subagents = subagents::CodexSubagentTracker::default();
         let mut lines = BufReader::new(stdout).lines();
         loop {
             let line = match lines.next_line().await {
@@ -1121,10 +1153,26 @@ fn spawn_stdout_reader(
                 continue;
             };
 
+            // A subagent rein answered for is working again.
+            let answered = std::mem::take(&mut lock(&shared).answered_approvals);
+            let mut answered_events: Vec<HarnessEvent> = answered
+                .iter()
+                .filter_map(|approval_id| subagents.note_answered(approval_id))
+                .collect();
+            if publish(&events_tx, &interrupt_requested, &mut answered_events).await {
+                return;
+            }
+
             if let Some(method) = value["method"].as_str() {
                 if let Some(rpc_id) = value.get("id") {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
                     if let Some(request) = approval_from_request(method, &params) {
+                        // A subagent's thread asks on the parent's card,
+                        // naming the subagent (ADR-156).
+                        let asker = params["threadId"]
+                            .as_str()
+                            .filter(|thread| subagents.knows(thread))
+                            .map(str::to_owned);
                         lock(&approvals).insert(
                             request.approval_id.clone(),
                             PendingApproval {
@@ -1134,7 +1182,20 @@ fn spawn_stdout_reader(
                             },
                         );
                         lock(&shared).state = AgentState::AwaitingApproval;
-                        if events_tx.send(request.event()).await.is_err() {
+                        if let Some(thread) = asker.as_deref()
+                            && let Some(view) = subagents.note_asked(thread, &request.approval_id)
+                            && events_tx.send(view).await.is_err()
+                        {
+                            return;
+                        }
+                        let mut event = request.event();
+                        if let HarnessEvent::ApprovalRequested {
+                            native_subagent, ..
+                        } = &mut event
+                        {
+                            *native_subagent = asker;
+                        }
+                        if events_tx.send(event).await.is_err() {
                             return;
                         }
                     } else {
@@ -1152,7 +1213,36 @@ fn spawn_stdout_reader(
                     continue;
                 }
 
-                let mut events = parser.push_value(&value);
+                // A subagent's own thread is not this session's turn: its
+                // notifications only update the subagent (ADR-156).
+                let own = parser
+                    .session_id()
+                    .map(str::to_owned)
+                    .or_else(|| lock(&shared).session_id.clone());
+                let mut events = match subagents.route(own.as_deref(), &value, chrono::Utc::now()) {
+                    subagents::Route::Child(mut events) => {
+                        if let Some(thread) = value["params"]["threadId"].as_str() {
+                            let mut state = lock(&shared);
+                            match subagents.child_turn(thread) {
+                                Some(turn) => {
+                                    state.child_turns.insert(thread.to_owned(), turn.to_owned());
+                                }
+                                None => {
+                                    state.child_turns.remove(thread);
+                                }
+                            }
+                        }
+                        if publish(&events_tx, &interrupt_requested, &mut events).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    subagents::Route::Parent(views) => {
+                        let mut events = parser.push_value(&value);
+                        events.extend(views);
+                        events
+                    }
+                };
                 {
                     let mut state = lock(&shared);
                     if let Some(session_id) = parser.session_id() {

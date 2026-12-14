@@ -139,6 +139,7 @@ async fn settle_is_refused_while_an_approval_waits() {
             label: "Go".into(),
         }],
         native_subagent: None,
+        questions: Vec::new(),
     }]);
     let manager = open_test_manager(harness, host.clone()).await;
     let created = manager

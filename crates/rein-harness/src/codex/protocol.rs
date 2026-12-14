@@ -675,6 +675,7 @@ impl ApprovalRequest {
             prompt: self.prompt.clone(),
             options: self.options.clone(),
             native_subagent: None,
+            questions: Vec::new(),
         }
     }
 }

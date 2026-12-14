@@ -2872,7 +2872,8 @@ impl ClientRequest {
             Self::Memory { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
-                | crate::subagents::SubagentRequest::GetSubagent { .. } => View,
+                | crate::subagents::SubagentRequest::GetSubagent { .. }
+                | crate::subagents::SubagentRequest::GetNativeSubagentTranscript { .. } => View,
                 _ => Approve,
             },
         }

@@ -496,6 +496,40 @@ pub struct ApprovalOption {
     pub label: String,
 }
 
+/// One question an agent asks the person (Claude's `AskUserQuestion`,
+/// ADR-156).
+///
+/// A [`ApprovalKind::Question`] hand may carry several. The answer goes back
+/// as the approval's `option_id`: a JSON object from each question's
+/// [`Self::id`] to the chosen label or the person's own words. A plain string
+/// answers every question with the same text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ApprovalQuestion {
+    /// The key the answer is sent back under.
+    pub id: String,
+    /// A short tag for the question ("Color"), when the agent gave one.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// The question itself.
+    pub question: String,
+    /// Suggested answers. The person may answer in their own words instead.
+    #[serde(default)]
+    pub options: Vec<ApprovalQuestionOption>,
+    /// Whether more than one option may be picked.
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// One suggested answer to an [`ApprovalQuestion`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ApprovalQuestionOption {
+    /// The answer as sent back.
+    pub label: String,
+    /// What picking it means, when the agent said.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// A subscribed event topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

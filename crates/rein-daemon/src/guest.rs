@@ -3530,6 +3530,7 @@ mod tests {
                 approval_id: "a1".into(),
                 subagent_id: None,
                 native_subagent: None,
+                questions: Vec::new(),
                 kind: rein_protocol::ApprovalKind::FileChange,
                 prompt: "allow?".into(),
                 options: Vec::new(),

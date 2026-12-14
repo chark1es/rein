@@ -60,6 +60,8 @@ pub(crate) struct NativeSubagentTracker {
     launches: HashMap<String, Launch>,
     /// Permissions each subagent asked for that are still unanswered.
     waiting: HashMap<String, usize>,
+    /// The CLI session the subagents run in: their transcripts live under it.
+    session_id: Option<String>,
 }
 
 impl NativeSubagentTracker {
@@ -80,6 +82,13 @@ impl NativeSubagentTracker {
             .into_iter()
             .filter_map(|id| self.event(&id))
             .collect()
+    }
+
+    /// Names the CLI session, once the init frame reported it.
+    pub(crate) fn set_session(&mut self, session_id: &str) {
+        if self.session_id.as_deref() != Some(session_id) {
+            self.session_id = Some(session_id.to_owned());
+        }
     }
 
     /// Whether `task_id` is a subagent this session reported.
@@ -277,6 +286,8 @@ impl NativeSubagentTracker {
             tool_uses: 0,
             tokens: 0,
             summary: None,
+            harness: Some(rein_protocol::HarnessKind::ClaudeCode),
+            session_id: self.session_id.clone(),
         };
         if existing.is_none() {
             self.order.push(task_id.to_owned());
