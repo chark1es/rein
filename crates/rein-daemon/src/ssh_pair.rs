@@ -22,7 +22,8 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::remote::pairing::{DirectPairingFile, direct_payload, write_direct_pairing};
-use crate::update::{self, DaemonState, ReleaseClient, ReleaseRepository};
+use crate::service::RegisteredTarget;
+use crate::update::{self, DaemonState, ReleaseClient, ReleaseRepository, UpdateTarget};
 
 /// How long an SSH pairing stays open. The app uses it within seconds; the
 /// margin covers a slow first handshake over a long SSH path.
@@ -44,6 +45,11 @@ pub const NOT_RUNNING_EXIT: i32 = 3;
 /// reind asked to pair (the app just installed a newer one): nothing is
 /// minted, and the app restarts the daemon first.
 pub const DAEMON_OUTDATED_EXIT: i32 = 4;
+
+/// Exit code `pair --ssh --upgrade` uses when the daemon that would have to
+/// restart is running a turn, or cannot say whether it is: nothing is
+/// restarted, and nothing is minted.
+pub const DAEMON_BUSY_EXIT: i32 = 5;
 
 /// The release targets the desktop may ask for: the Linux and macOS daemons
 /// a release publishes. Windows hosts are not added over SSH.
@@ -117,6 +123,7 @@ pub fn ssh_scopes(requested: &[PairScope]) -> Vec<PairScope> {
 /// `pair --direct` QR takes; nothing here needs network access.
 pub fn mint(
     config: &Config,
+    bind: SocketAddr,
     label: Option<String>,
     scopes: &[PairScope],
 ) -> Result<SshPairingOffer> {
@@ -125,7 +132,7 @@ pub fn mint(
         config.transport_identity_path(),
     ))
     .map_err(|error| anyhow::anyhow!("load the transport identity: {error}"))?;
-    let (host, port) = loopback_endpoint(config.bind)?;
+    let (host, port) = loopback_endpoint(bind)?;
     if port == 0 {
         bail!("this daemon listens on a port chosen at start, which an SSH forward cannot reach");
     }
@@ -167,10 +174,9 @@ struct Running {
     active_turns: Option<usize>,
 }
 
-/// The daemon this configuration names, once it answers its health check,
-/// asking for up to `wait`; `None` when nothing answered.
-async fn wait_until_running(config: &Config, wait: Duration) -> Option<Running> {
-    let addr = update::health_addr(config.bind);
+/// The daemon at `addr`, once it answers its health check, asking for up to
+/// `wait`; `None` when nothing answered.
+async fn wait_until_running(addr: SocketAddr, wait: Duration) -> Option<Running> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let DaemonState::Running {
@@ -214,17 +220,51 @@ pub fn outdated_answer(version: Option<&str>, active_turns: Option<usize>) -> se
     })
 }
 
+/// Where the daemon `pair --ssh` pairs with answers: the registered
+/// service's own endpoint, read from its unit, plist or task the way `reind
+/// update` reads it (a service on a custom `--bind` included), else this
+/// command's bind.
+pub(crate) fn daemon_endpoint(target: &UpdateTarget) -> SocketAddr {
+    match &target.registered {
+        RegisteredTarget::Runs { health, .. } => *health,
+        RegisteredTarget::NotInstalled | RegisteredTarget::Unverified { .. } => {
+            target.standalone_health
+        }
+    }
+}
+
 /// `reind pair --ssh`: prints the offer; or `{"error":"not_running"}` and
 /// exits with [`NOT_RUNNING_EXIT`] when no daemon answers within `wait`; or
 /// [`outdated_answer`] and [`DAEMON_OUTDATED_EXIT`] when the daemon that
 /// answers is older than this reind, without minting anything.
+///
+/// With `upgrade`, an older daemon (or none) is first brought onto this reind
+/// by [`upgrade`], on this computer and in this one process: the idle check,
+/// the binary's move to `install_to` and the restart happen together, each
+/// checked again right before it (ADR-142). A daemon that is busy, or that
+/// cannot say, prints `{"error":"daemon_busy",…}` and exits with
+/// [`DAEMON_BUSY_EXIT`].
 pub async fn pair_command(
     config: &Config,
     label: Option<String>,
     scopes: &[PairScope],
     wait: Duration,
+    upgrade_to: Option<UpgradeRequest>,
 ) -> Result<()> {
-    let Some(running) = wait_until_running(config, wait).await else {
+    let target = UpdateTarget::resolve(config);
+    let addr = daemon_endpoint(&target);
+    if let Some(request) = upgrade_to {
+        let mut host = SystemHost::new(request)?;
+        match upgrade(&mut host, &target, crate::version()).await? {
+            Upgraded::Busy { problem, replaced } => {
+                println!("{}", busy_answer(&problem, replaced));
+                std::process::exit(DAEMON_BUSY_EXIT);
+            }
+            Upgraded::Current => host.discard_staged(),
+            Upgraded::Started | Upgraded::Restarted => {}
+        }
+    }
+    let Some(running) = wait_until_running(addr, wait).await else {
         println!("{}", serde_json::json!({ "error": "not_running" }));
         std::process::exit(NOT_RUNNING_EXIT);
     };
@@ -235,10 +275,237 @@ pub async fn pair_command(
         );
         std::process::exit(DAEMON_OUTDATED_EXIT);
     }
-    let offer = mint(config, label, scopes)?;
+    let offer = mint(config, addr, label, scopes)?;
     tokio::time::sleep(ARM_WAIT).await;
     println!("{}", serde_json::to_string(&offer)?);
     Ok(())
+}
+
+/// What `pair --ssh --upgrade` prints when the daemon must not restart.
+pub fn busy_answer(problem: &str, replaced: bool) -> serde_json::Value {
+    serde_json::json!({
+        "error": "daemon_busy",
+        "detail": problem,
+        "replaced": replaced,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bringing the daemon onto this reind, on the host (ADR-142)
+// ---------------------------------------------------------------------------
+
+/// `pair --ssh --upgrade`'s request: this reind is the one to run, and, when
+/// it is a staged copy, where it goes before the daemon starts again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeRequest {
+    /// Where this (staged) binary is moved before the daemon starts on it;
+    /// `None` when it already is the binary to run.
+    pub install_to: Option<std::path::PathBuf>,
+}
+
+/// What [`upgrade`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Upgraded {
+    /// A daemon at least as new as this reind answers: nothing to do.
+    Current,
+    /// None ran; one was started on this reind.
+    Started,
+    /// An idle older one was restarted onto this reind.
+    Restarted,
+    /// It is running a turn, or could not say: it was not restarted.
+    Busy {
+        /// Why, in words for the person.
+        problem: String,
+        /// Whether the binary had already moved (a turn started between
+        /// that move and the restart), so the next restart there runs it.
+        replaced: bool,
+    },
+}
+
+/// The steps [`upgrade`] takes on the host; a test fakes them.
+pub(crate) trait UpgradeHost {
+    /// Whether the service manager reports the registered service active.
+    fn service_active(&self) -> bool;
+    /// The daemon at `addr`, as `reind update` reads it.
+    async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState;
+    /// Moves the staged binary into place; nothing when none is staged.
+    fn install(&mut self) -> Result<()>;
+    /// Starts the daemon on the installed binary.
+    fn start(&mut self) -> Result<()>;
+    /// Restarts the running daemon onto the installed binary.
+    fn restart(&mut self) -> Result<()>;
+}
+
+/// What one look at the daemon allows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Current,
+    Start,
+    Restart,
+    Busy(String),
+}
+
+fn step_for(state: &DaemonState, this: &str) -> Step {
+    match state {
+        DaemonState::Stopped => Step::Start,
+        DaemonState::Running { version, .. } if !daemon_outdated(version.as_deref(), this) => {
+            Step::Current
+        }
+        // Idle, or why not: a turn, a health answer that does not say, or a
+        // service that is there and does not answer. Unknown is busy.
+        state => match update::state_refusal(state) {
+            None => Step::Restart,
+            Some(problem) => Step::Busy(problem),
+        },
+    }
+}
+
+/// Brings the daemon this computer's registered service (or, with none, this
+/// command's bind) runs onto this reind, without interrupting a turn.
+///
+/// The service is resolved the way `reind update` resolves it, so a daemon on
+/// a custom `--bind` is the one probed; one whose service cannot be verified
+/// is refused. The daemon is probed before the binary moves and again right
+/// before the start or restart, in this process: a turn that began between
+/// the two leaves the daemon running. Nothing is restarted on an earlier
+/// answer from another process.
+pub(crate) async fn upgrade(
+    host: &mut impl UpgradeHost,
+    target: &UpdateTarget,
+    this: &str,
+) -> Result<Upgraded> {
+    let (addr, registered) = match &target.registered {
+        RegisteredTarget::Unverified { reason } => {
+            return Ok(Upgraded::Busy {
+                problem: update::unverified_refusal(reason),
+                replaced: false,
+            });
+        }
+        RegisteredTarget::NotInstalled => (target.standalone_health, false),
+        RegisteredTarget::Runs { health, .. } => (*health, true),
+    };
+    // Before the binary moves.
+    let active = registered && host.service_active();
+    match step_for(&host.probe(addr, active).await, this) {
+        Step::Current => return Ok(Upgraded::Current),
+        Step::Busy(problem) => {
+            return Ok(Upgraded::Busy {
+                problem,
+                replaced: false,
+            });
+        }
+        Step::Start | Step::Restart => {}
+    }
+    host.install()?;
+    // Right before the start or restart.
+    let active = registered && host.service_active();
+    match step_for(&host.probe(addr, active).await, this) {
+        Step::Current => Ok(Upgraded::Current),
+        Step::Busy(problem) => Ok(Upgraded::Busy {
+            problem,
+            replaced: true,
+        }),
+        Step::Start => {
+            host.start()?;
+            Ok(Upgraded::Started)
+        }
+        Step::Restart => {
+            host.restart()?;
+            Ok(Upgraded::Restarted)
+        }
+    }
+}
+
+/// The real host: the service manager, `/healthz`, and this binary.
+struct SystemHost {
+    /// This binary, as it was started (the staged copy, when one is moved).
+    this: std::path::PathBuf,
+    /// Where it goes, when it is a staged copy.
+    install_to: Option<std::path::PathBuf>,
+    /// The binary the daemon runs on once it starts again.
+    binary: std::path::PathBuf,
+}
+
+impl SystemHost {
+    fn new(request: UpgradeRequest) -> Result<Self> {
+        let this = std::env::current_exe().context("find this reind")?;
+        let binary = request.install_to.clone().unwrap_or_else(|| this.clone());
+        Ok(Self {
+            this,
+            install_to: request.install_to,
+            binary,
+        })
+    }
+
+    /// Deletes a staged copy that will not be used: a current daemon runs.
+    fn discard_staged(&self) {
+        if self.install_to.is_some() {
+            let _ = std::fs::remove_file(&self.this);
+        }
+    }
+
+    /// Runs `script` with `sh`, this binary as `$1`, and the logs in `~/.rein`.
+    fn sh(&self, script: &str) -> Result<()> {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&self.binary)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .context("run sh")?;
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("the daemon could not be started ({status})")
+        }
+    }
+}
+
+/// Starts reind as the person's service, or in the background where no
+/// service manager runs (a container).
+const START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
+    if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+
+/// Points the service at this binary and restarts it, or replaces the
+/// background daemon rein started where no service manager runs.
+const RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
+    if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1 && \
+    \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
+    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+
+impl UpgradeHost for SystemHost {
+    fn service_active(&self) -> bool {
+        crate::service::is_active()
+    }
+
+    async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState {
+        update::daemon_state(addr, service_active).await
+    }
+
+    fn install(&mut self) -> Result<()> {
+        let Some(to) = &self.install_to else {
+            return Ok(());
+        };
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        std::fs::rename(&self.this, to)
+            .with_context(|| format!("move {} to {}", self.this.display(), to.display()))
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.sh(START_SCRIPT)
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.sh(RESTART_SCRIPT)
+    }
 }
 
 /// What `fetch-release` verified.
@@ -399,7 +666,7 @@ mod tests {
             network_access: Some(false),
             ..Config::default()
         };
-        let offer = mint(&config, Some("box".into()), &PairScope::ALL).unwrap();
+        let offer = mint(&config, config.bind, Some("box".into()), &PairScope::ALL).unwrap();
         assert_eq!(offer.host, "127.0.0.1");
         assert_eq!(offer.port, 47855);
         assert_eq!(offer.label.as_deref(), Some("box"));
@@ -428,7 +695,7 @@ mod tests {
             bind: "192.168.1.20:47855".parse().unwrap(),
             ..Config::default()
         };
-        assert!(mint(&config, None, &PairScope::ALL).is_err());
+        assert!(mint(&config, config.bind, None, &PairScope::ALL).is_err());
         assert!(
             crate::remote::pairing::read_direct_pairing(dir.path())
                 .unwrap()
@@ -512,5 +779,226 @@ mod tests {
         assert!(check_target("x86_64-pc-windows-msvc").is_err());
         assert!(check_target("../../etc/passwd").is_err());
         assert!(check_target("").is_err());
+    }
+
+    /// A host whose daemon answers each probe with the next state in turn.
+    #[derive(Default)]
+    struct FakeHost {
+        states: std::collections::VecDeque<DaemonState>,
+        active: bool,
+        probed: Vec<(SocketAddr, bool)>,
+        steps: Vec<&'static str>,
+    }
+
+    impl FakeHost {
+        fn answering(states: impl IntoIterator<Item = DaemonState>, active: bool) -> Self {
+            Self {
+                states: states.into_iter().collect(),
+                active,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl UpgradeHost for FakeHost {
+        fn service_active(&self) -> bool {
+            self.active
+        }
+
+        async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState {
+            self.probed.push((addr, service_active));
+            self.steps.push("probe");
+            self.states
+                .pop_front()
+                .expect("a probe the test did not expect")
+        }
+
+        fn install(&mut self) -> Result<()> {
+            self.steps.push("install");
+            Ok(())
+        }
+
+        fn start(&mut self) -> Result<()> {
+            self.steps.push("start");
+            Ok(())
+        }
+
+        fn restart(&mut self) -> Result<()> {
+            self.steps.push("restart");
+            Ok(())
+        }
+    }
+
+    fn running(version: &str, turns: Option<usize>) -> DaemonState {
+        DaemonState::Running {
+            version: Some(version.into()),
+            active_turns: turns,
+        }
+    }
+
+    fn service_on(health: &str) -> UpdateTarget {
+        UpdateTarget {
+            registered: RegisteredTarget::Runs {
+                binary: "/home/me/.rein/bin/reind".into(),
+                health: health.parse().unwrap(),
+            },
+            // The command's own bind, which must not be the one probed.
+            standalone_health: "127.0.0.1:47800".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_active_service_that_does_not_answer_is_refused() {
+        let target = service_on("127.0.0.1:47800");
+        let mut host = FakeHost::answering(
+            [DaemonState::Unreachable {
+                addr: "127.0.0.1:47800".parse().unwrap(),
+            }],
+            true,
+        );
+        let upgraded = upgrade(&mut host, &target, "2.7.0").await.unwrap();
+        assert!(
+            matches!(
+                upgraded,
+                Upgraded::Busy {
+                    replaced: false,
+                    ..
+                }
+            ),
+            "{upgraded:?}"
+        );
+        assert_eq!(host.steps, ["probe"], "nothing replaced or restarted");
+        assert_eq!(
+            host.probed,
+            [("127.0.0.1:47800".parse().unwrap(), true)],
+            "the service manager's view is asked, never forced to false"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_turns_busy_before_the_restart_is_not_restarted() {
+        let target = service_on("127.0.0.1:47800");
+        let mut host =
+            FakeHost::answering([running("2.6.0", Some(0)), running("2.6.0", Some(1))], true);
+        let upgraded = upgrade(&mut host, &target, "2.7.0").await.unwrap();
+        assert!(
+            matches!(upgraded, Upgraded::Busy { replaced: true, .. }),
+            "{upgraded:?}"
+        );
+        assert_eq!(
+            host.steps,
+            ["probe", "install", "probe"],
+            "checked again right before the restart, which never ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_busy_at_the_first_look_keeps_its_binary() {
+        let target = service_on("127.0.0.1:47800");
+        for state in [running("2.6.0", Some(2)), running("2.6.0", None)] {
+            let mut host = FakeHost::answering([state], true);
+            let upgraded = upgrade(&mut host, &target, "2.7.0").await.unwrap();
+            assert!(
+                matches!(
+                    upgraded,
+                    Upgraded::Busy {
+                        replaced: false,
+                        ..
+                    }
+                ),
+                "{upgraded:?}"
+            );
+            assert_eq!(host.steps, ["probe"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_older_daemon_is_moved_and_restarted_after_a_second_look() {
+        let target = service_on("127.0.0.1:47800");
+        let mut host =
+            FakeHost::answering([running("2.6.0", Some(0)), running("2.6.0", Some(0))], true);
+        assert_eq!(
+            upgrade(&mut host, &target, "2.7.0").await.unwrap(),
+            Upgraded::Restarted
+        );
+        assert_eq!(host.steps, ["probe", "install", "probe", "restart"]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_daemon_is_started_and_a_current_one_left_alone() {
+        let target = service_on("127.0.0.1:47800");
+        let mut host = FakeHost::answering([DaemonState::Stopped, DaemonState::Stopped], false);
+        assert_eq!(
+            upgrade(&mut host, &target, "2.7.0").await.unwrap(),
+            Upgraded::Started
+        );
+        assert_eq!(host.steps, ["probe", "install", "probe", "start"]);
+
+        let mut host = FakeHost::answering([running("2.7.0", Some(3))], true);
+        assert_eq!(
+            upgrade(&mut host, &target, "2.7.0").await.unwrap(),
+            Upgraded::Current
+        );
+        assert_eq!(host.steps, ["probe"], "a current daemon is never touched");
+    }
+
+    #[tokio::test]
+    async fn the_service_on_a_custom_bind_is_the_one_probed() {
+        let target = service_on("127.0.0.1:48123");
+        let mut host = FakeHost::answering([running("2.6.0", Some(1))], true);
+        upgrade(&mut host, &target, "2.7.0").await.unwrap();
+        assert_eq!(
+            host.probed,
+            [("127.0.0.1:48123".parse().unwrap(), true)],
+            "the unit's bind, not the command's"
+        );
+        assert_eq!(
+            daemon_endpoint(&target),
+            "127.0.0.1:48123".parse().unwrap(),
+            "and the pairing is minted for it"
+        );
+        let standalone = UpdateTarget {
+            registered: RegisteredTarget::NotInstalled,
+            standalone_health: "127.0.0.1:47811".parse().unwrap(),
+        };
+        assert_eq!(
+            daemon_endpoint(&standalone),
+            "127.0.0.1:47811".parse().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_cannot_be_verified_is_never_restarted() {
+        let target = UpdateTarget {
+            registered: RegisteredTarget::Unverified {
+                reason: "ExecStart could not be read".into(),
+            },
+            standalone_health: "127.0.0.1:47800".parse().unwrap(),
+        };
+        let mut host = FakeHost::default();
+        let upgraded = upgrade(&mut host, &target, "2.7.0").await.unwrap();
+        assert!(
+            matches!(
+                upgraded,
+                Upgraded::Busy {
+                    replaced: false,
+                    ..
+                }
+            ),
+            "{upgraded:?}"
+        );
+        assert!(host.steps.is_empty(), "not even probed");
+    }
+
+    #[test]
+    fn a_busy_answer_says_whether_the_binary_moved() {
+        assert_eq!(
+            busy_answer("reind 2.6.0 is running with 1 active turn(s)", true),
+            serde_json::json!({
+                "error": "daemon_busy",
+                "detail": "reind 2.6.0 is running with 1 active turn(s)",
+                "replaced": true,
+            })
+        );
     }
 }

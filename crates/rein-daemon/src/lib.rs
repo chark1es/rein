@@ -172,6 +172,8 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             label,
             scopes,
             wait_secs,
+            upgrade,
+            install_to,
             ..
         } => {
             ssh_pair::pair_command(
@@ -179,8 +181,15 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
                 label,
                 &scopes,
                 std::time::Duration::from_secs(wait_secs.min(120)),
+                upgrade.then_some(ssh_pair::UpgradeRequest { install_to }),
             )
             .await
+        }
+        Command::JournalId => {
+            if let Some(id) = journal::read_journal_id(&config.event_db_path()).await? {
+                println!("{id}");
+            }
+            Ok(())
         }
         Command::Pair {
             direct,

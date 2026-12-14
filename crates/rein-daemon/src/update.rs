@@ -1699,7 +1699,7 @@ async fn target_restart_skip_reason(
     }
 }
 
-fn unverified_refusal(reason: &str) -> String {
+pub(crate) fn unverified_refusal(reason: &str) -> String {
     format!(
         "the registered reind service could not be verified ({reason}), so the daemon that \
          would restart could not be checked"

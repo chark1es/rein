@@ -144,6 +144,16 @@ pub enum Command {
         /// answer before giving up with exit code 3.
         #[arg(long, value_name = "SECS", default_value_t = 0, requires = "ssh")]
         wait_secs: u64,
+        /// With `--ssh`: first bring the daemon onto this reind, starting it
+        /// or restarting an older one, only while it runs no turn; checked
+        /// again right before the restart, here (ADR-142). Exits with code 5
+        /// when it is busy or cannot say.
+        #[arg(long, requires = "ssh")]
+        upgrade: bool,
+        /// With `--upgrade`: this reind is a staged copy; move it here before
+        /// the daemon starts on it.
+        #[arg(long, value_name = "PATH", requires = "upgrade")]
+        install_to: Option<PathBuf>,
         /// Label printed on the QR (defaults to the host name).
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
@@ -161,6 +171,11 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::service::ServiceCommand,
     },
+    /// Print the id this computer's daemon journal was created with, as its
+    /// hello reports it (ADR-094), or nothing when there is no journal yet.
+    /// The desktop app runs this to tell its own daemon apart (ADR-142).
+    #[command(hide = true)]
+    JournalId,
     /// Download and verify a signed release of reind for another computer
     /// (ADR-142). The desktop app runs this before it copies reind to a
     /// computer it adds over SSH; prints one JSON line.
@@ -377,6 +392,29 @@ mod tests {
         assert!(!direct);
         assert_eq!(scopes, vec![rein_protocol::PairScope::Admin]);
         assert!(Cli::try_parse_from(["reind", "pair", "--ssh", "--direct"]).is_err());
+        let cli = Cli::try_parse_from([
+            "reind",
+            "pair",
+            "--ssh",
+            "--upgrade",
+            "--install-to",
+            "/home/me/.rein/bin/reind",
+        ])
+        .unwrap();
+        let (_, command) = cli.into_parts().unwrap();
+        let Command::Pair {
+            upgrade,
+            install_to,
+            ..
+        } = command
+        else {
+            panic!("pair");
+        };
+        assert!(upgrade);
+        assert_eq!(install_to, Some(PathBuf::from("/home/me/.rein/bin/reind")));
+        // An upgrade is only ever part of an SSH pairing.
+        assert!(Cli::try_parse_from(["reind", "pair", "--upgrade"]).is_err());
+        assert!(Cli::try_parse_from(["reind", "pair", "--ssh", "--install-to", "/x"]).is_err());
     }
 
     #[test]
