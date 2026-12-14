@@ -20,8 +20,11 @@ and **Color scheme** (System, Light, Dark) still decides which half you see.
 The accent stays blue in every built-in theme, because blue means "this needs you" (DESIGN.md).
 Every built-in theme passes the same WCAG contrast checks as Quiet (`palette.test.ts`).
 
-The terminal and code blocks follow the theme. Turn off **Terminal → Matches the app theme** to
-keep the terminal dark whatever the theme is.
+The terminal and code blocks follow the theme. Code blocks in Paper, Graphite and your own theme
+use the theme's syntax colours, which rein keeps at 4.5:1 on the code surface; GitHub's colours
+stay only where a test shows they read (Quiet and High contrast). The terminal moves each of its
+sixteen ANSI colours lighter or darker until it reads 4.5:1 on the terminal's background. Turn off
+**Terminal → Matches the app theme** to keep the terminal dark whatever the theme is.
 
 ## Your own theme
 
@@ -34,12 +37,16 @@ rein keeps your theme readable. Metadata, links, the accent's label, status colo
 moved lighter or darker until each one reaches 4.5:1 against the surfaces it sits on (3:1 for the
 focus ring and input borders). rein tries toward the text colour first and then the other way, so
 a mid-grey page can still get light metadata. The accent's label is white, or ink darkened as far
-as it needs; one of the two always reaches 4.5:1. The one pair rein leaves to you is body text on
-the page and sidebar. The editor shows the page ratio and warns below 4.5:1.
+as it needs; one of the two always reaches 4.5:1. The hover and pressed fill steps away from the
+label (darker under white, lighter under ink), so the label reads there too. The one pair rein
+leaves to you is body text on the page, the sidebar and the code surface. The editor shows the page
+ratio and warns below 4.5:1.
 
 Some colours leave no readable choice. For example, with a white page beside a near-black sidebar,
 no grey reaches 4.5:1 on both. rein then uses the colour that reads best, and the editor warns that
-some text falls short, so you can bring the page and sidebar closer together.
+some text falls short, so you can bring the page and sidebar closer together. The editor checks
+both modes and says which one falls short, so a problem in the mode that is not on screen still
+shows. It suggests another accent only when a colour the accent decides is the one short.
 
 The preview beside the colours draws a sidebar row, a heading, metadata, a code line, a link and a
 primary button in the mode you are editing, so you can judge the mode that is not on screen.
@@ -67,7 +74,8 @@ apps. It is off until you apply one.
   change between releases.
 - Anything that loads from elsewhere is refused: `@import`, `image-set()`, `src()` and any `url()`
   other than `data:` or `#id`, however it is spelt (CSS escapes, or comment markers inside
-  quoted strings, included). The sheet is checked as written and with its comments taken out, so
+  quoted strings, included). Only CSS whitespace (space, tab, newline) counts as padding before
+  the address: a no-break space is part of it, so `url("\00a0#x")` is refused. The sheet is checked as written and with its comments taken out, so
   a `url()` inside a comment is refused too. A style sheet can therefore never send what is on
   screen to a server. The app's content security policy blocks remote images as well.
 - The phone does not offer custom CSS. A broken sheet there could leave no way back to Settings.

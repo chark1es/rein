@@ -10358,7 +10358,12 @@ result the default rather than the person's job.
 `html:root.dark` blocks, which outrank tokens.css's `:root`, `.dark` and `prefers-color-scheme`
 blocks wherever either sheet sits. The browser's `theme-color` follows the theme's page colour.
 The terminal takes the theme's sunk surface, text, dim text and accent (Quiet keeps its hand-tuned
-xterm palette), and High contrast switches code blocks to GitHub's high-contrast Shiki pair.
+xterm palette) and lifts each ANSI colour to 4.5:1 on that surface. High contrast switches code
+blocks to GitHub's high-contrast Shiki pair. Paper, Graphite and custom themes paint code with
+Shiki's CSS-variable theme, whose colours fall back to the derived `--syn-*` tokens; those are the
+colours palette.ts checks on `bg-sunk`, and GitHub's fixed colours fail there (its comment grey is
+4.1:1 on Paper, its keyword red about 1:1 on a mid-grey custom page). A fixed Shiki theme is kept
+only where a test renders it and finds every colour at 4.5:1.
 
 **No flash.** On every change the app saves what it put on the page (`rein.themeBoot`: the CSS,
 the page colours and the custom CSS). `theme-boot.js`, already a blocking script in `<head>`, paints

@@ -10,7 +10,8 @@ All notable changes to rein are recorded here. The format follows
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
-  status colours readable, and says when the colours you picked leave some text short of 4.5:1.
+  status colours readable, and says when the colours you picked leave some text short of 4.5:1,
+  and in which mode. Code blocks and the terminal stay readable on your colours too.
   Themes export and import as JSON. **Custom CSS** (desktop and web)
   applies your own styles on this device and refuses anything that loads from elsewhere. If a
   theme or sheet breaks the window, press ⌘⌥⇧0 / Ctrl+Alt+Shift+0 or open rein with
