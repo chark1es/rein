@@ -40,113 +40,8 @@ import { beginAddThenThread } from "./continueAfterAdd";
 export function ProjectChooser() {
   const { t } = useTranslation(["dialogs", "commands"]);
   const open = useApp((state) => state.ui.newThreadChooserOpen);
-  const route = useApp((state) => state.ui.route);
-  const focus = useApp((state) => state.focus);
-  const machines = useApp((state) => state.machines);
-  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
-  // Every connected computer's projects and threads (ADR-134): the computer
-  // is chosen with the project, never before.
-  const { threads, hosts } = useInboxInput();
-  const lists = useProjects((state) => state.byMachine);
-  const startHosts = useApp((state) => startableHosts(state).join("\u0000"));
-  const all = useMemo(() => Object.values(threads), [threads]);
-  const folders = useMemo(
-    () => all.filter((thread) => !thread.chat && !thread.parent_thread_id),
-    [all],
-  );
-  const groups = useProjectGroups(folders, all, open);
-  const projects = useMemo(
-    () =>
-      groups.flatMap((group) =>
-        group.members.flatMap((member) =>
-          member.project ? [{ ...member.project, host: member.host }] : [],
-        ),
-      ),
-    [groups],
-  );
-  const [query, setQuery] = useState("");
-  const [controller] = useState(createCommandController);
-
-  useEffect(() => {
-    if (open) setQuery("");
-  }, [open]);
-
-  const current = route.kind === "thread" ? (threads[route.threadId] ?? null) : null;
-  const entries = useMemo(
-    () =>
-      chooserProjects({
-        projects,
-        threads: all,
-        hosts: new Set(startHosts === "" ? [] : startHosts.split("\u0000")),
-        current,
-      }),
-    [projects, all, startHosts, current],
-  );
-  const canChat = startHosts !== "";
-  const machineOf = (host: string) => splitThreadId(host).machine ?? focus ?? LOCAL_MACHINE;
-  const where = (host: string) =>
-    many
-      ? machineName(machineOf(host), machines[machineOf(host)]?.name)
-      : (hosts[host]?.name ?? host);
-  const manyHosts = many || new Set(entries.map((entry) => entry.host)).size > 1;
-  const rows = chooserRows(entries, query, {
-    chat: t("newThread.chooser.noProject"),
-    chatKeywords: [t("newThread.chooser.noProjectHint"), "chat"],
-    add: t("newThread.chooser.addProject"),
-    addKeywords: [t("newThread.chooser.addProjectHint"), "clone", "folder"],
-  });
-
-  // "Add project…" (here or on the inbox start screen) continues into a new
-  // thread when the Add project dialog closes, in the project that add named
-  // (`markAdded`) and on the computer it was added on: `closeAddProject`
-  // opens it through `openNewThread`, which binds the draft to that
-  // computer (ADR-134). A background clone's toast offers "Start a thread"
-  // instead of opening a draft minutes later.
-
-  const choose = (row: ChooserRow) => {
-    switch (row.kind) {
-      case "project": {
-        const machine = machineOf(row.project.host);
-        // The draft offers the project's other computers (ADR-134).
-        const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
-        openNewThreadOn(
-          {
-            machine,
-            host: splitThreadId(row.project.host).threadId,
-            workspace: row.project.path,
-          },
-          group ? { places: placesOf(group), project: group.key } : {},
-        );
-        return;
-      }
-      case "chat":
-        openNewChat();
-        return;
-      case "add":
-        beginAddThenThread();
-        closeNewThreadChooser();
-        openAddProject();
-        return;
-    }
-  };
-
-  // Escape closes even with text typed; Home and End jump to the ends.
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    const at = rows.findIndex((row) => row.value === controller.getValue());
-    const jump = (index: number) => {
-      event.preventDefault();
-      const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
-      if (row) controller.setValue(row.value);
-    };
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeNewThreadChooser();
-    } else if (event.key === "Home") jump(0);
-    else if (event.key === "End") jump(rows.length - 1);
-    else if (event.key === "ArrowDown") jump(at + 1);
-    else if (event.key === "ArrowUp") jump(at - 1);
-  };
+  const { rows, choose, query, setQuery, controller, onKeyDown, canChat, manyHosts, where, home } =
+    useProjectChooser(open, closeNewThreadChooser);
 
   return (
     <CommandDialog
@@ -184,13 +79,10 @@ export function ProjectChooser() {
                     <span className="truncate font-mono">
                       {manyHosts
                         ? t("newThread.chooser.onHost", {
-                            path: shortPath(
-                              row.project.path,
-                              lists[machineOf(row.project.host)]?.home,
-                            ),
+                            path: shortPath(row.project.path, home(row.project.host)),
                             host: where(row.project.host),
                           })
-                        : shortPath(row.project.path, lists[machineOf(row.project.host)]?.home)}
+                        : shortPath(row.project.path, home(row.project.host))}
                     </span>
                   </span>
                 }
@@ -240,6 +132,167 @@ export function ProjectChooser() {
       </CommandFooter>
     </CommandDialog>
   );
+}
+
+/** A draft's project, as the draft names it: its computer, that computer's host, the folder. */
+export type ChooserTarget = {
+  machine?: string | undefined;
+  host: string;
+  workspace?: string | undefined;
+};
+
+/**
+ * The chooser's rows and actions, shared by the "New thread in…" dialog and
+ * the draft heading's inline project picker. `onClose` runs on Escape and
+ * after a choice. `chat: false` leaves out the "No project" row (the draft
+ * heading offers it as its own line), so the keys walk only the rows shown.
+ */
+export function useProjectChooser(
+  open: boolean,
+  onClose: () => void,
+  options: { chat?: boolean } = {},
+) {
+  const { t } = useTranslation(["dialogs", "commands"]);
+  const route = useApp((state) => state.ui.route);
+  const focus = useApp((state) => state.focus);
+  const machines = useApp((state) => state.machines);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  // Every connected computer's projects and threads (ADR-134): the computer
+  // is chosen with the project, never before.
+  const { threads, hosts } = useInboxInput();
+  const lists = useProjects((state) => state.byMachine);
+  const startHosts = useApp((state) => startableHosts(state).join("\u0000"));
+  const all = useMemo(() => Object.values(threads), [threads]);
+  const folders = useMemo(
+    () => all.filter((thread) => !thread.chat && !thread.parent_thread_id),
+    [all],
+  );
+  const groups = useProjectGroups(folders, all, open);
+  const projects = useMemo(
+    () =>
+      groups.flatMap((group) =>
+        group.members.flatMap((member) =>
+          member.project ? [{ ...member.project, host: member.host }] : [],
+        ),
+      ),
+    [groups],
+  );
+  const [query, setQuery] = useState("");
+  const [controller] = useState(createCommandController);
+
+  useEffect(() => {
+    if (open) setQuery("");
+  }, [open]);
+
+  const current = route.kind === "thread" ? (threads[route.threadId] ?? null) : null;
+  const entries = useMemo(
+    () =>
+      chooserProjects({
+        projects,
+        threads: all,
+        hosts: new Set(startHosts === "" ? [] : startHosts.split("\u0000")),
+        current,
+      }),
+    [projects, all, startHosts, current],
+  );
+  const canChat = startHosts !== "";
+  const machineOf = (host: string) => splitThreadId(host).machine ?? focus ?? LOCAL_MACHINE;
+  const where = (host: string) =>
+    many
+      ? machineName(machineOf(host), machines[machineOf(host)]?.name)
+      : (hosts[host]?.name ?? host);
+  const manyHosts = many || new Set(entries.map((entry) => entry.host)).size > 1;
+  const listed = chooserRows(entries, query, {
+    chat: t("newThread.chooser.noProject"),
+    chatKeywords: [t("newThread.chooser.noProjectHint"), "chat"],
+    add: t("newThread.chooser.addProject"),
+    addKeywords: [t("newThread.chooser.addProjectHint"), "clone", "folder"],
+  });
+  const rows = options.chat === false ? listed.filter((row) => row.kind !== "chat") : listed;
+  /**
+   * The row of a draft's project. Two computers can have the same host id and
+   * folder, so the computer is part of the match, as it is of a row's key.
+   */
+  const rowOf = (target: ChooserTarget | null): ChooserRow | undefined => {
+    if (!target || target.workspace === undefined) return undefined;
+    const machine = target.machine ?? focus ?? LOCAL_MACHINE;
+    return rows.find(
+      (row) =>
+        row.kind === "project" &&
+        machineOf(row.project.host) === machine &&
+        splitThreadId(row.project.host).threadId === target.host &&
+        row.project.path === target.workspace,
+    );
+  };
+
+  // "Add project…" (here or on the inbox start screen) continues into a new
+  // thread when the Add project dialog closes, in the project that add named
+  // (`markAdded`) and on the computer it was added on: `closeAddProject`
+  // opens it through `openNewThread`, which binds the draft to that
+  // computer (ADR-134). A background clone's toast offers "Start a thread"
+  // instead of opening a draft minutes later.
+
+  const choose = (row: ChooserRow) => {
+    switch (row.kind) {
+      case "project": {
+        const machine = machineOf(row.project.host);
+        // The draft offers the project's other computers (ADR-134).
+        const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
+        openNewThreadOn(
+          {
+            machine,
+            host: splitThreadId(row.project.host).threadId,
+            workspace: row.project.path,
+          },
+          group ? { places: placesOf(group), project: group.key } : {},
+        );
+        onClose();
+        return;
+      }
+      case "chat":
+        openNewChat();
+        onClose();
+        return;
+      case "add":
+        beginAddThenThread();
+        closeNewThreadChooser();
+        onClose();
+        openAddProject();
+        return;
+    }
+  };
+
+  // Escape closes even with text typed; Home and End jump to the ends.
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const at = rows.findIndex((row) => row.value === controller.getValue());
+    const jump = (index: number) => {
+      event.preventDefault();
+      const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
+      if (row) controller.setValue(row.value);
+    };
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+    } else if (event.key === "Home") jump(0);
+    else if (event.key === "End") jump(rows.length - 1);
+    else if (event.key === "ArrowDown") jump(at + 1);
+    else if (event.key === "ArrowUp") jump(at - 1);
+  };
+  return {
+    rows,
+    rowOf,
+    choose,
+    query,
+    setQuery,
+    controller,
+    onKeyDown,
+    canChat,
+    manyHosts,
+    where,
+    /** The home folder of the computer `host` is on, to shorten paths. */
+    home: (host: string) => lists[machineOf(host)]?.home,
+  };
 }
 
 /**
