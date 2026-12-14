@@ -414,6 +414,7 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
@@ -716,6 +717,57 @@ async fn a_development_build_says_it_cannot_be_updated_from_elsewhere() {
             refused: Some(rein_protocol::HostUpdateFailure::NotPrepared)
         }
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_computer_colour_reaches_every_connected_device_and_the_next_hello() {
+    // The colour lives on the daemon, so a phone and a desktop show the same
+    // mark, and one device's change reaches the other live (ADR-150).
+    let daemon = boot().await;
+    let mut desktop = Client::connect(&daemon).await;
+    let mut phone = Client::connect(&daemon).await;
+    match desktop.hello().await {
+        ResponseBody::Hello {
+            machine_appearance,
+            appearance,
+            ..
+        } => {
+            assert!(machine_appearance, "this daemon stores a colour");
+            assert_eq!(appearance.color, None, "no colour until one is picked");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    phone.hello().await;
+
+    let violet = rein_protocol::MachineAppearance {
+        color: Some(rein_protocol::MachineColor::Violet),
+    };
+    let answer = desktop
+        .request(ClientRequest::SetMachineAppearance { appearance: violet })
+        .await
+        .expect("saved");
+    assert_eq!(
+        answer,
+        ResponseBody::MachineAppearance { appearance: violet }
+    );
+
+    let heard = tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            if let ServerFrame::MachineAppearance { appearance } = phone.read_frame().await {
+                return appearance;
+            }
+        }
+    })
+    .await
+    .expect("the other device hears the change");
+    assert_eq!(heard, violet);
+
+    let mut later = Client::connect(&daemon).await;
+    match later.hello().await {
+        ResponseBody::Hello { appearance, .. } => assert_eq!(appearance, violet),
+        other => panic!("unexpected hello: {other:?}"),
+    }
     daemon.stop().await;
 }
 

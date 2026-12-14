@@ -14,6 +14,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { useTitlebarTint } from "@/components/common/MachineMark";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { SidebarReveal } from "@/components/shell/Sidebar";
 import { RenameThreadDialog } from "@/components/thread/RenameThreadDialog";
@@ -176,6 +177,7 @@ export function ThreadHeader({
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
   const hostFace = useHostSeed(host, summary.host);
+  const tint = useTitlebarTint();
   const stateLabel =
     isWaiting(summary) && hostOnline
       ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
@@ -268,7 +270,7 @@ export function ThreadHeader({
       <>
         {renameDialog}
         {gitActions(false)}
-        <div className="q-ph-nav">
+        <div className={cn("q-ph-nav", tint && "q-tinted")} style={tint}>
           <button type="button" className="navbtn" aria-label={t("header.back")} onClick={onBack}>
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
             {t("header.inbox")}
@@ -331,7 +333,7 @@ export function ThreadHeader({
   }
 
   return (
-    <header className="q-th-head">
+    <header className={cn("q-th-head", tint && "q-tinted")} style={tint}>
       {renameDialog}
       <SidebarReveal />
       <div className="q-th-titles">

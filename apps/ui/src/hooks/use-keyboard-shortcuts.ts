@@ -10,6 +10,7 @@ import {
 } from "@/features/threads/lifecycleSettings";
 import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { cycleFocus } from "@/lib/focusAreas";
+import { i18n } from "@/lib/i18n";
 import { isSettled, isSnoozed } from "@/lib/inbox";
 import {
   type CommandId,
@@ -28,6 +29,7 @@ import {
   openShortcuts,
   openThread,
   pendingApprovalIn,
+  pushToast,
   requestComposerFocus,
   requestFilesFocus,
   respondApproval,
@@ -45,6 +47,7 @@ import {
   toggleView,
   wakeThread,
 } from "@/lib/store/appStore";
+import { resetAppearance } from "@/lib/theme/appearance";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -120,6 +123,14 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       return true;
     case "theme.toggle":
       toggleTheme();
+      return true;
+    case "appearance.reset":
+      resetAppearance();
+      pushToast({
+        title: i18n.t("settings:appearance.resetToast.title"),
+        description: i18n.t("settings:appearance.resetToast.body"),
+        variant: "info",
+      });
       return true;
     case "nav.inbox":
       navigate({ kind: "inbox" });

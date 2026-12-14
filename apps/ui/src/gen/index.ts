@@ -207,6 +207,8 @@ export type * from "./LoginCompleteResponse";
 export type * from "./LoginStartRequest";
 export type * from "./LoginStartResponse";
 export type * from "./LogoutRequest";
+export type * from "./MachineAppearance";
+export type * from "./MachineColor";
 export type * from "./MachineHost";
 export type * from "./MachineHostEnabledUpdate";
 export type * from "./MachineHostInput";

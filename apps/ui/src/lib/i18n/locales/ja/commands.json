@@ -84,6 +84,9 @@
     "focus": {
       "next": "次の領域にフォーカス",
       "previous": "前の領域にフォーカス"
+    },
+    "appearance": {
+      "reset": "テーマとカスタム CSS をリセット"
     }
   },
   "palette": {

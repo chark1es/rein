@@ -84,6 +84,9 @@
     "focus": {
       "next": "Focus next area",
       "previous": "Focus previous area"
+    },
+    "appearance": {
+      "reset": "Reset theme and custom CSS"
     }
   },
   "palette": {
