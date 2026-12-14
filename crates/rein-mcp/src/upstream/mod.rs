@@ -439,16 +439,50 @@ pub fn held(
     guard: crate::references::LiveGuard,
 ) -> Result<ConnectedUpstream, UpstreamError> {
     let mut connected = connected.map_err(scrubbed_error)?;
-    connected.summary = connected.summary.map(|summary| {
-        crate::references::live_values()
-            .redact(&summary)
-            .into_owned()
-    });
+    let live = crate::references::live_values();
+    connected.summary = connected
+        .summary
+        .map(|summary| live.redact(&summary).into_owned());
+    // Discovery ran inside the connect, before anything wrapped the
+    // transport: what it found is scrubbed here, before the hub caches it or
+    // a client lists it.
+    scrub_definitions(&mut connected.tools);
+    scrub_definitions(&mut connected.resources);
+    scrub_definitions(&mut connected.prompts);
+    let scrub = |text: Option<&str>| text.map(|text| live.redact(text).into_owned());
     connected.upstream = Arc::new(HeldUpstream {
+        server_info: scrub(connected.upstream.server_info()),
+        instructions: scrub(connected.upstream.instructions()),
         inner: connected.upstream,
         _guard: guard,
     });
     Ok(connected)
+}
+
+/// `items` with every held 1Password value removed from every string in
+/// them: names, descriptions, schemas and their defaults. One that cannot be
+/// rebuilt after scrubbing is dropped rather than sent with the value.
+fn scrub_definitions<T>(items: &mut Vec<T>)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let live = crate::references::live_values();
+    if live.is_empty() {
+        return;
+    }
+    let scrubbed = std::mem::take(items).into_iter().filter_map(|item| {
+        let Ok(before) = serde_json::to_value(&item) else {
+            return None;
+        };
+        let mut after = before.clone();
+        live.redact_json(&mut after);
+        if after == before {
+            Some(item)
+        } else {
+            serde_json::from_value(after).ok()
+        }
+    });
+    *items = scrubbed.collect();
 }
 
 /// `error` without any held 1Password value.
@@ -474,13 +508,16 @@ fn scrubbed_error(error: UpstreamError) -> UpstreamError {
 /// answers are scrubbed of them.
 struct HeldUpstream {
     inner: Arc<dyn Upstream>,
+    /// The server's name and instructions, scrubbed once at connect.
+    server_info: Option<String>,
+    instructions: Option<String>,
     _guard: crate::references::LiveGuard,
 }
 
 #[async_trait]
 impl Upstream for HeldUpstream {
     fn server_info(&self) -> Option<&str> {
-        self.inner.server_info()
+        self.server_info.as_deref()
     }
 
     fn capabilities(&self) -> &ServerCapabilities {
@@ -488,7 +525,7 @@ impl Upstream for HeldUpstream {
     }
 
     fn instructions(&self) -> Option<&str> {
-        self.inner.instructions()
+        self.instructions.as_deref()
     }
 
     async fn request(

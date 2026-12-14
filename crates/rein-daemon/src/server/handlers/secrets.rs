@@ -51,6 +51,7 @@ pub(in crate::server) async fn handle_deferred(
                 status: SecretsStatus {
                     one_password,
                     delivered_files,
+                    files_problem: state.secret_requests.unavailable().map(str::to_owned),
                 },
             })
         }

@@ -1597,9 +1597,6 @@ mod tests {
         );
     }
 
-    /// A side chat's answer shows in its parent's panel: its progress never
-    /// alerts. A hand it raises still reaches the phone, and answering it
-    /// publishes nothing after (ADR-112).
     /// ADR-151: a secret card alerts as needing input and settles when it
     /// ends, like a question.
     #[tokio::test]
@@ -1635,6 +1632,7 @@ mod tests {
                     delivery: rein_protocol::SecretDelivery::File,
                     created_at: now,
                     expires_at: now,
+                    asked_in: None,
                 },
             },
         )
@@ -1665,6 +1663,9 @@ mod tests {
         );
     }
 
+    /// A side chat's answer shows in its parent's panel: its progress never
+    /// alerts. A hand it raises still reaches the phone, and answering it
+    /// publishes nothing after (ADR-112).
     #[tokio::test]
     async fn a_side_chat_alerts_only_for_a_raised_hand() {
         use rein_protocol::AgentAlertState;

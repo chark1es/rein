@@ -50,9 +50,13 @@ const FAILURE_TTL: Duration = Duration::from_secs(2 * 60);
 /// earlier read included. A client waits this long plus a little for transit.
 pub const CHECK_DEADLINE: Duration = READ_TIMEOUT;
 
-/// Values shorter than this are not redacted from a process's output: a
-/// three-character value would blank ordinary words.
-pub const MIN_LIVE_LEN: usize = 4;
+/// Values shorter than this are not redacted from a process's output.
+///
+/// Held values are scrubbed from every thread while the process runs, not
+/// only its own, and an `op://` reference can name a plain field too (a
+/// user name such as `postgres`): a short value would blank ordinary words
+/// everywhere. Eight characters keeps that to values no prose repeats.
+pub const MIN_LIVE_LEN: usize = 8;
 
 /// Values read from 1Password that a running process holds (ADR-151).
 ///
@@ -86,6 +90,21 @@ struct GuardSlot {
 impl Drop for GuardSlot {
     fn drop(&mut self) {
         self.owner.held().remove(&self.id);
+    }
+}
+
+impl LiveGuard {
+    /// The values this guard holds, longest first.
+    pub fn values(&self) -> Vec<Zeroizing<String>> {
+        let mut values = self
+            ._slot
+            .owner
+            .held()
+            .get(&self._slot.id)
+            .cloned()
+            .unwrap_or_default();
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values
     }
 }
 
@@ -477,15 +496,50 @@ impl OnePassword {
 
     /// Reads one reference, from the cache when it is fresh.
     pub async fn read(&self, reference: &OpReference) -> Result<Zeroizing<String>, ReferenceError> {
+        self.read_until(reference, None).await
+    }
+
+    /// [`Self::read`], finished by `deadline` when one is given.
+    ///
+    /// The deadline is passed into the read rather than cancelling it from
+    /// outside, so a lookup that was attempted always records how it ended,
+    /// a timeout included: the next automatic start finds it cached instead
+    /// of raising another 1Password prompt at once. Running out of time
+    /// while another read holds the gate attempts nothing and records
+    /// nothing; that read records its own outcome.
+    async fn read_until(
+        &self,
+        reference: &OpReference,
+        deadline: Option<Instant>,
+    ) -> Result<Zeroizing<String>, ReferenceError> {
+        let timed_out = || ReferenceError::new(ReferenceErrorKind::Timeout, reference.as_str());
         if let Some(cached) = self.cached(reference) {
             return cached;
         }
-        let _gate = self.gate.lock().await;
+        let _gate = match deadline {
+            None => self.gate.lock().await,
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline.into(), self.gate.lock()).await {
+                    Ok(gate) => gate,
+                    Err(_) => return Err(timed_out()),
+                }
+            }
+        };
         // Another caller may have read it while this one waited.
         if let Some(cached) = self.cached(reference) {
             return cached;
         }
-        let value = self.read_uncached(reference).await;
+        let timeout = match deadline {
+            None => self.read_timeout,
+            Some(deadline) => self
+                .read_timeout
+                .min(deadline.saturating_duration_since(Instant::now())),
+        };
+        let value = if timeout.is_zero() {
+            Err(timed_out())
+        } else {
+            self.read_uncached(reference, timeout).await
+        };
         // A timeout is remembered like any failure: an unattended approval
         // prompt must not come back on every automatic restart. Settings and
         // an explicit check clear it.
@@ -504,16 +558,14 @@ impl OnePassword {
     async fn read_uncached(
         &self,
         reference: &OpReference,
+        timeout: Duration,
     ) -> Result<Zeroizing<String>, ReferenceError> {
         let fail = |kind| ReferenceError::new(kind, reference.as_str());
         if mode_from(|name| std::env::var(name).ok()) == OnePasswordMode::Conflict {
             return Err(fail(ReferenceErrorKind::Conflict));
         }
         let output = self
-            .run(
-                &["read", "--no-newline", reference.as_str()],
-                self.read_timeout,
-            )
+            .run(&["read", "--no-newline", reference.as_str()], timeout)
             .await
             .map_err(fail)?;
         if !output.success {
@@ -572,13 +624,9 @@ impl OnePassword {
         let outcome = match OpReference::parse(reference) {
             Ok(reference) => {
                 self.cache().remove(reference.as_str());
-                match tokio::time::timeout(deadline, self.read(&reference)).await {
-                    Ok(read) => read.map(drop),
-                    Err(_) => Err(ReferenceError::new(
-                        ReferenceErrorKind::Timeout,
-                        reference.as_str(),
-                    )),
-                }
+                self.read_until(&reference, Some(Instant::now() + deadline))
+                    .await
+                    .map(drop)
             }
             Err(error) => Err(error),
         };
@@ -982,6 +1030,30 @@ exit 2
         assert!(!check.ok);
         assert!(check.problem.unwrap().contains("did not answer"));
         slow.abort();
+    }
+
+    /// GPT P1: a check whose deadline ends inside the read (after waiting
+    /// behind another one) still records the timeout, so the next automatic
+    /// start runs no new `op` and raises no new prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_that_runs_out_of_time_mid_read_caches_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = OnePassword::with_program(fake_op::install(dir.path(), "v"));
+        let started = Instant::now();
+        let check = op
+            .check_within("op://Slow/item/field", Duration::from_millis(400))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!check.ok);
+        let calls = fake_op::calls(dir.path());
+        assert_eq!(calls, 1);
+        let next = op
+            .read(&OpReference::parse("op://Slow/item/field").unwrap())
+            .await
+            .expect_err("cached");
+        assert_eq!(next.kind, ReferenceErrorKind::Timeout);
+        assert_eq!(fake_op::calls(dir.path()), calls, "op ran again");
     }
 
     #[test]

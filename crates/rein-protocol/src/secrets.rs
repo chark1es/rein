@@ -68,6 +68,12 @@ pub struct SecretsStatus {
     pub one_password: OnePasswordStatus,
     /// How many secret files agents can read right now (each lasts a day).
     pub delivered_files: u32,
+    /// Why this computer takes no secrets, when its secret files folder
+    /// could not be opened safely at start. Secret cards are off until it
+    /// can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub files_problem: Option<String>,
 }
 
 /// How an answered card reaches the agent.
@@ -129,6 +135,12 @@ pub struct SecretRequest {
     pub created_at: DateTime<Utc>,
     /// When the card stops waiting and the agent hears "timed out".
     pub expires_at: DateTime<Utc>,
+    /// The subagent thread that asked, when this is its card shown on the
+    /// parent. Such a card ends with its own resolution, never with the
+    /// parent's turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asked_in: Option<crate::ThreadId>,
 }
 
 /// Where a secret card ended.

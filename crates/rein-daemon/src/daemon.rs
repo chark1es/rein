@@ -502,10 +502,10 @@ impl DaemonBuilder {
             &self.config.data_dir,
         ));
         // Secret cards and the owner-only files they deliver (ADR-151).
-        let secret_requests = crate::secret_requests::SecretRequests::open(&self.config.data_dir)
-            .map_err(|error| {
-            anyhow::anyhow!("could not open the secret files folder: {error}")
-        })?;
+        // A folder that cannot be opened safely turns secret cards off on
+        // this computer, and Settings → Secrets says why; the daemon starts.
+        let secret_requests =
+            crate::secret_requests::SecretRequests::open_or_unavailable(&self.config.data_dir);
 
         // Scheduled tasks share the journal so the timer, secrets and run
         // history survive a restart. The runner starts once the worktree

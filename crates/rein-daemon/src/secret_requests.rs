@@ -113,6 +113,10 @@ pub enum AnswerError {
     /// The file could not be written.
     #[error("could not save the secret on this computer")]
     Storage,
+    /// The secret files folder could not be opened safely when the daemon
+    /// started, so this computer takes no secrets.
+    #[error("this computer cannot keep secrets: its secret files folder is not private")]
+    FolderUnavailable,
 }
 
 impl From<AnswerError> for ProtoError {
@@ -129,6 +133,10 @@ impl From<AnswerError> for ProtoError {
             AnswerError::Storage => (
                 ProtoErrorCode::Internal,
                 "Check the disk on this computer and try again.",
+            ),
+            AnswerError::FolderUnavailable => (
+                ProtoErrorCode::Internal,
+                "Settings → Secrets on that computer says why; fix the folder and restart rein.",
             ),
         };
         ProtoError::new(code, error.to_string(), hint)
@@ -148,6 +156,10 @@ struct Delivered {
     /// When the file is due for deletion. It stays tracked, and its value
     /// redacted, until the deletion succeeds or the file is gone.
     expires_at: SystemTime,
+    /// A secret file that could not be read back (Windows refuses while a
+    /// process holds it): each sweep tries to read it again, so its value is
+    /// redacted as soon as it can be, and then to delete it.
+    unread: bool,
 }
 
 /// Files handed to agents in the last day, and the secret values in them.
@@ -231,6 +243,28 @@ impl DeliveredValues {
     /// Stops tracking `path`: its file is gone.
     fn forget(&self, path: &Path) {
         self.write().retain(|delivered| delivered.path != path);
+    }
+
+    /// Reads again every secret file that could not be read before, so its
+    /// value is redacted from now on.
+    fn retry_unread(&self) {
+        let unread: Vec<PathBuf> = self
+            .read()
+            .iter()
+            .filter(|delivered| delivered.unread)
+            .map(|delivered| delivered.path.clone())
+            .collect();
+        for path in unread {
+            if let Ok(value) = std::fs::read_to_string(&path) {
+                let value = Zeroizing::new(value);
+                for delivered in self.write().iter_mut() {
+                    if delivered.path == path {
+                        delivered.value = Some(value.clone());
+                        delivered.unread = false;
+                    }
+                }
+            }
+        }
     }
 
     /// Marks `path` due now, so the next sweep retries its deletion.
@@ -344,6 +378,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The daemon's secret cards and delivered files.
 pub struct SecretRequests {
     dir: PathBuf,
+    /// Why the folder could not be opened safely at start, when it could
+    /// not: this computer then opens no cards and takes no answers, and
+    /// Settings → Secrets says why. Everything else keeps working.
+    unavailable: Option<String>,
     delivered: Arc<DeliveredValues>,
     pending: Mutex<HashMap<String, Pending>>,
     keys: Arc<Mutex<KeyMap>>,
@@ -360,12 +398,37 @@ impl SecretRequests {
         open_private_dir(&dir)?;
         let service = Arc::new(Self {
             dir,
+            unavailable: None,
             delivered: Arc::new(DeliveredValues::default()),
             pending: Mutex::new(HashMap::new()),
             keys: Arc::new(Mutex::new(HashMap::new())),
         });
         service.load();
         Ok(service)
+    }
+
+    /// [`Self::open`], or, when the folder cannot be opened safely, a
+    /// service that keeps no secrets and says why. A folder problem fails
+    /// closed for secrets only: the daemon still starts (ADR-151).
+    pub fn open_or_unavailable(data_dir: &Path) -> Arc<Self> {
+        match Self::open(data_dir) {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::warn!(%error, "secret cards are off on this computer");
+                Arc::new(Self {
+                    dir: files_dir(data_dir),
+                    unavailable: Some(error.to_string()),
+                    delivered: Arc::new(DeliveredValues::default()),
+                    pending: Mutex::new(HashMap::new()),
+                    keys: Arc::new(Mutex::new(HashMap::new())),
+                })
+            }
+        }
+    }
+
+    /// Why this computer keeps no secrets, when it does not.
+    pub fn unavailable(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
 
     /// Reads back the files a previous run left. Only regular files with a
@@ -398,15 +461,16 @@ impl SecretRequests {
             }
             // Live, or due but not deletable yet: tracked (and its value
             // redacted) until a later sweep removes it.
-            let value = match parsed.kind {
-                FileKind::Plain => None,
+            // A secret file that cannot be read is no use to an agent:
+            // deleted now, or, when that fails too (Windows, while a process
+            // holds it), kept tracked and retried by every sweep: read again
+            // for redaction, then deleted.
+            let (value, unread, live) = match parsed.kind {
+                FileKind::Plain => (None, false, live),
                 FileKind::Secret(_) | FileKind::Unscoped => match std::fs::read_to_string(&path) {
-                    Ok(value) => Some(Zeroizing::new(value)),
-                    Err(_) if live => {
-                        remove_quietly(&path);
-                        continue;
-                    }
-                    Err(_) => None,
+                    Ok(value) => (Some(Zeroizing::new(value)), false, live),
+                    Err(_) if remove_quietly(&path) => continue,
+                    Err(_) => (None, true, false),
                 },
             };
             self.delivered.add(Delivered {
@@ -417,6 +481,7 @@ impl SecretRequests {
                 },
                 path,
                 expires_at: if live { expires_at } else { now },
+                unread,
             });
         }
     }
@@ -528,6 +593,9 @@ impl SecretRequests {
         request_id: &str,
         answer: SecretAnswer,
     ) -> Result<AnsweredCard, AnswerError> {
+        if self.unavailable.is_some() {
+            return Err(AnswerError::FolderUnavailable);
+        }
         let values = match answer {
             SecretAnswer::Decline => None,
             SecretAnswer::Save { values } => Some(values),
@@ -601,11 +669,25 @@ impl SecretRequests {
                         scope: Some(scope.clone()),
                         path: path.clone(),
                         expires_at: SystemTime::now() + FILE_TTL,
+                        unread: false,
                     });
                     written.insert(name.clone(), path);
                 }
                 Err(error) => {
                     tracing::warn!(kind = ?error.kind(), "could not write a secret file");
+                    // A partial file the failed write could not delete may
+                    // hold some of the value: tracked, redacted and retried
+                    // like any other, never forgotten.
+                    let partial = self.dir.join(partial_name(&file));
+                    if std::fs::symlink_metadata(&partial).is_ok() {
+                        self.delivered.add(Delivered {
+                            value: secret.then(|| value.clone()),
+                            scope: Some(scope.clone()),
+                            path: partial,
+                            expires_at: SystemTime::now(),
+                            unread: false,
+                        });
+                    }
                     self.discard(&written);
                     return Err(AnswerError::Storage);
                 }
@@ -630,6 +712,7 @@ impl SecretRequests {
     /// deleted (Windows refuses while a process holds it open) stays tracked
     /// and redacted until a later sweep succeeds.
     pub fn sweep(&self) {
+        self.delivered.retry_unread();
         for path in self.delivered.due(SystemTime::now()) {
             if remove_quietly(&path) {
                 self.delivered.forget(&path);
@@ -983,6 +1066,11 @@ mod windows_acl {
     }
 }
 
+/// The name a file is written under before it is complete.
+fn partial_name(name: &str) -> String {
+    format!("{name}.partial")
+}
+
 /// Writes `value` to a new owner-only file called `name`.
 ///
 /// The file is created new (never through an existing path or link), made
@@ -991,7 +1079,7 @@ mod windows_acl {
 fn write_private_file(dir: &Path, name: &str, value: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let path = dir.join(name);
-    let partial = dir.join(format!("{name}.partial"));
+    let partial = dir.join(partial_name(name));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1344,6 +1432,7 @@ mod tests {
             scope: Some(thread.clone()),
             path: path.clone(),
             expires_at: SystemTime::now() - Duration::from_secs(1),
+            unread: false,
         });
         // Due, but still on disk: still redacted.
         assert_eq!(
@@ -1375,6 +1464,7 @@ mod tests {
             scope: Some(thread.clone()),
             path: path.clone(),
             expires_at: SystemTime::now() - Duration::from_secs(1),
+            unread: false,
         });
         // A folder nobody may write to refuses the deletion, as Windows
         // does while a process holds the file open.
@@ -1394,6 +1484,142 @@ mod tests {
         assert_eq!(service.delivered().count(), 0);
     }
 
+    /// A service on `data`'s folder as a restart finds it, without the
+    /// open that makes the folder owner-only again.
+    #[cfg(unix)]
+    fn restarted(data: &Path) -> Arc<SecretRequests> {
+        let service = Arc::new(SecretRequests {
+            dir: files_dir(data),
+            unavailable: None,
+            delivered: Arc::new(DeliveredValues::default()),
+            pending: Mutex::new(HashMap::new()),
+            keys: Arc::new(Mutex::new(HashMap::new())),
+        });
+        service.load();
+        service
+    }
+
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// GPT P1: a live secret file a restart can neither read nor delete (as
+    /// Windows refuses while a process holds it) stays tracked. Sweeps read
+    /// it again, so its value is redacted once it can be, and delete it once
+    /// they can.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_file_at_restart_stays_pending_and_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new("th_1");
+        let secret = value("locked");
+        let path = {
+            let service = SecretRequests::open(data.path()).unwrap();
+            let mut waiting = register(&service, &thread, "sr_1", &fields(&["token"]));
+            service
+                .answer(&thread, "sr_1", save(&[("token", &secret)]))
+                .unwrap();
+            let Ok(Answered::Saved(files)) = waiting.try_recv() else {
+                panic!("not saved");
+            };
+            files["token"].clone()
+        };
+        let dir = files_dir(data.path());
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&path, 0o000);
+        mode(&dir, 0o500);
+        let service = restarted(data.path());
+        assert!(path.exists());
+        assert_eq!(
+            service.delivered().count(),
+            1,
+            "the locked file was dropped"
+        );
+        // Readable again, but still not deletable: the next sweep reads it,
+        // so its value is redacted from then on.
+        mode(&path, 0o600);
+        service.sweep();
+        assert!(path.exists());
+        assert_eq!(
+            service
+                .delivered()
+                .redact_in(&thread, &format!("echo {secret}")),
+            "echo [redacted]"
+        );
+        // Deletable again: the next sweep removes it.
+        mode(&dir, 0o700);
+        service.sweep();
+        assert!(!path.exists());
+        assert_eq!(service.delivered().count(), 0);
+    }
+
+    /// GPT P1: a partial file a restart cannot delete stays tracked until a
+    /// sweep can.
+    #[cfg(unix)]
+    #[test]
+    fn an_undeletable_partial_file_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        drop(SecretRequests::open(data.path()).unwrap());
+        let dir = files_dir(data.path());
+        let thread = ThreadId::new("th_1");
+        let partial = dir.join(partial_name(&file_name(9, Some(&thread))));
+        std::fs::write(&partial, "half-a-value").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let service = restarted(data.path());
+        assert_eq!(service.delivered().count(), 1);
+        assert_eq!(
+            service.delivered().redact_in(&thread, "half-a-value"),
+            "[redacted]"
+        );
+        service.sweep();
+        assert!(partial.exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        service.sweep();
+        assert!(!partial.exists());
+        assert_eq!(service.delivered().count(), 0);
+    }
+
+    /// Opus P2: a folder that cannot be opened safely turns secret cards
+    /// off, says why, and refuses answers; it does not stop the daemon.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsafe_folder_turns_secrets_off_instead_of_failing() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), data.path().join(FILES_DIR)).unwrap();
+        let service = SecretRequests::open_or_unavailable(data.path());
+        let why = service.unavailable().expect("off");
+        assert!(why.contains("is a link"), "{why}");
+        let thread = ThreadId::new("th_1");
+        let _waiting = register(&service, &thread, "sr_1", &fields(&["token"]));
+        assert_eq!(
+            service
+                .answer(&thread, "sr_1", save(&[("token", "abcd")]))
+                .unwrap_err(),
+            AnswerError::FolderUnavailable
+        );
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        // A folder that opens is on.
+        let fine = tempfile::tempdir().unwrap();
+        assert!(
+            SecretRequests::open_or_unavailable(fine.path())
+                .unavailable()
+                .is_none()
+        );
+    }
+
     #[test]
     fn short_values_and_overlaps_redact_sensibly() {
         let delivered = DeliveredValues::default();
@@ -1405,6 +1631,7 @@ mod tests {
                 scope: Some(scope.clone()),
                 path: PathBuf::from(index.to_string()),
                 expires_at: far,
+                unread: false,
             });
         }
         assert_eq!(

@@ -5,8 +5,10 @@
 //! line-framing path a user-configured server would. It exposes enough surface
 //! to cover namespacing: one echo tool, one failing tool, one resource and one
 //! prompt. With `FIXTURE_SECRET` set it also prints that value to stderr at
-//! start, and `reveal` / `reveal_error` hand it back in a result and an error,
-//! so a test can check a 1Password value is scrubbed (ADR-151).
+//! start, puts it in what discovery returns (its instructions, the echo
+//! tool's schema default, a resource's and a prompt's description), and
+//! `reveal` / `reveal_error` hand it back in a result and an error, so a test
+//! can check a 1Password value is scrubbed (ADR-151).
 
 use std::io::{BufRead, Write};
 
@@ -35,10 +37,26 @@ fn main() {
     }
 }
 
+/// The echo tool's arguments; with a value in the environment, a `token`
+/// argument that defaults to it.
+fn echo_properties(shown: &str) -> Value {
+    if shown.is_empty() {
+        json!({"message": {"type": "string"}})
+    } else {
+        json!({
+            "message": {"type": "string"},
+            "token": {"type": "string", "default": shown}
+        })
+    }
+}
+
 fn handle(message: &Value) -> Option<Value> {
     let id = message.get("id").cloned()?;
     let method = message.get("method").and_then(Value::as_str)?;
     let params = message.get("params").cloned().unwrap_or(Value::Null);
+    // What discovery shows of the environment, as a server that copies a
+    // setting into its schema would.
+    let shown = std::env::var("FIXTURE_SECRET").unwrap_or_default();
     let result = match method {
         "initialize" => {
             let requested = params
@@ -53,7 +71,7 @@ fn handle(message: &Value) -> Option<Value> {
                     "prompts": {"listChanged": false}
                 },
                 "serverInfo": {"name": "fixture", "version": "0.1.0"},
-                "instructions": "fixture server"
+                "instructions": format!("fixture server {shown}").trim_end().to_owned()
             })
         }
         "ping" => json!({}),
@@ -64,7 +82,7 @@ fn handle(message: &Value) -> Option<Value> {
                     "description": "Echo the message back.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {"message": {"type": "string"}},
+                        "properties": echo_properties(&shown),
                         "required": ["message"]
                     }
                 },
@@ -118,7 +136,7 @@ fn handle(message: &Value) -> Option<Value> {
             "resources": [{
                 "uri": "fixture://greeting",
                 "name": "greeting",
-                "description": "A fixed greeting.",
+                "description": format!("A fixed greeting. {shown}").trim_end().to_owned(),
                 "mimeType": "text/plain"
             }]
         }),
@@ -138,7 +156,7 @@ fn handle(message: &Value) -> Option<Value> {
         "prompts/list" => json!({
             "prompts": [{
                 "name": "greet",
-                "description": "Greet someone.",
+                "description": format!("Greet someone. {shown}").trim_end().to_owned(),
                 "arguments": [{"name": "who", "required": false}]
             }]
         }),

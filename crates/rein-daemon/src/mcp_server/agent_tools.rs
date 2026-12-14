@@ -102,9 +102,13 @@ impl AgentToolsProvider {
         }
     }
 
-    /// Adds `request_secret`, backed by `secret_requests` (ADR-151).
+    /// Adds `request_secret`, backed by `secret_requests` (ADR-151). A
+    /// computer whose secret files folder is not private offers no tool, so
+    /// no agent asks for a card nobody could answer.
     pub fn with_secret_requests(mut self, secret_requests: Arc<SecretRequests>) -> Self {
-        self.secret_requests = Some(secret_requests);
+        if secret_requests.unavailable().is_none() {
+            self.secret_requests = Some(secret_requests);
+        }
         self
     }
 
@@ -1396,7 +1400,8 @@ impl AgentToolsProvider {
     /// `request_secret`: opens a card, waits for the person, and answers
     /// with file paths, never a value (ADR-151).
     ///
-    /// The card is bound to the turn that is running. A retry key is held
+    /// The card is bound to the turn MCP admitted the call under, and only
+    /// while that turn still runs. A retry key is held
     /// by the first call until it ends: a second call with it in the same
     /// turn waits for that card instead of opening another, and an answer is
     /// reused only within its own turn, so a later turn or another harness
@@ -1429,12 +1434,14 @@ impl AgentToolsProvider {
             created_at,
             expires_at: created_at
                 + Duration::milliseconds(i64::try_from(input.timeout.as_millis()).unwrap_or(0)),
+            asked_in: None,
         };
         let request_id = request.request_id.clone();
         let opened = self
             .manager
             .open_secret_request(
                 &thread_id,
+                context.admission.turn_id.as_ref(),
                 &service,
                 input.client_request_id.as_deref(),
                 request,

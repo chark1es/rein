@@ -1655,3 +1655,42 @@ fn a_pr_does_not_settle_a_thread_that_is_not_a_candidate() {
         None
     );
 }
+
+/// A subagent's hand shown on an idle parent (its approval or secret card,
+/// ADR-151) returns the parent to where it was, not to a run that does not
+/// exist; and the last of two hands decides, not the first.
+#[test]
+fn a_hand_on_an_idle_thread_returns_it_to_its_settled_phase() {
+    let mut events = sent(1);
+    events.push(ThreadEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        at: at(2),
+    });
+    events.push(ThreadEvent::QuestionAsked { at: at(3) });
+    events.push(ThreadEvent::ApprovalRequested { at: at(4) });
+    let waiting = state_after(&events);
+    assert_eq!(waiting.phase, Phase::AwaitingApproval);
+
+    events.push(ThreadEvent::ApprovalResolved { at: at(5) });
+    let one_left = state_after(&events);
+    assert_eq!(one_left.phase, Phase::AwaitingApproval);
+    assert!(one_left.pending_question);
+
+    events.push(ThreadEvent::QuestionAnswered { at: at(6) });
+    let answered = state_after(&events);
+    assert_eq!(
+        answered.phase,
+        Phase::Completed {
+            status: TurnStatus::Completed
+        }
+    );
+    assert_eq!(answered.agent_state, AgentState::Done);
+
+    // A hand inside a running turn still goes back to the run.
+    let mut running = sent(1);
+    running.push(ThreadEvent::QuestionAsked { at: at(2) });
+    running.push(ThreadEvent::QuestionAnswered { at: at(3) });
+    let state = state_after(&running);
+    assert_eq!(state.phase, Phase::Running);
+    assert_eq!(state.agent_state, AgentState::Thinking);
+}

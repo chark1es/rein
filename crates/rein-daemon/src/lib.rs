@@ -82,6 +82,7 @@ pub mod provider_switch;
 pub mod remote;
 pub mod rewind;
 pub mod schedules;
+pub(crate) mod scrubbed_session;
 pub mod secret_requests;
 pub mod secrets;
 pub mod server;

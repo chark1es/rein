@@ -296,7 +296,31 @@ async fn a_held_1password_value_is_scrubbed_from_a_real_server() {
     )
     .await;
     let connected = rein_mcp::upstream::held(connected, guard).expect("connected");
+    // GPT P0: the first listing, made inside the connect, is scrubbed too:
+    // the echo tool's schema default, a resource's and a prompt's
+    // description and the instructions all came from the environment.
+    let discovered =
+        serde_json::to_string(&(&connected.tools, &connected.resources, &connected.prompts))
+            .unwrap();
+    assert!(!discovered.contains(&secret), "{discovered}");
+    assert_eq!(discovered.matches("[redacted]").count(), 3, "{discovered}");
+    assert_eq!(connected.tools.len(), 2);
+    assert_eq!(
+        connected.tools[0].input_schema["properties"]["token"]["default"],
+        "[redacted]"
+    );
+    assert_eq!(
+        connected.upstream.instructions(),
+        Some("fixture server [redacted]")
+    );
     let upstream = std::sync::Arc::clone(&connected.upstream);
+    // A later listing goes through the held transport and is scrubbed too.
+    let listed = upstream
+        .request("tools/list", json!({}), std::time::Duration::from_secs(10))
+        .await
+        .expect("tools/list")
+        .to_string();
+    assert!(!listed.contains(&secret), "{listed}");
     // The guard now lives in the connection: the value stays held.
     assert!(!live_values().redact(&secret).contains(&secret));
 

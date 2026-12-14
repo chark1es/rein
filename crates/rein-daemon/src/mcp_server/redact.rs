@@ -293,8 +293,9 @@ fn held_back(values: &[Zeroizing<String>], text: &str) -> usize {
     longest
 }
 
-/// Object keys whose strings are structure (ids, times, enum tags), never
-/// text an agent wrote: rewriting one could break the event.
+/// Object keys whose strings are structure (ids, times, enum tags) in rein's
+/// own event schema, never text an agent wrote: rewriting one could break
+/// the event. Only honoured outside free-form JSON ([`FREE_FORM`]).
 fn structural(key: &str) -> bool {
     key == "id"
         || key.ends_with("_id")
@@ -306,21 +307,34 @@ fn structural(key: &str) -> bool {
         )
 }
 
-/// Applies `text` to every string inside a JSON value whose key is not
-/// structure.
-fn redact_json_text(value: &mut Value, key: Option<&str>, text: &mut impl FnMut(&mut String)) {
+/// Fields of rein's event schema that hold free-form JSON a harness or tool
+/// wrote (a tool call's arguments). Inside one, no key is structure: a
+/// credential passed as `session_id` or `access_key_id` is scrubbed like any
+/// other string.
+const FREE_FORM: &[&str] = &["input"];
+
+/// Applies `text` to every string inside a JSON value, except those under a
+/// structural key of rein's own schema. Everything inside a free-form field
+/// is text, whatever its key.
+fn redact_json_text(
+    value: &mut Value,
+    key: Option<&str>,
+    free: bool,
+    text: &mut impl FnMut(&mut String),
+) {
     match value {
         Value::String(string) => {
-            if !key.is_some_and(structural) {
+            if free || !key.is_some_and(structural) {
                 text(string);
             }
         }
         Value::Array(items) => items
             .iter_mut()
-            .for_each(|item| redact_json_text(item, key, text)),
-        Value::Object(map) => map
-            .iter_mut()
-            .for_each(|(key, item)| redact_json_text(item, Some(key), text)),
+            .for_each(|item| redact_json_text(item, key, free, text)),
+        Value::Object(map) => map.iter_mut().for_each(|(key, item)| {
+            let free = free || FREE_FORM.contains(&key.as_str());
+            redact_json_text(item, Some(key), free, text)
+        }),
         _ => {}
     }
 }
@@ -370,7 +384,7 @@ fn redact_event(event: Event, values: &[Zeroizing<String>]) -> Event {
         return redact_known_text(event, values);
     };
     let mut changed = false;
-    redact_json_text(&mut json, None, &mut |value: &mut String| {
+    redact_json_text(&mut json, None, false, &mut |value: &mut String| {
         if let Cow::Owned(redacted) = redact_with(values, value) {
             *value = redacted;
             changed = true;
@@ -400,7 +414,7 @@ fn redact_known_text(mut event: Event, values: &[Zeroizing<String>]) -> Event {
             text(output);
         }
         if let Some(input) = call.input.as_mut() {
-            redact_json_text(input, None, &mut |value: &mut String| text(value));
+            redact_json_text(input, None, true, &mut |value: &mut String| text(value));
         }
     };
     match &mut event {
@@ -690,6 +704,7 @@ mod tests {
                     delivery: rein_protocol::SecretDelivery::File,
                     created_at: chrono::Utc::now(),
                     expires_at: chrono::Utc::now(),
+                    asked_in: None,
                 },
             },
         ];
