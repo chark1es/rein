@@ -22,7 +22,11 @@ const fake = vi.hoisted(() => {
   const failNext = { count: 0 };
   const clients = new Map<
     string,
-    { request: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; reconnectNow: ReturnType<typeof vi.fn> }
+    {
+      request: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+      reconnectNow: ReturnType<typeof vi.fn>;
+    }
   >();
   const clientOf = (key: string) => {
     let client = clients.get(key);
@@ -139,7 +143,6 @@ const ID = "0123456789abcdef";
 const KEY = `ssh:${ID}`;
 /** The same computer, added again under another alias. */
 const OTHER = "fedcba9876543210";
-const OTHER_KEY = `ssh:${OTHER}`;
 
 const online: Connection = { status: "online", error: null };
 const refused: Connection = {
@@ -148,7 +151,14 @@ const refused: Connection = {
 };
 
 function computer(id: string) {
-  return { id, target: "me@box", label: "box", daemon_key: "", port: 52011, forward: "up" as const };
+  return {
+    id,
+    target: "me@box",
+    label: "box",
+    daemon_key: "",
+    port: 52011,
+    forward: "up" as const,
+  };
 }
 
 function shell(overrides: Partial<SshShell> = {}): SshShell {

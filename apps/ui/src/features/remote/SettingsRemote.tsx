@@ -1092,9 +1092,7 @@ function usePairingConfirmations(enabled: boolean): {
         title: i18n.t("settings:devices.pairing.decisionFailed"),
         description: error instanceof Error ? error.message : String(error),
       });
-      const response = await client
-        .request({ type: "pairing_confirmations" })
-        .catch(() => null);
+      const response = await client.request({ type: "pairing_confirmations" }).catch(() => null);
       if (response?.type === "pairing_confirmations") setEntries(response.confirmations);
     }
   };

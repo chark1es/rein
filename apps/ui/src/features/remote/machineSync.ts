@@ -199,10 +199,7 @@ export function machinesOverSsh(state: AppState = getState()): Map<string, Machi
  * The account's machines without the ones listed over SSH: `overSsh` is
  * their ids joined by commas, as a store selector can compare them.
  */
-export function withoutSshTwins<T extends { id: string }>(
-  machines: readonly T[],
-  overSsh: string,
-): readonly T[] {
+export function withoutSshTwins<T extends { id: string }>(machines: T[], overSsh: string): T[] {
   if (overSsh === "") return machines;
   const ids = new Set(overSsh.split(","));
   return machines.filter((machine) => !ids.has(machine.id));
