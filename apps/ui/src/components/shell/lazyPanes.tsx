@@ -21,6 +21,7 @@ import {
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
+import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { cn } from "@/lib/utils";
 
 /*
@@ -357,16 +358,21 @@ export function SettingsPage(props: { section?: string | undefined }) {
 }
 
 /**
- * Move to project and Ask a side question (ADR-112). Nothing mounts until
- * one is asked for; while the code arrives, or when it did not, the dialog
+ * Move to project and Ask a side question (ADR-112), and the thread group
+ * dialogs (ADR-145). Nothing mounts until one is asked for; while the code arrives, or when it did not, the dialog
  * already shows its title, so the person sees their click land.
  */
 export function ThreadExtrasDialogs() {
   const moving = useMovingThread();
   const asking = useSideChatAsk();
-  if (!moving && !asking) return null;
+  const grouping = useGroupDialog();
+  if (!moving && !asking && !grouping) return null;
   const frame = (body: ReactNode) => (
-    <ExtrasDialogFrame moving={moving !== null}>{body}</ExtrasDialogFrame>
+    <ExtrasDialogFrame
+      kind={moving !== null ? "move" : asking !== null ? "ask" : (grouping?.kind ?? "assign")}
+    >
+      {body}
+    </ExtrasDialogFrame>
   );
   return (
     <PaneLoadBoundary
@@ -382,8 +388,22 @@ export function ThreadExtrasDialogs() {
   );
 }
 
-function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: ReactNode }) {
+function ExtrasDialogFrame({
+  kind,
+  children,
+}: {
+  kind: "move" | "ask" | "assign" | "rename";
+  children: ReactNode;
+}) {
   const { t } = useTranslation(["sidebar", "thread"]);
+  const title =
+    kind === "move"
+      ? t("sidebar:extras.moveTitle")
+      : kind === "ask"
+        ? t("thread:sideChat.askTitle")
+        : kind === "rename"
+          ? t("sidebar:groups.renameDialog.title")
+          : t("sidebar:groups.dialog.addTitle");
   return (
     <Dialog
       open
@@ -391,13 +411,12 @@ function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: Re
         if (next) return;
         closeMoveThread();
         closeSideChatAsk();
+        closeGroupDialog();
       }}
     >
       <DialogContent size="sm">
         <DialogHeader>
-          <DialogTitle>
-            {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
-          </DialogTitle>
+          <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
         <DialogBody className="gap-3">{children}</DialogBody>
       </DialogContent>

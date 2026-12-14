@@ -11756,6 +11756,13 @@ button.q-upd-notes {
 .q-tg-more[data-state="open"] {
   opacity: 1;
 }
+/* The ⋯ never covers a folded group's status or count: they make room. */
+.q-tg-h:hover .q-tg-urg,
+.q-tg-h:focus-within .q-tg-urg,
+.q-tg-h:hover .q-tg-ct,
+.q-tg-h:focus-within .q-tg-ct {
+  margin-inline-end: 26px;
+}
 @media (hover: hover) {
   .q-tg-more:hover {
     background: var(--hover);
