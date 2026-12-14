@@ -7,14 +7,17 @@
 //! the stop cut short continue on their own (ADR-117), so a resumed step waits
 //! for the thread to settle rather than starting a second one.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{Event, HostId, Item, MessageRole, ThreadId, TurnStatus};
+use rein_protocol::{Event, HostId, Item, MessageRole, ThreadId, TurnId, TurnStatus};
 use tokio::sync::{broadcast, watch};
 
-use crate::threads::{NewThread, ThreadManager};
+use crate::threads::{
+    NewThread, ThreadManager, ThreadTurnState, restart_continue_item_id, resume_item_id,
+};
 
 use super::definition::AgentStep;
 
@@ -79,9 +82,105 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
 const RECHECK: Duration = Duration::from_secs(2);
 
 /// [`AgentHost`] over the daemon's thread manager.
+///
+/// A step owns the turn it started, never the thread: the thread's first turn,
+/// followed through rein's own continuations of it (see [`lineage`]). A
+/// follow-up the person queued, or anything else the thread runs after that
+/// turn, is never waited on, stopped or counted against the run's slot.
 pub struct ManagerAgentHost {
     manager: Arc<ThreadManager>,
     host: HostId,
+}
+
+/// The step's own work on its thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lineage {
+    /// The latest turn of that work.
+    tail: TurnId,
+    /// Whether `tail` is also the latest turn the thread started, so a pause
+    /// armed now was armed by it.
+    latest: bool,
+    /// How `tail` ended and its reply, once it has.
+    ended: Option<(TurnStatus, String)>,
+}
+
+/// Where the step's turn stands right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Progress {
+    /// It runs, waits for its session, or is paused with an auto-resume
+    /// armed to continue it.
+    Working,
+    /// It ended, with its status and reply.
+    Ended(TurnStatus, String),
+}
+
+/// What the last [`ManagerAgentHost::progress`] read, so a recheck that finds
+/// nothing changed skips re-reading the thread's whole log.
+#[derive(Default)]
+struct Seen {
+    lineage: Option<Lineage>,
+    state: Option<ThreadTurnState>,
+}
+
+/// The step's own work: the thread's first turn and rein's continuations of
+/// it, read from the thread's durable log so a restarted daemon finds the
+/// same turn.
+///
+/// A later turn continues the work only when rein started it for that work:
+/// the continuation of a turn a restart cut short (ADR-117, opened by
+/// [`restart_continue_item_id`]), or the auto-resume of a turn paused at a
+/// usage limit (opened by [`resume_item_id`], and started right after it: a
+/// pause is cancelled by any turn that starts in between). A message the
+/// person sends or queued is none of these.
+fn lineage(events: &[Event]) -> Option<Lineage> {
+    let mut started: Vec<&TurnId> = Vec::new();
+    let mut seen: HashSet<&TurnId> = HashSet::new();
+    let mut openers: HashMap<&TurnId, &str> = HashMap::new();
+    for event in events {
+        match event {
+            Event::TurnStarted { turn_id, .. } => {
+                if seen.insert(turn_id) {
+                    started.push(turn_id);
+                }
+            }
+            Event::ItemCompleted {
+                turn_id,
+                item:
+                    Item::Message {
+                        role: MessageRole::User,
+                        item_id,
+                        ..
+                    },
+                ..
+            } => {
+                openers.entry(turn_id).or_insert(item_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    let mut tail = 0;
+    for (index, turn) in started.iter().enumerate().skip(1) {
+        let Some(opener) = openers.get(turn) else {
+            continue;
+        };
+        let restarted = *opener == restart_continue_item_id(started[tail]);
+        let resumed = index == tail + 1 && *opener == resume_item_id(turn);
+        if restarted || resumed {
+            tail = index;
+        }
+    }
+    let turn = (*started.get(tail)?).clone();
+    let ended = events.iter().find_map(|event| match event {
+        Event::TurnCompleted {
+            turn_id, status, ..
+        } if *turn_id == turn => Some((*status, reply_of(events, &turn))),
+        _ => None,
+    });
+    Some(Lineage {
+        latest: tail + 1 == started.len(),
+        tail: turn,
+        ended,
+    })
 }
 
 impl ManagerAgentHost {
@@ -90,36 +189,77 @@ impl ManagerAgentHost {
         Self { manager, host }
     }
 
-    /// The thread's last turn outcome, when it has settled.
-    async fn settled(&self, thread_id: &ThreadId) -> Result<Option<(TurnStatus, String)>, String> {
-        if self.manager.thread_is_busy(thread_id).await {
-            return Ok(None);
-        }
+    async fn lineage(&self, thread_id: &ThreadId) -> Result<Option<Lineage>, String> {
         let snapshot = self
             .manager
             .get_thread(thread_id, 0)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        Ok(last_turn(
-            snapshot.events.into_iter().map(|event| event.event),
-        ))
+        let events: Vec<Event> = snapshot.events.into_iter().map(|event| event.event).collect();
+        Ok(lineage(&events))
+    }
+
+    /// Where the step's turn stands. `Ok(None)` when the thread is gone.
+    ///
+    /// The log is read on both sides of the live state, so the answer
+    /// "ended" holds for one turn: a continuation that started in between
+    /// moves the step's turn on, and the read is taken again.
+    async fn progress(
+        &self,
+        thread_id: &ThreadId,
+        seen: &mut Seen,
+    ) -> Result<Option<Progress>, String> {
+        loop {
+            let Some(state) = self.manager.thread_turn_state(thread_id).await else {
+                return Ok(None);
+            };
+            if let Some(known) = &seen.lineage {
+                // Nothing changed since the last read: the step's turn still
+                // runs, or the pause it armed still holds.
+                let running = state.active.as_ref() == Some(&known.tail);
+                let paused = seen.state.as_ref() == Some(&state)
+                    && state.active.is_none()
+                    && state.resume_armed
+                    && known.latest;
+                if running || paused {
+                    seen.state = Some(state);
+                    return Ok(Some(Progress::Working));
+                }
+            }
+            let Some(before) = self.lineage(thread_id).await? else {
+                // The first turn is journaled with the thread; a thread
+                // without one is still being created.
+                return Ok(Some(Progress::Working));
+            };
+            let Some(state) = self.manager.thread_turn_state(thread_id).await else {
+                return Ok(None);
+            };
+            let working = state.active.as_ref() == Some(&before.tail)
+                || (state.active.is_none() && state.resume_armed && before.latest);
+            let Some(after) = self.lineage(thread_id).await? else {
+                return Ok(Some(Progress::Working));
+            };
+            seen.state = Some(state);
+            if after.tail != before.tail {
+                seen.lineage = None;
+                continue;
+            }
+            let ended = after.ended.clone();
+            seen.lineage = Some(after);
+            return Ok(Some(match ended {
+                Some((status, reply)) if !working => Progress::Ended(status, reply),
+                _ => Progress::Working,
+            }));
+        }
     }
 }
 
-/// The last settled turn's status and its final answer: the last assistant
-/// message that belongs to that turn.
+/// The final answer of `turn`: its last assistant message.
 ///
 /// A progress note before a tool call is not the answer, and a turn that
 /// ended without a message has an empty answer rather than an earlier turn's.
-fn last_turn(events: impl IntoIterator<Item = Event>) -> Option<(TurnStatus, String)> {
-    let events: Vec<Event> = events.into_iter().collect();
-    let (turn, status) = events.iter().rev().find_map(|event| match event {
-        Event::TurnCompleted {
-            turn_id, status, ..
-        } => Some((turn_id.clone(), *status)),
-        _ => None,
-    })?;
-    let reply = events
+fn reply_of(events: &[Event], turn: &TurnId) -> String {
+    events
         .iter()
         .rev()
         .find_map(|event| match event {
@@ -132,11 +272,10 @@ fn last_turn(events: impl IntoIterator<Item = Event>) -> Option<(TurnStatus, Str
                         ..
                     },
                 ..
-            } if *turn_id == turn && !text.trim().is_empty() => Some(text.trim().to_owned()),
+            } if turn_id == turn && !text.trim().is_empty() => Some(text.trim().to_owned()),
             _ => None,
         })
-        .unwrap_or_default();
-    Some((status, reply))
+        .unwrap_or_default()
 }
 
 fn describe(status: TurnStatus) -> &'static str {
@@ -156,11 +295,35 @@ impl AgentHost for ManagerAgentHost {
         self.manager.thread_meta(thread_id).await.is_some()
     }
 
+    /// Stops the step's own turn, never a later one, and cancels the
+    /// auto-resume that turn's usage limit armed, so nothing continues the
+    /// work once the run lets go of its slot.
     async fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
-        self.manager
-            .interrupt(thread_id)
+        let Some(lineage) = self.lineage(thread_id).await? else {
+            return Ok(());
+        };
+        let stopped = self
+            .manager
+            .interrupt_turn(thread_id, &lineage.tail)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // A turn parked for the pause is stopped first, so cancelling the
+        // pause cannot release it; then the pause itself goes.
+        let paused = || async {
+            let state = self.manager.thread_turn_state(thread_id).await?;
+            let lineage = self.lineage(thread_id).await.ok()??;
+            (state.active.is_none() && state.resume_armed && lineage.latest).then_some(())
+        };
+        if paused().await.is_some() {
+            match self.manager.cancel_resume(thread_id).await {
+                Ok(_) => {}
+                Err(error) if !stopped => return Err(error.to_string()),
+                Err(error) => {
+                    tracing::warn!(%thread_id, %error, "a workflow turn's auto-resume could not be cancelled");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn settle(
@@ -171,9 +334,24 @@ impl AgentHost for ManagerAgentHost {
     ) -> Option<bool> {
         let mut events = self.manager.subscribe();
         let deadline = tokio::time::Instant::now() + patience;
+        let mut seen = Seen::default();
         loop {
-            if !self.manager.thread_is_busy(thread_id).await {
-                return Some(true);
+            match self.progress(thread_id, &mut seen).await {
+                Ok(None | Some(Progress::Ended(..))) => return Some(true),
+                Ok(Some(Progress::Working)) => {}
+                Err(error) => {
+                    // An unreadable log cannot name the step's turn; fall back
+                    // to the thread having nothing running or armed at all.
+                    tracing::warn!(%thread_id, %error, "a workflow turn's thread could not be read");
+                    if self
+                        .manager
+                        .thread_turn_state(thread_id)
+                        .await
+                        .is_none_or(|state| state.active.is_none() && !state.resume_armed)
+                    {
+                        return Some(true);
+                    }
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Some(false);
@@ -246,21 +424,29 @@ impl AgentHost for ManagerAgentHost {
         let mut events = self.manager.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut interrupted_since: Option<Instant> = None;
+        let mut seen = Seen::default();
         loop {
             if *cancel.borrow() {
                 return AgentEnd::Cancelled;
             }
-            match self.settled(thread_id).await {
+            match self.progress(thread_id, &mut seen).await {
                 Err(error) => return AgentEnd::Failed(error),
-                Ok(Some((TurnStatus::Completed, reply))) => return AgentEnd::Replied(reply),
-                Ok(Some((TurnStatus::Interrupted, _))) => {
+                Ok(None) => return AgentEnd::Failed("The agent's thread was deleted.".into()),
+                Ok(Some(Progress::Ended(TurnStatus::Completed, reply))) => {
+                    return AgentEnd::Replied(reply);
+                }
+                Ok(Some(Progress::Ended(TurnStatus::Interrupted, _))) => {
+                    // A restart's continuation of this turn starts within the
+                    // grace and becomes the step's turn.
                     let since = *interrupted_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= INTERRUPT_GRACE {
                         return AgentEnd::Failed(describe(TurnStatus::Interrupted).into());
                     }
                 }
-                Ok(Some((status, _))) => return AgentEnd::Failed(describe(status).into()),
-                Ok(None) => interrupted_since = None,
+                Ok(Some(Progress::Ended(status, _))) => {
+                    return AgentEnd::Failed(describe(status).into());
+                }
+                Ok(Some(Progress::Working)) => interrupted_since = None,
             }
             let recheck = tokio::time::sleep(RECHECK);
             tokio::pin!(recheck);
@@ -301,14 +487,18 @@ impl AgentHost for ManagerAgentHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rein_protocol::{TurnId, Usage};
+    use rein_protocol::Usage;
 
-    fn said(turn: &str, text: &str) -> Event {
+    fn turn(id: &str) -> TurnId {
+        TurnId::new(id)
+    }
+
+    fn said(turn_id: &str, text: &str) -> Event {
         Event::ItemCompleted {
             thread_id: ThreadId::new("th_step"),
-            turn_id: TurnId::new(turn),
+            turn_id: turn(turn_id),
             item: Item::Message {
-                item_id: format!("{turn}:{text}"),
+                item_id: format!("{turn_id}:{text}"),
                 role: MessageRole::Assistant,
                 text: text.into(),
                 attachments: Vec::new(),
@@ -317,43 +507,124 @@ mod tests {
         }
     }
 
-    fn ended(turn: &str, status: TurnStatus) -> Event {
+    /// A user message opening `turn_id` under `item_id`, then its start.
+    fn opened(turn_id: &str, item_id: String) -> [Event; 2] {
+        [
+            Event::ItemCompleted {
+                thread_id: ThreadId::new("th_step"),
+                turn_id: turn(turn_id),
+                item: Item::Message {
+                    item_id,
+                    role: MessageRole::User,
+                    text: "prompt".into(),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            },
+            Event::TurnStarted {
+                thread_id: ThreadId::new("th_step"),
+                turn_id: turn(turn_id),
+                started_at: chrono::Utc::now(),
+                harness: None,
+            },
+        ]
+    }
+
+    fn typed(turn_id: &str) -> [Event; 2] {
+        opened(turn_id, format!("item_user_{turn_id}"))
+    }
+
+    fn ended(turn_id: &str, status: TurnStatus) -> Event {
         Event::TurnCompleted {
             thread_id: ThreadId::new("th_step"),
-            turn_id: TurnId::new(turn),
+            turn_id: turn(turn_id),
             usage: Usage::default(),
             status,
             changes: None,
         }
     }
 
+    fn log(parts: Vec<Vec<Event>>) -> Vec<Event> {
+        parts.into_iter().flatten().collect()
+    }
+
     #[test]
     fn the_answer_is_the_last_message_of_the_finished_turn() {
         // A progress note before a tool call is not the answer.
-        let events = vec![
-            said("t1", "Let me run the tests first."),
-            said("t1", "  "),
-            said("t1", "ok"),
-            ended("t1", TurnStatus::Completed),
-        ];
+        let events = log(vec![
+            typed("t1").into(),
+            vec![
+                said("t1", "Let me run the tests first."),
+                said("t1", "  "),
+                said("t1", "ok"),
+                ended("t1", TurnStatus::Completed),
+            ],
+        ]);
         assert_eq!(
-            last_turn(events),
-            Some((TurnStatus::Completed, "ok".to_owned()))
+            lineage(&events),
+            Some(Lineage {
+                tail: turn("t1"),
+                latest: true,
+                ended: Some((TurnStatus::Completed, "ok".to_owned())),
+            })
         );
     }
 
     #[test]
     fn a_silent_continuation_does_not_inherit_an_earlier_reply() {
-        let events = vec![
-            said("t1", "first answer"),
-            ended("t1", TurnStatus::Interrupted),
+        let events = log(vec![
+            typed("t1").into(),
+            vec![said("t1", "first answer"), ended("t1", TurnStatus::Interrupted)],
             // The restart's continuation finished without saying anything.
-            ended("t2", TurnStatus::Completed),
-        ];
+            opened("t2", restart_continue_item_id(&turn("t1"))).into(),
+            vec![ended("t2", TurnStatus::Completed)],
+        ]);
         assert_eq!(
-            last_turn(events),
-            Some((TurnStatus::Completed, String::new()))
+            lineage(&events).map(|lineage| (lineage.tail, lineage.ended)),
+            Some((turn("t2"), Some((TurnStatus::Completed, String::new()))))
         );
-        assert_eq!(last_turn(vec![said("t1", "still going")]), None);
+        let running = log(vec![typed("t1").into(), vec![said("t1", "still going")]]);
+        assert_eq!(lineage(&running).and_then(|lineage| lineage.ended), None);
+    }
+
+    /// The person's follow-up starts the moment the step's turn ends; the
+    /// step's turn is still the one it started, and it has ended.
+    #[test]
+    fn a_queued_follow_up_is_not_the_steps_turn() {
+        let events = log(vec![
+            typed("t1").into(),
+            vec![said("t1", "done"), ended("t1", TurnStatus::Completed)],
+            typed("t2").into(),
+        ]);
+        assert_eq!(
+            lineage(&events),
+            Some(Lineage {
+                tail: turn("t1"),
+                latest: false,
+                ended: Some((TurnStatus::Completed, "done".to_owned())),
+            })
+        );
+    }
+
+    #[test]
+    fn an_auto_resume_continues_the_paused_turn_but_only_right_after_it() {
+        let resumed = log(vec![
+            typed("t1").into(),
+            vec![ended("t1", TurnStatus::Failed)],
+            opened("t2", resume_item_id(&turn("t2"))).into(),
+        ]);
+        let lineage_now = lineage(&resumed).expect("lineage");
+        assert_eq!((lineage_now.tail, lineage_now.ended), (turn("t2"), None));
+
+        // A resume of the person's own turn (t2 paused, then resumed as t3)
+        // is not the step's work.
+        let theirs = log(vec![
+            typed("t1").into(),
+            vec![ended("t1", TurnStatus::Completed)],
+            typed("t2").into(),
+            vec![ended("t2", TurnStatus::Failed)],
+            opened("t3", resume_item_id(&turn("t3"))).into(),
+        ]);
+        assert_eq!(lineage(&theirs).expect("lineage").tail, turn("t1"));
     }
 }

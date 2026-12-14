@@ -13,8 +13,9 @@ All notable changes to rein are recorded here. The format follows
   picks the run up where it was; a command that was running when the computer stopped is marked
   Interrupted and runs again only when you choose **Retry step**. Questions show at the top of the
   page and raise a notification. Values from a form or a webhook reach commands as environment
-  variables, never as command text. Turn it on per computer in **Settings → Labs → Workflows**. See
-  [docs/workflows.md](docs/workflows.md) (ADR-152).
+  variables, never as command text. A message you send to a step's thread is yours: the step waits
+  only for its own turn, and cancelling the run never stops your turn. Turn it on per computer in
+  **Settings → Labs → Workflows**. See [docs/workflows.md](docs/workflows.md) (ADR-152).
 - **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test
   and cleanup commands, worktree defaults (base branch, submodules) and an icon in `rein.json`.
   Run an action from the ▷ menu in the thread header (on a phone, at the top of the ⋯ menu); its

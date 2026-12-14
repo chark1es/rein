@@ -184,6 +184,45 @@ describe("the Workflows page", () => {
     );
   });
 
+  it("does not open a run the previous computer started after a switch", async () => {
+    await turnOn();
+    render(
+      <>
+        <WorkflowsPage path="/library/workflows" />
+        <Probe />
+      </>,
+    );
+    const definitions = screen.getByRole("region", { name: "Definitions" });
+    const release = (await within(definitions).findByText("Release")).closest("li") as HTMLElement;
+    fireEvent.click(within(release).getByRole("button", { name: "Run" }));
+    const form = within(release).getByRole("form", { name: "Start Release" });
+    fireEvent.change(within(form).getByLabelText("Version tag"), { target: { value: "v2.8.0" } });
+    // The start's reply is held until the computer has changed.
+    let reply: (() => void) | null = null;
+    setWorkflowRequesterForTests(
+      (request) =>
+        new Promise<ResponseBody>((resolve, reject) => {
+          requests.push(request);
+          const answer = () =>
+            backend.handle(request, {
+              ok: resolve,
+              err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+              transient: () => {},
+            });
+          if (request.type === "start") reply = answer;
+          else answer();
+        }),
+    );
+    fireEvent.click(within(form).getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(reply).not.toBeNull());
+    act(() => hooks.clientChange?.({ onEvent: () => () => {}, onReady: () => () => {} }));
+    await act(async () => {
+      reply?.();
+    });
+    await waitFor(() => expect(probed?.pending["start:release"] ?? false).toBe(false));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it("shows a run's steps, opens an agent's thread and retries an interrupted step", async () => {
     await turnOn();
     const { unmount } = render(<WorkflowsPage path="/library/workflows/runs/wfr_demo_release" />);

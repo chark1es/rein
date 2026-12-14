@@ -805,6 +805,15 @@ struct SendWork {
     restart_of: Option<TurnId>,
 }
 
+/// A thread's running turn and its armed auto-resume, read together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadTurnState {
+    /// The turn running now, including one still waiting for its session.
+    pub active: Option<TurnId>,
+    /// Whether an auto-resume after a usage limit is armed.
+    pub resume_armed: bool,
+}
+
 /// Result of one queue change or read.
 #[derive(Clone, Debug)]
 pub struct QueueUpdate {
@@ -2212,6 +2221,22 @@ const RESTART_CONTINUE_SUPERSEDED: &str =
 /// turn: its receipt is what makes every ask after the first a no-op.
 fn restart_continue_id(turn_id: &TurnId) -> String {
     format!("restart-continue-{turn_id}")
+}
+
+/// The item id of the message that continues `turn_id` after a restart
+/// (ADR-117). A workflow step follows its own turn through it (ADR-152).
+pub(crate) fn restart_continue_item_id(turn_id: &TurnId) -> String {
+    client_item_id(&restart_continue_id(turn_id))
+}
+
+/// The item id of the prompt an auto-resume after a usage limit starts
+/// `turn_id` with.
+///
+/// It marks the turn as rein's resume of the paused turn just before it,
+/// not a message the person sent, so a workflow step can follow its own turn
+/// through the pause without adopting the person's next turn (ADR-152).
+pub(crate) fn resume_item_id(turn_id: &TurnId) -> String {
+    format!("item_resume_{}", turn_suffix(turn_id))
 }
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
@@ -6322,6 +6347,41 @@ impl ThreadManager {
                 | AgentState::AwaitingApproval
                 | AgentState::RateLimited
         )
+    }
+
+    /// The turn a thread is running, if any, and whether an auto-resume is
+    /// armed to start the next one. `None` when the thread does not exist.
+    ///
+    /// A caller that owns one turn (a workflow step, ADR-152) reads this
+    /// rather than [`Self::thread_is_busy`]: whatever the thread does after
+    /// that turn, such as a queued follow-up, is not the caller's.
+    pub async fn thread_turn_state(&self, thread_id: &ThreadId) -> Option<ThreadTurnState> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        Some(ThreadTurnState {
+            active: record.active.as_ref().map(|active| active.turn_id.clone()),
+            resume_armed: record.auto_resume_armed(),
+        })
+    }
+
+    /// Stops `turn_id` if it is the thread's running turn. `Ok(false)` when
+    /// another turn, or none, is running: that one is left alone.
+    pub async fn interrupt_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<bool, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let dispatch = {
+            let record = handle.lock().await;
+            match record.active.as_ref() {
+                Some(active) if active.turn_id == *turn_id => Arc::clone(&active.dispatch),
+                _ => return Ok(false),
+            }
+        };
+        self.stop_turn(handle, turn_id.clone(), dispatch)
+            .await
+            .map(|()| true)
     }
 
     /// The turn a thread would attach a new item to.
@@ -21400,7 +21460,11 @@ impl Inner {
             grant,
         );
         let turn_id = dispatch.turn_id.clone();
-        let item_id = user_item_id(&turn_id);
+        // Named as a resume, so the turn reads as rein's continuation of the
+        // paused one rather than a message the person sent (ADR-152). The
+        // dispatch names the same item for its undelivered marker.
+        let item_id = resume_item_id(&turn_id);
+        dispatch.set_prompt_item_id(item_id.clone());
         let domain = vec![
             ThreadEvent::MessageReceived {
                 source: rein_core::MessageSource::Automatic,

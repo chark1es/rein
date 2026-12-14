@@ -11148,9 +11148,15 @@ were queued, under one lock, so two starts never share the last slot and a new s
 waiting run. A run that ends hands its slot to the oldest queued one, and raising `concurrency`
 admits waiting runs at once. A cancelled run is cancelled immediately but keeps its slot until its
 driver has ended the command or the agent's turn has really ended: a harness may only queue the
-stop (Claude Code hands it to its writer task), so the driver watches the thread until it has no turn
-running, sends the stop again every ten seconds while it runs, and writes into the run's detail why
-it is still stopping. A timed-out agent step does the same before its run fails. Cancellation is
+stop (Claude Code hands it to its writer task), so the driver watches the step's own turn until it
+has ended, sends the stop again every ten seconds while it runs, and writes into the run's detail why
+it is still stopping. A step owns its turn, never its thread: the thread's first turn, followed only
+through rein's own continuations of it, which the thread log names (a restart's continuation, ADR-117,
+and the auto-resume after a usage limit, whose prompt carries an `item_resume_` id). A follow-up the
+person queued starts the moment that turn ends, under the same lock; it is never stopped, waited on or
+counted against the slot. A turn paused at a usage limit with an auto-resume armed is still the step's
+work, so the step waits for the resume; cancelling or timing out disarms that resume, and then the
+paused thread no longer holds the slot. A timed-out agent step does the same before its run fails. Cancellation is
 never cleared once set.
 
 **Triggers reuse what exists.** A schedule is the scheduled-task engine's `ScheduleSpec` and

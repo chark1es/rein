@@ -1385,84 +1385,120 @@ fn only_changes_to_the_files_reload_them() {
     assert!(super::reload_relevant(&EventKind::Remove(RemoveKind::File)));
 }
 
+/// A workflow service whose agent steps run on a real thread manager over
+/// `harness`, with one definition, `gate`: one agent step and one run at a
+/// time.
+struct Managed {
+    manager: Arc<crate::threads::ThreadManager>,
+    service: WorkflowService,
+    _dir: tempfile::TempDir,
+}
+
+impl Managed {
+    async fn new(
+        harness: rein_harness::FakeHarness,
+        meter: Option<Arc<rein_meter::MeterHub>>,
+    ) -> Self {
+        use rein_protocol::HostId;
+
+        use super::ManagerAgentHost;
+        use crate::harnesses::StaticHarnessCatalog;
+        use crate::journal::SqliteJournal;
+        use crate::threads::{ThreadManager, ThreadManagerOptions};
+
+        let mut catalog = StaticHarnessCatalog::new();
+        catalog.register(Arc::new(harness));
+        let host = HostId::new("host_workflow_test");
+        let manager = Arc::new(
+            ThreadManager::open(
+                Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+                Arc::new(catalog),
+                host.clone(),
+                ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("manager"),
+        );
+        if let Some(meter) = meter {
+            manager.set_meter(meter);
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let service = WorkflowService::for_tests(
+            dir.path(),
+            Arc::new(ManagerAgentHost::new(Arc::clone(&manager), host)),
+            Arc::new(SystemClock),
+        )
+        .await;
+        service
+            .set_settings(WorkflowSettings { enabled: true })
+            .await
+            .expect("turn on");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        std::fs::write(
+            dir.path().join(super::DIR).join("gate.toml"),
+            format!(
+                "version = 1\nconcurrency = 1\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{}\"\nprompt = \"go\"\n",
+                work.display().to_string().replace('\\', "/")
+            ),
+        )
+        .expect("write definition");
+        service.rescan_for_tests().await;
+        Self {
+            manager,
+            service,
+            _dir: dir,
+        }
+    }
+
+    async fn start(&self) -> WorkflowRunId {
+        self.service
+            .start_run("gate", BTreeMap::new())
+            .await
+            .expect("start")
+            .run_id
+    }
+
+    /// The step's thread, once its turn runs.
+    async fn running_thread(&self, run: &WorkflowRunId) -> ThreadId {
+        let thread = wait_for(&self.service, run, "the step's thread", |detail| {
+            detail.steps[0].thread_id.is_some()
+        })
+        .await
+        .steps[0]
+            .thread_id
+            .clone()
+            .expect("thread");
+        let busy = tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.manager.thread_is_busy(&thread).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(busy.is_ok(), "the step's turn never started");
+        thread
+    }
+}
+
 /// A stop the harness takes but acts on later (Claude Code queues it for its
 /// writer task): with a limit of one, the next run waits for the turn to end.
 #[tokio::test]
 async fn the_next_run_waits_until_a_stopped_turn_has_really_ended() {
     use rein_harness::FakeHarness;
-    use rein_protocol::{HarnessKind, HostId};
-
-    use super::ManagerAgentHost;
-    use crate::harnesses::StaticHarnessCatalog;
-    use crate::journal::SqliteJournal;
-    use crate::threads::{ThreadManager, ThreadManagerOptions};
+    use rein_protocol::HarnessKind;
 
     let (harness, interrupts) = FakeHarness::new()
         .with_kind(HarnessKind::Codex)
         .with_ignored_interrupt()
         .with_interrupt_count();
     let (harness, completion) = harness.with_completion_gate();
-    let mut catalog = StaticHarnessCatalog::new();
-    catalog.register(Arc::new(harness));
-    let host = HostId::new("host_workflow_test");
-    let manager = Arc::new(
-        ThreadManager::open(
-            Arc::new(SqliteJournal::in_memory().await.expect("journal")),
-            Arc::new(catalog),
-            host.clone(),
-            ThreadManagerOptions::default(),
-            None,
-        )
-        .await
-        .expect("manager"),
-    );
-    let dir = tempfile::tempdir().expect("dir");
-    let service = WorkflowService::for_tests(
-        dir.path(),
-        Arc::new(ManagerAgentHost::new(Arc::clone(&manager), host)),
-        Arc::new(SystemClock),
-    )
-    .await;
-    service
-        .set_settings(WorkflowSettings { enabled: true })
-        .await
-        .expect("turn on");
-    let work = dir.path().join("work");
-    std::fs::create_dir_all(&work).expect("work dir");
-    std::fs::write(
-        dir.path().join(super::DIR).join("gate.toml"),
-        format!(
-            "version = 1\nconcurrency = 1\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{}\"\nprompt = \"go\"\n",
-            work.display().to_string().replace('\\', "/")
-        ),
-    )
-    .expect("write definition");
-    service.rescan_for_tests().await;
-    let start = || async {
-        service
-            .start_run("gate", BTreeMap::new())
-            .await
-            .expect("start")
-            .run_id
-    };
+    let managed = Managed::new(harness, None).await;
+    let (manager, service) = (&managed.manager, &managed.service);
 
-    let first = start().await;
-    let thread = wait_for(&service, &first, "the first turn", |detail| {
-        detail.steps[0].thread_id.is_some()
-    })
-    .await
-    .steps[0]
-        .thread_id
-        .clone()
-        .expect("thread");
-    let busy = tokio::time::timeout(Duration::from_secs(5), async {
-        while !manager.thread_is_busy(&thread).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(busy.is_ok(), "the first turn never started");
-    let second = start().await;
+    let first = managed.start().await;
+    let thread = managed.running_thread(&first).await;
+    let second = managed.start().await;
     service.cancel(&first).await.expect("cancel");
     let stopped = tokio::time::timeout(Duration::from_secs(5), async {
         while interrupts.get() == 0 {
@@ -1480,9 +1516,154 @@ async fn the_next_run_waits_until_a_stopped_turn_has_really_ended() {
         "the next run started beside a turn that was still running"
     );
     completion.release();
-    wait_for(&service, &second, "the second run", |detail| {
+    wait_for(service, &second, "the second run", |detail| {
         detail.steps[0].thread_id.is_some()
     })
     .await;
     assert!(!manager.thread_is_busy(&thread).await);
+}
+
+/// A follow-up the person queued behind a cancelled step's turn starts the
+/// moment that turn ends, under the same lock. It is the person's turn: the
+/// run lets go of its slot when the step's own turn ends, and its stop is
+/// never sent again to the follow-up.
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_cancelled_step_is_never_stopped_or_waited_on() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::HarnessKind;
+
+    let (harness, interrupts) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_ignored_interrupt()
+        .with_interrupt_count();
+    let (harness, completion) = harness.with_completion_gate();
+    // The follow-up's prompt stays on the wire, so its turn keeps running.
+    let (harness, _follow_up_write) = harness.with_send_gate_after(1);
+    let managed = Managed::new(harness, None).await;
+    let (manager, service) = (&managed.manager, &managed.service);
+
+    let first = managed.start().await;
+    let thread = managed.running_thread(&first).await;
+    let step_turn = manager
+        .thread_turn_state(&thread)
+        .await
+        .and_then(|state| state.active)
+        .expect("the step's turn");
+    manager
+        .send_message(&thread, "and also update the docs".into(), Vec::new())
+        .await
+        .expect("queue a follow-up");
+    let second = managed.start().await;
+    service.cancel(&first).await.expect("cancel");
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+        while interrupts.get() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the stop never reached the harness");
+
+    // The step's turn ends; the follow-up takes the thread at once.
+    completion.release();
+    wait_for(service, &second, "the next run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    let running = manager
+        .thread_turn_state(&thread)
+        .await
+        .and_then(|state| state.active)
+        .expect("the follow-up is running");
+    assert_ne!(running, step_turn, "the step's own turn is still running");
+    assert_eq!(
+        service.run(&first).await.unwrap().summary.status,
+        WorkflowRunStatus::Cancelled
+    );
+    // Past the stop's patience, nothing stopped the follow-up.
+    tokio::time::sleep(super::STOP_PATIENCE + Duration::from_secs(1)).await;
+    assert_eq!(interrupts.get(), 1, "the follow-up was interrupted");
+    assert_eq!(
+        manager
+            .thread_turn_state(&thread)
+            .await
+            .and_then(|state| state.active),
+        Some(running),
+        "the follow-up stopped running"
+    );
+}
+
+/// A step's turn that ends at a usage limit with an auto-resume armed keeps
+/// its run waiting for the resume. Cancelling the run disarms that resume and
+/// frees the slot, even though the thread stays paused at the limit.
+#[tokio::test]
+async fn cancelling_a_step_paused_at_a_limit_disarms_its_resume_and_frees_the_slot() {
+    use rein_harness::{FakeHarness, HarnessEvent};
+    use rein_protocol::{HarnessKind, ResumeState};
+
+    let (harness, injector) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_event_injector();
+    let (harness, completion) = harness.with_completion_gate();
+    let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+    let managed = Managed::new(harness, Some(Arc::clone(&meter))).await;
+    let (manager, service) = (&managed.manager, &managed.service);
+    let armed = || async {
+        meter
+            .schedules()
+            .await
+            .expect("read schedules")
+            .iter()
+            .any(|schedule| {
+                matches!(
+                    schedule.state,
+                    ResumeState::Scheduled | ResumeState::Waiting
+                )
+            })
+    };
+
+    let first = managed.start().await;
+    let thread = managed.running_thread(&first).await;
+    // The provider reports its limit during the turn, and the turn ends.
+    injector.emit(HarnessEvent::LimitHit {
+        reset_at: Some(chrono::Utc::now() + chrono::Duration::minutes(30)),
+        auto_resume: true,
+    });
+    completion.release();
+    let paused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = manager.thread_turn_state(&thread).await.expect("thread");
+            if state.active.is_none() && state.resume_armed && armed().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(paused.is_ok(), "the limit never armed an auto-resume");
+    let second = managed.start().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        service.run(&first).await.unwrap().summary.status,
+        WorkflowRunStatus::Running,
+        "the step stopped waiting while its resume was armed"
+    );
+    assert_eq!(
+        service.run(&second).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued
+    );
+
+    service.cancel(&first).await.expect("cancel");
+    wait_for(service, &second, "the next run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert!(!armed().await, "the cancelled step's auto-resume is still armed");
+    assert!(
+        !manager
+            .thread_turn_state(&thread)
+            .await
+            .expect("thread")
+            .resume_armed,
+        "the thread still shows an auto-resume"
+    );
 }

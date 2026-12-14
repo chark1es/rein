@@ -161,7 +161,7 @@ rotated the path or removed the webhook starts nothing.
 | Needs you | An `ask` step is waiting. It shows at the top of the page and in the run, and raises a desktop or browser notification when **Settings → Notifications → Approvals** is on. |
 | Done / Stopped | Every step finished, or a `stop` step ended it. |
 | Failed | A step failed or was interrupted. **Retry step** runs that step again and keeps every earlier result. |
-| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once the turn has really ended; if the agent's turn will not stop, the run says so and rein keeps trying. |
+| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once the turn has really ended; if the agent's turn will not stop, the run says so and rein keeps trying. A turn paused at a usage limit has its auto-resume cancelled. |
 
 A run carries out the definition it started with, even if you edit or delete the file meanwhile;
 `version` labels which one it was. Each workflow keeps its newest 200 finished runs.
@@ -171,6 +171,14 @@ A run carries out the definition it started with, even if you edit or delete the
 - A run between steps continues with the next step.
 - A question keeps waiting.
 - An agent step waits for its thread again. A turn the restart cut short continues by itself.
+
+### Messages you send to a step's thread
+
+An agent step's thread is an ordinary thread, so you can send it a message. The step waits only for
+its own turn, and for rein continuing that turn after a restart or a usage limit. A message you send
+while the step's turn runs waits in the queue as usual and starts when that turn ends; the step
+finishes with its own turn's answer, the next run can start, and your turn is never stopped by the
+workflow, even if you cancel the run.
 - A shell step that was running is marked **Interrupted** and the run **Failed**, because rein
   cannot tell whether the command finished. It is never run twice on its own; **Retry step** runs
   it again when you know that is safe.
