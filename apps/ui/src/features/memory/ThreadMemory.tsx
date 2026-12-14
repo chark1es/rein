@@ -9,7 +9,7 @@ import { errorWords } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { reasonLabel } from "./labels";
-import { openMemory } from "./MemoryPage";
+import { openMemory } from "./routes";
 import {
   loadThreadMemory,
   setThreadMemoryDisabled,

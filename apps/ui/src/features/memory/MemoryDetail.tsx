@@ -22,7 +22,7 @@ import { formatAge, formatDateTime, formatNumber } from "@/lib/i18n";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import { categoryLabel, originLabel, scopeLabel, verificationLabel } from "./labels";
 import { MemoryEditor } from "./MemoryEditor";
-import { openMemory } from "./MemoryPage";
+import { openMemory } from "./routes";
 import {
   deleteMemory,
   loadMemory,

@@ -58,6 +58,8 @@ export type LazyPane<P> = {
   current: LazyExoticComponent<ComponentType<P>>;
   /** Imports again; resolves once the code is in, rejects if it is not. */
   retry: () => Promise<void>;
+  /** Starts loading the chunk in the background (e.g. on hover or idle). */
+  preload: () => void;
 };
 
 export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): LazyPane<P> {
@@ -72,11 +74,19 @@ export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): 
     if (!loaded) throw new PaneLoadError(undefined);
     return { default: loaded };
   };
+  let preloaded = false;
   const pane: LazyPane<P> = {
     current: lazy(imported),
     retry: async () => {
       const ready = await imported();
       pane.current = lazy(async () => ready);
+    },
+    preload: () => {
+      if (preloaded) return;
+      preloaded = true;
+      void load().catch(() => {
+        preloaded = false;
+      });
     },
   };
   return pane;
@@ -95,6 +105,50 @@ const settings = lazyPane<{ section?: string | undefined }>(() =>
 const threadExtras = lazyPane(() =>
   import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
 );
+const pullRequests = lazyPane(() =>
+  import("@/features/forge/PullRequestsPage").then((module) => module?.PullRequestsPage),
+);
+const issues = lazyPane(() =>
+  import("@/features/issues/IssuesPage").then((module) => module?.IssuesPage),
+);
+const mcpPage = lazyPane(() => import("@/features/mcp/McpPage").then((module) => module?.McpPage));
+const skillsPage = lazyPane(() =>
+  import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
+);
+const memory = lazyPane<{ path: string }>(() =>
+  import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
+);
+const pairing = lazyPane(() =>
+  import("@/components/pages/PairingPage").then((module) => module?.PairingPage),
+);
+const addComputer = lazyPane(() =>
+  import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
+);
+const approveComputer = lazyPane(() =>
+  import("@/features/remote/ApproveComputerPage").then((module) => module?.ApproveComputerPage),
+);
+const welcome = lazyPane(() =>
+  import("@/features/welcome/WelcomePage").then((module) => module?.WelcomePage),
+);
+const rightPanel = lazyPane(() =>
+  import("@/components/panel/RightPanel").then((module) => module?.RightPanel),
+);
+const previewPanel = lazyPane(() =>
+  import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
+);
+
+export const preloadPanes = {
+  ide: ide.preload,
+  usage: usage.preload,
+  terminal: terminal.preload,
+  settings: settings.preload,
+  pullRequests: pullRequests.preload,
+  issues: issues.preload,
+  mcp: mcpPage.preload,
+  skills: skillsPage.preload,
+  memory: memory.preload,
+  rightPanel: rightPanel.preload,
+};
 
 /** Reloads the page; replaced in tests. */
 export const pageReload = { run: () => window.location.reload() };
@@ -402,6 +456,232 @@ function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: Re
         <DialogBody className="gap-3">{children}</DialogBody>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** The right panel arriving: its tab strip and a list of rows. */
+function RightPanelArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState
+      label={t("loading")}
+      className="flex min-h-0 flex-1 flex-col"
+      bodyClassName="flex flex-col gap-3 p-4"
+    >
+      <div className="flex gap-3">
+        <Skeleton width={56} height={12} />
+        <Skeleton width={44} height={12} />
+        <Skeleton width={52} height={12} />
+      </div>
+      {["72%", "58%", "84%", "64%"].map((width) => (
+        <Skeleton key={width} width={width} height={10} />
+      ))}
+    </LoadingState>
+  );
+}
+
+/** A list page arriving: its heading and a few rows. */
+function ListPageArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState label={t("loading")} className="q-page" bodyClassName="q-wrap">
+      <div className="flex flex-col gap-3">
+        <Skeleton width={140} height={16} />
+        {["a", "b", "c", "d"].map((key) => (
+          <Skeleton key={key} shape="block" width="100%" height={48} />
+        ))}
+      </div>
+    </LoadingState>
+  );
+}
+
+/** A full-area lazy page using a consistent main landmark, skeleton and Retry. */
+function LazyMainPage<P extends object>({
+  pane,
+  props,
+  label,
+  skeleton,
+}: {
+  pane: LazyPane<P>;
+  props: P;
+  label: string;
+  skeleton: ReactNode;
+}) {
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={label}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={pane.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(skeleton)}>
+          <pane.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+export function PullRequestsPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={pullRequests}
+      props={{}}
+      label={t("footer.pr")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function IssuesPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={issues}
+      props={{}}
+      label={t("footer.issues")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function LibraryPage({ path }: { path?: string }) {
+  const { t } = useTranslation("sidebar");
+  const skillsPath = path?.replace(/\/+$/, "").endsWith("/skills") ?? false;
+  return (
+    <LazyMainPage
+      pane={skillsPath ? skillsPage : mcpPage}
+      props={{}}
+      label={t("footer.settings")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function MemoryPage({ path }: { path: string }) {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={memory}
+      props={{ path }}
+      label={t("footer.memory")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function PairingPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={pairing}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function AddComputerPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={addComputer}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function ApproveComputerPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={approveComputer}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function WelcomePage() {
+  const { t } = useTranslation("common");
+  return (
+    <LazyMainPage
+      pane={welcome}
+      props={{}}
+      label={t("loading")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <aside className="q-rp" aria-label={t("panel.label")}>
+      {body}
+    </aside>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={rightPanel.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
+          <rightPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={t("panel.preview")}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={previewPanel.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<PageArriving />)}>
+          <previewPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
   );
 }
 

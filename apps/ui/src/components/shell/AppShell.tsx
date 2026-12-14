@@ -8,16 +8,21 @@ import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { ThreadArrangementSheet } from "@/components/inbox/ThreadArrangementSheet";
 import { UnpinConfirmDialog } from "@/components/inbox/UnpinConfirmDialog";
-import { IssuesPage } from "@/components/pages/IssuesPage";
-import { LibraryPage } from "@/components/pages/LibraryPage";
-import { PairingPage } from "@/components/pages/PairingPage";
-import { PullRequestsPage } from "@/components/pages/PullRequestsPage";
-import { RightPanel } from "@/components/panel/RightPanel";
 import {
+  AddComputerPage,
+  ApproveComputerPage,
   IdePane,
+  IssuesPage,
+  LibraryPage,
+  MemoryPage,
+  PairingPage,
+  PreviewPanel,
+  PullRequestsPage,
+  RightPanel,
   SettingsPage,
   ThreadExtrasDialogs,
   UsagePage,
+  WelcomePage,
 } from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
@@ -33,20 +38,15 @@ import { LinkPullRequestDialog } from "@/features/forge/LinkPullRequestDialog";
 import { GuestShareDialog } from "@/features/guest/GuestShareDialog";
 import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
 import { ensureMcpEvents } from "@/features/mcp/store";
-import { MemoryPage } from "@/features/memory/MemoryPage";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
-import { AddComputerPage } from "@/features/remote/AddComputerPage";
-import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
-import { WelcomePage } from "@/features/welcome/WelcomePage";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
