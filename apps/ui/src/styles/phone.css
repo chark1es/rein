@@ -403,24 +403,42 @@
     height: 36px;
   }
   /* The dock's fit (see .q-draft-ph-dock): after the composer's own rules,
-     which these narrow. */
+     which these narrow. Who gives way, in order: the notices and the files
+     (each capped, then shrinking and scrolling), then the text. The rows,
+     the box's two lines and its controls row never do, so Start is always
+     on screen. */
   .q-draft-ph-dock > * {
+    flex-shrink: 0;
+  }
+  .q-draft-ph-dock > .q-draft-notes {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 96px;
+    overflow-y: auto;
+  }
+  .q-draft-ph-dock > .q-draft-notes > * {
     flex-shrink: 0;
   }
   .q-draft-ph-dock > .q-draft-comp {
     flex-shrink: 1;
-    min-height: 0;
+    /* Its two lines (60 px with their padding), its controls row (44 px)
+       and its edge; with files, a row of them too. */
+    min-height: 106px;
     display: flex;
     flex-direction: column;
   }
+  .q-draft-ph-dock > .q-draft-comp:has(> .q-att-tray) {
+    min-height: 150px;
+  }
   .q-draft-ph-dock .q-draft-comp > .q-att-tray {
-    flex-shrink: 0;
+    flex: 0 100 auto;
+    min-height: 44px;
     max-height: 76px;
     overflow-y: auto;
   }
   .q-draft-ph-dock .q-draft-comp .q-comp-in {
     flex: 0 1 auto;
-    min-height: 0;
+    min-height: 60px;
     display: flex;
     flex-direction: column;
   }

@@ -101,13 +101,25 @@ describe("the phone draft", () => {
     expect(css.slice(at, css.indexOf("}", at))).toMatch(/max-height: min\(208px, 28dvh\)/);
   });
 
-  it("fits the dock to its room: the files scroll and the box gives way, never Start's row", () => {
+  it("fits the dock to its room: notices and files give way first, never the box's floor or Start's row", () => {
     const css = code(phone);
     expect(rule(css, ".q-draft-ph-dock")).toMatch(/flex: 0 1 auto/);
-    expect(rule(css, ".q-draft-ph-dock > .q-draft-comp")).toMatch(/min-height: 0/);
+    // The notices are capped and scroll, their parts whole.
+    const notes = rule(css, ".q-draft-ph-dock > .q-draft-notes");
+    expect(notes).toMatch(/max-height: 96px/);
+    expect(notes).toMatch(/overflow-y: auto/);
+    expect(rule(css, ".q-draft-ph-dock > .q-draft-notes > *")).toMatch(/flex-shrink: 0/);
+    // The files are capped, scroll, and shrink well before the text does.
     const tray = rule(css, ".q-draft-ph-dock .q-draft-comp > .q-att-tray");
+    expect(tray).toMatch(/flex: 0 100 auto/);
     expect(tray).toMatch(/max-height: 76px/);
     expect(tray).toMatch(/overflow-y: auto/);
+    // The box keeps two lines and its controls row: it never overlaps them.
+    expect(rule(css, ".q-draft-ph-dock > .q-draft-comp")).toMatch(/min-height: 106px/);
+    expect(rule(css, ".q-draft-ph-dock > .q-draft-comp:has(> .q-att-tray)")).toMatch(
+      /min-height: 150px/,
+    );
+    expect(rule(css, ".q-draft-ph-dock .q-draft-comp .q-comp-in")).toMatch(/min-height: 60px/);
     expect(rule(css, ".q-draft-ph-dock .q-draft-comp textarea")).toMatch(/flex: 0 1 auto/);
     expect(rule(css, ".q-draft-ph-dock .q-draft-comp .q-comp-f")).toMatch(/flex: none/);
   });
