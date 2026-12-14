@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This machine's load warnings changed after the client's `Hello`
+    /// (ADR-140), on the `hosts` topic: a level moved, or which agents are
+    /// the heaviest. Not replayed; a reconnecting client reads the state from
+    /// its new `Hello`. A client that does not know this frame ignores it.
+    HostLoadChanged {
+        /// The whole state, as `Hello` would say it now.
+        load: crate::HostLoad,
+    },
     /// One harness's model list changed, outside the durable log.
     ///
     /// A reconnecting client re-reads every list with
@@ -368,6 +376,12 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// This machine's load warnings (ADR-140); later changes come as
+        /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+        /// that predates them omits it, and answers no `ForceStopAgent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_load: Option<crate::HostLoad>,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.

@@ -40,6 +40,7 @@ mod git_actions;
 mod guest;
 mod harness;
 mod harness_setup;
+mod host_load;
 mod host_update;
 mod ids;
 pub mod import;
@@ -117,6 +118,7 @@ pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
     HarnessSignInMethod, HarnessSignInPrompt,
 };
+pub use host_load::{HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel};
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
     SelfUpdateMethod,
