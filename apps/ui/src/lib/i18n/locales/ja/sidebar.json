@@ -463,7 +463,8 @@
       "account": "アカウントとリレー",
       "access": "共有とアクセス",
       "memory": "メモリ",
-      "voice": "音声"
+      "voice": "音声",
+      "projects": "プロジェクト"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

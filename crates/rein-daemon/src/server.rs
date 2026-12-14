@@ -142,6 +142,8 @@ pub struct AppState {
     pub acp_agents: Arc<crate::acp_agents::AcpAgentService>,
     /// Registered sidebar projects.
     pub projects: Arc<crate::projects::ProjectService>,
+    /// `rein.json` approvals, overrides and action runs (ADR-147).
+    pub project_actions: Arc<crate::project_config::ProjectActions>,
     /// Discovery and import of other harnesses' saved conversations.
     pub import: Arc<crate::import::ImportService>,
     /// Title generation: coding-agent CLI or a configured text generator.
@@ -2144,6 +2146,7 @@ impl Connection {
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
+                            project_config: true,
                             prompt_enhancement: true,
                             continue_after_restart: Some(
                                 self.state
@@ -2639,6 +2642,7 @@ impl Connection {
                                     cwd,
                                     shell,
                                     args,
+                                    env: Vec::new(),
                                     cols,
                                     rows,
                                 },
@@ -2728,6 +2732,12 @@ impl Connection {
                     .terminals
                     .close(&terminal_id)
                     .await
+                    .map(|()| ResponseBody::Ack)
+                    .map_err(crate::terminal::TerminalError::into_proto),
+                ClientRequest::TerminalDetach { terminal_id } => self
+                    .state
+                    .terminals
+                    .detach(&terminal_id, self.viewer_id)
                     .map(|()| ResponseBody::Ack)
                     .map_err(crate::terminal::TerminalError::into_proto),
                 // ------------------------------------------------------------------

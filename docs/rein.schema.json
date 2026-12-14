@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/chark1es/rein/main/docs/rein.schema.json",
+  "title": "rein.json",
+  "description": "Project actions, worktree defaults and an icon, checked into a repository's root (docs/project-config.md, ADR-147). rein ignores, with a warning, any field this schema does not list.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "This schema's URL, for editor completion. rein ignores it."
+    },
+    "icon": {
+      "type": "string",
+      "description": "Repository-relative path of a project icon: SVG, PNG, JPEG, GIF, WebP or ICO, at most 64 KB, inside the folder.",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "worktree": {
+      "type": "object",
+      "description": "Defaults for new thread worktrees. A project override or this computer's setting in Settings → Projects wins over these.",
+      "properties": {
+        "baseBranch": {
+          "type": "string",
+          "description": "The branch new worktrees start from: fetched from the remote with From origin on, the local branch otherwise. Empty or absent keeps the remote's default branch (or the main checkout's HEAD)."
+        },
+        "submodules": {
+          "enum": ["recursive", "top-level", "none"],
+          "description": "How new worktrees check out submodules. Default: recursive."
+        },
+        "setup": {
+          "type": "string",
+          "description": "Shorthand for an action named Setup (icon configure) that runs when rein creates a worktree for a thread you started.",
+          "minLength": 1,
+          "maxLength": 8192
+        }
+      },
+      "additionalProperties": true
+    },
+    "scripts": {
+      "type": "array",
+      "description": "Project actions, in menu order. At most 50 are read.",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "required": ["name", "command"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Shown in the actions menu. Unique without regard to case.",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "command": {
+            "type": "string",
+            "description": "Run by the computer's default shell (a login shell on macOS and Linux, cmd or PowerShell on Windows) in the thread's workspace.",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "icon": {
+            "enum": ["play", "test", "lint", "configure", "build", "debug"],
+            "description": "The glyph in the menu. Default: play."
+          },
+          "runOnWorktreeCreate": {
+            "type": "boolean",
+            "description": "Runs when rein creates a worktree for a thread you started. Never for a subagent's or an outside agent's thread."
+          },
+          "runOnSettle": {
+            "type": "boolean",
+            "description": "Runs in the thread's worktree each time the thread settles. Never in a main checkout. Settle actions run one at a time and are stopped after 10 minutes."
+          },
+          "stopOnSettle": {
+            "type": "boolean",
+            "description": "Closes this action's terminals for a thread when that thread settles (a dev server, for example)."
+          },
+          "previewUrl": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "description": "The page the action serves, shown in the review."
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

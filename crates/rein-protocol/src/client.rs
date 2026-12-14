@@ -843,6 +843,15 @@ pub enum ClientRequest {
         /// Terminal to close.
         terminal_id: TerminalId,
     },
+    /// Stop viewing a terminal and leave it running: this connection's viewer
+    /// goes, so the terminal can be closed once nobody views it, and its size
+    /// no longer counts. For a terminal the client did not open itself (a
+    /// project action's, ADR-147). A daemon without it answers with an error
+    /// the client can ignore; the viewer then goes when the socket closes.
+    TerminalDetach {
+        /// Terminal to stop viewing.
+        terminal_id: TerminalId,
+    },
     /// List one directory lazily, respecting `.gitignore`.
     ///
     /// `workspace` is a canonical workspace root the daemon has authorised;
@@ -2712,6 +2721,96 @@ pub enum ClientRequest {
         /// Host to ask.
         host: HostId,
     },
+    // ------------------------------------------------------------------
+    // Project config: `rein.json` actions, approval and overrides (ADR-147).
+    // A daemon that answers these reports `hello.project_config`.
+    // ------------------------------------------------------------------
+    /// Read a folder's `rein.json`, whether it is approved here, and the
+    /// settings a new worktree of it uses.
+    ///
+    /// `path` is a registered project or a thread's workspace. Answered with
+    /// [`crate::ResponseBody::ProjectConfig`].
+    GetProjectConfig {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+    },
+    /// Approve the folder's `rein.json` as it is now, or withdraw approval.
+    ///
+    /// `hash` must name the file's current content (the one the person was
+    /// shown); a file that changed since is refused with `conflict`. `None`
+    /// withdraws approval. Answered with [`crate::ResponseBody::ProjectConfig`].
+    SetProjectConfigTrust {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+        /// The SHA-256 the person approved; `None` withdraws approval.
+        #[serde(default)]
+        hash: Option<String>,
+    },
+    /// Replace the project's overrides on this computer.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfig`].
+    SetProjectConfigOverrides {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+        /// The new overrides; `None` fields inherit.
+        overrides: crate::ProjectConfigOverrides,
+    },
+    /// This computer's settings for every project's `rein.json` settings.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfigDefaults`].
+    GetProjectConfigDefaults {
+        /// Host to ask.
+        host: HostId,
+    },
+    /// Replace this computer's settings.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfigDefaults`].
+    SetProjectConfigDefaults {
+        /// Host to change.
+        host: HostId,
+        /// The new settings; `None` fields inherit from the file.
+        defaults: crate::ProjectConfigDefaults,
+    },
+    /// Run one action from the folder's approved `rein.json` in a new
+    /// terminal.
+    ///
+    /// `hash` is the content the person saw; the daemon refuses a file that
+    /// changed since or is not approved. Answered with
+    /// [`crate::ResponseBody::ProjectActionRun`]; the client attaches to its
+    /// terminal.
+    RunProjectAction {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path: the thread's workspace.
+        path: String,
+        /// The thread the terminal belongs to.
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+        /// The action's name.
+        action: String,
+        /// The file content the person saw.
+        hash: String,
+        /// Initial terminal columns.
+        cols: u16,
+        /// Initial terminal rows.
+        rows: u16,
+    },
+    /// Recent action runs, for a client that reconnects.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectActionRuns`].
+    ListProjectActionRuns {
+        /// Host to ask.
+        host: HostId,
+        /// Only this thread's runs.
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+    },
     /// Dev servers a thread started, and the preview tunnel to them
     /// (ADR-158). Only a daemon whose `hello` reports `local_servers`
     /// understands it.
@@ -2797,6 +2896,9 @@ impl ClientRequest {
             | Self::GetProjectSettings { .. }
             | Self::ScanSessionImports { .. }
             | Self::SessionImportStatus { .. }
+            | Self::GetProjectConfig { .. }
+            | Self::GetProjectConfigDefaults { .. }
+            | Self::ListProjectActionRuns { .. }
             | Self::GetNetworkAccess
             | Self::GetRelayStatus
             | Self::ListDirectDevices
@@ -2888,7 +2990,9 @@ impl ClientRequest {
             | Self::TerminalShells { .. }
             | Self::TerminalResize { .. }
             | Self::TerminalAck { .. }
-            | Self::TerminalClose { .. } => Terminal,
+            | Self::TerminalClose { .. }
+            | Self::TerminalDetach { .. }
+            | Self::RunProjectAction { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }
             | Self::FsWrite { .. }
@@ -2984,6 +3088,9 @@ impl ClientRequest {
             | Self::SetThreadLifecycleSettings { .. }
             | Self::SetThreadGroupsEnabled { .. }
             | Self::SetProjectSettings { .. }
+            | Self::SetProjectConfigTrust { .. }
+            | Self::SetProjectConfigOverrides { .. }
+            | Self::SetProjectConfigDefaults { .. }
             | Self::CreateSchedule { .. }
             | Self::UpdateSchedule { .. }
             | Self::DeleteSchedule { .. }

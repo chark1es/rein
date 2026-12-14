@@ -526,6 +526,65 @@
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"
   },
+  "projectActions": {
+    "title": "Acciones del proyecto",
+    "unreadable": "No se puede leer rein.json. Revísalo en Ajustes → Proyectos.",
+    "trust": {
+      "changed": "Cambió desde que lo aprobaste",
+      "untrusted": "No aprobado en esta computadora"
+    },
+    "reviewEllipsis": "Revisar rein.json…",
+    "review": "Revisar",
+    "none": "rein.json no tiene acciones.",
+    "recent": "Ejecuciones recientes",
+    "showOutput": "Mostrar salida",
+    "run": {
+      "finished": "Terminó",
+      "running": "En ejecución",
+      "stopped": "Se detuvo"
+    },
+    "toast": {
+      "settleSkipped": "{{name}} no se ejecutó al archivar: rein.json no está aprobado",
+      "setupSkipped": "{{name}} no se ejecutó para el nuevo worktree: rein.json no está aprobado",
+      "timedOut": "{{name}} se detuvo tras 10 minutos",
+      "notStarted": "{{name}} no pudo iniciarse",
+      "failed": "{{name}} falló con el estado de salida {{status}}",
+      "skippedMany_one": "{{count, number}} comando de rein.json no se ejecutó: no está aprobado",
+      "skippedMany_many": "{{count, number}} comandos de rein.json no se ejecutaron: no está aprobado",
+      "skippedMany_other": "{{count, number}} comandos de rein.json no se ejecutaron: no está aprobado",
+      "inThreads_one": "En {{count, number}} hilo",
+      "inThreads_many": "En {{count, number}} hilos",
+      "inThreads_other": "En {{count, number}} hilos"
+    },
+    "reviewDialog": {
+      "title": "Revisar rein.json",
+      "description": "Estos comandos se ejecutan en {{computer}} con tu cuenta. Apruébalos para ejecutarlos desde el menú de acciones y, donde se indica, por sí solos.",
+      "loading": "Leyendo rein.json",
+      "gone": "Esta carpeta no tiene rein.json.",
+      "content": "contenido {{hash}}",
+      "changed": "Este archivo cambió desde que lo aprobaste. Revisa de nuevo cada comando.",
+      "unreadable": "No se puede leer rein.json: {{error}}",
+      "ignored": "Ignorado:",
+      "commands": "Comandos",
+      "scope": "La aprobación cubre este archivo exacto en esta computadora. Si el archivo cambia, rein vuelve a preguntar antes de ejecutar nada.",
+      "revoke": "Retirar aprobación",
+      "approve": "Aprobar",
+      "approveAndRun": "Aprobar y ejecutar {{name}}"
+    },
+    "flags": {
+      "worktreeCreate": "Se ejecuta al crear un worktree",
+      "settle": "Se ejecuta al archivar el hilo",
+      "stopOnSettle": "Se detiene al archivar el hilo",
+      "preview": "Sirve {{url}}"
+    },
+    "warning": {
+      "unknown_field": "campo desconocido",
+      "invalid_value": "valor no válido",
+      "invalid_action": "acción sin nombre o comando",
+      "duplicate_action": "nombre ya usado",
+      "too_many_actions": "más de 50 acciones"
+    }
+  },
   "attachmentsBlocked": {
     "uploading": "Espera a que terminen de subirse los adjuntos.",
     "failed": "Reintenta o quita el adjunto fallido.",

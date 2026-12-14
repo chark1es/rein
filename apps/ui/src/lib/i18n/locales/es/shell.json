@@ -406,6 +406,10 @@
       "message": "Este daemon todavía no puede hacer eso con los hilos.",
       "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
     },
+    "projectConfigUnsupported": {
+      "message": "El rein de esta computadora aún no lee rein.json.",
+      "hint": "Actualiza rein en esa computadora para usar las acciones del proyecto."
+    },
     "localServersUnsupported": {
       "message": "Este ordenador todavía no puede mostrar servidores de desarrollo.",
       "hint": "Actualiza rein en ese ordenador para abrir los servidores que inician sus hilos."

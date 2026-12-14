@@ -491,7 +491,8 @@
       "account": "Cuenta y relay",
       "access": "Compartir y acceso",
       "memory": "Memoria",
-      "voice": "Voz"
+      "voice": "Voz",
+      "projects": "Proyectos"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
