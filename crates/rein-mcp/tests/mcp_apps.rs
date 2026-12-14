@@ -668,14 +668,15 @@ async fn a_shared_servers_apps_switch_follows_the_share_not_its_alias() {
     );
     let replay = hub.read_app_document(&scope, &old, 0, None).await;
     assert!(
-        !matches!(replay, Err(HubError::AppsOff(_)) | Err(HubError::AppGone(_))),
+        !matches!(
+            replay,
+            Err(HubError::AppsOff(_)) | Err(HubError::AppGone(_))
+        ),
         "{replay:?}"
     );
     hub.set_apps_enabled("charts", false).await.unwrap();
     assert!(hub.apps_enabled("charts-a").await);
-    assert!(is_off(
-        hub.read_app_document(&scope, &local, 0, None).await
-    ));
+    assert!(is_off(hub.read_app_document(&scope, &local, 0, None).await));
     let replay = hub.read_app_document(&scope, &old, 0, None).await;
     assert!(!matches!(replay, Err(HubError::AppsOff(_))), "{replay:?}");
 }
@@ -699,16 +700,17 @@ async fn a_share_under_a_disabled_local_name_stays_out_of_discovery() {
         .await
     );
     let mut input = fixture_named("charts");
-    input
-        .enabled
-        .set_harness(HarnessKind::ClaudeCode, false);
+    input.enabled.set_harness(HarnessKind::ClaudeCode, false);
     hub.upsert(input).await.unwrap();
 
     let visible = hub.visible_records(&scope).await.unwrap();
     assert!(
         !visible.iter().any(|record| record.name == "charts"),
         "{:?}",
-        visible.iter().map(|record| &record.name).collect::<Vec<_>>()
+        visible
+            .iter()
+            .map(|record| &record.name)
+            .collect::<Vec<_>>()
     );
     let tools = hub.resolved_tools(&scope).await.unwrap();
     assert!(!tools.iter().any(|tool| tool.server == "charts"));

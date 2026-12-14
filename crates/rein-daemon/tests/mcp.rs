@@ -942,14 +942,7 @@ async fn tunnel_rig(
     claimed_device: Option<&str>,
 ) -> TunnelRig {
     let upstream = start_http_upstream("owner").await;
-    tunnel_rig_to(
-        registry,
-        policy,
-        claimed_machine,
-        claimed_device,
-        upstream,
-    )
-    .await
+    tunnel_rig_to(registry, policy, claimed_machine, claimed_device, upstream).await
 }
 
 /// [`tunnel_rig`] with the shared server at `upstream`.
