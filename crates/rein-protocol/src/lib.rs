@@ -33,6 +33,7 @@ mod binary;
 mod blob;
 mod client;
 mod common;
+pub mod computer_name;
 pub mod connect;
 pub mod forge;
 mod fs;
@@ -89,6 +90,7 @@ pub use common::{
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
     context_fill_percent, default_snooze_presets, queue_page,
 };
+pub use computer_name::{COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name};
 pub use connect::*;
 pub use forge::*;
 pub use fs::{

@@ -2465,6 +2465,18 @@ pub enum ClientRequest {
         /// Project to remove.
         project_id: String,
     },
+    /// Rename this computer on every device (ADR-141). `None`, or a name that
+    /// is only white space, gives it its host name again. The daemon keeps
+    /// the name, tells every connected client at once in `HostsChanged`, and
+    /// copies it to rein-connect. Answered with `ComputerName`. A daemon that
+    /// predates it reports no `computer_name` in its `hello`; a client checks
+    /// that before asking.
+    SetComputerName {
+        /// The new name, at most [`crate::COMPUTER_NAME_MAX_CHARS`]
+        /// characters.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// List the folders inside one directory, for picking a project location.
     BrowseDirectories {
         /// Host to browse.
@@ -2748,6 +2760,7 @@ impl ClientRequest {
             | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }
+            | Self::SetComputerName { .. }
             | Self::SendGuestRequest { .. }
             | Self::DismissGuestRequest { .. }
             | Self::ImportSessions { .. }

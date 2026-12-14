@@ -368,6 +368,13 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// The name this computer goes by on every device (ADR-141): the one a
+        /// person gave it, or else its host name. Present from a daemon that
+        /// answers `SetComputerName`; an older daemon omits it, and a client
+        /// then names the computer after its own host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        computer_name: Option<String>,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -1411,6 +1418,15 @@ pub enum ResponseBody {
         /// Every entry, without duplicates by invocation.
         commands: Vec<crate::HarnessCommand>,
     },
+    /// Answer to `SetComputerName` (ADR-141): the name the computer goes by
+    /// now.
+    ComputerName {
+        /// The name every device shows: the one a person gave it, or else its
+        /// host name.
+        name: String,
+        /// Whether a person named it; `false` when `name` is the host name.
+        custom: bool,
+    },
     /// A request with no payload completed successfully.
     Ack,
 }
@@ -1791,6 +1807,11 @@ pub enum Event {
     HostsChanged {
         /// Every host this daemon offers, as `ListHosts` returns them.
         hosts: Vec<HostSummary>,
+        /// The computer's name, as `hello` reports it (ADR-141). Sent also
+        /// when only the name changed. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        computer_name: Option<String>,
     },
     /// The skill registry or one installed copy changed.
     ///

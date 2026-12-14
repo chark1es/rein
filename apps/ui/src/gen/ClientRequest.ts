@@ -2211,7 +2211,12 @@ host: HostId,
 /**
  * Project to remove.
  */
-project_id: string, } | { "type": "browse_directories", 
+project_id: string, } | { "type": "set_computer_name", 
+/**
+ * The new name, at most [`crate::COMPUTER_NAME_MAX_CHARS`]
+ * characters.
+ */
+name: string | null, } | { "type": "browse_directories", 
 /**
  * Host to browse.
  */

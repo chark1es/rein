@@ -332,7 +332,14 @@ thread_watch?: boolean,
  * it read that list from. An older daemon omits it, and the client
  * reads the list again, as it always did.
  */
-daemon_boot_id?: string, } | { "type": "host_update", 
+daemon_boot_id?: string, 
+/**
+ * The name this computer goes by on every device (ADR-141): the one a
+ * person gave it, or else its host name. Present from a daemon that
+ * answers `SetComputerName`; an older daemon omits it, and a client
+ * then names the computer after its own host.
+ */
+computer_name?: string, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1279,4 +1286,13 @@ models: Array<string>, } | { "type": "harness_commands",
 /**
  * Every entry, without duplicates by invocation.
  */
-commands: Array<HarnessCommand>, } | { "type": "ack" };
+commands: Array<HarnessCommand>, } | { "type": "computer_name", 
+/**
+ * The name every device shows: the one a person gave it, or else its
+ * host name.
+ */
+name: string, 
+/**
+ * Whether a person named it; `false` when `name` is the host name.
+ */
+custom: boolean, } | { "type": "ack" };
