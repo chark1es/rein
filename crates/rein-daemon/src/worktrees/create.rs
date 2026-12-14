@@ -79,6 +79,33 @@ pub struct OriginBase {
     pub commit: String,
 }
 
+/// What a project's settings change about a new worktree (ADR-147),
+/// resolved from its override, this computer, its `rein.json` and the
+/// defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectWorktreeOptions {
+    /// The branch a new branch starts from: `<remote>/<branch>` fetched when
+    /// starting from origin, the local branch otherwise. `None` keeps the
+    /// remote's default branch or the main checkout's `HEAD`.
+    pub base_branch: Option<String>,
+    /// How submodules are checked out.
+    pub submodules: rein_protocol::WorktreeSubmodules,
+}
+
+impl ProjectWorktreeOptions {
+    /// The options `folder`'s project resolves to on this computer.
+    pub fn resolve(
+        store: &crate::project_config::ProjectConfigStore,
+        folder: &Path,
+    ) -> Self {
+        let resolved = store.resolve(&crate::project_config::read_folder(folder));
+        Self {
+            base_branch: resolved.base_branch,
+            submodules: resolved.submodules,
+        }
+    }
+}
+
 /// The remote a start-from-origin fetches: the one the current branch
 /// tracks, else `origin`, else the only remote there is.
 fn origin_remote(repo: &Path) -> Result<String, String> {
@@ -172,8 +199,18 @@ fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
 /// big repository with many branches stays quick. The main checkout's
 /// working tree and index are never touched.
 pub fn resolve_origin_base(repo: &Path) -> Result<OriginBase, String> {
+    resolve_origin_base_on(repo, None)
+}
+
+/// [`resolve_origin_base`] for `branch` instead of the remote's default
+/// branch, when a project names one (`rein.json`'s `worktree.baseBranch` or
+/// its override, ADR-147).
+pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<OriginBase, String> {
     let remote = origin_remote(repo)?;
-    let branch = origin_default_branch(repo, &remote)?;
+    let branch = match branch {
+        Some(branch) => branch.to_owned(),
+        None => origin_default_branch(repo, &remote)?,
+    };
     if !is_valid_branch_name(&branch) {
         return Err(format!(
             "the remote `{remote}` names `{branch}` as its default branch, which is not a branch name rein can use"
@@ -1183,6 +1220,8 @@ pub struct WorktreeCreator {
     data_dir: PathBuf,
     settings: Arc<WorktreeSettingsStore>,
     pending: Arc<PendingWorktrees>,
+    /// Per-project base branch and submodules (ADR-147).
+    project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
 }
 
 impl WorktreeCreator {
@@ -1192,7 +1231,18 @@ impl WorktreeCreator {
             data_dir,
             settings,
             pending: Arc::default(),
+            project_config: None,
         }
+    }
+
+    /// Resolves each project's base branch and submodules from `store`.
+    #[must_use]
+    pub fn with_project_config(
+        mut self,
+        store: Arc<crate::project_config::ProjectConfigStore>,
+    ) -> Self {
+        self.project_config = Some(store);
+        self
     }
 
     /// Creates the requested worktree from the project's `HEAD`, off the
@@ -1227,9 +1277,13 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let prompt = prompt.to_owned();
         let request = request.clone();
+        let project_config = self.project_config.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
-            create_blocking_from(
+            let options = project_config
+                .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
+                .unwrap_or_default();
+            create_blocking_with(
                 &workspace,
                 &request,
                 &prompt,
@@ -1237,6 +1291,7 @@ impl WorktreeCreator {
                 &data_dir,
                 dirs::home_dir().as_deref(),
                 base,
+                &options,
             )
         })
         .await
@@ -1345,8 +1400,49 @@ pub fn create_blocking_from(
     home: Option<&Path>,
     base: WorktreeBase,
 ) -> Result<CreatedWorktree, CreateError> {
+    create_blocking_with(
+        workspace,
+        request,
+        prompt,
+        settings,
+        data_dir,
+        home,
+        base,
+        &ProjectWorktreeOptions::default(),
+    )
+}
+
+/// [`create_blocking_from`] with a project's base branch and submodule
+/// choice (ADR-147).
+///
+/// A base branch moves where a branch rein makes starts: from origin, that
+/// branch is fetched instead of the remote's default; otherwise it is the
+/// local branch of that name, which must exist. An existing branch is still
+/// attached with its own history.
+#[allow(clippy::too_many_arguments)]
+pub fn create_blocking_with(
+    workspace: &Path,
+    request: &WorktreeRequest,
+    prompt: &str,
+    settings: &rein_protocol::WorktreeSettings,
+    data_dir: &Path,
+    home: Option<&Path>,
+    base: WorktreeBase,
+    options: &ProjectWorktreeOptions,
+) -> Result<CreatedWorktree, CreateError> {
+    let base_branch = options.base_branch.as_deref();
     let origin = match base {
-        WorktreeBase::Head => None,
+        WorktreeBase::Head => match base_branch {
+            Some(branch) if workspace.is_dir() && git::is_git_repo(workspace) => {
+                match git::toplevel(workspace) {
+                    Some(repo) if makes_branch(&repo, request) => {
+                        Some(local_base(&repo, branch).map_err(CreateError::Failed)?)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
         // Anything that is not a repository is reported by the create below,
         // with the same message a local start gives.
         WorktreeBase::Origin if workspace.is_dir() && git::is_git_repo(workspace) => {
@@ -1363,7 +1459,10 @@ pub fn create_blocking_from(
                         None => true,
                     };
                     if fetch {
-                        Some(resolve_origin_base(&repo).map_err(CreateError::OriginUnavailable)?)
+                        Some(
+                            resolve_origin_base_on(&repo, base_branch)
+                                .map_err(CreateError::OriginUnavailable)?,
+                        )
                     } else {
                         None
                     }
@@ -1381,8 +1480,47 @@ pub fn create_blocking_from(
         data_dir,
         home,
         origin.as_ref(),
+        options.submodules,
     )
     .map_err(CreateError::Failed)
+}
+
+/// Whether this request makes a new branch (none named, or a valid name
+/// that does not exist yet), so a base branch applies.
+fn makes_branch(repo: &Path, request: &WorktreeRequest) -> bool {
+    match request
+        .branch()
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
+    {
+        Some(named) => is_valid_branch_name(named) && !branch_exists(repo, named),
+        None => true,
+    }
+}
+
+/// The local `branch` as a start point, for a project base branch without
+/// starting from origin.
+fn local_base(repo: &Path, branch: &str) -> Result<OriginBase, String> {
+    let commit = git::run_with_timeout(
+        repo,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+        CREATE_TIMEOUT,
+    )
+    .map_err(|_| {
+        format!(
+            "the project's base branch `{branch}` does not exist in this repository; create it, or turn on From origin"
+        )
+    })?;
+    Ok(OriginBase {
+        remote: String::new(),
+        branch: branch.to_owned(),
+        commit,
+    })
 }
 
 /// The create itself. `origin` is the fetched commit a new branch starts
@@ -1395,6 +1533,7 @@ fn create_at(
     data_dir: &Path,
     home: Option<&Path>,
     origin: Option<&OriginBase>,
+    submodules: rein_protocol::WorktreeSubmodules,
 ) -> Result<CreatedWorktree, String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -1684,8 +1823,13 @@ fn create_at(
     // New worktrees start without submodule contents. A repository that
     // declares them gets a full recursive checkout, so the agent does not run
     // against empty folders that look like real ones.
-    if dest.join(".gitmodules").is_file()
-        && let Err(error) = git::run_with_timeout(&dest, submodule_args(&dest), CREATE_TIMEOUT)
+    if submodules != rein_protocol::WorktreeSubmodules::None
+        && dest.join(".gitmodules").is_file()
+        && let Err(error) = git::run_with_timeout(
+            &dest,
+            submodule_args(&dest, submodules),
+            CREATE_TIMEOUT,
+        )
     {
         let created = CreatedWorktree {
             registration,
@@ -1796,7 +1940,7 @@ fn clean_failed_add(
 /// absolute or `file:` URL is a local checkout the person already has, so that
 /// one command may use local paths; a repository with only network remotes is
 /// left at git's stricter default.
-fn submodule_args(dest: &Path) -> Vec<&'static str> {
+fn submodule_args(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Vec<&'static str> {
     let needs_file = std::fs::read_to_string(dest.join(".gitmodules"))
         .map(|text| {
             text.lines().any(|line| {
@@ -1814,18 +1958,17 @@ fn submodule_args(dest: &Path) -> Vec<&'static str> {
             })
         })
         .unwrap_or(false);
-    if needs_file {
-        vec![
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "update",
-            "--init",
-            "--recursive",
-        ]
+    let mut args = if needs_file {
+        vec!["-c", "protocol.file.allow=always"]
     } else {
-        vec!["submodule", "update", "--init", "--recursive"]
+        Vec::new()
+    };
+    args.extend(["submodule", "update", "--init"]);
+    // Top level only checks out the repository's own submodules, not theirs.
+    if mode == rein_protocol::WorktreeSubmodules::Recursive {
+        args.push("--recursive");
     }
+    args
 }
 
 /// The daemon-generated branch for `prompt`, with a short suffix when the

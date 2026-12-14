@@ -21,7 +21,7 @@ use rein_protocol::{
     TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::server::Outbound;
 
@@ -409,6 +409,12 @@ pub struct Session {
     /// Since when no viewer is attached, or `None` while one is. A terminal
     /// nobody views is closed after a grace period (ADR-123).
     unviewed_since: Mutex<Option<Instant>>,
+    /// The published exit, for a waiter that is not a viewer (a project
+    /// action, ADR-147).
+    exited: watch::Sender<Option<TerminalExit>>,
+    /// Keep the terminal after its shell exits as long as a running one
+    /// (a failed project action's output stays reachable, ADR-147).
+    keep_exited: AtomicBool,
 }
 
 struct Screen {
@@ -472,6 +478,8 @@ impl Session {
             signals: Arc::new(SystemSignals),
             alive: AtomicBool::new(true),
             unviewed_since: Mutex::new(Some(Instant::now())),
+            exited: watch::Sender::new(None),
+            keep_exited: AtomicBool::new(false),
         }
     }
 
@@ -690,6 +698,7 @@ impl Session {
         if self.exit_notified.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
             thread_id: self.thread_id.clone(),
@@ -912,6 +921,21 @@ impl Session {
     pub fn unviewed_for(&self, now: Instant) -> Option<Duration> {
         let _viewers = lock(&self.viewers);
         lock(&self.unviewed_since).map(|since| now.saturating_duration_since(since))
+    }
+
+    /// Resolves with the shell's exit once it is published.
+    pub fn exit_watch(&self) -> watch::Receiver<Option<TerminalExit>> {
+        self.exited.subscribe()
+    }
+
+    /// Keeps the terminal after its shell exits as long as a running one.
+    pub fn keep_after_exit(&self) {
+        self.keep_exited.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the terminal stays as long as a running one after it exits.
+    pub fn kept_after_exit(&self) -> bool {
+        self.keep_exited.load(Ordering::SeqCst)
     }
 
     /// Whether the child is still running.

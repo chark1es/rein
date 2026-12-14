@@ -136,6 +136,8 @@ pub struct AppState {
     pub acp_agents: Arc<crate::acp_agents::AcpAgentService>,
     /// Registered sidebar projects.
     pub projects: Arc<crate::projects::ProjectService>,
+    /// `rein.json` approvals, overrides and action runs (ADR-147).
+    pub project_actions: Arc<crate::project_config::ProjectActions>,
     /// Discovery and import of other harnesses' saved conversations.
     pub import: Arc<crate::import::ImportService>,
     /// Title generation: coding-agent CLI or a configured text generator.

@@ -243,6 +243,21 @@ impl Default for ThreadManagerOptions {
 pub trait SettleHook: Send + Sync {
     /// The thread is Settled now; end anything scoped to it.
     async fn settled(&self, thread_id: &ThreadId);
+
+    /// The thread settled just now, by the person or the sweep, and not on a
+    /// restart's catch-up: work that must happen once per settle (a
+    /// `runOnSettle` action, ADR-147) starts here. Called after
+    /// [`Self::settled`]; must not wait for that work.
+    async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
+}
+
+/// Told when rein created a new worktree for a thread a person started
+/// (ADR-147: `runOnWorktreeCreate` actions).
+#[async_trait::async_trait]
+pub trait WorktreeHook: Send + Sync {
+    /// `thread_id` was created in the new worktree `worktree`. Runs in its
+    /// own task; the thread's first turn does not wait for it.
+    async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 }
 
 /// What the auto-settle sweep needs to know about a thread's pull requests.
@@ -1039,6 +1054,8 @@ struct Inner {
     advertised_commands: std::sync::Mutex<AdvertisedCommands>,
     /// Told when a thread settles (guest links, pull-request watches).
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
+    /// Told when a person's thread gets a new worktree (ADR-147).
+    worktree_hook: std::sync::OnceLock<Arc<dyn WorktreeHook>>,
     /// The machine's auto-settle settings (ADR-056).
     lifecycle_settings:
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
@@ -5407,6 +5424,7 @@ impl ThreadManager {
             learned_windows: std::sync::Mutex::new(HashMap::new()),
             advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
+            worktree_hook: std::sync::OnceLock::new(),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
                     rein_protocol::ThreadLifecycleSettings::default(),
@@ -5740,6 +5758,12 @@ impl ThreadManager {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(hook);
+    }
+
+    /// Installs the hook told when a person's thread gets a new worktree;
+    /// later calls are ignored.
+    pub fn set_worktree_hook(&self, hook: Arc<dyn WorktreeHook>) {
+        let _ = self.inner.worktree_hook.set(hook);
     }
 
     /// Names the authority every outside grant is re-checked against.
@@ -6655,6 +6679,11 @@ impl ThreadManager {
         // new branch back, while a named branch that was already there stays.
         // The admission is held until this call has adopted or rolled back the
         // checkout, so shutdown can wait for that outcome instead of taking it.
+        // Only a thread a person started runs `rein.json`'s worktree setup
+        // (ADR-147); a subagent's or an outside agent's never does.
+        let person_started = request.parent_thread_id.is_none()
+            && request.subagent_id.is_none()
+            && grant.is_none();
         let mut worktree_admission: Option<crate::worktrees::create::CreateAdmission> = None;
         let worktree_guard = if let Some(worktree) = request
             .worktree
@@ -6879,8 +6908,21 @@ impl ThreadManager {
         // an adopted thread or a rollback, never a create between the two.
         #[cfg(test)]
         worktree_keep_pause::before_keep(thread_id.as_str()).await;
+        let new_worktree = worktree_guard
+            .0
+            .as_ref()
+            .map(|created| created.path.clone());
         worktree_guard.keep();
         drop(worktree_admission.take());
+        if person_started
+            && let Some(worktree) = new_worktree
+            && let Some(hook) = self.inner.worktree_hook.get().cloned()
+        {
+            let thread_id = thread_id.clone();
+            tokio::spawn(async move {
+                hook.worktree_created(&thread_id, &worktree).await;
+            });
+        }
         if let Some(folder) = chat_folder {
             folder.keep();
         }
@@ -10883,7 +10925,7 @@ impl ThreadManager {
             self.inner.end_watches(thread_id);
             summary
         };
-        self.inner.fire_settle_hooks(thread_id).await;
+        self.inner.fire_settle_hooks(thread_id, true).await;
         Ok(summary)
     }
 
@@ -20763,16 +20805,22 @@ impl Inner {
             .store(true, Ordering::Relaxed);
     }
 
-    /// Tells every settle hook that `thread_id` settled.
-    async fn fire_settle_hooks(&self, thread_id: &ThreadId) {
+    /// Tells every settle hook that `thread_id` settled. `fresh` is a settle
+    /// that just happened, as opposed to a restart's catch-up.
+    async fn fire_settle_hooks(&self, thread_id: &ThreadId, fresh: bool) {
         self.end_settled_session(thread_id).await;
         let hooks: Vec<Arc<dyn SettleHook>> = self
             .settle_hooks
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        for hook in hooks {
+        for hook in &hooks {
             hook.settled(thread_id).await;
+        }
+        if fresh {
+            for hook in hooks {
+                hook.settled_now(thread_id).await;
+            }
         }
     }
 
@@ -21126,7 +21174,7 @@ impl Inner {
             };
             if settled {
                 settled_ids.insert(thread_id.as_str().to_owned());
-                self.fire_settle_hooks(&thread_id).await;
+                self.fire_settle_hooks(&thread_id, true).await;
             }
         }
         self.refresh_pull_requests(refresh);
@@ -21506,7 +21554,7 @@ impl Inner {
         }
 
         for thread_id in settled {
-            self.fire_settle_hooks(&thread_id).await;
+            self.fire_settle_hooks(&thread_id, false).await;
         }
 
         self.sweep_settlement_if_due().await;

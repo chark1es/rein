@@ -459,10 +459,28 @@ impl DaemonBuilder {
             crate::worktrees::settings::WorktreeSettingsStore::open(&self.config.data_dir)
                 .map_err(|error| anyhow::anyhow!("open worktree settings: {error}"))?,
         );
-        let worktree_creator = Arc::new(crate::worktrees::create::WorktreeCreator::new(
-            self.config.data_dir.clone(),
-            Arc::clone(&worktree_settings),
+        // `rein.json` approvals, overrides and action runs (ADR-147). New
+        // worktrees read each project's base branch and submodules from it.
+        let project_config = Arc::new(crate::project_config::ProjectConfigStore::open(
+            &self.config.data_dir,
         ));
+        let project_actions = Arc::new(crate::project_config::ProjectActions::new(
+            hosts.local_id(),
+            Arc::clone(&project_config),
+            Arc::clone(&terminals),
+        ));
+        project_actions.set_manager(&manager);
+        manager.set_settle_hook(Arc::clone(&project_actions) as Arc<dyn crate::threads::SettleHook>);
+        manager.set_worktree_hook(
+            Arc::clone(&project_actions) as Arc<dyn crate::threads::WorktreeHook>
+        );
+        let worktree_creator = Arc::new(
+            crate::worktrees::create::WorktreeCreator::new(
+                self.config.data_dir.clone(),
+                Arc::clone(&worktree_settings),
+            )
+            .with_project_config(Arc::clone(&project_config)),
+        );
         manager.set_worktree_creator(Arc::clone(&worktree_creator));
 
         // File restore is a Labs feature, off by default. The store owns the
@@ -1051,6 +1069,7 @@ impl DaemonBuilder {
             account_limits,
             host_updates,
             projects,
+            project_actions,
             import,
             manager,
             subagents,
@@ -1136,6 +1155,7 @@ pub struct Daemon {
     host_updates: Arc<crate::host_update::HostUpdateService>,
     acp_agents: Arc<crate::acp_agents::AcpAgentService>,
     projects: Arc<crate::projects::ProjectService>,
+    project_actions: Arc<crate::project_config::ProjectActions>,
     import: Arc<crate::import::ImportService>,
     text_generation: Arc<crate::text_generation::TextGenerationService>,
     guest: Arc<crate::guest::GuestService>,
@@ -1451,6 +1471,7 @@ impl Daemon {
             host_updates: Arc::clone(&self.host_updates),
             acp_agents: Arc::clone(&self.acp_agents),
             projects: Arc::clone(&self.projects),
+            project_actions: Arc::clone(&self.project_actions),
             import: Arc::clone(&self.import),
             text_generation: Arc::clone(&self.text_generation),
             guest: Arc::clone(&self.guest),

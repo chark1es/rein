@@ -72,6 +72,7 @@ pub mod message_images;
 pub mod network_access;
 pub mod pr_links;
 pub mod process_tree;
+pub mod project_config;
 pub mod projects;
 pub mod provider_switch;
 pub mod remote;

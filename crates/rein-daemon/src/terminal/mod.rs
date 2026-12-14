@@ -407,6 +407,23 @@ impl TerminalManager {
         Ok(())
     }
 
+    /// The exit of `terminal_id` once published, for a project action
+    /// waiting on its command (ADR-147). `None` for an unknown terminal.
+    pub fn exit_watch(
+        &self,
+        terminal_id: &TerminalId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<rein_protocol::TerminalExit>>> {
+        self.session(terminal_id).ok().map(|session| session.exit_watch())
+    }
+
+    /// Keeps `terminal_id` after it exits as long as a running terminal, so
+    /// a failed action's output stays reachable. Returns whether it exists.
+    pub fn keep_after_exit(&self, terminal_id: &TerminalId) -> bool {
+        self.session(terminal_id)
+            .map(|session| session.keep_after_exit())
+            .is_ok()
+    }
+
     /// Lists terminals, optionally filtered to one thread.
     pub fn list(&self, thread_id: Option<&ThreadId>) -> Vec<TerminalInfo> {
         let sessions = lock(&self.sessions);
@@ -451,7 +468,7 @@ impl TerminalManager {
     /// it is removed, so one a client attached to meanwhile is kept.
     pub async fn reap_unviewed(&self, now: std::time::Instant) -> usize {
         let unviewed = |session: &Session| {
-            let grace = if session.is_alive() {
+            let grace = if session.is_alive() || session.kept_after_exit() {
                 UNVIEWED_TERMINAL_GRACE
             } else {
                 EXITED_TERMINAL_GRACE
