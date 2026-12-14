@@ -14,7 +14,7 @@ import type { ContinueInto } from "@/features/newThread/continueAfterAdd";
 import type { ThreadGroup, ThreadId, ThreadSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
+import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
 import {
@@ -497,7 +497,9 @@ export async function setThreadGroupsOn(enabled: boolean): Promise<boolean> {
     );
     return true;
   } catch (error) {
-    failed(i18n.t("settings:labs.threadGroupsFailed"), error);
+    // Settings is a lazy namespace; it is already in when Labs asks, and
+    // this keeps the sidebar's startup code from reading it (docs/performance.md).
+    failed(await translateNamespace("settings", "labs.threadGroupsFailed"), error);
     return false;
   }
 }

@@ -1142,6 +1142,13 @@ describe("thread group writes across computers (ADR-145)", () => {
     /** "Add project…" in the real chooser; the dialog adds a folder on the desktop and closes. */
     async function addThroughChooser(): Promise<void> {
       store.openNewThread();
+      // The chooser is part of the lazy new-thread screen: load the screen's
+      // own production namespace list, as its loader does.
+      const [{ ensureNamespaces }, { PANE_NAMESPACES }] = await Promise.all([
+        import("@/lib/i18n"),
+        import("@/components/shell/lazyPanes"),
+      ]);
+      await ensureNamespaces(PANE_NAMESPACES.newThreadView);
       const { ProjectChooser } = await import("@/features/newThread/ProjectChooser");
       render(createElement(ProjectChooser));
       await act(async () => {
