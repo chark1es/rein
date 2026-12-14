@@ -402,6 +402,56 @@
     "moveChatNote": "La carpeta del chat se queda donde está. Para seguir trabajando en ella como proyecto, elige Convertir en proyecto.",
     "move": "Mover"
   },
+  "load": {
+    "label": "Carga del ordenador",
+    "title": {
+      "memory": {
+        "elevated": "Poca memoria",
+        "severe": "Casi sin memoria"
+      },
+      "disk": {
+        "elevated": "Poco espacio en disco",
+        "severe": "Casi sin espacio en disco"
+      },
+      "cpu": {
+        "elevated": "Sobrecargado",
+        "severe": "Muy sobrecargado"
+      }
+    },
+    "memoryFree": "Quedan {{size}} de memoria",
+    "diskFree": "{{size}} libres en disco",
+    "cpuWaiting": "Hay trabajo esperando a la CPU",
+    "onComputers": "En {{computers}}",
+    "heaviest": "Los que más usan",
+    "agentOf": "Agente de {{harness}}",
+    "cores_one": "{{cores}} núcleo",
+    "cores_other": "{{cores}} núcleos",
+    "cores_many": "{{cores}} núcleos",
+    "stop": "Detener",
+    "stopping": "Deteniendo…",
+    "stopped": "Detenido",
+    "stopLabel": "Detener el agente de {{title}}",
+    "stopConfirmTitle": "¿Detener este agente?",
+    "stopConfirmBody": "El agente de «{{title}}» en {{computer}} se detiene: su turno en curso termina y se cierran todos los procesos que inició. El hilo se conserva, y tu próximo mensaje vuelve a iniciar el agente.",
+    "stopFailed": "No se pudo detener el agente de «{{title}}»",
+    "showDetails": "Mostrar los agentes que más usan",
+    "hideDetails": "Ocultar los agentes",
+    "hideMenu": "Ocultar este aviso",
+    "hide": "Ocultar",
+    "hideUntilClear": "Hasta que se resuelva",
+    "hideHour": "Durante 1 hora",
+    "hideTomorrow": "Hasta mañana",
+    "hideUntilClearLong": "Ocultar hasta que se resuelva",
+    "hideHourLong": "Ocultar durante 1 hora",
+    "hideTomorrowLong": "Ocultar hasta mañana",
+    "swipeHint": "Desliza el aviso a un lado para ocultarlo hasta que se resuelva.",
+    "pillLabel": "{{title}}. {{details}}. Mostrar detalles",
+    "rowMemory": "Usa {{size}} con poca memoria",
+    "rowMemoryOverloaded": "Usa {{size}} de memoria con el ordenador sobrecargado",
+    "rowCpu_one": "Usa {{cores}} núcleo con el ordenador sobrecargado",
+    "rowCpu_other": "Usa {{cores}} núcleos con el ordenador sobrecargado",
+    "rowCpu_many": "Usa {{cores}} núcleos con el ordenador sobrecargado"
+  },
   "settingsNav": {
     "back": "Volver a los hilos",
     "backTitle": "Volver a los hilos  Esc",

@@ -134,6 +134,8 @@ pub struct AppState {
     pub harness_commands: Arc<crate::harness_commands::HarnessCommandService>,
     /// Updates of this machine asked for from another rein (ADR-095).
     pub host_updates: Arc<crate::host_update::HostUpdateService>,
+    /// This machine's load warnings (ADR-140).
+    pub host_load: Arc<crate::host_load::HostLoadService>,
     /// Account limits for the Usage page (ADR-064).
     pub account_limits: Arc<crate::account_limits::AccountLimitService>,
     /// User-configured local ACP agents.
@@ -2047,6 +2049,7 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
+                            host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,

@@ -57,6 +57,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
+import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
@@ -68,7 +69,6 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
-import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
@@ -92,7 +92,6 @@ import type { OutsideAgentView } from "./OutsideAgentView";
 import type { PairScope } from "./PairScope";
 import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
-import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
 import type { ProjectClone } from "./ProjectClone";
 import type { ProjectSettings } from "./ProjectSettings";
@@ -337,12 +336,11 @@ thread_watch?: boolean,
  */
 daemon_boot_id?: string, 
 /**
- * Whether the daemon answers `LocalServers` requests and accepts
- * `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
- * daemon omits it (`false`); a client then says the computer needs an
- * update instead of sending a request it cannot parse.
+ * This machine's load warnings (ADR-140); later changes come as
+ * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+ * that predates them omits it, and answers no `ForceStopAgent`.
  */
-local_servers?: boolean, 
+host_load?: HostLoad, 
 /**
  * This machine's Thread groups switch (ADR-145), from a daemon that
  * answers `SetThreadGroup`, `RenameThreadGroup` and
@@ -1330,20 +1328,4 @@ name: string,
 /**
  * Whether a person named it; `false` when `name` is the host name.
  */
-custom: boolean, } | { "type": "ack" } | { "type": "local_servers", 
-/**
- * The list as this connection sees it.
- */
-view: LocalServersView, } | { "type": "tunnel_opened", 
-/**
- * The binary stream id for this tunnel, unique on the connection.
- */
-stream_id: number, } | { "type": "preview_tunnel_settings", 
-/**
- * The setting.
- */
-settings: PreviewTunnelSettings, 
-/**
- * Whether this connection may change it.
- */
-editable: boolean, };
+custom: boolean, } | { "type": "ack" };

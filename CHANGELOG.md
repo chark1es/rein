@@ -19,6 +19,16 @@ All notable changes to rein are recorded here. The format follows
   the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
   brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
   looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+- **A notice when a computer runs short.** When one of your computers is low on memory or disk
+  space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
+  and names the computer. It lists the agents using the most, with a **Stop** that ends one to
+  free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
+  until tomorrow; a worse problem shows again. A message queued behind a stopped agent runs
+  once, on a fresh agent (with the conversation, for a harness that cannot resume one), and Stop
+  only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
+  every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
+  your other programs when memory runs out. See docs/load-warnings.md.
+
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.

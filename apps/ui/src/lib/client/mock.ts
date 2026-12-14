@@ -32,6 +32,7 @@ import type {
   HarnessModelCatalog,
   HarnessUpdateEvent,
   HarnessVersionInfo,
+  HostLoad,
   HostSummary,
   Item,
   LimitStatus,
@@ -2431,6 +2432,8 @@ class MockDaemon {
   private nextTerminal = 0;
   private readonly failLists: boolean;
   private readonly failThread: boolean;
+  /** The `load` scenario's machine is short of memory and disk (ADR-140). */
+  private hostLoad: HostLoad | null = null;
   /** `origin-offline` in `?scenario=`: a worktree started from origin cannot reach the remote. */
   private readonly originOffline: boolean;
   /** Keep the skeleton screens up while still publishing cached hosts. */
@@ -2517,6 +2520,7 @@ class MockDaemon {
       });
     }
     this.holdLists = scenario === "loading";
+    if (scenario === "load") this.hostLoad = mockHostLoad();
     // A computer just signed in that nobody confirmed for MCP secrets yet
     // (ADR-136): its synced servers wait and it asks about nobody.
     if (scenario === "mcp-new-computer") {
@@ -2887,10 +2891,39 @@ class MockDaemon {
             busy: false,
             not_applied_version: null,
           },
+          ...(this.hostLoad ? { host_load: this.hostLoad } : {}),
           machine_appearance: true,
           appearance: this.appearance,
         });
         return;
+      case "force_stop_agent": {
+        // A stop chosen for an agent that has since been replaced is refused.
+        const named = this.hostLoad?.agents.find((agent) => agent.thread_id === body.thread_id);
+        if (body.agent_id !== undefined && named && named.agent_id !== body.agent_id) {
+          this.err(
+            frame.id,
+            "conflict",
+            "That agent already ended; the thread's newer agent was left running.",
+            null,
+          );
+          return;
+        }
+        this.ok(frame.id, { type: "ack" });
+        // The stopped agent no longer counts once the machine reads again.
+        const load = this.hostLoad;
+        if (load) {
+          this.hostLoad = {
+            ...load,
+            agents: load.agents.filter((agent) => agent.thread_id !== body.thread_id),
+          };
+          const next = this.hostLoad;
+          setTimeout(
+            () => this.handlers.onMessage(wire({ kind: "host_load_changed", load: next })),
+            400,
+          );
+        }
+        return;
+      }
       case "set_machine_appearance": {
         this.appearance = body.appearance;
         this.ok(frame.id, { type: "machine_appearance", appearance: this.appearance });
@@ -7750,4 +7783,27 @@ function mockComputerProjects(host: string): Project[] {
     ];
   }
   return [];
+}
+
+/** A machine short of memory and disk, with two heavy agents (ADR-140). */
+function mockHostLoad(): HostLoad {
+  const since = new Date(Date.now() - 12 * 60_000).toISOString();
+  return {
+    memory: "severe",
+    disk: "elevated",
+    cpu: "none",
+    since: { memory: since, disk: since },
+    memory_available_bytes: 640 * 1024 ** 2,
+    disk_free_bytes: 7 * 1024 ** 3,
+    agents: [
+      {
+        thread_id: "thr_a",
+        harness: "claude_code",
+        agent_id: "demo.1",
+        memory_bytes: 4.5 * 1024 ** 3,
+      },
+      { thread_id: "thr_d", harness: "codex", agent_id: "demo.1", memory_bytes: 1.25 * 1024 ** 3 },
+    ],
+    agents_by: "memory",
+  };
 }

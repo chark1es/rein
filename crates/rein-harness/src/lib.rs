@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub mod account_limits;
 pub mod acp;
 mod acp_agent;
+pub mod agent_process;
 mod antigravity;
 mod attachments;
 mod claude_code;
@@ -833,21 +834,23 @@ pub trait HarnessSession: Send {
         None
     }
 
+    /// The harness process's id, which on Unix also leads its process group.
+    ///
+    /// The daemon reads it once, as the session goes live, to attribute
+    /// memory and CPU to the thread and to raise the process's OOM score
+    /// (ADR-140), and lists the ports this process's descendants listen on as
+    /// the thread's dev servers (ADR-158); the process's own ports are the
+    /// harness's, not the thread's. Adapters without a process of their own
+    /// keep the default.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
     /// The harness-native session id, once the harness reported it.
     ///
     /// Adapters that cannot report one keep the default (`None`); the daemon
     /// then simply cannot resume that session across a restart.
     fn session_id(&self) -> Option<String> {
-        None
-    }
-
-    /// The process the harness CLI runs as, when this session has its own.
-    ///
-    /// The daemon lists the ports that this process's descendants listen on
-    /// as the thread's dev servers (ADR-158); the process's own ports are the
-    /// harness's, not the thread's. Adapters without a child process of their
-    /// own keep the default.
-    fn process_id(&self) -> Option<u32> {
         None
     }
 

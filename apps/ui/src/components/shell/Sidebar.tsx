@@ -55,6 +55,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
@@ -968,6 +969,8 @@ function ThreadsSidebar() {
           />
         )}
       </div>
+
+      <SidebarLoadGate />
 
       <SidebarUpdatePill />
 

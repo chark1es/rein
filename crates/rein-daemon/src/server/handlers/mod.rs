@@ -22,6 +22,7 @@ pub(super) mod harness_commands;
 pub(super) mod harness_models;
 pub(super) mod harness_setup;
 pub(super) mod harness_versions;
+pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
@@ -121,6 +122,7 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     LocalServers => local_servers,
+    HostLoad => host_load,
     MachineAppearance => machine_appearance,
 }
 

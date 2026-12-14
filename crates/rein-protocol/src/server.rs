@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This machine's load warnings changed after the client's `Hello`
+    /// (ADR-140), on the `hosts` topic: a level moved, or which agents are
+    /// the heaviest. Not replayed; a reconnecting client reads the state from
+    /// its new `Hello`. A client that does not know this frame ignores it.
+    HostLoadChanged {
+        /// The whole state, as `Hello` would say it now.
+        load: crate::HostLoad,
+    },
     /// This computer's colour changed after the client's `Hello` (ADR-150),
     /// on the `hosts` topic. Not replayed; a reconnecting client reads it
     /// from its new `Hello`. A client that does not know this frame ignores
@@ -405,6 +413,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// This machine's load warnings (ADR-140); later changes come as
+        /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+        /// that predates them omits it, and answers no `ForceStopAgent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_load: Option<crate::HostLoad>,
         /// This machine's Thread groups switch (ADR-145), from a daemon that
         /// answers `SetThreadGroup`, `RenameThreadGroup` and
         /// `UngroupThreads`. An older daemon omits it: its threads have no

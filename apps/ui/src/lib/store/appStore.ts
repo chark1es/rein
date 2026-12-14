@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
+import {
+  forgetHostLoad,
+  noteHostLoad,
+  noteHostLoadConnection,
+  wireHostLoad,
+} from "@/features/hostLoad/hostLoadStore";
 import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
@@ -2162,6 +2168,10 @@ function wireClient(app: ReinClient): void {
   app.followThreads(() => followedThreadIdsOf(app));
 
   app.onStatus((connection) => {
+    // An unreachable computer's load is not shown and offers no Stop while
+    // it retries; what an offline one said is stale (ADR-140).
+    noteHostLoadConnection(app, connection.status === "online");
+    if (connection.status === "offline") forgetHostLoad(app);
     if (app !== client) {
       patchBackground(app, () => ({ connection }));
       const key = clientKeys.get(app);
@@ -2177,6 +2187,9 @@ function wireClient(app: ReinClient): void {
       forgetRefusedHost(app);
     }
   });
+
+  // Each computer's load warnings (ADR-140), kept by computer.
+  wireHostLoad(app, () => machineOfClient(app));
 
   // The daemon learnt of a release after its hello (ADR-138): what that
   // computer can update to is kept current, wherever it is.
@@ -2234,8 +2247,10 @@ function wireClient(app: ReinClient): void {
 
   app.onReady((info) => {
     // A replay for the features bound to the front (`focusMachine`): this
-    // connection already answered, and its list is already here.
+    // connection already answered, and its list is already here. Its load
+    // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
+    noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     // The connection follows the set its subscribe named, or every thread
     // until it is told otherwise.
     if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));

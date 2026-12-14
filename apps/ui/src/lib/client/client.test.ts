@@ -892,6 +892,56 @@ describe("ReinClient", () => {
     }
   });
 
+  it("reads the load from the hello, and a newer push wins (ADR-140)", async () => {
+    const load = (memory: "none" | "elevated" | "severe") => ({
+      memory,
+      disk: "none" as const,
+      cpu: "none" as const,
+      since: {},
+      agents: [],
+      agents_by: "memory" as const,
+    });
+    let answerSubscribe: Reply | null = null;
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "2.7.0",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              host_load: load("elevated"),
+            });
+            return true;
+          }
+          if (frame.body.type !== "subscribe") return false;
+          answerSubscribe = reply;
+          return true;
+        }),
+    );
+    const ready: Array<string | undefined> = [];
+    const heard: string[] = [];
+    const stopReady = client.onReady((info) => ready.push(info.hostLoad?.memory));
+    const stopHeard = client.onHostLoad((next) => heard.push(next.memory));
+    client.start();
+    await settle();
+    // A change pushed before the ready is newer than the hello.
+    transports[0]?.frame({ kind: "host_load_changed", load: load("severe") });
+    (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 0 });
+    await settle();
+    expect(ready).toEqual(["severe"]);
+    transports[0]?.frame({ kind: "host_load_changed", load: load("none") });
+    expect(heard).toEqual(["severe", "none"]);
+    stopReady();
+    stopHeard();
+    client.stop();
+  });
+
   it("subscribes to every topic unless it is told which", async () => {
     const all = new FakeTransport();
     const everything = harness(() => all).client;
