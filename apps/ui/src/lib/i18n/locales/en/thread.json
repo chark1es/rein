@@ -157,6 +157,8 @@
     "agent": "Agent",
     "fromSubagent": "Asked by subagent “{{name}}”",
     "fromSubagentUnnamed": "Asked by a subagent",
+    "fromSubagentOn": "Asked by subagent “{{name}}” on {{computer}}",
+    "fromSubagentUnnamedOn": "Asked by a subagent on {{computer}}",
     "wants": {
       "command": "{{harness}} on {{host}} wants to run a command",
       "file_change": "{{harness}} on {{host}} wants to change a file",
@@ -424,7 +426,11 @@
       "cancelled": "Subagent cancelled.",
       "cancelFailed": "Could not cancel.",
       "stopped": "Subagent stopped.",
-      "stopFailed": "Could not stop the subagent."
+      "stopFailed": "Could not stop the subagent.",
+      "notConnected": "Not connected to {{name}}."
+    },
+    "remote": {
+      "unreachable": "Can't reach {{name}}"
     }
   },
   "terminal": {

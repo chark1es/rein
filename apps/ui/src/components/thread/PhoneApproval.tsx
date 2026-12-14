@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
-import { approvalPromptText, useApprovalAsker } from "@/features/subagents/subagentStore";
+import { approvalPromptText, useApprovalAskerLine } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
@@ -24,15 +24,15 @@ function shortPath(path: string): string {
   return path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
 }
 
-/** Names the subagent that asks, when one does (ADR-139). */
-function AskerLine({ asker, sheet = false }: { asker: string | null; sheet?: boolean }) {
-  const { t } = useTranslation("thread");
+/**
+ * Names the subagent that asks, when one does (ADR-139), and the computer it
+ * runs on when that is another (ADR-157).
+ */
+function AskerLine({ asker, sheet = false }: { asker: string; sheet?: boolean }) {
   return (
     <div className={sheet ? "q-ask-who q-ph-sheet-who" : "q-ask-who"} data-approval-asker>
       <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      <span className="truncate">
-        {asker ? t("approval.fromSubagent", { name: asker }) : t("approval.fromSubagentUnnamed")}
-      </span>
+      <span className="truncate">{asker}</span>
     </div>
   );
 }
@@ -51,7 +51,7 @@ export function PhoneApprovalSummary({
 }) {
   const { t } = useTranslation("thread");
   const harness = harnessLabel(thread.harness);
-  const asker = useApprovalAsker(thread.thread_id, approval);
+  const asker = useApprovalAskerLine(thread.thread_id, approval);
   return (
     <section className="q-ph-ask" aria-label={t("approval.label")}>
       <div className="q-ph-ask-h">
@@ -93,7 +93,7 @@ export function PhoneApprovalSheet({
 }) {
   const { t } = useTranslation("thread");
   const harness = harnessLabel(thread.harness);
-  const asker = useApprovalAsker(thread.thread_id, approval);
+  const asker = useApprovalAskerLine(thread.thread_id, approval);
   const respond = (decision: "approve" | "deny") => () => {
     void respondApproval(thread.thread_id, approval.approvalId, decision);
   };

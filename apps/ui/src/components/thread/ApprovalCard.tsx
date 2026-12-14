@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { Tip } from "@/components/ui/tooltip";
-import { approvalPromptText, useApprovalAsker } from "@/features/subagents/subagentStore";
+import { approvalPromptText, useApprovalAskerLine } from "@/features/subagents/subagentStore";
 import { harnessLabel } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
@@ -33,7 +33,7 @@ export function ApprovalCard({
     });
 
   const first = pending[0];
-  const asker = useApprovalAsker(threadId, first?.kind === "approval" ? first : undefined);
+  const asker = useApprovalAskerLine(threadId, first?.kind === "approval" ? first : undefined);
   if (first?.kind !== "approval") return null;
 
   const status = log?.approvals?.[first.approvalId]?.status ?? "pending";
@@ -64,11 +64,7 @@ export function ApprovalCard({
       {asker !== undefined ? (
         <div className="q-ask-who" data-approval-asker>
           <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <span>
-            {asker
-              ? t("approval.fromSubagent", { name: asker })
-              : t("approval.fromSubagentUnnamed")}
-          </span>
+          <span>{asker}</span>
         </div>
       ) : null}
       {summary?.workspace_path ? (

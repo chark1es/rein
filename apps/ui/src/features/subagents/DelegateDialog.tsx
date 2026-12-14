@@ -22,11 +22,10 @@ import { isNativeList, modelToSend, useModelChoice } from "@/features/models/mod
 import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
 import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
-import { hostEnabled } from "@/lib/host-switch";
 import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
-import { localOnlyHostOptions } from "@/lib/thread-hosts";
 
+import { computerOptions, delegateComputers } from "./remoteSubagents";
 import { closeDelegate, spawnSubagent, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
@@ -63,17 +62,24 @@ function parseCount(value: string): number | null {
  * Delegate form.
  *
  * Defaults follow the parent thread: same host and harness, the parent's model,
- * and an isolated worktree so the child cannot edit the parent's tree. Other
- * hosts are shown but disabled until cross-host delegation exists, so the form
- * never offers a spawn the daemon will reject. Blank limits mean the daemon's
- * defaults, which are not "unlimited".
+ * and an isolated worktree so the child cannot edit the parent's tree. Every
+ * other connected computer is offered too (ADR-157), enabled while it is
+ * online, switched on, on the account and has the chosen harness; otherwise
+ * it shows why not, so the form never offers a spawn the daemons will refuse.
+ * Blank limits mean the running computer's defaults, which are not
+ * "unlimited".
  */
 export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useSubagentStore((state) => state.delegateOpen);
   const spawning = useSubagentStore((state) => state.spawning);
   const hosts = useApp((state) => state.hosts);
+  const focus = useApp((state) => state.focus);
+  const elsewhere = useApp((state) => state.elsewhere);
+  const machines = useApp((state) => state.machines);
+  const daemonMachineId = useApp((state) => state.daemonMachineId);
   const [task, setTask] = useState("");
+  const [folder, setFolder] = useState("");
   const [harness, setHarness] = useState<HarnessKind>(
     thread.harness === "acp" ? "claude_code" : thread.harness,
   );
@@ -92,13 +98,12 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     [harnessRows],
   );
 
-  const onlineHosts = useMemo(
-    () =>
-      Object.values(hosts)
-        .filter((candidate) => candidate.online && hostEnabled(candidate))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [hosts],
+  const computers = useMemo(
+    () => delegateComputers(thread.host, { hosts, focus, elsewhere, machines, daemonMachineId }),
+    [thread.host, hosts, focus, elsewhere, machines, daemonMachineId],
   );
+  const target = computers.find((computer) => computer.hostId === host);
+  const remote = target !== undefined && !target.local;
 
   /**
    * Stable facts about the parent, for the seed.
@@ -137,6 +142,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     seeded.current = seed;
     const nextHarness: HarnessKind = parentHarness === "acp" ? "claude_code" : parentHarness;
     setTask("");
+    setFolder("");
     setHarness(nextHarness);
     setHost(parentHost);
     setIsolation("worktree");
@@ -154,6 +160,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       task,
       harness,
       host: host || null,
+      workspace: remote && folder.trim() ? folder.trim() : null,
       // Untouched, the child gets no model and the daemon resolves it (the
       // parent's on its harness, else the harness's own configuration).
       model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
@@ -169,7 +176,10 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   // Only an installed harness can run the child. A child has no configured
   // agent instance, so the bare ACP kind is not startable here (it is not in
   // HARNESSES).
-  const harnessChoices = detectedHarnesses(HARNESSES, installed, hosts[host]?.harnesses);
+  // On another computer, what that computer has installed decides.
+  const harnessChoices = remote
+    ? HARNESSES.filter((option) => target.harnesses?.includes(option) ?? true)
+    : detectedHarnesses(HARNESSES, installed, hosts[host]?.harnesses);
   const harnessReady = harnessChoices.includes(harness);
   const firstChoice = harnessChoices[0];
   // The parent's harness may not be installed any more: move to one that is.
@@ -216,17 +226,13 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={host}
                 placeholder={t("fields.noOnlineHosts")}
                 block
-                options={localOnlyHostOptions(
-                  onlineHosts,
-                  thread.host,
-                  t("delegate.hostLocalOnly"),
-                )}
+                options={computerOptions(computers, harness)}
                 onChange={(next) => {
                   setHost(next);
-                  const options = detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses);
-                  const fallback = options[0];
-                  if (fallback && !options.includes(harness)) {
-                    setHarness(fallback);
+                  if (next === thread.host) {
+                    const options = detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses);
+                    const fallback = options[0];
+                    if (fallback && !options.includes(harness)) setHarness(fallback);
                   }
                 }}
               />
@@ -343,6 +349,20 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               />
             </div>
           </div>
+
+          {remote ? (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="delegate-folder" className="text-xs text-muted-foreground">
+                {t("delegate.folder", { computer: target.name })}
+              </label>
+              <Input
+                id="delegate-folder"
+                placeholder={t("delegate.folderPlaceholder")}
+                value={folder}
+                onChange={(event) => setFolder(event.target.value)}
+              />
+            </div>
+          ) : null}
 
           <p className="text-xs leading-[16px] text-muted-foreground">{t("delegate.note")}</p>
         </DialogBody>

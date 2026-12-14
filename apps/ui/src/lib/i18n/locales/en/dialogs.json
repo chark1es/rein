@@ -309,9 +309,13 @@
   },
   "delegate": {
     "title": "Delegate a subagent",
-    "description": "The child gets its own thread on this thread's host and reports to this one. Approvals still come to this thread.",
+    "description": "The child gets its own thread on the computer you choose and reports to this one. Approvals still come to this thread.",
     "taskPlaceholder": "Reproduce the failing auth test and report the race.",
-    "hostLocalOnly": "Not yet: delegation runs on this thread's host",
+    "notOnAccount": "Sign this computer in to rein-connect to delegate to others",
+    "otherNotOnAccount": "Not on your rein-connect account",
+    "hostOff": "Switched off",
+    "hostOffline": "Offline",
+    "harnessMissing": "{{harness}} isn't installed there",
     "isolated": "Isolated worktree",
     "shared": "Shared workspace",
     "maxTurns": "Max turns",
@@ -319,7 +323,9 @@
     "maxTokens": "Max tokens",
     "summary": "Context summary",
     "summaryPlaceholder": "Optional handoff",
-    "note": "Cross-host delegation is not implemented yet: the child runs on this thread's host. Blank limits use the daemon defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
+    "folder": "Project on {{computer}}",
+    "folderPlaceholder": "Its checkout of this repository",
+    "note": "On another computer the child runs in its checkout of this repository (else in a new folder there) and never with full access. Blank limits use that computer's defaults (20 turns, 15 minutes, 50k tokens). Cancelling the child cleans up its worktree.",
     "submit": "Delegate"
   },
   "addProject": {
