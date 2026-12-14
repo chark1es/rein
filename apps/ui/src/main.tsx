@@ -36,6 +36,12 @@ if (!container) {
 
 recoverFromStaleChunks();
 bootWindowChrome();
+// Forwards to dev servers belong to the page that started them: a reload or
+// an interface update stops the ones the last page left (ADR-158). Loaded
+// after first paint; the shell's first listen waits for it anyway.
+void import("./lib/platform/portForward")
+  .then((module) => module.resetShellForwards())
+  .catch(() => undefined);
 const languageReady = prepareI18n();
 void Promise.allSettled([preparePlatform(), languageReady]).finally(() => {
   createRoot(container).render(

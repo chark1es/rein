@@ -13,6 +13,7 @@
   "empty": {
     "title": "没有打开的预览",
     "body": "在“文件”中选择一个 HTML 文件并打开它的预览。页面在沙盒中运行，无法访问 rein、它的 Cookie 或存储。",
+    "bodyPhone": "点按消息中的 HTML 文件，或从上方列表中打开一个服务器，即可在这里预览。页面在沙盒中运行，无法访问 rein、它的 Cookie 或存储。",
     "showFiles": "显示文件"
   },
   "missing_other": "{{count, number}} 个文件未加载：它们不存在、位于工作区之外，或超出了大小限制。",
@@ -41,5 +42,31 @@
     "noFile": "守护进程没有返回文件。",
     "kib": "{{size}} KiB",
     "mib": "{{size}} MiB"
+  },
+  "servers": {
+    "title": "服务器",
+    "loading": "正在查找服务器…",
+    "failed": "无法列出服务器。",
+    "unsupported": "请在这台电脑上更新 rein，才能看到其线程启动的服务器。",
+    "empty": "没有正在运行的服务器。当此线程中的智能体或终端启动服务器时，它会显示在这里。",
+    "fromAgent": "由智能体启动",
+    "fromTerminal": "在终端中启动",
+    "open": "打开",
+    "openOnDevice": "在此设备上打开",
+    "openLabel": "在预览中打开 {{server}}",
+    "openInBrowser": "在浏览器中打开",
+    "openInBrowserLabel": "在浏览器中打开 {{server}}",
+    "browserFailed": "无法在浏览器中打开 {{server}}",
+    "viaTunnel": "经由预览隧道",
+    "frameTitle": "{{server}} 提供的页面",
+    "backToServers": "返回服务器列表",
+    "blocked": {
+      "hosted": "浏览器无法访问这台电脑的端口。请在 rein 桌面版或手机 App 中打开此线程来查看。",
+      "noShell": "此浏览器无法转发端口。请在 rein 桌面版或手机 App 中打开此线程来查看。",
+      "turnedOff": "这台电脑的预览隧道已关闭。请在那台电脑的“设置 → 共享与访问”中开启。",
+      "notPermitted": "此设备配对时没有终端权限，而打开服务器需要该权限。请重新配对并授予终端权限。",
+      "discoveryOff": "这台电脑已关闭服务器发现（REIN_PORT_DISCOVERY=0）。",
+      "unsupportedOs": "rein 无法在这台电脑的操作系统上列出监听端口。"
+    }
   }
 }

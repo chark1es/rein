@@ -1490,6 +1490,17 @@ impl Daemon {
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
             uptime: Arc::clone(&uptime),
+            local_servers: {
+                let service = crate::local_servers::LocalServerService::new(
+                    config.data_dir.clone(),
+                    crate::local_servers::daemon_roots(
+                        Arc::clone(&self.manager),
+                        Arc::clone(&self.terminals),
+                    ),
+                );
+                service.start();
+                service
+            },
         };
 
         // The network listener serves a restricted router: liveness and the

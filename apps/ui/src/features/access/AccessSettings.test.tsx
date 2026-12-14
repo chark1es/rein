@@ -6,7 +6,13 @@ import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: vi.fn() }),
+  // The Preview tunnel section follows the client's hello (ADR-158).
+  getClient: () => ({
+    request: vi.fn(),
+    onReady: () => () => undefined,
+    onStatus: () => () => undefined,
+  }),
+  onClientChange: () => () => undefined,
   pushToast: vi.fn(),
   useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
 }));

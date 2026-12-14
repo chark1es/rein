@@ -25,6 +25,10 @@ export const BinaryKind = {
   BlobChunk: 4,
   Ack: 5,
   Resize: 6,
+  /** Preview tunnel bytes, either way; an empty payload is a half-close (ADR-158). */
+  TunnelData: 7,
+  /** Preview tunnel credit: `seq` is the running total consumed (ADR-158). */
+  TunnelAck: 8,
 } as const;
 
 export type BinaryKindValue = (typeof BinaryKind)[keyof typeof BinaryKind];
@@ -119,7 +123,7 @@ export function decodeBinaryFrame(input: ArrayBuffer | Uint8Array): BinaryFrame 
   if (bytes[0] !== BINARY_MAGIC[0] || bytes[1] !== BINARY_MAGIC[1]) return null;
   if (bytes[2] !== 1) return null;
   const kind = bytes[3];
-  if (kind === undefined || kind < 1 || kind > 6) return null;
+  if (kind === undefined || kind < 1 || kind > 8) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const streamId = view.getUint32(4, true);
   const low = view.getUint32(8, true);

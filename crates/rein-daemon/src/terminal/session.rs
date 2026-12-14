@@ -501,6 +501,14 @@ impl Session {
         }
     }
 
+    /// The shell's pid while it has not exited (ADR-158).
+    pub fn running_shell_pid(&self) -> Option<u32> {
+        if lock(&self.exit).is_some() {
+            return None;
+        }
+        self.shell_pid.and_then(|pid| u32::try_from(pid).ok())
+    }
+
     /// Current metadata.
     pub fn info(&self) -> TerminalInfo {
         let screen = lock(&self.screen);
