@@ -96,7 +96,6 @@ function native(overrides: Partial<NativeSubagent> = {}): NativeSubagent {
     tokens: 500,
     summary: null,
     harness: "claude_code",
-    session_id: null,
     ...overrides,
   };
 }
