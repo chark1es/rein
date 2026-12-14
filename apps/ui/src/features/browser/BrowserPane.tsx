@@ -50,6 +50,7 @@ import { harnessLabel } from "@/lib/entities";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostLabel, loopbackPort } from "./address";
+import { startAgentHost } from "./agentHost";
 import {
   annotatePage,
   attachPicked,
@@ -259,6 +260,11 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     !!showingTab?.problem && (!showingTab.live || showingTab.problem.kind === "unreachable");
   useStage(thread.thread_id, box, support === "native" && !!showingTab && !blocking);
   const servers = useThreadServers(usable && !showingTab ? thread.thread_id : null);
+
+  // Agents may use this app's tabs once the browser is open (ADR-148).
+  useEffect(() => {
+    if (support === "native") startAgentHost();
+  }, [support]);
 
   useEffect(() => {
     setLockLabel(harness ? t("browser:agent.lock", { harness }) : t("browser:agent.lockUnnamed"));

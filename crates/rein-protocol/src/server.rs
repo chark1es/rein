@@ -198,6 +198,7 @@ pub enum ServerFrame {
     /// was sent to.
     BrowserCall {
         /// The call's id, unique on the daemon.
+        #[ts(type = "number")]
         call_id: u64,
         /// The thread whose agent called.
         thread_id: crate::ids::ThreadId,

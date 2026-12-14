@@ -402,6 +402,10 @@
       "message": "This computer can't list dev servers yet.",
       "hint": "Update rein on that computer to open the servers its threads start."
     },
+    "browserAgentUnsupported": {
+      "message": "This computer can't share its agents with this browser yet.",
+      "hint": "Update rein on that computer to let its agents use the browser."
+    },
     "machineAppearanceUnsupported": {
       "message": "This computer can't keep a color yet.",
       "hint": "Update rein on that computer, then pick its color again."

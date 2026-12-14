@@ -175,6 +175,7 @@ pub enum BrowserRequest {
     /// received. Answered with [`crate::ResponseBody::Ack`].
     Reply {
         /// The call's id.
+        #[ts(type = "number")]
         call_id: u64,
         /// The result.
         result: BrowserCallResult,

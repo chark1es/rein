@@ -114,7 +114,7 @@ view: LocalServersView, } | { "kind": "browser_call",
 /**
  * The call's id, unique on the daemon.
  */
-call_id: bigint, 
+call_id: number, 
 /**
  * The thread whose agent called.
  */

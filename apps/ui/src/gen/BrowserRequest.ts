@@ -16,7 +16,7 @@ enabled: boolean, } | { "type": "reply",
 /**
  * The call's id.
  */
-call_id: bigint, 
+call_id: number, 
 /**
  * The result.
  */

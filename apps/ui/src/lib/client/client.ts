@@ -1,4 +1,5 @@
 import type {
+  BrowserOp,
   ClientFrame,
   ClientRequest,
   DeviceInfo,
@@ -17,6 +18,10 @@ import type {
 } from "@/gen";
 
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
+
+/** An agent's call for a desktop app's browser tabs (ADR-148). */
+export type BrowserCall = { callId: number; threadId: string; op: BrowserOp };
+
 import {
   type ClientErrorKind,
   type ClientErrorSource,
@@ -1011,6 +1016,9 @@ export class ReinClient {
   private promptEnhancementSupported = false;
   /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
   private localServersSupported = false;
+  /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
+  private browserAgentSupported = false;
+  private readonly browserCallListeners = new Set<(call: BrowserCall) => void>();
   private readonly tunnelClosedListeners = new Set<
     (closed: { streamId: number; reason: TunnelCloseReason }) => void
   >();
@@ -1310,6 +1318,16 @@ export class ReinClient {
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
    */
+  get browserAgent(): boolean {
+    return this.browserAgentSupported;
+  }
+
+  /** An agent's call for the browser tabs this app hosts (ADR-148). */
+  onBrowserCall(listener: (call: BrowserCall) => void): () => void {
+    this.browserCallListeners.add(listener);
+    return () => this.browserCallListeners.delete(listener);
+  }
+
   get localServers(): boolean {
     return this.localServersSupported;
   }
@@ -1404,6 +1422,9 @@ export class ReinClient {
     }
     if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
       throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
+    }
+    if (body.type === "browser" && !this.browserAgentSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "browserAgentUnsupported"));
     }
     // Checked after the handshake, so a colour picked while a slow hello was
     // still on its way never reaches a daemon that cannot store it.
@@ -1635,6 +1656,7 @@ export class ReinClient {
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
       this.localServersSupported = hello.local_servers ?? false;
+      this.browserAgentSupported = hello.browser_agent ?? false;
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
@@ -2077,6 +2099,12 @@ export class ReinClient {
     // closes (ADR-158); neither is replayed.
     if (frame.kind === "local_servers_changed") {
       emitLocalServersFrame(this, frame.view);
+      return;
+    }
+    // An agent's browser call, for this app's hosted tabs (ADR-148).
+    if (frame.kind === "browser_call") {
+      const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
+      for (const listener of [...this.browserCallListeners]) listener(call);
       return;
     }
     if (frame.kind === "tunnel_closed") {
