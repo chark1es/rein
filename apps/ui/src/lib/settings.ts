@@ -4,6 +4,7 @@ import {
   CalendarClockIcon,
   CommandIcon,
   FlaskConicalIcon,
+  FolderCogIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
@@ -40,6 +41,7 @@ export type SettingsSectionKey =
   | "hosts"
   | "harnesses"
   | "worktrees"
+  | "projects"
   | "providers"
   | "resume"
   | "forges"
@@ -64,6 +66,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "hosts", icon: ServerIcon, group: "Machines" },
   { key: "harnesses", icon: TerminalIcon, group: "Machines" },
   { key: "worktrees", icon: GitBranchIcon, group: "Machines" },
+  { key: "projects", icon: FolderCogIcon, group: "Machines" },
   { key: "providers", icon: LayersIcon, group: "Machines" },
   { key: "resume", icon: TimerIcon, group: "Machines" },
   { key: "forges", icon: GitPullRequestIcon, group: "Machines" },

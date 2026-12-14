@@ -186,6 +186,15 @@ pub enum ServerFrame {
         /// The clone's latest state.
         event: crate::projects::ProjectCloneEvent,
     },
+    /// An ephemeral project-action frame (ADR-147): a `rein.json` action
+    /// started, ended or was skipped.
+    ///
+    /// A reconnecting client asks again with
+    /// [`crate::ClientRequest::ListProjectActionRuns`].
+    ProjectActionEvent {
+        /// The run's latest state.
+        event: crate::ProjectActionEvent,
+    },
     /// The dev servers of the thread this connection watches changed
     /// (ADR-158). Not replayed: a reconnecting client watches again.
     LocalServersChanged {
@@ -360,6 +369,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_extras: bool,
+        /// Whether the daemon reads `rein.json` and answers the project
+        /// config requests (ADR-147). An older daemon omits it (`false`), so
+        /// a client says to update that computer instead of asking.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        project_config: bool,
         /// Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -1359,6 +1374,26 @@ pub enum ResponseBody {
         /// The settings.
         settings: crate::projects::ProjectSettings,
     },
+    /// A folder's `rein.json` and the settings it resolves to (ADR-147).
+    ProjectConfig {
+        /// The view.
+        view: crate::ProjectConfigView,
+    },
+    /// This computer's settings for every project's `rein.json` settings.
+    ProjectConfigDefaults {
+        /// The settings.
+        defaults: crate::ProjectConfigDefaults,
+    },
+    /// One project action run.
+    ProjectActionRun {
+        /// The run.
+        run: crate::ProjectActionRun,
+    },
+    /// Recent project action runs, oldest first.
+    ProjectActionRuns {
+        /// The runs.
+        runs: Vec<crate::ProjectActionRun>,
+    },
     /// Folders inside one directory.
     Directories {
         /// The listing.
@@ -2181,11 +2216,14 @@ mod tests {
                 connect_sign_in,
                 thread_search,
                 always_on,
+                project_config,
                 machine_appearance,
                 appearance,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and reads no rein.json (ADR-147).
+                assert!(!project_config);
                 // ... and keeps no computer colour (ADR-150).
                 assert!(!machine_appearance);
                 assert_eq!(appearance, crate::MachineAppearance::default());

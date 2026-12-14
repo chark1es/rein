@@ -42,6 +42,12 @@ export type TerminalControllerOptions = {
   element: HTMLElement;
   /** Shell to spawn; omitted or `null` opens the host default. */
   shell?: TerminalShellChoice | null;
+  /**
+   * A terminal the daemon already opened (a project action's, ADR-147): the
+   * view attaches to it instead of opening a shell, and leaves it running
+   * when the view goes away; closing its tab closes it.
+   */
+  attachTo?: string | null;
   /** Id of the element that describes xterm's input (the way out of it). */
   inputDescribedBy?: string;
   reducedMotion?: boolean;
@@ -70,6 +76,39 @@ export const PENDING_FRAMES_MAX = 512;
  * callback fires, which is the only point at which the bytes are really on
  * screen and the daemon may release more credit.
  */
+/**
+ * Live views of borrowed terminals, per client. A connection is one viewer
+ * of a terminal however many views show it, so it detaches only when the
+ * last one goes.
+ */
+const borrowedViews = new WeakMap<object, Map<string, number>>();
+
+function borrowedViewCount(client: object, terminalId: string): number {
+  return borrowedViews.get(client)?.get(terminalId) ?? 0;
+}
+
+function borrowView(client: object, terminalId: string): void {
+  let views = borrowedViews.get(client);
+  if (!views) {
+    views = new Map();
+    borrowedViews.set(client, views);
+  }
+  views.set(terminalId, (views.get(terminalId) ?? 0) + 1);
+}
+
+function releaseView(client: object, terminalId: string): number {
+  const views = borrowedViews.get(client);
+  const left = Math.max((views?.get(terminalId) ?? 0) - 1, 0);
+  if (left === 0) views?.delete(terminalId);
+  else views?.set(terminalId, left);
+  return left;
+}
+
+function detach(client: TerminalControllerOptions["client"], terminalId: string): void {
+  // An older daemon has no detach; its viewer goes when the socket closes.
+  void client.request({ type: "terminal_detach", terminal_id: terminalId }).catch(() => undefined);
+}
+
 export class TerminalController {
   private client: ReinClient | null = null;
   private term: Terminal | null = null;
@@ -90,6 +129,8 @@ export class TerminalController {
   private disposed = false;
   /** Opening failed: nothing will apply held frames, so none are held. */
   private failed = false;
+  /** The terminal was opened by someone else; dispose leaves it running. */
+  private borrowed = false;
   private onStatus: ((status: TerminalStatus) => void) | undefined;
   private onShell: ((shell: string) => void) | undefined;
   private onTitle: ((title: string) => void) | undefined;
@@ -172,29 +213,36 @@ export class TerminalController {
     try {
       const cols = Math.max(term.cols, 2);
       const rows = Math.max(term.rows, 1);
-      const opened = await options.client.request({
-        type: "terminal_open",
-        thread_id: options.threadId,
-        host: options.host,
-        cwd: options.cwd,
-        shell: options.shell?.path ?? null,
-        args: options.shell?.args ?? [],
-        cols,
-        rows,
-      });
-      if (this.disposed) {
-        // The view went away while the terminal was being opened: the
-        // daemon's terminal has no viewer to close it later, so close it now.
-        void options.client
-          .request({ type: "terminal_close", terminal_id: opened.terminal.terminal_id })
-          .catch(() => undefined);
-        return;
+      if (options.attachTo) {
+        // Someone else opened it (a project action): attach only.
+        this.borrowed = true;
+        this.terminalId = options.attachTo;
+        borrowView(options.client, options.attachTo);
+      } else {
+        const opened = await options.client.request({
+          type: "terminal_open",
+          thread_id: options.threadId,
+          host: options.host,
+          cwd: options.cwd,
+          shell: options.shell?.path ?? null,
+          args: options.shell?.args ?? [],
+          cols,
+          rows,
+        });
+        if (this.disposed) {
+          // The view went away while the terminal was being opened: the
+          // daemon's terminal has no viewer to close it later, so close it now.
+          void options.client
+            .request({ type: "terminal_close", terminal_id: opened.terminal.terminal_id })
+            .catch(() => undefined);
+          return;
+        }
+        this.terminalId = opened.terminal.terminal_id;
+        this.streamId = opened.terminal.stream_id;
+        // Frames of another stream were held before this one was known.
+        this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
+        this.onShell?.(opened.terminal.shell);
       }
-      this.terminalId = opened.terminal.terminal_id;
-      this.streamId = opened.terminal.stream_id;
-      // Frames of another stream were held before this one was known.
-      this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
-      this.onShell?.(opened.terminal.shell);
 
       const attached = await options.client.request({
         type: "terminal_attach",
@@ -203,10 +251,21 @@ export class TerminalController {
         rows: Math.max(term.rows, 1),
         reply_positions_v2: true,
       });
-      if (this.disposed) return;
+      if (this.disposed) {
+        // The view went away while it attached: its detach may have reached
+        // the daemon first, so stop viewing again now the attach landed.
+        if (this.borrowed && !borrowedViewCount(options.client, this.terminalId)) {
+          detach(options.client, this.terminalId);
+        }
+        return;
+      }
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
       term.write(attached.snapshot);
+      if (this.borrowed) {
+        this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
+        this.onShell?.(attached.terminal.shell);
+      }
 
       const queued = this.pending.splice(0);
       this.pending = [];
@@ -215,6 +274,8 @@ export class TerminalController {
       }
 
       this.emit({ phase: "attached", message: attached.terminal.shell });
+      // A command that already ended shows how, as a live exit would.
+      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
       term.focus();
     } catch (error) {
       this.pending = [];
@@ -295,7 +356,13 @@ export class TerminalController {
     const terminalId = this.terminalId;
     this.term?.dispose();
     this.term = null;
-    if (client && terminalId) {
+    // A borrowed terminal outlives its view (a remount re-attaches; its tab
+    // closes it explicitly), but this connection stops viewing it once no
+    // view on it is left, so the daemon can close it when nobody looks and
+    // its old viewport no longer sizes it.
+    if (client && terminalId && this.borrowed) {
+      if (releaseView(client, terminalId) === 0) detach(client, terminalId);
+    } else if (client && terminalId) {
       void client
         .request({ type: "terminal_close", terminal_id: terminalId })
         .catch(() => undefined);
@@ -385,18 +452,22 @@ export class TerminalController {
     this.disposers.push(
       this.client.onTerminalEvent((notice) => {
         if (notice.terminal_id !== this.terminalId) return;
-        const exit = notice.exit;
-        const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
-        this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
-        this.emit({
-          phase: "exited",
-          message: exit.signal
-            ? i18n.t("thread:terminal.exitedSignal", { signal: exit.signal })
-            : i18n.t("thread:terminal.exitedStatus", { status: exit.status }),
-          exit,
-        });
+        this.noteExit(notice.exit);
       }),
     );
+  }
+
+  private noteExit(exit: TerminalExit): void {
+    if (this.status.phase === "exited") return;
+    const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
+    this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
+    this.emit({
+      phase: "exited",
+      message: exit.signal
+        ? i18n.t("thread:terminal.exitedSignal", { signal: exit.signal })
+        : i18n.t("thread:terminal.exitedStatus", { status: exit.status }),
+      exit,
+    });
   }
 
   private bindTheme(): void {
