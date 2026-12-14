@@ -669,5 +669,22 @@
       "attention": "Needs you",
       "working": "Working"
     }
+  },
+  "bulk": {
+    "notConnected": "That computer is not connected.",
+    "failed_settle_one": "The thread did not settle",
+    "failed_settle_other": "{{done, number}} of {{count, number}} threads settled",
+    "failed_unsettle_one": "The thread did not un-settle",
+    "failed_unsettle_other": "{{done, number}} of {{count, number}} threads un-settled",
+    "failed_snooze_one": "The thread did not snooze",
+    "failed_snooze_other": "{{done, number}} of {{count, number}} threads snoozed",
+    "failed_wake_one": "The thread did not wake",
+    "failed_wake_other": "{{done, number}} of {{count, number}} threads woke",
+    "failed_pin_one": "The thread was not pinned",
+    "failed_pin_other": "{{done, number}} of {{count, number}} threads pinned",
+    "failed_unpin_one": "The thread was not unpinned",
+    "failed_unpin_other": "{{done, number}} of {{count, number}} threads unpinned",
+    "failedOn_one": "{{count, number}} thread on {{computer}} did not change.",
+    "failedOn_other": "{{count, number}} threads on {{computer}} did not change."
   }
 }
