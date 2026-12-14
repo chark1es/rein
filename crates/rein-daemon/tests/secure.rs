@@ -549,6 +549,7 @@ async fn create_thread_over_secure() -> ThreadSummary {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread over secure transport");
@@ -788,6 +789,7 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread")
@@ -1003,6 +1005,7 @@ async fn legacy_rows_replay_whole_and_in_order_over_the_paired_transport() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread")
@@ -1530,6 +1533,7 @@ fn create_thread_in(host: rein_protocol::HostId, workspace: &str) -> ClientReque
         start_from_origin: false,
         chat: false,
         start_id: None,
+        group: None,
     }
 }
 
@@ -1875,6 +1879,103 @@ async fn terminal_ownership_uses_the_verified_device_not_the_hello_claim() {
         "audit trusted the Hello claim: {audit}"
     );
     client.close().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_app_requests_name_a_journaled_app_and_need_approve_to_reach_its_server() {
+    // ADR-149: an app request names only a thread and a tool call; the daemon
+    // finds the app in the journal. A viewer may show a rendered app but not
+    // call its tools or read its resources.
+    let viewer_identity = device_identity();
+    let admin_identity = device_identity();
+    let viewer_key = viewer_identity.public().noise_public;
+    let admin_key = admin_identity.public().noise_public;
+    let service = Arc::new(secure(
+        SecureOptions::new(device_identity())
+            .with_policy(PairingPolicy::new([viewer_key, admin_key])),
+    ));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    devices
+        .insert_scoped("viewer", viewer_key, vec![PairScope::View])
+        .expect("persist");
+    devices
+        .insert_scoped("admin", admin_key, PairScope::ALL.to_vec())
+        .expect("persist");
+    let daemon = boot_with(Arc::clone(&service), devices).await;
+    let app_requests = |thread: &rein_protocol::ThreadId| {
+        let mcp = |request| ClientRequest::Mcp { request };
+        vec![
+            mcp(rein_protocol::McpRequest::ReadAppDocument {
+                thread_id: thread.clone(),
+                tool_call_id: "call_1".into(),
+                offset: 0,
+                digest: None,
+            }),
+            mcp(rein_protocol::McpRequest::GetAppTool {
+                thread_id: thread.clone(),
+                tool_call_id: "call_1".into(),
+                tool: "refresh".into(),
+            }),
+            mcp(rein_protocol::McpRequest::CallAppTool {
+                thread_id: thread.clone(),
+                tool_call_id: "call_1".into(),
+                tool: "refresh".into(),
+                arguments: serde_json::json!({}),
+            }),
+            mcp(rein_protocol::McpRequest::ReadAppResource {
+                thread_id: thread.clone(),
+                tool_call_id: "call_1".into(),
+                uri: "ui://chart/data.json".into(),
+            }),
+        ]
+    };
+
+    let mut admin = SecureClient::connect_in(&daemon, admin_identity, None, 12).await;
+    admin.hello().await;
+    let host = host_of(&mut admin).await;
+    let created = match admin
+        .request(create_thread_request(host))
+        .await
+        .expect("create a thread")
+    {
+        ResponseBody::ThreadCreated { thread_id, .. } => thread_id,
+        other => panic!("unexpected create response: {other:?}"),
+    };
+    // A thread this computer does not have, and a thread whose call showed
+    // no app, are refused before anything reaches an MCP server.
+    for request in app_requests(&rein_protocol::ThreadId::new("th_unknown")) {
+        let refused = admin.request(request).await.expect_err("unknown thread");
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::NotFound);
+        assert!(
+            refused.message.contains("not on this computer"),
+            "{refused:?}"
+        );
+    }
+    for request in app_requests(&created) {
+        let refused = admin.request(request).await.expect_err("no app");
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::NotFound);
+        assert!(refused.message.contains("showed no MCP App"), "{refused:?}");
+    }
+    admin.close().await;
+
+    let mut viewer = SecureClient::connect(&daemon, viewer_identity, None).await;
+    viewer.hello().await;
+    let [document, info, call, resource] =
+        <[ClientRequest; 4]>::try_from(app_requests(&created)).unwrap_or_else(|_| unreachable!());
+    // Showing an app is viewing the thread: the scope lets it through.
+    for request in [document, info] {
+        let refused = viewer.request(request).await.expect_err("no app");
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::NotFound);
+    }
+    for request in [call, resource] {
+        let denied = viewer
+            .request(request)
+            .await
+            .expect_err("a viewer may not reach the app's server");
+        assert_eq!(denied.code, rein_protocol::ProtoErrorCode::Forbidden);
+    }
+    viewer.close().await;
     daemon.stop().await;
 }
 

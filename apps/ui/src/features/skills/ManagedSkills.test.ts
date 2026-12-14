@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-
 import type { SkillForeignEntry } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { choicesFor, defaultChoice, managedChoices } from "./ManagedSkills";
+
+await ensureNamespaces(["dialogs", "library"]);
 
 function entry(
   id: string,

@@ -34,6 +34,7 @@ mod binary;
 mod blob;
 mod client;
 mod common;
+pub mod computer_name;
 pub mod connect;
 pub mod forge;
 mod fs;
@@ -41,16 +42,19 @@ mod git_actions;
 mod guest;
 mod harness;
 mod harness_setup;
+mod host_load;
 mod host_update;
 mod ids;
 pub mod import;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
+pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
 mod notifications;
+pub mod project_config;
 pub mod projects;
 mod proxy;
 mod relay_status;
@@ -86,10 +90,14 @@ pub use common::{
     DroppedSettingKind, ForkRef, HarnessKind, HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES,
     MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES,
     QueuedMessage, RestartInterruption, RuntimeMode, SettledOverride, SnoozePresetDay,
-    SnoozePresetSetting, ThreadFilter, ThreadLifecycleSettings, ThreadLifecycleView,
-    ThreadOrderKey, ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection,
-    ThreadSummary, ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus,
-    Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+    SnoozePresetSetting, SuggestedPrompt, THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter,
+    ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey,
+    ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
+    ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage,
+    WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+};
+pub use computer_name::{
+    COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
 };
 pub use connect::*;
 pub use forge::*;
@@ -119,6 +127,7 @@ pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
     HarnessSignInMethod, HarnessSignInPrompt,
 };
+pub use host_load::{HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel, LoadMeasure};
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
     SelfUpdateMethod,
@@ -133,13 +142,17 @@ pub use import::{
     path_keyed_source_size, path_source_key, source_key,
 };
 pub use issues::*;
+pub use local_servers::{
+    LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
+    PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
+};
 pub use mcp::{
-    AgentToolSettings, McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle,
-    McpImportCandidate, McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest,
-    McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval,
-    McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput,
-    McpTransportView, OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn,
-    OutsideAgentView,
+    AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
+    McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
+    McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest, McpSecretInput,
+    McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy,
+    McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
@@ -157,6 +170,13 @@ pub use memory::{
     MemoryTier, MemoryVerification,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
+pub use project_config::{
+    MAX_PROJECT_ACTIONS, PROJECT_CONFIG_FILE, ProjectAction, ProjectActionEvent, ProjectActionIcon,
+    ProjectActionRun, ProjectActionSkip, ProjectActionTrigger, ProjectConfig,
+    ProjectConfigDefaults, ProjectConfigOverrides, ProjectConfigTrust, ProjectConfigView,
+    ProjectConfigWarning, ProjectConfigWarningKind, ProjectSettingSource, ResolvedProjectSettings,
+    WorktreeSubmodules,
+};
 pub use projects::{
     CloneStage, CloneState, DirectoryEntry, DirectoryListing, Project, ProjectClone,
     ProjectCloneEvent, ProjectSettings, ProjectSource,

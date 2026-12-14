@@ -220,7 +220,13 @@ export function createMockComputerClient(computer: MockComputer & { online: bool
     transportLabel: "mock",
     transportFactory: (context) =>
       computer.online
-        ? lazyMockTransport("default", context.attempt, computer)
+        ? lazyMockTransport(
+            // The page's scenario, so a scenario that spans computers
+            // (`groups`) seeds every one of them.
+            new URLSearchParams(window.location.search).get("scenario") ?? "default",
+            context.attempt,
+            computer,
+          )
         : unreachableTransport(),
     requestTimeoutMs: 10_000,
     reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 2 },

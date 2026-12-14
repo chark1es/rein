@@ -96,7 +96,7 @@ export function parsePairingUrl(raw: string): PairingTarget | null {
   const daemon = url.searchParams.get("daemon");
   const token = url.searchParams.get("token");
   if (!daemon || !token) {
-    throw new LinkError(() => i18n.t("pairing:errors.missingDaemonOrToken"));
+    throw new LinkError(() => i18n.t("shell:pairingErrors.missingDaemonOrToken"));
   }
   return { kind: "daemon", daemon, token };
 }

@@ -528,7 +528,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
-            tx,
+            tx: tx.clone(),
             origin: SessionOrigin::relay(Some("dev_remote_owner".into()), None),
             watches: HashMap::new(),
             chunks: HashMap::new(),
@@ -537,6 +537,7 @@ mod tests {
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
+            local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
         };
 
         // Drop the handler while the claim is in flight, the way a closed
@@ -688,7 +689,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
-            tx,
+            tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             chunks: HashMap::new(),
@@ -697,6 +698,7 @@ mod tests {
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
+            local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
         };
 
         let error = handle(

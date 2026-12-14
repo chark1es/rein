@@ -256,6 +256,7 @@ impl AgyStreamParser {
                     started_at,
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             });
         }
@@ -514,6 +515,10 @@ impl StreamJsonSession {
 
 #[async_trait]
 impl HarnessSession for StreamJsonSession {
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
     fn kind(&self) -> HarnessKind {
         self.kind
     }

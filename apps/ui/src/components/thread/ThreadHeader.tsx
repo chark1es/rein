@@ -16,8 +16,8 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { useTitlebarTint } from "@/components/common/MachineMark";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
+import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
 import { SidebarReveal } from "@/components/shell/Sidebar";
-import { RenameThreadDialog } from "@/components/thread/RenameThreadDialog";
 import { useThreadProject } from "@/components/thread/ThreadContextBar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
 import { ToolCallModeMenu } from "@/components/thread/ToolCallModeMenu";
@@ -34,6 +34,10 @@ import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
 import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadPullRequestBadge } from "@/features/forge/ThreadPullRequestBadge";
 import { GitActions } from "@/features/git-actions/GitActions";
+import {
+  ProjectActionsMenu,
+  ProjectActionsSection,
+} from "@/features/projectConfig/ProjectActionsMenu";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -202,6 +206,7 @@ export function ThreadHeader({
         </MenuTrigger>
       </Tip>
       <MenuContent align="end" className="min-w-56">
+        {isPhone ? <ProjectActionsSection summary={summary} /> : null}
         <ThreadMenuItems thread={summary} shortcuts label={t("header.thread")} />
         <MenuSeparator />
         <MenuGroup>
@@ -384,6 +389,7 @@ export function ThreadHeader({
           </Tip>
         ) : null}
 
+        <ProjectActionsMenu summary={summary} />
         {threadMenu}
         <span className="q-vsep" />
         <ViewCluster terminalOpen={terminalOpen} onToggleTerminal={onToggleTerminal} />

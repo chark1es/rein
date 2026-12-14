@@ -29,9 +29,11 @@ vi.mock("@/lib/store/appStore", () => ({
   setLibrarySelected: vi.fn(),
 }));
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { McpPage } from "./McpPage";
 import { applyMcpEvent, loadMcpServers, resetMcpStore, setMcpRequesterForTests } from "./store";
+
+await ensureNamespaces(["dialogs", "library", "settings"]);
 
 const waiting: McpServerView = {
   id: "srv_9",
@@ -46,6 +48,7 @@ const waiting: McpServerView = {
   shared_to: [],
   imported_from: null,
   updated_at: "2026-12-11T10:00:00.000Z",
+  apps_enabled: true,
   sync: { from_machine: "desk", waiting: true, held_back: false },
 };
 
@@ -524,5 +527,43 @@ describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () 
     const text = screen.getByRole("main").textContent ?? "";
     expect(text).toContain("doesn't sync MCP servers yet; it needs the update");
     expect(text).not.toContain("Can't reach rein-connect");
+  });
+});
+
+describe("the MCP Apps switch on the MCP page (ADR-149)", () => {
+  it("a switch another client of this computer flips shows here, and the next click flips it back (ADR-149)", async () => {
+    const ready: McpServerView = {
+      ...waiting,
+      status: "ready",
+      sync: { from_machine: "desk", waiting: false, held_back: false },
+    };
+    const sent: McpRequest[] = [];
+    setMcpRequesterForTests((request) => {
+      sent.push(request);
+      if (request.type === "set_apps_enabled") {
+        return Promise.resolve({
+          type: "mcp_server",
+          server: { ...ready, apps_enabled: request.enabled },
+        } as ResponseBody);
+      }
+      return Promise.resolve({ type: "mcp_servers", servers: [ready] } as ResponseBody);
+    });
+    await loadMcpServers();
+    render(<McpPage />);
+    const toggle = () => screen.getByRole("switch", { name: "Show linear’s apps in threads" });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+
+    // A phone on the same daemon turns them off.
+    act(() => applyMcpEvent({ type: "mcp_apps_changed", server: "linear", enabled: false }));
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+
+    // This window's next click turns them back on, not off again.
+    await act(async () => {
+      fireEvent.click(toggle());
+    });
+    expect(sent.filter((request) => request.type === "set_apps_enabled")).toEqual([
+      { type: "set_apps_enabled", name: "linear", enabled: true },
+    ]);
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
   });
 });

@@ -91,6 +91,8 @@ own per-user service and updates:
 cargo build --release -p rein-daemon
 install -m 0755 target/release/reind ~/.local/bin/reind   # Linux/macOS
 
+reind name                 # this computer's name on every device
+reind name "Big box"       # rename it; --reset goes back to the host name
 reind service install      # log-in service; idempotent
 reind service status       # installed / active / enabled
 reind service restart

@@ -23,12 +23,15 @@ import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
+import type { LocalServersRequest } from "./LocalServersRequest";
 import type { MachineAppearance } from "./MachineAppearance";
 import type { McpRequest } from "./McpRequest";
 import type { McpServerInput } from "./McpServerInput";
 import type { MemoryRequest } from "./MemoryRequest";
 import type { ModelPriceOverride } from "./ModelPriceOverride";
 import type { PairScope } from "./PairScope";
+import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
+import type { ProjectConfigOverrides } from "./ProjectConfigOverrides";
 import type { ProjectSource } from "./ProjectSource";
 import type { ProxyFailoverPolicy } from "./ProxyFailoverPolicy";
 import type { ProxyProfileDraft } from "./ProxyProfileDraft";
@@ -50,6 +53,7 @@ import type { TextGeneratorDraft } from "./TextGeneratorDraft";
 import type { TextGeneratorId } from "./TextGeneratorId";
 import type { TextGeneratorPatch } from "./TextGeneratorPatch";
 import type { ThreadFilter } from "./ThreadFilter";
+import type { ThreadGroup } from "./ThreadGroup";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadLifecycleSettings } from "./ThreadLifecycleSettings";
 import type { ThreadOrderKey } from "./ThreadOrderKey";
@@ -195,7 +199,13 @@ chat?: boolean,
  * The created thread's summary carries it back as
  * [`crate::ThreadSummary::start_id`].
  */
-start_id?: string, } | { "type": "fork_thread", 
+start_id?: string, 
+/**
+ * The thread group the new thread starts in (ADR-145, **New thread
+ * in group**). Ignored while this computer's Thread groups switch is
+ * off; an older daemon ignores it too.
+ */
+group?: ThreadGroup, } | { "type": "fork_thread", 
 /**
  * Thread to copy.
  */
@@ -303,7 +313,19 @@ enabled: boolean, } | { "type": "interrupt",
 /**
  * Thread whose turn should stop.
  */
-thread_id: ThreadId, } | { "type": "respond_approval", 
+thread_id: ThreadId, } | { "type": "force_stop_agent", 
+/**
+ * Thread whose agent should stop.
+ */
+thread_id: ThreadId, 
+/**
+ * The agent the person chose: its [`crate::LoadAgent::agent_id`].
+ * When another agent has replaced it on the thread since, nothing is
+ * stopped and the request is refused as a conflict ("that agent
+ * already ended"). Absent from older clients, which stop whichever
+ * agent the thread runs now.
+ */
+agent_id?: string, } | { "type": "respond_approval", 
 /**
  * Thread raising the hand.
  */
@@ -490,6 +512,46 @@ thread_id: ThreadId,
 /**
  * Continue on its own, when the machine's setting allows it.
  */
+enabled: boolean, } | { "type": "set_thread_group", 
+/**
+ * Thread to change.
+ */
+thread_id: ThreadId, 
+/**
+ * The group to join, or `None` to leave its group.
+ */
+group: ThreadGroup | null, } | { "type": "rename_thread_group", 
+/**
+ * The group, with its new name and when it was set.
+ */
+group: ThreadGroup, } | { "type": "ungroup_threads", 
+/**
+ * The group to dissolve here.
+ */
+group_id: string, 
+/**
+ * Only threads that joined the group at or before this time leave
+ * it (a join time this computer set). A device that delivers an
+ * ungroup late, after the computer was offline, sends the newest
+ * join time it saw, so a thread that joined since stays. Absent:
+ * every thread here leaves.
+ */
+joined_before?: string, } | { "type": "pin_group_member", 
+/**
+ * Thread to pin or unpin.
+ */
+thread_id: ThreadId, 
+/**
+ * The group the thread must still be in.
+ */
+group_id: string, 
+/**
+ * `true` to pin, `false` to unpin.
+ */
+pinned: boolean, } | { "type": "set_thread_groups_enabled", 
+/**
+ * New value.
+ */
 enabled: boolean, } | { "type": "visit_thread", 
 /**
  * Thread that was opened.
@@ -670,6 +732,10 @@ terminal_id: TerminalId,
 up_to_chunk: number, } | { "type": "terminal_close", 
 /**
  * Terminal to close.
+ */
+terminal_id: TerminalId, } | { "type": "terminal_detach", 
+/**
+ * Terminal to stop viewing.
  */
 terminal_id: TerminalId, } | { "type": "fs_list", 
 /**
@@ -2212,7 +2278,11 @@ host: HostId,
 /**
  * Project to remove.
  */
-project_id: string, } | { "type": "browse_directories", 
+project_id: string, } | { "type": "set_computer_name", 
+/**
+ * The new name, under [`crate::normalize_computer_name`]'s rules.
+ */
+name: string | null, } | { "type": "browse_directories", 
 /**
  * Host to browse.
  */
@@ -2331,7 +2401,91 @@ submission_id?: string, } | { "type": "session_import_status",
 /**
  * Host to ask.
  */
-host: HostId, } | { "type": "set_machine_appearance", 
+host: HostId, } | { "type": "get_project_config", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, } | { "type": "set_project_config_trust", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, 
+/**
+ * The SHA-256 the person approved; `None` withdraws approval.
+ */
+hash: string | null, } | { "type": "set_project_config_overrides", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path.
+ */
+path: string, 
+/**
+ * The new overrides; `None` fields inherit.
+ */
+overrides: ProjectConfigOverrides, } | { "type": "get_project_config_defaults", 
+/**
+ * Host to ask.
+ */
+host: HostId, } | { "type": "set_project_config_defaults", 
+/**
+ * Host to change.
+ */
+host: HostId, 
+/**
+ * The new settings; `None` fields inherit from the file.
+ */
+defaults: ProjectConfigDefaults, } | { "type": "run_project_action", 
+/**
+ * Host that owns the folder.
+ */
+host: HostId, 
+/**
+ * Absolute folder path: the thread's workspace.
+ */
+path: string, 
+/**
+ * The thread the terminal belongs to.
+ */
+thread_id: ThreadId | null, 
+/**
+ * The action's name.
+ */
+action: string, 
+/**
+ * The file content the person saw.
+ */
+hash: string, 
+/**
+ * Initial terminal columns.
+ */
+cols: number, 
+/**
+ * Initial terminal rows.
+ */
+rows: number, } | { "type": "list_project_action_runs", 
+/**
+ * Host to ask.
+ */
+host: HostId, 
+/**
+ * Only this thread's runs.
+ */
+thread_id: ThreadId | null, } | { "type": "local_servers", 
+/**
+ * The operation.
+ */
+request: LocalServersRequest, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */

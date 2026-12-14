@@ -275,11 +275,8 @@ impl Harness for OpenCodeHarness {
         command.env(SERVER_PASSWORD, &password);
         command.env(ENV_OPENCODE_CONFIG, config_content_for(&spec));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+        // Its own process group, and the agent OOM score (ADR-140).
+        crate::agent_process::as_agent(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -429,6 +426,10 @@ impl OpenCodeSession {
 
 #[async_trait]
 impl HarnessSession for OpenCodeSession {
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
     fn kind(&self) -> HarnessKind {
         self.kind
     }

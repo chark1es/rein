@@ -1,0 +1,867 @@
+//! Dev servers a thread started, and the preview tunnel to them (ADR-158).
+//!
+//! The service scans only while a connection watches a thread's list: with no
+//! watcher it holds no timer and reads nothing. While watched it reads the
+//! process table and the listening sockets every [`SCAN_INTERVAL`] and
+//! publishes a new snapshot only when an answer changed, so a client is told
+//! about a change, never asked to poll.
+//!
+//! `REIN_PORT_DISCOVERY=0` turns discovery off; the list is then empty and a
+//! tunnel has nothing it may reach. The **Preview tunnel** setting
+//! (`<data_dir>/preview-tunnel.json`, on by default) decides whether another
+//! device may open a tunnel at all; a file that exists but cannot be read
+//! turns it off, because a tunnel is a TCP connection into this computer.
+
+pub(crate) mod linux;
+pub(crate) mod macos;
+pub(crate) mod scan;
+pub(crate) mod tunnel;
+pub(crate) mod windows;
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use rein_protocol::{
+    LocalServer, LocalServerDiscovery, LocalServerSource, PreviewTunnelSettings, ThreadId,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+
+use scan::{Found, Listening, ProcessRow, Root};
+
+/// The environment variable that turns discovery off when set to `0`.
+pub const PORT_DISCOVERY_ENV: &str = "REIN_PORT_DISCOVERY";
+
+/// The file holding the preview tunnel setting.
+pub const PREVIEW_TUNNEL_FILE: &str = "preview-tunnel.json";
+
+/// How often a watched computer is scanned.
+const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Longest one scan may take before its answer is dropped.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long a request that needs a fresh answer waits for it.
+const FRESH_WAIT: Duration = Duration::from_secs(10);
+
+/// How old a watched snapshot may be for a tunnel to trust it without a scan
+/// of its own: two intervals, so one slow scan does not force another.
+const TRUSTED_AGE: Duration = Duration::from_secs(4);
+
+/// Reads the process table and the listening sockets.
+pub(crate) trait Probe: Send + Sync + 'static {
+    /// Every process: pid, parent and name.
+    fn processes(&self) -> std::io::Result<Vec<ProcessRow>>;
+    /// The loopback and every-interface TCP listeners of `pids`.
+    fn listening(&self, pids: &HashSet<u32>) -> std::io::Result<Vec<Listening>>;
+}
+
+/// The probe for this operating system, if there is one.
+fn platform_probe() -> Option<Arc<dyn Probe>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(linux::Proc))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Arc::new(macos::LsofProbe))
+    }
+    #[cfg(windows)]
+    {
+        Some(Arc::new(windows::IpHelper))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+/// Whether discovery is on, from the daemon's environment.
+pub(crate) fn discovery_from_env(value: Option<&str>, supported: bool) -> LocalServerDiscovery {
+    if value.map(str::trim) == Some("0") {
+        LocalServerDiscovery::OffByEnvironment
+    } else if supported {
+        LocalServerDiscovery::On
+    } else {
+        LocalServerDiscovery::Unsupported
+    }
+}
+
+/// Collects the processes threads started, right now.
+pub(crate) type RootSource = Arc<dyn Fn() -> BoxFuture<'static, Vec<Root>> + Send + Sync>;
+
+/// The roots of a running daemon: every live harness session and every
+/// running terminal opened from a thread.
+pub(crate) fn daemon_roots(
+    manager: Arc<crate::threads::ThreadManager>,
+    terminals: Arc<crate::terminal::TerminalManager>,
+) -> RootSource {
+    Arc::new(move || {
+        let manager = Arc::clone(&manager);
+        let terminals = Arc::clone(&terminals);
+        Box::pin(async move {
+            let mut roots: Vec<Root> = manager
+                .session_processes()
+                .await
+                .into_iter()
+                .map(|(thread_id, pid)| Root {
+                    thread_id,
+                    pid,
+                    source: LocalServerSource::Agent,
+                })
+                .collect();
+            roots.extend(terminals.thread_processes().into_iter().map(
+                |(thread_id, terminal_id, pid)| Root {
+                    thread_id,
+                    pid,
+                    source: LocalServerSource::Terminal { terminal_id },
+                },
+            ));
+            roots
+        })
+    })
+}
+
+/// Every thread's servers at one moment, with the addresses each can be
+/// dialled on.
+pub(crate) type Snapshot = Arc<Found>;
+
+/// The last scan that finished: when it started and whether it read the
+/// computer. A failed scan keeps the snapshot before it, which is fine for
+/// a list on screen but never for a tunnel's ownership check.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScanMark {
+    started: Option<Instant>,
+    ok: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct TunnelFile {
+    enabled: bool,
+}
+
+fn tunnel_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PREVIEW_TUNNEL_FILE)
+}
+
+/// Reads the setting: on when the file is missing, off when it is unreadable.
+pub(crate) fn read_tunnel_enabled(data_dir: &Path) -> bool {
+    match std::fs::read(tunnel_path(data_dir)) {
+        Ok(bytes) => serde_json::from_slice::<TunnelFile>(&bytes).is_ok_and(|file| file.enabled),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn write_tunnel_enabled(data_dir: &Path, enabled: bool) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = tunnel_path(data_dir);
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_vec(&TunnelFile { enabled })?)?;
+    std::fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+/// Keeps the scanner running while held.
+pub(crate) struct WatchGuard {
+    service: Arc<LocalServerService>,
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        self.service.watchers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The daemon's dev-server discovery and preview tunnel setting.
+pub struct LocalServerService {
+    discovery: LocalServerDiscovery,
+    probe: Option<Arc<dyn Probe>>,
+    roots: RootSource,
+    daemon_pid: u32,
+    data_dir: PathBuf,
+    snapshot: watch::Sender<Snapshot>,
+    /// The last finished scan, so a request can wait for one that started
+    /// after it asked and know whether it worked.
+    scans: watch::Sender<ScanMark>,
+    watchers: AtomicUsize,
+    rescan: AtomicBool,
+    wake: Notify,
+    tunnel: watch::Sender<bool>,
+    /// Serialises setting writes, so the file and the watch never disagree.
+    tunnel_write: Mutex<()>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for LocalServerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalServerService")
+            .field("discovery", &self.discovery)
+            .field("watchers", &self.watchers.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalServerService {
+    /// A service for this operating system, reading the environment.
+    pub(crate) fn new(data_dir: PathBuf, roots: RootSource) -> Arc<Self> {
+        let probe = platform_probe();
+        let discovery = discovery_from_env(
+            std::env::var(PORT_DISCOVERY_ENV).ok().as_deref(),
+            probe.is_some(),
+        );
+        Self::with_probe(data_dir, roots, probe, discovery)
+    }
+
+    pub(crate) fn with_probe(
+        data_dir: PathBuf,
+        roots: RootSource,
+        probe: Option<Arc<dyn Probe>>,
+        discovery: LocalServerDiscovery,
+    ) -> Arc<Self> {
+        let enabled = read_tunnel_enabled(&data_dir);
+        Arc::new(Self {
+            discovery,
+            probe,
+            roots,
+            daemon_pid: std::process::id(),
+            data_dir,
+            snapshot: watch::channel(Arc::default()).0,
+            scans: watch::channel(ScanMark::default()).0,
+            watchers: AtomicUsize::new(0),
+            rescan: AtomicBool::new(false),
+            wake: Notify::new(),
+            tunnel: watch::channel(enabled).0,
+            tunnel_write: Mutex::new(()),
+            task: Mutex::new(None),
+        })
+    }
+
+    /// Starts the scanner. It sleeps until something watches.
+    pub fn start(self: &Arc<Self>) {
+        if self.discovery != LocalServerDiscovery::On {
+            return;
+        }
+        let mut task = self.task.lock().unwrap_or_else(|p| p.into_inner());
+        if task.is_some() {
+            return;
+        }
+        let service = Arc::clone(self);
+        *task = Some(tokio::spawn(async move {
+            loop {
+                service.wait_for_work().await;
+                service.scan_once().await;
+                // A watcher that arrives or a fresh request ends the wait
+                // early; otherwise the next scan follows the interval.
+                let _ = tokio::time::timeout(SCAN_INTERVAL, service.wake.notified()).await;
+            }
+        }));
+    }
+
+    /// Stops the scanner (daemon shutdown and tests).
+    pub fn stop(&self) {
+        if let Some(task) = self.task.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            task.abort();
+        }
+    }
+
+    async fn wait_for_work(&self) {
+        loop {
+            let wake = self.wake.notified();
+            if self.watchers.load(Ordering::SeqCst) > 0 || self.rescan.swap(false, Ordering::SeqCst)
+            {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    async fn scan_once(&self) {
+        let started = Instant::now();
+        let roots = (self.roots)().await;
+        let probe = self.probe.clone();
+        let daemon_pid = self.daemon_pid;
+        let result = if roots.is_empty() {
+            // Nothing a thread started is running: no process is read.
+            Some(Found::default())
+        } else if let Some(probe) = probe {
+            let work = tokio::task::spawn_blocking(move || scan(&*probe, &roots, daemon_pid));
+            match tokio::time::timeout(SCAN_TIMEOUT, work).await {
+                Ok(Ok(Ok(found))) => Some(found),
+                Ok(Ok(Err(error))) => {
+                    tracing::debug!(%error, "listening ports could not be read");
+                    None
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "the port scan stopped");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("the port scan took too long");
+                    None
+                }
+            }
+        } else {
+            Some(Found::default())
+        };
+        let ok = result.is_some();
+        if let Some(found) = result {
+            self.snapshot.send_if_modified(|current| {
+                if **current == found {
+                    false
+                } else {
+                    *current = Arc::new(found);
+                    true
+                }
+            });
+        }
+        self.scans.send_replace(ScanMark {
+            started: Some(started),
+            ok,
+        });
+    }
+
+    /// Whether ports are looked for.
+    pub fn discovery(&self) -> LocalServerDiscovery {
+        self.discovery
+    }
+
+    /// Follows the snapshot; the scanner runs while the guard is held.
+    pub(crate) fn watch(self: &Arc<Self>) -> (WatchGuard, watch::Receiver<Snapshot>) {
+        self.watchers.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_one();
+        (
+            WatchGuard {
+                service: Arc::clone(self),
+            },
+            self.snapshot.subscribe(),
+        )
+    }
+
+    /// The current answer for one thread.
+    pub fn servers(&self, thread_id: &ThreadId) -> Vec<LocalServer> {
+        self.snapshot
+            .borrow()
+            .servers
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Asks for a scan that starts after this call and waits for it. `false`
+    /// when it failed, took too long, or discovery is off.
+    async fn scan_now(&self) -> bool {
+        if self.discovery != LocalServerDiscovery::On {
+            return false;
+        }
+        let asked = Instant::now();
+        let mut scans = self.scans.subscribe();
+        let wait = async {
+            loop {
+                let mark = *scans.borrow_and_update();
+                if mark.started.is_some_and(|started| started >= asked) {
+                    return mark.ok;
+                }
+                // The scanner sleeps between scans while nobody watches; ask
+                // every time, so the scan after one already under way starts
+                // at once.
+                self.rescan.store(true, Ordering::SeqCst);
+                self.wake.notify_one();
+                if scans.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(FRESH_WAIT, wait)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Scans now and returns the answer, for a list that should not show a
+    /// stale one. A failed scan answers with the last list.
+    pub async fn fresh(&self, thread_id: &ThreadId) -> Vec<LocalServer> {
+        self.scan_now().await;
+        self.servers(thread_id)
+    }
+
+    /// The addresses a tunnel to `thread_id`'s `port` may dial, from a
+    /// current answer (ADR-158).
+    ///
+    /// A positive answer from the snapshot is trusted when its last scan
+    /// worked and started less than [`TRUSTED_AGE`] ago, whether or not
+    /// anything watches, so a burst of page connections waits for one scan,
+    /// not one each. Otherwise, or when the snapshot does not list this
+    /// exact thread and port, this scans again, and a scan that fails or
+    /// times out answers `None`: a port is never reached on the word of an
+    /// old list, because another thread or process may have taken it since.
+    pub(crate) async fn verified_endpoints(
+        &self,
+        thread_id: &ThreadId,
+        port: u16,
+    ) -> Option<Vec<SocketAddr>> {
+        if self.discovery != LocalServerDiscovery::On {
+            return Some(Vec::new());
+        }
+        let mark = *self.scans.borrow();
+        let current = mark.ok
+            && mark
+                .started
+                .is_some_and(|started| started.elapsed() <= TRUSTED_AGE);
+        if current {
+            let endpoints = self.snapshot.borrow().endpoints(thread_id, port);
+            if !endpoints.is_empty() {
+                return Some(endpoints);
+            }
+        }
+        if !self.scan_now().await {
+            return None;
+        }
+        Some(self.snapshot.borrow().endpoints(thread_id, port))
+    }
+
+    /// Test seam: the last scan started longer ago than [`TRUSTED_AGE`].
+    #[cfg(test)]
+    pub(crate) fn age_last_scan(&self) {
+        self.scans.send_modify(|mark| {
+            mark.started = Some(Instant::now() - TRUSTED_AGE - Duration::from_secs(1));
+        });
+    }
+
+    /// The preview tunnel setting.
+    pub fn tunnel_settings(&self) -> PreviewTunnelSettings {
+        PreviewTunnelSettings {
+            enabled: *self.tunnel.borrow(),
+        }
+    }
+
+    /// Whether another device may open a tunnel.
+    pub fn tunnel_enabled(&self) -> bool {
+        *self.tunnel.borrow()
+    }
+
+    /// Follows the preview tunnel setting.
+    pub(crate) fn tunnel_watch(&self) -> watch::Receiver<bool> {
+        self.tunnel.subscribe()
+    }
+
+    /// Changes the preview tunnel setting; off closes every open tunnel.
+    pub fn set_tunnel_enabled(&self, enabled: bool) -> anyhow::Result<PreviewTunnelSettings> {
+        let _write = self.tunnel_write.lock().unwrap_or_else(|p| p.into_inner());
+        write_tunnel_enabled(&self.data_dir, enabled)?;
+        self.tunnel.send_replace(enabled);
+        Ok(self.tunnel_settings())
+    }
+}
+
+/// Threads one connection may follow at once: the panel's, and the threads
+/// whose forwarded pages are still in use on that device.
+pub(crate) const MAX_WATCHED_THREADS: usize = 32;
+
+/// What one client connection holds: its open tunnels and the threads it
+/// follows. Closing or dropping it ends the tunnels and every follower.
+pub(crate) struct ConnectionServers {
+    pub(crate) tunnels: tunnel::ConnectionTunnels,
+    /// Each followed thread's stop handle. A follower ends once its sender
+    /// drops: a newer watch of the same thread, an unwatch, or the end of
+    /// the connection.
+    watches: Mutex<std::collections::HashMap<ThreadId, tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl ConnectionServers {
+    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<crate::server::Outbound>) -> Self {
+        Self {
+            tunnels: tunnel::ConnectionTunnels::new(tx),
+            watches: Mutex::default(),
+        }
+    }
+
+    fn watches(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<ThreadId, tokio::sync::oneshot::Sender<()>>,
+    > {
+        self.watches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts following `thread_id`, ending an earlier watch of the same
+    /// thread; returns what its follower ends on.
+    pub(crate) fn begin_watch(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, rein_protocol::ProtoError> {
+        let mut watches = self.watches();
+        // A follower whose connection queue closed is gone already.
+        watches.retain(|_, stop| !stop.is_closed());
+        if !watches.contains_key(thread_id) && watches.len() >= MAX_WATCHED_THREADS {
+            return Err(rein_protocol::ProtoError::new(
+                rein_protocol::ProtoErrorCode::RateLimited,
+                "this connection follows too many threads' servers",
+                "Close a preview, then try again",
+            ));
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        watches.insert(thread_id.clone(), stop);
+        Ok(stopped)
+    }
+
+    /// Stops following `thread_id`.
+    pub(crate) fn end_watch(&self, thread_id: &ThreadId) {
+        self.watches().remove(thread_id);
+    }
+
+    /// Stops following every thread.
+    pub(crate) fn end_watches(&self) {
+        self.watches().clear();
+    }
+
+    /// The connection's socket closed: every follower ends and no pending
+    /// tunnel open may dial, even while the connection's writer still runs.
+    pub(crate) fn close(&self) {
+        self.end_watches();
+        self.tunnels.connection_closed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> usize {
+        let mut watches = self.watches();
+        watches.retain(|_, stop| !stop.is_closed());
+        watches.len()
+    }
+}
+
+fn scan(probe: &dyn Probe, roots: &[Root], daemon_pid: u32) -> std::io::Result<Found> {
+    let processes = probe.processes()?;
+    let owners = scan::owners(&processes, roots, daemon_pid);
+    if owners.is_empty() {
+        return Ok(Found::default());
+    }
+    let pids: HashSet<u32> = owners.keys().copied().collect();
+    let listening = probe.listening(&pids)?;
+    Ok(scan::servers_by_thread(&owners, &listening, &processes))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A probe with a fixed table that tests change between scans.
+    #[derive(Default)]
+    pub(crate) struct FixedProbe {
+        pub(crate) processes: Mutex<Vec<ProcessRow>>,
+        pub(crate) listening: Mutex<Vec<Listening>>,
+        pub(crate) reads: AtomicUsize,
+        /// Scans fail while set.
+        pub(crate) fail: AtomicBool,
+        /// Scans wait while set.
+        pub(crate) paused: AtomicBool,
+    }
+
+    impl Probe for FixedProbe {
+        fn processes(&self) -> std::io::Result<Vec<ProcessRow>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            while self.paused.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("the table could not be read"));
+            }
+            Ok(self.processes.lock().unwrap().clone())
+        }
+
+        fn listening(&self, pids: &HashSet<u32>) -> std::io::Result<Vec<Listening>> {
+            Ok(self
+                .listening
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|socket| pids.contains(&socket.pid))
+                .cloned()
+                .collect())
+        }
+    }
+
+    pub(crate) fn fixed_roots(roots: Vec<Root>) -> RootSource {
+        Arc::new(move || {
+            let roots = roots.clone();
+            Box::pin(async move { roots })
+        })
+    }
+
+    pub(crate) fn service_with(
+        data_dir: &Path,
+        probe: Arc<FixedProbe>,
+        roots: Vec<Root>,
+    ) -> Arc<LocalServerService> {
+        LocalServerService::with_probe(
+            data_dir.to_path_buf(),
+            fixed_roots(roots),
+            Some(probe as Arc<dyn Probe>),
+            LocalServerDiscovery::On,
+        )
+    }
+
+    pub(crate) fn vite_probe(port: u16) -> Arc<FixedProbe> {
+        let probe = Arc::new(FixedProbe::default());
+        *probe.processes.lock().unwrap() = vec![
+            ProcessRow {
+                pid: 100,
+                ppid: 1,
+                name: Some("claude".into()),
+            },
+            ProcessRow {
+                pid: 101,
+                ppid: 100,
+                name: Some("node".into()),
+            },
+        ];
+        *probe.listening.lock().unwrap() = vec![Listening {
+            pid: 101,
+            port,
+            bind: scan::Bind::Loopback4,
+        }];
+        probe
+    }
+
+    /// `vite_probe` plus a second thread, t2 (root 200), whose server 201
+    /// listens on nothing yet.
+    pub(crate) fn two_thread_probe(port: u16) -> Arc<FixedProbe> {
+        let probe = vite_probe(port);
+        probe.processes.lock().unwrap().extend([
+            ProcessRow {
+                pid: 200,
+                ppid: 1,
+                name: Some("codex".into()),
+            },
+            ProcessRow {
+                pid: 201,
+                ppid: 200,
+                name: Some("python3".into()),
+            },
+        ]);
+        probe
+    }
+
+    pub(crate) fn root(thread: &str, pid: u32) -> Root {
+        Root {
+            thread_id: ThreadId::new(thread),
+            pid,
+            source: LocalServerSource::Agent,
+        }
+    }
+
+    pub(crate) fn agent_root(thread: &str) -> Root {
+        Root {
+            thread_id: ThreadId::new(thread),
+            pid: 100,
+            source: LocalServerSource::Agent,
+        }
+    }
+
+    #[test]
+    fn discovery_is_off_only_for_zero_and_unsupported_without_a_probe() {
+        assert_eq!(discovery_from_env(None, true), LocalServerDiscovery::On);
+        assert_eq!(
+            discovery_from_env(Some("1"), true),
+            LocalServerDiscovery::On
+        );
+        assert_eq!(
+            discovery_from_env(Some("0"), true),
+            LocalServerDiscovery::OffByEnvironment
+        );
+        assert_eq!(
+            discovery_from_env(Some(" 0 "), false),
+            LocalServerDiscovery::OffByEnvironment
+        );
+        assert_eq!(
+            discovery_from_env(None, false),
+            LocalServerDiscovery::Unsupported
+        );
+    }
+
+    #[test]
+    fn the_tunnel_is_on_by_default_and_off_when_its_file_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_tunnel_enabled(dir.path()));
+        write_tunnel_enabled(dir.path(), false).unwrap();
+        assert!(!read_tunnel_enabled(dir.path()));
+        write_tunnel_enabled(dir.path(), true).unwrap();
+        assert!(read_tunnel_enabled(dir.path()));
+        std::fs::write(tunnel_path(dir.path()), b"{not json").unwrap();
+        assert!(!read_tunnel_enabled(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_read_while_nobody_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn a_watcher_hears_a_server_start_and_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let listening = probe.listening.lock().unwrap().clone();
+        probe.listening.lock().unwrap().clear();
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        let (guard, mut rx) = service.watch();
+        // Starts empty.
+        assert!(service.fresh(&ThreadId::new("t1")).await.is_empty());
+        *probe.listening.lock().unwrap() = listening;
+        tokio::time::timeout(Duration::from_secs(10), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let servers = service.servers(&ThreadId::new("t1"));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].port, 5173);
+        probe.listening.lock().unwrap().clear();
+        tokio::time::timeout(Duration::from_secs(10), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(service.servers(&ThreadId::new("t1")).is_empty());
+        drop(guard);
+        let reads = probe.reads.load(Ordering::SeqCst);
+        tokio::time::sleep(SCAN_INTERVAL + Duration::from_millis(500)).await;
+        // At most the scan that was already under way when the guard went.
+        assert!(probe.reads.load(Ordering::SeqCst) <= reads + 1);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn fresh_scans_even_without_a_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(5173), vec![agent_root("t1")]);
+        service.start();
+        let servers = service.fresh(&ThreadId::new("t1")).await;
+        assert_eq!(servers[0].port, 5173);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_trusts_a_recent_positive_scan_even_unwatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        let t1 = ThreadId::new("t1");
+        let v4: SocketAddr = "127.0.0.1:5173".parse().unwrap();
+        // Nothing watches: a page opened in the system browser.
+        assert_eq!(service.fresh(&t1).await.len(), 1);
+        // A burst of connections right after a successful scan waits for
+        // none: the positive answer about this exact thread and port holds.
+        let reads = probe.reads.load(Ordering::SeqCst);
+        for _ in 0..4 {
+            assert_eq!(service.verified_endpoints(&t1, 5173).await, Some(vec![v4]));
+        }
+        assert_eq!(probe.reads.load(Ordering::SeqCst), reads);
+        // A port the snapshot does not list is never trusted: it scans.
+        assert_eq!(
+            service.verified_endpoints(&t1, 3000).await,
+            Some(Vec::new())
+        );
+        assert!(probe.reads.load(Ordering::SeqCst) > reads);
+        // Another thread's port is not this thread's answer either.
+        assert_eq!(
+            service.verified_endpoints(&ThreadId::new("t2"), 5173).await,
+            Some(Vec::new())
+        );
+        // An old scan is old news, so a scan decides, and a scan that fails
+        // refuses rather than trusting the old list.
+        service.age_last_scan();
+        probe.fail.store(true, Ordering::SeqCst);
+        assert_eq!(service.verified_endpoints(&t1, 5173).await, None);
+        // A recent scan that failed is not trusted either.
+        service.scans.send_replace(ScanMark {
+            started: Some(Instant::now()),
+            ok: false,
+        });
+        assert_eq!(service.verified_endpoints(&t1, 5173).await, None);
+        probe.fail.store(false, Ordering::SeqCst);
+        probe.listening.lock().unwrap().clear();
+        service.scans.send_replace(ScanMark {
+            started: Some(Instant::now()),
+            ok: true,
+        });
+        service.age_last_scan();
+        assert_eq!(
+            service.verified_endpoints(&t1, 5173).await,
+            Some(Vec::new())
+        );
+        service.stop();
+    }
+
+    #[test]
+    fn a_connection_follows_several_threads_and_drops_each_on_its_own() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let servers = ConnectionServers::new(tx);
+        let t1 = ThreadId::new("t1");
+        let t2 = ThreadId::new("t2");
+        let mut first = servers.begin_watch(&t1).unwrap();
+        let mut other = servers.begin_watch(&t2).unwrap();
+        assert_eq!(servers.watched(), 2);
+        // Watching t1 again ends only t1's first follower.
+        let mut again = servers.begin_watch(&t1).unwrap();
+        assert_eq!(
+            first.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        // Unwatching t2 leaves t1 followed.
+        servers.end_watch(&t2);
+        assert_eq!(
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            again.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        // The count is bounded; a follower that ended frees its place.
+        let held: Vec<_> = (0..MAX_WATCHED_THREADS - 1)
+            .map(|index| {
+                servers
+                    .begin_watch(&ThreadId::new(format!("x{index}")))
+                    .unwrap()
+            })
+            .collect();
+        let error = servers
+            .begin_watch(&ThreadId::new("one-too-many"))
+            .unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::RateLimited);
+        drop(again);
+        assert!(servers.begin_watch(&ThreadId::new("one-too-many")).is_ok());
+        // Closing ends every follower.
+        servers.close();
+        assert_eq!(servers.watched(), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn turning_the_tunnel_off_is_heard_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(5173), Vec::new());
+        let mut rx = service.tunnel_watch();
+        assert!(service.tunnel_enabled());
+        service.set_tunnel_enabled(false).unwrap();
+        rx.changed().await.unwrap();
+        assert!(!*rx.borrow());
+        assert!(!read_tunnel_enabled(dir.path()));
+    }
+}

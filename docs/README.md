@@ -26,12 +26,16 @@ in the [root README](../README.md).
 
 - [computers.md](computers.md): every computer on your account connected at once, one inbox,
   each computer's state, asleep laptops, and removing a computer on this device.
+- [load-warnings.md](load-warnings.md): the notice when a computer runs low on memory or disk
+  space or is overloaded, stopping the agents using the most, hiding it, and OOM protection.
 - [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,
   import projects), `reind up` for a headless computer, and new-device alerts and approval.
 - [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
   branch.
+- [project-config.md](project-config.md): `rein.json`: project actions, worktree defaults and an
+  icon checked into the repository, and approving its commands per computer.
 - [diffs.md](diffs.md): the IDE's four diff sources (Uncommitted, Turn, Branch, Commits) and line
   comments.
 - [git-actions.md](git-actions.md): the git button: commit, push and open a pull request in one
@@ -39,6 +43,8 @@ in the [root README](../README.md).
 - [fork.md](fork.md): start a new thread from a finished point in another one.
 - [thread-extras.md](thread-extras.md): regenerate a title, move a thread to another project, side
   chats, tool-call modes and what a thread row shows.
+- [thread-groups.md](thread-groups.md): keep threads with a shared goal together in the sidebar,
+  across projects and computers (Labs).
 - [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
@@ -49,6 +55,8 @@ in the [root README](../README.md).
 - [text-generation.md](text-generation.md): thread titles written by a model.
 - [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
+- [dev-servers.md](dev-servers.md): the Servers list in the Preview tab, opening a thread's dev
+  server on any device through the preview tunnel, and the setting that turns it off.
 - [thread-media.md](thread-media.md): images an agent shows in a thread, the image viewer, and
   file references that open in rein.
 - [notifications.md](notifications.md): desktop and browser notifications, and when they stay

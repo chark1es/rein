@@ -40,6 +40,8 @@ export type RowMachine = {
   name: string;
   /** Its rein-connect machine id, for its face: the same one Settings → Hosts shows. */
   seed: string;
+  /** Its daemon's own host name, which a renamed computer no longer shows (ADR-141). */
+  hostName?: string | null;
   /** Its colour (ADR-150), when it has one. */
   color?: MachineColor | null;
 };
@@ -68,6 +70,7 @@ export function useRowMachine(): (thread: ThreadSummary) => RowMachine | null {
         key,
         name: machineName(key, machines[key]?.name),
         seed,
+        hostName: machines[key]?.hostName ?? null,
         color: machines[key]?.color ?? null,
       };
     },

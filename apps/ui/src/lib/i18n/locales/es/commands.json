@@ -134,7 +134,13 @@
       "regenerateTitle": "Regenerar título",
       "sideChat": "Hacer una pregunta aparte…",
       "moveToProject": "Mover a proyecto…",
-      "turnIntoProject": "Convertir el chat en proyecto"
+      "turnIntoProject": "Convertir el chat en proyecto",
+      "addToGroup": "Añadir a un grupo…",
+      "moveToGroup": "Mover a otro grupo…",
+      "removeFromGroup": "Quitar del grupo",
+      "renameGroup": "Cambiar nombre del grupo…",
+      "ungroup": "Desagrupar",
+      "newThreadInGroup": "Nuevo hilo en el grupo"
     },
     "footer": {
       "move": "Mover",
@@ -157,7 +163,9 @@
       "moveMenu": "Moverse por el menú @ o /",
       "insert": "Insertar el elemento resaltado",
       "closeMenu": "Cerrar el menú @ o /",
-      "closeDialog": "Cerrar un diálogo o volver"
+      "closeDialog": "Cerrar un diálogo o volver",
+      "acceptSuggestion": "Usar la indicación sugerida",
+      "dismissSuggestion": "Descartar la indicación sugerida"
     }
   }
 }

@@ -36,6 +36,10 @@ pub struct HostInventory {
     /// Fires when a switch changes the client host list, so every connected
     /// client re-reads it without waiting for a reconnect (ADR-057).
     changes: broadcast::Sender<()>,
+    /// The name a person gave this computer (ADR-141), shared by every clone.
+    /// `None` names it after its own host. [`crate::computer_name`] keeps it
+    /// on disk and in step with rein-connect; this is the copy clients read.
+    computer_name: Arc<RwLock<Option<String>>>,
 }
 
 impl HostInventory {
@@ -96,6 +100,7 @@ impl HostInventory {
             disabled: Arc::default(),
             installed: Arc::default(),
             changes: broadcast::channel(HOST_CHANGE_CAPACITY).0,
+            computer_name: Arc::default(),
         }
     }
 
@@ -114,14 +119,55 @@ impl HostInventory {
         self
     }
 
-    /// The name of the host this daemon process runs on.
-    pub fn local_name(&self) -> String {
-        self.local.name.clone()
-    }
-
     /// The id of the host this daemon process runs on.
     pub fn local_id(&self) -> HostId {
         self.local.host_id.clone()
+    }
+
+    /// The name of the host this daemon runs on: its host name, or its WSL
+    /// distribution's. A computer nobody named goes by it (ADR-141).
+    pub fn local_name(&self) -> &str {
+        &self.local.name
+    }
+
+    /// The name this computer goes by on every device (ADR-141): the one a
+    /// person gave it, or else [`Self::local_name`]. Host ids never follow
+    /// it: they come from the host name, so renaming the computer moves no
+    /// thread, share or switch.
+    pub fn computer_name(&self) -> String {
+        self.custom_computer_name()
+            .unwrap_or_else(|| self.local.name.clone())
+    }
+
+    /// The name a person gave this computer, if any.
+    pub fn custom_computer_name(&self) -> Option<String> {
+        self.computer_name
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Names this computer (`None`: after its host again) and tells every
+    /// connected client when that changes what it is called. Returns whether
+    /// the name changed.
+    pub fn set_computer_name(&self, name: Option<String>) -> bool {
+        let before = self.computer_name();
+        {
+            let mut current = self
+                .computer_name
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *current == name {
+                return false;
+            }
+            *current = name;
+        }
+        if self.computer_name() == before {
+            return false;
+        }
+        // No client connected is not an error: the next `hello` carries it.
+        let _ = self.changes.send(());
+        true
     }
 
     /// Whether `host` is the daemon's own host.
@@ -380,6 +426,12 @@ pub fn host_id_for(name: &str, distro: Option<&str>) -> HostId {
         Some(distro) => HostId::new(format!("host_wsl_{}", slug(distro))),
         None => HostId::new(format!("host_{}", slug(name))),
     }
+}
+
+/// The name of the host a daemon here runs on: the host name, or the WSL
+/// distribution's inside WSL. A computer nobody named goes by it (ADR-141).
+pub fn local_host_name() -> String {
+    display_host_name(wsl_distro_name().as_deref())
 }
 
 /// The daemon host name, without domain decoration.

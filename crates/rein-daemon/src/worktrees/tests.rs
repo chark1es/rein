@@ -1701,6 +1701,7 @@ fn failing_tool_call() -> FakeHarness {
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),
             stats: None,
+            mcp_app: None,
         },
     }])
 }

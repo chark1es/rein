@@ -1,52 +1,57 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { CommandPalette } from "@/components/dialogs/CommandPalette";
-import { NewThreadDialog } from "@/components/dialogs/NewThreadDialog";
-import { ShortcutsDialog } from "@/components/dialogs/ShortcutsDialog";
-import { CustomSnoozeDialog } from "@/components/inbox/CustomSnoozeDialog";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
-import { ThreadArrangementSheet } from "@/components/inbox/ThreadArrangementSheet";
-import { UnpinConfirmDialog } from "@/components/inbox/UnpinConfirmDialog";
-import { IssuesPage } from "@/components/pages/IssuesPage";
-import { LibraryPage } from "@/components/pages/LibraryPage";
-import { PairingPage } from "@/components/pages/PairingPage";
-import { PullRequestsPage } from "@/components/pages/PullRequestsPage";
-import { RightPanel } from "@/components/panel/RightPanel";
 import {
+  AddProjectDialog,
+  AppUpdateRestartDialog,
+  CommandPalette,
+  CustomSnoozeDialog,
+  GuestShareDialog,
+  HarnessSwitchCommand,
+  LinkPullRequestDialog,
+  McpApprovalCard,
+  NewThreadDialog,
+  preloadDialogs,
+  ShortcutsDialog,
+  ThreadArrangementSheet,
+  UnpinConfirmDialog,
+} from "@/components/shell/lazyDialogs";
+import {
+  AddComputerPage,
+  ApproveComputerPage,
   IdePane,
+  IssuesPage,
+  LibraryPage,
+  MemoryPage,
+  NewThreadView,
+  PairingPage,
+  PreviewPanel,
+  ProjectConfigReviewDialog,
+  PullRequestsPage,
+  preloadPanes,
+  RightPanel,
   SettingsPage,
   ThreadExtrasDialogs,
+  ThreadPane,
   UsagePage,
+  WelcomePage,
 } from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
-import { HarnessSwitchCommand } from "@/components/thread/HarnessSwitch";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
-import { ThreadPane } from "@/components/thread/ThreadPane";
 import { Toaster } from "@/components/ui/sonner";
 import { DemoBanner } from "@/features/demo/DemoBanner";
-import { LinkPullRequestDialog } from "@/features/forge/LinkPullRequestDialog";
-import { GuestShareDialog } from "@/features/guest/GuestShareDialog";
-import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
 import { ensureMcpEvents } from "@/features/mcp/store";
-import { MemoryPage } from "@/features/memory/MemoryPage";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
-import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
-import { AddComputerPage } from "@/features/remote/AddComputerPage";
-import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
-import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
-import { WelcomePage } from "@/features/welcome/WelcomePage";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -164,6 +169,26 @@ function ShellLayout() {
   useEffect(() => {
     ensureProjectSync();
   }, []);
+  // Warm the conversation, draft and common modal chunks once first paint is
+  // idle, so opening a thread, draft or palette feels instant without slowing boot.
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    const warm = () => {
+      void preloadPanes.thread().catch(() => undefined);
+      if (!isPhone) void preloadPanes.newThread().catch(() => undefined);
+      preloadDialogs.commandPalette();
+      preloadDialogs.newThread();
+      preloadDialogs.addProject();
+      preloadDialogs.phonePanel();
+    };
+    const idle = window.requestIdleCallback;
+    if (typeof idle === "function") {
+      const handle = idle(warm, { timeout: 2_000 });
+      return () => window.cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(warm, 800);
+    return () => window.clearTimeout(timer);
+  }, [isPhone]);
   const isThread = route.kind === "thread";
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =
@@ -231,6 +256,7 @@ function ShellLayout() {
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
         <ThreadExtrasDialogs />
+        <ProjectConfigReviewDialog />
       </div>
     );
   }
@@ -259,6 +285,7 @@ function ShellLayout() {
       key={`${thread.thread_id}:${preview.path}`}
       thread={thread}
       path={preview.path}
+      server={preview.server ?? null}
       variant="full"
     />
   ) : ide ? (
@@ -331,6 +358,7 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      <ProjectConfigReviewDialog />
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
       <WindowControls />
     </div>

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   ACP_ID_PATTERN,
@@ -11,6 +12,8 @@ import {
   isPlatformAbsolutePath,
   validateAcpAgentForm,
 } from "./acpForm";
+
+await ensureNamespaces(["settings"]);
 
 describe("ACP agent form", () => {
   it("accepts a complete configuration", () => {

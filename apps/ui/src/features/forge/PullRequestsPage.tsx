@@ -21,7 +21,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
-import { Markdown } from "@/components/thread/Markdown";
+import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -1585,7 +1585,7 @@ function PrDetail({
                     <b>{pr.summary.author}</b> · {formatAge(pr.created_at)}
                   </div>
                   {pr.body ? (
-                    <Markdown text={pr.body} forgeHtml />
+                    <ForgeMarkdown text={pr.body} />
                   ) : (
                     <p className="q-faint">{t("conversation.noDescription")}</p>
                   )}
@@ -1615,7 +1615,7 @@ function PrDetail({
                             <span className="q-faint"> · {t("conversation.sending")}</span>
                           ) : null}
                         </div>
-                        <Markdown text={comment.body} forgeHtml />
+                        <ForgeMarkdown text={comment.body} />
                       </div>
                     ))}
 
@@ -1657,7 +1657,7 @@ function PrDetail({
                                 <span className="q-faint"> · {t("conversation.sending")}</span>
                               ) : null}
                             </div>
-                            <Markdown text={comment.body} forgeHtml />
+                            <ForgeMarkdown text={comment.body} />
                           </div>
                         ))}
                         {replyOpen[thread.thread_id] ||

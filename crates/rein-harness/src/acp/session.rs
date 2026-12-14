@@ -571,6 +571,10 @@ pub(crate) fn map_acp_error(error: AcpError, harness: HarnessKind) -> HarnessErr
 
 #[async_trait]
 impl HarnessSession for AcpSession {
+    fn process_id(&self) -> Option<u32> {
+        self.client.pid()
+    }
+
     fn kind(&self) -> HarnessKind {
         self.policy.harness
     }
@@ -1765,6 +1769,7 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             started_at,
             completed_at,
             stats: call.stats(),
+            mcp_app: None,
         },
     }
 }
@@ -2010,6 +2015,7 @@ mod tests {
     pub(crate) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
+            prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
             model: "default".into(),

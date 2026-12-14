@@ -131,6 +131,51 @@ describe("savedLogFrom", () => {
     expect(saved?.log.guestRequests).toEqual([]);
   });
 
+  it("saves no MCP App: not its arguments, result or private metadata", () => {
+    const key = `sk-${"Zq8Wv2Lp".repeat(4)}`;
+    const saved = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          items: [
+            {
+              kind: "tool",
+              itemId: "t",
+              toolCall: {
+                tool_call_id: "call",
+                name: "mcp__rein__crm__show_account",
+                status: "completed",
+                summary: "",
+                input: null,
+                output: null,
+                started_at: "2026-12-01T00:00:00.000Z",
+                completed_at: "2026-12-01T00:00:01.000Z",
+                mcp_app: {
+                  server: "crm",
+                  server_id: "srv_crm",
+                  tool: "show_account",
+                  resource_uri: "ui://crm/account.html",
+                  arguments: { account: "acme-private-account", api_key: key },
+                  result: {
+                    content: [{ type: "text", text: "balance 1,234,567" }],
+                    structuredContent: { ssn: "078-05-1120" },
+                    _meta: { session: key },
+                  },
+                },
+              },
+            },
+          ],
+        } as StreamTurn,
+      ]),
+    );
+    const json = JSON.stringify(saved?.log);
+    for (const secret of [key, "acme-private-account", "1,234,567", "078-05-1120", "ui://crm"]) {
+      expect(json).not.toContain(secret);
+    }
+    const [tool] = saved?.log.turns[0]?.items ?? [];
+    expect(tool?.kind === "tool" && "mcp_app" in tool.toolCall).toBe(false);
+  });
+
   it("keeps a file tool's path, and no summary for any other tool", () => {
     const call = (name: string, summary: string) =>
       ({
@@ -238,6 +283,24 @@ describe("savedLogFrom", () => {
     expect(saved?.workspace_path).toBe("/home/me/[redacted]/repo");
     expect(saved?.project_path).toBe("/home/me/[redacted]");
     expect(saved?.branch).toBe("fix/[redacted]");
+  });
+
+  it("keeps a suggested next prompt in memory but never saves it", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    const live = {
+      ...summary("t1"),
+      suggested_prompt: { text: "Now run the tests", turn_id: "turn_1" },
+    } as ThreadSummary;
+    await cache.saveHost(
+      "machine:m_1",
+      snapshot("journal:jrn_a", { threads: [live], threadSeqs: { t1: 1 } }),
+    );
+    // The live summary the store holds keeps its suggestion.
+    expect(live.suggested_prompt?.text).toBe("Now run the tests");
+    const saved = await cache.loadTarget("machine:m_1");
+    expect(saved?.threads[0]?.thread_id).toBe("t1");
+    expect(saved?.threads[0]).not.toHaveProperty("suggested_prompt");
+    expect(JSON.stringify(saved)).not.toContain("Now run the tests");
   });
 
   it("keeps no task wait label, attachment id, file etag or host route", async () => {

@@ -3160,6 +3160,9 @@ fn guest_item(item: Item) -> Option<Item> {
 /// one-line summary and the added/removed counts stay.
 fn guest_tool_call(mut call: rein_protocol::ToolCall) -> rein_protocol::ToolCall {
     call.input = None;
+    // An MCP App carries the call's arguments and result, and a guest has no
+    // way to run it (ADR-149).
+    call.mcp_app = None;
     if edits_files(&call.name) || call.output.as_deref().is_some_and(looks_like_diff) {
         call.output = None;
     }
@@ -3417,6 +3420,7 @@ mod tests {
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),
             stats: None,
+            mcp_app: None,
         }
     }
 
@@ -3516,11 +3520,13 @@ mod tests {
             start_id: None,
             waits: Vec::new(),
             title_generating: false,
+            suggested_prompt: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(

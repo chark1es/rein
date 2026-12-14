@@ -18,7 +18,8 @@
     "stillStarting": "Todavía se está iniciando en {{host}}.",
     "stillStartingHint": "Obtener la rama puede tardar unos minutos. El hilo se abrirá aquí cuando esté listo; no hace falta iniciarlo de nuevo.",
     "stillStartingOfflineHint": "La conexión se cortó mientras se iniciaba. rein volverá a preguntar al servidor cuando se reconecte; no hace falta iniciarlo de nuevo.",
-    "goHome": "Volver al inicio"
+    "goHome": "Volver al inicio",
+    "chatTitle": "¿En qué trabajamos?"
   },
   "phoneIde": {
     "title": "El IDE es una vista de escritorio.",
@@ -52,7 +53,9 @@
     "autoSettle": "No se pudo cambiar la resolución automática del hilo en {{host}}.",
     "reorder": "No se pudo restaurar la posición del hilo en {{host}}.",
     "continue": "No se pudo continuar el hilo en {{host}}.",
-    "continueAfterRestart": "No se pudo cambiar Continuar tras reinicios en {{host}}."
+    "continueAfterRestart": "No se pudo cambiar Continuar tras reinicios en {{host}}.",
+    "snoozeSettingsFailed": "Las opciones de posponer no cambiaron",
+    "autoSettleSettingsFailed": "No se pudieron cambiar las reglas de resolución automática"
   },
   "approval": {
     "approveFailed": "No se pudo enviar la aprobación a {{host}}.",
@@ -69,7 +72,10 @@
     "handoff": "Una sesión nueva continuará desde la conversación conservada.",
     "leftAlone": "Los archivos ignorados se quedan como están: {{files}}.",
     "failed": "No se pudo rebobinar {{title}}.",
-    "failedUntitled": "No se pudo rebobinar el hilo."
+    "failedUntitled": "No se pudo rebobinar el hilo.",
+    "ignoredMore_one": "{{count, number}} más",
+    "ignoredMore_many": "{{count, number}} más",
+    "ignoredMore_other": "{{count, number}} más"
   },
   "fork": {
     "failed": "No se pudo bifurcar ese turno."
@@ -95,7 +101,9 @@
     "checkServer": "Revisa el estado del servidor y los argumentos.",
     "approvalsFailed": "No se pudieron leer las aprobaciones de herramientas compartidas.",
     "answerFailed": "No se pudo responder a esa aprobación.",
-    "callBlocked": "La llamada sigue bloqueada."
+    "callBlocked": "La llamada sigue bloqueada.",
+    "syncResolveFailed": "No se pudo resolver el conflicto",
+    "syncConfirmFailed": "No se pudo confirmar el ordenador"
   },
   "skills": {
     "addFailed": "No se pudo añadir esa skill.",
@@ -394,6 +402,14 @@
       "message": "Este daemon todavía no puede hacer eso con los hilos.",
       "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
     },
+    "projectConfigUnsupported": {
+      "message": "El rein de esta computadora aún no lee rein.json.",
+      "hint": "Actualiza rein en esa computadora para usar las acciones del proyecto."
+    },
+    "localServersUnsupported": {
+      "message": "Este ordenador todavía no puede mostrar servidores de desarrollo.",
+      "hint": "Actualiza rein en ese ordenador para abrir los servidores que inician sus hilos."
+    },
     "machineAppearanceUnsupported": {
       "message": "Este ordenador todavía no puede guardar un color.",
       "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."
@@ -524,5 +540,170 @@
       "unsupportedVersion1": "Actualiza rein en {{name}} y en este dispositivo para que ambos usen la misma versión."
     },
     "yourComputer": "tu ordenador"
+  },
+  "deviceAutoName": {
+    "browser": "Navegador",
+    "browserOn": "{{browser}} en {{system}}",
+    "androidPhone": "Teléfono Android",
+    "windowsPc": "PC con Windows",
+    "computer": "Computadora"
+  },
+  "deviceApproval": {
+    "region": "Dispositivos nuevos en tu cuenta",
+    "unnamed": "Un dispositivo nuevo",
+    "waitingTitle": "Esperando aprobación",
+    "waitingBody": "Tu cuenta {{account}} pide aprobar los dispositivos nuevos. Abre rein en un dispositivo que ya tenga la sesión iniciada y aprueba este. Comprueba que muestre este código:",
+    "expires": "Caduca en {{time}}",
+    "cancel": "Cancelar y cerrar sesión",
+    "waitingRow": "{{name}} quiere unirse a tu cuenta, código {{code}} (quedan {{time}}).",
+    "signedInRow": "{{name}} inició sesión en tu cuenta.",
+    "approve": "Aprobar",
+    "remove": "Quitar",
+    "itsMe": "Soy yo"
+  },
+  "localMachine": {
+    "disconnect": "Desconectar",
+    "disconnectFrom": "Desconectar de {{name}}",
+    "useLocal": "Usar local",
+    "useThis": "Usar esta máquina",
+    "useLocalLabel": "Usar local: desconectar de {{name}}",
+    "useThisLabel": "Usar esta máquina: desconectar de {{name}}",
+    "mobileTitle": "Desconectar de {{name}}. Esta app sigue sin conexión hasta que elijas otra máquina.",
+    "desktopTitle": "Desconectar de {{name}} y usar el daemon de esta máquina"
+  },
+  "remoteErrors": {
+    "connect": {
+      "callbackState": "A la respuesta del inicio de sesión le falta su parámetro state.",
+      "denied": "Se denegó el inicio de sesión.",
+      "deviceRemoved": "Este dispositivo se quitó de tu cuenta. Vuelve a iniciar sesión para usarlo.",
+      "expired": "Ese código ha caducado.",
+      "noSignInWindow": "Esta aplicación no puede abrir una ventana de inicio de sesión.",
+      "revokedDuringSignIn": "Este dispositivo se quitó de tu cuenta mientras iniciabas sesión. Ya tiene una clave nueva, así que vuelve a iniciar sesión.",
+      "status": "rein-connect respondió {{status}}.",
+      "sessionEnded": "Tu sesión de rein-connect terminó. Vuelve a iniciar sesión para llegar a tus computadoras.",
+      "signInNotSaved": "rein no pudo guardar tu inicio de sesión en este dispositivo. Es posible que se cierre tu sesión al reiniciar rein."
+    },
+    "removeDeviceRefused": "Esta versión de rein-connect es demasiado antigua para gestionar dispositivos desde aquí. Usa la app de rein en tu computadora o actualiza rein-connect.",
+    "deleteSignedOut": "Este dispositivo no tiene la sesión iniciada. Vuelve a iniciar sesión para eliminar tu cuenta.",
+    "cantReach": "No se puede acceder a {{target}}.",
+    "renameSignedOut": "Inicia sesión en rein-connect para cambiar el nombre de un equipo que no está conectado.",
+    "librarySyncNotConfirmed": "rein-connect no confirmó el cambio, así que no se cambió nada."
+  },
+  "remoteToasts": {
+    "pairingFailed": "No se pudo crear la vinculación.",
+    "renameFailed": "No se pudo cambiar el nombre del dispositivo.",
+    "revoked": "Dispositivo revocado. Su próxima solicitud fallará.",
+    "revokeFailed": "No se pudo revocar el dispositivo.",
+    "approved": "Dispositivo aprobado.",
+    "approveFailed": "No se pudo aprobar el dispositivo.",
+    "settingFailed": "No se pudo cambiar el ajuste.",
+    "accountDeleted": "Tu cuenta de rein se eliminó.",
+    "paired": "Vinculado con {{name}}.",
+    "hostEnableFailed": "No se pudo activar {{name}}.",
+    "hostDisableFailed": "No se pudo desactivar {{name}}."
+  },
+  "pairingErrors": {
+    "notPairingLink": "Ese código QR no es un enlace de vinculación de rein.",
+    "expired": "Ese código de vinculación ha caducado. Genera uno nuevo en el host.",
+    "signInToScan": "Inicia sesión en rein-connect primero y vuelve a escanear el código de vinculación.",
+    "signInToScanWeb": "Inicia sesión en rein-connect primero y vuelve a abrir el enlace de vinculación.",
+    "signInToType": "Inicia sesión en rein-connect primero y vuelve a escribir el código.",
+    "otherConnect": "Este código pertenece a {{url}}. Cierra sesión e inicia sesión allí primero.",
+    "otherRelayApp": "Ese enlace es de otro relay de rein-connect. Esta aplicación web solo inicia sesión en el relay que la sirve, así que abre {{url}}.",
+    "claimFailed": "No se pudo completar la vinculación.",
+    "notApproved": "{{name}} aún no ha aprobado este dispositivo. Abre Ajustes → Dispositivos en {{name}}, confirma el mismo código y vuelve a intentarlo.",
+    "codesDiffer": "Los códigos no coincidían, así que se revocó este dispositivo. Vuelve a vincularlo desde una red de confianza.",
+    "missingDaemonOrToken": "A este enlace de vinculación le falta la dirección del daemon o el token. Vuelve a copiar el enlace completo desde el host."
+  },
+  "pairingLinkErrors": {
+    "linkFailed": "No se pudo usar ese enlace",
+    "notPairingLink": "Eso no es un enlace ni un código de vinculación de rein.",
+    "daemonLinkDevOnly": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Usa rein-connect o un enlace de reind pair --direct.",
+    "badDirectLink": "Este enlace de vinculación está incompleto o dañado. Vuelve a ejecutar reind pair --direct en el ordenador y escanea o copia el enlace nuevo.",
+    "directLinkInsecure": "La aplicación web no puede abrir este enlace: se conecta directamente al ordenador sin cifrar (ws://), y la aplicación web solo abre conexiones cifradas. Inicia sesión en rein-connect en ese ordenador con esta cuenta y aparecerá aquí por sí solo.",
+    "badDirectLinkHosted": "Este enlace de vinculación está incompleto o dañado. Inicia sesión en rein-connect en el ordenador con esta cuenta y aparecerá aquí por sí solo.",
+    "daemonLinkHosted": "Los enlaces de daemon solo funcionan en compilaciones de depuración. Inicia sesión en rein-connect en el ordenador con esta cuenta.",
+    "enterUrl": "Escribe la URL del daemon.",
+    "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
+  },
+  "appearanceReset": {
+    "title": "Apariencia restablecida",
+    "body": "Vuelve Quiet y el CSS personalizado está desactivado. Tu tema y tu CSS se conservan."
+  },
+  "machineColors": {
+    "offline": "Este equipo no está conectado."
+  },
+  "composerToasts": {
+    "unrecorded": {
+      "title": "Entregado, pero este hilo no pudo registrarlo.",
+      "description": "{{host}} tiene tu mensaje; falta su fila en la transcripción.",
+      "descriptionAnyHost": "El host tiene tu mensaje; falta su fila en la transcripción."
+    },
+    "unclear": {
+      "title": "Entregado, o puede que no.",
+      "draft": "{{message}} Tu borrador se queda en el compositor hasta que aparezca su fila en la cola; después se borra.",
+      "queue": "{{message}} Revisa el turno antes de volver a intentarlo."
+    },
+    "sendFailed": {
+      "title": "No se pudo enviar la respuesta a {{host}}.",
+      "titleAnyHost": "No se pudo enviar la respuesta al host.",
+      "description": "{{message}} Tu borrador sigue en el compositor.",
+      "kept": "{{message}} Se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
+    },
+    "notSent": {
+      "title": "Una respuesta no se envió.",
+      "description": "{{host}} estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla.",
+      "descriptionAnyHost": "El host estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
+    },
+    "outboxFull": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Tu borrador sigue en el compositor.",
+    "outboxFullRetry": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Esta se queda aquí; vuelve a intentarlo cuando se hayan enviado.",
+    "queueFailed": {
+      "edit": "No se pudo editar el mensaje en cola.",
+      "remove": "No se pudo quitar el mensaje en cola.",
+      "move": "No se pudo mover el mensaje en cola.",
+      "send": "No se pudo enviar el mensaje en cola.",
+      "steer": "No se pudo dirigir el mensaje en cola."
+    }
+  },
+  "glance": {
+    "title": "Agentes",
+    "needsYou_one": "{{count, number}} te necesita",
+    "needsYou_many": "{{count, number}} te necesitan",
+    "needsYou_other": "{{count, number}} te necesitan",
+    "working_one": "{{count, number}} trabajando",
+    "working_many": "{{count, number}} trabajando",
+    "working_other": "{{count, number}} trabajando",
+    "empty": "Ningún agente en marcha",
+    "stale": "Abre rein para actualizar",
+    "untitled": "Hilo sin título",
+    "state": {
+      "approval": "Requiere aprobación",
+      "attention": "Te necesita",
+      "working": "Trabajando"
+    }
+  },
+  "bulk": {
+    "notConnected": "Ese ordenador no está conectado.",
+    "failed_settle_one": "El hilo no se resolvió",
+    "failed_settle_many": "Se resolvieron {{done, number}} de {{count, number}} hilos",
+    "failed_settle_other": "Se resolvieron {{done, number}} de {{count, number}} hilos",
+    "failed_unsettle_one": "El hilo no se reabrió",
+    "failed_unsettle_many": "Se reabrieron {{done, number}} de {{count, number}} hilos",
+    "failed_unsettle_other": "Se reabrieron {{done, number}} de {{count, number}} hilos",
+    "failed_snooze_one": "El hilo no se pospuso",
+    "failed_snooze_many": "Se pospusieron {{done, number}} de {{count, number}} hilos",
+    "failed_snooze_other": "Se pospusieron {{done, number}} de {{count, number}} hilos",
+    "failed_wake_one": "El hilo no se reactivó",
+    "failed_wake_many": "Se reactivaron {{done, number}} de {{count, number}} hilos",
+    "failed_wake_other": "Se reactivaron {{done, number}} de {{count, number}} hilos",
+    "failed_pin_one": "El hilo no se fijó",
+    "failed_pin_many": "Se fijaron {{done, number}} de {{count, number}} hilos",
+    "failed_pin_other": "Se fijaron {{done, number}} de {{count, number}} hilos",
+    "failed_unpin_one": "El hilo no se desfijó",
+    "failed_unpin_many": "Se desfijaron {{done, number}} de {{count, number}} hilos",
+    "failed_unpin_other": "Se desfijaron {{done, number}} de {{count, number}} hilos",
+    "failedOn_one": "{{count, number}} hilo de {{computer}} no cambió.",
+    "failedOn_many": "{{count, number}} hilos de {{computer}} no cambiaron.",
+    "failedOn_other": "{{count, number}} hilos de {{computer}} no cambiaron."
   }
 }

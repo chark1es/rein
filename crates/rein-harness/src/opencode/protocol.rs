@@ -894,6 +894,7 @@ fn complete_tool_call(
         started_at,
         completed_at,
         stats,
+        mcp_app: None,
     }
 }
 

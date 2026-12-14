@@ -57,6 +57,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
+import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
@@ -68,7 +69,10 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
+import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
+import type { McpAppDocument } from "./McpAppDocument";
+import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
@@ -92,8 +96,12 @@ import type { OutsideAgentView } from "./OutsideAgentView";
 import type { PairScope } from "./PairScope";
 import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
+import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
+import type { ProjectActionRun } from "./ProjectActionRun";
 import type { ProjectClone } from "./ProjectClone";
+import type { ProjectConfigDefaults } from "./ProjectConfigDefaults";
+import type { ProjectConfigView } from "./ProjectConfigView";
 import type { ProjectSettings } from "./ProjectSettings";
 import type { ProxyFailoverChoice } from "./ProxyFailoverChoice";
 import type { ProxyLimits } from "./ProxyLimits";
@@ -290,6 +298,12 @@ connect_sign_in?: boolean,
  */
 thread_extras?: boolean, 
 /**
+ * Whether the daemon reads `rein.json` and answers the project
+ * config requests (ADR-147). An older daemon omits it (`false`), so
+ * a client says to update that computer instead of asking.
+ */
+project_config?: boolean, 
+/**
  * Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
  */
 prompt_enhancement?: boolean, 
@@ -335,6 +349,33 @@ thread_watch?: boolean,
  * reads the list again, as it always did.
  */
 daemon_boot_id?: string, 
+/**
+ * Whether the daemon answers `LocalServers` requests and accepts
+ * `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
+ * daemon omits it (`false`); a client then says the computer needs an
+ * update instead of sending a request it cannot parse.
+ */
+local_servers?: boolean, 
+/**
+ * This machine's load warnings (ADR-140); later changes come as
+ * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+ * that predates them omits it, and answers no `ForceStopAgent`.
+ */
+host_load?: HostLoad, 
+/**
+ * This machine's Thread groups switch (ADR-145), from a daemon that
+ * answers `SetThreadGroup`, `RenameThreadGroup` and
+ * `UngroupThreads`. An older daemon omits it: its threads have no
+ * groups and cannot join one.
+ */
+thread_groups?: boolean, 
+/**
+ * The name this computer goes by on every device (ADR-141): the one a
+ * person gave it, or else its host name. Present from a daemon that
+ * answers `SetComputerName`; an older daemon omits it, and a client
+ * then names the computer after its own host.
+ */
+computer_name?: string, 
 /**
  * Whether this daemon stores a computer colour and answers
  * [`crate::ClientRequest::SetMachineAppearance`] (ADR-150). An older
@@ -934,7 +975,23 @@ tools: Array<McpToolInfo>, } | { "type": "mcp_call",
 /**
  * Flattened result.
  */
-result: McpTestCallResult, } | { "type": "mcp_approvals", 
+result: McpTestCallResult, } | { "type": "mcp_app_document", 
+/**
+ * The part and what the document declares.
+ */
+document: McpAppDocument, } | { "type": "mcp_app_tool", 
+/**
+ * Callability and read-only hint.
+ */
+info: McpAppToolInfo, } | { "type": "mcp_app_tool_result", 
+/**
+ * `CallToolResult` JSON.
+ */
+result: unknown, } | { "type": "mcp_app_resource", 
+/**
+ * `contents` array.
+ */
+contents: unknown[], } | { "type": "mcp_approvals", 
 /**
  * Pending requests, oldest first.
  */
@@ -1196,7 +1253,23 @@ clones: Array<ProjectClone>, } | { "type": "project_settings",
 /**
  * The settings.
  */
-settings: ProjectSettings, } | { "type": "directories", 
+settings: ProjectSettings, } | { "type": "project_config", 
+/**
+ * The view.
+ */
+view: ProjectConfigView, } | { "type": "project_config_defaults", 
+/**
+ * The settings.
+ */
+defaults: ProjectConfigDefaults, } | { "type": "project_action_run", 
+/**
+ * The run.
+ */
+run: ProjectActionRun, } | { "type": "project_action_runs", 
+/**
+ * The runs.
+ */
+runs: Array<ProjectActionRun>, } | { "type": "directories", 
 /**
  * The listing.
  */
@@ -1256,7 +1329,11 @@ task_id: ScheduleTaskId,
 /**
  * The path to post to, absent when the task has no webhook URL.
  */
-path: string | null, } | { "type": "thread_renamed", 
+path: string | null, } | { "type": "thread_group_changed", 
+/**
+ * How many of this computer's threads changed.
+ */
+threads: number, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
  */
@@ -1299,4 +1376,29 @@ models: Array<string>, } | { "type": "harness_commands",
 /**
  * Every entry, without duplicates by invocation.
  */
-commands: Array<HarnessCommand>, } | { "type": "ack" };
+commands: Array<HarnessCommand>, } | { "type": "computer_name", 
+/**
+ * The name every device shows: the one a person gave it, or else its
+ * host name.
+ */
+name: string, 
+/**
+ * Whether a person named it; `false` when `name` is the host name.
+ */
+custom: boolean, } | { "type": "ack" } | { "type": "local_servers", 
+/**
+ * The list as this connection sees it.
+ */
+view: LocalServersView, } | { "type": "tunnel_opened", 
+/**
+ * The binary stream id for this tunnel, unique on the connection.
+ */
+stream_id: number, } | { "type": "preview_tunnel_settings", 
+/**
+ * The setting.
+ */
+settings: PreviewTunnelSettings, 
+/**
+ * Whether this connection may change it.
+ */
+editable: boolean, };

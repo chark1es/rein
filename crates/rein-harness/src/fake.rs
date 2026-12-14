@@ -346,6 +346,11 @@ pub struct FakeHarness {
     /// Cancels still due to fail with a transient error (the session stays
     /// open), so a test can prove a second Stop retries the cancel.
     interrupt_failures: Option<Arc<AtomicUsize>>,
+    /// What a cancel does to the running turn.
+    interrupt_mode: InterruptMode,
+    /// The first session's process id, with the count of sessions handed
+    /// one: each later session's id is one more.
+    process_ids: Option<(u32, Arc<AtomicUsize>)>,
     /// A test-only latch before a session is returned from `start_session`.
     start_gate: Option<Gate>,
     /// When set with [`Self::start_gate`], only startups from this index on
@@ -413,6 +418,8 @@ pub struct FakeHarness {
     session_starts: Option<SessionStarts>,
     /// Every startup's session instructions, when a test asked for them.
     session_instructions: Option<SessionInstructions>,
+    /// Every startup's suggested-prompt gate, when a test asked for them.
+    suggestion_gates: Option<SuggestionGates>,
     /// Sessions start without their instructions, as Claude Code does when
     /// its instructions file cannot be written.
     drop_session_instructions: bool,
@@ -746,6 +753,21 @@ impl SessionStarts {
     }
 }
 
+/// The suggested-prompt gate each startup of one fake harness carried, in
+/// order (`None` for a session that never suggests).
+#[derive(Clone, Debug, Default)]
+pub struct SuggestionGates(Arc<Mutex<Vec<Option<crate::PromptSuggestions>>>>);
+
+impl SuggestionGates {
+    /// Every startup's gate so far, oldest first.
+    pub fn get(&self) -> Vec<Option<crate::PromptSuggestions>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// The session instructions each startup of one fake harness carried, in
 /// order (`None` for a startup without any).
 #[derive(Clone, Debug, Default)]
@@ -960,6 +982,8 @@ impl Default for FakeHarness {
             send_count: None,
             interrupt_count: None,
             interrupt_failures: None,
+            interrupt_mode: InterruptMode::Completes,
+            process_ids: None,
             start_gate: None,
             start_gate_after: None,
             starts_seen: Arc::new(AtomicUsize::new(0)),
@@ -979,6 +1003,7 @@ impl Default for FakeHarness {
             session_models: None,
             session_starts: None,
             session_instructions: None,
+            suggestion_gates: None,
             drop_session_instructions: false,
             sent_prompts: None,
             session_settings: None,
@@ -1439,6 +1464,13 @@ impl FakeHarness {
         (self, starts)
     }
 
+    /// Records each startup's suggested-prompt gate (ADR-143).
+    pub fn with_suggestion_gates(mut self) -> (Self, SuggestionGates) {
+        let gates = SuggestionGates::default();
+        self.suggestion_gates = Some(gates.clone());
+        (self, gates)
+    }
+
     /// Records each startup's session instructions.
     pub fn with_session_instructions(mut self) -> (Self, SessionInstructions) {
         let log = SessionInstructions::default();
@@ -1685,6 +1717,26 @@ impl FakeHarness {
     /// the next Stop instead of being acknowledged as already stopped.
     pub fn with_interrupt_failure_once(mut self) -> Self {
         self.interrupt_failures = Some(Arc::new(AtomicUsize::new(1)));
+        self
+    }
+
+    /// Makes every cancel return `Ok` without ending the turn, the way a
+    /// wedged adapter acknowledges a Stop it never acts on.
+    pub fn with_ignored_interrupt(mut self) -> Self {
+        self.interrupt_mode = InterruptMode::Ignored;
+        self
+    }
+
+    /// Makes every cancel wait forever, the way an adapter stuck on its
+    /// transport never answers one.
+    pub fn with_hung_interrupt(mut self) -> Self {
+        self.interrupt_mode = InterruptMode::Hangs;
+        self
+    }
+
+    /// Gives each session a process id: `first`, then one more per session.
+    pub fn with_process_ids(mut self, first: u32) -> Self {
+        self.process_ids = Some((first, Arc::new(AtomicUsize::new(0))));
         self
     }
 
@@ -2036,6 +2088,13 @@ impl Harness for FakeHarness {
                     spec.session_instructions.clone()
                 });
         }
+        if let Some(gates) = &self.suggestion_gates {
+            gates
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(spec.prompt_suggestions.clone());
+        }
         if let Some(starts) = &self.session_starts {
             starts
                 .0
@@ -2272,6 +2331,11 @@ impl Harness for FakeHarness {
             steer_not_sent: self.steer_not_sent.clone(),
             interrupt_count: self.interrupt_count.clone(),
             interrupt_failures: self.interrupt_failures.clone(),
+            interrupt_mode: self.interrupt_mode,
+            process_id: self.process_ids.as_ref().map(|(first, handed)| {
+                let index = handed.fetch_add(1, Ordering::SeqCst);
+                first + u32::try_from(index).unwrap_or(u32::MAX - first)
+            }),
             dead_sends_after: self.dead_sends_after,
             close_on_limit_failure: self.close_on_limit_failure,
             send_failure_after: self.send_failure_after.clone(),
@@ -2362,6 +2426,10 @@ pub struct FakeSession {
     interrupt_count: Option<InterruptCount>,
     /// Cancels still due to fail with a transient error.
     interrupt_failures: Option<Arc<AtomicUsize>>,
+    /// What a cancel does to the running turn.
+    interrupt_mode: InterruptMode,
+    /// The process id this session reports.
+    process_id: Option<u32>,
     /// Sends after this many fail as a dead transport and close the session.
     dead_sends_after: Option<usize>,
     /// Whether a typed limit failure also reports a closed transport.
@@ -2424,10 +2492,25 @@ pub struct FakeSession {
     output_gate: Option<Gate>,
 }
 
+/// What a fake session's cancel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptMode {
+    /// Ends the turn as interrupted.
+    Completes,
+    /// Returns `Ok` and leaves the turn running.
+    Ignored,
+    /// Never returns.
+    Hangs,
+}
+
 #[async_trait]
 impl HarnessSession for FakeSession {
     fn kind(&self) -> HarnessKind {
         self.kind
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 
     fn session_instructions_applied(&self) -> bool {
@@ -2760,6 +2843,7 @@ impl HarnessSession for FakeSession {
                     started_at: now,
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             });
             let sender = self.sender.clone();
@@ -2788,6 +2872,7 @@ impl HarnessSession for FakeSession {
                                 started_at: now,
                                 completed_at: Some(chrono::Utc::now()),
                                 stats: Some(stats),
+                                mcp_app: None,
                             },
                         },
                     );
@@ -2939,6 +3024,11 @@ impl HarnessSession for FakeSession {
                     message: "the cancel request timed out".into(),
                 });
             }
+        }
+        match self.interrupt_mode {
+            InterruptMode::Completes => {}
+            InterruptMode::Ignored => return Ok(()),
+            InterruptMode::Hangs => std::future::pending::<()>().await,
         }
         self.interrupted.store(true, Ordering::SeqCst);
         self.emit(HarnessEvent::TurnCompleted {
@@ -3133,6 +3223,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        prompt_suggestions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),

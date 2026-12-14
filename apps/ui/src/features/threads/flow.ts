@@ -11,11 +11,20 @@
  * with.
  */
 import { folderRows, projectGroupsFor } from "@/features/projects/store";
+import { closedGroups, groupsOnFor } from "@/features/threads/groups";
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
-import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
 import {
+  inboxForState,
+  inboxOrder,
+  isSettled,
+  isSnoozed,
+  routeThreadId,
+  visibleInboxOrder,
+} from "@/lib/inbox";
+import {
+  fixedThreadId,
   getState,
   type NewThreadTarget,
   navigate,
@@ -26,7 +35,8 @@ import {
   summaryOf,
   toggleSettle,
 } from "@/lib/store/appStore";
-import { mergedRows } from "@/lib/store/machines";
+import { mergedRows, splitThreadId } from "@/lib/store/machines";
+import { groupOf, mergeGroups, sectionUnits, shownUnitRows } from "@/lib/threadGroups";
 
 type State = ReturnType<typeof getState>;
 
@@ -35,9 +45,11 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
   const settings = getThreadSettings();
   // The list shows every connected computer's threads (ADR-115).
   const merged = mergedRows(state);
+  const inGroups = groupsOnFor(state);
   const parts = inboxForState({ ...state, ...merged }, now, {
     workingSection: settings.workingSection,
     groupByProject: settings.groupByProject,
+    inGroup: (thread) => groupOf(thread, inGroups) !== null,
   });
   // Only the thread on screen is revealed in a closed section or folder, as
   // the list renders it; the remembered selection alone reveals nothing.
@@ -50,11 +62,30 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
         revealId,
       )
     : undefined;
+  // Thread groups (ADR-145) reorder Pinned and Active, and a closed group
+  // shows only the thread on screen.
+  const groups = folders ? null : mergeGroups(inboxOrder(parts), inGroups);
+  const grouped =
+    groups && groups.size > 0
+      ? {
+          pinned: shownUnitRows(
+            sectionUnits(parts.pinned, "pinned", groups, inGroups),
+            closedGroups(),
+            revealId,
+          ),
+          active: shownUnitRows(
+            sectionUnits(parts.active, "active", groups, inGroups),
+            closedGroups(),
+            revealId,
+          ),
+        }
+      : undefined;
   return visibleInboxOrder(parts, {
     open: settings.openSections,
     selectedId: revealId,
     settledCount: getSettledTailCount(),
     folders,
+    grouped,
   });
 }
 
@@ -168,18 +199,35 @@ export async function settleAndAdvance(threadId: string): Promise<boolean> {
   return ok;
 }
 
-/** Settles several threads; if the open one is among them, moves past all of them. */
+/**
+ * Settles several threads; if the open one is among them, moves past all of
+ * them. The ids may be plain or fixed to their computer (`t_1@@m`), as a
+ * multi-select's are, so the open thread is matched by its computer.
+ */
 export async function settleManyAndAdvance(threadIds: readonly string[]): Promise<void> {
   const state = getState();
   const openId = state.ui.route.kind === "thread" ? state.ui.route.threadId : null;
+  const openFixed = openId === null ? null : fixedThreadId(openId, state);
+  const openAsked = threadIds.find((id) => fixedThreadId(id, state) === openFixed);
   const plan =
-    openId && threadIds.includes(openId) && advancesHere()
-      ? planForward(openId, { wrap: true, skip: new Set(threadIds) }, state)
+    openId && openAsked !== undefined && advancesHere()
+      ? planForward(
+          openId,
+          { wrap: true, skip: new Set(threadIds.flatMap((id) => [id, listedId(id, state)])) },
+          state,
+        )
       : null;
   const settled = await settleThreads(threadIds);
   // The daemon accepting the open thread's settle is what counts: its new
   // projection comes in a separate frame, possibly after this resolves.
-  if (plan && openId && settled.has(openId) && isOpenThread(openId)) plan();
+  if (plan && openId && openAsked !== undefined && settled.has(openAsked) && isOpenThread(openId))
+    plan();
+}
+
+/** A thread's id as the list names it: plain for the computer in front's own. */
+function listedId(id: string, state: State): string {
+  const { machine, threadId } = splitThreadId(id);
+  return machine !== null && machine === state.focus ? threadId : id;
 }
 
 /** T3's Settle shortcut: settles (and moves on) or un-settles the thread. */

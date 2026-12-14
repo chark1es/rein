@@ -414,10 +414,15 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::ProjectActionEvent { .. }
+                | ServerFrame::LocalServersChanged { .. }
+                | ServerFrame::TunnelClosed { .. }
+                | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }
@@ -542,6 +547,7 @@ async fn create_in_workspace(
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -668,6 +674,28 @@ async fn rejects_missing_and_wrong_tokens() {
     header_client.hello().await;
 
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hello_says_this_machines_load() {
+    // Every new daemon reports its load (ADR-140), so a client knows it can
+    // show the notice and offer Stop.
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    match client.hello().await {
+        ResponseBody::Hello { host_load, .. } => {
+            assert!(host_load.is_some(), "this daemon reports its load");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    // A thread this daemon does not have is refused, not silently ignored.
+    let missing = client
+        .request(ClientRequest::ForceStopAgent {
+            thread_id: rein_protocol::ThreadId::new("thr_missing"),
+            agent_id: None,
+        })
+        .await;
+    assert!(missing.is_err(), "{missing:?}");
 }
 
 #[tokio::test]
@@ -1216,7 +1244,7 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
         }]
     };
     let listed = |event: &Event| match event {
-        Event::HostsChanged { hosts } => hosts
+        Event::HostsChanged { hosts, .. } => hosts
             .iter()
             .find(|host| host.host_id == local)
             .map(|host| host.enabled),
@@ -1236,6 +1264,101 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
         .await;
     assert_eq!(listed(&event), Some(true), "{event:?}");
 
+    daemon.stop().await;
+}
+
+/// Renaming the computer (ADR-141) reaches every connected client at once,
+/// is in every later `hello`, survives a restart, and an empty name gives the
+/// computer its host name again.
+#[tokio::test]
+async fn a_renamed_computer_is_named_so_on_every_client_and_after_a_restart() {
+    let data_dir = tempfile::tempdir().expect("data");
+    let boot = || {
+        boot_at(
+            data_dir.path().to_path_buf(),
+            None,
+            ThreadManagerOptions::default(),
+            FakeHarness::new(),
+            true,
+            None,
+            None,
+        )
+    };
+    let computer_name = |hello: ResponseBody| match hello {
+        ResponseBody::Hello { computer_name, .. } => computer_name,
+        other => panic!("unexpected hello: {other:?}"),
+    };
+    let daemon = boot().await;
+    let host_name = daemon
+        .hosts
+        .clone()
+        .expect("boot keeps the inventory")
+        .local_name()
+        .to_owned();
+
+    let mut watcher = Client::connect(&daemon).await;
+    assert_eq!(
+        computer_name(watcher.hello().await),
+        Some(host_name.clone())
+    );
+    watcher
+        .request(ClientRequest::Subscribe {
+            topics: vec![Topic::Hosts],
+            since_seq: None,
+            accepts_snapshot: false,
+            thread_ids: None,
+        })
+        .await
+        .expect("subscribe");
+
+    let mut renamer = Client::connect(&daemon).await;
+    renamer.hello().await;
+    let answer = renamer
+        .request(ClientRequest::SetComputerName {
+            name: Some("  Big box ".into()),
+        })
+        .await
+        .expect("rename");
+    assert_eq!(
+        answer,
+        ResponseBody::ComputerName {
+            name: "Big box".into(),
+            custom: true
+        }
+    );
+    let (_, event) = watcher
+        .wait_event(|event| {
+            matches!(event, Event::HostsChanged { computer_name: Some(name), .. } if name == "Big box")
+        })
+        .await;
+    assert!(matches!(event, Event::HostsChanged { .. }));
+
+    // A name too long for a sidebar is refused, and nothing changes.
+    let refused = renamer
+        .request(ClientRequest::SetComputerName {
+            name: Some("x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1)),
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+
+    daemon.stop().await;
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    assert_eq!(computer_name(client.hello().await), Some("Big box".into()));
+
+    let answer = client
+        .request(ClientRequest::SetComputerName { name: None })
+        .await
+        .expect("clear");
+    assert_eq!(
+        answer,
+        ResponseBody::ComputerName {
+            name: host_name.clone(),
+            custom: false
+        }
+    );
+    let mut later = Client::connect(&daemon).await;
+    assert_eq!(computer_name(later.hello().await), Some(host_name));
     daemon.stop().await;
 }
 
@@ -2116,6 +2239,7 @@ fn start_request(host: HostId, prompt: &str, start_id: &str) -> ClientRequest {
         start_from_origin: false,
         chat: false,
         start_id: Some(start_id.into()),
+        group: None,
     }
 }
 
@@ -2392,6 +2516,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("a folder that is not a repository has no worktree");
@@ -2414,6 +2539,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -2529,6 +2655,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create a thread in a worktree")
@@ -2747,6 +2874,7 @@ async fn a_named_branch_checked_out_elsewhere_is_refused() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("a branch already checked out cannot be reused");
@@ -2804,6 +2932,7 @@ async fn a_worktree_for_another_host_is_refused_before_anything_is_created() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect_err("another host's thread is not this daemon's");
@@ -4032,6 +4161,7 @@ async fn a_thread_without_a_chosen_model_is_refused() {
         start_from_origin: false,
         chat: false,
         start_id: None,
+        group: None,
     };
     for model in ["", "   ", "\t\n"] {
         let error = client
@@ -5198,6 +5328,7 @@ async fn an_edit_tool_call_reaches_the_client_with_its_diffstat() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -5265,6 +5396,7 @@ async fn turn_completed_carries_the_turns_change_set() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -5329,6 +5461,7 @@ async fn thread_summary_names_the_workspace_branch() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -6817,6 +6950,7 @@ async fn opening_a_pr_from_a_thread_links_it() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -8386,4 +8520,102 @@ async fn a_resent_message_is_not_appended_again_after_a_restart() {
         "the restart did not let the resend append it again"
     );
     second.stop().await;
+}
+
+/// `rein.json` over the wire (ADR-147): a folder the daemon does not serve is
+/// refused, a registered project's file is read, approved by the content the
+/// client saw, and only then runs.
+#[tokio::test]
+async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("rein.json"),
+        r#"{"scripts":[{"name":"Hello","command":"true"}],"extra":1}"#,
+    )
+    .expect("rein.json");
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // Not a project yet: the daemon does not read files there.
+    let outside = client
+        .request(ClientRequest::GetProjectConfig {
+            host: host.clone(),
+            path: repo.path().to_string_lossy().into_owned(),
+        })
+        .await
+        .expect_err("an unregistered folder is refused");
+    assert_eq!(outside.code, ProtoErrorCode::Forbidden, "{outside:?}");
+
+    client
+        .request(ClientRequest::AddProject {
+            host: host.clone(),
+            source: rein_protocol::ProjectSource::Existing {
+                path: repo.path().to_string_lossy().into_owned(),
+            },
+            name: None,
+        })
+        .await
+        .expect("register the project");
+    let view = match client
+        .request(ClientRequest::GetProjectConfig {
+            host: host.clone(),
+            path: repo.path().to_string_lossy().into_owned(),
+        })
+        .await
+        .expect("read")
+    {
+        ResponseBody::ProjectConfig { view } => view,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(view.present);
+    assert_eq!(
+        view.trust,
+        Some(rein_protocol::ProjectConfigTrust::Untrusted)
+    );
+    assert_eq!(view.warnings.len(), 1, "the unknown field is reported");
+    let hash = view.hash.clone().expect("hash");
+
+    let run = |hash: String| ClientRequest::RunProjectAction {
+        host: host.clone(),
+        path: view.path.clone(),
+        thread_id: None,
+        action: "Hello".into(),
+        hash,
+        cols: 80,
+        rows: 24,
+    };
+    let refused = client
+        .request(run(hash.clone()))
+        .await
+        .expect_err("not approved yet");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    let stale = client
+        .request(ClientRequest::SetProjectConfigTrust {
+            host: host.clone(),
+            path: view.path.clone(),
+            hash: Some("0".repeat(64)),
+        })
+        .await
+        .expect_err("an approval must name the current content");
+    assert_eq!(stale.code, ProtoErrorCode::Conflict);
+    client
+        .request(ClientRequest::SetProjectConfigTrust {
+            host: host.clone(),
+            path: view.path.clone(),
+            hash: Some(hash.clone()),
+        })
+        .await
+        .expect("approve");
+    match client.request(run(hash)).await.expect("run") {
+        ResponseBody::ProjectActionRun { run } => {
+            assert_eq!(run.action, "Hello");
+            assert!(run.terminal_id.is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    daemon.stop().await;
 }

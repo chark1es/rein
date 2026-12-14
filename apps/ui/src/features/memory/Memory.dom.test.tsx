@@ -2,10 +2,10 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { MemoryPatch, MemoryRequest, ResponseBody } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const navigate = vi.fn();
 
@@ -32,6 +32,8 @@ import {
   setMemoryRequesterForTests,
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";
+
+await ensureNamespaces(["memory"]);
 
 let backend: MockMemory;
 let requests: MemoryRequest[];

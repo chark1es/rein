@@ -306,6 +306,8 @@ pub struct ThreadMeta {
     /// short, the newest continuation rein started, and the thread's own
     /// opt-out from continuing on its own.
     pub restart: RestartRecord,
+    /// The thread group this thread is in (ADR-145), with when it joined.
+    pub group: Option<rein_protocol::ThreadGroupRef>,
 }
 
 /// What restarts of rein left on a thread (ADR-117).
@@ -415,6 +417,7 @@ impl ThreadMeta {
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: RestartRecord::default(),
+            group: None,
         }
     }
 
@@ -986,6 +989,16 @@ pub struct TranscriptPage {
     pub through: Option<u64>,
 }
 
+/// The app a journaled `ToolCall` event for `tool_call_id` carries.
+fn mcp_app_of(event: Event, tool_call_id: &str) -> Option<rein_protocol::McpAppRef> {
+    match event {
+        Event::ToolCall { tool_call, .. } if tool_call.tool_call_id == tool_call_id => {
+            tool_call.mcp_app.map(|app| *app)
+        }
+        _ => None,
+    }
+}
+
 /// Whether a projected event is a whole thread summary.
 pub fn is_summary_event(event: &Event) -> bool {
     matches!(event, Event::ThreadUpserted(_))
@@ -1182,6 +1195,24 @@ pub trait Journal: Send + Sync {
             more: page.more,
             through,
         })
+    }
+
+    /// The MCP App the journaled tool call `tool_call_id` of `thread_id`
+    /// rendered (ADR-149), from its latest event that carries one.
+    ///
+    /// App requests name only the thread and the call; the daemon takes the
+    /// app's server and resource from here, never from the client. The
+    /// default scans the thread; the SQLite journal narrows the rows first.
+    async fn find_mcp_app(
+        &self,
+        thread_id: &ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<rein_protocol::McpAppRef>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(events
+            .into_iter()
+            .rev()
+            .find_map(|event| mcp_app_of(event.event, tool_call_id)))
     }
 
     /// Projected events across every thread with `seq > after`, in order.
@@ -1843,7 +1874,8 @@ impl SqliteJournal {
                 queued_json    TEXT NOT NULL DEFAULT '[]',
                 claimed_json   TEXT NOT NULL DEFAULT '[]',
                 previous_harnesses_json TEXT NOT NULL DEFAULT '[]',
-                side_chat_of   TEXT
+                side_chat_of   TEXT,
+                group_json     TEXT
             )",
         )
         .execute(&self.pool)
@@ -1884,6 +1916,7 @@ impl SqliteJournal {
                 ("previous_harnesses_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("side_chat_of", "TEXT"),
                 ("restart_json", "TEXT"),
+                ("group_json", "TEXT"),
             ],
         )
         .await?;
@@ -2565,6 +2598,7 @@ struct ThreadRowValues {
     previous_harnesses_json: String,
     side_chat_of: Option<String>,
     restart_json: Option<String>,
+    group_json: Option<String>,
 }
 
 impl ThreadRowValues {
@@ -2619,6 +2653,7 @@ impl ThreadRowValues {
             restart_json: (meta.restart != RestartRecord::default())
                 .then(|| serde_json::to_string(&meta.restart))
                 .transpose()?,
+            group_json: meta.group.as_ref().map(serde_json::to_string).transpose()?,
         })
     }
 
@@ -2630,8 +2665,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -2668,7 +2703,8 @@ impl ThreadRowValues {
             effort_named = excluded.effort_named,
             previous_harnesses_json = excluded.previous_harnesses_json,
             side_chat_of = excluded.side_chat_of,
-            restart_json = excluded.restart_json",
+            restart_json = excluded.restart_json,
+            group_json = excluded.group_json",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -2708,6 +2744,7 @@ impl ThreadRowValues {
         .bind(&self.previous_harnesses_json)
         .bind(&self.side_chat_of)
         .bind(&self.restart_json)
+        .bind(&self.group_json)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -2879,6 +2916,23 @@ async fn insert_provider_turn_on(
     Ok(())
 }
 
+/// The JSON a wire event is stored as.
+///
+/// A thread summary's suggested next prompt (ADR-143) is daemon memory: it is
+/// published live but never written down, so a prediction the person never
+/// took does not sit on disk, and a summary replayed after a restart cannot
+/// offer one the daemon no longer holds.
+fn stored_event_json(event: &Event) -> Result<String, serde_json::Error> {
+    match event {
+        Event::ThreadUpserted(summary) if summary.suggested_prompt.is_some() => {
+            let mut summary = summary.clone();
+            summary.suggested_prompt = None;
+            serde_json::to_string(&Event::ThreadUpserted(summary))
+        }
+        _ => serde_json::to_string(event),
+    }
+}
+
 /// Inserts wire events on any connection and returns their global sequences.
 async fn append_wire_on(
     conn: &mut sqlx::SqliteConnection,
@@ -2888,7 +2942,7 @@ async fn append_wire_on(
     let recorded_at = Utc::now().to_rfc3339();
     let mut seqs = Vec::with_capacity(wire.len());
     for event in wire {
-        let event_json = serde_json::to_string(event)?;
+        let event_json = stored_event_json(event)?;
         let result = sqlx::query(
             "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at) VALUES (?, ?, ?)",
         )
@@ -3093,7 +3147,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -3219,6 +3273,12 @@ impl Journal for SqliteJournal {
                         }
                     })
                     .unwrap_or_default(),
+                // An older daemon's row has no column, so no group (ADR-145).
+                group: row
+                    .try_get::<Option<String>, _>("group_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok()),
             });
         }
         // The table's rows are the current ones; an older daemon's map in the
@@ -3399,6 +3459,34 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn find_mcp_app(
+        &self,
+        thread_id: &ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<rein_protocol::McpAppRef>, JournalError> {
+        // Only rows that mention an app and this call id are decoded; the
+        // decode then checks both exactly.
+        let needle = serde_json::to_string(tool_call_id)?;
+        let rows = sqlx::query(
+            "SELECT event_json FROM daemon_wire_events
+             WHERE thread_id = ? AND instr(event_json, '\"mcp_app\"') > 0
+               AND instr(event_json, ?) > 0
+             ORDER BY seq DESC",
+        )
+        .bind(thread_id.as_str())
+        .bind(needle)
+        .fetch_all(&self.reader)
+        .await?;
+        for row in rows {
+            let event_json: String = row.try_get("event_json")?;
+            let event: Event = serde_json::from_str(&event_json)?;
+            if let Some(app) = mcp_app_of(event, tool_call_id) {
+                return Ok(Some(app));
+            }
+        }
+        Ok(None)
     }
 
     async fn read_wire_page(
@@ -5542,6 +5630,7 @@ mod tests {
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: Default::default(),
+            group: None,
         }
     }
 
@@ -5595,11 +5684,13 @@ mod tests {
             start_id: None,
             waits: Vec::new(),
             title_generating: false,
+            suggested_prompt: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         }
     }
 
@@ -6182,6 +6273,7 @@ mod tests {
                     started_at: Utc::now(),
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             },
             Event::Plan {
@@ -6671,6 +6763,7 @@ mod tests {
             started_at,
             completed_at: Some(started_at),
             stats: None,
+            mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {
             content: "look".into(),

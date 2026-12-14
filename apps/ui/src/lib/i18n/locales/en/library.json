@@ -71,18 +71,6 @@
       "acp": "ACP",
       "proxied": "Proxied hub entry"
     },
-    "status": {
-      "unreachable": "Unreachable",
-      "sharedFrom": "Shared from {{host}}",
-      "needsCredential": "Needs credential",
-      "ready": "Healthy",
-      "starting": "Starting",
-      "error": "Error",
-      "disabled": "Off",
-      "remote": "Remote",
-      "stopped": "Stopped",
-      "waiting": "Waiting for secrets"
-    },
     "caller": {
       "harnessThread": "{{harness}} · {{thread}}",
       "device": "This device",
@@ -178,7 +166,6 @@
       "keepBothLabel": "Keep both versions of {{name}}",
       "keepBothName": "Name for this computer's server",
       "keepBoth": "Keep both",
-      "resolveFailed": "Couldn't settle the conflict",
       "thisKey": "This computer's key:",
       "fingerprintLabel": "Key fingerprint",
       "confirmSection": "Confirm computers",
@@ -192,7 +179,6 @@
       "confirmDecline": "Not this computer",
       "keyChanged": "Its key changed since you confirmed it here.",
       "confirmLocalOnly": "Answer this in the rein app on this computer.",
-      "confirmFailed": "Couldn't confirm the computer",
       "awaitingTitle": "Waiting for secrets — confirm this computer on one of your others",
       "awaitingBody": "Open MCP servers in rein on a computer that already has these servers. It asks to send their secrets here and shows this computer's key. Check that it matches; this computer then asks you to accept that one:",
       "awaitingOnTitle": "Waiting for secrets — accept this computer on {{machines}}",
@@ -204,6 +190,13 @@
       "heldValuesTooLarge": "This server doesn't sync to your other computers: its secret values are too large to send (48 KB at most).",
       "heldDefinitionTooLarge": "This server doesn't sync to your other computers: its command, arguments or URL are too large to send. Shorten them to sync it.",
       "needsUpdate": "The rein-connect this computer uses doesn't sync MCP servers yet; it needs the update. Servers keep working here."
+    },
+    "apps": {
+      "title": "Apps",
+      "label": "Show its apps in threads",
+      "hint": "A tool that comes with an MCP App shows it under the tool call, sandboxed. Off hides them on this computer’s threads; the tools still run.",
+      "toggle": "Show {{name}}’s apps in threads",
+      "failed": "Couldn’t change {{name}}’s apps"
     }
   },
   "skills": {

@@ -170,16 +170,21 @@ function savedItem(item: TurnItem): TurnItem {
           local_path: redactSecrets(attachment.local_path),
         })),
       };
-    case "tool":
+    case "tool": {
+      // An MCP App's arguments, result and private metadata never reach the
+      // device's cache (ADR-094, ADR-149): the app comes back from the
+      // computer's own journal when the thread loads again.
+      const { mcp_app: _app, ...toolCall } = item.toolCall;
       return {
         ...item,
         toolCall: {
-          ...item.toolCall,
+          ...toolCall,
           summary: keepsPathSummary(item.toolCall.name) ? redactSecrets(item.toolCall.summary) : "",
           input: null,
           output: null,
         },
       };
+    }
     case "approval":
       return {
         ...item,
@@ -281,10 +286,15 @@ function savedSummaryOnce(summary: ThreadSummary): ThreadSummary {
 /** Turns redacted for a save so far; for tests. */
 export const savedTurnStats = { redacted: 0 };
 
-/** A summary as it is saved: its title can be the first words of a prompt. */
+/**
+ * A summary as it is saved: its title can be the first words of a prompt.
+ * A suggested next prompt is a prediction nobody has accepted, so it lives
+ * only in memory and is never saved on the device (ADR-143).
+ */
 export function savedSummary(summary: ThreadSummary): ThreadSummary {
+  const { suggested_prompt: _unsaved, ...kept } = summary;
   return {
-    ...summary,
+    ...kept,
     title: redactSecrets(summary.title),
     workspace_path: redactSecrets(summary.workspace_path),
     ...(summary.project_path === undefined

@@ -205,6 +205,12 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         start_id: Option<String>,
+        /// The thread group the new thread starts in (ADR-145, **New thread
+        /// in group**). Ignored while this computer's Thread groups switch is
+        /// off; an older daemon ignores it too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        group: Option<crate::ThreadGroup>,
     },
     /// Fork a thread at a settled turn.
     ///
@@ -343,6 +349,23 @@ pub enum ClientRequest {
     Interrupt {
         /// Thread whose turn should stop.
         thread_id: ThreadId,
+    },
+    /// Force-stop a thread's agent to free its machine (ADR-140): its running
+    /// turn is stopped as `Interrupt` does, and its harness process, with
+    /// everything it started, is ended. The next message starts a fresh
+    /// session. Answered with `Ack`; an older daemon does not know it (its
+    /// `Hello` has no `host_load`).
+    ForceStopAgent {
+        /// Thread whose agent should stop.
+        thread_id: ThreadId,
+        /// The agent the person chose: its [`crate::LoadAgent::agent_id`].
+        /// When another agent has replaced it on the thread since, nothing is
+        /// stopped and the request is refused as a conflict ("that agent
+        /// already ended"). Absent from older clients, which stop whichever
+        /// agent the thread runs now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<String>,
     },
     /// Answer a harness approval request.
     RespondApproval {
@@ -550,6 +573,64 @@ pub enum ClientRequest {
         /// Thread to change.
         thread_id: ThreadId,
         /// Continue on its own, when the machine's setting allows it.
+        enabled: bool,
+    },
+    /// Put a thread in a group, move it to another group, or take it out
+    /// with `None` (ADR-145). The thread takes `group` as given, with this
+    /// computer's time as its join time. Refused while this computer's
+    /// Thread groups switch is off, and for a subagent or a side chat. Needs
+    /// `hello.thread_groups`.
+    SetThreadGroup {
+        /// Thread to change.
+        thread_id: ThreadId,
+        /// The group to join, or `None` to leave its group.
+        #[serde(default)]
+        group: Option<crate::ThreadGroup>,
+    },
+    /// Rename a thread group on this computer (ADR-145): every thread here
+    /// in the group takes `group.name` when that name is newer than the one
+    /// it has ([`crate::ThreadGroup::named_after`]), so a late or repeated
+    /// rename never undoes a newer one. Answers with how many threads took
+    /// it. Needs `hello.thread_groups`.
+    RenameThreadGroup {
+        /// The group, with its new name and when it was set.
+        group: crate::ThreadGroup,
+    },
+    /// Take every thread on this computer out of a group (ADR-145),
+    /// whichever section it is in. Answers with how many left. Needs
+    /// `hello.thread_groups`.
+    UngroupThreads {
+        /// The group to dissolve here.
+        group_id: String,
+        /// Only threads that joined the group at or before this time leave
+        /// it (a join time this computer set). A device that delivers an
+        /// ungroup late, after the computer was offline, sends the newest
+        /// join time it saw, so a thread that joined since stays. Absent:
+        /// every thread here leaves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        joined_before: Option<DateTime<Utc>>,
+    },
+    /// Pin or unpin a thread only while it is still in group `group_id`
+    /// (ADR-145): a device delivering a Pin group or Unpin group late, after
+    /// the computer was offline, never pins a thread that has left the group
+    /// since. The group is checked under the thread's lock; a thread in
+    /// another group, or in none, is left as it is. Answered like
+    /// `PinThread`. Needs `hello.thread_groups`.
+    PinGroupMember {
+        /// Thread to pin or unpin.
+        thread_id: ThreadId,
+        /// The group the thread must still be in.
+        group_id: String,
+        /// `true` to pin, `false` to unpin.
+        pinned: bool,
+    },
+    /// Turn this machine's Thread groups switch on or off (ADR-145), leaving
+    /// every other lifecycle setting as stored. Answered with the saved
+    /// [`crate::ResponseBody::ThreadLifecycleSettings`]. Needs
+    /// `hello.thread_groups`.
+    SetThreadGroupsEnabled {
+        /// New value.
         enabled: bool,
     },
     /// Record that the person opened a thread; this clears `unread`.
@@ -760,6 +841,15 @@ pub enum ClientRequest {
     /// Close a terminal and kill its process group.
     TerminalClose {
         /// Terminal to close.
+        terminal_id: TerminalId,
+    },
+    /// Stop viewing a terminal and leave it running: this connection's viewer
+    /// goes, so the terminal can be closed once nobody views it, and its size
+    /// no longer counts. For a terminal the client did not open itself (a
+    /// project action's, ADR-147). A daemon without it answers with an error
+    /// the client can ignore; the viewer then goes when the socket closes.
+    TerminalDetach {
+        /// Terminal to stop viewing.
         terminal_id: TerminalId,
     },
     /// List one directory lazily, respecting `.gitignore`.
@@ -2465,6 +2555,21 @@ pub enum ClientRequest {
         /// Project to remove.
         project_id: String,
     },
+    /// Rename this computer on every device (ADR-141). `None`, or a name that
+    /// is only white space, gives it its host name again. The daemon keeps
+    /// the name, tells every connected client at once in `HostsChanged`, and
+    /// copies it to rein-connect. Answered with `ComputerName`. A daemon that
+    /// predates it reports no `computer_name` in its `hello`; a client checks
+    /// that before asking.
+    ///
+    /// Needs `approve` to reach the daemon, and then `admin` or a grant
+    /// rein-connect holds through the account (ADR-141): the rule
+    /// rein-connect's own rename route follows.
+    SetComputerName {
+        /// The new name, under [`crate::normalize_computer_name`]'s rules.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// List the folders inside one directory, for picking a project location.
     BrowseDirectories {
         /// Host to browse.
@@ -2607,6 +2712,103 @@ pub enum ClientRequest {
         /// Host to ask.
         host: HostId,
     },
+    // ------------------------------------------------------------------
+    // Project config: `rein.json` actions, approval and overrides (ADR-147).
+    // A daemon that answers these reports `hello.project_config`.
+    // ------------------------------------------------------------------
+    /// Read a folder's `rein.json`, whether it is approved here, and the
+    /// settings a new worktree of it uses.
+    ///
+    /// `path` is a registered project or a thread's workspace. Answered with
+    /// [`crate::ResponseBody::ProjectConfig`].
+    GetProjectConfig {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+    },
+    /// Approve the folder's `rein.json` as it is now, or withdraw approval.
+    ///
+    /// `hash` must name the file's current content (the one the person was
+    /// shown); a file that changed since is refused with `conflict`. `None`
+    /// withdraws approval. Answered with [`crate::ResponseBody::ProjectConfig`].
+    SetProjectConfigTrust {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+        /// The SHA-256 the person approved; `None` withdraws approval.
+        #[serde(default)]
+        hash: Option<String>,
+    },
+    /// Replace the project's overrides on this computer.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfig`].
+    SetProjectConfigOverrides {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path.
+        path: String,
+        /// The new overrides; `None` fields inherit.
+        overrides: crate::ProjectConfigOverrides,
+    },
+    /// This computer's settings for every project's `rein.json` settings.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfigDefaults`].
+    GetProjectConfigDefaults {
+        /// Host to ask.
+        host: HostId,
+    },
+    /// Replace this computer's settings.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectConfigDefaults`].
+    SetProjectConfigDefaults {
+        /// Host to change.
+        host: HostId,
+        /// The new settings; `None` fields inherit from the file.
+        defaults: crate::ProjectConfigDefaults,
+    },
+    /// Run one action from the folder's approved `rein.json` in a new
+    /// terminal.
+    ///
+    /// `hash` is the content the person saw; the daemon refuses a file that
+    /// changed since or is not approved. Answered with
+    /// [`crate::ResponseBody::ProjectActionRun`]; the client attaches to its
+    /// terminal.
+    RunProjectAction {
+        /// Host that owns the folder.
+        host: HostId,
+        /// Absolute folder path: the thread's workspace.
+        path: String,
+        /// The thread the terminal belongs to.
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+        /// The action's name.
+        action: String,
+        /// The file content the person saw.
+        hash: String,
+        /// Initial terminal columns.
+        cols: u16,
+        /// Initial terminal rows.
+        rows: u16,
+    },
+    /// Recent action runs, for a client that reconnects.
+    ///
+    /// Answered with [`crate::ResponseBody::ProjectActionRuns`].
+    ListProjectActionRuns {
+        /// Host to ask.
+        host: HostId,
+        /// Only this thread's runs.
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+    },
+    /// Dev servers a thread started, and the preview tunnel to them
+    /// (ADR-158). Only a daemon whose `hello` reports `local_servers`
+    /// understands it.
+    LocalServers {
+        /// The operation.
+        request: crate::local_servers::LocalServersRequest,
+    },
     /// Sets this computer's colour (ADR-150), or clears it with `None`.
     ///
     /// Answered with [`crate::ResponseBody::MachineAppearance`]; every
@@ -2685,6 +2887,9 @@ impl ClientRequest {
             | Self::GetProjectSettings { .. }
             | Self::ScanSessionImports { .. }
             | Self::SessionImportStatus { .. }
+            | Self::GetProjectConfig { .. }
+            | Self::GetProjectConfigDefaults { .. }
+            | Self::ListProjectActionRuns { .. }
             | Self::GetNetworkAccess
             | Self::GetRelayStatus
             | Self::ListDirectDevices
@@ -2697,13 +2902,18 @@ impl ClientRequest {
             | Self::GetThreadLifecycleSettings
             | Self::ListSchedules
             | Self::ListScheduleRuns { .. }
-            | Self::GitStatus { .. } => View,
+            | Self::GitStatus { .. }
+            // Every client holds `view`; the daemon's handler is the real
+            // check (`admin` or an app of the account, ADR-141), so `admin`
+            // alone works without `approve`.
+            | Self::SetComputerName { .. } => View,
             Self::CreateThread { .. }
             | Self::ForkThread { .. }
             | Self::SendMessage { .. }
             | Self::RewindThread { .. }
             | Self::QueueMessage { .. }
             | Self::Interrupt { .. }
+            | Self::ForceStopAgent { .. }
             | Self::RespondApproval { .. }
             | Self::BeginUpload { .. }
             | Self::CommitUpload { .. }
@@ -2752,6 +2962,10 @@ impl ClientRequest {
             | Self::LinkIssue { .. }
             | Self::UnlinkIssue { .. }
             | Self::RenameThread { .. }
+            | Self::SetThreadGroup { .. }
+            | Self::RenameThreadGroup { .. }
+            | Self::UngroupThreads { .. }
+            | Self::PinGroupMember { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
             | Self::StartSideChat { .. }
@@ -2767,7 +2981,9 @@ impl ClientRequest {
             | Self::TerminalShells { .. }
             | Self::TerminalResize { .. }
             | Self::TerminalAck { .. }
-            | Self::TerminalClose { .. } => Terminal,
+            | Self::TerminalClose { .. }
+            | Self::TerminalDetach { .. }
+            | Self::RunProjectAction { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }
             | Self::FsWrite { .. }
@@ -2861,7 +3077,11 @@ impl ClientRequest {
             | Self::SetGuestSettings { .. }
             | Self::SetAgentAlertSettings { .. }
             | Self::SetThreadLifecycleSettings { .. }
+            | Self::SetThreadGroupsEnabled { .. }
             | Self::SetProjectSettings { .. }
+            | Self::SetProjectConfigTrust { .. }
+            | Self::SetProjectConfigOverrides { .. }
+            | Self::SetProjectConfigDefaults { .. }
             | Self::CreateSchedule { .. }
             | Self::UpdateSchedule { .. }
             | Self::DeleteSchedule { .. }
@@ -2873,13 +3093,22 @@ impl ClientRequest {
             Self::Mcp { request } => match request {
                 crate::mcp::McpRequest::ListServers
                 | crate::mcp::McpRequest::ListTools { .. }
-                | crate::mcp::McpRequest::PendingApprovals => View,
+                | crate::mcp::McpRequest::PendingApprovals
+                // Showing the app a thread already rendered is part of
+                // viewing the thread.
+                | crate::mcp::McpRequest::ReadAppDocument { .. }
+                | crate::mcp::McpRequest::GetAppTool { .. } => View,
+                // An app's tool call or resource read acts for the thread and
+                // reaches its server, like a message.
+                crate::mcp::McpRequest::CallAppTool { .. }
+                | crate::mcp::McpRequest::ReadAppResource { .. } => Approve,
                 // Answering a remote call is the owner's approval, not an
                 // administrative reconfiguration.
                 crate::mcp::McpRequest::RespondApproval { .. } => Approve,
                 _ => Admin,
             },
             Self::Memory { request } => request.required_scope(),
+            Self::LocalServers { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. }
@@ -3360,6 +3589,60 @@ mod tests {
                 },
                 Approve,
             ),
+            // MCP Apps (ADR-149): showing a rendered app is viewing the
+            // thread; an app reaching its server acts for the thread; the
+            // per-computer switch is the owner's.
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::ReadAppDocument {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        offset: 0,
+                        digest: None,
+                    },
+                },
+                View,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::GetAppTool {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        tool: "refresh".into(),
+                    },
+                },
+                View,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::CallAppTool {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        tool: "refresh".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::ReadAppResource {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        uri: "ui://chart/data.json".into(),
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::SetAppsEnabled {
+                        name: "chart".into(),
+                        enabled: false,
+                    },
+                },
+                Admin,
+            ),
             // Both persist per-thread state, so a view-only device must not
             // be able to send them.
             (
@@ -3494,6 +3777,18 @@ mod tests {
                     settings: crate::ThreadLifecycleSettings::default(),
                 },
                 Admin,
+            ),
+            (
+                ClientRequest::SetThreadGroupsEnabled { enabled: true },
+                Admin,
+            ),
+            (
+                ClientRequest::PinGroupMember {
+                    thread_id: thread(),
+                    group_id: "g1".into(),
+                    pinned: true,
+                },
+                Approve,
             ),
             (ClientRequest::McpRemove { name: "x".into() }, Admin),
             (ClientRequest::GetGuestSettings, View),

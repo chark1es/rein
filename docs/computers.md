@@ -45,6 +45,15 @@ on another port. The case of a repository's name counts on a self-hosted server
 (`Team/API` and `team/api` are two projects) but not on GitHub, GitLab, Bitbucket or Codeberg,
 which ignore it. On Windows the home folder matches with either slash and in any case.
 
+**Acting on many threads at once.** A selection (`⌘`/`Ctrl`-click and `⇧`-click on the desktop,
+Select on the phone) and the range action (press Settle and drag) can take in threads from several
+computers (ADR-146). Each computer gets the requests for its own threads, one at a time in the
+list's order, and the computers are asked side by side, so a slow or unreachable computer never
+holds up another. Threads on a computer that refuses or cannot be reached keep their place, and one
+notice says how many did not change on which computer, and why; the rest still get their one Undo.
+rein sends one request per thread, the same ones a single thread's menu sends, so a computer
+running an older rein needs no update for this.
+
 Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
 while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
 still works on the computer in front's threads; another computer's threads can be pinned, but not
@@ -61,11 +70,46 @@ computer; the computer you chose takes over the rest of the app (settings, the s
 soon as you leave that thread or draft. Add project opened meanwhile shows the chosen computer's
 folders, and the thread or draft you had open comes back when the dialog closes.
 
+**Short of memory, disk or CPU.** Each computer also reports its own load. While one runs low on
+memory or disk space or is overloaded, a notice at the bottom of the sidebar (a pill on the
+phone) names it and the agents using the most, each with a Stop. See
+[load-warnings.md](load-warnings.md).
+
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
 **asleep** instead of offline. Nothing warns about it, and the app never waits for it: if it is
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
+
+## Naming a computer
+
+A computer goes by its host name until you name it (ADR-141). To rename it, use the pencil on its
+row in **Settings → Hosts**, **Rename …** in the hosts menu (for the computer in use), or its row
+in Settings → Devices, or run this on the computer itself:
+
+```sh
+reind name               # print the name
+reind name "Big box"     # rename it (at most 64 characters, 40 in Chinese or Japanese, one line)
+reind name --reset       # use the host name again
+```
+
+`reind name` works whether or not rein is running; a running computer picks the name up within
+two seconds. Every device shows the new name at once: the sidebar's folder headers and row chips,
+the hosts menu and Settings. Leaving the name empty in the dialog gives the computer its host
+name back.
+
+The computer keeps its name. While this device is connected to it, a rename goes to the computer,
+which tells your other devices and rein-connect. A computer that is out of reach is renamed on
+rein-connect, and takes the name the next time it connects. If it was also renamed on the computer
+itself meanwhile (with `reind name`), the computer's name wins, and signing the computer in again
+never undoes either. A computer running an older rein can still be renamed through rein-connect,
+for your other devices; update it so it keeps the name and can be renamed from there too. A name
+given to a computer's row in Settings → Devices before this existed becomes the computer's name
+once rein-connect is updated. Only the computer itself, an app signed in to your account, or a
+device paired with the **admin** permission can rename a computer. Two computers that start with
+the same name, such as two PCs whose WSL distributions are both "Ubuntu", stay two computers on
+your account. Renaming a computer never moves its threads, projects or shared MCP servers: those
+belong to its host, which keeps its host name underneath.
 
 ## Removing a computer on this device
 
@@ -74,6 +118,9 @@ threads this device saved from it. It stays on your account and on your other de
 device no longer updates rein or its harnesses there either: Settings → Harnesses and the version
 column say it was removed here, and Update all leaves it out. **Add back** in the same row connects
 to it again. Signing out forgets the list.
+
+A computer wiped or reinstalled without `reind logout` first shows up as a new computer; remove
+the old one in **Settings → Devices**.
 
 ## New threads
 

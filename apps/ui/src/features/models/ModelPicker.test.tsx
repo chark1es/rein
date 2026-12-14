@@ -2,12 +2,14 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
+import { ensureNamespaces } from "@/lib/i18n";
 import { threadModeChoices } from "@/lib/threadControls";
 import { installPopupStubs } from "@/test/popups";
 
 import { type ModelPickerGroup, ModelPickerList } from "./ModelPicker";
+
+await ensureNamespaces(["composer"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

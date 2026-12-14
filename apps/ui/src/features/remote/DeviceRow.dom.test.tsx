@@ -2,10 +2,12 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ConnectDevice } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import "@/lib/i18n";
 import { DeviceRow } from "./SettingsRemote";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(cleanup);
 

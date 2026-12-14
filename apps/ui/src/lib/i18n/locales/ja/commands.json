@@ -134,7 +134,13 @@
       "regenerateTitle": "タイトルを再生成",
       "sideChat": "サイドで質問する…",
       "moveToProject": "プロジェクトへ移動…",
-      "turnIntoProject": "チャットをプロジェクトにする"
+      "turnIntoProject": "チャットをプロジェクトにする",
+      "addToGroup": "グループに追加…",
+      "moveToGroup": "別のグループへ移動…",
+      "removeFromGroup": "グループから外す",
+      "renameGroup": "グループ名を変更…",
+      "ungroup": "グループを解除",
+      "newThreadInGroup": "グループに新しいスレッド"
     },
     "footer": {
       "move": "選択",
@@ -157,7 +163,9 @@
       "moveMenu": "@ または / メニュー内を移動",
       "insert": "ハイライトされた項目を挿入",
       "closeMenu": "@ または / メニューを閉じる",
-      "closeDialog": "ダイアログを閉じる、または戻る"
+      "closeDialog": "ダイアログを閉じる、または戻る",
+      "acceptSuggestion": "候補のプロンプトを使う",
+      "dismissSuggestion": "候補のプロンプトを閉じる"
     }
   }
 }

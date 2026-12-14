@@ -364,7 +364,8 @@ body {
   background: var(--fill);
   color: var(--fg);
 }
-.q-ibtn[disabled] {
+.q-ibtn[disabled],
+.q-ibtn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -1094,7 +1095,11 @@ body {
   right: 6px;
 }
 .q-row.sel::before,
-.q-row.sel + .q-row::before {
+.q-row.sel + .q-row::before,
+.q-row.swept::before,
+.q-row.swept + .q-row::before,
+.q-row.picked::before,
+.q-row.picked + .q-row::before {
   opacity: 0;
 }
 @media (hover: hover) {
@@ -1903,6 +1908,50 @@ body {
 .q-stash:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
+}
+/* A suggested next prompt (ADR-143): the Tab keycap beside the composer's
+   footer actions takes it. Quiet like the stash button; it never takes focus. */
+.q-suggest-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--fg-3);
+}
+.q-suggest-tab:hover {
+  background: var(--hover);
+  color: var(--fg-2);
+}
+/* The phone's tap target for the same: a small labelled pill on its own line
+   above the input row, so it never reads as a second send button and the
+   ghost text keeps the row's full width. */
+.q-ph-suggest {
+  display: flex;
+  justify-content: flex-end;
+}
+.q-suggest-use {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--fg-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.q-suggest-use::after {
+  /* A 44px touch target around the 28px pill. */
+  content: "";
+  position: absolute;
+  inset: -8px 0;
+}
+.q-suggest-use:active {
+  background: var(--hover);
 }
 /* A sidebar thread held over the composer it would be referenced in. */
 .q-composer.q-drop-ref {
@@ -8469,6 +8518,19 @@ html.q-scanning #root {
   margin: 0 0 12px;
   max-width: 46ch;
 }
+.q-pv-via {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A server's address never shrinks for the note beside it. */
+.q-pv-bar .q-pv-name:has(+ .q-pv-via) {
+  flex: none;
+  max-width: 60%;
+}
 .q-pv-full-bar {
   flex: none;
   display: flex;
@@ -10774,6 +10836,17 @@ button.q-upd-notes {
 .q-row:has(.q-row-tools > :nth-child(2)) {
   --row-tools-w: 24px;
 }
+/* Select mode (ADR-146): a tap picks the row, so its tools step aside and
+   hovering keeps the time and the title's full width. */
+.q-row-tools[hidden] {
+  display: none;
+}
+.q-row:has(.q-row-tools[hidden]) .q-row-time {
+  visibility: visible;
+}
+.q-row:has(.q-row-tools[hidden]) .q-row-title {
+  padding-right: 0;
+}
 
 /* One label column and one control column. Inputs and selects fill the
    control column, so they start at one x; switches, values and buttons sit at
@@ -11444,9 +11517,71 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--accent-tx);
 }
-/* A range action sweeping over rows (press Settle and drag). */
-.q-row.swept {
+/* A range action sweeping over rows (press Settle and drag), and rows
+   picked for a bulk action (ADR-146): the accent's soft fill, apart from the
+   open row's grey. It wins over the hover and the open row's fills, the
+   sidebar's included (in dark mode too), so a picked row under the pointer,
+   or the open row once picked, still reads picked. */
+.q-row.swept,
+.q-row.picked,
+.q-side .q-row.swept,
+.q-side .q-row.picked,
+.dark .q-side .q-row.swept,
+.dark .q-side .q-row.picked {
   background: var(--accent-soft);
+}
+/* Select mode's tick, in the state slot where the project's letters sit. */
+.q-row-pick {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--line-strong);
+  color: var(--accent-fg);
+}
+.q-ph-pg .q-row-pick {
+  width: 20px;
+  height: 20px;
+}
+.q-row.picked .q-row-pick {
+  background: var(--accent);
+  box-shadow: none;
+}
+/* The phone's Select bar, in the tab bar's place: Done and the count, then
+   the tab-shaped actions. */
+.q-ph-selbar {
+  align-items: center;
+  gap: 2px;
+  padding-inline: 4px 8px;
+}
+.q-ph-selbar-done {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--fg-2);
+  border-radius: 999px;
+}
+.q-ph-selbar-count {
+  flex: 1.4;
+  min-width: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ph-selbar .q-ph-tab {
+  color: var(--fg-2);
+}
+.q-ph-selbar .q-ph-tab:disabled,
+.q-ph-selbar .q-ph-tab[data-disabled] {
+  color: var(--fg-3);
+  opacity: 0.5;
 }
 .q-drag-bound {
   position: absolute;
@@ -11566,6 +11701,12 @@ button.q-upd-notes {
 .q-row-pin {
   flex: none;
   color: var(--fg-3);
+}
+/* A row whose agent the load notice names (ADR-140). */
+.q-row-load {
+  display: inline-flex;
+  flex: none;
+  color: var(--warn);
 }
 /* Outside a project folder, line 2 leads with the project, so it can run
    long: the meta ellipsizes after the branch has given way, and the status
@@ -12306,4 +12447,204 @@ button.q-upd-notes {
   font-size: 12px;
   font-weight: 400;
   color: var(--fg-3);
+}
+
+/* Thread groups (ADR-145): a heading over the group's rows in Pinned and
+   Active. Neutral like a project folder; only the needs-you word and a drop
+   target take the accent. */
+.q-tg + .q-tg {
+  margin-top: 4px;
+}
+.q-tg + .q-rows,
+.q-rows + .q-tg {
+  margin-top: 8px;
+}
+.q-tg-h {
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.q-tg-tog {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  cursor: default;
+  transition: background var(--duration-micro);
+}
+.q-tg-ic {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-tg-nm {
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-tg-grow {
+  flex: 1;
+}
+.q-tg-ct {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-tg-urg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-tg-urg.needsYou,
+.q-tg-urg.unread {
+  color: var(--accent-tx);
+}
+.q-tg-chev {
+  flex: none;
+  color: var(--fg-3);
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+.q-tg-more {
+  position: absolute;
+  right: 26px;
+  width: 24px;
+  height: 24px;
+  opacity: 0;
+  background: var(--bg-side);
+  transition: opacity var(--duration-micro);
+}
+/* Phone: a 44 px heading in thumb reach, its ⋯ always shown. */
+.q-tg-ph .q-tg-tog {
+  height: 44px;
+  padding: 0 52px 0 16px;
+  border-radius: 0;
+  font-size: 15px;
+}
+.q-tg-ph .q-tg-ct,
+.q-tg-ph .q-tg-urg {
+  font-size: 14px;
+}
+.q-tg-ph .q-tg-more {
+  right: 8px;
+  width: 44px;
+  height: 44px;
+  opacity: 1;
+  background: transparent;
+}
+@media (hover: hover) {
+  .q-tg-tog:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-tog:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-tg-h.act .q-tg-nm {
+  color: var(--fg);
+}
+.q-tg-tog[aria-expanded="false"] .q-tg-chev {
+  transform: rotate(-90deg);
+}
+.q-tg-h:hover .q-tg-more,
+.q-tg-h:focus-within .q-tg-more,
+.q-tg-more[data-state="open"] {
+  opacity: 1;
+}
+/* The ⋯ never covers a folded group's status or count: they make room. */
+.q-tg-h:hover .q-tg-urg,
+.q-tg-h:focus-within .q-tg-urg,
+.q-tg-h:hover .q-tg-ct,
+.q-tg-h:focus-within .q-tg-ct {
+  margin-inline-end: 26px;
+}
+@media (hover: hover) {
+  .q-tg-more:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-h[data-drop-target] .q-tg-tog {
+  color: var(--accent-tx);
+  background: var(--accent-soft);
+}
+.q-tg-h[data-drop-target] .q-tg-ic,
+.q-tg-h[data-drop-target] .q-tg-chev {
+  color: var(--accent-tx);
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-tg-chev {
+    transition: none;
+  }
+}
+/* Add to group: the groups to pick, then Create group. */
+.q-tg-pick {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.q-tg-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+}
+.q-tg-pick-nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.q-tg-pick-row[aria-selected="true"] {
+  background: var(--sel);
+}
+@media (hover: hover) {
+  .q-tg-pick-row:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-pick-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-tg-pick-row:disabled {
+  opacity: 0.45;
+}
+.q-tg-create {
+  color: var(--fg-2);
+}
+@media (pointer: coarse) {
+  .q-tg-pick-row {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+/* The new-thread draft says which group the thread joins. */
+.q-nt-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--fg-2);
 }

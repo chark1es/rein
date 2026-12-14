@@ -39,8 +39,10 @@ import {
   useSkills,
 } from "@/features/skills/store";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { LibraryErrorBanner } from "./LibraryErrorBanner";
+
+await ensureNamespaces(["dialogs", "library", "settings"]);
 
 const github: McpServerView = {
   id: "srv_1",
@@ -61,6 +63,7 @@ const github: McpServerView = {
   shared_to: [],
   imported_from: null,
   updated_at: "2026-11-13T10:00:00.000Z",
+  apps_enabled: true,
 };
 
 const inventory: SkillInventory = {

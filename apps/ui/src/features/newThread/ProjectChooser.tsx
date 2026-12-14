@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
+import { moveDraftAfterAdd, moveDraftTo, moveDraftToChat } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {
@@ -20,8 +21,6 @@ import {
   closeNewThreadChooser,
   connectedMachines,
   openAddProject,
-  openNewChat,
-  openNewThreadOn,
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
@@ -228,9 +227,10 @@ export function useProjectChooser(
   // "Add project…" (here or on the inbox start screen) continues into a new
   // thread when the Add project dialog closes, in the project that add named
   // (`markAdded`) and on the computer it was added on: `closeAddProject`
-  // opens it through `openNewThread`, which binds the draft to that
-  // computer (ADR-134). A background clone's toast offers "Start a thread"
-  // instead of opening a draft minutes later.
+  // makes the move decided here (`moveDraftAfterAdd`), which binds the draft
+  // to that computer (ADR-134) and keeps its group (ADR-145). A background
+  // clone's toast offers "Start a thread" instead of opening a draft
+  // minutes later.
 
   const choose = (row: ChooserRow) => {
     switch (row.kind) {
@@ -238,7 +238,8 @@ export function useProjectChooser(
         const machine = machineOf(row.project.host);
         // The draft offers the project's other computers (ADR-134).
         const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
-        openNewThreadOn(
+        // A draft moving to another project keeps its group (ADR-145).
+        moveDraftTo(
           {
             machine,
             host: splitThreadId(row.project.host).threadId,
@@ -250,11 +251,12 @@ export function useProjectChooser(
         return;
       }
       case "chat":
-        openNewChat();
+        moveDraftToChat();
         onClose();
         return;
       case "add":
-        beginAddThenThread();
+        // The draft's group goes along to the project the add names (ADR-145).
+        beginAddThenThread(moveDraftAfterAdd());
         closeNewThreadChooser();
         onClose();
         openAddProject();

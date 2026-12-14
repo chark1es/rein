@@ -118,7 +118,7 @@ describe("a demo session", () => {
     await expect(connect.listProviders("https://rein.spwnd.dev")).rejects.toThrow(
       "Not available in demo mode.",
     );
-    const push = await import("@/features/notifications/devicePush");
+    const push = await import("@/features/notifications/devicePushLabels");
     expect(push.deviceToggleUsable(null, true, false)).toBe(false);
     expect(push.deviceStatusLine(null, true)).toBe("Not available in demo mode.");
 

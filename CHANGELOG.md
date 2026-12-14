@@ -17,7 +17,82 @@ All notable changes to rein are recorded here. The format follows
   agent, which can ask which harnesses and models each computer has. The child runs there as a
   thread of its own; its questions ask on your thread's card, and you can stop it or follow it up
   from here.
+- **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
+  Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
+  for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
+  applies to when not all. On the phone, long-press a thread and choose **Select**: tap threads to
+  pick them and use the bar at the bottom to settle, snooze or pin them. Escape, the bar's close
+  button or opening a thread ends the selection. Press-and-drag from a row's Settle button now
+  also works while threads from several computers are listed. Each computer gets its own threads'
+  requests, side by side, so one that is slow or offline holds up no other, and each request and
+  its Undo reach that thread's computer even if another comes to the front meanwhile; anything
+  that did not change is said once, with the computer and the reason, and Settle, Snooze and
+  Unpin keep their one Undo (ADR-146).
+- **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test
+  and cleanup commands, worktree defaults (base branch, submodules) and an icon in `rein.json`.
+  Run an action from the ▷ menu in the thread header (on a phone, at the top of the ⋯ menu); its
+  output opens in a terminal. A setup action runs when rein creates a worktree for your thread, and
+  cleanup runs in a thread's worktree when it settles. Nothing runs until you review the file's
+  commands and approve that exact content on that computer; if the file changes, even while an
+  earlier command runs, rein asks again before the next one starts. Commands work as written on
+  Windows `cmd.exe`, quotes included, and finish there with nobody watching; a command of several
+  lines runs each line in turn, so `npm ci` on one line and `npm run build` on the next both run.
+  **Settings → Projects** shows each project's file and lets a project or the computer override its
+  settings. See [docs/project-config.md](docs/project-config.md).
+- **See a dev server running on another computer, from any device.** When the agent or a terminal
+  in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
+  `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
+  through a local forward on the desktop and phone apps, which carry the page over the same
+  encrypted connection (hot reload included). The phone's button reads **Open on this device**.
+  The hosted web app lists the servers and says to open them in the desktop or phone app. Each
+  computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
+  opening a server from another device needs terminal access. The computer checks that the port
+  still belongs to the thread right before each connection, and reaches it only on the address
+  the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
+  brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
+  looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+- **MCP Apps in threads.** A tool that comes with an MCP App now shows it under the tool call, on
+  the desktop, the phone and the web app, also through rein-connect. The app runs sandboxed with
+  only the network it declared, can call only its own server's tools as far as the thread could,
+  and asks you before a tool that changes things, a link or a message to the thread, showing the
+  exact arguments. Your computer looks the app up in its own thread history, so a device can't
+  point it at another server, and an app stops for good once its server is given another endpoint
+  (a new value for one of its variables or headers counts) or replaced. A rename keeps it. For a
+  shared server, the computer that owns it does the checking. A shared server never takes the name
+  of one you set up yourself. Turn a server's apps off in Settings → MCP; open apps close at once,
+  and the switch stays with that server through a rename or a shared server's new name here. See [docs/mcp.md](docs/mcp.md#mcp-apps).
+- **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
+  "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text (`$A[i][j]$` is still
+  math), and copying keeps the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
+  quotes too. Turn it off in Settings → Appearance to see the TeX as written. It loads only
+  when a reply has math.
+- **A notice when a computer runs short.** When one of your computers is low on memory or disk
+  space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
+  and names the computer. It lists the agents using the most, with a **Stop** that ends one to
+  free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
+  until tomorrow; a worse problem shows again. A message queued behind a stopped agent runs
+  once, on a fresh agent (with the conversation, for a harness that cannot resume one), and Stop
+  only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
+  every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
+  your other programs when memory runs out. See docs/load-warnings.md.
 
+- **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
+  **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
+  computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
+  A computer that is out of reach takes the name the next time it connects, and signing it in again
+  keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
+  computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
+  name again (ADR-141).
+- **Thread groups (Labs).** Turn on **Settings → Labs → Thread groups** for a computer to keep
+  threads with a shared goal together in the sidebar, across projects and computers, as in T3
+  Code. Add a thread from its menu, the palette or by dragging it onto a group; take it out the
+  same way. A group's heading folds away and then says its most urgent status, and its menu
+  renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
+  A group whose threads are all settled is no longer offered. Each computer has its own switch,
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back and has sent its
+  up-to-date list; an ungroup delivered late leaves threads added to the group since, and a
+  late pin skips a thread that left the group. Unpin group offers one Undo for the whole group.
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
@@ -31,6 +106,14 @@ All notable changes to rein are recorded here. The format follows
 - **A colour per computer.** Give each computer one of six colours. It is saved on that computer,
   so every device shows it as a small square next to its threads and folders, and you can tint
   the title bar with the open thread's computer colour.
+- **Suggested next prompt.** After a Claude Code or Codex turn finishes, the empty composer shows
+  the message you're likely to send next, in place of its placeholder. Press Tab or Right Arrow
+  to take it into the box, or Escape to dismiss it; on a phone, tap **Use suggestion**. Nothing
+  is sent until you send it. Each suggestion is one cached request against your plan, made the
+  way the harness itself makes it, and skipped near your account's limits. Turn it off per
+  computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
+  0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
+  are never saved to disk.
 
 ### Changed
 
@@ -44,6 +127,18 @@ All notable changes to rein are recorded here. The format follows
   yet.
 - **Deny and Cancel on an approval card mean deny and cancel.** A harness's Deny or Cancel button
   (Codex's, for one) used to approve.
+- MCP tool hints (`readOnlyHint` and the rest) now use MCP's spelling: a server's read-only hint
+  was being dropped, and harnesses never saw rein's own.
+- **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP
+  servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
+  `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background
+  watchers and non-startup translation namespaces now load on demand with skeletons and idle
+  preloading, cutting the startup bundle from 896.4 KB to 448.3 KB gzip (−50.0%). `bundle:check`
+  now enforces a 520 KB gzip startup budget, verifies emitted module IDs against lazy-only modules,
+  guards startup code against non-startup i18n namespaces, and checks that every lazy screen awaits
+  each namespace its code reads, so no screen shows a raw key on its first render. A dialog whose
+  code is already loaded opens at once, and focus returns to whatever opened a dialog when it closes
+  ([docs/performance.md](docs/performance.md)).
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
   and "or start without a project" sits under it. When the sentence does not fit, it stacks. The
@@ -52,6 +147,12 @@ All notable changes to rein are recorded here. The format follows
   worktree**, **From origin** and the permission mode. A draft opened over a thread gets the same
   heading. On a phone the heading sits in the middle of the screen with the computer under it,
   and the composer waits at the bottom. The box asks "Ask anything".
+
+### Fixed
+
+- **Two computers with the same name stay two computers.** Signing a second computer in under a
+  name another signed-in computer already uses, such as "Ubuntu" on two PCs, no longer takes over
+  the first computer's place on your account (ADR-141).
 
 ## 2.6.0 — 2026-12-12
 

@@ -43,6 +43,7 @@ pub mod blobs;
 pub mod chats;
 pub mod cli;
 pub(crate) mod coalesce;
+pub mod computer_name;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
@@ -57,6 +58,7 @@ pub mod harness_models;
 pub mod harness_setup;
 pub mod harness_versions;
 pub mod harnesses;
+pub mod host_load;
 pub mod host_update;
 pub mod hosts;
 pub mod import;
@@ -64,6 +66,7 @@ pub mod issue_links;
 pub mod journal;
 pub mod legacy;
 pub mod linear;
+pub mod local_servers;
 pub mod machine_appearance;
 pub mod mcp;
 pub mod mcp_peers;
@@ -73,6 +76,7 @@ pub mod message_images;
 pub mod network_access;
 pub mod pr_links;
 pub mod process_tree;
+pub mod project_config;
 pub mod projects;
 pub mod provider_switch;
 pub mod remote;
@@ -158,6 +162,10 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             .await
         }
         Command::Logout => logout(&config).await,
+        Command::Name { name, reset } => {
+            println!("{}", name_command(&config.data_dir, name, reset)?);
+            Ok(())
+        }
         Command::Pair {
             direct,
             label,
@@ -193,6 +201,53 @@ fn daemon_identity(config: &Config) -> anyhow::Result<rein_transport::keys::Devi
     .map_err(|error| anyhow::anyhow!("load the transport identity: {error}"))
 }
 
+/// `reind name` (ADR-141): shows the computer's name, or renames it in the
+/// name file, which a running daemon reads within seconds. Returns what to
+/// print.
+pub fn name_command(
+    data_dir: &std::path::Path,
+    name: Option<String>,
+    reset: bool,
+) -> anyhow::Result<String> {
+    let host_name = hosts::local_host_name();
+    if reset {
+        computer_name::rename_on_disk(data_dir, None)?;
+        return Ok(format!(
+            "This computer goes by its host name again: {host_name}."
+        ));
+    }
+    let Some(raw) = name else {
+        let stored = computer_name::read(data_dir)?;
+        return Ok(match stored.name {
+            Some(name) => name,
+            None => format!("{host_name} (the host name)"),
+        });
+    };
+    let name = rein_protocol::normalize_computer_name(&raw)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("the name is empty; use `reind name --reset` for the host name")
+        })?;
+    computer_name::rename_on_disk(data_dir, Some(name.clone()))?;
+    Ok(format!(
+        "Renamed this computer to {name}. Your devices show it while rein runs here."
+    ))
+}
+
+/// Takes a `--name` given to `reind login` or `reind up` as the computer's
+/// name (ADR-141), so it signs in under it and keeps it.
+fn name_from_flag(config: &Config, name: Option<&str>) -> anyhow::Result<()> {
+    let Some(raw) = name else {
+        return Ok(());
+    };
+    if let Some(name) =
+        rein_protocol::normalize_computer_name(raw).map_err(|error| anyhow::anyhow!("{error}"))?
+    {
+        computer_name::rename_on_disk(&config.data_dir, Some(name))?;
+    }
+    Ok(())
+}
+
 /// The connect client the CLI commands use: the transport identity's Noise key
 /// is registered, the separate connect identity signs.
 fn connect_client(config: &Config) -> anyhow::Result<remote::ConnectClient> {
@@ -211,6 +266,7 @@ async fn login(
     provider: &str,
     machine_name: Option<&str>,
 ) -> anyhow::Result<()> {
+    name_from_flag(config, machine_name)?;
     let client = connect_client(config)?;
     println!("Requesting a device code from {connect} ...");
     let outcome = client
@@ -269,6 +325,7 @@ async fn up(
     no_service: bool,
     explicit_data_dir: bool,
 ) -> anyhow::Result<()> {
+    name_from_flag(config, machine_name)?;
     let client = connect_client(config)?;
     if client.is_logged_in() {
         println!("This computer is already signed in to rein-connect.");
@@ -592,6 +649,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::{computer_name, harnesses, hosts, name_command};
     use crate::remote::{ConnectClient, Credentials, ProofKey};
 
     /// A computer signed in to `connect` as `device-1` on `machine-1`.
@@ -779,5 +837,184 @@ mod tests {
             super::direct_scopes(&[]),
             vec![PairScope::View, PairScope::Approve]
         );
+    }
+
+    #[test]
+    fn reind_name_shows_renames_and_resets_without_a_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = hosts::local_host_name();
+        assert_eq!(
+            name_command(dir.path(), None, false).unwrap(),
+            format!("{host} (the host name)")
+        );
+        name_command(dir.path(), Some("  Big box ".into()), false).unwrap();
+        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
+        let stored = computer_name::read(dir.path()).unwrap();
+        assert!(
+            stored.pending,
+            "the running daemon still has to tell rein-connect"
+        );
+
+        let too_long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
+        assert!(name_command(dir.path(), Some(too_long), false).is_err());
+        assert!(name_command(dir.path(), Some("   ".into()), false).is_err());
+        assert!(name_command(dir.path(), Some("a\nb".into()), false).is_err());
+        assert_eq!(name_command(dir.path(), None, false).unwrap(), "Big box");
+
+        name_command(dir.path(), None, true).unwrap();
+        assert_eq!(
+            name_command(dir.path(), None, false).unwrap(),
+            format!("{host} (the host name)")
+        );
+    }
+
+    /// A machine read that began before a rename here was pushed answers
+    /// with the name from before. It must not be taken as a rename made
+    /// through rein-connect and put back over the name that won (ADR-141).
+    #[tokio::test]
+    async fn a_machine_read_older_than_a_pushed_rename_is_not_taken() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user": {"id": "user-1", "email": null, "display_name": null, "avatar_url": null},
+                "devices": [],
+            })))
+            .mount(&server)
+            .await;
+        let machine = rein_protocol::MachineSummary {
+            id: "machine-1".into(),
+            name: "One".into(),
+            online: true,
+            last_seen: None,
+            last_seen_at: None,
+            online_since: None,
+            daemon_device_id: None,
+            hosts: Vec::new(),
+            addresses: Vec::new(),
+            account_trusted: false,
+        };
+        // The list answers late, with the name the two agreed on before.
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([machine]))
+                    .set_delay(std::time::Duration::from_millis(1500)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        computer_name::write(
+            dir.path(),
+            &computer_name::Stored {
+                name: Some("One".into()),
+                synced: Some("One".into()),
+                pending: false,
+            },
+        )
+        .unwrap();
+        let client = signed_in_computer(dir.path(), &server.uri());
+        let hosts = std::sync::Arc::new(
+            hosts::HostInventory::detect(std::sync::Arc::new(
+                harnesses::StaticHarnessCatalog::new(),
+            ))
+            .with_local(rein_protocol::HostId::new("host_box"), "box"),
+        );
+        let names = computer_name::ComputerNames::load(dir.path(), std::sync::Arc::clone(&hosts));
+
+        let read = {
+            let names = std::sync::Arc::clone(&names);
+            let hosts = std::sync::Arc::clone(&hosts);
+            tokio::spawn(async move {
+                crate::remote::peers::refresh(&client, &hosts, &names)
+                    .await
+                    .map(|_| ())
+            })
+        };
+        // While the read is out: renamed here, and rein-connect took it.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        names.rename(Some("Two".into())).unwrap();
+        names.pushed_for_test("Two", "Two");
+        read.await.unwrap().unwrap();
+
+        assert_eq!(hosts.computer_name(), "Two");
+        assert_eq!(
+            computer_name::read(dir.path()).unwrap(),
+            computer_name::Stored {
+                name: Some("Two".into()),
+                synced: Some("Two".into()),
+                pending: false,
+            }
+        );
+    }
+
+    /// A rein-connect older than computer names has no rename route: it
+    /// answers 404 with no code of its own, which a current one never does.
+    #[tokio::test]
+    async fn an_older_rein_connect_is_told_apart_from_a_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "code": "machine_not_found",
+                "message": "machine does not exist",
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = signed_in_computer(dir.path(), &server.uri());
+        let older = client.rename_machine("Big box").await.unwrap_err();
+        assert!(computer_name::is_older_relay(&older), "{older:#}");
+        let refused = client.rename_machine("Big box").await.unwrap_err();
+        assert!(!computer_name::is_older_relay(&refused), "{refused:#}");
+    }
+
+    /// A rename made here reaches rein-connect, and the answer marks the two
+    /// in step (ADR-141).
+    #[tokio::test]
+    async fn a_rename_made_here_is_given_to_rein_connect() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"name": "Big box"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "machine_id": "machine-1",
+                "name": "Big box",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = std::sync::Arc::new(signed_in_computer(dir.path(), &server.uri()));
+        let hosts = std::sync::Arc::new(
+            hosts::HostInventory::detect(std::sync::Arc::new(
+                harnesses::StaticHarnessCatalog::new(),
+            ))
+            .with_local(rein_protocol::HostId::new("host_box"), "box"),
+        );
+        let names = computer_name::ComputerNames::load(dir.path(), hosts);
+        names.rename(Some("Big box".into())).unwrap();
+        let task = tokio::spawn(std::sync::Arc::clone(&names).run(client));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stored = computer_name::read(dir.path()).unwrap();
+            if !stored.pending {
+                assert_eq!(stored.synced.as_deref(), Some("Big box"));
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never pushed");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        task.abort();
     }
 }

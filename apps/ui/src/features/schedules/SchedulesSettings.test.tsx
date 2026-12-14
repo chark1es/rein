@@ -2,7 +2,6 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type {
@@ -14,10 +13,13 @@ import type {
   ScheduleTask,
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 
 import { SchedulesSettings } from "./SchedulesSettings";
 import { resetSchedulesStore, setSchedulesRequesterForTests } from "./store";
+
+await ensureNamespaces(["dialogs", "settings"]);
 
 function task(patch: Partial<ScheduleTask> = {}): ScheduleTask {
   return {

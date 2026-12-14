@@ -406,6 +406,7 @@ async fn create_thread(client: &mut Client, dir: &std::path::Path, prompt: &str)
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await;
     match response {

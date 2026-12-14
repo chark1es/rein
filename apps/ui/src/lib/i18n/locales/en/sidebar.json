@@ -98,7 +98,8 @@
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."
     },
-    "removeHere": "Remove {{name}} from this device"
+    "removeHere": "Remove {{name}} from this device",
+    "rename": "Rename {{name}}…"
   },
   "snoozed": {
     "wakesIn": "wakes in {{age}}",
@@ -209,6 +210,62 @@
     "showMore_one": "Show {{count, number}} more",
     "showMore_other": "Show {{count, number}} more"
   },
+  "groups": {
+    "label": "Group {{name}}",
+    "actionsLabel": "Actions for group {{name}}",
+    "actionsTitle": "Group actions",
+    "toggle": "Open or close {{name}}",
+    "rename": "Rename group…",
+    "pin": "Pin group",
+    "unpin": "Unpin group",
+    "unpinConfirm": {
+      "title": "Unpin “{{name}}”?",
+      "body": "Every pinned thread in this group moves out of Pinned, on each computer that has one."
+    },
+    "newThread": "New thread in group",
+    "ungroup": "Ungroup",
+    "urgency": {
+      "needsYou": "Needs you",
+      "unread": "Unread",
+      "working": "Working"
+    },
+    "addToGroup": "Add to group…",
+    "moveToGroup": "Move to group…",
+    "removeFromGroup": "Remove from group",
+    "dialog": {
+      "addTitle": "Add to group",
+      "moveTitle": "Move to group",
+      "description": "A group keeps threads with a shared goal together, across projects and computers.",
+      "search": "Group name",
+      "placeholder": "Find a group or name a new one",
+      "create": "Create group “{{name}}”",
+      "createShort": "Create group",
+      "none": "No groups yet. Type a name to create one.",
+      "noMatch": "No group is called that. Create it below.",
+      "add": "Add",
+      "move": "Move"
+    },
+    "renameDialog": {
+      "title": "Rename group",
+      "description": "The new name shows on every computer with a thread in this group.",
+      "name": "Name",
+      "save": "Rename"
+    },
+    "draft": "Joins {{name}}",
+    "draftRemove": "Start it outside the group",
+    "draftSkipped": "Starts outside {{name}}. This computer has thread groups off.",
+    "toasts": {
+      "joinFailed": "Couldn’t add the thread to the group",
+      "leaveFailed": "Couldn’t take the thread out of its group",
+      "renameFailed": "Couldn’t rename the group",
+      "ungroupFailed": "Couldn’t ungroup the threads",
+      "noComputer": "No computer with this group is online to start a thread on.",
+      "notSaved": "Group changes for offline computers can’t be saved on this device",
+      "notSavedHow": "They still reach each computer when it’s back, while rein stays open. Closing rein loses them."
+    },
+    "count_one": "{{count, number}} thread",
+    "count_other": "{{count, number}} threads"
+  },
   "menu": {
     "pin": "Pin thread",
     "unpin": "Unpin thread",
@@ -248,7 +305,9 @@
   "unpinConfirm": {
     "title": "Unpin “{{title}}”?",
     "titleUntitled": "Unpin this thread?",
-    "body": "It moves out of Pinned. You can undo it for a few seconds."
+    "body": "It moves out of Pinned. You can undo it for a few seconds.",
+    "titleMany_one": "Unpin {{count, number}} thread?",
+    "titleMany_other": "Unpin {{count, number}} threads?"
   },
   "customSnooze": {
     "title": "Custom snooze",
@@ -277,7 +336,9 @@
       "settle": "Settle",
       "unsettle": "Un-settle",
       "wake": "Wake",
-      "reorder": "Reorder"
+      "reorder": "Reorder",
+      "group": "Add to group",
+      "ungroup": "Remove from group"
     }
   },
   "arrange": {
@@ -332,5 +393,121 @@
     "moveNote": "Files stay where they are, including a worktree the thread made. The next turn starts a fresh session there with the conversation so far.",
     "moveChatNote": "The chat's folder stays where it is. To keep working in it as a project, choose Turn into project instead.",
     "move": "Move"
+  },
+  "load": {
+    "label": "Computer load",
+    "title": {
+      "memory": {
+        "elevated": "Low on memory",
+        "severe": "Almost out of memory"
+      },
+      "disk": {
+        "elevated": "Low on disk space",
+        "severe": "Almost out of disk space"
+      },
+      "cpu": {
+        "elevated": "Overloaded",
+        "severe": "Badly overloaded"
+      }
+    },
+    "memoryFree": "{{size}} of memory left",
+    "diskFree": "{{size}} free on disk",
+    "cpuWaiting": "Work is waiting for the CPU",
+    "onComputers": "On {{computers}}",
+    "heaviest": "Using the most",
+    "agentOf": "{{harness}} agent",
+    "cores_one": "{{cores}} core",
+    "cores_other": "{{cores}} cores",
+    "stop": "Stop",
+    "stopping": "Stopping…",
+    "stopped": "Stopped",
+    "stopLabel": "Stop the agent of {{title}}",
+    "stopConfirmTitle": "Stop this agent?",
+    "stopConfirmBody": "The agent of “{{title}}” on {{computer}} stops: its running turn ends and every process it started is closed. The thread stays, and your next message starts the agent again.",
+    "stopFailed": "Couldn't stop the agent of “{{title}}”",
+    "showDetails": "Show the agents using the most",
+    "hideDetails": "Hide the agents",
+    "hideMenu": "Hide this notice",
+    "hide": "Hide",
+    "hideUntilClear": "Until it clears",
+    "hideHour": "For 1 hour",
+    "hideTomorrow": "Until tomorrow",
+    "hideUntilClearLong": "Hide until it clears",
+    "hideHourLong": "Hide for 1 hour",
+    "hideTomorrowLong": "Hide until tomorrow",
+    "swipeHint": "Swipe the notice aside to hide it until it clears.",
+    "pillLabel": "{{title}}. {{details}}. Show details",
+    "rowMemory": "Using {{size}} while memory is short",
+    "rowMemoryOverloaded": "Using {{size}} of memory while the computer is overloaded",
+    "rowCpu_one": "Using {{cores}} core while the computer is overloaded",
+    "rowCpu_other": "Using {{cores}} cores while the computer is overloaded"
+  },
+  "settingsNav": {
+    "back": "Back to threads",
+    "backTitle": "Back to threads  Esc",
+    "backToSettings": "Back to Settings",
+    "search": "Search settings",
+    "clearSearch": "Clear search",
+    "searchEmpty": "No matching settings",
+    "tools": "Tools",
+    "harnessUpdates": "Harness updates available",
+    "hostsCount": "{{hosts}}, {{devices}}",
+    "hostCount_one": "{{count, number}} host",
+    "hostCount_other": "{{count, number}} hosts",
+    "deviceCount_one": "{{count, number}} device",
+    "deviceCount_other": "{{count, number}} devices",
+    "groups": {
+      "Machines": "Machines",
+      "Account": "Account"
+    },
+    "sections": {
+      "general": "General",
+      "appearance": "Appearance",
+      "notifications": "Notifications",
+      "chat": "Chat",
+      "shortcuts": "Shortcuts",
+      "threads": "Threads",
+      "schedules": "Scheduled tasks",
+      "source-control": "Source control",
+      "hosts": "Hosts & devices",
+      "harnesses": "Harnesses",
+      "worktrees": "Worktrees",
+      "providers": "Providers",
+      "resume": "Auto-resume",
+      "forges": "Forges",
+      "labs": "Labs",
+      "account": "Account & relay",
+      "access": "Sharing & access",
+      "memory": "Memory",
+      "voice": "Voice",
+      "projects": "Projects"
+    },
+    "addMcp": "Add MCP server",
+    "mcpServers": "MCP servers",
+    "skills": "Skills"
+  },
+  "mcpStatus": {
+    "unreachable": "Unreachable",
+    "sharedFrom": "Shared from {{host}}",
+    "needsCredential": "Needs credential",
+    "ready": "Healthy",
+    "starting": "Starting",
+    "error": "Error",
+    "disabled": "Off",
+    "remote": "Remote",
+    "stopped": "Stopped",
+    "waiting": "Waiting for secrets"
+  },
+  "select": {
+    "select": "Select",
+    "count_one": "{{count, number}} selected",
+    "count_other": "{{count, number}} selected",
+    "menuLabel_one": "{{count, number}} thread selected",
+    "menuLabel_other": "{{count, number}} threads selected",
+    "withCount": "{{action}} ({{count, number}})",
+    "clear": "Clear selection",
+    "hint": "Tap threads to select them",
+    "bar": "Selected threads",
+    "nothing": "Nothing to do for these threads"
   }
 }

@@ -111,7 +111,7 @@ impl Inner {
         let name = self
             .here
             .get()
-            .map(|here| here.name.clone())
+            .map(|here| (here.name)())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| host.as_str().to_owned());
         let mut computers = vec![ComputerCapability {

@@ -576,6 +576,7 @@ impl CodexParser {
                 started_at,
                 completed_at,
                 stats,
+                mcp_app: None,
             },
         }]
     }

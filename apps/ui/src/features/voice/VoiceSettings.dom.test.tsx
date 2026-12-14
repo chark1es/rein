@@ -2,6 +2,7 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -19,6 +20,8 @@ import { resetTextGenerationForTests } from "@/features/text-generation/textGene
 import type { TextGenerator, TextGeneratorId } from "@/gen";
 import { resetHostDictationForTests } from "./dictationStore";
 import { VoiceSettings } from "./VoiceSettings";
+
+await ensureNamespaces(["composer", "settings"]);
 
 function generator(id: string, kind: TextGenerator["kind"]): TextGenerator {
   return {

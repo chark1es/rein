@@ -1,10 +1,20 @@
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon } from "lucide-react";
-import { type ReactNode, useMemo, useRef } from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
 import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
 import { settleManyAndAdvance } from "@/features/threads/flow";
+import {
+  groupOfRow,
+  groupsOnRow,
+  setThreadsGroup,
+  useAnyGroups,
+  useClosedGroups,
+  useInGroups,
+} from "@/features/threads/groups";
+import { pruneThreadSelection } from "@/features/threads/selection";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
@@ -13,6 +23,7 @@ import { projectName } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import {
   type InboxPartition,
+  inboxOrder,
   SETTLED_TAIL_PAGE,
   type ShelfSection,
   settledShown as settledRows,
@@ -21,14 +32,21 @@ import {
 import {
   openThread,
   prefetchThread,
+  runBulkThreadAction,
+  summaryOf,
   threadArrangeSupported,
-  threadLifecycleSupported,
-  unsettleThread,
+  threadLifecycleFor,
   useApp,
-  wakeThread,
 } from "@/lib/store/appStore";
 import { splitThreadId } from "@/lib/store/machines";
 import { buildListItems } from "@/lib/threadDrop";
+import {
+  asGroup,
+  mergeGroups,
+  type SectionUnit,
+  sectionUnits,
+  shownUnitRows,
+} from "@/lib/threadGroups";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
 
@@ -225,7 +243,6 @@ export function ThreadSections({
   const settings = useThreadSettings();
   const open = settings.openSections;
   const settledCount = useSettledTailCount();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const arrange = useApp((state) => threadArrangeSupported(state));
   const searching = useApp(
     (state) =>
@@ -249,34 +266,74 @@ export function ThreadSections({
     [parts],
   );
   const dragEnabled = variant === "side" && !folders && arrange && !searching && !mixed;
+  // The range action settles, un-settles or wakes each thread on its own
+  // computer (ADR-146), so it works while several computers' rows are listed
+  // and on a daemon that cannot take a one-request drop.
+  const sweepEnabled = variant === "side" && !folders && !searching;
+  // A picked thread the list no longer has (deleted, its computer gone)
+  // leaves the selection; one that moved to a closed section stays picked.
+  useEffect(() => {
+    const listed = Object.values(parts).flatMap((rows) => rows.map((row) => row.thread_id));
+    pruneThreadSelection(new Set(listed));
+  }, [parts]);
+  // Thread groups (ADR-145) list in the one list only; project folders hold
+  // Active by project instead.
+  const inGroups = useInGroups();
+  const groupsOn = useAnyGroups() && !folders;
+  const closedGroups = useClosedGroups();
+  const groups = useMemo(
+    () => (groupsOn ? mergeGroups(inboxOrder(parts), inGroups) : null),
+    [groupsOn, parts, inGroups],
+  );
+  const pinnedUnits = groups ? sectionUnits(parts.pinned, "pinned", groups, inGroups) : null;
+  const activeUnits = groups ? sectionUnits(parts.active, "active", groups, inGroups) : null;
+  const pinnedShown = pinnedUnits
+    ? shownUnitRows(pinnedUnits, closedGroups, revealId)
+    : parts.pinned;
+  const activeShown = activeUnits
+    ? shownUnitRows(activeUnits, closedGroups, revealId)
+    : parts.active;
+  // Joining and leaving a group by dragging works across computers, since
+  // each thread changes on its own computer; reordering needs one computer.
+  const groupDrag = variant === "side" && groups !== null && !searching;
+  const anyDrag = dragEnabled || groupDrag;
   const ids = (rows: readonly ThreadSummary[]) => rows.map((row) => row.thread_id);
   // Cheap to build each render: a few markers and the rows already shown.
   const items = buildListItems({
-    pinned: ids(parts.pinned),
-    active: ids(parts.active),
+    pinned: ids(pinnedShown),
+    active: ids(activeShown),
     working: { count: parts.working.length, shown: ids(workingShown) },
     snoozed: { count: parts.snoozed.length, shown: ids(snoozedShown) },
     settled: ids(settledShown),
   });
   const drag = useThreadDrag({
-    enabled: dragEnabled,
+    enabled: anyDrag,
+    arrange: dragEnabled,
+    groups:
+      groupDrag && groups
+        ? {
+            can: (key) => groupsOnRow(key),
+            of: (key) => groupOfRow(key),
+            join: (key, id) => {
+              const group = groups.get(id);
+              if (group) void setThreadsGroup([key], asGroup(group));
+            },
+            leave: (key) => void setThreadsGroup([key], null),
+          }
+        : null,
     rootRef,
     parts,
     items,
     activeTimeOrdered: settings.workingSection,
     threads,
     onSweep: (action, keys) => {
-      // One Undo for the whole sweep, as T3 offers; un-settle and wake have none.
+      // One Undo for the whole sweep, as T3 offers; un-settle and wake have
+      // none. Each computer gets its own threads, side by side (ADR-146).
       if (action === "settle") {
         void settleManyAndAdvance(keys);
         return;
       }
-      void (async () => {
-        for (const key of keys) {
-          if (action === "unsettle") await unsettleThread(key);
-          else await wakeThread(key);
-        }
-      })();
+      void runBulkThreadAction(action, keys);
     },
   });
   const view = drag.view;
@@ -285,21 +342,29 @@ export function ThreadSections({
     (section: ThreadSection) =>
     (thread: ThreadSummary): RowDrag => ({
       section,
-      ...(dragEnabled
+      ...(anyDrag
+        ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) }
+        : {}),
+      ...(sweepEnabled
         ? {
-            onPointerDown: (event) => drag.onRowPointerDown(event, thread, section),
             onSweepPointerDown: (event, action) =>
               drag.onSweepPointerDown(event, thread, section, action, (key) => {
-                const other = threads[key];
+                // Another computer's row is read on that computer, by that
+                // computer's own daemon version (ADR-115).
+                const other = summaryOf(key);
                 return (
                   other !== undefined &&
-                  threadMenuModel(other, { now: Date.now(), lifecycle }).rowAction === action
+                  threadMenuModel(other, {
+                    now: Date.now(),
+                    lifecycle: threadLifecycleFor(key),
+                  }).rowAction === action
                 );
               }),
           }
         : {}),
       lifted: view?.key === thread.thread_id,
       verb: view?.key === thread.thread_id ? view.verb : null,
+      alsoVerb: view?.key === thread.thread_id ? view.also : null,
       swept: sweep?.keys.has(thread.thread_id) ?? false,
     });
   const rows = (threads: ThreadSummary[], section: ThreadSection, className?: string) => (
@@ -316,14 +381,67 @@ export function ThreadSections({
     />
   );
 
+  // A section with groups: runs of loose rows, and each group's block.
+  const unitList = (
+    units: SectionUnit[],
+    section: "pinned" | "active",
+    className: string,
+  ): ReactNode => {
+    if (units.length === 0) return null;
+    const out: ReactNode[] = [];
+    let loose: ThreadSummary[] = [];
+    const flush = () => {
+      if (loose.length === 0) return;
+      out.push(
+        <Fragment key={`rows:${loose[0]?.thread_id}`}>{rows(loose, section, "q-tg-run")}</Fragment>,
+      );
+      loose = [];
+    };
+    for (const unit of units) {
+      if (unit.kind === "thread") {
+        loose.push(unit.thread);
+        continue;
+      }
+      flush();
+      const closed = closedGroups.has(unit.group.id);
+      out.push(
+        <ThreadGroupBlock
+          key={`group:${unit.group.id}`}
+          group={unit.group}
+          rows={unit.rows}
+          section={section}
+          closed={closed}
+          selectedId={selectedId}
+          now={now}
+          variant={variant}
+          dropTarget={view?.group === unit.group.id}
+        >
+          {rows(
+            closed ? unit.rows.filter((row) => row.thread_id === revealId) : unit.rows,
+            section,
+            "q-tg-rows",
+          )}
+        </ThreadGroupBlock>,
+      );
+    }
+    flush();
+    // One list: its runs and blocks space themselves (phone.css on phones).
+    return <div className={cn(className, "q-tg-sec")}>{out}</div>;
+  };
+
   return (
     <div
       ref={rootRef}
       className={cn(variant === "phone" ? "q-inbox q-ph-pg" : "q-inbox", view && "dragging")}
     >
-      {view ? <DragBoundary view={view} /> : null}
-      {rows(parts.pinned, "pinned", "q-inbox-pinned")}
-      {folders ?? rows(parts.active, "active", "q-inbox-active")}
+      {view && dragEnabled ? <DragBoundary view={view} /> : null}
+      {pinnedUnits
+        ? unitList(pinnedUnits, "pinned", "q-inbox-pinned")
+        : rows(parts.pinned, "pinned", "q-inbox-pinned")}
+      {folders ??
+        (activeUnits
+          ? unitList(activeUnits, "active", "q-inbox-active")
+          : rows(parts.active, "active", "q-inbox-active"))}
       {afterActive}
       <div className="q-shelves">
         {parts.working.length > 0 ? (

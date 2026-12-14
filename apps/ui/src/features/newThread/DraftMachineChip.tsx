@@ -4,6 +4,7 @@ import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { placesOf, useProjectGroups } from "@/features/projects/store";
+import { moveDraftTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
 import {
@@ -11,7 +12,6 @@ import {
   connectedMachines,
   type NewThreadPlace,
   type NewThreadTarget,
-  openNewThreadOn,
   useApp,
 } from "@/lib/store/appStore";
 
@@ -123,7 +123,8 @@ export function DraftMachineChip({
         if (value === "" || value === focus) return;
         const place = places.find((candidate) => candidate.machine === value);
         if (!place) return;
-        openNewThreadOn(place, {
+        // **New thread in group** (ADR-145): the group comes along.
+        moveDraftTo(place, {
           places,
           ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),
           ...(text.trim() ? { carry: text } : {}),

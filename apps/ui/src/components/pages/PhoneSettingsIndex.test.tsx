@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({ memory: { supported: false } }));
 
@@ -14,6 +15,8 @@ import "@/lib/i18n";
 import { navigate } from "@/lib/store/appStore";
 
 import { PhoneSettingsIndex } from "./PhoneSettingsIndex";
+
+await ensureNamespaces(["settings"]);
 
 afterEach(() => {
   cleanup();
@@ -41,6 +44,7 @@ describe("Phone Settings list", () => {
       "Source control",
       "Harnesses",
       "Worktrees",
+      "Projects",
       "Providers",
       "Auto-resume",
       "Forges",
@@ -63,9 +67,11 @@ describe("Phone Settings list", () => {
   it("opens the page a row names", () => {
     render(<PhoneSettingsIndex />);
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    fireEvent.click(screen.getByRole("button", { name: "Projects" }));
     fireEvent.click(screen.getByRole("button", { name: "Skills" }));
     expect(vi.mocked(navigate).mock.calls.map(([route]) => route)).toEqual([
       { kind: "placeholder", surface: "settings", path: "/settings/appearance" },
+      { kind: "placeholder", surface: "settings", path: "/settings/projects" },
       { kind: "placeholder", surface: "library", path: "/library/skills" },
     ]);
   });

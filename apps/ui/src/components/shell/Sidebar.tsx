@@ -19,6 +19,7 @@ import {
   LogInIcon,
   PanelLeftCloseIcon,
   PanelLeftIcon,
+  PencilIcon,
   PlugIcon,
   PlusIcon,
   QrCodeIcon,
@@ -34,6 +35,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
+import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
 import { Button } from "@/components/ui/button";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
@@ -53,7 +55,8 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
-import { serverStatus } from "@/features/mcp/labels";
+import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
+import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
 import {
@@ -82,6 +85,7 @@ import {
   useFrontAsleep,
   useMachineStateSignature,
 } from "@/features/remote/machineStatus";
+import type { RenameComputerTarget } from "@/features/remote/RenameComputerDialog";
 import {
   bringThisComputerToFront,
   forgetMachine,
@@ -89,6 +93,7 @@ import {
   useRemote,
 } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
+import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -96,7 +101,7 @@ import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
-import { hostEnabled, machineEnabled } from "@/lib/host-switch";
+import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
@@ -115,6 +120,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
@@ -257,6 +263,7 @@ function useHostRows(): HostRow[] {
           machine.hosts.length > 0
             ? machine.hosts.filter(hostEnabled)
             : [{ id: machine.id, name: machine.name, kind: "host" as const, distro: null }];
+        const main = mainHost(machine);
         for (const host of machineHosts) {
           const daemonHost = byName.get(host.name.toLowerCase());
           const online = machineOnline;
@@ -264,10 +271,14 @@ function useHostRows(): HostRow[] {
           const path = online ? (own ? own.transport : (daemonHost?.path ?? null)) : null;
           rows.push({
             id: host.id,
-            name: host.name,
+            // The computer's own host goes by the computer's name (ADR-141);
+            // a WSL distribution by its own.
+            name: host.id === main?.id ? machine.name : host.name,
             online,
             lastSeen: online ? null : (machine.last_seen ?? null),
-            sub: host.kind === "wsl",
+            // The machine's main host is its own row, even when it is a WSL
+            // distribution (a daemon run inside WSL reports only that).
+            sub: host.kind === "wsl" && host.id !== main?.id,
             harnesses: (daemonHost?.harnesses ?? []).map(harnessLabel),
             latencyMs: online && latency !== null && latency !== undefined ? latency : null,
             path: path ? pathKind(path) : null,
@@ -280,12 +291,23 @@ function useHostRows(): HostRow[] {
       }
       return rows;
     }
-    // The daemon drops a switched-off distro itself and marks its own host.
-    const list = Object.values(hosts).filter(hostEnabled);
+    // The daemon drops a switched-off distro itself and marks its own host,
+    // which goes by the computer's name (ADR-141).
+    const own = app.focus === null ? undefined : app.machines[app.focus];
+    const list = Object.values(hosts)
+      .filter(hostEnabled)
+      .map((host) =>
+        own?.named && host.host_id === app.localHostId ? { ...host, name: own.name } : host,
+      );
+    // The daemon's own host is found by its id: a daemon run inside WSL
+    // reports its distribution as its own host, which is then the computer's
+    // row rather than a child of one.
+    const isChild = (host: (typeof list)[number]) =>
+      host.platform.startsWith("wsl:") && host.host_id !== app.localHostId;
     const roots = list
-      .filter((host) => !host.platform.startsWith("wsl:"))
+      .filter((host) => !isChild(host))
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-    const children = list.filter((host) => host.platform.startsWith("wsl:"));
+    const children = list.filter(isChild);
     const rows: HostRow[] = [];
     const push = (host: (typeof list)[number], sub: boolean) => {
       rows.push({
@@ -329,10 +351,13 @@ function HostsMenuContent({
   rows,
   connection,
   onClose,
+  onRename,
 }: {
   rows: HostRow[];
   connection: { status: string; latencyMs: number | null; transport: string };
   onClose: () => void;
+  /** Opens the rename dialog for the computer in use (ADR-141). */
+  onRename: (target: RenameComputerTarget) => void;
 }) {
   const { t } = useTranslation("sidebar");
   const user = useRemote((state) => state.user);
@@ -345,6 +370,15 @@ function HostsMenuContent({
   // Computers listed as their own rows (ADR-115), not their WSL hosts.
   const computers = rows.filter((row) => row.key !== null && !row.sub).length;
   const active = rows.find((row) => row.active) ?? rows.find((row) => row.online);
+  // The menu renames the computer in use, as it removes it (ADR-141).
+  const inUse = rows.find((row) => row.active && !row.sub);
+  const renameTarget: RenameComputerTarget | null = inUse
+    ? {
+        key: inUse.key ?? (inUse.machineId === null ? getState().focus : null),
+        machineId: inUse.machineId,
+        name: inUse.name,
+      }
+    : null;
   // The daemon answers but this host does not: that is an unreachable host,
   // shown in `danger` with its last-seen time (DESIGN §States).
   const reachableLink = connection.status === "online";
@@ -486,6 +520,11 @@ function HostsMenuContent({
             line under the list would read as the last row's detail. */}
         {computers < 2 ? <MenuNote className="q-hp-conn">{connectionLine}</MenuNote> : null}
       </MenuGroup>
+      {renameTarget ? (
+        <MenuItem icon={<PencilIcon />} onSelect={() => onRename(renameTarget)}>
+          {t("hosts.rename", { name: renameTarget.name })}
+        </MenuItem>
+      ) : null}
       {stored ? (
         <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine()}>
           {t("hosts.removeHere", { name: stored.machineName })}
@@ -565,6 +604,7 @@ function SidebarFooter({
 }) {
   const { t } = useTranslation("sidebar");
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const noComputer = useApp((state) => state.noComputer);
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
   // Memory is a Labs feature: its button appears only while it is on.
@@ -600,8 +640,10 @@ function SidebarFooter({
           rows={rows}
           connection={connection}
           onClose={() => setPopoverOpen(false)}
+          onRename={setRenaming}
         />
       </Menu>
+      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
       {DESTINATIONS.filter((item) => item.key !== "memory" || memoryOn).map((item) => (
         <Tip
           key={item.key}
@@ -727,13 +769,16 @@ function ThreadsSidebar() {
   const anyOnline = useAnyMachineOnline();
 
   const grouped = settings.groupByProject;
+  // Thread groups (ADR-145): a grouped thread stays with its group in Active.
+  const inGroups = useInGroups();
   const parts = useMemo(
     () =>
       inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
+        inGroup: (thread) => groupOf(thread, inGroups) !== null,
       }),
-    [inboxInput, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped, inGroups],
   );
   const [dragging, setDragging] = useProjectDrag();
   // Empty folders are entry points before the first thread. Once a thread
@@ -925,6 +970,8 @@ function ThreadsSidebar() {
         )}
       </div>
 
+      <SidebarLoadGate />
+
       <SidebarUpdatePill />
 
       <SidebarFooter
@@ -939,7 +986,7 @@ function ThreadsSidebar() {
 }
 
 function SettingsSidebar() {
-  const { t } = useTranslation(["settings", "common", "sidebar"]);
+  const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
   const connection = useApp((state) => state.connection);
@@ -987,8 +1034,8 @@ function SettingsSidebar() {
   const allSections = SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported);
   const visibleSections = needle
     ? allSections.filter((item) => {
-        const label = t(`nav.sections.${item.key}`).toLowerCase();
-        const groupLabel = item.group ? t(`nav.groups.${item.group}`).toLowerCase() : "";
+        const label = t(`settingsNav.sections.${item.key}`).toLowerCase();
+        const groupLabel = item.group ? t(`settingsNav.groups.${item.group}`).toLowerCase() : "";
         return (
           label.includes(needle) ||
           item.key.toLowerCase().includes(needle) ||
@@ -999,20 +1046,20 @@ function SettingsSidebar() {
   const beforeAccount = visibleSections.filter((item) => item.group !== "Account");
   const accountSections = visibleSections.filter((item) => item.group === "Account");
 
-  const toolsGroupMatch = needle !== "" && t("nav.tools").toLowerCase().includes(needle);
+  const toolsGroupMatch = needle !== "" && t("settingsNav.tools").toLowerCase().includes(needle);
   const matchingMcpServers = needle
     ? mcpServers.filter((server) => server.name.toLowerCase().includes(needle))
     : mcpServers;
   const mcpLabelMatch =
     !needle ||
     toolsGroupMatch ||
-    t("nav.mcpServers").toLowerCase().includes(needle) ||
+    t("settingsNav.mcpServers").toLowerCase().includes(needle) ||
     "mcp".includes(needle);
   const showMcp = mcpLabelMatch || matchingMcpServers.length > 0;
   const showSkills =
     !needle ||
     toolsGroupMatch ||
-    t("nav.skills").toLowerCase().includes(needle) ||
+    t("settingsNav.skills").toLowerCase().includes(needle) ||
     "skills".includes(needle) ||
     skills.some((skill) => skill.name.toLowerCase().includes(needle));
   const showTools = showMcp || showSkills;
@@ -1051,7 +1098,7 @@ function SettingsSidebar() {
       <div key={item.key} style={{ display: "contents" }}>
         {header ? (
           <div className="q-side-h">
-            <span>{t(`nav.groups.${header}`)}</span>
+            <span>{t(`settingsNav.groups.${header}`)}</span>
           </div>
         ) : null}
         <button
@@ -1065,9 +1112,9 @@ function SettingsSidebar() {
           onClick={() => go(settingsPath(item.key))}
         >
           <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-          <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
+          <span className="lbl">{t(`settingsNav.sections.${item.key}`)}</span>
           {item.key === "harnesses" && harnessUpdates > 0 ? (
-            <Tip label={t("nav.harnessUpdates")}>
+            <Tip label={t("settingsNav.harnessUpdates")}>
               <span className="ct q-num inline-flex items-center gap-1">
                 <CircleArrowUpIcon className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden />
                 {harnessUpdates}
@@ -1077,9 +1124,9 @@ function SettingsSidebar() {
           {item.key === "hosts" ? (
             <span
               className="ct q-num"
-              title={t("nav.hostsCount", {
-                hosts: t("nav.hostCount", { count: rows.length }),
-                devices: t("nav.deviceCount", { count: deviceCount }),
+              title={t("settingsNav.hostsCount", {
+                hosts: t("settingsNav.hostCount", { count: rows.length }),
+                devices: t("settingsNav.deviceCount", { count: deviceCount }),
               })}
             >
               {rows.length}
@@ -1091,27 +1138,27 @@ function SettingsSidebar() {
   };
 
   return (
-    <nav className="q-side q-set-side" aria-label={t("page.label")}>
+    <nav className="q-side q-set-side" aria-label={t("footer.settings")}>
       <div className="q-side-hd">
         <div className="q-side-top">
-          <Tip label={t("nav.backTitle")}>
+          <Tip label={t("settingsNav.backTitle")}>
             <button
               type="button"
               className="q-ibtn"
-              aria-label={t("nav.back")}
+              aria-label={t("settingsNav.back")}
               onClick={() => navigate({ kind: "inbox" })}
             >
               <ChevronLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-          <span className="q-word">{t("page.label")}</span>
+          <span className="q-word">{t("footer.settings")}</span>
         </div>
         <label className="q-side-search">
           <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           <input
             value={query}
-            placeholder={t("nav.search")}
-            aria-label={t("nav.search")}
+            placeholder={t("settingsNav.search")}
+            aria-label={t("settingsNav.search")}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape" && query) {
@@ -1128,7 +1175,7 @@ function SettingsSidebar() {
             <button
               type="button"
               className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-              aria-label={t("nav.clearSearch")}
+              aria-label={t("settingsNav.clearSearch")}
               onClick={() => setQuery("")}
             >
               <XIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
@@ -1142,14 +1189,14 @@ function SettingsSidebar() {
         {showTools ? (
           <>
             <div className="q-side-h">
-              <span>{t("nav.tools")}</span>
-              <Tip label={t("nav.addMcp")}>
+              <span>{t("settingsNav.tools")}</span>
+              <Tip label={t("settingsNav.addMcp")}>
                 {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
                 <Button
                   variant="ghost"
                   size="icon-sm"
                   className="-me-1"
-                  aria-label={t("nav.addMcp")}
+                  aria-label={t("settingsNav.addMcp")}
                   onClick={() => {
                     setLibrarySelected("__new");
                     goLibrary("/library");
@@ -1171,7 +1218,7 @@ function SettingsSidebar() {
                   }}
                 >
                   <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                  <span className="lbl">{t("nav.mcpServers")}</span>
+                  <span className="lbl">{t("settingsNav.mcpServers")}</span>
                   <span className="ct q-num">{mcpServers.length}</span>
                 </button>
                 {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
@@ -1207,7 +1254,7 @@ function SettingsSidebar() {
                 }}
               >
                 <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                <span className="lbl">{t("nav.skills")}</span>
+                <span className="lbl">{t("settingsNav.skills")}</span>
                 <span className="ct q-num">{skills.length}</span>
               </button>
             ) : null}
@@ -1215,7 +1262,7 @@ function SettingsSidebar() {
         ) : null}
         {accountSections.map(renderSection)}
         {emptySearch ? (
-          <p className="px-2 py-3 text-xs text-muted-foreground">{t("nav.searchEmpty")}</p>
+          <p className="px-2 py-3 text-xs text-muted-foreground">{t("settingsNav.searchEmpty")}</p>
         ) : null}
       </div>
 

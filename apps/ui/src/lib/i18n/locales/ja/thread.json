@@ -558,5 +558,67 @@
     "previous": "前の一致",
     "next": "次の一致",
     "close": "検索を閉じる"
+  },
+  "projectActions": {
+    "title": "プロジェクトのアクション",
+    "unreadable": "rein.json を読み取れません。設定 → プロジェクトで確認してください。",
+    "trust": {
+      "changed": "承認後に変更されています",
+      "untrusted": "このコンピューターでは未承認です"
+    },
+    "reviewEllipsis": "rein.json を確認…",
+    "review": "確認",
+    "none": "rein.json にアクションはありません。",
+    "recent": "最近の実行",
+    "showOutput": "出力を表示",
+    "run": {
+      "finished": "完了",
+      "running": "実行中",
+      "stopped": "停止済み"
+    },
+    "toast": {
+      "settleSkipped": "{{name}} は完了時に実行されませんでした: rein.json が未承認です",
+      "setupSkipped": "{{name}} は新しいワークツリーで実行されませんでした: rein.json が未承認です",
+      "timedOut": "{{name}} は 10 分後に停止されました",
+      "notStarted": "{{name}} を開始できませんでした",
+      "failed": "{{name}} は終了ステータス {{status}} で失敗しました",
+      "skippedMany_other": "rein.json の {{count, number}} 件のコマンドは実行されませんでした: 未承認です",
+      "inThreads_other": "{{count, number}} 件のスレッド"
+    },
+    "reviewDialog": {
+      "title": "rein.json を確認",
+      "description": "これらのコマンドは {{computer}} 上であなたのアカウントで実行されます。承認するとアクションメニューから実行でき、記載のあるものは自動でも実行されます。",
+      "loading": "rein.json を読み込み中",
+      "gone": "このフォルダーには rein.json がありません。",
+      "content": "内容 {{hash}}",
+      "changed": "このファイルは承認後に変更されました。すべてのコマンドを確認し直してください。",
+      "unreadable": "rein.json を読み取れません: {{error}}",
+      "ignored": "無視された項目:",
+      "commands": "コマンド",
+      "scope": "承認はこのコンピューター上のこのファイル内容に限られます。ファイルが変わると、rein は何かを実行する前に再度確認します。",
+      "revoke": "承認を取り消す",
+      "approve": "承認",
+      "approveAndRun": "承認して {{name}} を実行"
+    },
+    "flags": {
+      "worktreeCreate": "ワークツリー作成時に実行",
+      "settle": "スレッド完了時に実行",
+      "stopOnSettle": "スレッド完了時に停止",
+      "preview": "{{url}} を提供"
+    },
+    "warning": {
+      "unknown_field": "不明なフィールド",
+      "invalid_value": "無効な値",
+      "invalid_action": "名前またはコマンドのないアクション",
+      "duplicate_action": "名前が重複しています",
+      "too_many_actions": "アクションが 50 を超えています"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "添付ファイルのアップロードが終わるまでお待ちください。",
+    "failed": "失敗した添付ファイルを再試行するか、削除してください。",
+    "tooMany_other": "1 件のメッセージに添付できるのは {{max}} 件までです。送信前に {{count, number}} 件削除してください。",
+    "removeFailed": "添付できなかったファイルを削除してください。",
+    "checking": "添付ファイルがまだコンピューター上にあるか確認しています…"
   }
 }

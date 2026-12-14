@@ -558,5 +558,67 @@
     "previous": "上一个匹配项",
     "next": "下一个匹配项",
     "close": "关闭查找"
+  },
+  "projectActions": {
+    "title": "项目操作",
+    "unreadable": "无法读取 rein.json。请在“设置 → 项目”中检查。",
+    "trust": {
+      "changed": "批准后已更改",
+      "untrusted": "尚未在此电脑上批准"
+    },
+    "reviewEllipsis": "检查 rein.json…",
+    "review": "检查",
+    "none": "rein.json 中没有操作。",
+    "recent": "最近的运行",
+    "showOutput": "显示输出",
+    "run": {
+      "finished": "已完成",
+      "running": "运行中",
+      "stopped": "已停止"
+    },
+    "toast": {
+      "settleSkipped": "{{name}} 未在归档时运行：rein.json 未获批准",
+      "setupSkipped": "{{name}} 未为新工作树运行：rein.json 未获批准",
+      "timedOut": "{{name}} 在 10 分钟后被停止",
+      "notStarted": "{{name}} 无法启动",
+      "failed": "{{name}} 失败，退出状态 {{status}}",
+      "skippedMany_other": "rein.json 中的 {{count, number}} 条命令未运行：文件未获批准",
+      "inThreads_other": "涉及 {{count, number}} 个线程"
+    },
+    "reviewDialog": {
+      "title": "检查 rein.json",
+      "description": "这些命令会以你的账户在 {{computer}} 上运行。批准后可从操作菜单运行，标注的命令也会自动运行。",
+      "loading": "正在读取 rein.json",
+      "gone": "此文件夹中没有 rein.json。",
+      "content": "内容 {{hash}}",
+      "changed": "此文件在你批准后已更改。请重新检查每条命令。",
+      "unreadable": "无法读取 rein.json：{{error}}",
+      "ignored": "已忽略：",
+      "commands": "命令",
+      "scope": "批准仅适用于此电脑上的这份文件内容。文件一旦更改，rein 会在运行任何命令前再次询问。",
+      "revoke": "撤销批准",
+      "approve": "批准",
+      "approveAndRun": "批准并运行 {{name}}"
+    },
+    "flags": {
+      "worktreeCreate": "创建工作树时运行",
+      "settle": "线程归档时运行",
+      "stopOnSettle": "线程归档时停止",
+      "preview": "提供 {{url}}"
+    },
+    "warning": {
+      "unknown_field": "未知字段",
+      "invalid_value": "无效的值",
+      "invalid_action": "缺少名称或命令的操作",
+      "duplicate_action": "名称已被使用",
+      "too_many_actions": "操作超过 50 个"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "请等待附件上传完成。",
+    "failed": "请重试或移除失败的附件。",
+    "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
+    "removeFailed": "请移除无法附加的附件。",
+    "checking": "正在确认附件仍在这台电脑上…"
   }
 }

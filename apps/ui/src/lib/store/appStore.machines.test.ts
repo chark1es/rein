@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostSummary, ThreadSummary } from "@/gen";
+import type { HostLoad, HostSummary, ThreadSummary } from "@/gen";
 import type { EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 type Handlers = {
@@ -8,7 +8,9 @@ type Handlers = {
   event: Array<(envelope: EventEnvelope) => void>;
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
+  groups: Array<(enabled: boolean) => void>;
   appearance: Array<(appearance: { color: string | null }) => void>;
+  hostLoad: Array<(load: HostLoad) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -26,7 +28,15 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [], appearance: [] };
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      groups: [],
+      appearance: [],
+      hostLoad: [],
+    };
     const requests: Body[] = [];
     const client = {
       name,
@@ -53,6 +63,14 @@ const fake = vi.hoisted(() => {
       },
       onHostUpdateAvailable: (listener: (version: string | null) => void) => {
         handlers.available.push(listener);
+        return () => undefined;
+      },
+      onHostLoad: (listener: (load: HostLoad) => void) => {
+        handlers.hostLoad.push(listener);
+        return () => undefined;
+      },
+      onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
+        handlers.groups.push(listener);
         return () => undefined;
       },
       onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
@@ -319,6 +337,101 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.getState().selfUpdate?.available_version).toBeUndefined();
   });
 
+  describe("load warnings (ADR-140)", () => {
+    const warning: HostLoad = {
+      memory: "severe",
+      disk: "none",
+      cpu: "none",
+      since: { memory: "2026-12-14T15:00:00Z" },
+      agents: [{ thread_id: "t_1", harness: "claude_code", memory_bytes: 4 * 1024 ** 3 }],
+      agents_by: "memory",
+    };
+    const calm: HostLoad = {
+      memory: "none",
+      disk: "none",
+      cpu: "none",
+      since: {},
+      agents: [],
+      agents_by: "memory",
+    };
+
+    async function laptopSays(hello: HostLoad) {
+      const laptop = clientNamed("laptop");
+      for (const listener of laptop.handlers.ready) {
+        listener({ ...ready("host_laptop", "m_laptop", false), hostLoad: hello });
+      }
+      await settle();
+      return laptop;
+    }
+
+    it("keeps a clear pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      for (const listener of laptop.handlers.hostLoad) listener(calm);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      // The focus replays the laptop's hello; its old warning must not return.
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      expect(loads.getHostLoads()[LAPTOP]?.agents).toEqual([]);
+    });
+
+    it("keeps a warning pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(calm);
+      for (const listener of laptop.handlers.hostLoad) listener(warning);
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // And back again: the laptop's word stays its own.
+      store.focusMachine("local");
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+    });
+
+    it("hides a computer's warning while its socket is down and shows it again when back", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).not.toBeNull();
+      // The socket dropped; the client retries.
+      for (const listener of laptop.handlers.status) {
+        listener({ ...online(), status: "degraded", attempt: 1 });
+      }
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).toBeNull();
+      // Back: what it said shows again until its next hello says more.
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // Gone for good: forgotten.
+      for (const listener of laptop.handlers.status) listener({ ...online(), status: "offline" });
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+    });
+  });
+
+  it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_desk"), threadGroups: false });
+    }
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), threadGroups: false });
+    }
+    await settle();
+    // Another device turned it on for the laptop only.
+    for (const listener of laptop.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(false);
+    expect(store.getState().elsewhere[LAPTOP]?.threadGroups).toBe(true);
+    for (const listener of local.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(true);
+  });
+
   it("shows each computer's colour from its daemon and follows changes from any device (ADR-150)", async () => {
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");
@@ -384,6 +497,57 @@ describe("every computer at once (ADR-115)", () => {
     expect(merged.hosts[`host_laptop@@${LAPTOP}`]?.name).toBe("host_laptop");
     expect(store.summaryOf(scoped)?.title).toBe("On the laptop");
     expect(store.everyThread(state)).toHaveLength(2);
+  });
+
+  it("names each computer as it names itself, live on every connection (ADR-141)", async () => {
+    const laptop = clientNamed("laptop");
+    const named: Array<[string, string]> = [];
+    const stop = store.onComputerNamed((key, name) => named.push([key, name]));
+    // The laptop's daemon says its name in its hello; Connect's older list
+    // read afterwards does not take it back.
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), computerName: "Big box" });
+    }
+    await settle();
+    expect(store.getState().machines[LAPTOP]).toMatchObject({
+      name: "Big box",
+      hostName: "host_laptop",
+      renameable: true,
+    });
+    store.keepMachine(LAPTOP, { name: "Laptop" }, () => {
+      throw new Error("already connected");
+    });
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Big box");
+
+    // Renamed from another device: every connection hears it at once.
+    for (const listener of laptop.handlers.event)
+      listener({
+        seq: 10,
+        event: {
+          type: "hosts_changed",
+          hosts: [host("host_laptop")],
+          computer_name: "Studio",
+        },
+      } as EventEnvelope);
+    await settle();
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Studio");
+    expect(named).toEqual([
+      [LAPTOP, "Big box"],
+      [LAPTOP, "Studio"],
+    ]);
+
+    // A rename rein-connect pushed is newer than what the computer said.
+    store.noteMachineRenamed(LAPTOP, "Desk");
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Desk");
+    stop();
+  });
+
+  it("names a computer whose daemon predates names after its host", () => {
+    // The desktop's own daemon answered without a name.
+    expect(store.getState().machines.local).toMatchObject({
+      name: "host_desk",
+      renameable: false,
+    });
   });
 
   it("applies a background computer's events to its own copy only", async () => {
@@ -475,6 +639,62 @@ describe("every computer at once (ADR-115)", () => {
 
     store.visitThread(scopedThreadId(LAPTOP, "t_1"));
     expect(laptop.requests).toContainEqual({ type: "visit_thread", thread_id: "t_1" });
+  });
+
+  it("settles a selection on each computer side by side and says once which did not (ADR-146)", async () => {
+    const { shownToasts } = await import("@/test/toasts");
+    const { ReinRequestError } = await import("@/lib/client/errors");
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    // The desktop holds its first answer: the laptop is asked meanwhile, and
+    // the desktop's second thread waits for its first.
+    let answerFirst: (value: unknown) => void = () => undefined;
+    local.request = vi.fn((body: Body) => {
+      local.requests.push(body);
+      if (body.type === "settle_thread" && body.thread_id === "t_1") {
+        return new Promise((resolve) => {
+          answerFirst = resolve;
+        });
+      }
+      return Promise.resolve({ type: "ok" });
+    });
+    laptop.request = vi.fn(async (body: Body) => {
+      laptop.requests.push(body);
+      if (body.type === "settle_thread") {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "A turn is running.",
+          retryable: false,
+        } as never);
+      }
+      return { type: "ok" };
+    });
+    const before = shownToasts().length;
+    const settling = store.runBulkThreadAction("settle", [
+      "t_1",
+      scopedThreadId(LAPTOP, "t_1"),
+      "t_2",
+    ]);
+    await settle();
+    const settles = (client: FakeClient) =>
+      client.requests.filter((body) => body.type === "settle_thread").map((body) => body.thread_id);
+    expect(settles(local)).toEqual(["t_1"]);
+    expect(settles(laptop)).toEqual(["t_1"]);
+    answerFirst({ type: "ok" });
+    const done = await settling;
+    expect(settles(local)).toEqual(["t_1", "t_2"]);
+    expect([...done]).toEqual(["t_1", "t_2"]);
+    const raised = shownToasts().slice(before);
+    // One notice for the failure, naming the computer and its reason, and no
+    // toast per thread; the settled ones still get their one Undo.
+    const failure = raised.filter((toast) => toast.variant === "error");
+    expect(failure).toEqual([
+      expect.objectContaining({
+        title: "2 of 3 threads settled",
+        description: "1 thread on Laptop did not change. A turn is running.",
+      }),
+    ]);
+    expect(raised.map((toast) => toast.title)).toContain("Settled 2 threads");
   });
 
   it("hands the front to this device's own daemon when the computer in front goes", () => {
@@ -862,9 +1082,10 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project into a draft on the computer it added on, after a switch (ADR-134)", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
     // A desktop thread is open; New thread → Add project… → the laptop.
     store.openThread("t_1");
-    beginAddThenThread();
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
     markAdded(
@@ -894,7 +1115,8 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project on its computer even with another in front by then", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     // Added on the laptop (a clone it finished, say) while the desktop is in front.
     markAdded(
@@ -918,7 +1140,8 @@ describe("every computer at once (ADR-115)", () => {
     const { beginAddThenThread, pendingAdd } = await import(
       "@/features/newThread/continueAfterAdd"
     );
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     store.closeAddProject();
     expect(store.getState().ui.newThreadOpen).toBe(false);
@@ -1143,6 +1366,358 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
     expect(store.machineInUse(state)).toBe(LAPTOP);
     cleanup();
+  });
+
+  describe("a selection across computers (ADR-146)", () => {
+    const laptopT1 = scopedThreadId(LAPTOP, "t_1");
+    const sent = (client: FakeClient, type: string) =>
+      client.requests.filter((body) => body.type === type);
+    /** The desktop gets a second thread, so a batch on it has two. */
+    function addDesktopThread(patch: Partial<ThreadSummary> = {}): void {
+      store.upsertThreadOn("local", { ...thread("t_2", "host_desk", "Second"), ...patch });
+    }
+    async function pick(...ids: string[]) {
+      const selection = await import("@/features/threads/selection");
+      selection.startThreadSelectMode(ids[0]);
+      for (const id of ids.slice(1)) selection.toggleThreadPicked(id);
+      return selection;
+    }
+    async function ui() {
+      await import("@/lib/i18n");
+      const testing = await import("@testing-library/react");
+      const { createElement } = await import("react");
+      const bulk = await import("@/components/inbox/BulkThreadActions");
+      const menu = await import("@/components/ui/menu");
+      const { UnpinConfirmDialog } = await import("@/components/inbox/UnpinConfirmDialog");
+      /** A picked row's menu, opened from its ⋯ as the sidebar does. */
+      const openMenu = async () => {
+        testing.render(
+          createElement(
+            menu.Menu,
+            null,
+            createElement(menu.MenuTrigger, null, "More"),
+            createElement(menu.MenuContent, null, createElement(bulk.BulkMenuItems)),
+          ),
+        );
+        await testing.act(async () => {
+          testing.fireEvent.click(testing.screen.getByText("More"));
+        });
+      };
+      return { ...testing, createElement, bulk, openMenu, UnpinConfirmDialog };
+    }
+
+    it("sends each picked thread to its own computer from the menu, though both are t_1", async () => {
+      const { act, cleanup, fireEvent, screen, openMenu } = await ui();
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      await pick("t_1", laptopT1);
+      await openMenu();
+      expect(screen.getByText("2 threads selected")).toBeTruthy();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Settle" }));
+      });
+      await settle();
+      expect(sent(local, "settle_thread")).toEqual([{ type: "settle_thread", thread_id: "t_1" }]);
+      expect(sent(laptop, "settle_thread")).toEqual([{ type: "settle_thread", thread_id: "t_1" }]);
+      cleanup();
+    });
+
+    it("pins from the phone's Select bar on each computer, in the list's order above the top pin", async () => {
+      const { act, cleanup, fireEvent, render, screen, createElement, bulk } = await ui();
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      // Today's top pin, on the desktop.
+      addDesktopThread({ pinned: true, pin_order_key: "m", section: "pinned" });
+      const selection = await pick("t_1", laptopT1);
+      const order = selection.pickedThreadIds();
+      render(createElement(bulk.PhoneSelectBar));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+      });
+      await settle();
+      const [desk] = sent(local, "pin_thread");
+      const [lap] = sent(laptop, "pin_thread");
+      expect(desk?.thread_id).toBe("t_1");
+      expect(lap?.thread_id).toBe("t_1");
+      expect(sent(local, "pin_thread")).toHaveLength(1);
+      expect(sent(laptop, "pin_thread")).toHaveLength(1);
+      const keyFor = (id: string) => (id === "t_1" ? desk : lap)?.order_key as string;
+      // Both sort above "m", the first in the list's order on top.
+      const [first, second] = order.map(keyFor) as [string, string];
+      expect(order).toHaveLength(2);
+      expect(first < second).toBe(true);
+      expect(second < "m").toBe(true);
+      cleanup();
+    });
+
+    it("keeps a batch and its Undo on the computer it started on when another comes to the front", async () => {
+      const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      addDesktopThread();
+      // The desktop holds its first answer, so the switch lands mid-batch.
+      let answerFirst: (value: unknown) => void = () => undefined;
+      local.request = vi.fn((body: Body) => {
+        local.requests.push(body);
+        if (body.type === "settle_thread" && body.thread_id === "t_1") {
+          return new Promise((resolve) => {
+            answerFirst = resolve;
+          });
+        }
+        return Promise.resolve({ type: "ok" });
+      });
+      const settling = store.runBulkThreadAction("settle", ["t_1", "t_2"]);
+      await settle();
+      store.focusMachine(LAPTOP);
+      answerFirst({ type: "ok" });
+      // The answer keeps the ids it was given.
+      expect([...(await settling)]).toEqual(["t_1", "t_2"]);
+      expect(sent(local, "settle_thread").map((body) => body.thread_id)).toEqual(["t_1", "t_2"]);
+      expect(sent(laptop, "settle_thread")).toEqual([]);
+      // Undo with the laptop in front still un-settles the desktop's two.
+      expect(undoLatestThreadAction()).toBe(true);
+      await settle();
+      await settle();
+      expect(
+        sent(local, "unsettle_thread")
+          .map((body) => body.thread_id)
+          .sort(),
+      ).toEqual(["t_1", "t_2"]);
+      expect(sent(laptop, "unsettle_thread")).toEqual([]);
+    });
+
+    it("clears the selection when another computer comes to the front", async () => {
+      const selection = await pick("t_1", laptopT1);
+      expect(selection.getThreadSelection().keys.size).toBe(2);
+      store.focusMachine(LAPTOP);
+      expect(selection.getThreadSelection().keys.size).toBe(0);
+    });
+
+    it("shapes each request for its own computer's daemon, whichever is in front", async () => {
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      // A current desktop in front, an older laptop behind it.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
+      await store.runBulkThreadAction("settle", ["t_1", laptopT1]);
+      expect(sent(local, "settle_thread")).toEqual([{ type: "settle_thread", thread_id: "t_1" }]);
+      expect(sent(laptop, "settle_thread")).toEqual([]);
+      expect(sent(laptop, "set_thread_tab")).toEqual([
+        { type: "set_thread_tab", thread_id: "t_1", tab: "settled", pinned: false },
+      ]);
+      // And the reverse: an older desktop in front, a current laptop.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 3 }));
+      store.patchMachine("local", () => ({ threadLifecycle: 1 }));
+      local.requests.length = 0;
+      laptop.requests.length = 0;
+      await store.runBulkThreadAction("pin", ["t_1", laptopT1]);
+      expect(sent(local, "pin_thread")).toEqual([]);
+      expect(sent(local, "set_thread_tab")).toEqual([
+        { type: "set_thread_tab", thread_id: "t_1", tab: "working", pinned: true },
+      ]);
+      expect(sent(laptop, "pin_thread")).toEqual([
+        expect.objectContaining({ type: "pin_thread", thread_id: "t_1" }),
+      ]);
+      // A selection plans each thread by its own computer's daemon too.
+      const { pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      await pick("t_1", laptopT1);
+      expect(pickedTargets().map(({ id, lifecycle }) => [id, lifecycle])).toEqual(
+        expect.arrayContaining([
+          [scopedThreadId("local", "t_1"), false],
+          [laptopT1, true],
+        ]),
+      );
+    });
+
+    it("moves past every picked thread when the open one is among them", async () => {
+      const { actOnPicked, pickedTargets } = await import("@/components/inbox/BulkThreadActions");
+      const { planBulk } = await import("@/lib/threadBulk");
+      addDesktopThread();
+      store.upsertThreadOn("local", thread("t_3", "host_desk", "Third"));
+      store.openThread("t_1");
+      const selection = await import("@/features/threads/selection");
+      // The first Cmd-click takes in the open thread with the clicked one.
+      selection.toggleThreadPicked("t_2");
+      expect([...selection.pickedThreadIds()].sort()).toEqual(["t_1", "t_2"]);
+      // The settled projections come later, as a daemon's own frames do.
+      actOnPicked("settle", planBulk(pickedTargets(), { now: Date.now() }));
+      const settled = ["t_1", "t_2"].map((id) => store.fixedThreadId(id));
+      // The next unpicked row is the laptop's t_1: it comes to the front, so
+      // its route reads "t_1" too, and only its computer tells the two apart.
+      await vi.waitFor(() => expect(store.getState().focus).toBe(LAPTOP));
+      const route = store.getState().ui.route;
+      expect(route).toEqual({ kind: "thread", threadId: "t_1" });
+      expect(settled).not.toContain(store.fixedThreadId("t_1"));
+      expect(store.fixedThreadId("t_1")).toBe(laptopT1);
+    });
+
+    it.each([
+      ["settle", "unsettle_thread"],
+      ["unpin", "pin_thread"],
+      ["snooze", null],
+    ] as const)(
+      "undoes a single %s on its own computer after another comes to the front",
+      async (kind, undoType) => {
+        const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+        const local = clientNamed("local");
+        const laptop = clientNamed("laptop");
+        if (kind === "unpin") {
+          store.upsertThreadOn("local", {
+            ...thread("t_1", "host_desk", "On the desktop"),
+            pinned: true,
+            pin_order_key: "c",
+            section: "pinned",
+          } as ThreadSummary);
+        }
+        if (kind === "settle") expect(await store.settleThread("t_1")).toBe(true);
+        if (kind === "unpin") expect(await store.unpinThread("t_1")).toBe(true);
+        if (kind === "snooze") {
+          expect(
+            await store.snoozeThread("t_1", new Date(Date.now() + 3_600_000).toISOString()),
+          ).toBe(true);
+        }
+        await settle();
+        const before = local.requests.length;
+        laptop.requests.length = 0;
+        store.focusMachine(LAPTOP);
+        expect(undoLatestThreadAction()).toBe(true);
+        await settle();
+        await settle();
+        const undone = local.requests.slice(before).filter((body) => body.thread_id === "t_1");
+        expect(undone.length).toBeGreaterThan(0);
+        if (undoType) expect(undone.map((body) => body.type)).toContain(undoType);
+        expect(laptop.requests.filter((body) => body.thread_id !== undefined)).toEqual([]);
+      },
+    );
+
+    it("undoes a batch on an older computer by its own requests, and on a current one by its own", async () => {
+      const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
+      await store.runBulkThreadAction("settle", ["t_1", laptopT1]);
+      await settle();
+      store.focusMachine(LAPTOP);
+      expect(undoLatestThreadAction()).toBe(true);
+      await settle();
+      await settle();
+      expect(sent(local, "unsettle_thread")).toEqual([
+        expect.objectContaining({ type: "unsettle_thread", thread_id: "t_1" }),
+      ]);
+      expect(sent(laptop, "unsettle_thread")).toEqual([]);
+      // The older laptop gets its tab back, the one it had before.
+      const tabs = sent(laptop, "set_thread_tab");
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1]).toEqual(
+        expect.objectContaining({ type: "set_thread_tab", thread_id: "t_1", tab: "working" }),
+      );
+    });
+
+    it("offers a row's lifecycle items by its own computer's daemon, whichever is in front", async () => {
+      const { act, cleanup, fireEvent, render, screen, createElement } = await ui();
+      const menu = await import("@/components/ui/menu");
+      const { ThreadMenuItems } = await import("@/components/inbox/ThreadMenu");
+      const laptopRow = { ...thread("t_1", "host_laptop", "On the laptop"), thread_id: laptopT1 };
+      const openFor = async () => {
+        render(
+          createElement(
+            menu.Menu,
+            null,
+            createElement(menu.MenuTrigger, null, "More"),
+            createElement(
+              menu.MenuContent,
+              null,
+              createElement(ThreadMenuItems, { thread: laptopRow, shortcuts: false }),
+            ),
+          ),
+        );
+        await act(async () => {
+          fireEvent.click(screen.getByText("More"));
+        });
+      };
+      // A current desktop in front, an older laptop: no Auto-settle for its row.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
+      await openFor();
+      expect(screen.queryByText("Auto-settle behavior")).toBeNull();
+      cleanup();
+      // An older desktop in front, a current laptop: its row offers it.
+      store.patchMachine(LAPTOP, () => ({ threadLifecycle: 3 }));
+      store.patchMachine("local", () => ({ threadLifecycle: 1 }));
+      await openFor();
+      expect(screen.queryByText("Auto-settle behavior")).not.toBeNull();
+      cleanup();
+    });
+
+    it("asks once before a bulk Unpin, keeps the selection on Cancel, and undoes all of it", async () => {
+      const {
+        act,
+        cleanup,
+        fireEvent,
+        render,
+        screen,
+        createElement,
+        openMenu,
+        UnpinConfirmDialog,
+      } = await ui();
+      const { setConfirmUnpin } = await import("@/features/threads/settings");
+      const { undoLatestThreadAction } = await import("@/lib/threadUndo");
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      setConfirmUnpin(true);
+      store.upsertThreadOn("local", {
+        ...thread("t_1", "host_desk", "On the desktop"),
+        pinned: true,
+        pin_order_key: "c",
+        section: "pinned",
+      } as ThreadSummary);
+      store.upsertThreadOn(LAPTOP, {
+        ...thread("t_1", "host_laptop", "On the laptop"),
+        pinned: true,
+        pin_order_key: "g",
+        section: "pinned",
+      } as ThreadSummary);
+      const selection = await pick("t_1", laptopT1);
+      render(createElement(UnpinConfirmDialog));
+      await openMenu();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Unpin" }));
+      });
+      // One question for both; nothing sent yet, and the selection waits.
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
+      expect(screen.getByText("Unpin 2 threads?")).toBeTruthy();
+      expect(selection.getThreadSelection().keys.size).toBe(2);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      });
+      expect(sent(local, "unpin_thread")).toEqual([]);
+      expect(sent(laptop, "unpin_thread")).toEqual([]);
+      expect(selection.getThreadSelection().keys.size).toBe(2);
+      cleanup();
+      // Again, and Unpin this time.
+      render(createElement(UnpinConfirmDialog));
+      await openMenu();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Unpin" }));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Unpin thread" }));
+      });
+      await settle();
+      expect(selection.getThreadSelection().keys.size).toBe(0);
+      expect(sent(local, "unpin_thread")).toEqual([{ type: "unpin_thread", thread_id: "t_1" }]);
+      expect(sent(laptop, "unpin_thread")).toEqual([{ type: "unpin_thread", thread_id: "t_1" }]);
+      // One Undo pins both back, each on its own computer at its old place.
+      expect(undoLatestThreadAction()).toBe(true);
+      await settle();
+      await settle();
+      expect(sent(local, "pin_thread")).toEqual([
+        expect.objectContaining({ thread_id: "t_1", order_key: "c" }),
+      ]);
+      expect(sent(laptop, "pin_thread")).toEqual([
+        expect.objectContaining({ thread_id: "t_1", order_key: "g" }),
+      ]);
+      cleanup();
+      setConfirmUnpin(false);
+    });
   });
 
   it("splits merged ids back into computer and thread", () => {

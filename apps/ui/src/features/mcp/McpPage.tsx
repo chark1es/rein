@@ -67,6 +67,7 @@ import {
   localHostId,
   type McpDetected,
   resolveMcpConflict,
+  setMcpAppsEnabled,
   setMcpEnabled,
   unshareMcpServer,
   useDetectedMcpImports,
@@ -171,7 +172,7 @@ function matrixRows(server: McpServerView): MatrixRow[] {
       note: !enabled
         ? i18n.t("common:off")
         : server.status === "waiting"
-          ? i18n.t("library:mcp.status.waiting")
+          ? i18n.t("sidebar:mcpStatus.waiting")
           : server.tool_count > 0
             ? i18n.t("library:mcp.tools", { count: server.tool_count })
             : i18n.t("library:mcp.where.ready"),
@@ -578,12 +579,12 @@ function ServerList({
   const error = useMcp((state) => state.error);
   const errorAction = useMcp((state) => state.errorAction);
   const isPhone = useIsPhone();
-  const { t } = useTranslation(["library", "settings", "common"]);
+  const { t } = useTranslation(["library", "sidebar", "common"]);
   return (
-    <main className="q-main" aria-label={t("settings:nav.mcpServers")}>
+    <main className="q-main" aria-label={t("sidebar:settingsNav.mcpServers")}>
       {isPhone ? (
         <PhoneLargeTitle
-          title={t("settings:nav.mcpServers")}
+          title={t("sidebar:settingsNav.mcpServers")}
           back={<PhoneSettingsBack />}
           summary={t("mcp.summary", { count: servers.length })}
           actions={
@@ -591,7 +592,7 @@ function ServerList({
               <PhoneNavButton label={t("mcp.import")} onClick={onImport}>
                 <UploadIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </PhoneNavButton>
-              <PhoneNavButton label={t("settings:nav.addMcp")} onClick={onAdd}>
+              <PhoneNavButton label={t("sidebar:settingsNav.addMcp")} onClick={onAdd}>
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </PhoneNavButton>
             </>
@@ -603,7 +604,7 @@ function ServerList({
           {isPhone ? null : (
             <div className="mb-5 flex flex-wrap items-start gap-3">
               <div className="grow basis-0">
-                <h1 className="text-xl font-semibold">{t("settings:nav.mcpServers")}</h1>
+                <h1 className="text-xl font-semibold">{t("sidebar:settingsNav.mcpServers")}</h1>
                 <div className="q-muted mt-1">{t("mcp.summary", { count: servers.length })}</div>
               </div>
               <Button variant="secondary" onClick={onImport}>
@@ -1056,6 +1057,31 @@ export function McpPage() {
               </div>
               <ConflictCard server={server} />
             </div>
+
+            {/* An older daemon sends no switch: it has no apps (ADR-149). */}
+            {typeof server.apps_enabled === "boolean" ? (
+              <div className="q-sec">
+                <div className="q-sec-h">
+                  <h2>{t("mcp.apps.title")}</h2>
+                </div>
+                <div className="q-field">
+                  <div className="lab">
+                    <div className="t">{t("mcp.apps.label")}</div>
+                    <div className="s">{t("mcp.apps.hint")}</div>
+                  </div>
+                  <div className="ctl">
+                    <Toggle
+                      checked={server.apps_enabled}
+                      busy={
+                        pending[`${server.name}:apps`] === true || server.sync?.waiting === true
+                      }
+                      label={t("mcp.apps.toggle", { name: server.name })}
+                      onToggle={() => void setMcpAppsEnabled(server.name, !server.apps_enabled)}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             <SharedWithYou current={server} />
             <SharedFromHere server={server} />

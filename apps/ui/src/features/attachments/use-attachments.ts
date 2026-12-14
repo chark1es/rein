@@ -816,17 +816,17 @@ export function useAttachmentDrafts(
   const blockedReason = !options.enabled
     ? options.disabledReason
     : uploading
-      ? i18n.t("composer:attachments.blocked.uploading")
+      ? i18n.t("thread:attachmentsBlocked.uploading")
       : failed
         ? i18n.t(
             retryable
-              ? "composer:attachments.blocked.failed"
-              : "composer:attachments.blocked.removeFailed",
+              ? "thread:attachmentsBlocked.failed"
+              : "thread:attachmentsBlocked.removeFailed",
           )
         : checking
-          ? i18n.t("composer:attachments.blocked.checking")
+          ? i18n.t("thread:attachmentsBlocked.checking")
           : drafts.length > MAX_ATTACHMENTS
-            ? i18n.t("composer:attachments.blocked.tooMany", {
+            ? i18n.t("thread:attachmentsBlocked.tooMany", {
                 max: formatNumber(MAX_ATTACHMENTS),
                 count: drafts.length - MAX_ATTACHMENTS,
               })

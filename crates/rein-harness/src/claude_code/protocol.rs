@@ -415,6 +415,23 @@ impl ClaudeStreamParser {
         self.background.prompt_turns_started()
     }
 
+    /// A suggestion is only offered while the CLI is idle: with a prompt
+    /// queued behind the turn it predicts from, or a newer turn already open,
+    /// the person (or the provider) has already said what comes next.
+    fn on_prompt_suggestion(&mut self, frame: PromptSuggestionFrame) -> Vec<HarnessEvent> {
+        if self.background.queued_prompts() > 0 || self.background.turn_open() {
+            return Vec::new();
+        }
+        crate::prompt_suggestions::clean(&frame.suggestion)
+            .map(|text| {
+                vec![HarnessEvent::PromptSuggestion {
+                    text,
+                    turn_id: None,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
     /// Feeds one stdout line and returns the events it produced.
     ///
     /// Blank lines produce nothing. A line that is not JSON produces a
@@ -472,6 +489,7 @@ impl ClaudeStreamParser {
             Frame::RateLimit(frame) => self.on_rate_limit(frame),
             Frame::ControlRequest(frame) => self.on_control_request(frame),
             Frame::ControlCancel(frame) => self.on_control_cancel(&frame.request_id),
+            Frame::PromptSuggestion(frame) => self.on_prompt_suggestion(frame),
             Frame::ControlResponse | Frame::Other => Vec::new(),
         });
         if ends_turn && self.background.turn_ended() == super::background::TurnOwner::Provider {
@@ -781,6 +799,7 @@ impl ClaudeStreamParser {
                                 started_at,
                                 completed_at: None,
                                 stats: None,
+                                mcp_app: None,
                             },
                         });
                     }
@@ -933,6 +952,7 @@ impl ClaudeStreamParser {
                             started_at,
                             completed_at: None,
                             stats: None,
+                            mcp_app: None,
                         },
                     });
                 }
@@ -1084,6 +1104,7 @@ impl ClaudeStreamParser {
                     started_at: meta.started_at,
                     completed_at: Some(completed_at),
                     stats,
+                    mcp_app: None,
                 },
             });
         }
@@ -1329,6 +1350,10 @@ enum Frame {
     Result(ResultFrame),
     #[serde(rename = "rate_limit_event")]
     RateLimit(RateLimitFrame),
+    /// The predicted next prompt, written after a turn's `result` when the
+    /// CLI runs with `--prompt-suggestions` (ADR-143).
+    #[serde(rename = "prompt_suggestion")]
+    PromptSuggestion(PromptSuggestionFrame),
     #[serde(rename = "control_response")]
     ControlResponse,
     #[serde(rename = "control_request")]
@@ -1493,6 +1518,12 @@ fn permission_prompt(display: &str, tool_name: &str, input: &Value, request: &Va
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map_or_else(|| display.to_owned(), |text| format!("{display}: {text}"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PromptSuggestionFrame {
+    #[serde(default)]
+    suggestion: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2266,6 +2297,57 @@ mod tests {
                 .any(|event| matches!(event, HarnessEvent::Error { .. })),
             "{events:?}"
         );
+    }
+
+    const RESULT_OK: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"usage":{"input_tokens":5,"output_tokens":7}}"#;
+
+    fn suggestions(events: &[HarnessEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::PromptSuggestion { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_prompt_suggestion_after_a_turn_is_offered_cleaned() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(
+            r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}"#,
+        );
+        parser.push_line(RESULT_OK);
+        let events = parser.push_line(
+            r#"{"type":"prompt_suggestion","suggestion":"  now run the tests \n","uuid":"u","session_id":"s"}"#,
+        );
+        assert_eq!(suggestions(&events), vec!["now run the tests".to_string()]);
+        // An empty prediction is not one.
+        let events = parser.push_line(r#"{"type":"prompt_suggestion","suggestion":"  "}"#);
+        assert!(suggestions(&events).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_suggestion_is_dropped_once_the_next_prompt_was_written() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(
+            r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}"#,
+        );
+        parser.push_line(RESULT_OK);
+        // The person already sent the next message: the prediction is stale.
+        parser.note_prompt_sent();
+        let events =
+            parser.push_line(r#"{"type":"prompt_suggestion","suggestion":"run the tests"}"#);
+        assert!(suggestions(&events).is_empty());
+        // And while that next turn runs.
+        parser.push_line(
+            r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"go"}}"#,
+        );
+        let events =
+            parser.push_line(r#"{"type":"prompt_suggestion","suggestion":"run the tests"}"#);
+        assert!(suggestions(&events).is_empty());
     }
 
     #[test]

@@ -207,8 +207,9 @@ struct Inner {
 /// How this computer is named, the way the account's other computers see it.
 #[derive(Clone)]
 pub struct Here {
-    /// Its name, as the sidebar shows it.
-    pub name: String,
+    /// Its name, as the sidebar shows it, read each time (ADR-141: a
+    /// computer can be renamed while the daemon runs).
+    pub name: Arc<dyn Fn() -> String + Send + Sync>,
     /// Its rein-connect machine id, once signed in.
     pub machine_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
@@ -1184,7 +1185,7 @@ impl Inner {
         if (here.machine_id)().as_deref() == Some(wanted) {
             return Ok(true);
         }
-        if !here.name.eq_ignore_ascii_case(wanted) {
+        if !(here.name)().trim().eq_ignore_ascii_case(wanted) {
             return Ok(false);
         }
         let others: Vec<String> = self

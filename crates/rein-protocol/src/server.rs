@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This machine's load warnings changed after the client's `Hello`
+    /// (ADR-140), on the `hosts` topic: a level moved, or which agents are
+    /// the heaviest. Not replayed; a reconnecting client reads the state from
+    /// its new `Hello`. A client that does not know this frame ignores it.
+    HostLoadChanged {
+        /// The whole state, as `Hello` would say it now.
+        load: crate::HostLoad,
+    },
     /// This computer's colour changed after the client's `Hello` (ADR-150),
     /// on the `hosts` topic. Not replayed; a reconnecting client reads it
     /// from its new `Hello`. A client that does not know this frame ignores
@@ -162,6 +170,14 @@ pub enum ServerFrame {
         /// The latest state of the run.
         event: crate::import::ImportEvent,
     },
+    /// This machine's Thread groups switch changed (ADR-145), on the
+    /// `threads` topic, so every device lists its threads in or out of their
+    /// groups at once. Not replayed; a reconnecting client reads it from its
+    /// new `Hello`. A client that does not know this frame ignores it.
+    ThreadGroupsChanged {
+        /// Whether Thread groups is on now.
+        enabled: bool,
+    },
     /// An ephemeral clone progress frame, outside the durable log.
     ///
     /// A reconnecting client asks again with
@@ -169,6 +185,29 @@ pub enum ServerFrame {
     ProjectCloneEvent {
         /// The clone's latest state.
         event: crate::projects::ProjectCloneEvent,
+    },
+    /// An ephemeral project-action frame (ADR-147): a `rein.json` action
+    /// started, ended or was skipped.
+    ///
+    /// A reconnecting client asks again with
+    /// [`crate::ClientRequest::ListProjectActionRuns`].
+    ProjectActionEvent {
+        /// The run's latest state.
+        event: crate::ProjectActionEvent,
+    },
+    /// The dev servers of the thread this connection watches changed
+    /// (ADR-158). Not replayed: a reconnecting client watches again.
+    LocalServersChanged {
+        /// The new list.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel this connection opened closed (ADR-158). Its stream id is
+    /// not reused on the connection.
+    TunnelClosed {
+        /// The tunnel's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::local_servers::TunnelCloseReason,
     },
 }
 
@@ -330,6 +369,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_extras: bool,
+        /// Whether the daemon reads `rein.json` and answers the project
+        /// config requests (ADR-147). An older daemon omits it (`false`), so
+        /// a client says to update that computer instead of asking.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        project_config: bool,
         /// Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
@@ -376,6 +421,33 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// Whether the daemon answers `LocalServers` requests and accepts
+        /// `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
+        /// daemon omits it (`false`); a client then says the computer needs an
+        /// update instead of sending a request it cannot parse.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_servers: bool,
+        /// This machine's load warnings (ADR-140); later changes come as
+        /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+        /// that predates them omits it, and answers no `ForceStopAgent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_load: Option<crate::HostLoad>,
+        /// This machine's Thread groups switch (ADR-145), from a daemon that
+        /// answers `SetThreadGroup`, `RenameThreadGroup` and
+        /// `UngroupThreads`. An older daemon omits it: its threads have no
+        /// groups and cannot join one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_groups: Option<bool>,
+        /// The name this computer goes by on every device (ADR-141): the one a
+        /// person gave it, or else its host name. Present from a daemon that
+        /// answers `SetComputerName`; an older daemon omits it, and a client
+        /// then names the computer after its own host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        computer_name: Option<String>,
         /// Whether this daemon stores a computer colour and answers
         /// [`crate::ClientRequest::SetMachineAppearance`] (ADR-150). An older
         /// daemon omits it, and clients say to update it to pick a colour.
@@ -1015,6 +1087,28 @@ pub enum ResponseBody {
         /// Flattened result.
         result: crate::mcp::McpTestCallResult,
     },
+    /// One part of an MCP App's document (ADR-149).
+    McpAppDocument {
+        /// The part and what the document declares.
+        document: crate::mcp::McpAppDocument,
+    },
+    /// What an app may do with one tool (ADR-149).
+    McpAppTool {
+        /// Callability and read-only hint.
+        info: crate::mcp::McpAppToolInfo,
+    },
+    /// An app's tool call result, as the MCP `CallToolResult` (ADR-149).
+    McpAppToolResult {
+        /// `CallToolResult` JSON.
+        #[ts(type = "unknown")]
+        result: serde_json::Value,
+    },
+    /// An app's resource read, as the MCP `resources/read` contents (ADR-149).
+    McpAppResource {
+        /// `contents` array.
+        #[ts(type = "unknown[]")]
+        contents: Vec<serde_json::Value>,
+    },
     /// Remote tool calls waiting for the owner's decision (ADR-037).
     McpApprovals {
         /// Pending requests, oldest first.
@@ -1307,6 +1401,26 @@ pub enum ResponseBody {
         /// The settings.
         settings: crate::projects::ProjectSettings,
     },
+    /// A folder's `rein.json` and the settings it resolves to (ADR-147).
+    ProjectConfig {
+        /// The view.
+        view: crate::ProjectConfigView,
+    },
+    /// This computer's settings for every project's `rein.json` settings.
+    ProjectConfigDefaults {
+        /// The settings.
+        defaults: crate::ProjectConfigDefaults,
+    },
+    /// One project action run.
+    ProjectActionRun {
+        /// The run.
+        run: crate::ProjectActionRun,
+    },
+    /// Recent project action runs, oldest first.
+    ProjectActionRuns {
+        /// The runs.
+        runs: Vec<crate::ProjectActionRun>,
+    },
     /// Folders inside one directory.
     Directories {
         /// The listing.
@@ -1379,6 +1493,11 @@ pub enum ResponseBody {
         /// The path to post to, absent when the task has no webhook URL.
         path: Option<String>,
     },
+    /// Answer to `RenameThreadGroup` and `UngroupThreads` (ADR-145).
+    ThreadGroupChanged {
+        /// How many of this computer's threads changed.
+        threads: u32,
+    },
     /// A thread row after the owner renamed it.
     ThreadRenamed {
         /// The thread with its new title.
@@ -1439,8 +1558,37 @@ pub enum ResponseBody {
         /// Every entry, without duplicates by invocation.
         commands: Vec<crate::HarnessCommand>,
     },
+    /// Answer to `SetComputerName` (ADR-141): the name the computer goes by
+    /// now.
+    ComputerName {
+        /// The name every device shows: the one a person gave it, or else its
+        /// host name.
+        name: String,
+        /// Whether a person named it; `false` when `name` is the host name.
+        custom: bool,
+    },
     /// A request with no payload completed successfully.
     Ack,
+    /// One thread's dev servers, answering `LocalServers` `watch` (ADR-158).
+    LocalServers {
+        /// The list as this connection sees it.
+        view: crate::local_servers::LocalServersView,
+    },
+    /// A tunnel is connected to its server, answering `LocalServers`
+    /// `open_tunnel` (ADR-158). Bytes travel as `tunnel_data` binary frames
+    /// on `stream_id`.
+    TunnelOpened {
+        /// The binary stream id for this tunnel, unique on the connection.
+        stream_id: u32,
+    },
+    /// The preview tunnel setting (ADR-158).
+    PreviewTunnelSettings {
+        /// The setting.
+        settings: crate::local_servers::PreviewTunnelSettings,
+        /// Whether this connection may change it.
+        #[serde(default = "editable_by_default")]
+        editable: bool,
+    },
 }
 
 /// A protocol-level failure.
@@ -1540,6 +1688,11 @@ pub enum ProtoErrorCode {
 /// client without a protocol break (ADR-003).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ThreadUpserted` is the most common event, so boxing it would add an allocation \
+              to nearly every event; its rarely-set parts are already boxed"
+)]
 pub enum Event {
     /// The thread projection changed; upsert the row.
     ThreadUpserted(ThreadSummary),
@@ -1829,6 +1982,11 @@ pub enum Event {
     HostsChanged {
         /// Every host this daemon offers, as `ListHosts` returns them.
         hosts: Vec<HostSummary>,
+        /// The computer's name, as `hello` reports it (ADR-141). Sent also
+        /// when only the name changed. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        computer_name: Option<String>,
     },
     /// The skill registry or one installed copy changed.
     ///
@@ -1932,6 +2090,23 @@ pub enum Event {
     McpSyncChanged {
         /// The status now.
         status: crate::mcp_sync::McpSyncStatus,
+    },
+    /// One server's MCP Apps were turned on or off on this computer
+    /// (ADR-149). Transient: open apps of that server on this computer stop
+    /// at once; a reconnecting client learns the switch from the app request
+    /// it makes next.
+    McpAppsChanged {
+        /// Server name, as it is now.
+        server: String,
+        /// The server's identity, as [`crate::McpAppRef::server_id`] records
+        /// it. A rename keeps it, so an open app finds its server by this
+        /// rather than by the name it was shown under. Absent from an older
+        /// daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        server_id: Option<String>,
+        /// Whether its apps render now.
+        enabled: bool,
     },
     /// A pending shared MCP tool call was answered or expired.
     ///
@@ -2109,11 +2284,14 @@ mod tests {
                 connect_sign_in,
                 thread_search,
                 always_on,
+                project_config,
                 machine_appearance,
                 appearance,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and reads no rein.json (ADR-147).
+                assert!(!project_config);
                 // ... and keeps no computer colour (ADR-150).
                 assert!(!machine_appearance);
                 assert_eq!(appearance, crate::MachineAppearance::default());

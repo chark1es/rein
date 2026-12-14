@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub mod account_limits;
 pub mod acp;
 mod acp_agent;
+pub mod agent_process;
 mod antigravity;
 mod attachments;
 mod claude_code;
@@ -41,6 +42,7 @@ pub mod models;
 pub mod native_transcript;
 mod opencode;
 pub mod process_job;
+pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
 pub mod stats;
@@ -79,7 +81,7 @@ pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
     Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
     SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
-    SettingChange, StartSpec, SteerCount, test_spec,
+    SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
 pub use opencode::{
@@ -88,6 +90,7 @@ pub use opencode::{
     OpenCodeHarness, OpenCodeParser, OpenCodeSession, config_content_for, detect_opencode,
     provider_config,
 };
+pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use registry::{HarnessRegistry, builtin_adapters};
 
 /// How a harness kind drops rewound turns from its own history.
@@ -212,6 +215,14 @@ pub struct SessionSpec {
     /// the channel ignores it; the daemon then sends the block with the first
     /// prompt instead.
     pub session_instructions: Option<String>,
+    /// The gate for suggested next prompts (ADR-143), when this session may
+    /// make them.
+    ///
+    /// Only Claude Code and Codex read it, and only on a CLI new enough for
+    /// it ([`prompt_suggestions::version_supported`]); an older one starts as
+    /// before, without suggestions. The adapter asks the gate before each
+    /// request it would spend on one.
+    pub prompt_suggestions: Option<PromptSuggestions>,
 }
 
 /// One message from the user or daemon to the harness.
@@ -388,6 +399,24 @@ pub enum HarnessEvent {
         tasks: Vec<NativeBackgroundTask>,
         /// When the harness will start a turn by itself, when it scheduled one.
         wakeup_at: Option<DateTime<Utc>>,
+    },
+    /// The harness predicted the person's next message after a completed
+    /// turn (ADR-143).
+    ///
+    /// Only sent by a session whose spec carried
+    /// [`SessionSpec::prompt_suggestions`]. The text is already cleaned
+    /// ([`prompt_suggestions::clean`]). The daemon offers it only while no
+    /// turn runs, and drops it when one starts.
+    PromptSuggestion {
+        /// The predicted message.
+        text: String,
+        /// The provider's id of the turn it was predicted after, when the
+        /// request ran apart from the turn (Codex's `thread/sample`). The
+        /// daemon offers it only if that is still the thread's latest
+        /// completed turn, so a late reply never lands on a newer turn.
+        /// `None` when the harness writes it in line after the turn it
+        /// follows (Claude Code).
+        turn_id: Option<String>,
     },
     /// The turn finished.
     TurnCompleted {
@@ -841,6 +870,18 @@ pub trait HarnessSession: Send {
     /// event pump samples this instead of [`Self::is_closed`], so draining an
     /// adapter's events never waits on a `send` that holds the session lock.
     fn transport_health(&self) -> Option<TransportHealth> {
+        None
+    }
+
+    /// The harness process's id, which on Unix also leads its process group.
+    ///
+    /// The daemon reads it once, as the session goes live, to attribute
+    /// memory and CPU to the thread and to raise the process's OOM score
+    /// (ADR-140), and lists the ports this process's descendants listen on as
+    /// the thread's dev servers (ADR-158); the process's own ports are the
+    /// harness's, not the thread's. Adapters without a process of their own
+    /// keep the default.
+    fn process_id(&self) -> Option<u32> {
         None
     }
 

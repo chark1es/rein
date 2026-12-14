@@ -29,6 +29,7 @@ import { cn } from "@/lib/utils";
 import { CATEGORIES, categoryLabel, SCOPES, scopeKindLabel, scopeLabel } from "./labels";
 import { MemoryDetail } from "./MemoryDetail";
 import { MemoryEditor } from "./MemoryEditor";
+import { memoryPath, openMemory } from "./routes";
 import {
   isMemoryOff,
   loadMemories,
@@ -42,14 +43,7 @@ import {
   useMemoryCanWrite,
 } from "./store";
 
-/** The path of one memory's detail. */
-export function memoryPath(id?: string): string {
-  return id ? `/memory/${encodeURIComponent(id)}` : "/memory";
-}
-
-export function openMemory(id?: string): void {
-  navigate({ kind: "placeholder", surface: "memory", path: memoryPath(id) });
-}
+export { memoryPath, openMemory };
 
 const VIEWS: MemoryView[] = ["active", "suggested", "review", "archived"];
 

@@ -1,15 +1,23 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { createContext, memo, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  lazy,
+  memo,
+  Suspense,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
-import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 
-import { previewLinkOpens, previewPathFromLink } from "@/features/preview/htmlPreview";
+import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previewLink";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
+import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
 import { cn } from "@/lib/utils";
@@ -116,7 +124,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
  * keep the behaviour of `origin/main`. On a web link a modifier-click (or a
  * non-left button) is left to the browser, so ⌘-click still opens a new tab.
  */
-function markdownComponents(interceptHtmlLinks: boolean): Components {
+export function markdownComponents(interceptHtmlLinks: boolean): Components {
   return {
     a: ({ children, href }) => {
       const preview = interceptHtmlLinks && href ? previewPathFromLink(href) : null;
@@ -162,71 +170,6 @@ const baseComponents: Components = {
   pre: ({ children }) => <>{children}</>,
 };
 
-type HastNode = {
-  type: string;
-  tagName?: string;
-  properties?: Record<string, unknown>;
-  children?: HastNode[];
-};
-
-/** A web image the app does not fetch: the shell's CSP blocks remote images,
- * and loading them would tell a third party who read the PR. */
-function isRemoteImage(src: unknown): src is string {
-  return typeof src === "string" && /^(https?:)?\/\//i.test(src);
-}
-
-/**
- * Remote images render as their alt text (see `forgeComponents.img`). One that
- * is not already inside a link is wrapped in a link to the image, so the
- * reader can still open it.
- */
-function linkRemoteImages() {
-  const walk = (node: HastNode, inLink: boolean) => {
-    const children = node.children;
-    if (!children) return;
-    for (let index = 0; index < children.length; index += 1) {
-      const child = children[index];
-      if (!child) continue;
-      const isLink = child.tagName === "a";
-      if (child.tagName === "img" && !inLink && isRemoteImage(child.properties?.src)) {
-        children[index] = {
-          type: "element",
-          tagName: "a",
-          properties: { href: child.properties?.src },
-          children: [child],
-        };
-        continue;
-      }
-      walk(child, inLink || isLink);
-    }
-  };
-  return (tree: HastNode) => walk(tree, false);
-}
-
-/**
- * GitHub's own allow-list (`defaultSchema`), so a forge body renders the
- * `<details>`, headings, lists and links its author wrote and nothing that
- * could run script or restyle the app.
- */
-const FORGE_REHYPE: NonNullable<Options["rehypePlugins"]> = [
-  rehypeRaw,
-  [rehypeSanitize, defaultSchema],
-  linkRemoteImages,
-];
-
-function forgeComponents(base: Components): Components {
-  return {
-    ...base,
-    img: ({ src, alt }) => {
-      if (isRemoteImage(src)) {
-        const name = alt?.trim() || src.split(/[?#]/)[0]?.split("/").pop() || src;
-        return <span className="md-img-alt">{name}</span>;
-      }
-      return <img src={src} alt={alt ?? ""} />;
-    },
-  };
-}
-
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
 /** Thread messages keep the backslashes of Windows paths (ADR-128). */
 const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
@@ -234,28 +177,54 @@ const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkKeepWindowsPaths as never,
 ];
 
+/**
+ * KaTeX and the formula scanner (ADR-149). Their chunk loads the first time a
+ * block could hold math, never at startup.
+ */
+const MathMarkdownBlock = lazy(() => import("./MathMarkdownBlock"));
+/** How a block treats math: not at all, typeset, or kept as its source. */
+type MathMode = "none" | "typeset" | "source";
+
 /** One block of a message; a finished block is parsed once and kept. */
 const MarkdownBlock = memo(function MarkdownBlock({
   text,
   components,
   rehypePlugins,
   thread,
+  math,
 }: {
   text: string;
   components: Components;
   rehypePlugins: Options["rehypePlugins"];
   /** A thread message: local paths stay paths instead of being emptied. */
   thread: boolean;
+  /** Typeset math in this block, or keep its source when math is off. */
+  math: MathMode;
 }) {
-  return (
+  const remarkPlugins = thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS;
+  const plain = (
     <ReactMarkdown
-      remarkPlugins={thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS}
+      remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
       {...(thread ? { urlTransform: keepLocalUrls } : {})}
     >
       {text}
     </ReactMarkdown>
+  );
+  if (math === "none" || !mayContainMath(text)) return plain;
+  // Until the chunk arrives the block reads as it did before math existed.
+  return (
+    <Suspense fallback={plain}>
+      <MathMarkdownBlock
+        text={text}
+        typeset={math === "typeset"}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={components}
+        {...(thread ? { urlTransform: keepLocalUrls } : {})}
+      />
+    </Suspense>
   );
 });
 
@@ -264,33 +233,43 @@ export function Markdown({
   text,
   className,
   interceptHtmlLinks = false,
-  forgeHtml = false,
   streaming = false,
+  math = false,
+  rehypePlugins,
+  components: customComponents,
+  whole = false,
 }: {
   text: string;
   className?: string;
   /** Thread messages open relative `.html` links in the Preview tab. */
   interceptHtmlLinks?: boolean;
-  /**
-   * PR and issue bodies from a forge: render the HTML a forge allows in
-   * Markdown (`<details>`, `<sub>`, `<br>`…), sanitized with GitHub's schema.
-   * Agent output keeps raw HTML as text.
-   */
-  forgeHtml?: boolean;
   /** The text is still arriving: its last block's code is left plain. */
   streaming?: boolean;
+  /**
+   * Typeset `$…$`, `$$…$$`, `\(…\)` and `\[…\]` (agent replies and Markdown
+   * previews), unless math is off on this device (ADR-149).
+   */
+  math?: boolean;
+  /** Extra rehype plugins (used by `ForgeMarkdown` for sanitized forge HTML). */
+  rehypePlugins?: Options["rehypePlugins"];
+  /** Override the rendered components (used by `ForgeMarkdown`). */
+  components?: Components;
+  /** Keep the whole text as one block instead of splitting at blank lines. */
+  whole?: boolean;
 }) {
-  const components = useMemo(() => {
-    const base = markdownComponents(interceptHtmlLinks);
-    return forgeHtml ? forgeComponents(base) : base;
-  }, [interceptHtmlLinks, forgeHtml]);
-  const rehypePlugins = forgeHtml ? FORGE_REHYPE : undefined;
+  const rendering = useMathRendering();
+  const mathOn = rendering && math;
+  const mathMode: MathMode = !math ? "none" : rendering ? "typeset" : "source";
+  const components = useMemo(
+    () => customComponents ?? markdownComponents(interceptHtmlLinks),
+    [customComponents, interceptHtmlLinks],
+  );
   // Cut into blocks that render alone, so a growing reply parses only its
   // open tail (ADR-114). Forge HTML may run across blank lines: kept whole.
-  const blocks = useMemo(() => (forgeHtml ? null : splitMarkdownBlocks(text)), [text, forgeHtml]);
+  const blocks = useMemo(() => (whole ? null : splitMarkdownBlocks(text)), [text, whole]);
   const parts = blocks ?? [text];
   const body = (
-    <div className={cn("stream-prose", forgeHtml && "md-forge", className)}>
+    <div className={cn("stream-prose", className)} onCopy={mathOn ? copyMath : undefined}>
       {parts.map((part, index) => (
         <StreamingBlock.Provider
           // Blocks only grow at the end, so a position names the same block.
@@ -303,6 +282,7 @@ export function Markdown({
             components={components}
             rehypePlugins={rehypePlugins}
             thread={interceptHtmlLinks}
+            math={mathMode}
           />
         </StreamingBlock.Provider>
       ))}

@@ -1,6 +1,7 @@
 import {
   ArrowLeftIcon,
   EyeIcon,
+  GlobeIcon,
   Maximize2Icon,
   Minimize2Icon,
   RefreshCwIcon,
@@ -11,12 +12,22 @@ import { Trans, useTranslation } from "react-i18next";
 
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import { ServerBrowserButton } from "@/features/servers/ServerBrowserButton";
+import { ServerPage } from "@/features/servers/ServerPage";
+import { ServersSection } from "@/features/servers/ServersList";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { withBase } from "@/lib/router";
-import { closePreview, collapsePreview, expandPreview, setPanelTab } from "@/lib/store/appStore";
+import {
+  closePreview,
+  collapsePreview,
+  expandPreview,
+  type ServerPreview,
+  setPanelTab,
+} from "@/lib/store/appStore";
+import { frontThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { isMarkdownPath } from "./fileActions";
 import { PREVIEW_SANDBOX, previewOpenRequest } from "./htmlPreview";
@@ -376,40 +387,60 @@ function usePreviewCapabilities(enabled: boolean, revision: number): PreviewCapa
 export function PreviewPanel({
   thread,
   path,
+  server = null,
   variant = "panel",
 }: {
   thread: ThreadSummary;
   path: string | null;
+  /** A dev server's page instead of a file (ADR-158); `path` is its label. */
+  server?: ServerPreview | null;
   variant?: "panel" | "full" | "phone";
 }) {
   const { t } = useTranslation("preview");
   // A Markdown file renders as Markdown; anything else goes through the page
-  // preview (ADR-110).
-  const markdown = path !== null && isMarkdownPath(path);
+  // preview (ADR-110). A server's page is loaded by the frame itself.
+  const markdown = !server && path !== null && isMarkdownPath(path);
   const [markdownRevision, setMarkdownRevision] = useState(0);
-  const preview = useHtmlPreview(thread, markdown ? null : path);
-  const reload = markdown ? () => setMarkdownRevision((value) => value + 1) : preview.reload;
+  const [serverRevision, setServerRevision] = useState(0);
+  const preview = useHtmlPreview(thread, markdown || server ? null : path);
+  const reload = server
+    ? () => setServerRevision((value) => value + 1)
+    : markdown
+      ? () => setMarkdownRevision((value) => value + 1)
+      : preview.reload;
   // Ask while the file is being read, so an Android WebView without
   // document-start scripts is known before the frame is created; a Reload
   // asks again, and the nonce keeps the two in step.
-  const capabilities = usePreviewCapabilities(path !== null, preview.revision);
-  const name = path ? fileName(path) : null;
+  const capabilities = usePreviewCapabilities(path !== null && !server, preview.revision);
+  const name = server ? path : path ? fileName(path) : null;
+  // The thread's dev servers, listed while nothing is open (ADR-158). A
+  // thread on a computer not in front names nothing on this connection.
+  const serverThreadId = thread.thread_id ? frontThreadId(thread.thread_id) : null;
+  const loading = !server && preview.loading;
+  const BarIcon = server ? GlobeIcon : EyeIcon;
+  const external =
+    server && path && server.via !== "demo" ? (
+      <ServerBrowserButton threadId={serverThreadId} server={server} label={path} />
+    ) : null;
+  // Only a forwarded page says how it arrives; the phone's bar has no room.
+  const via =
+    server?.via === "tunnel" && variant !== "phone" ? (
+      <span className="q-pv-via">{t("servers.viaTunnel")}</span>
+    ) : null;
   const missing = preview.document?.missing.length ?? 0;
 
   return (
     <div className={cn("q-pv", `q-pv-${variant}`)}>
       {variant === "panel" ? (
         <div className="q-rp-bar q-pv-bar">
-          <EyeIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+          <BarIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
           <span className="q-pv-name q-mono" title={path ?? undefined}>
             {name ?? t("preview")}
           </span>
+          {via}
           <span className="grow" />
-          <ReloadButton
-            disabled={!path || preview.loading}
-            loading={preview.loading}
-            onClick={reload}
-          />
+          <ReloadButton disabled={!path || loading} loading={loading} onClick={reload} />
+          {external}
           <Tip label={t("openFullWidth")}>
             <button
               type="button"
@@ -437,16 +468,24 @@ export function PreviewPanel({
 
       {variant === "phone" ? (
         <div className="q-pv-bar q-pv-phone-bar">
-          <EyeIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+          <BarIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
           <span className="q-pv-name q-mono" title={path ?? undefined}>
             {name ?? t("preview")}
           </span>
+          {via}
           <span className="grow" />
-          <ReloadButton
-            disabled={!path || preview.loading}
-            loading={preview.loading}
-            onClick={reload}
-          />
+          <ReloadButton disabled={!path || loading} loading={loading} onClick={reload} />
+          {path ? (
+            // A file or a server page: back to the thread's Servers list.
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("servers.backToServers")}
+              onClick={closePreview}
+            >
+              <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -459,12 +498,10 @@ export function PreviewPanel({
           <span className="q-pv-name q-mono" title={path ?? undefined}>
             {name ?? t("preview")}
           </span>
+          {via}
           <span className="grow" />
-          <ReloadButton
-            disabled={!path || preview.loading}
-            loading={preview.loading}
-            onClick={reload}
-          />
+          <ReloadButton disabled={!path || loading} loading={loading} onClick={reload} />
+          {external}
           <Tip label={t("returnToPanel")}>
             <button
               type="button"
@@ -479,21 +516,32 @@ export function PreviewPanel({
       ) : null}
 
       <div className="q-pv-body">
-        {!path ? (
-          <div className="q-sub-empty q-pv-state">
-            <p className="q-pv-state-t">{t("empty.title")}</p>
-            <p>{t("empty.body")}</p>
-            {variant === "panel" ? (
-              <button
-                type="button"
-                className="q-btn secondary"
-                style={{ height: 26 }}
-                onClick={() => setPanelTab("files")}
-              >
-                {t("empty.showFiles")}
-              </button>
-            ) : null}
-          </div>
+        {server && path ? (
+          <ServerPage
+            threadId={serverThreadId}
+            server={server}
+            label={path}
+            revision={serverRevision}
+          />
+        ) : !path ? (
+          <>
+            {serverThreadId ? <ServersSection threadId={serverThreadId} /> : null}
+            <div className="q-sub-empty q-pv-state">
+              <p className="q-pv-state-t">{t("empty.title")}</p>
+              {/* The phone has no Files tab: its own words say where a preview comes from. */}
+              <p>{variant === "phone" ? t("empty.bodyPhone") : t("empty.body")}</p>
+              {variant === "panel" ? (
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  style={{ height: 26 }}
+                  onClick={() => setPanelTab("files")}
+                >
+                  {t("empty.showFiles")}
+                </button>
+              ) : null}
+            </div>
+          </>
         ) : markdown ? (
           <MarkdownFile thread={thread} path={path} revision={markdownRevision} />
         ) : preview.failure ? (

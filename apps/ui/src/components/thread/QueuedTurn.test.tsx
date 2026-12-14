@@ -3,8 +3,10 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { QueuedTurn, sendNowHint } from "./QueuedTurn";
+
+await ensureNamespaces(["composer"]);
 
 const mock = vi.hoisted(() => ({
   sendQueuedNow: vi.fn(async () => true),

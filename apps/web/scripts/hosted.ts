@@ -61,6 +61,14 @@ export function hostedIndex(html: string, base = APP_BASE): string {
 export const PREVIEW_LOADER_FILE = "preview-frame.html";
 
 /**
+ * The same loader for MCP Apps (MCP_APP_LOADER_PATH in apps/ui). The relay
+ * serves it with the same sandbox but a header policy wide enough that the
+ * app's own declared policy decides, as the desktop and phone shells do
+ * (ADR-149); ordinary previews keep the narrow one.
+ */
+export const MCP_APP_LOADER_FILE = "mcp-app-frame.html";
+
+/**
  * The HTML preview's loader page. The relay serves it with the preview's
  * policy and `sandbox allow-scripts` (crates/rein-connect/src/web.rs), so it
  * runs on an opaque origin. It asks the parent app for the prepared document

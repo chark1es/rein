@@ -30,11 +30,16 @@ interface talks to:
 - every tracked file under `apps/mobile/native`;
 - `apps/mobile/package.json`;
 - `scripts/mobile-android.sh` and `scripts/mobile-ios-notifications.sh`, which
-  shape the generated native projects.
+  shape the generated native projects;
+- native code the phone compiles from outside its folder: the preview forward's
+  IPC (`apps/desktop/src-tauri/src/port_forward.rs`, a `#[path]` module) and
+  `crates/rein-port-forward` (a path dependency), ADR-158.
+  `node scripts/ota-fingerprint.mjs --self-test` runs in CI and fails when a
+  `#[path]` module or path dependency of the phone crate is not listed.
 
 Only tracked files count, so `gen/`, `target/` and other generated files never
 do. The app version in `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` and
-`package.json` is left out: a release bumps it without changing anything
+`package.json` (and `rein-port-forward`'s, which follows it) is left out: a release bumps it without changing anything
 native, and a phone that has not taken a store update yet keeps getting
 interface updates.
 
@@ -98,7 +103,8 @@ to a pre-release, so none of them can pick an `ota-*` release.
 5. **Apply.** The next cold start runs it. **Restart** runs it at once: the
    shell switches the folder it serves and reloads the page.
 6. **Confirm.** A new bundle is on probation until the app shell has rendered
-   (`ota_mark_healthy`, called from the app's first render).
+   and the core thread view chunk has evaluated (`ota_mark_healthy`, called once
+   `preloadPanes.thread()` resolves after the first render).
 
 The app serves files through its own asset provider (`ota/assets.rs`), so a
 downloaded interface has the same origin, IPC, capabilities and

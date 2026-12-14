@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { McpServerView } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { serverStatus } from "./labels";
+
+await ensureNamespaces(["library"]);
 
 function remote(patch: Partial<McpServerView> = {}): McpServerView {
   return {
@@ -18,6 +20,7 @@ function remote(patch: Partial<McpServerView> = {}): McpServerView {
     shared_to: [],
     imported_from: null,
     updated_at: "2026-11-13T10:00:00.000Z",
+    apps_enabled: true,
     ...patch,
   };
 }

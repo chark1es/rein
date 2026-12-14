@@ -35,17 +35,19 @@ import {
 } from "@/features/notifications/channel";
 import {
   type DeviceAlertsState,
-  deviceAvailabilityNote,
   deviceLiveUpdatesEnabled,
   deviceLiveUpdatesSupported,
   deviceLiveUpdatesUsable,
-  deviceStatusLine,
-  deviceToggleUsable,
   disableDeviceAlerts,
   enableDeviceAlerts,
   readDeviceAlerts,
   setDeviceLiveUpdates,
 } from "@/features/notifications/devicePush";
+import {
+  deviceAvailabilityNote,
+  deviceStatusLine,
+  deviceToggleUsable,
+} from "@/features/notifications/devicePushLabels";
 import {
   type GlanceSupport,
   glanceLiveActivityEnabled,
@@ -59,6 +61,7 @@ import {
   setNotificationSetting,
   useNotificationSettings,
 } from "@/features/notifications/settings";
+import { ProjectConfigSettings } from "@/features/projectConfig/ProjectConfigSettings";
 import { ProxySettings } from "@/features/proxy/ProxySettings";
 import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
@@ -76,6 +79,7 @@ import {
   NewThreadDefaults,
   RestartSettings,
   SidebarThreadSettings,
+  SuggestionSettings,
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
@@ -99,6 +103,7 @@ import {
   useActiveLocale,
   useLocalePreference,
 } from "@/lib/i18n";
+import { commandGroupName, commandName, rebind } from "@/lib/keybindingLabels";
 import {
   bindingAfterReset,
   bindingFor,
@@ -108,18 +113,16 @@ import {
   type CommandSpec,
   chordFromEvent,
   chordText,
-  commandGroupName,
-  commandName,
   defaultTakenBy,
   formatChord,
   isApplePlatform,
   isCustomized,
-  rebind,
   resetAllBindings,
   resetBinding,
   shortcutText,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
+import { setMathRendering, useMathRendering } from "@/lib/math/detect";
 import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/platform/desktopShell";
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
@@ -544,6 +547,7 @@ function AppearanceForm() {
   const { t } = useTranslation(["settings", "common"]);
   const theme = useApp((state) => state.ui.theme);
   const terminalMatches = useTerminalMatchesApp();
+  const renderMath = useMathRendering();
   return (
     <div className="q-form">
       <h1>{t("appearance.title")}</h1>
@@ -593,6 +597,15 @@ function AppearanceForm() {
               label={t("appearance.terminalToggle")}
               onChange={setTerminalMatchesApp}
             />
+          </div>
+        </div>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("appearance.math")}</div>
+            <div className="s">{t("appearance.mathHint")}</div>
+          </div>
+          <div className="ctl">
+            <Toggle checked={renderMath} label={t("appearance.math")} onChange={setMathRendering} />
           </div>
         </div>
       </div>
@@ -1082,6 +1095,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
       <NewThreadDefaults />
       <AutoSettleSettings />
       <RestartSettings />
+      <SuggestionSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
       <ThreadRowSettings />
@@ -1099,6 +1113,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   ),
   harnesses: HarnessSettings,
   worktrees: WorktreeSettings,
+  projects: ProjectConfigSettings,
   schedules: SchedulesSettings,
   resume: AutoResumeSettings,
   forges: ForgeSettings,

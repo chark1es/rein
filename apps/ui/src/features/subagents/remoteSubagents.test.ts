@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
-import "@/lib/i18n";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { HostSummary, SubagentView } from "@/gen";
 import type { MachineSlice } from "@/lib/store/appStore";
 
@@ -12,6 +12,9 @@ import {
   subagentComputer,
   unreachableLabel,
 } from "./remoteSubagents";
+
+// The Delegate dialog's words load with it, not at startup.
+await ensureNamespaces(["dialogs"]);
 
 function host(id: string, name: string, extra: Partial<HostSummary> = {}): HostSummary {
   return {

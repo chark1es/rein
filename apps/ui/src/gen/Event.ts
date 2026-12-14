@@ -360,7 +360,12 @@ checks: ForgeChecks, } | { "type": "hosts_changed",
 /**
  * Every host this daemon offers, as `ListHosts` returns them.
  */
-hosts: Array<HostSummary>, } | { "type": "skills_changed", 
+hosts: Array<HostSummary>, 
+/**
+ * The computer's name, as `hello` reports it (ADR-141). Sent also
+ * when only the name changed. Absent from an older daemon.
+ */
+computer_name?: string, } | { "type": "skills_changed", 
 /**
  * Host whose skills changed.
  */
@@ -453,7 +458,22 @@ approval: McpShareApproval, } | { "type": "mcp_sync_changed",
 /**
  * The status now.
  */
-status: McpSyncStatus, } | { "type": "mcp_share_approval_resolved", 
+status: McpSyncStatus, } | { "type": "mcp_apps_changed", 
+/**
+ * Server name, as it is now.
+ */
+server: string, 
+/**
+ * The server's identity, as [`crate::McpAppRef::server_id`] records
+ * it. A rename keeps it, so an open app finds its server by this
+ * rather than by the name it was shown under. Absent from an older
+ * daemon.
+ */
+server_id?: string, 
+/**
+ * Whether its apps render now.
+ */
+enabled: boolean, } | { "type": "mcp_share_approval_resolved", 
 /**
  * Approval that is no longer pending.
  */

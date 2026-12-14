@@ -134,7 +134,13 @@
       "regenerateTitle": "Regenerate title",
       "sideChat": "Ask a side question…",
       "moveToProject": "Move to project…",
-      "turnIntoProject": "Turn chat into project"
+      "turnIntoProject": "Turn chat into project",
+      "addToGroup": "Add to group…",
+      "moveToGroup": "Move to group…",
+      "removeFromGroup": "Remove from group",
+      "renameGroup": "Rename group…",
+      "ungroup": "Ungroup",
+      "newThreadInGroup": "New thread in group"
     },
     "footer": {
       "move": "Move",
@@ -157,7 +163,9 @@
       "moveMenu": "Move in the @ or / menu",
       "insert": "Insert the highlighted item",
       "closeMenu": "Close the @ or / menu",
-      "closeDialog": "Close a dialog or go back"
+      "closeDialog": "Close a dialog or go back",
+      "acceptSuggestion": "Use the suggested prompt",
+      "dismissSuggestion": "Dismiss the suggested prompt"
     }
   }
 }
