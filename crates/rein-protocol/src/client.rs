@@ -2608,7 +2608,7 @@ pub enum ClientRequest {
         host: HostId,
     },
     /// Dev servers a thread started, and the preview tunnel to them
-    /// (ADR-139). Only a daemon whose `hello` reports `local_servers`
+    /// (ADR-158). Only a daemon whose `hello` reports `local_servers`
     /// understands it.
     LocalServers {
         /// The operation.

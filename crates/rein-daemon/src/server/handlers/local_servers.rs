@@ -1,4 +1,4 @@
-//! Dev-server lists and preview tunnels (ADR-139).
+//! Dev-server lists and preview tunnels (ADR-158).
 //!
 //! `watch` and `open_tunnel` can wait on a scan or a dial, so the connection
 //! loop hands them to [`spawn_deferred`] and keeps serving frames; the rest
@@ -75,7 +75,11 @@ pub(super) async fn handle(
     let service = &conn.state.local_servers;
     match request {
         LocalServersRequest::Watch { thread_id: None } => {
-            let _ = conn.local_servers.begin_watch();
+            conn.local_servers.end_watches();
+            Ok(ResponseBody::Ack)
+        }
+        LocalServersRequest::Unwatch { thread_id } => {
+            conn.local_servers.end_watch(&thread_id);
             Ok(ResponseBody::Ack)
         }
         LocalServersRequest::CloseTunnel { stream_id } => {
@@ -135,10 +139,19 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
     match request {
         LocalServersRequest::Watch {
             thread_id: Some(thread_id),
-        } => {
-            let (generation, generations) = deferred.servers.begin_watch();
-            tokio::spawn(follow(id, thread_id, generation, generations, deferred));
-        }
+        } => match deferred.servers.begin_watch(&thread_id) {
+            Ok(stopped) => {
+                tokio::spawn(follow(id, thread_id, stopped, deferred));
+            }
+            Err(error) => {
+                tokio::spawn(async move {
+                    let _ = deferred
+                        .tx
+                        .send(Outbound::Text(error_frame(id, error)))
+                        .await;
+                });
+            }
+        },
         LocalServersRequest::OpenTunnel { thread_id, port } => {
             tokio::spawn(async move {
                 let result = deferred
@@ -160,13 +173,13 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
 }
 
 /// Answers a watch, then sends each change of the thread's list or of this
-/// connection's tunnel availability until a newer watch begins or the
-/// connection closes. A watch replaced before it answered still answers.
+/// connection's tunnel availability until the thread is unwatched, watched
+/// again, or the connection closes. A watch ended before it answered still
+/// answers.
 async fn follow(
     id: u64,
     thread_id: ThreadId,
-    generation: u64,
-    mut generations: tokio::sync::watch::Receiver<u64>,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
     deferred: Deferred,
 ) {
     let Deferred {
@@ -177,8 +190,8 @@ async fn follow(
         tx,
         frame_limit,
     } = deferred;
-    // The follower must not keep the connection's state alive: the
-    // generation sender drops with it, which is what ends this task.
+    // The follower must not keep the connection's state alive: its stop
+    // sender drops with it, which is what ends this task.
     drop(servers);
     // Held for as long as this follows: the scanner runs while it is.
     let (_guard, mut snapshots) = service.watch();
@@ -196,16 +209,11 @@ async fn follow(
         return;
     }
     loop {
-        if *generations.borrow_and_update() != generation {
-            return;
-        }
         tokio::select! {
+            biased;
+            _ = &mut stopped => return,
             changed = snapshots.changed() => if changed.is_err() { return },
             changed = tunnel.changed() => if changed.is_err() { return },
-            changed = generations.changed() => {
-                if changed.is_err() { return }
-                continue;
-            }
         }
         let next = view(
             &service,
@@ -236,7 +244,99 @@ pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_servers::tests::{agent_root, service_with, vite_probe};
+    use crate::local_servers::scan::{Bind, Listening};
+    use crate::local_servers::tests::{
+        agent_root, root, service_with, two_thread_probe, vite_probe,
+    };
+    use std::time::Duration;
+
+    /// The next frame on the connection: an answer's view by request id, or
+    /// a pushed change's view.
+    async fn next_view(rx: &mut mpsc::Receiver<Outbound>) -> (Option<u64>, LocalServersView) {
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a frame in time")
+            .expect("the connection is open");
+        let Outbound::Text(text) = frame else {
+            panic!("expected text");
+        };
+        match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+            ServerFrame::Response {
+                id,
+                result: Ok(ResponseBody::LocalServers { view }),
+            } => (Some(id), view),
+            ServerFrame::LocalServersChanged { view } => (None, view),
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_connection_follows_two_threads_and_an_unwatch_ends_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = two_thread_probe(5173);
+        let service = service_with(
+            dir.path(),
+            Arc::clone(&probe),
+            vec![agent_root("t1"), root("t2", 200)],
+        );
+        service.start();
+        let (tx, mut rx) = mpsc::channel(16);
+        let servers = Arc::new(ConnectionServers::new(tx.clone()));
+        let devices = Arc::new(DeviceRegistry::in_memory());
+        let deferred = || Deferred {
+            service: Arc::clone(&service),
+            devices: Arc::clone(&devices),
+            origin: SessionOrigin::local(),
+            servers: Arc::clone(&servers),
+            tx: tx.clone(),
+            frame_limit: None,
+        };
+        let watch = |thread: &str| ClientRequest::LocalServers {
+            request: LocalServersRequest::Watch {
+                thread_id: Some(ThreadId::new(thread)),
+            },
+        };
+        // The panel's thread and a forwarded page's thread, side by side.
+        spawn_deferred(1, watch("t1"), deferred());
+        let (id, view) = next_view(&mut rx).await;
+        assert_eq!(
+            (id, view.thread_id.as_str(), view.servers.len()),
+            (Some(1), "t1", 1)
+        );
+        spawn_deferred(2, watch("t2"), deferred());
+        let (id, view) = next_view(&mut rx).await;
+        assert_eq!(
+            (id, view.thread_id.as_str(), view.servers.len()),
+            (Some(2), "t2", 0)
+        );
+
+        // t2 starts a server: t2's follower says so, and t1's still runs.
+        probe.listening.lock().unwrap().push(Listening {
+            pid: 201,
+            port: 8000,
+            bind: Bind::Loopback4,
+        });
+        let (id, view) = next_view(&mut rx).await;
+        assert_eq!((id, view.thread_id.as_str()), (None, "t2"));
+        assert_eq!(view.servers[0].port, 8000);
+
+        // Unwatching t2 ends only t2's follower: both servers stop, and only
+        // t1 hears about it.
+        servers.end_watch(&ThreadId::new("t2"));
+        probe.listening.lock().unwrap().clear();
+        let (id, view) = next_view(&mut rx).await;
+        assert_eq!(
+            (id, view.thread_id.as_str(), view.servers.len()),
+            (None, "t1", 0)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(4500), rx.recv())
+                .await
+                .is_err(),
+            "an unwatched thread is not followed"
+        );
+        service.stop();
+    }
 
     #[test]
     fn a_device_without_the_terminal_scope_sees_the_list_but_may_not_tunnel() {
@@ -297,6 +397,9 @@ mod tests {
         })));
         assert!(!defers_reply(&request(LocalServersRequest::Watch {
             thread_id: None
+        })));
+        assert!(!defers_reply(&request(LocalServersRequest::Unwatch {
+            thread_id: thread()
         })));
         assert!(!defers_reply(&request(LocalServersRequest::CloseTunnel {
             stream_id: 1

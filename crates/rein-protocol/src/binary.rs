@@ -140,11 +140,11 @@ pub enum BinaryKind {
     Ack = 5,
     /// A PTY resize request.
     Resize = 6,
-    /// Bytes of a preview tunnel, in either direction (ADR-139). An empty
+    /// Bytes of a preview tunnel, in either direction (ADR-158). An empty
     /// payload means the sender will write no more (a TCP half-close).
     TunnelData = 7,
     /// Credit for a preview tunnel: `seq` is the total payload bytes of
-    /// `tunnel_data` the receiver has consumed on that stream (ADR-139).
+    /// `tunnel_data` the receiver has consumed on that stream (ADR-158).
     TunnelAck = 8,
 }
 

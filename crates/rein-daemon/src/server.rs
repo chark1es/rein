@@ -154,7 +154,7 @@ pub struct AppState {
     pub memory: Arc<crate::memory::MemoryService>,
     /// Whether this machine is usually on (ADR-115).
     pub uptime: Arc<crate::uptime::UptimeTracker>,
-    /// Dev servers threads started, and the preview tunnel setting (ADR-139).
+    /// Dev servers threads started, and the preview tunnel setting (ADR-158).
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
@@ -1125,7 +1125,7 @@ struct Connection {
     /// prompt goes only to the connection that started it (ADR-116).
     setup_client: Arc<crate::harness_setup::SetupClient>,
     /// The preview tunnels this connection opened and the thread whose
-    /// dev servers it follows (ADR-139).
+    /// dev servers it follows (ADR-158).
     local_servers: Arc<crate::local_servers::ConnectionServers>,
 }
 
@@ -1633,6 +1633,9 @@ where
     for handle in service_forwards {
         handle.abort();
     }
+    // Before the writer is awaited: a tunnel open still checking or dialling
+    // holds a sender of the writer's queue, so only this stops it (ADR-158).
+    connection.local_servers.close();
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection
@@ -1820,7 +1823,7 @@ impl Connection {
         }
 
         // A dev-server watch waits for a scan, and a tunnel for a dial
-        // (ADR-139); answer them from their own task.
+        // (ADR-158); answer them from their own task.
         if handlers::local_servers::defers_reply(&body) {
             handlers::local_servers::spawn_deferred(
                 id,
@@ -3092,7 +3095,7 @@ impl Connection {
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error.into_proto()))),
                 }
             }
-            // Preview tunnel bytes and credit (ADR-139). Stream ids are this
+            // Preview tunnel bytes and credit (ADR-158). Stream ids are this
             // connection's own, so a frame can only reach a tunnel it opened;
             // the scope is checked again because the device's grant can
             // change while the tunnel is open.

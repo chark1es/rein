@@ -1,5 +1,5 @@
 //! Listening ports and the process table on macOS, from `ps` and `lsof`
-//! (ADR-139).
+//! (ADR-158).
 //!
 //! Both ship with every macOS install. `lsof` is asked only about the
 //! processes a thread owns, which keeps it to a fraction of a second; each

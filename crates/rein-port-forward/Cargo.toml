@@ -7,7 +7,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/chark1es/rein"
-description = "A loopback listener that hands each connection to the app, for preview tunnels (ADR-139)"
+description = "A loopback listener that hands each connection to the app, for preview tunnels (ADR-158)"
 publish = false
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! Which listening ports belong to which thread (ADR-139).
+//! Which listening ports belong to which thread (ADR-158).
 //!
 //! Pure: the platform modules read the process table and the listening
 //! sockets, and this module decides what a thread owns. A process belongs to

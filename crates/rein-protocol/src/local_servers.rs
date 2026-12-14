@@ -1,9 +1,9 @@
 //! Dev servers a thread started, and the preview tunnel that reaches them
-//! from another device (ADR-139).
+//! from another device (ADR-158).
 //!
 //! The daemon lists the TCP ports that processes descended from a thread's
 //! harness session and its terminals listen on, on loopback or on every
-//! interface. A client follows one thread's list with
+//! interface. A client follows a thread's list with
 //! [`LocalServersRequest::Watch`]; the daemon pushes
 //! [`crate::ServerFrame::LocalServersChanged`] while the list changes and
 //! scans nothing while no connection watches.
@@ -133,8 +133,12 @@ pub enum TunnelCloseReason {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LocalServersRequest {
-    /// Follow one thread's servers on this connection, replacing the thread it
-    /// followed before; `None` stops.
+    /// Follow one thread's servers on this connection, alongside the other
+    /// threads it follows; `None` stops following every thread.
+    ///
+    /// A connection follows a few threads at once: the one whose panel is
+    /// open, and the threads whose forwarded pages are still in use. Watching
+    /// a thread it already follows starts that thread's watch again.
     ///
     /// Answered with [`crate::ResponseBody::LocalServers`] (or
     /// [`crate::ResponseBody::Ack`] for `None`); changes arrive as
@@ -143,6 +147,12 @@ pub enum LocalServersRequest {
         /// The thread, or `None` to stop.
         #[serde(default)]
         thread_id: Option<ThreadId>,
+    },
+    /// Stop following one thread's servers on this connection. Answered with
+    /// [`crate::ResponseBody::Ack`], also for a thread it did not follow.
+    Unwatch {
+        /// The thread.
+        thread_id: ThreadId,
     },
     /// Open a byte stream to a port the thread's list names.
     ///
@@ -176,7 +186,7 @@ impl LocalServersRequest {
     pub fn required_scope(&self) -> crate::connect::PairScope {
         use crate::connect::PairScope::{Admin, Terminal, View};
         match self {
-            Self::Watch { .. } | Self::GetSettings => View,
+            Self::Watch { .. } | Self::Unwatch { .. } | Self::GetSettings => View,
             Self::OpenTunnel { .. } | Self::CloseTunnel { .. } => Terminal,
             Self::SetTunnelEnabled { .. } => Admin,
         }
@@ -194,6 +204,13 @@ mod tests {
         assert_eq!(
             LocalServersRequest::Watch {
                 thread_id: Some(thread())
+            }
+            .required_scope(),
+            PairScope::View
+        );
+        assert_eq!(
+            LocalServersRequest::Unwatch {
+                thread_id: thread()
             }
             .required_scope(),
             PairScope::View

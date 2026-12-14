@@ -408,7 +408,7 @@ impl TerminalManager {
     }
 
     /// The shell process of every running terminal opened from a thread,
-    /// for the thread's dev-server list (ADR-139).
+    /// for the thread's dev-server list (ADR-158).
     pub fn thread_processes(&self) -> Vec<(ThreadId, TerminalId, u32)> {
         lock(&self.sessions)
             .values()

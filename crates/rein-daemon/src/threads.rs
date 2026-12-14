@@ -991,7 +991,7 @@ struct Inner {
     append_failure: std::sync::Mutex<Option<(usize, String)>>,
     threads: Mutex<HashMap<String, ThreadHandle>>,
     /// The harness process each live session runs as, with the session's
-    /// generation, for the thread's dev-server list (ADR-139). An entry whose
+    /// generation, for the thread's dev-server list (ADR-158). An entry whose
     /// session has gone is dropped the next time it is read.
     session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, u32)>>,
     /// Client start id → the thread it created, for every thread that has one.
@@ -6429,7 +6429,7 @@ impl ThreadManager {
     }
 
     /// The harness process of every thread whose session is live, for the
-    /// dev-server list (ADR-139).
+    /// dev-server list (ADR-158).
     pub async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
         self.inner.session_processes().await
     }
@@ -13640,7 +13640,7 @@ impl Inner {
         })
     }
 
-    /// The harness process of every thread whose session is live (ADR-139).
+    /// The harness process of every thread whose session is live (ADR-158).
     ///
     /// An entry is checked against its thread's slot: one whose session ended
     /// or was replaced is dropped, so a recycled process id never names a

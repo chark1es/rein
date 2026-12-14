@@ -1,4 +1,4 @@
-//! Listening ports and the process table on Linux, from `/proc` (ADR-139).
+//! Listening ports and the process table on Linux, from `/proc` (ADR-158).
 //!
 //! `/proc/net/tcp` and `/proc/net/tcp6` list every listening socket with its
 //! inode; `/proc/<pid>/fd` links a process to its sockets. Only the processes

@@ -501,7 +501,7 @@ impl Session {
         }
     }
 
-    /// The shell's pid while it has not exited (ADR-139).
+    /// The shell's pid while it has not exited (ADR-158).
     pub fn running_shell_pid(&self) -> Option<u32> {
         if lock(&self.exit).is_some() {
             return None;

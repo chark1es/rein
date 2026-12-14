@@ -1,4 +1,4 @@
-//! Dev servers a thread started, and the preview tunnel to them (ADR-139).
+//! Dev servers a thread started, and the preview tunnel to them (ADR-158).
 //!
 //! The service scans only while a connection watches a thread's list: with no
 //! watcher it holds no timer and reads nothing. While watched it reads the
@@ -391,14 +391,15 @@ impl LocalServerService {
     }
 
     /// The addresses a tunnel to `thread_id`'s `port` may dial, from a
-    /// current answer (ADR-139).
+    /// current answer (ADR-158).
     ///
-    /// The snapshot is trusted only while something watches (so the scanner
-    /// keeps it current), its last scan worked, and that scan is younger than
-    /// [`TRUSTED_AGE`]. Otherwise, or when the port is not in it, this scans
-    /// again, and a scan that fails or times out answers `None`: a port is
-    /// never reached on the word of an old list, because another thread or
-    /// process may have taken it since.
+    /// A positive answer from the snapshot is trusted when its last scan
+    /// worked and started less than [`TRUSTED_AGE`] ago, whether or not
+    /// anything watches, so a burst of page connections waits for one scan,
+    /// not one each. Otherwise, or when the snapshot does not list this
+    /// exact thread and port, this scans again, and a scan that fails or
+    /// times out answers `None`: a port is never reached on the word of an
+    /// old list, because another thread or process may have taken it since.
     pub(crate) async fn verified_endpoints(
         &self,
         thread_id: &ThreadId,
@@ -408,8 +409,7 @@ impl LocalServerService {
             return Some(Vec::new());
         }
         let mark = *self.scans.borrow();
-        let current = self.watchers.load(Ordering::SeqCst) > 0
-            && mark.ok
+        let current = mark.ok
             && mark
                 .started
                 .is_some_and(|started| started.elapsed() <= TRUSTED_AGE);
@@ -423,6 +423,14 @@ impl LocalServerService {
             return None;
         }
         Some(self.snapshot.borrow().endpoints(thread_id, port))
+    }
+
+    /// Test seam: the last scan started longer ago than [`TRUSTED_AGE`].
+    #[cfg(test)]
+    pub(crate) fn age_last_scan(&self) {
+        self.scans.send_modify(|mark| {
+            mark.started = Some(Instant::now() - TRUSTED_AGE - Duration::from_secs(1));
+        });
     }
 
     /// The preview tunnel setting.
@@ -451,36 +459,83 @@ impl LocalServerService {
     }
 }
 
-/// What one client connection holds: its open tunnels and which watch is
-/// current. Dropping it ends the tunnels and every watch's follower.
+/// Threads one connection may follow at once: the panel's, and the threads
+/// whose forwarded pages are still in use on that device.
+pub(crate) const MAX_WATCHED_THREADS: usize = 32;
+
+/// What one client connection holds: its open tunnels and the threads it
+/// follows. Closing or dropping it ends the tunnels and every follower.
 pub(crate) struct ConnectionServers {
     pub(crate) tunnels: tunnel::ConnectionTunnels,
-    /// Counts `watch` requests. A follower ends once a newer watch begins or
-    /// the connection is gone (the sender drops with it).
-    generation: watch::Sender<u64>,
+    /// Each followed thread's stop handle. A follower ends once its sender
+    /// drops: a newer watch of the same thread, an unwatch, or the end of
+    /// the connection.
+    watches: Mutex<std::collections::HashMap<ThreadId, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl ConnectionServers {
     pub(crate) fn new(tx: tokio::sync::mpsc::Sender<crate::server::Outbound>) -> Self {
         Self {
             tunnels: tunnel::ConnectionTunnels::new(tx),
-            generation: watch::channel(0).0,
+            watches: Mutex::default(),
         }
     }
 
-    /// Starts a new watch, ending the one before; returns its generation and
-    /// a receiver its follower ends on.
-    pub(crate) fn begin_watch(&self) -> (u64, watch::Receiver<u64>) {
-        let mut generation = 0;
-        self.generation.send_modify(|current| {
-            *current += 1;
-            generation = *current;
-        });
-        (generation, self.generation.subscribe())
+    fn watches(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<ThreadId, tokio::sync::oneshot::Sender<()>>,
+    > {
+        self.watches.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts following `thread_id`, ending an earlier watch of the same
+    /// thread; returns what its follower ends on.
+    pub(crate) fn begin_watch(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, rein_protocol::ProtoError> {
+        let mut watches = self.watches();
+        // A follower whose connection queue closed is gone already.
+        watches.retain(|_, stop| !stop.is_closed());
+        if !watches.contains_key(thread_id) && watches.len() >= MAX_WATCHED_THREADS {
+            return Err(rein_protocol::ProtoError::new(
+                rein_protocol::ProtoErrorCode::RateLimited,
+                "this connection follows too many threads' servers",
+                "Close a preview, then try again",
+            ));
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        watches.insert(thread_id.clone(), stop);
+        Ok(stopped)
+    }
+
+    /// Stops following `thread_id`.
+    pub(crate) fn end_watch(&self, thread_id: &ThreadId) {
+        self.watches().remove(thread_id);
+    }
+
+    /// Stops following every thread.
+    pub(crate) fn end_watches(&self) {
+        self.watches().clear();
+    }
+
+    /// The connection's socket closed: every follower ends and no pending
+    /// tunnel open may dial, even while the connection's writer still runs.
+    pub(crate) fn close(&self) {
+        self.end_watches();
+        self.tunnels.connection_closed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> usize {
+        let mut watches = self.watches();
+        watches.retain(|_, stop| !stop.is_closed());
+        watches.len()
     }
 }
 
-/// One scan: the processes threads own, then only their sockets.
 fn scan(probe: &dyn Probe, roots: &[Root], daemon_pid: u32) -> std::io::Result<Found> {
     let processes = probe.processes()?;
     let owners = scan::owners(&processes, roots, daemon_pid);
@@ -697,31 +752,105 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_trusts_only_a_current_watched_scan() {
+    async fn a_tunnel_trusts_a_recent_positive_scan_even_unwatched() {
         let dir = tempfile::tempdir().unwrap();
         let probe = vite_probe(5173);
         let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
         service.start();
         let t1 = ThreadId::new("t1");
         let v4: SocketAddr = "127.0.0.1:5173".parse().unwrap();
-        let (guard, _rx) = service.watch();
+        // Nothing watches: a page opened in the system browser.
         assert_eq!(service.fresh(&t1).await.len(), 1);
-        // Watched and current: answered from the snapshot, no scan.
+        // A burst of connections right after a successful scan waits for
+        // none: the positive answer about this exact thread and port holds.
         let reads = probe.reads.load(Ordering::SeqCst);
-        assert_eq!(service.verified_endpoints(&t1, 5173).await, Some(vec![v4]));
-        assert!(probe.reads.load(Ordering::SeqCst) <= reads + 1);
-        drop(guard);
-        // Nobody watches: the snapshot is old news, so a scan decides, and a
-        // scan that fails refuses rather than trusting the old list.
+        for _ in 0..4 {
+            assert_eq!(service.verified_endpoints(&t1, 5173).await, Some(vec![v4]));
+        }
+        assert_eq!(probe.reads.load(Ordering::SeqCst), reads);
+        // A port the snapshot does not list is never trusted: it scans.
+        assert_eq!(
+            service.verified_endpoints(&t1, 3000).await,
+            Some(Vec::new())
+        );
+        assert!(probe.reads.load(Ordering::SeqCst) > reads);
+        // Another thread's port is not this thread's answer either.
+        assert_eq!(
+            service.verified_endpoints(&ThreadId::new("t2"), 5173).await,
+            Some(Vec::new())
+        );
+        // An old scan is old news, so a scan decides, and a scan that fails
+        // refuses rather than trusting the old list.
+        service.age_last_scan();
         probe.fail.store(true, Ordering::SeqCst);
+        assert_eq!(service.verified_endpoints(&t1, 5173).await, None);
+        // A recent scan that failed is not trusted either.
+        service.scans.send_replace(ScanMark {
+            started: Some(Instant::now()),
+            ok: false,
+        });
         assert_eq!(service.verified_endpoints(&t1, 5173).await, None);
         probe.fail.store(false, Ordering::SeqCst);
         probe.listening.lock().unwrap().clear();
+        service.scans.send_replace(ScanMark {
+            started: Some(Instant::now()),
+            ok: true,
+        });
+        service.age_last_scan();
         assert_eq!(
             service.verified_endpoints(&t1, 5173).await,
             Some(Vec::new())
         );
         service.stop();
+    }
+
+    #[test]
+    fn a_connection_follows_several_threads_and_drops_each_on_its_own() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let servers = ConnectionServers::new(tx);
+        let t1 = ThreadId::new("t1");
+        let t2 = ThreadId::new("t2");
+        let mut first = servers.begin_watch(&t1).unwrap();
+        let mut other = servers.begin_watch(&t2).unwrap();
+        assert_eq!(servers.watched(), 2);
+        // Watching t1 again ends only t1's first follower.
+        let mut again = servers.begin_watch(&t1).unwrap();
+        assert_eq!(
+            first.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        // Unwatching t2 leaves t1 followed.
+        servers.end_watch(&t2);
+        assert_eq!(
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            again.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        // The count is bounded; a follower that ended frees its place.
+        let held: Vec<_> = (0..MAX_WATCHED_THREADS - 1)
+            .map(|index| {
+                servers
+                    .begin_watch(&ThreadId::new(format!("x{index}")))
+                    .unwrap()
+            })
+            .collect();
+        let error = servers
+            .begin_watch(&ThreadId::new("one-too-many"))
+            .unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::RateLimited);
+        drop(again);
+        assert!(servers.begin_watch(&ThreadId::new("one-too-many")).is_ok());
+        // Closing ends every follower.
+        servers.close();
+        assert_eq!(servers.watched(), 0);
+        drop(held);
     }
 
     #[tokio::test]

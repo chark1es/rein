@@ -1,5 +1,5 @@
 //! Preview tunnels: one connection's byte streams to the dev servers its
-//! threads list (ADR-139).
+//! threads list (ADR-158).
 //!
 //! A tunnel is a TCP connection the daemon opens to `127.0.0.1` or `::1` on
 //! a port its discovery lists for the thread the client named. It is never a
@@ -160,6 +160,10 @@ impl Drop for Reservation {
 pub(crate) struct ConnectionTunnels {
     inner: Arc<Mutex<Inner>>,
     tx: mpsc::Sender<Outbound>,
+    /// Set once the connection's socket stops reading. The connection's
+    /// writer may still be draining (and a pending open holds a sender of its
+    /// queue), so a closed queue cannot be what tells an open to give up.
+    gone: watch::Sender<bool>,
 }
 
 impl ConnectionTunnels {
@@ -167,7 +171,20 @@ impl ConnectionTunnels {
         Self {
             inner: Arc::default(),
             tx,
+            gone: watch::channel(false).0,
         }
+    }
+
+    /// The connection's socket closed: opens still checking or dialling give
+    /// up, and none starts after this.
+    pub(crate) fn connection_closed(&self) {
+        self.gone.send_replace(true);
+    }
+
+    /// Resolves once [`Self::connection_closed`] was called.
+    async fn closed(&self) {
+        let mut gone = self.gone.subscribe();
+        let _ = gone.wait_for(|gone| *gone).await;
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -194,7 +211,7 @@ impl ConnectionTunnels {
     /// The scope check is the caller's (the request's `terminal` scope). The
     /// open takes its place among the connection's tunnels before it waits
     /// for anything, and gives up as soon as the setting turns off or the
-    /// connection closes, so no dial starts after either.
+    /// connection's socket closes, so no dial starts after either.
     pub(crate) async fn open(
         &self,
         service: &LocalServerService,
@@ -204,6 +221,9 @@ impl ConnectionTunnels {
         let mut enabled = service.tunnel_watch();
         if !*enabled.borrow_and_update() {
             return Err(tunnel_off());
+        }
+        if *self.gone.borrow() {
+            return Err(connection_gone());
         }
         let reservation = self.reserve()?;
         let connect = async {
@@ -218,12 +238,16 @@ impl ConnectionTunnels {
         let stream = tokio::select! {
             biased;
             () = turned_off(&mut enabled) => return Err(tunnel_off()),
+            () = self.closed() => return Err(connection_gone()),
             () = self.tx.closed() => return Err(connection_gone()),
             stream = connect => stream?,
         };
-        // The setting may have changed during the dial.
+        // The setting or the connection may have changed during the dial.
         if !*enabled.borrow_and_update() {
             return Err(tunnel_off());
+        }
+        if *self.gone.borrow() {
+            return Err(connection_gone());
         }
         let stream_id = self.start(stream, enabled);
         drop(reservation);
@@ -747,10 +771,12 @@ mod tests {
         );
         service.start();
         let t1 = ThreadId::new("t1");
-        // The panel watched t1 and saw its server, then stopped watching.
+        // The panel watched t1 and saw its server, then stopped watching,
+        // and that scan is past the trust window by now.
         let (guard, _rx) = service.watch();
         assert_eq!(service.fresh(&t1).await[0].port, port);
         drop(guard);
+        service.age_last_scan();
         // t1's server exits and t2's takes the port.
         *probe.listening.lock().unwrap() = vec![Listening {
             pid: 201,
@@ -764,6 +790,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(nothing_accepted(&mut accepted));
         // A scan that fails refuses too, rather than trusting the old list.
+        service.age_last_scan();
         probe.fail.store(true, Ordering::SeqCst);
         let error = tunnels
             .open(&service, &ThreadId::new("t2"), port)
@@ -909,6 +936,55 @@ mod tests {
         assert_eq!(tunnels.pending_count(), 0);
         probe.paused.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(nothing_accepted(&mut accepted));
+        service.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disconnect_cancels_a_pending_open_while_the_writer_still_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut accepted = holding_listener(listener).await;
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(port);
+        probe.paused.store(true, Ordering::SeqCst);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        // The writer's queue stays open, as it does while the connection's
+        // writer drains: only the socket's end can stop the open.
+        let (tx, _writer) = mpsc::channel(8);
+        let servers = Arc::new(crate::local_servers::ConnectionServers::new(tx));
+        let open = {
+            let servers = Arc::clone(&servers);
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                servers
+                    .tunnels
+                    .open(&service, &ThreadId::new("t1"), port)
+                    .await
+            })
+        };
+        while servers.tunnels.pending_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        servers.close();
+        let error = tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .expect("the open ends when the socket closes")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.message, connection_gone().message);
+        assert_eq!(servers.tunnels.pending_count(), 0);
+        probe.paused.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(nothing_accepted(&mut accepted));
+        // And no open starts after it.
+        let error = servers
+            .tunnels
+            .open(&service, &ThreadId::new("t1"), port)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, connection_gone().message);
         assert!(nothing_accepted(&mut accepted));
         service.stop();
     }

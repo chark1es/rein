@@ -1,5 +1,5 @@
 //! End-to-end tests for a thread's dev servers and the preview tunnel
-//! (ADR-139).
+//! (ADR-158).
 //!
 //! A real daemon runs a real HTTP server in a thread's terminal. The client
 //! watches the thread, sees the server appear, tunnels to it and reads a

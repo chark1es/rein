@@ -163,12 +163,12 @@ pub enum ServerFrame {
         event: crate::projects::ProjectCloneEvent,
     },
     /// The dev servers of the thread this connection watches changed
-    /// (ADR-139). Not replayed: a reconnecting client watches again.
+    /// (ADR-158). Not replayed: a reconnecting client watches again.
     LocalServersChanged {
         /// The new list.
         view: crate::local_servers::LocalServersView,
     },
-    /// A tunnel this connection opened closed (ADR-139). Its stream id is
+    /// A tunnel this connection opened closed (ADR-158). Its stream id is
     /// not reused on the connection.
     TunnelClosed {
         /// The tunnel's stream id.
@@ -383,7 +383,7 @@ pub enum ResponseBody {
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
         /// Whether the daemon answers `LocalServers` requests and accepts
-        /// `tunnel_data` and `tunnel_ack` binary frames (ADR-139). An older
+        /// `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
         /// daemon omits it (`false`); a client then says the computer needs an
         /// update instead of sending a request it cannot parse.
         #[serde(default)]
@@ -1434,19 +1434,19 @@ pub enum ResponseBody {
     },
     /// A request with no payload completed successfully.
     Ack,
-    /// One thread's dev servers, answering `LocalServers` `watch` (ADR-139).
+    /// One thread's dev servers, answering `LocalServers` `watch` (ADR-158).
     LocalServers {
         /// The list as this connection sees it.
         view: crate::local_servers::LocalServersView,
     },
     /// A tunnel is connected to its server, answering `LocalServers`
-    /// `open_tunnel` (ADR-139). Bytes travel as `tunnel_data` binary frames
+    /// `open_tunnel` (ADR-158). Bytes travel as `tunnel_data` binary frames
     /// on `stream_id`.
     TunnelOpened {
         /// The binary stream id for this tunnel, unique on the connection.
         stream_id: u32,
     },
-    /// The preview tunnel setting (ADR-139).
+    /// The preview tunnel setting (ADR-158).
     PreviewTunnelSettings {
         /// The setting.
         settings: crate::local_servers::PreviewTunnelSettings,

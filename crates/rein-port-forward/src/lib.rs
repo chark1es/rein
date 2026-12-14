@@ -1,4 +1,4 @@
-//! A loopback listener that hands each connection to the app (ADR-139).
+//! A loopback listener that hands each connection to the app (ADR-158).
 //!
 //! The desktop and phone shells forward a dev server on another computer to
 //! this device: the shell listens on `127.0.0.1:<free port>`, and the app
