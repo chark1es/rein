@@ -152,7 +152,11 @@ describe("picking threads in the sidebar (ADR-146)", () => {
       const state = getState();
       store.setState({
         ...state,
-        ui: { ...state.ui, route: { kind: "thread", threadId: "side_1" }, selectedThreadId: "side_1" },
+        ui: {
+          ...state.ui,
+          route: { kind: "thread", threadId: "side_1" },
+          selectedThreadId: "side_1",
+        },
       });
     });
     fireEvent.click(option("a2"), { ctrlKey: true });

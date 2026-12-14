@@ -1369,7 +1369,7 @@ describe("every computer at once (ADR-115)", () => {
   });
 
   describe("a selection across computers (ADR-146)", () => {
-    const LAPTOP_T1 = () => scopedThreadId(LAPTOP, "t_1");
+    const laptopT1 = scopedThreadId(LAPTOP, "t_1");
     const sent = (client: FakeClient, type: string) =>
       client.requests.filter((body) => body.type === type);
     /** The desktop gets a second thread, so a batch on it has two. */
@@ -1410,7 +1410,7 @@ describe("every computer at once (ADR-115)", () => {
       const { act, cleanup, fireEvent, screen, openMenu } = await ui();
       const local = clientNamed("local");
       const laptop = clientNamed("laptop");
-      await pick("t_1", LAPTOP_T1());
+      await pick("t_1", laptopT1);
       await openMenu();
       expect(screen.getByText("2 threads selected")).toBeTruthy();
       await act(async () => {
@@ -1428,7 +1428,7 @@ describe("every computer at once (ADR-115)", () => {
       const laptop = clientNamed("laptop");
       // Today's top pin, on the desktop.
       addDesktopThread({ pinned: true, pin_order_key: "m", section: "pinned" });
-      const selection = await pick("t_1", LAPTOP_T1());
+      const selection = await pick("t_1", laptopT1);
       const order = selection.pickedThreadIds();
       render(createElement(bulk.PhoneSelectBar));
       await act(async () => {
@@ -1478,15 +1478,16 @@ describe("every computer at once (ADR-115)", () => {
       expect(undoLatestThreadAction()).toBe(true);
       await settle();
       await settle();
-      expect(sent(local, "unsettle_thread").map((body) => body.thread_id).sort()).toEqual([
-        "t_1",
-        "t_2",
-      ]);
+      expect(
+        sent(local, "unsettle_thread")
+          .map((body) => body.thread_id)
+          .sort(),
+      ).toEqual(["t_1", "t_2"]);
       expect(sent(laptop, "unsettle_thread")).toEqual([]);
     });
 
     it("clears the selection when another computer comes to the front", async () => {
-      const selection = await pick("t_1", LAPTOP_T1());
+      const selection = await pick("t_1", laptopT1);
       expect(selection.getThreadSelection().keys.size).toBe(2);
       store.focusMachine(LAPTOP);
       expect(selection.getThreadSelection().keys.size).toBe(0);
@@ -1497,7 +1498,7 @@ describe("every computer at once (ADR-115)", () => {
       const laptop = clientNamed("laptop");
       // A current desktop in front, an older laptop behind it.
       store.patchMachine(LAPTOP, () => ({ threadLifecycle: 1 }));
-      await store.runBulkThreadAction("settle", ["t_1", LAPTOP_T1()]);
+      await store.runBulkThreadAction("settle", ["t_1", laptopT1]);
       expect(sent(local, "settle_thread")).toEqual([{ type: "settle_thread", thread_id: "t_1" }]);
       expect(sent(laptop, "settle_thread")).toEqual([]);
       expect(sent(laptop, "set_thread_tab")).toEqual([
@@ -1508,7 +1509,7 @@ describe("every computer at once (ADR-115)", () => {
       store.patchMachine("local", () => ({ threadLifecycle: 1 }));
       local.requests.length = 0;
       laptop.requests.length = 0;
-      await store.runBulkThreadAction("pin", ["t_1", LAPTOP_T1()]);
+      await store.runBulkThreadAction("pin", ["t_1", laptopT1]);
       expect(sent(local, "pin_thread")).toEqual([]);
       expect(sent(local, "set_thread_tab")).toEqual([
         { type: "set_thread_tab", thread_id: "t_1", tab: "working", pinned: true },
@@ -1518,18 +1519,26 @@ describe("every computer at once (ADR-115)", () => {
       ]);
       // A selection plans each thread by its own computer's daemon too.
       const { pickedTargets } = await import("@/components/inbox/BulkThreadActions");
-      await pick("t_1", LAPTOP_T1());
+      await pick("t_1", laptopT1);
       expect(pickedTargets().map(({ id, lifecycle }) => [id, lifecycle])).toEqual(
         expect.arrayContaining([
           [scopedThreadId("local", "t_1"), false],
-          [LAPTOP_T1(), true],
+          [laptopT1, true],
         ]),
       );
     });
 
     it("asks once before a bulk Unpin, keeps the selection on Cancel, and undoes all of it", async () => {
-      const { act, cleanup, fireEvent, render, screen, createElement, openMenu, UnpinConfirmDialog } =
-        await ui();
+      const {
+        act,
+        cleanup,
+        fireEvent,
+        render,
+        screen,
+        createElement,
+        openMenu,
+        UnpinConfirmDialog,
+      } = await ui();
       const { setConfirmUnpin } = await import("@/features/threads/settings");
       const { undoLatestThreadAction } = await import("@/lib/threadUndo");
       const local = clientNamed("local");
@@ -1547,14 +1556,14 @@ describe("every computer at once (ADR-115)", () => {
         pin_order_key: "g",
         section: "pinned",
       } as ThreadSummary);
-      const selection = await pick("t_1", LAPTOP_T1());
+      const selection = await pick("t_1", laptopT1);
       render(createElement(UnpinConfirmDialog));
       await openMenu();
       await act(async () => {
         fireEvent.click(screen.getByRole("menuitem", { name: "Unpin" }));
       });
       // One question for both; nothing sent yet, and the selection waits.
-      expect(screen.getAllByRole("alertdialog").length + screen.queryAllByRole("dialog").length).toBe(1);
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
       expect(screen.getByText("Unpin 2 threads?")).toBeTruthy();
       expect(selection.getThreadSelection().keys.size).toBe(2);
       await act(async () => {

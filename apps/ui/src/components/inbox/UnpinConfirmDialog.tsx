@@ -36,8 +36,7 @@ export function UnpinConfirmDialog() {
         if (many) {
           clearThreadSelection();
           void runBulkThreadAction("unpin", many);
-        }
-        else if (one) void unpinThread(one);
+        } else if (one) void unpinThread(one);
       }}
     />
   );

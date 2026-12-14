@@ -44,12 +44,7 @@ import {
   threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
-import {
-  type BulkPlan,
-  type BulkTarget,
-  type BulkThreadAction,
-  planBulk,
-} from "@/lib/threadBulk";
+import { type BulkPlan, type BulkTarget, type BulkThreadAction, planBulk } from "@/lib/threadBulk";
 import { snoozeWhen, useSnoozeLabel } from "./snoozeText";
 
 /**
@@ -102,10 +97,7 @@ function usePickedPlan(): { count: number; plan: BulkPlan } {
   const focus = useApp((state) => state.focus);
   const lifecycle = useApp((state) => state.threadLifecycle);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the lists are the trigger; summaries are read through `summaryOf`.
-  const targets = useMemo(
-    () => pickedTargets(),
-    [selection, threads, elsewhere, focus, lifecycle],
-  );
+  const targets = useMemo(() => pickedTargets(), [selection, threads, elsewhere, focus, lifecycle]);
   return { count: selection.keys.size, plan: planBulk(targets, { now }) };
 }
 
