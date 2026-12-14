@@ -107,6 +107,11 @@ impl BackgroundTracker {
         self.unstarted_prompts
     }
 
+    /// Whether a turn (rein's or the provider's own) is open now.
+    pub(crate) fn turn_open(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// Turns of rein's prompts that started.
     pub(crate) fn prompt_turns_started(&self) -> u64 {
         self.prompt_turns

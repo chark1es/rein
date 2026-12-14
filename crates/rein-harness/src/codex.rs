@@ -278,6 +278,11 @@ impl Harness for CodexHarness {
         let stderr_ring = crate::claude_code::process::StderrRing::new();
         let shutting_down = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
+        // `thread/sample` is Codex 0.165's (ADR-143); an older app-server
+        // samples nothing and is never asked for its experimental API.
+        let suggestions = spec.prompt_suggestions.clone().filter(|_| {
+            crate::prompt_suggestions::version_supported(self.kind(), &install.version)
+        });
 
         spawn_stdout_reader(
             stdout,
@@ -287,6 +292,7 @@ impl Harness for CodexHarness {
             interrupt_requested.clone(),
             stdin_tx.clone(),
             events_tx.clone(),
+            suggestions.clone(),
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
@@ -330,7 +336,7 @@ impl Harness for CodexHarness {
                     && spec.resume_id.as_deref().is_some_and(|id| !id.is_empty())),
         };
 
-        session.handshake(&spec).await?;
+        session.handshake(&spec, suggestions.is_some()).await?;
         Ok(Box::new(session))
     }
 }
@@ -481,17 +487,9 @@ impl CodexSession {
         self.pid
     }
 
-    async fn handshake(&mut self, spec: &SessionSpec) -> Result<(), HarnessError> {
-        self.request(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "rein",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        )
-        .await?;
+    async fn handshake(&mut self, spec: &SessionSpec, sample: bool) -> Result<(), HarnessError> {
+        self.request("initialize", initialize_params(sample))
+            .await?;
 
         let config = mcp_config(spec);
         let mut params = json!({
@@ -1084,6 +1082,120 @@ impl Drop for CodexSession {
     }
 }
 
+/// The `initialize` request's parameters.
+///
+/// `thread/sample` is part of the app-server's experimental API, which a
+/// client has to ask for; only a session that samples suggested prompts does
+/// (ADR-143), so every other session keeps the stable surface it always had.
+fn initialize_params(sample: bool) -> Value {
+    let mut params = json!({
+        "clientInfo": {
+            "name": "rein",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    });
+    if sample {
+        params["capabilities"] = json!({ "experimentalApi": true });
+    }
+    params
+}
+
+/// How long one `thread/sample` may take before it is given up. A suggestion
+/// that arrives later than this is no longer one anybody waits for.
+const SAMPLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The `thread/sample` parameters that predict the next prompt after
+/// `turn_id` (T3 Code's request: a low-effort, cached fork of the loaded
+/// conversation, which Codex refuses once a newer turn has started).
+fn sample_params(thread_id: &str, turn_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "expectedTurnId": turn_id,
+        "prompt": crate::prompt_suggestions::CODEX_SAMPLE_PROMPT,
+        "effort": "low",
+    })
+}
+
+/// The root thread's completed turn a suggestion may be sampled after: its
+/// thread and turn id, when `value` is that `turn/completed` notification.
+fn completed_root_turn(value: &Value, root: Option<&str>) -> Option<(String, String)> {
+    if value["method"].as_str() != Some("turn/completed") {
+        return None;
+    }
+    let params = &value["params"];
+    if params["turn"]["status"].as_str() != Some("completed") {
+        return None;
+    }
+    let thread_id = params["threadId"].as_str()?;
+    // A turn of one of Codex's own subagents has no one typing after it.
+    if root.is_some_and(|root| root != thread_id) {
+        return None;
+    }
+    let turn_id = params["turn"]["id"].as_str()?;
+    Some((thread_id.to_owned(), turn_id.to_owned()))
+}
+
+/// Asks Codex for the person's likely next message and reports it (ADR-143).
+///
+/// Best effort: a refusal (a newer turn started, an app-server that lost the
+/// thread) or a timeout reports nothing. The request runs on its own task, so
+/// the reader keeps reading the reply it waits for.
+fn spawn_prompt_sample(
+    request_id: String,
+    thread_id: String,
+    turn_id: String,
+    pending: Pending,
+    stdin_tx: mpsc::Sender<Vec<u8>>,
+    events_tx: mpsc::Sender<HarnessEvent>,
+) {
+    tokio::spawn(async move {
+        let id = Value::String(request_id);
+        let key = id_key(&id);
+        let (sender, receiver) = oneshot::channel();
+        lock(&pending).insert(key.clone(), sender);
+        let frame = json!({
+            "id": id,
+            "method": "thread/sample",
+            "params": sample_params(&thread_id, &turn_id),
+        });
+        let sent = match encode_frame(frame) {
+            Ok(bytes) => stdin_tx.send(bytes).await.is_ok(),
+            Err(_) => false,
+        };
+        if !sent {
+            lock(&pending).remove(&key);
+            return;
+        }
+        let reply = match tokio::time::timeout(SAMPLE_TIMEOUT, receiver).await {
+            Ok(Ok(Ok(reply))) => reply,
+            Ok(Ok(Err(message))) => {
+                tracing::debug!(target: "rein_harness::codex", %message, "codex did not sample a suggested prompt");
+                return;
+            }
+            Ok(Err(_)) => return,
+            Err(_) => {
+                lock(&pending).remove(&key);
+                return;
+            }
+        };
+        // The daemon drops a repeat of a prompt sent with attachments: it
+        // knows the person's own words, before any memory or handoff block.
+        if let Some(text) = reply["text"]
+            .as_str()
+            .and_then(crate::prompt_suggestions::clean)
+        {
+            // The turn it was asked after travels with it: a reply that
+            // arrives after a newer turn ended must not become that turn's.
+            let _ = events_tx
+                .send(HarnessEvent::PromptSuggestion {
+                    text,
+                    turn_id: Some(turn_id),
+                })
+                .await;
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
     stdout: tokio::process::ChildStdout,
@@ -1093,9 +1205,11 @@ fn spawn_stdout_reader(
     interrupt_requested: Arc<AtomicBool>,
     stdin_tx: mpsc::Sender<Vec<u8>>,
     events_tx: mpsc::Sender<HarnessEvent>,
+    suggestions: Option<crate::PromptSuggestions>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = CodexParser::new();
+        let mut samples: u64 = 0;
         let mut lines = BufReader::new(stdout).lines();
         loop {
             let line = match lines.next_line().await {
@@ -1171,6 +1285,33 @@ fn spawn_stdout_reader(
                 forget_finished_turn_approvals(&approvals, &events);
                 if publish(&events_tx, &interrupt_requested, &mut events).await {
                     return;
+                }
+                // A turn the person stopped is not one to predict from:
+                // `publish` marks it interrupted when a stop was asked for.
+                let completed = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            ..
+                        }
+                    )
+                });
+                let root = lock(&shared).session_id.clone();
+                if completed
+                    && let Some(gate) = &suggestions
+                    && let Some((thread_id, turn_id)) = completed_root_turn(&value, root.as_deref())
+                    && gate.allow()
+                {
+                    samples += 1;
+                    spawn_prompt_sample(
+                        format!("rein-sample-{samples}"),
+                        thread_id,
+                        turn_id,
+                        pending.clone(),
+                        stdin_tx.clone(),
+                        events_tx.clone(),
+                    );
                 }
                 continue;
             }
@@ -2155,6 +2296,172 @@ done
         );
         let mut session = session;
         let _ = session.shutdown().await;
+    }
+
+    /// Runs one turn against a fake app-server of `version` that samples
+    /// `sample` and answers whether a suggestion arrived, with every frame
+    /// the fake received.
+    #[cfg(unix)]
+    async fn turn_with_sampler(
+        version: &str,
+        gate: Option<crate::PromptSuggestions>,
+    ) -> (Vec<String>, Vec<serde_json::Value>) {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let log = workspace.path().join("frames.log");
+        let path = workspace.path().join("codex");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s
+' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      printf '{{"id":%s,"result":{{"thread":{{"id":"thread-1","model":"gpt-6.1"}}}}}}\n' "$id" ;;
+    *'"method":"model/list"'*)
+      printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{{"id":%s,"result":{{"turn":{{"id":"turn-1"}}}}}}\n' "$id"
+      printf '{{"method":"turn/started","params":{{"threadId":"thread-1","turn":{{"id":"turn-1"}}}}}}\n'
+      printf '{{"method":"turn/completed","params":{{"threadId":"thread-1","turn":{{"id":"turn-1","status":"completed"}}}}}}\n' ;;
+    *'"method":"thread/sample"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{{"id":"%s","result":{{"responseId":"r","sourceTurnId":"turn-1","text":"  now run the tests "}}}}\n' "$sid" ;;
+  esac
+done
+"#,
+            log = log.display()
+        );
+        crate::test_scripts::write_script(&path, &script);
+        let harness = CodexHarness::with_install(HarnessInstall {
+            path,
+            version: version.into(),
+        });
+        let mut spec = crate::test_spec();
+        spec.workspace = workspace.path().to_path_buf();
+        spec.model = "gpt-6.1".into();
+        spec.mcp_endpoint = None;
+        spec.prompt_suggestions = gate;
+        let mut session = harness.start_session(spec).await.expect("start");
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        let mut suggestions = Vec::new();
+        let mut completed = false;
+        // After the turn completes, give a sample one bounded window.
+        loop {
+            let wait = if completed {
+                std::time::Duration::from_millis(1_500)
+            } else {
+                std::time::Duration::from_secs(10)
+            };
+            match tokio::time::timeout(wait, events.next()).await {
+                Ok(Some(HarnessEvent::TurnCompleted { .. })) => completed = true,
+                Ok(Some(HarnessEvent::PromptSuggestion { text, turn_id })) => {
+                    // The sampled turn travels with the reply (ADR-143).
+                    assert_eq!(turn_id.as_deref(), Some("turn-1"));
+                    suggestions.push(text);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(completed, "the fake turn completed");
+        let frames = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let _ = session.shutdown().await;
+        (suggestions, frames)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_completed_turn_samples_the_next_prompt_from_codex() {
+        let (suggestions, frames) =
+            turn_with_sampler("0.177.3", Some(crate::PromptSuggestions::always())).await;
+        assert_eq!(suggestions, vec!["now run the tests".to_string()]);
+        let init = frames
+            .iter()
+            .find(|frame| frame["method"] == "initialize")
+            .expect("initialize");
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+        let sample = frames
+            .iter()
+            .find(|frame| frame["method"] == "thread/sample")
+            .expect("the sample reached the app-server");
+        assert_eq!(sample["params"]["threadId"], "thread-1");
+        assert_eq!(sample["params"]["expectedTurnId"], "turn-1");
+        assert_eq!(sample["params"]["effort"], "low");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_gate_or_an_old_codex_samples_nothing() {
+        let (suggestions, frames) =
+            turn_with_sampler("0.177.3", Some(crate::PromptSuggestions::never())).await;
+        assert!(suggestions.is_empty());
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/sample")
+        );
+
+        let (suggestions, frames) =
+            turn_with_sampler("0.164.0", Some(crate::PromptSuggestions::always())).await;
+        assert!(suggestions.is_empty());
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/sample")
+        );
+        let init = frames
+            .iter()
+            .find(|frame| frame["method"] == "initialize")
+            .expect("initialize");
+        assert!(
+            init["params"].get("capabilities").is_none(),
+            "an old app-server is never asked for its experimental API: {init}"
+        );
+    }
+
+    #[test]
+    fn only_a_completed_root_turn_is_sampled() {
+        let completed = |thread: &str, status: &str| {
+            json!({
+                "method": "turn/completed",
+                "params": { "threadId": thread, "turn": { "id": "t1", "status": status } }
+            })
+        };
+        assert_eq!(
+            completed_root_turn(&completed("root", "completed"), Some("root")),
+            Some(("root".into(), "t1".into()))
+        );
+        assert_eq!(
+            completed_root_turn(&completed("child", "completed"), Some("root")),
+            None
+        );
+        assert_eq!(
+            completed_root_turn(&completed("root", "interrupted"), Some("root")),
+            None
+        );
+        assert_eq!(
+            completed_root_turn(&completed("root", "failed"), Some("root")),
+            None
+        );
+        assert_eq!(
+            completed_root_turn(&json!({"method": "turn/started"}), Some("root")),
+            None
+        );
     }
 
     #[test]

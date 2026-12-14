@@ -729,6 +729,7 @@ mod tests {
         source.set(spec("demo", &new_script.display().to_string()));
         let session = SessionSpec {
             session_instructions: None,
+            prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.path().to_path_buf(),
             model: "default".into(),
@@ -835,6 +836,7 @@ mod tests {
         };
         let session = SessionSpec {
             session_instructions: None,
+            prompt_suggestions: None,
             effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),
@@ -865,6 +867,7 @@ mod tests {
         };
         let session = SessionSpec {
             session_instructions: None,
+            prompt_suggestions: None,
             effort_named: false,
             workspace: thread.path().to_path_buf(),
             model: "default".into(),

@@ -157,7 +157,9 @@
       "moveMenu": "Move in the @ or / menu",
       "insert": "Insert the highlighted item",
       "closeMenu": "Close the @ or / menu",
-      "closeDialog": "Close a dialog or go back"
+      "closeDialog": "Close a dialog or go back",
+      "acceptSuggestion": "Use the suggested prompt",
+      "dismissSuggestion": "Dismiss the suggested prompt"
     }
   }
 }

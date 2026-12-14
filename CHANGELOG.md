@@ -38,6 +38,14 @@ All notable changes to rein are recorded here. The format follows
 - **A colour per computer.** Give each computer one of six colours. It is saved on that computer,
   so every device shows it as a small square next to its threads and folders, and you can tint
   the title bar with the open thread's computer colour.
+- **Suggested next prompt.** After a Claude Code or Codex turn finishes, the empty composer shows
+  the message you're likely to send next, in place of its placeholder. Press Tab or Right Arrow
+  to take it into the box, or Escape to dismiss it; on a phone, tap **Use suggestion**. Nothing
+  is sent until you send it. Each suggestion is one cached request against your plan, made the
+  way the harness itself makes it, and skipped near your account's limits. Turn it off per
+  computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
+  0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
+  are never saved to disk.
 
 ### Changed
 

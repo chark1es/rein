@@ -413,6 +413,8 @@ pub struct FakeHarness {
     session_starts: Option<SessionStarts>,
     /// Every startup's session instructions, when a test asked for them.
     session_instructions: Option<SessionInstructions>,
+    /// Every startup's suggested-prompt gate, when a test asked for them.
+    suggestion_gates: Option<SuggestionGates>,
     /// Sessions start without their instructions, as Claude Code does when
     /// its instructions file cannot be written.
     drop_session_instructions: bool,
@@ -746,6 +748,21 @@ impl SessionStarts {
     }
 }
 
+/// The suggested-prompt gate each startup of one fake harness carried, in
+/// order (`None` for a session that never suggests).
+#[derive(Clone, Debug, Default)]
+pub struct SuggestionGates(Arc<Mutex<Vec<Option<crate::PromptSuggestions>>>>);
+
+impl SuggestionGates {
+    /// Every startup's gate so far, oldest first.
+    pub fn get(&self) -> Vec<Option<crate::PromptSuggestions>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// The session instructions each startup of one fake harness carried, in
 /// order (`None` for a startup without any).
 #[derive(Clone, Debug, Default)]
@@ -979,6 +996,7 @@ impl Default for FakeHarness {
             session_models: None,
             session_starts: None,
             session_instructions: None,
+            suggestion_gates: None,
             drop_session_instructions: false,
             sent_prompts: None,
             session_settings: None,
@@ -1437,6 +1455,13 @@ impl FakeHarness {
         let starts = SessionStarts::default();
         self.session_starts = Some(starts.clone());
         (self, starts)
+    }
+
+    /// Records each startup's suggested-prompt gate (ADR-143).
+    pub fn with_suggestion_gates(mut self) -> (Self, SuggestionGates) {
+        let gates = SuggestionGates::default();
+        self.suggestion_gates = Some(gates.clone());
+        (self, gates)
     }
 
     /// Records each startup's session instructions.
@@ -2035,6 +2060,13 @@ impl Harness for FakeHarness {
                 } else {
                     spec.session_instructions.clone()
                 });
+        }
+        if let Some(gates) = &self.suggestion_gates {
+            gates
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(spec.prompt_suggestions.clone());
         }
         if let Some(starts) = &self.session_starts {
             starts
@@ -3135,6 +3167,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        prompt_suggestions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),
         model: "test-model".into(),

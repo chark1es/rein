@@ -157,7 +157,9 @@
       "moveMenu": "@ または / メニュー内を移動",
       "insert": "ハイライトされた項目を挿入",
       "closeMenu": "@ または / メニューを閉じる",
-      "closeDialog": "ダイアログを閉じる、または戻る"
+      "closeDialog": "ダイアログを閉じる、または戻る",
+      "acceptSuggestion": "候補のプロンプトを使う",
+      "dismissSuggestion": "候補のプロンプトを閉じる"
     }
   }
 }

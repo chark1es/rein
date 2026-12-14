@@ -412,6 +412,12 @@
       "continue": "Continue threads after restarts",
       "continueHint": "After an update, a crash or a reboot, a turn rein cut short continues on its own when its agent can resume the conversation. The others wait for you to press Continue.",
       "updateDaemon": "Update rein on this computer to continue threads after restarts."
+    },
+    "suggestions": {
+      "title": "Suggestions",
+      "suggest": "Suggest next prompt",
+      "suggestHint": "After a Claude Code or Codex turn finishes, the empty composer offers the message you're likely to send next. Each suggestion is one cached request against your plan, skipped near your account's limits. Needs Claude Code 2.1.341 or Codex 0.165 or newer; older versions don't suggest. Open Claude Code threads pick up a change when their next session starts.",
+      "updateDaemon": "Update rein on this computer to get suggested prompts."
     }
   },
   "schedules": {
