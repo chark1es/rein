@@ -20,10 +20,15 @@ export function localOnlyHostOptions(
   hosts: readonly HostChoice[],
   localHostId: string | null,
   hint: string,
+  /** The computer's name, which its own host goes by once named (ADR-141). */
+  computerName: string | null = null,
 ): ThreadHostOption[] {
   return hosts.map((host) =>
     localHostId === null || host.host_id === localHostId
-      ? { value: host.host_id, label: host.name }
+      ? {
+          value: host.host_id,
+          label: host.host_id === localHostId && computerName ? computerName : host.name,
+        }
       : { value: host.host_id, label: host.name, disabled: true, hint },
   );
 }

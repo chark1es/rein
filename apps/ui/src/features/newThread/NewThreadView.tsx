@@ -225,6 +225,11 @@ export function NewThreadView() {
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
+  // The computer's own host goes by the computer's name (ADR-141).
+  const computerName = useApp((state) => {
+    const front = state.focus === null ? undefined : state.machines[state.focus];
+    return front?.named ? front.name : null;
+  });
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
   // Where this draft was opened. A start that fails moves the route to the
@@ -1188,7 +1193,12 @@ export function NewThreadView() {
       ? (project?.name ?? projectName(effectiveWorkspace))
       : t("newThread.chooseProject");
   const shownPath = shortPath(effectiveWorkspace, hostHome);
-  const hostOptions = localOnlyHostOptions(onlineHosts, localHostId, t("newThread.hostLocalOnly"));
+  const hostOptions = localOnlyHostOptions(
+    onlineHosts,
+    localHostId,
+    t("newThread.hostLocalOnly"),
+    computerName,
+  );
 
   const targetButton = (
     <Tip label={t("newThread.changeProject")}>

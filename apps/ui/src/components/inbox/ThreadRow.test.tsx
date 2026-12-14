@@ -291,6 +291,43 @@ describe("ThreadRow", () => {
     expect(document.querySelector(".q-row-meta")?.textContent).toContain("Ubuntu");
   });
 
+  it("names its own host after the computer while it is the only one (ADR-141)", () => {
+    const before = getState();
+    store.setState({
+      ...before,
+      focus: "local",
+      machines: {
+        local: {
+          key: "local",
+          name: "Big box",
+          kind: "local",
+          machineId: null,
+          alwaysOn: null,
+          named: true,
+          hostName: "atlas",
+          renameable: true,
+        },
+      },
+    });
+    try {
+      render(
+        <ThreadRow
+          thread={thread}
+          host={host}
+          selected={false}
+          now={Date.now()}
+          showHost
+          onOpen={vi.fn()}
+        />,
+      );
+      const meta = document.querySelector(".q-row-meta")?.textContent ?? "";
+      expect(meta).toContain("Big box");
+      expect(meta).not.toContain("atlas");
+    } finally {
+      store.setState(before);
+    }
+  });
+
   it("names every row under a folder by the folder's name", () => {
     render(
       <ThreadRows
