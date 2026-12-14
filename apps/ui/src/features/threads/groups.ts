@@ -713,7 +713,6 @@ if (typeof window !== "undefined") {
 // Catching a computer up
 // ---------------------------------------------------------------------------
 
-
 /**
  * Whether a computer's current connection has delivered its list (ADR-145):
  * read after it came online, or a resume whose replay finished, and not the

@@ -1679,12 +1679,7 @@ export function NewThreadView() {
   // What T3 Code shows as banners: under the composer on a desktop, out of
   // the composer's way; over the controls on a phone.
   const notes =
-    !selectedHost ||
-    originError ||
-    draftGroup ||
-    (savedStart && !starting) ||
-    note ||
-    starting ? (
+    !selectedHost || originError || draftGroup || (savedStart && !starting) || note || starting ? (
       <div className="q-draft-notes">
         {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
         {originError ? (
