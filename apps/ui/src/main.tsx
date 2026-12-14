@@ -20,9 +20,6 @@ import { prepareI18n } from "./lib/i18n";
 // primes the platform secret store before the first synchronous config read,
 // so no credential has to live in localStorage.
 import { preparePlatform } from "./lib/platform/mobile";
-// Forwards to dev servers belong to the page that started them: a reload or
-// an interface update stops the ones the last page left (ADR-158).
-import { resetShellForwards } from "./lib/platform/portForward";
 // A screen loaded on first use whose code a deploy since renamed reloads the
 // page once, instead of failing (ADR-114).
 import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
@@ -39,7 +36,12 @@ if (!container) {
 
 recoverFromStaleChunks();
 bootWindowChrome();
-resetShellForwards();
+// Forwards to dev servers belong to the page that started them: a reload or
+// an interface update stops the ones the last page left (ADR-158). Loaded
+// after first paint; the shell's first listen waits for it anyway.
+void import("./lib/platform/portForward")
+  .then((module) => module.resetShellForwards())
+  .catch(() => undefined);
 const languageReady = prepareI18n();
 void Promise.allSettled([preparePlatform(), languageReady]).finally(() => {
   createRoot(container).render(
