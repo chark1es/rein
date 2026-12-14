@@ -280,14 +280,17 @@ pub enum DevicesRequest {
 impl DevicesRequest {
     /// The pairing scope a remote device needs to send this request.
     ///
-    /// Seeing a device's screen is a read. Driving it, or starting and
-    /// stopping one, runs commands on the computer, so it needs what a
-    /// terminal needs.
+    /// Listing the devices is a read. Watching a screen shows whatever is on
+    /// it, a person's own USB phone included (messages, codes), like reading
+    /// a terminal's output; driving one, or starting and stopping one, runs
+    /// commands on the computer. All of those need what a terminal needs.
     pub fn required_scope(&self) -> crate::connect::PairScope {
         use crate::connect::PairScope::{Admin, Terminal, View};
         match self {
-            Self::List | Self::Watch { .. } | Self::Unwatch { .. } => View,
-            Self::Start { .. } | Self::Stop { .. } | Self::Input { .. } => Terminal,
+            Self::List | Self::Unwatch { .. } => View,
+            Self::Watch { .. } | Self::Start { .. } | Self::Stop { .. } | Self::Input { .. } => {
+                Terminal
+            }
             Self::SetSettings { .. } => Admin,
         }
     }
@@ -304,6 +307,11 @@ mod tests {
         assert_eq!(DevicesRequest::List.required_scope(), PairScope::View);
         assert_eq!(
             DevicesRequest::Watch { device_id: id() }.required_scope(),
+            PairScope::Terminal,
+            "a screen can show a person's own phone"
+        );
+        assert_eq!(
+            DevicesRequest::Unwatch { stream_id: 1 }.required_scope(),
             PairScope::View
         );
         assert_eq!(

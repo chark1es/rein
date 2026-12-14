@@ -3193,7 +3193,7 @@ impl Connection {
             // A client says it drew a device still (ADR-153): an empty
             // `device_frame` whose seq is the newest still it drew. Stream ids
             // are this connection's own.
-            BinaryKind::DeviceFrame => {
+            BinaryKind::DeviceFrame if frame.payload.is_empty() => {
                 self.devices.ack(frame.stream_id, frame.seq);
                 None
             }
@@ -3202,7 +3202,7 @@ impl Connection {
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input, blob_chunk, tunnel_data and tunnel_ack; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data, tunnel_ack and an empty device_frame; output is daemon-to-client",
                 ),
             ))),
         }

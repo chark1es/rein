@@ -28,6 +28,10 @@ pub struct ToolEnv {
     /// Whether an emulator started here can open a window (macOS and
     /// Windows always; Linux with `DISPLAY` or `WAYLAND_DISPLAY`).
     pub has_display: bool,
+    /// Inside WSL, the Windows users folder (`/mnt/c/Users`): the Android
+    /// SDK usually lives on the Windows side, and its `adb.exe` runs from
+    /// Linux through interop.
+    pub wsl_users: Option<PathBuf>,
 }
 
 impl ToolEnv {
@@ -47,14 +51,20 @@ impl ToolEnv {
             has_display: os != "linux"
                 || var("DISPLAY").is_some()
                 || var("WAYLAND_DISPLAY").is_some(),
+            wsl_users: (os == "linux" && var("WSL_DISTRO_NAME").is_some())
+                .then(|| PathBuf::from("/mnt/c/Users")),
         }
     }
 
-    fn exe(&self, name: &str) -> String {
+    /// The file names a tool goes by here: `adb.exe` on Windows, `adb`
+    /// elsewhere, and in WSL `adb` and then the Windows `adb.exe`.
+    fn exes(&self, name: &str) -> Vec<String> {
         if self.os == "windows" {
-            format!("{name}.exe")
+            vec![format!("{name}.exe")]
+        } else if self.wsl_users.is_some() {
+            vec![name.to_owned(), format!("{name}.exe")]
         } else {
-            name.to_owned()
+            vec![name.to_owned()]
         }
     }
 
@@ -72,14 +82,38 @@ impl ToolEnv {
             ),
             _ => roots.extend(self.home.as_ref().map(|h| h.join("Android/Sdk"))),
         }
+        // WSL: each Windows user's usual SDK folder, after the Linux one.
+        if let Some(users) = &self.wsl_users
+            && let Ok(entries) = std::fs::read_dir(users)
+        {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path().join("AppData/Local/Android/Sdk"))
+                .filter(|sdk| sdk.is_dir())
+                .collect();
+            found.sort();
+            roots.extend(found);
+        }
         roots
     }
 
     fn on_path(&self, name: &str) -> Option<PathBuf> {
         let path = self.path.as_ref()?;
-        std::env::split_paths(path)
-            .map(|dir| dir.join(self.exe(name)))
-            .find(|candidate| is_file(candidate))
+        let exes = self.exes(name);
+        exes.iter().find_map(|exe| {
+            std::env::split_paths(path)
+                .map(|dir| dir.join(exe))
+                .find(|candidate| is_file(candidate))
+        })
+    }
+
+    fn in_sdk(&self, sub: &str, name: &str) -> Option<PathBuf> {
+        let exes = self.exes(name);
+        self.sdk_roots().into_iter().find_map(|root| {
+            exes.iter()
+                .map(|exe| root.join(sub).join(exe))
+                .find(|candidate| is_file(candidate))
+        })
     }
 }
 
@@ -107,12 +141,7 @@ impl Toolchain {
     /// folders. The emulator comes from the SDK's `emulator/` folder first:
     /// an `emulator` on `PATH` is often the old `tools/emulator` stub.
     pub fn detect(env: &ToolEnv) -> Self {
-        let in_sdk = |sub: &str, name: &str| {
-            env.sdk_roots()
-                .into_iter()
-                .map(|root| root.join(sub).join(env.exe(name)))
-                .find(|candidate| is_file(candidate))
-        };
+        let in_sdk = |sub: &str, name: &str| env.in_sdk(sub, name);
         let macos = env.os == "macos";
         Self {
             adb: env
@@ -218,6 +247,38 @@ mod tests {
             tools.adb,
             Some(dir.path().join("Android/Sdk/platform-tools/adb.exe"))
         );
+    }
+
+    #[test]
+    fn wsl_finds_the_windows_sdk_and_adb_exe_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("Users");
+        let sdk = users.join("Ada Lovelace/AppData/Local/Android/Sdk");
+        touch(&sdk.join("platform-tools/adb.exe"));
+        touch(&sdk.join("emulator/emulator.exe"));
+        let wsl = ToolEnv {
+            wsl_users: Some(users.clone()),
+            ..env("linux")
+        };
+        let tools = Toolchain::detect(&wsl);
+        assert_eq!(tools.adb, Some(sdk.join("platform-tools/adb.exe")));
+        assert_eq!(tools.emulator, Some(sdk.join("emulator/emulator.exe")));
+
+        // `adb.exe` on PATH (Windows' PATH is appended in WSL) wins.
+        let bin = dir.path().join("bin");
+        touch(&bin.join("adb.exe"));
+        let tools = Toolchain::detect(&ToolEnv {
+            path: Some(std::env::join_paths([&bin]).unwrap()),
+            ..wsl
+        });
+        assert_eq!(tools.adb, Some(bin.join("adb.exe")));
+
+        // Plain Linux does not go looking for Windows programs.
+        let tools = Toolchain::detect(&ToolEnv {
+            path: Some(std::env::join_paths([&bin]).unwrap()),
+            ..env("linux")
+        });
+        assert_eq!(tools.adb, None);
     }
 
     #[test]

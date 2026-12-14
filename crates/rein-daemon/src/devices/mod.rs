@@ -22,8 +22,9 @@ pub mod toolchain;
 pub mod tools;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,7 @@ use rein_protocol::{
     DeviceStreamEnd, DeviceSummary, ProtoError, ProtoErrorCode, ServerFrame,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::server::Outbound;
@@ -55,8 +56,40 @@ const FAILURES_BEFORE_END: u32 = 3;
 /// Stills one connection may have in flight on one stream before it says it
 /// drew them.
 const STILLS_IN_FLIGHT: u64 = 2;
+/// How long after an input the next still waits, so the device can draw
+/// what the input did.
+const WAKE_SETTLE: Duration = Duration::from_millis(80);
+/// Inputs that may wait for one device before more are refused.
+const INPUT_QUEUE: usize = 64;
+/// How long a device's input queue waits for more before it goes.
+const INPUT_IDLE: Duration = Duration::from_secs(30);
+/// How long a watch may go without the client drawing its first still
+/// before the daemon ends it: the client gave up on the watch (its request
+/// timed out) and will never close it.
+const UNCLAIMED_AFTER: Duration = Duration::from_secs(30);
 
-/// The Labs switches, stored in `devices.json`.
+/// The file in the data folder that holds the Labs switches. Not
+/// `devices.json`: that is the paired-device registry
+/// ([`crate::config::Config::devices_path`]).
+pub const SETTINGS_FILE: &str = "device-tools.json";
+
+/// Who sends an input, which decides the switches it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// A person in the Device tab: Devices must be on.
+    Person,
+    /// An agent's `device_*` tool: Devices and Agents can use devices.
+    Agent,
+}
+
+/// One queued input and where its answer goes.
+type InputJob = (
+    DeviceInput,
+    InputOrigin,
+    oneshot::Sender<Result<(), ProtoError>>,
+);
+
+/// The Labs switches, stored in [`SETTINGS_FILE`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSettings {
     /// Settings → Labs → **Devices**.
@@ -81,8 +114,16 @@ pub struct Listing {
 /// A running device, as the commands address it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    Android { adb: PathBuf, serial: String },
-    Ios { xcrun: PathBuf, udid: String },
+    Android {
+        adb: PathBuf,
+        serial: String,
+        /// A phone, not an emulator: some inputs are refused on it.
+        physical: bool,
+    },
+    Ios {
+        xcrun: PathBuf,
+        udid: String,
+    },
 }
 
 impl Target {
@@ -114,6 +155,39 @@ struct Stream {
     events: watch::Sender<StreamEvent>,
     /// Takes the next still now (after an input) instead of at the next tick.
     wake: Notify,
+    /// Forwarders that have a new still waiting and no room to send it.
+    /// While every watcher is full a capture would be thrown away, so the
+    /// loop skips it.
+    full: AtomicUsize,
+}
+
+/// One watcher's hold on a device's capture loop.
+pub struct Subscription {
+    events: watch::Receiver<StreamEvent>,
+    stream: Arc<Stream>,
+}
+
+impl Subscription {
+    /// The loop's events.
+    pub fn events(&self) -> &watch::Receiver<StreamEvent> {
+        &self.events
+    }
+}
+
+/// Counts a forwarder as full while it lives.
+struct Full<'a>(&'a Stream);
+
+impl<'a> Full<'a> {
+    fn enter(stream: &'a Stream) -> Self {
+        stream.full.fetch_add(1, Ordering::SeqCst);
+        Self(stream)
+    }
+}
+
+impl Drop for Full<'_> {
+    fn drop(&mut self) {
+        self.0.full.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Timing the tests shorten.
@@ -143,9 +217,14 @@ pub struct DeviceService {
     streams: Mutex<HashMap<String, Arc<Stream>>>,
     /// Each device's screen size in device pixels, from its newest still.
     screens: Mutex<HashMap<String, (u32, u32)>>,
-    /// Each device's id and platform from the newest listing; input and
-    /// watches only reach a device a listing named.
-    known: Mutex<HashMap<String, (DevicePlatform, DeviceState)>>,
+    /// Each device's id, platform, state and kind from the newest listing;
+    /// input and watches only reach a device a listing named.
+    known: Mutex<HashMap<String, (DevicePlatform, DeviceState, DeviceKind)>>,
+    /// Each device's input queue, so inputs run one at a time, in the order
+    /// they arrived, from every client and agent. The number tells a queue
+    /// that went idle whether the entry is still its own.
+    inputs: Mutex<HashMap<String, (u64, mpsc::Sender<InputJob>)>>,
+    next_queue: AtomicU64,
 }
 
 fn proto(code: ProtoErrorCode, message: impl Into<String>, hint: impl Into<String>) -> ProtoError {
@@ -156,6 +235,14 @@ fn turned_off() -> ProtoError {
     proto(
         ProtoErrorCode::Forbidden,
         "Devices is turned off on this computer",
+        "Turn it on in Settings → Labs → Devices",
+    )
+}
+
+fn agents_off() -> ProtoError {
+    proto(
+        ProtoErrorCode::Forbidden,
+        "Agents can't use devices on this computer",
         "Turn it on in Settings → Labs → Devices",
     )
 }
@@ -171,7 +258,7 @@ fn tool_failed(error: String) -> ProtoError {
 impl DeviceService {
     /// Opens the hub with the settings in `data_dir`.
     pub fn new(data_dir: &Path, env: ToolEnv, timing: Timing) -> Arc<Self> {
-        let settings_path = data_dir.join("devices.json");
+        let settings_path = data_dir.join(SETTINGS_FILE);
         let settings = std::fs::read(&settings_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -186,6 +273,8 @@ impl DeviceService {
             streams: Mutex::new(HashMap::new()),
             screens: Mutex::new(HashMap::new()),
             known: Mutex::new(HashMap::new()),
+            inputs: Mutex::new(HashMap::new()),
+            next_queue: AtomicU64::new(0),
         })
     }
 
@@ -238,6 +327,19 @@ impl DeviceService {
         }
     }
 
+    /// The switches `origin` needs, read now: checked again before every
+    /// command an input runs, so turning a switch off stops the rest.
+    fn require_allowed(&self, origin: InputOrigin) -> Result<(), ProtoError> {
+        let settings = self.settings();
+        if !settings.enabled {
+            Err(turned_off())
+        } else if origin == InputOrigin::Agent && !settings.agent_tools {
+            Err(agents_off())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Lists the tools and devices. Runs nothing while Devices is off.
     pub async fn list(&self) -> Listing {
         if !self.settings().enabled {
@@ -274,7 +376,7 @@ impl DeviceService {
         *self.known.lock().unwrap_or_else(|p| p.into_inner()) = listing
             .devices
             .iter()
-            .map(|d| (d.id.clone(), (d.platform, d.state)))
+            .map(|d| (d.id.clone(), (d.platform, d.state, d.kind)))
             .collect();
         listing
     }
@@ -380,8 +482,8 @@ impl DeviceService {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .copied();
-        let (platform, state) = match cached {
-            Some(entry @ (_, DeviceState::Running)) => entry,
+        let (platform, state, kind) = match cached {
+            Some(entry @ (_, DeviceState::Running, _)) => entry,
             _ => {
                 let listing = self.list().await;
                 let device = listing
@@ -389,7 +491,7 @@ impl DeviceService {
                     .iter()
                     .find(|d| d.id == id)
                     .ok_or_else(not_found)?;
-                (device.platform, device.state)
+                (device.platform, device.state, device.kind)
             }
         };
         if state != DeviceState::Running {
@@ -406,6 +508,7 @@ impl DeviceService {
                     .adb
                     .ok_or_else(|| tool_failed("adb is no longer installed".into()))?,
                 serial: id.to_owned(),
+                physical: kind == DeviceKind::Physical,
             }),
             DevicePlatform::Ios => Ok(Target::Ios {
                 xcrun: tools
@@ -486,7 +589,7 @@ impl DeviceService {
     pub async fn stop(&self, id: &str) -> Result<(), ProtoError> {
         let target = self.target(id).await?;
         let (program, args) = match &target {
-            Target::Android { adb, serial } => {
+            Target::Android { adb, serial, .. } => {
                 if !serial.starts_with("emulator-") {
                     return Err(proto(
                         ProtoErrorCode::Unsupported,
@@ -514,10 +617,109 @@ impl DeviceService {
         Ok(())
     }
 
-    /// Sends one input to a running Android device.
-    pub async fn input(&self, id: &str, input: &DeviceInput) -> Result<(), ProtoError> {
+    /// Queues one input for a running Android device and answers once it
+    /// ran. The input joins the device's queue when this is called, not when
+    /// the future is first polled, so callers that call in order are served
+    /// in order: one input at a time per device, for every client and agent.
+    pub fn input(
+        self: &Arc<Self>,
+        id: &str,
+        input: DeviceInput,
+        origin: InputOrigin,
+    ) -> impl Future<Output = Result<(), ProtoError>> + Send + 'static {
+        let (done, answer) = oneshot::channel();
+        let queued = self.enqueue_input(id, (input, origin, done));
+        async move {
+            queued?;
+            answer.await.unwrap_or_else(|_| {
+                Err(proto(
+                    ProtoErrorCode::Internal,
+                    "The input was dropped",
+                    "Try again",
+                ))
+            })
+        }
+    }
+
+    fn enqueue_input(self: &Arc<Self>, id: &str, job: InputJob) -> Result<(), ProtoError> {
+        // Checked here too, so a refusal costs no queue.
+        self.require_allowed(job.1)?;
+        if !parse::plausible_id(id) {
+            return Err(proto(
+                ProtoErrorCode::NotFound,
+                format!("No device \"{id}\" on this computer"),
+                "List the devices again",
+            ));
+        }
+        let mut queues = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        let job = match queues.get(id) {
+            Some((_, jobs)) => match jobs.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(proto(
+                        ProtoErrorCode::RateLimited,
+                        "The device is still busy with earlier input",
+                        "Wait a moment, then try again",
+                    ));
+                }
+                Err(mpsc::error::TrySendError::Closed(job)) => job,
+            },
+            None => job,
+        };
+        let (jobs, queue) = mpsc::channel(INPUT_QUEUE);
+        let _ = jobs.try_send(job);
+        let number = self.next_queue.fetch_add(1, Ordering::Relaxed);
+        queues.insert(id.to_owned(), (number, jobs));
+        drop(queues);
+        tokio::spawn(Arc::clone(self).input_queue(id.to_owned(), number, queue));
+        Ok(())
+    }
+
+    /// Runs one device's inputs, one at a time, until it has been idle a
+    /// while.
+    async fn input_queue(
+        self: Arc<Self>,
+        id: String,
+        number: u64,
+        mut queue: mpsc::Receiver<InputJob>,
+    ) {
+        loop {
+            match tokio::time::timeout(INPUT_IDLE, queue.recv()).await {
+                Ok(Some((input, origin, done))) => {
+                    let result = self.run_input(&id, &input, origin).await;
+                    let _ = done.send(result);
+                }
+                Ok(None) => return,
+                Err(_) => {
+                    // Sends happen under this lock, so an empty queue here
+                    // stays empty once its entry is gone.
+                    let mut queues = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+                    if queue.is_empty() {
+                        if queues.get(&id).is_some_and(|(n, _)| *n == number) {
+                            queues.remove(&id);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends one input, checking the switches before every command.
+    async fn run_input(
+        &self,
+        id: &str,
+        input: &DeviceInput,
+        origin: InputOrigin,
+    ) -> Result<(), ProtoError> {
+        self.require_allowed(origin)?;
         let target = self.target(id).await?;
-        let Target::Android { adb, serial } = &target else {
+        let Target::Android {
+            adb,
+            serial,
+            physical,
+        } = &target
+        else {
             return Err(proto(
                 ProtoErrorCode::Unsupported,
                 "iOS Simulators are view-only in rein for now",
@@ -525,6 +727,16 @@ impl DeviceService {
             ));
         };
         let calls = if matches!(input, DeviceInput::Rotate) {
+            // Rotating turns auto-rotate off, which a person's own phone
+            // would keep long after rein; an emulator is rein's to turn.
+            if *physical {
+                return Err(proto(
+                    ProtoErrorCode::Unsupported,
+                    "rein rotates emulators only",
+                    "Turn the phone itself to rotate it",
+                ));
+            }
+            self.require_allowed(origin)?;
             let current = command::run(
                 adb,
                 &command::adb_shell(serial, &["settings", "get", "system", "user_rotation"]),
@@ -549,18 +761,28 @@ impl DeviceService {
             let (width, height) = match self.screen(serial) {
                 Some(size) => size,
                 None => {
-                    let still = capture(&target).await.map_err(tool_failed)?;
+                    self.require_allowed(origin)?;
+                    let still = capture(&target, &mut false).await.map_err(tool_failed)?;
                     self.remember_screen(serial, &still);
                     (still.screen_width, still.screen_height)
                 }
             };
             command::android_input(input, width, height).map_err(input_error)?
         };
+        let mut result = Ok(());
         for words in calls {
+            // A switch turned off part-way stops the rest of this input.
+            if let Err(error) = self.require_allowed(origin) {
+                result = Err(error);
+                break;
+            }
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            command::run(adb, &command::adb_shell(serial, &words), INPUT_TIMEOUT)
-                .await
-                .map_err(tool_failed)?;
+            if let Err(error) =
+                command::run(adb, &command::adb_shell(serial, &words), INPUT_TIMEOUT).await
+            {
+                result = Err(tool_failed(error));
+                break;
+            }
         }
         if let Some(stream) = self
             .streams
@@ -570,7 +792,7 @@ impl DeviceService {
         {
             stream.wake.notify_one();
         }
-        Ok(())
+        result
     }
 
     fn screen(&self, key: &str) -> Option<(u32, u32)> {
@@ -590,32 +812,34 @@ impl DeviceService {
 
     /// Takes one still now, for an agent's screenshot.
     pub async fn screenshot(&self, id: &str) -> Result<Still, ProtoError> {
+        self.require_allowed(InputOrigin::Agent)?;
         let target = self.target(id).await?;
-        let still = capture(&target).await.map_err(tool_failed)?;
+        let still = capture(&target, &mut false).await.map_err(tool_failed)?;
         self.remember_screen(target.key(), &still);
         Ok(still)
     }
 
     /// Follows a running device's screen. The capture loop starts with the
     /// first watcher and ends after the last.
-    pub async fn watch(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<watch::Receiver<StreamEvent>, ProtoError> {
+    pub async fn watch(self: &Arc<Self>, id: &str) -> Result<Subscription, ProtoError> {
         let target = self.target(id).await?;
         let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(stream) = streams.get(target.key()) {
-            return Ok(stream.events.subscribe());
+            return Ok(Subscription {
+                events: stream.events.subscribe(),
+                stream: Arc::clone(stream),
+            });
         }
         let stream = Arc::new(Stream {
             events: watch::Sender::new(StreamEvent::Waiting),
             wake: Notify::new(),
+            full: AtomicUsize::new(0),
         });
         let events = stream.events.subscribe();
         streams.insert(target.key().to_owned(), Arc::clone(&stream));
         drop(streams);
-        tokio::spawn(Arc::clone(self).capture_loop(target, stream));
-        Ok(events)
+        tokio::spawn(Arc::clone(self).capture_loop(target, Arc::clone(&stream)));
+        Ok(Subscription { events, stream })
     }
 
     /// How many devices are being captured now.
@@ -651,6 +875,9 @@ impl DeviceService {
         let mut failures = 0;
         let mut seq = 0;
         let mut last_print = None;
+        // A device whose raw screenshot the reader refused gets a PNG from
+        // then on, instead of every capture trying both.
+        let mut png_only = false;
         loop {
             if self.retire_if_unwatched(&key, &stream) {
                 return;
@@ -660,39 +887,53 @@ impl DeviceService {
                 return;
             }
             let started = Instant::now();
-            match capture(&target).await {
-                Ok(still) => {
-                    failures = 0;
-                    self.remember_screen(&key, &still);
-                    if last_print != Some(still.fingerprint) {
-                        last_print = Some(still.fingerprint);
-                        seq += 1;
-                        stream.events.send_replace(StreamEvent::Still {
-                            seq,
-                            still: Arc::new(still),
-                        });
+            // Every watcher already has a still waiting for room: a new one
+            // would only replace it unseen.
+            let watchers = stream.events.receiver_count();
+            let all_full = watchers > 0 && stream.full.load(Ordering::SeqCst) >= watchers;
+            let captured = if all_full {
+                None
+            } else {
+                Some(capture(&target, &mut png_only).await)
+            };
+            match captured {
+                None => {}
+                Some(captured) => match captured {
+                    Ok(still) => {
+                        failures = 0;
+                        self.remember_screen(&key, &still);
+                        if last_print != Some(still.fingerprint) {
+                            last_print = Some(still.fingerprint);
+                            seq += 1;
+                            stream.events.send_replace(StreamEvent::Still {
+                                seq,
+                                still: Arc::new(still),
+                            });
+                        }
                     }
-                }
-                Err(error) => {
-                    failures += 1;
-                    tracing::debug!(device = %key, %error, failures, "a device capture failed");
-                    if failures >= FAILURES_BEFORE_END {
-                        let gone = !self
-                            .list()
-                            .await
-                            .devices
-                            .iter()
-                            .any(|d| d.id == key && d.state == DeviceState::Running);
-                        let reason = if gone {
-                            DeviceStreamEnd::DeviceGone
-                        } else {
-                            DeviceStreamEnd::Failed { message: error }
-                        };
-                        self.end(&key, &stream, reason);
-                        return;
+                    Err(error) => {
+                        failures += 1;
+                        tracing::debug!(device = %key, %error, failures, "a device capture failed");
+                        if failures >= FAILURES_BEFORE_END {
+                            let gone = !self
+                                .list()
+                                .await
+                                .devices
+                                .iter()
+                                .any(|d| d.id == key && d.state == DeviceState::Running);
+                            let reason = if gone {
+                                DeviceStreamEnd::DeviceGone
+                            } else {
+                                DeviceStreamEnd::Failed { message: error }
+                            };
+                            self.end(&key, &stream, reason);
+                            return;
+                        }
                     }
-                }
+                },
             }
+            // Captures start at most once per interval, whatever wakes the
+            // loop: the rate is a promise to the device and the link.
             let next = started + self.timing.interval;
             tokio::select! {
                 () = tokio::time::sleep_until(next.into()) => {}
@@ -700,10 +941,15 @@ impl DeviceService {
                     // An input landed: take the next still soon, so the
                     // screen answers the tap, but give the device a moment
                     // to draw it.
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let settle = (Instant::now() + WAKE_SETTLE).max(next);
+                    tokio::time::sleep_until(settle.into()).await;
                 }
                 () = stream.events.closed() => {}
-                _ = settings.changed() => {}
+                _ = settings.changed() => {
+                    if settings.borrow().enabled {
+                        tokio::time::sleep_until(next.into()).await;
+                    }
+                }
             }
         }
     }
@@ -732,20 +978,27 @@ fn input_error(error: InputError) -> ProtoError {
     proto(ProtoErrorCode::InvalidRequest, message, hint)
 }
 
-/// Takes one still of a running device.
-async fn capture(target: &Target) -> Result<Still, String> {
+/// Takes one still of a running device. `png_only` says the raw reader
+/// already refused this device's screenshots; a refusal here sets it.
+async fn capture(target: &Target, png_only: &mut bool) -> Result<Still, String> {
     let image = match target {
-        Target::Android { adb, serial } => {
-            let args = ["-s", serial, "exec-out", "screencap"].map(str::to_owned);
-            let raw = command::run(adb, &args, CAPTURE_TIMEOUT).await?.stdout;
-            match tokio::task::spawn_blocking(move || frame::decode_raw_screencap(&raw))
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                Ok(image) => image,
+        Target::Android { adb, serial, .. } => {
+            let raw = if *png_only {
+                None
+            } else {
+                let args = ["-s", serial, "exec-out", "screencap"].map(str::to_owned);
+                let raw = command::run(adb, &args, CAPTURE_TIMEOUT).await?.stdout;
+                tokio::task::spawn_blocking(move || frame::decode_raw_screencap(&raw))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok()
+            };
+            match raw {
+                Some(image) => image,
                 // Some images write a format the raw reader does not know;
                 // a PNG always works, only slower.
-                Err(_) => {
+                None => {
+                    *png_only = true;
                     let args = ["-s", serial, "exec-out", "screencap", "-p"].map(str::to_owned);
                     let png = command::run(adb, &args, CAPTURE_TIMEOUT).await?.stdout;
                     tokio::task::spawn_blocking(move || image::load_from_memory(&png))
@@ -811,8 +1064,24 @@ fn spawn_detached(program: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// One watch's forwarder and the credit its client returns.
-type Watching = (JoinHandle<()>, watch::Sender<u64>);
+/// One watch's forwarder, the credit its client returns, and the newest
+/// seq sent, which bounds that credit.
+struct Watching {
+    task: JoinHandle<()>,
+    acks: watch::Sender<u64>,
+    sent: Arc<AtomicU64>,
+}
+
+/// Lets a watch's stills flow once its reply is queued, so the client knows
+/// the stream id before the first still arrives. Dropping it unopened ends
+/// the watch.
+pub(crate) struct WatchGate(oneshot::Sender<()>);
+
+impl WatchGate {
+    pub(crate) fn open(self) {
+        let _ = self.0.send(());
+    }
+}
 
 /// The device screens one connection watches. Closing or dropping it ends
 /// every watch, and with the last watcher the device's capture loop.
@@ -820,6 +1089,7 @@ pub(crate) struct ConnectionDevices {
     tx: mpsc::Sender<Outbound>,
     next_stream: AtomicU32,
     watches: Mutex<HashMap<u32, Watching>>,
+    unclaimed_after: Duration,
 }
 
 /// Watches one connection may hold at once.
@@ -831,13 +1101,21 @@ impl ConnectionDevices {
             tx,
             next_stream: AtomicU32::new(1),
             watches: Mutex::new(HashMap::new()),
+            unclaimed_after: UNCLAIMED_AFTER,
         }
     }
 
-    /// Starts forwarding a device's stills on a new stream id.
-    pub(crate) fn start(&self, events: watch::Receiver<StreamEvent>) -> Result<u32, ProtoError> {
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_unclaimed_after(mut self, after: Duration) -> Self {
+        self.unclaimed_after = after;
+        self
+    }
+
+    /// Starts a watch on a new stream id. Nothing is sent on it until the
+    /// gate opens.
+    pub(crate) fn start(&self, subscription: Subscription) -> Result<(u32, WatchGate), ProtoError> {
         let mut watches = self.watches.lock().unwrap_or_else(|p| p.into_inner());
-        watches.retain(|_, (task, _)| !task.is_finished());
+        watches.retain(|_, watching| !watching.task.is_finished());
         if watches.len() >= MAX_WATCHES {
             return Err(proto(
                 ProtoErrorCode::RateLimited,
@@ -847,20 +1125,51 @@ impl ConnectionDevices {
         }
         let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let (acks, acked) = watch::channel(0);
-        let task = tokio::spawn(forward(stream_id, events, acked, self.tx.clone()));
-        watches.insert(stream_id, (task, acks));
-        Ok(stream_id)
+        let (gate, opened) = oneshot::channel();
+        let sent = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(forward(Forward {
+            stream_id,
+            subscription,
+            acked,
+            sent: Arc::clone(&sent),
+            opened,
+            tx: self.tx.clone(),
+            unclaimed_after: self.unclaimed_after,
+        }));
+        watches.insert(stream_id, Watching { task, acks, sent });
+        Ok((stream_id, WatchGate(gate)))
     }
 
-    /// The client drew stills up to `seq` on `stream_id`.
+    /// Opens a watch on `device_id` and queues its reply, which `reply`
+    /// writes for the stream id, ahead of any still on it.
+    pub(crate) async fn open(
+        &self,
+        service: &Arc<DeviceService>,
+        device_id: &str,
+        reply: impl FnOnce(u32) -> String,
+    ) -> Result<(), ProtoError> {
+        let subscription = service.watch(device_id).await?;
+        let (stream_id, gate) = self.start(subscription)?;
+        if self.tx.send(Outbound::Text(reply(stream_id))).await.is_ok() {
+            gate.open();
+        }
+        Ok(())
+    }
+
+    /// The client drew stills up to `seq` on `stream_id`. Credit for a
+    /// still not sent yet is ignored: it would let later stills past the
+    /// window.
     pub(crate) fn ack(&self, stream_id: u32, seq: u64) {
-        if let Some((_, acks)) = self
+        if let Some(watching) = self
             .watches
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&stream_id)
         {
-            acks.send_if_modified(|acked| {
+            if seq > watching.sent.load(Ordering::SeqCst) {
+                return;
+            }
+            watching.acks.send_if_modified(|acked| {
                 let newer = seq > *acked;
                 if newer {
                     *acked = seq;
@@ -872,32 +1181,32 @@ impl ConnectionDevices {
 
     /// Ends one watch.
     pub(crate) fn stop(&self, stream_id: u32) {
-        if let Some((task, _)) = self
+        if let Some(watching) = self
             .watches
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&stream_id)
         {
-            task.abort();
+            watching.task.abort();
         }
     }
 
     /// Ends every watch.
     pub(crate) fn close(&self) {
-        for (_, (task, _)) in self
+        for (_, watching) in self
             .watches
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .drain()
         {
-            task.abort();
+            watching.task.abort();
         }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn open_count(&self) -> usize {
         let mut watches = self.watches.lock().unwrap_or_else(|p| p.into_inner());
-        watches.retain(|_, (task, _)| !task.is_finished());
+        watches.retain(|_, watching| !watching.task.is_finished());
         watches.len()
     }
 }
@@ -908,40 +1217,106 @@ impl Drop for ConnectionDevices {
     }
 }
 
+struct Forward {
+    stream_id: u32,
+    subscription: Subscription,
+    acked: watch::Receiver<u64>,
+    sent: Arc<AtomicU64>,
+    opened: oneshot::Receiver<()>,
+    tx: mpsc::Sender<Outbound>,
+    unclaimed_after: Duration,
+}
+
+/// Resolves when a watch whose first still was sent at `since` has gone
+/// unclaimed too long; never while `since` is `None`.
+async fn unclaimed(since: Option<Instant>, after: Duration) {
+    match since {
+        Some(at) => tokio::time::sleep_until((at + after).into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Sends a stream's newest still whenever the client has room for it, and
 /// its end once it ends.
-async fn forward(
-    stream_id: u32,
-    mut events: watch::Receiver<StreamEvent>,
-    mut acked: watch::Receiver<u64>,
-    tx: mpsc::Sender<Outbound>,
-) {
+async fn forward(forward: Forward) {
+    let Forward {
+        stream_id,
+        subscription: Subscription { mut events, stream },
+        mut acked,
+        sent: sent_seq,
+        opened,
+        tx,
+        unclaimed_after,
+    } = forward;
+    // The reply that names this stream goes first.
+    if opened.await.is_err() {
+        return;
+    }
+    let end = |reason: DeviceStreamEnd| {
+        serde_json::to_string(&ServerFrame::DeviceStreamEnded { stream_id, reason })
+            .expect("a stream end serialises")
+    };
     let mut sent: u64 = 0;
+    // When the first still went out, until the client says it drew one.
+    let mut first_sent: Option<Instant> = None;
     // The current value counts as unseen, so a watcher that joins a running
     // loop gets its newest still at once.
     events.mark_changed();
     loop {
-        if events.changed().await.is_err() {
-            return;
+        if first_sent.is_some() && *acked.borrow() > 0 {
+            first_sent = None;
+        }
+        tokio::select! {
+            changed = events.changed() => if changed.is_err() { return },
+            () = unclaimed(first_sent, unclaimed_after) => {
+                if *acked.borrow() == 0 {
+                    let _ = tx.send(Outbound::Text(end(DeviceStreamEnd::Failed {
+                        message: "the screen was never shown".into(),
+                    }))).await;
+                    return;
+                }
+                continue;
+            }
         }
         // Wait until the client has drawn enough of what it was sent, but
         // never past the stream's end: that is always delivered.
+        let full = Full::enter(&stream);
+        let mut waited = false;
         loop {
             if matches!(*events.borrow(), StreamEvent::Ended(_))
                 || sent.saturating_sub(*acked.borrow_and_update()) < STILLS_IN_FLIGHT
             {
                 break;
             }
+            if first_sent.is_some() && *acked.borrow() > 0 {
+                first_sent = None;
+            }
+            waited = true;
             tokio::select! {
                 changed = acked.changed() => if changed.is_err() { return },
                 changed = events.changed() => if changed.is_err() { return },
+                () = unclaimed(first_sent, unclaimed_after) => {
+                    if *acked.borrow() == 0 {
+                        let _ = tx.send(Outbound::Text(end(DeviceStreamEnd::Failed {
+                            message: "the screen was never shown".into(),
+                        }))).await;
+                        return;
+                    }
+                }
             }
+        }
+        drop(full);
+        if waited {
+            // The loop may have paused for want of room: the newest screen
+            // follows the held still.
+            stream.wake.notify_one();
         }
         let event = events.borrow_and_update().clone();
         match event {
             StreamEvent::Waiting => {}
             StreamEvent::Still { still, .. } => {
                 sent += 1;
+                sent_seq.store(sent, Ordering::SeqCst);
                 let frame = BinaryFrame {
                     kind: BinaryKind::DeviceFrame,
                     stream_id,
@@ -951,12 +1326,12 @@ async fn forward(
                 if tx.send(Outbound::Binary(frame.encode())).await.is_err() {
                     return;
                 }
+                if sent == 1 {
+                    first_sent = Some(Instant::now());
+                }
             }
             StreamEvent::Ended(reason) => {
-                let text =
-                    serde_json::to_string(&ServerFrame::DeviceStreamEnded { stream_id, reason })
-                        .expect("a stream end serialises");
-                let _ = tx.send(Outbound::Text(text)).await;
+                let _ = tx.send(Outbound::Text(end(reason))).await;
                 return;
             }
         }

@@ -1,8 +1,10 @@
 //! The device hub against a fake `adb` and `emulator` on `PATH` (ADR-153).
 //!
 //! The fakes are shell scripts that write each call's arguments, one per
-//! line after a `---` line, to a log, and answer like the real tools from
-//! files the test controls. Unix only: they are `sh` scripts.
+//! line after a `---` line, to a log when they start, and the whole call to
+//! a second log when they finish, and answer like the real tools from files
+//! the test controls. `input-delay` makes each `input` call sleep first.
+//! Unix only: they are `sh` scripts.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -45,15 +47,19 @@ impl Fake {
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' --- "$@" >> '{log}'
+if [ "$4" = input ] && [ -f '{dir}/input-delay' ]; then sleep "$(cat '{dir}/input-delay')"; fi
 case "$*" in
   "devices -l") cat '{devices}' ;;
   *" shell getprop") printf '[ro.build.version.release]: [15]\n[sys.boot_completed]: [1]\n[ro.product.model]: [sdk_gphone64]\n' ;;
   *" emu avd name") printf 'Pixel_8_API_35\r\nOK\r\n' ;;
   *" exec-out screencap") cat '{screen}' ;;
+  *" exec-out screencap -p") cat '{dir}/screen.png' ;;
   *" settings get system user_rotation") printf '0\n' ;;
 esac
+printf '%s\n' "$*" >> '{dir}/done.log'
 "#,
                 log = log.display(),
+                dir = fake.dir.path().display(),
                 devices = devices.display(),
                 screen = screen.display(),
             ),
@@ -107,6 +113,29 @@ esac
         calls
     }
 
+    /// Each finished call, whole, in the order they finished.
+    fn finished(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("done.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The `input` calls that started, as the words after `shell`.
+    fn inputs(&self) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.get(3).map(String::as_str) == Some("input"))
+            .map(|call| call[3..].to_vec())
+            .collect()
+    }
+
+    /// Makes every `input` call take `seconds`.
+    fn slow_input(&self, seconds: &str) {
+        std::fs::write(self.dir.path().join("input-delay"), seconds).unwrap();
+    }
+
     fn captures(&self) -> usize {
         self.calls()
             .iter()
@@ -125,13 +154,11 @@ esac
     }
 
     fn service(&self, data: &Path, enabled: bool) -> Arc<DeviceService> {
-        let service = DeviceService::new(
-            data,
-            self.env(),
-            Timing {
-                interval: Duration::from_millis(20),
-            },
-        );
+        self.service_at(data, enabled, Duration::from_millis(20))
+    }
+
+    fn service_at(&self, data: &Path, enabled: bool, interval: Duration) -> Arc<DeviceService> {
+        let service = DeviceService::new(data, self.env(), Timing { interval });
         if enabled {
             service.set_settings(Some(true), None).unwrap();
         }
@@ -154,6 +181,28 @@ async fn next_outbound(rx: &mut mpsc::Receiver<Outbound>) -> Outbound {
         .await
         .expect("a frame in time")
         .expect("the connection is open")
+}
+
+const EMULATOR: &str = "emulator-5554";
+
+/// Opens a watch the way a client's request does, and returns its stream id
+/// from the reply, which must come before any still.
+async fn watch_on(
+    conn: &ConnectionDevices,
+    service: &Arc<DeviceService>,
+    rx: &mut mpsc::Receiver<Outbound>,
+) -> u32 {
+    conn.open(service, EMULATOR, |id| format!("reply {id}"))
+        .await
+        .unwrap();
+    match next_outbound(rx).await {
+        Outbound::Text(text) => text
+            .strip_prefix("reply ")
+            .expect("the watch's reply")
+            .parse()
+            .unwrap(),
+        Outbound::Binary(_) => panic!("a still arrived before the reply that names its stream"),
+    }
 }
 
 fn still(outbound: Outbound) -> BinaryFrame {
@@ -181,9 +230,10 @@ async fn nothing_runs_while_devices_is_off() {
         service
             .input(
                 "emulator-5554",
-                &DeviceInput::Key {
+                DeviceInput::Key {
                     key: DeviceKey::Home
-                }
+                },
+                InputOrigin::Person,
             )
             .await
             .is_err()
@@ -243,15 +293,20 @@ async fn input_reaches_adb_as_separate_arguments_quoted_for_the_device() {
     let data = tempfile::tempdir().unwrap();
     let service = fake.service(data.path(), true);
     service
-        .input("emulator-5554", &DeviceInput::Tap { x: 0.5, y: 0.5 })
+        .input(
+            "emulator-5554",
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
         .await
         .unwrap();
     service
         .input(
             "emulator-5554",
-            &DeviceInput::Text {
+            DeviceInput::Text {
                 text: "a b;reboot".into(),
             },
+            InputOrigin::Person,
         )
         .await
         .unwrap();
@@ -285,7 +340,7 @@ async fn rotate_reads_the_rotation_and_turns_it() {
     let data = tempfile::tempdir().unwrap();
     let service = fake.service(data.path(), true);
     service
-        .input("emulator-5554", &DeviceInput::Rotate)
+        .input("emulator-5554", DeviceInput::Rotate, InputOrigin::Person)
         .await
         .unwrap();
     let calls = fake.calls();
@@ -315,9 +370,10 @@ async fn a_device_no_listing_named_is_refused_before_any_command() {
             service
                 .input(
                     id,
-                    &DeviceInput::Key {
+                    DeviceInput::Key {
                         key: DeviceKey::Back
-                    }
+                    },
+                    InputOrigin::Person,
                 )
                 .await
                 .is_err()
@@ -340,9 +396,7 @@ async fn a_stream_runs_while_watched_and_stops_with_its_last_watcher() {
     let service = fake.service(data.path(), true);
     let (tx, mut rx) = mpsc::channel(16);
     let conn = ConnectionDevices::new(tx.clone());
-    let stream_id = conn
-        .start(service.watch("emulator-5554").await.unwrap())
-        .unwrap();
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
     let frame = still(next_outbound(&mut rx).await);
     assert_eq!(frame.stream_id, stream_id);
     assert_eq!(frame.seq, 1);
@@ -351,9 +405,7 @@ async fn a_stream_runs_while_watched_and_stops_with_its_last_watcher() {
     // A second connection shares the same capture loop.
     let (tx2, mut rx2) = mpsc::channel(16);
     let other = ConnectionDevices::new(tx2);
-    other
-        .start(service.watch("emulator-5554").await.unwrap())
-        .unwrap();
+    watch_on(&other, &service, &mut rx2).await;
     still(next_outbound(&mut rx2).await);
     assert_eq!(service.active_streams(), 1);
 
@@ -381,9 +433,7 @@ async fn an_unchanged_screen_sends_nothing_and_a_slow_client_gets_the_newest_sti
     let service = fake.service(data.path(), true);
     let (tx, mut rx) = mpsc::channel(16);
     let conn = ConnectionDevices::new(tx);
-    let stream_id = conn
-        .start(service.watch("emulator-5554").await.unwrap())
-        .unwrap();
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
     assert_eq!(still(next_outbound(&mut rx).await).seq, 1);
 
     // The screen stays the same: captures go on, stills do not.
@@ -404,10 +454,13 @@ async fn an_unchanged_screen_sends_nothing_and_a_slow_client_gets_the_newest_sti
         "the client has not drawn the others"
     );
 
-    // Drawing them lets the newest through, not each one it missed.
+    // Drawing them lets the held still through, and the newest screen right
+    // after it, never each one it missed: nothing was captured while the
+    // client had no room.
     conn.ack(stream_id, 2);
+    assert_eq!(still(next_outbound(&mut rx).await).seq, 3);
     let next = still(next_outbound(&mut rx).await);
-    assert_eq!(next.seq, 3);
+    assert_eq!(next.seq, 4);
     let image = image::load_from_memory(&next.payload).unwrap().to_rgb8();
     let pixel = image.get_pixel(0, 0).0;
     assert!(
@@ -423,9 +476,7 @@ async fn turning_devices_off_ends_every_stream() {
     let service = fake.service(data.path(), true);
     let (tx, mut rx) = mpsc::channel(16);
     let conn = ConnectionDevices::new(tx);
-    let stream_id = conn
-        .start(service.watch("emulator-5554").await.unwrap())
-        .unwrap();
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
     still(next_outbound(&mut rx).await);
     service.set_settings(Some(false), None).unwrap();
     let ended = loop {
@@ -448,8 +499,7 @@ async fn a_device_that_goes_away_ends_its_stream() {
     let service = fake.service(data.path(), true);
     let (tx, mut rx) = mpsc::channel(16);
     let conn = ConnectionDevices::new(tx);
-    conn.start(service.watch("emulator-5554").await.unwrap())
-        .unwrap();
+    watch_on(&conn, &service, &mut rx).await;
     still(next_outbound(&mut rx).await);
     // Unplugged: adb lists nothing and the screenshot is empty.
     std::fs::write(
@@ -582,4 +632,390 @@ async fn an_agent_taps_in_the_pixels_of_its_screenshot() {
         )
         .await;
     assert!(outside.is_err());
+}
+
+#[tokio::test]
+async fn the_switches_and_the_pairing_registry_keep_to_their_own_files() {
+    use crate::remote::registry::DeviceRegistry;
+    use rein_protocol::PairScope;
+
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let config = crate::config::Config::with_data_dir(data.path());
+    let key = [7u8; 32];
+
+    // A phone pairs directly, then both switches are turned on.
+    let registry = DeviceRegistry::open(config.devices_path());
+    registry
+        .insert_direct(key, vec![PairScope::View, PairScope::Terminal])
+        .unwrap();
+    let service = fake.service(data.path(), true);
+    service.set_settings(None, Some(true)).unwrap();
+    // A later registry write must not undo the switches either.
+    registry
+        .insert_direct([8u8; 32], vec![PairScope::View])
+        .unwrap();
+    drop(registry);
+    drop(service);
+
+    // After a restart both are still there.
+    let registry = DeviceRegistry::open(config.devices_path());
+    assert_eq!(
+        registry.scopes_for_key(&key),
+        Some(vec![PairScope::View, PairScope::Terminal]),
+        "the pairing survives the switches"
+    );
+    let service = fake.service(data.path(), false);
+    assert_eq!(
+        service.settings(),
+        DeviceSettings {
+            enabled: true,
+            agent_tools: true
+        },
+        "the switches survive the registry"
+    );
+}
+
+#[tokio::test]
+async fn a_viewer_joining_a_live_loop_gets_its_reply_before_its_first_still() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let first = ConnectionDevices::new(tx);
+    watch_on(&first, &service, &mut rx).await;
+    still(next_outbound(&mut rx).await);
+
+    // The loop runs and holds a still: a second viewer, on another
+    // connection and on the same one, is told its stream id first.
+    for _ in 0..5 {
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let second = ConnectionDevices::new(tx2);
+        let id = watch_on(&second, &service, &mut rx2).await;
+        assert_eq!(still(next_outbound(&mut rx2).await).stream_id, id);
+    }
+    let again = watch_on(&first, &service, &mut rx).await;
+    assert_eq!(still(next_outbound(&mut rx).await).stream_id, again);
+    assert_eq!(service.active_streams(), 1);
+}
+
+#[tokio::test]
+async fn a_watch_the_client_never_claims_ends_and_frees_the_device() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    // The client's request timed out before the reply came: it never draws
+    // a still and never unwatches.
+    let (tx, mut rx) = mpsc::channel(16);
+    let conn = ConnectionDevices::new(tx).with_unclaimed_after(Duration::from_millis(200));
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
+    still(next_outbound(&mut rx).await);
+    let ended = loop {
+        match next_outbound(&mut rx).await {
+            Outbound::Text(text) => break serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            Outbound::Binary(_) => continue,
+        }
+    };
+    assert!(matches!(
+        ended,
+        ServerFrame::DeviceStreamEnded { stream_id: id, reason: DeviceStreamEnd::Failed { .. } } if id == stream_id
+    ));
+    eventually(|| conn.open_count() == 0).await;
+    eventually(|| service.active_streams() == 0).await;
+
+    // One that draws its still is kept.
+    let (tx, mut rx) = mpsc::channel(16);
+    let conn = ConnectionDevices::new(tx).with_unclaimed_after(Duration::from_millis(200));
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
+    let seq = still(next_outbound(&mut rx).await).seq;
+    conn.ack(stream_id, seq);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(conn.open_count(), 1);
+}
+
+#[tokio::test]
+async fn credit_for_a_still_not_sent_is_ignored() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let conn = ConnectionDevices::new(tx);
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
+    assert_eq!(still(next_outbound(&mut rx).await).seq, 1);
+    // Credit far past what was sent, before anything else was.
+    conn.ack(stream_id, 1_000);
+    fake.screen([200, 0, 0, 255]);
+    assert_eq!(still(next_outbound(&mut rx).await).seq, 2);
+    // Two in flight, none drawn: the window holds whatever was claimed.
+    fake.screen([0, 200, 0, 255]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "future credit let a third still through"
+    );
+    conn.ack(stream_id, 2);
+    assert_eq!(still(next_outbound(&mut rx).await).seq, 3);
+}
+
+#[tokio::test]
+async fn nothing_is_captured_while_every_watcher_is_full() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let conn = ConnectionDevices::new(tx);
+    watch_on(&conn, &service, &mut rx).await;
+    still(next_outbound(&mut rx).await);
+    fake.screen([200, 0, 0, 255]);
+    still(next_outbound(&mut rx).await);
+    // A third, different screen fills the window, and the watcher draws
+    // nothing.
+    fake.screen([0, 200, 0, 255]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = fake.captures();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        fake.captures() <= before + 1,
+        "captured {} more for a watcher with no room",
+        fake.captures() - before
+    );
+}
+
+#[tokio::test]
+async fn inputs_run_one_at_a_time_in_the_order_they_arrived() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    // Learn the screen size first, so input runs only `input` calls.
+    service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.0, y: 0.0 },
+            InputOrigin::Person,
+        )
+        .await
+        .unwrap();
+    fake.slow_input("0.3");
+    // Typing, a pause, more typing and Enter arrive back to back, the way
+    // the Device tab sends them; an agent's tap comes in between.
+    let hello = service.input(
+        EMULATOR,
+        DeviceInput::Text {
+            text: "hello".into(),
+        },
+        InputOrigin::Person,
+    );
+    let world = service.input(
+        EMULATOR,
+        DeviceInput::Text {
+            text: "world".into(),
+        },
+        InputOrigin::Person,
+    );
+    let enter = service.input(
+        EMULATOR,
+        DeviceInput::Key {
+            key: DeviceKey::Enter,
+        },
+        InputOrigin::Person,
+    );
+    let (a, b, c) = tokio::join!(
+        tokio::spawn(hello),
+        tokio::spawn(world),
+        tokio::spawn(enter)
+    );
+    a.unwrap().unwrap();
+    b.unwrap().unwrap();
+    c.unwrap().unwrap();
+    let finished: Vec<_> = fake
+        .finished()
+        .into_iter()
+        .filter(|call| call.contains(" input ") && !call.contains(" tap "))
+        .collect();
+    assert_eq!(
+        finished,
+        vec![
+            "-s emulator-5554 shell input text hello",
+            "-s emulator-5554 shell input text world",
+            "-s emulator-5554 shell input keyevent KEYCODE_ENTER",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn turning_a_switch_off_stops_the_rest_of_an_input() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.0, y: 0.0 },
+            InputOrigin::Person,
+        )
+        .await
+        .unwrap();
+    fake.slow_input("0.3");
+    let before = fake.inputs().len();
+
+    // Three lines are five commands; Devices goes off during the first.
+    let typing = tokio::spawn(service.input(
+        EMULATOR,
+        DeviceInput::Text {
+            text: "one\ntwo\nthree".into(),
+        },
+        InputOrigin::Person,
+    ));
+    let queued = tokio::spawn(service.input(
+        EMULATOR,
+        DeviceInput::Key {
+            key: DeviceKey::Enter,
+        },
+        InputOrigin::Person,
+    ));
+    eventually(|| fake.inputs().len() == before + 1).await;
+    service.set_settings(Some(false), None).unwrap();
+    assert!(typing.await.unwrap().is_err());
+    assert!(queued.await.unwrap().is_err(), "queued work stops too");
+    assert_eq!(fake.inputs().len(), before + 1, "{:?}", fake.inputs());
+
+    // An agent's input stops when agent access goes off.
+    service.set_settings(Some(true), Some(true)).unwrap();
+    let before = fake.inputs().len();
+    let agent = tokio::spawn(service.input(
+        EMULATOR,
+        DeviceInput::Text {
+            text: "a\nb".into(),
+        },
+        InputOrigin::Agent,
+    ));
+    eventually(|| fake.inputs().len() == before + 1).await;
+    service.set_settings(None, Some(false)).unwrap();
+    assert!(agent.await.unwrap().is_err());
+    assert_eq!(fake.inputs().len(), before + 1);
+}
+
+#[tokio::test]
+async fn input_does_not_push_captures_past_four_a_second() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service_at(data.path(), true, Timing::default().interval);
+    let (tx, mut rx) = mpsc::channel(64);
+    let conn = ConnectionDevices::new(tx);
+    let stream_id = watch_on(&conn, &service, &mut rx).await;
+    still(next_outbound(&mut rx).await);
+    // Keep the window open so nothing is skipped for want of room.
+    let drain = tokio::spawn(async move {
+        while let Some(outbound) = rx.recv().await {
+            if let Outbound::Binary(bytes) = outbound {
+                let frame = BinaryFrame::decode(&bytes).unwrap();
+                conn.ack(stream_id, frame.seq);
+            }
+        }
+    });
+    let before = fake.captures();
+    let started = std::time::Instant::now();
+    let mut taps = 0;
+    while started.elapsed() < Duration::from_millis(1500) {
+        service
+            .input(
+                EMULATOR,
+                DeviceInput::Tap { x: 0.5, y: 0.5 },
+                InputOrigin::Person,
+            )
+            .await
+            .unwrap();
+        taps += 1;
+    }
+    let captures = fake.captures() - before;
+    let seconds = started.elapsed().as_secs_f64();
+    assert!(taps > 10, "the fake is fast: {taps} taps");
+    assert!(
+        (captures as f64) <= 4.0 * seconds + 1.0,
+        "{captures} captures in {seconds:.2} s"
+    );
+    drain.abort();
+}
+
+#[tokio::test]
+async fn rotate_is_for_emulators_and_leaves_a_phone_alone() {
+    let fake = Fake::new();
+    std::fs::write(
+        fake.dir.path().join("devices.txt"),
+        "List of devices attached\nR58M123ABC             device usb:1-1 model:SM_S918B transport_id:2\n",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let refused = service
+        .input("R58M123ABC", DeviceInput::Rotate, InputOrigin::Person)
+        .await;
+    assert!(refused.is_err());
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| !call.iter().any(|arg| arg == "settings")),
+        "nothing changed the phone's settings: {:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_device_the_raw_reader_refuses_gets_a_png_from_then_on() {
+    let fake = Fake::new();
+    // RGB_565 (format 4), which the raw reader does not take.
+    let mut raw = raw_screencap(100, 200, [0, 0, 0, 255]);
+    raw[8] = 4;
+    std::fs::write(fake.dir.path().join("screen.raw"), raw).unwrap();
+    let png = image::RgbImage::from_pixel(100, 200, image::Rgb([10, 20, 30]));
+    png.save(fake.dir.path().join("screen.png")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let conn = ConnectionDevices::new(tx);
+    watch_on(&conn, &service, &mut rx).await;
+    still(next_outbound(&mut rx).await);
+    eventually(|| fake.captures() >= 6).await;
+    let raw_calls = fake
+        .calls()
+        .iter()
+        .filter(|call| call.last().map(String::as_str) == Some("screencap"))
+        .count();
+    assert_eq!(raw_calls, 1, "the raw screenshot was tried once");
+}
+
+#[tokio::test]
+async fn an_agent_taps_against_its_own_threads_screenshot() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let (provider, host) = provider(&fake, data.path(), true);
+    let mine = ToolCallContext::new(thread_scope(&host), "rein", Duration::from_secs(5));
+    let theirs = ToolCallContext::new(
+        McpScope::harness(
+            HarnessKind::ClaudeCode,
+            host.clone(),
+            Some(ThreadId::new("thread-2")),
+        ),
+        "rein",
+        Duration::from_secs(5),
+    );
+    provider
+        .call_tool(
+            "device_screenshot",
+            serde_json::json!({"device_id": EMULATOR}),
+            &mine,
+        )
+        .await
+        .unwrap();
+    let blind = provider
+        .call_tool(
+            "device_tap",
+            serde_json::json!({"device_id": EMULATOR, "x": 1, "y": 1}),
+            &theirs,
+        )
+        .await;
+    assert!(
+        blind.is_err(),
+        "another thread's screenshot says nothing about this agent's"
+    );
 }

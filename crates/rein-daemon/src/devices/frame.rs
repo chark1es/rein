@@ -73,23 +73,22 @@ pub fn decode_raw_screencap(bytes: &[u8]) -> Result<DynamicImage, String> {
     Ok(image)
 }
 
-/// FNV-1a over a sample of the pixels: enough to tell an unchanged screen,
-/// cheap enough to run on every capture.
-fn fingerprint(image: &DynamicImage) -> u64 {
-    let bytes = image.as_bytes();
-    let step = (bytes.len() / 65_536).max(1);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes.iter().step_by(step) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash ^ (u64::from(image.width()) << 32) ^ u64::from(image.height())
+/// A hash of every byte of the scaled still, so any change that reaches
+/// the still, in any channel, is sent. A sample of bytes at a fixed stride
+/// can miss a channel entirely (at 1080×2400 RGBA a stride of 158 never
+/// reads green). The scaled still is a fifth of the screen's bytes, which
+/// keeps this cheap at four captures a second.
+fn fingerprint(rgb: &RgbImage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rgb.dimensions().hash(&mut hasher);
+    hasher.write(rgb.as_raw());
+    hasher.finish()
 }
 
 /// Scales and encodes one screenshot.
 pub fn encode_still(image: DynamicImage) -> Result<Still, String> {
     let (screen_width, screen_height) = (image.width(), image.height());
-    let fingerprint = fingerprint(&image);
     let longest = screen_width.max(screen_height);
     let scaled = if longest > DEVICE_FRAME_MAX_SIDE {
         let ratio = f64::from(DEVICE_FRAME_MAX_SIDE) / f64::from(longest);
@@ -100,6 +99,7 @@ pub fn encode_still(image: DynamicImage) -> Result<Still, String> {
         image
     };
     let rgb = scaled.to_rgb8();
+    let fingerprint = fingerprint(&rgb);
     for quality in [72, 55, 40, 25] {
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, quality)
@@ -186,7 +186,24 @@ pub(crate) mod tests {
     fn the_fingerprint_tells_screens_apart() {
         let a = decode_raw_screencap(&raw_screencap(8, 8, [0, 0, 0, 255])).unwrap();
         let b = decode_raw_screencap(&raw_screencap(8, 8, [9, 0, 0, 255])).unwrap();
-        assert_eq!(fingerprint(&a), fingerprint(&a.clone()));
-        assert_ne!(fingerprint(&a), fingerprint(&b));
+        assert_eq!(fingerprint(&a.to_rgb8()), fingerprint(&a.to_rgb8()));
+        assert_ne!(fingerprint(&a.to_rgb8()), fingerprint(&b.to_rgb8()));
+    }
+
+    #[test]
+    fn a_green_only_change_at_full_resolution_is_a_new_still() {
+        let (width, height) = (1080, 2400);
+        let black = raw_screencap(width, height, [0, 0, 0, 255]);
+        // A small green indicator lights up; red and blue stay at zero.
+        let mut lit = black.clone();
+        for y in 1000..1040usize {
+            for x in 500..540usize {
+                let at = 16 + (y * width as usize + x) * 4;
+                lit[at + 1] = 255;
+            }
+        }
+        let before = encode_still(decode_raw_screencap(&black).unwrap()).unwrap();
+        let after = encode_still(decode_raw_screencap(&lit).unwrap()).unwrap();
+        assert_ne!(before.fingerprint, after.fingerprint);
     }
 }

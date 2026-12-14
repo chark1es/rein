@@ -2,8 +2,12 @@
 //!
 //! Listing, starting, watching and input all run a device tool that can
 //! take seconds, so the loop hands them to [`spawn_deferred`] and keeps
-//! serving frames; unwatching and the switches answer at once. The scope a
-//! request needs is checked centrally before it gets here.
+//! serving frames; unwatching answers at once. The scope a request needs is
+//! checked centrally before it gets here.
+//!
+//! An input joins its device's queue while the loop still holds it, so the
+//! inputs of one connection run in the order they arrived. A watch's reply
+//! is queued before any still on its stream.
 
 use std::sync::Arc;
 
@@ -14,7 +18,7 @@ use rein_protocol::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::devices::ConnectionDevices;
+use crate::devices::{ConnectionDevices, InputOrigin};
 use crate::remote::SessionOrigin;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
@@ -77,14 +81,49 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
     let ClientRequest::Devices { request } = request else {
         return;
     };
-    tokio::spawn(async move {
-        let result = answer(&deferred, request).await;
-        let frame = match result {
-            Ok(body) => response_frame(id, body, deferred.frame_limit),
-            Err(error) => error_frame(id, error),
-        };
-        let _ = deferred.tx.send(Outbound::Text(frame)).await;
-    });
+    match request {
+        // Queued now, before this task runs, so arrival order holds.
+        DevicesRequest::Input { device_id, input } => {
+            let done = deferred
+                .state
+                .device_hub
+                .input(&device_id, input, InputOrigin::Person);
+            tokio::spawn(async move {
+                let frame = match done.await {
+                    Ok(()) => response_frame(id, ResponseBody::Ack, deferred.frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+            });
+        }
+        DevicesRequest::Watch { device_id } => {
+            tokio::spawn(async move {
+                let limit = deferred.frame_limit;
+                let opened = deferred
+                    .watches
+                    .open(&deferred.state.device_hub, &device_id, |stream_id| {
+                        response_frame(id, ResponseBody::DeviceWatch { stream_id }, limit)
+                    })
+                    .await;
+                if let Err(error) = opened {
+                    let _ = deferred
+                        .tx
+                        .send(Outbound::Text(error_frame(id, error)))
+                        .await;
+                }
+            });
+        }
+        request => {
+            tokio::spawn(async move {
+                let result = answer(&deferred, request).await;
+                let frame = match result {
+                    Ok(body) => response_frame(id, body, deferred.frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+            });
+        }
+    }
 }
 
 async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<ResponseBody, ProtoError> {
@@ -113,15 +152,6 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
             audit("device.stop", Some(&device_id), serde_json::json!({}));
             Ok(ResponseBody::Ack)
         }
-        DevicesRequest::Watch { device_id } => {
-            let events = service.watch(&device_id).await?;
-            let stream_id = deferred.watches.start(events)?;
-            Ok(ResponseBody::DeviceWatch { stream_id })
-        }
-        DevicesRequest::Input { device_id, input } => {
-            service.input(&device_id, &input).await?;
-            Ok(ResponseBody::Ack)
-        }
         DevicesRequest::SetSettings {
             enabled,
             agent_tools,
@@ -144,7 +174,9 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
                 view: view(deferred).await,
             })
         }
-        DevicesRequest::Unwatch { .. } => {
+        DevicesRequest::Unwatch { .. }
+        | DevicesRequest::Watch { .. }
+        | DevicesRequest::Input { .. } => {
             Err(crate::server::not_implemented(&ClientRequest::Devices {
                 request,
             }))

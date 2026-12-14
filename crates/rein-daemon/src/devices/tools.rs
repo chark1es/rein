@@ -15,10 +15,10 @@ use base64::Engine;
 use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
-use rein_protocol::{DeviceInput, DeviceKey, DeviceState, HostId, ProtoError};
+use rein_protocol::{DeviceInput, DeviceKey, DeviceState, HostId, ProtoError, ThreadId};
 use serde_json::{Value, json};
 
-use super::DeviceService;
+use super::{DeviceService, InputOrigin};
 use crate::mcp_server::AgentToolSettingsStore;
 
 /// Every device tool.
@@ -119,9 +119,10 @@ pub struct DeviceToolsProvider {
     service: Arc<DeviceService>,
     settings: Arc<AgentToolSettingsStore>,
     host: HostId,
-    /// Each device's newest screenshot size an agent saw, which its taps
-    /// are measured against.
-    shots: Mutex<HashMap<String, (u32, u32)>>,
+    /// The size of each thread's newest screenshot of each device, which
+    /// that thread's taps are measured against: another agent's screenshot
+    /// says nothing about what this one saw.
+    shots: Mutex<HashMap<(ThreadId, String), (u32, u32)>>,
 }
 
 impl DeviceToolsProvider {
@@ -156,9 +157,16 @@ impl DeviceToolsProvider {
         }
     }
 
-    fn fraction(&self, device: &str, x: f64, y: f64) -> Result<(f64, f64), ToolError> {
+    fn fraction(
+        &self,
+        thread: &ThreadId,
+        device: &str,
+        x: f64,
+        y: f64,
+    ) -> Result<(f64, f64), ToolError> {
         let shots = self.shots.lock().unwrap_or_else(|p| p.into_inner());
-        let (width, height) = shots.get(device).copied().ok_or_else(|| {
+        let key = (thread.clone(), device.to_owned());
+        let (width, height) = shots.get(&key).copied().ok_or_else(|| {
             ToolError::tool("take a device_screenshot of this device first; positions are measured in its pixels")
         })?;
         let fx = x / f64::from(width.saturating_sub(1).max(1));
@@ -223,6 +231,11 @@ impl ToolProvider for DeviceToolsProvider {
         if let Some(reason) = self.refusal(&context.scope) {
             return Err(ToolError::tool(reason));
         }
+        let Some(thread) = context.scope.thread_id.as_ref() else {
+            return Err(ToolError::tool(
+                "device tools act for a thread, and this session has none",
+            ));
+        };
         match tool {
             "device_list" => {
                 let listing = self.service.list().await;
@@ -258,10 +271,10 @@ impl ToolProvider for DeviceToolsProvider {
             "device_screenshot" => {
                 let device = string(&arguments, "device_id")?;
                 let still = self.service.screenshot(device).await.map_err(proto_error)?;
-                self.shots
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(device.to_owned(), (still.width, still.height));
+                self.shots.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                    (thread.clone(), device.to_owned()),
+                    (still.width, still.height),
+                );
                 Ok(CallToolResult {
                     content: vec![
                         Content::Image {
@@ -279,10 +292,14 @@ impl ToolProvider for DeviceToolsProvider {
             }
             "device_tap" => {
                 let device = string(&arguments, "device_id")?;
-                let (x, y) =
-                    self.fraction(device, number(&arguments, "x")?, number(&arguments, "y")?)?;
+                let (x, y) = self.fraction(
+                    thread,
+                    device,
+                    number(&arguments, "x")?,
+                    number(&arguments, "y")?,
+                )?;
                 self.service
-                    .input(device, &DeviceInput::Tap { x, y })
+                    .input(device, DeviceInput::Tap { x, y }, InputOrigin::Agent)
                     .await
                     .map_err(proto_error)?;
                 Ok(CallToolResult::text("Tapped."))
@@ -290,11 +307,13 @@ impl ToolProvider for DeviceToolsProvider {
             "device_swipe" => {
                 let device = string(&arguments, "device_id")?;
                 let (from_x, from_y) = self.fraction(
+                    thread,
                     device,
                     number(&arguments, "from_x")?,
                     number(&arguments, "from_y")?,
                 )?;
                 let (to_x, to_y) = self.fraction(
+                    thread,
                     device,
                     number(&arguments, "to_x")?,
                     number(&arguments, "to_y")?,
@@ -307,13 +326,14 @@ impl ToolProvider for DeviceToolsProvider {
                 self.service
                     .input(
                         device,
-                        &DeviceInput::Swipe {
+                        DeviceInput::Swipe {
                             from_x,
                             from_y,
                             to_x,
                             to_y,
                             duration_ms,
                         },
+                        InputOrigin::Agent,
                     )
                     .await
                     .map_err(proto_error)?;
@@ -327,7 +347,11 @@ impl ToolProvider for DeviceToolsProvider {
                     .ok_or_else(|| ToolError::invalid("`text` is required"))?;
                 if !text.is_empty() {
                     self.service
-                        .input(device, &DeviceInput::Text { text: text.into() })
+                        .input(
+                            device,
+                            DeviceInput::Text { text: text.into() },
+                            InputOrigin::Agent,
+                        )
                         .await
                         .map_err(proto_error)?;
                 }
@@ -335,9 +359,10 @@ impl ToolProvider for DeviceToolsProvider {
                     self.service
                         .input(
                             device,
-                            &DeviceInput::Key {
+                            DeviceInput::Key {
                                 key: DeviceKey::Enter,
                             },
+                            InputOrigin::Agent,
                         )
                         .await
                         .map_err(proto_error)?;
