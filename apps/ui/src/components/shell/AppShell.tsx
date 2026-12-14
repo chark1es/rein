@@ -23,12 +23,15 @@ import {
   IssuesPage,
   LibraryPage,
   MemoryPage,
+  NewThreadView,
   PairingPage,
   PreviewPanel,
   PullRequestsPage,
+  preloadPanes,
   RightPanel,
   SettingsPage,
   ThreadExtrasDialogs,
+  ThreadPane,
   UsagePage,
   WelcomePage,
 } from "@/components/shell/lazyPanes";
@@ -38,13 +41,11 @@ import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
-import { ThreadPane } from "@/components/thread/ThreadPane";
 import { Toaster } from "@/components/ui/sonner";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
-import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
@@ -166,6 +167,22 @@ function ShellLayout() {
   useEffect(() => {
     ensureProjectSync();
   }, []);
+  // Warm the conversation and draft chunks once first paint is idle, so
+  // opening a thread or starting a draft feels instant without slowing boot.
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    const warm = () => {
+      preloadPanes.thread();
+      if (!isPhone) preloadPanes.newThread();
+    };
+    const idle = window.requestIdleCallback;
+    if (typeof idle === "function") {
+      const handle = idle(warm, { timeout: 2_000 });
+      return () => window.cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(warm, 800);
+    return () => window.clearTimeout(timer);
+  }, [isPhone]);
   const isThread = route.kind === "thread";
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =

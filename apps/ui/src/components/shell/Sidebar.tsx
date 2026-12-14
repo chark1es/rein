@@ -35,6 +35,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
+import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
 import { Button } from "@/components/ui/button";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
@@ -83,10 +84,7 @@ import {
   useFrontAsleep,
   useMachineStateSignature,
 } from "@/features/remote/machineStatus";
-import {
-  RenameComputerDialog,
-  type RenameComputerTarget,
-} from "@/features/remote/RenameComputerDialog";
+import type { RenameComputerTarget } from "@/features/remote/RenameComputerDialog";
 import {
   bringThisComputerToFront,
   forgetMachine,

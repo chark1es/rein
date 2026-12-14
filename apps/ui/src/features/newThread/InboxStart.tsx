@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
+import { preloadPanes } from "@/components/shell/lazyPanes";
 import { useProjects } from "@/features/projects/store";
 import type { HostId, Project } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
@@ -88,6 +89,13 @@ export function InboxStart() {
     ? homeDraftTarget(readHomeTarget(), startHost, projects, projectsStatus)
     : null;
   const targetKey = target ? JSON.stringify(target) : "";
+
+  // Start fetching the draft view while hosts/projects load so switching into
+  // the home draft is seamless.
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    if (isHome) preloadPanes.newThread();
+  }, [isHome]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `targetKey` is `target` by value.
   useEffect(() => {

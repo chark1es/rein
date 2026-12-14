@@ -79,6 +79,9 @@ const gitDefaultBranchConfirmDialog = lazyPane(() =>
     (module) => module?.GitDefaultBranchConfirmDialog,
   ),
 );
+const renameComputerDialog = lazyPane(() =>
+  import("@/features/remote/RenameComputerDialog").then((module) => module?.RenameComputerDialog),
+);
 
 export const preloadDialogs = {
   commandPalette: commandPalette.preload,
@@ -238,4 +241,9 @@ export function GitDefaultBranchConfirmDialog(
 ) {
   if (!props.open) return null;
   return <LazyOverlay pane={gitDefaultBranchConfirmDialog} props={props} />;
+}
+
+export function RenameComputerDialog(props: ComponentProps<typeof renameComputerDialog.current>) {
+  if (!props.target) return null;
+  return <LazyOverlay pane={renameComputerDialog} props={props} />;
 }

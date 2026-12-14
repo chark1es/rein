@@ -8,16 +8,11 @@ import {
   lazy,
   type ReactNode,
   Suspense,
+  useEffect,
+  useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -136,6 +131,12 @@ const rightPanel = lazyPane(() =>
 const previewPanel = lazyPane(() =>
   import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
 );
+const threadPane = lazyPane(() =>
+  import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
+);
+const newThreadView = lazyPane(() =>
+  import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
+);
 
 export const preloadPanes = {
   ide: ide.preload,
@@ -148,6 +149,8 @@ export const preloadPanes = {
   skills: skillsPage.preload,
   memory: memory.preload,
   rightPanel: rightPanel.preload,
+  thread: threadPane.preload,
+  newThread: newThreadView.preload,
 };
 
 /** Reloads the page; replaced in tests. */
@@ -437,25 +440,111 @@ export function ThreadExtrasDialogs() {
 }
 
 function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: ReactNode }) {
-  const { t } = useTranslation(["sidebar", "thread"]);
+  const { t } = useTranslation(["sidebar", "thread", "common"]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    dialogRef.current?.focus({ preventScroll: true });
+  }, []);
+  const close = () => {
+    closeMoveThread();
+    closeSideChatAsk();
+  };
   return (
-    <Dialog
-      open
-      onOpenChange={(next) => {
-        if (next) return;
-        closeMoveThread();
-        closeSideChatAsk();
-      }}
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button
+        type="button"
+        className="fixed inset-0 bg-scrim/60"
+        aria-label={t("common:close")}
+        onClick={close}
+      />
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        className="relative z-10 w-full max-w-sm rounded-xl border border-line bg-bg-raised p-5 shadow-dialog outline-none"
+        onKeyDown={(event) => {
+          if (event.key !== "Escape") return;
+          event.stopPropagation();
+          close();
+        }}
+      >
+        <h2 className="mb-3 text-title font-semibold text-fg">
+          {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
+        </h2>
+        <div className="flex flex-col gap-3">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/** Matches `ThreadPane`'s own loading skeleton so switching from chunk-load to data-load never flashes. */
+function ThreadArriving() {
+  const { t } = useTranslation("thread");
+  return (
+    <>
+      <header className="q-th-head">
+        <div className="q-th-titles q-skel-wait">
+          <Skeleton height={12} className="mb-2 w-60" />
+          <Skeleton height={10} className="w-90 max-w-full" />
+        </div>
+        <div className="q-th-state q-skel-wait">
+          <Skeleton width={72} height={10} />
+        </div>
+      </header>
+      <LoadingState label={t("pane.loading")} className="q-stream">
+        <div className="q-col">
+          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 32 }}>
+            <Skeleton shape="block" width="58%" height={62} style={{ borderRadius: 12 }} />
+          </div>
+          <Skeleton width={240} height={12} style={{ marginBottom: 10 }} />
+          <Skeleton width="92%" height={10} style={{ marginBottom: 10 }} />
+          <Skeleton width="84%" height={10} style={{ marginBottom: 10 }} />
+          <Skeleton width="66%" height={10} style={{ marginBottom: 14 }} />
+          <Skeleton shape="block" width="100%" height={76} style={{ marginBottom: 22 }} />
+          <Skeleton width="88%" height={10} style={{ marginBottom: 10 }} />
+          <Skeleton width="72%" height={10} />
+        </div>
+      </LoadingState>
+      <div className="q-dock">
+        <div className="q-col q-skel-wait" aria-hidden>
+          <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
+        </div>
+      </div>
+    </>
+  );
+}
+
+export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={t("pane.loading")}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={threadPane.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
-      <DialogContent size="sm">
-        <DialogHeader>
-          <DialogTitle>
-            {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
-          </DialogTitle>
-        </DialogHeader>
-        <DialogBody className="gap-3">{children}</DialogBody>
-      </DialogContent>
-    </Dialog>
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<ThreadArriving />)}>
+          <threadPane.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+export function NewThreadView() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={newThreadView}
+      props={{}}
+      label={t("newThread")}
+      skeleton={<div className="q-center-empty" />}
+    />
   );
 }
 
