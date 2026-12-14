@@ -87,7 +87,9 @@ function usePickedPlan(): { count: number; plan: BulkPlan } {
 function useCounted(count: number): (label: string, applies: number) => string {
   const { t } = useTranslation("sidebar");
   return (label, applies) =>
-    applies > 0 && applies < count ? t("select.withCount", { action: label, count: applies }) : label;
+    applies > 0 && applies < count
+      ? t("select.withCount", { action: label, count: applies })
+      : label;
 }
 
 /** The configured snooze choices as menu items, acting on the picked threads. */

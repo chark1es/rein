@@ -719,7 +719,9 @@ describe("range action", () => {
       true,
     ]);
     await act(async () => {
-      window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1, clientX: 190, clientY: 75 }));
+      window.dispatchEvent(
+        new PointerEvent("pointerup", { pointerId: 1, clientX: 190, clientY: 75 }),
+      );
     });
     await act(async () => undefined);
     expect(actions.settleThreads.mock.calls).toEqual([[["a1", laptopId, "a3"]]]);

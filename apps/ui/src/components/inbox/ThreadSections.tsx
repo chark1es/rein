@@ -6,7 +6,6 @@ import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
 import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
 import { settleManyAndAdvance } from "@/features/threads/flow";
-import { pruneThreadSelection } from "@/features/threads/selection";
 import {
   groupOfRow,
   groupsOnRow,
@@ -15,6 +14,7 @@ import {
   useClosedGroups,
   useInGroups,
 } from "@/features/threads/groups";
+import { pruneThreadSelection } from "@/features/threads/selection";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";

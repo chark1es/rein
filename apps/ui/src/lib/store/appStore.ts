@@ -68,8 +68,8 @@ import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
-import { type BulkThreadAction, failuresByComputer, runPerComputer } from "@/lib/threadBulk";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
+import { type BulkThreadAction, failuresByComputer, runPerComputer } from "@/lib/threadBulk";
 import {
   applyDrop,
   type DropPlan,
@@ -4656,7 +4656,8 @@ export async function runBulkThreadAction(
           if (!options.until) break;
           const claim = claimThreadUndo("snooze", id);
           ok = await sendSnooze(id, options.until, undefined, report);
-          if (ok) undos.push({ action: "snoozed", claim, undo: undoWith(id, planThreadUndo("snooze")) });
+          if (ok)
+            undos.push({ action: "snoozed", claim, undo: undoWith(id, planThreadUndo("snooze")) });
           else claim.finish();
           break;
         }

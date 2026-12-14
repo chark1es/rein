@@ -1094,7 +1094,11 @@ body {
   right: 6px;
 }
 .q-row.sel::before,
-.q-row.sel + .q-row::before {
+.q-row.sel + .q-row::before,
+.q-row.swept::before,
+.q-row.swept + .q-row::before,
+.q-row.picked::before,
+.q-row.picked + .q-row::before {
   opacity: 0;
 }
 @media (hover: hover) {
@@ -11193,12 +11197,6 @@ button.q-upd-notes {
   background: var(--accent-soft);
   box-shadow: inset 2px 0 0 var(--accent);
 }
-.q-row.swept::before,
-.q-row.swept + .q-row::before,
-.q-row.picked::before,
-.q-row.picked + .q-row::before {
-  opacity: 0;
-}
 /* Select mode's tick, in the state slot where the project's letters sit. */
 .q-row-pick {
   width: 16px;
@@ -11209,13 +11207,13 @@ button.q-upd-notes {
   box-shadow: inset 0 0 0 1.5px var(--line-strong);
   color: var(--accent-fg);
 }
-.q-row.picked .q-row-pick {
-  background: var(--accent);
-  box-shadow: none;
-}
 .q-ph-pg .q-row-pick {
   width: 20px;
   height: 20px;
+}
+.q-row.picked .q-row-pick {
+  background: var(--accent);
+  box-shadow: none;
 }
 /* The phone's Select bar, in the tab bar's place: Done and the count, then
    the tab-shaped actions. */

@@ -200,7 +200,9 @@ describe("picking threads in the sidebar (ADR-146)", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Snooze" }));
     });
-    const first = screen.getAllByRole("menuitem").find((item) => /In 1 hour/.test(item.textContent ?? ""));
+    const first = screen
+      .getAllByRole("menuitem")
+      .find((item) => /In 1 hour/.test(item.textContent ?? ""));
     await act(async () => {
       fireEvent.click(first as HTMLElement);
     });
