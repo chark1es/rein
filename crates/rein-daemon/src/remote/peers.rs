@@ -18,6 +18,7 @@ use rein_protocol::{ConnectDeviceKind, HostId, MachineSummary};
 use rein_transport::keys::KEY_LEN;
 
 use super::{ConnectClient, DeviceRegistry};
+use crate::computer_name::ComputerNames;
 use crate::hosts::{HostInventory, host_id_for};
 use crate::mcp_peers::{Peer, PeerDirectory};
 
@@ -30,28 +31,38 @@ pub async fn run_peer_sync(
     peers: Arc<PeerDirectory>,
     devices: Arc<DeviceRegistry>,
     hosts: Arc<HostInventory>,
+    names: Arc<ComputerNames>,
 ) {
     // `notify_one` stores a permit, so the first pass runs immediately.
     devices.topology().notify_one();
     loop {
         devices.topology().notified().await;
-        match refresh(&client, &hosts).await {
+        match refresh(&client, &hosts, &names).await {
             Ok(found) => peers.replace_source(SOURCE, found),
             Err(error) => tracing::debug!(%error, "could not refresh peer daemons from connect"),
         }
     }
 }
 
-async fn refresh(client: &ConnectClient, hosts: &HostInventory) -> anyhow::Result<Vec<Peer>> {
+async fn refresh(
+    client: &ConnectClient,
+    hosts: &HostInventory,
+    names: &ComputerNames,
+) -> anyhow::Result<Vec<Peer>> {
     let me = client.me().await?;
     let machines = client.machines().await?;
     let own = client.machine_id();
     if let Some(mine) = own
         .as_deref()
         .and_then(|own| machines.iter().find(|machine| machine.id == own))
-        && hosts.apply_switches(&mine.hosts)
     {
-        tracing::info!("host switches changed in connect");
+        if hosts.apply_switches(&mine.hosts) {
+            tracing::info!("host switches changed in connect");
+        }
+        // The relay connected or the account's machines changed: a rename
+        // made through rein-connect while this computer was away is taken
+        // now, and one made here is pushed (ADR-141).
+        names.relay_name(&mine.name);
     }
     Ok(peers_from(&me, &machines, own.as_deref()))
 }

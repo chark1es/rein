@@ -84,6 +84,8 @@ pub struct AppState {
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
+    /// The computer's name on disk and on rein-connect (ADR-141).
+    pub computer_names: Arc<crate::computer_name::ComputerNames>,
     /// Daemon-owned PTY terminals.
     pub terminals: Arc<TerminalManager>,
     /// Content-addressed attachment blobs (ADR-008).
@@ -1992,6 +1994,7 @@ impl Connection {
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
+                            computer_name: Some(self.state.hosts.computer_name()),
                         })
                     }
                 }

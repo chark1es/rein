@@ -724,9 +724,13 @@ impl ConnectClient {
         } else {
             std::env::consts::OS.to_owned()
         };
-        let name = machine_name
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(hosts::hostname);
+        // A computer someone named signs in under that name (ADR-141).
+        let name = machine_name.map(ToOwned::to_owned).unwrap_or_else(|| {
+            crate::computer_name::read(&self.data_dir)
+                .ok()
+                .and_then(|stored| stored.name)
+                .unwrap_or_else(hosts::hostname)
+        });
         let request = DeviceGrantStartRequest {
             provider: provider.to_owned(),
             device: DeviceRegistration {
@@ -1185,6 +1189,20 @@ impl ConnectClient {
             .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
         let path = format!("/v1/machines/{machine_id}/hosts");
         self.authorized_empty(Method::PUT, &path, Some(&MachineHostsUpdate { hosts }))
+            .await
+    }
+
+    /// Gives this daemon's machine its name on rein-connect (ADR-141).
+    /// Answers with the name rein-connect recorded.
+    pub async fn rename_machine(&self, name: &str) -> Result<rein_protocol::MachineRenamed> {
+        let machine_id = self
+            .machine_id()
+            .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+        let path = format!("/v1/machines/{machine_id}/name");
+        let request = rein_protocol::MachineRenameRequest {
+            name: Some(name.to_owned()),
+        };
+        self.authorized_json(Method::PUT, &path, Some(&request))
             .await
     }
 
