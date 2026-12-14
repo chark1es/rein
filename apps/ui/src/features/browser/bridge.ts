@@ -1,0 +1,128 @@
+/**
+ * The desktop shell's browser tabs (ADR-148): child webviews of the main
+ * window that the view places over the Browser tab. The phone, the hosted web
+ * app and the plain browser build have no such shell; demo mode draws its
+ * pages itself (`features/browser/demoBridge.ts`).
+ */
+
+import { type PageMethod, pageCall } from "./pageRuntime";
+import { secretShell } from "@/lib/platform/secrets";
+import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
+
+/** Where a tab's page sits, in the view's CSS pixels. */
+export type TabLayout = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zoom: number;
+  visible: boolean;
+};
+
+/** News about a tab from the shell. */
+export type TabEvent =
+  | { kind: "loading"; tab: string; url: string }
+  | { kind: "loaded"; tab: string; url: string }
+  | { kind: "title"; tab: string; title: string }
+  | { kind: "new_window"; tab: string; url: string }
+  | { kind: "blocked"; tab: string; url: string; reason: string };
+
+export type BrowserCapabilities = { supported: boolean; screenshots: boolean };
+
+export interface BrowserBridge {
+  readonly kind: "native" | "demo";
+  capabilities(): Promise<BrowserCapabilities>;
+  /** `ephemeral` keeps nothing between pages' visits (an agent's tab). */
+  open(tab: string, url: string, ephemeral: boolean, layout: TabLayout): Promise<void>;
+  layout(tab: string, layout: TabLayout): Promise<void>;
+  navigate(tab: string, url: string): Promise<void>;
+  go(tab: string, step: -1 | 1): Promise<void>;
+  reload(tab: string): Promise<void>;
+  focus(tab: string): Promise<void>;
+  /** Calls the page runtime (`pageRuntime.ts`) in the tab; resolves to its answer. */
+  call(tab: string, method: PageMethod, args?: unknown): Promise<unknown>;
+  screenshot(tab: string): Promise<Blob>;
+  close(tab: string): Promise<void>;
+  closeAll(): Promise<void>;
+  listen(listener: (event: TabEvent) => void): () => void;
+}
+
+/** The shell's refusal for a URL it never loads (`refused:<code>`). */
+export function refusalCode(error: unknown): string | null {
+  const text = error instanceof Error ? error.message : String(error);
+  const match = /^refused:([a-z_]+)$/.exec(text.trim());
+  return match?.[1] ?? null;
+}
+
+/** The answer `browser_eval` gives: JSON text, or `null`/empty for nothing. */
+export function parseEvalResult(text: string): unknown {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** The desktop's bridge, or null off the desktop shell. */
+export function nativeBrowserBridge(): BrowserBridge | null {
+  if (typeof window === "undefined" || secretShell() !== "desktop") return null;
+  const shell = tauriInternals();
+  if (!shell) return null;
+  return {
+    kind: "native",
+    capabilities: async () => {
+      try {
+        return await shell.invoke<BrowserCapabilities>("browser_capabilities");
+      } catch {
+        // An older shell has no browser.
+        return { supported: false, screenshots: false };
+      }
+    },
+    open: async (tab, url, ephemeral, layout) => {
+      await shell.invoke("browser_open", { tab, url, ephemeral, layout });
+    },
+    layout: async (tab, layout) => {
+      await shell.invoke("browser_layout", { tab, layout });
+    },
+    navigate: async (tab, url) => {
+      await shell.invoke("browser_navigate", { tab, url });
+    },
+    go: async (tab, step) => {
+      await shell.invoke("browser_go", { tab, step });
+    },
+    reload: async (tab) => {
+      await shell.invoke("browser_reload", { tab });
+    },
+    focus: async (tab) => {
+      await shell.invoke("browser_focus", { tab });
+    },
+    call: async (tab, method, args) =>
+      parseEvalResult(
+        await shell.invoke<string>("browser_eval", { tab, script: pageCall(method, args) }),
+      ),
+    screenshot: async (tab) => {
+      const bytes = await shell.invoke<ArrayBuffer | number[]>("browser_screenshot", { tab });
+      const data = Array.isArray(bytes) ? Uint8Array.from(bytes) : new Uint8Array(bytes);
+      return new Blob([data], { type: "image/png" });
+    },
+    close: async (tab) => {
+      await shell.invoke("browser_close", { tab });
+    },
+    closeAll: async () => {
+      await shell.invoke("browser_close_all");
+    },
+    listen: (listener) => {
+      let off: (() => void) | null = null;
+      let stopped = false;
+      void listenOnShell<TabEvent>("rein://browser", listener).then((unlisten) => {
+        if (stopped) unlisten();
+        else off = unlisten;
+      });
+      return () => {
+        stopped = true;
+        off?.();
+      };
+    },
+  };
+}

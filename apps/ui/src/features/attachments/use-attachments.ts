@@ -452,6 +452,44 @@ export function replaceAttachmentFile(
 }
 
 /**
+ * Adds files to a tray from outside its composer (the browser's picked
+ * element or screenshot, ADR-148), mounted or not, as a pick or a paste
+ * would. Returns the new chips' item keys; files past the tray's limit are
+ * left out.
+ */
+export function addAttachmentFiles(trayKey: string, files: readonly File[]): string[] {
+  if (files.length === 0) return [];
+  hydrate(trayKey);
+  const current = draftsByThread.get(trayKey) ?? NO_TASKS;
+  const room = Math.max(0, MAX_ATTACHMENTS - current.length);
+  const accepted = files.slice(0, room).map((file) => uploadTask(file));
+  if (accepted.length === 0) return [];
+  for (const task of accepted) {
+    if (task.invalid) continue;
+    void task.uploader.start();
+    keepBytes(task);
+  }
+  putTray(trayKey, [...current, ...accepted]);
+  schedulePersist(trayKey);
+  notifyTrays();
+  return accepted.map((task) => task.key);
+}
+
+/** Chips asked to open the drawing editor when they next mount or render. */
+const annotateAsked = new Set<string>();
+
+/** Asks the chip `itemKey` to open its drawing editor (a screenshot to draw on). */
+export function requestAnnotate(itemKey: string): void {
+  annotateAsked.add(itemKey);
+  notifyTrays();
+}
+
+/** Whether `itemKey` was asked to open its editor; the ask is used up. */
+export function takeAnnotateRequest(itemKey: string): boolean {
+  return annotateAsked.delete(itemKey);
+}
+
+/**
  * Removes submitted items from one tray by their item ids, mounted or not and
  * in memory or only in storage (a saved start sent again after a reload).
  * Every other chip stays, including one holding the same file.

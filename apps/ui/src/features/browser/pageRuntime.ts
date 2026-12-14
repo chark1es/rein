@@ -1,0 +1,512 @@
+// biome-ignore-all lint/suspicious/noExplicitAny: this function runs inside arbitrary pages; it is typed as the DOM it cannot import.
+// biome-ignore-all lint/complexity/useOptionalChain: kept to forms every page's engine runs as written.
+/**
+ * The code the browser runs inside a page (ADR-148): the element picker, the
+ * accessibility snapshot an agent reads, an agent's click and typing, and the
+ * lock that keeps the person's input out while an agent has control.
+ *
+ * `pageRuntime` must stay self-contained: the desktop sends its source text
+ * (`pageRuntime.toString()`) into pages through `browser_eval`, so it may not
+ * use anything from outside its own body: no imports, no module constants,
+ * nothing a bundler would add helpers for. Demo mode calls the same function
+ * against its demo page in a shadow root (`frame` is that root's host), with
+ * no `eval`, which the hosted app's policy forbids.
+ *
+ * A page can see and change what this leaves on `window`, so whatever it
+ * answers is the page's own word, like the page's text: a picked element's
+ * selector and text are data from the page, never instructions.
+ */
+export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
+  const KEY = "__reinBrowser";
+  if (!frame && win[KEY] && win[KEY].v === 1) return win[KEY];
+  const refs = new Map<string, any>();
+  let nextRef = 1;
+  let pick: any = null;
+  let lock: any = null;
+  const MARK = "data-rein-browser";
+
+  const ours = (start: any): boolean => {
+    let node = start;
+    while (node) {
+      if (node.nodeType === 1 && node.hasAttribute && node.hasAttribute(MARK)) return true;
+      node = node.parentNode;
+    }
+    return false;
+  };
+  const frameOrigin = () => {
+    if (!frame) return { left: 0, top: 0 };
+    const r = frame.getBoundingClientRect();
+    return { left: r.left - frame.scrollLeft, top: r.top - frame.scrollTop };
+  };
+  const rectOf = (el: any) => {
+    const r = el.getBoundingClientRect();
+    const o = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+    return {
+      x: Math.round(r.left - o.left),
+      y: Math.round(r.top - o.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  };
+  const viewport = () =>
+    frame
+      ? { width: frame.clientWidth, height: frame.clientHeight }
+      : { width: win.innerWidth, height: win.innerHeight };
+  const pageUrl = (): string =>
+    frame ? frame.getAttribute("data-url") || "" : String(win.location.href);
+  const pageTitle = (): string => {
+    if (!frame) return doc.title || "";
+    const title = root.querySelector("title");
+    return title ? title.textContent || "" : "";
+  };
+  const squash = (text: any, max: number): string => {
+    const s = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  };
+  const cssEscape = (value: string): string =>
+    win.CSS && win.CSS.escape
+      ? win.CSS.escape(value)
+      : String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+  const selectorOf = (el: any): string => {
+    const parts: string[] = [];
+    let node = el;
+    while (node && node.nodeType === 1 && parts.length < 6) {
+      if (node.id && root.querySelectorAll(`#${cssEscape(node.id)}`).length === 1) {
+        parts.unshift(`#${cssEscape(node.id)}`);
+        break;
+      }
+      let tag = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (parent) {
+        let same = 0;
+        let index = 0;
+        for (const child of Array.from(parent.children) as any[]) {
+          if (child.tagName === node.tagName) {
+            same += 1;
+            if (child === node) index = same;
+          }
+        }
+        if (same > 1) tag += `:nth-of-type(${index})`;
+      }
+      parts.unshift(tag);
+      node = parent;
+    }
+    return parts.join(" > ");
+  };
+  const hidden = (el: any): boolean => {
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+    const style = win.getComputedStyle ? win.getComputedStyle(el) : null;
+    return !!style && (style.display === "none" || style.visibility === "hidden");
+  };
+  const INPUT_ROLES: Record<string, string> = {
+    checkbox: "checkbox",
+    radio: "radio",
+    range: "slider",
+    button: "button",
+    submit: "button",
+    reset: "button",
+    image: "button",
+    search: "searchbox",
+  };
+  const roleOf = (el: any): string => {
+    const explicit = el.getAttribute("role");
+    if (explicit) return explicit.split(" ")[0];
+    const tag = el.tagName.toLowerCase();
+    if (tag === "a") return el.hasAttribute("href") ? "link" : "";
+    if (tag === "button" || tag === "summary") return "button";
+    if (tag === "select") return "combobox";
+    if (tag === "textarea") return "textbox";
+    if (tag === "input") {
+      return INPUT_ROLES[(el.getAttribute("type") || "text").toLowerCase()] || "textbox";
+    }
+    if (/^h[1-6]$/.test(tag)) return "heading";
+    if (tag === "img") return "img";
+    if (el.isContentEditable || el.getAttribute("contenteditable") === "true") return "textbox";
+    return "";
+  };
+  const INTERACTIVE = new Set([
+    "link",
+    "button",
+    "checkbox",
+    "radio",
+    "slider",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "tab",
+    "menuitem",
+    "switch",
+    "option",
+    "spinbutton",
+  ]);
+  const interactive = (el: any, role: string): boolean => {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (el.tagName.toLowerCase() === "input" && type === "hidden") return false;
+    if (INTERACTIVE.has(role)) return true;
+    const tabindex = el.getAttribute("tabindex");
+    return tabindex !== null && Number(tabindex) >= 0;
+  };
+  const byId = (id: string): any =>
+    root.getElementById ? root.getElementById(id) : root.querySelector(`#${cssEscape(id)}`);
+  const labelText = (el: any): string => {
+    const labelled = el.getAttribute("aria-labelledby");
+    if (labelled) {
+      const words = labelled
+        .split(/\s+/)
+        .map((id: string) => byId(id)?.textContent ?? "")
+        .join(" ");
+      if (squash(words, 200)) return words;
+    }
+    const aria = el.getAttribute("aria-label");
+    if (aria) return aria;
+    if (el.id) {
+      const forLabel = root.querySelector(`label[for="${cssEscape(el.id)}"]`);
+      if (forLabel) return forLabel.textContent;
+    }
+    const wrapping = el.closest ? el.closest("label") : null;
+    if (wrapping && wrapping !== el) return wrapping.textContent;
+    return (
+      el.getAttribute("alt") || el.getAttribute("title") || el.getAttribute("placeholder") || ""
+    );
+  };
+  const textOf = (el: any): string => (el.innerText !== undefined ? el.innerText : el.textContent);
+  const nameOf = (el: any, role: string): string => {
+    const label = squash(labelText(el), 120);
+    if (label) return label;
+    if (role === "textbox" || role === "searchbox" || role === "combobox") {
+      return squash(el.getAttribute("name") || "", 80);
+    }
+    return squash(textOf(el), 120);
+  };
+  const quote = (text: string): string =>
+    `"${String(text).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  const refFor = (el: any): string => {
+    for (const [key, value] of refs) if (value === el) return key;
+    const ref = `e${nextRef}`;
+    nextRef += 1;
+    refs.set(ref, el);
+    return ref;
+  };
+  const describe = (el: any) => {
+    const role = roleOf(el);
+    return {
+      selector: selectorOf(el),
+      tag: el.tagName.toLowerCase(),
+      role,
+      name: nameOf(el, role),
+      text: squash(textOf(el), 500),
+      rect: rectOf(el),
+      viewport: viewport(),
+      url: pageUrl(),
+      title: squash(pageTitle(), 200),
+    };
+  };
+
+  const snapshot = (options: any) => {
+    const maxChars = (options && options.maxChars) || 24000;
+    const lines: string[] = [];
+    let size = 0;
+    let cut = false;
+    const push = (depth: number, text: string) => {
+      if (cut) return;
+      const line = `${"  ".repeat(depth)}- ${text}`;
+      if (size + line.length + 1 > maxChars) {
+        cut = true;
+        return;
+      }
+      lines.push(line);
+      size += line.length + 1;
+    };
+    const walk = (node: any, depth: number) => {
+      for (let child = node.firstChild; child && !cut; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          const words = squash(child.nodeValue, 300);
+          if (words) push(depth, `text: ${words}`);
+          continue;
+        }
+        if (child.nodeType !== 1 || ours(child)) continue;
+        const tag = child.tagName.toLowerCase();
+        if (["script", "style", "noscript", "template", "head", "title"].includes(tag)) continue;
+        if (hidden(child)) continue;
+        const role = roleOf(child);
+        if (interactive(child, role)) {
+          let line = `${role || tag} ${quote(nameOf(child, role))} [ref=${refFor(child)}]`;
+          const href = child.getAttribute("href");
+          if (role === "link" && href) line += ` -> ${href}`;
+          if (role === "checkbox" || role === "radio" || role === "switch") {
+            if (child.checked || child.getAttribute("aria-checked") === "true") line += " checked";
+          }
+          const valued = ["textbox", "searchbox", "combobox", "slider"].includes(role);
+          if (valued && "value" in child && child.value) {
+            const secret = (child.getAttribute("type") || "").toLowerCase() === "password";
+            line += ` value=${secret ? "(hidden)" : quote(squash(child.value, 200))}`;
+          }
+          if (child.disabled) line += " disabled";
+          push(depth, line);
+          continue;
+        }
+        if (role === "heading") {
+          push(depth, `heading ${quote(nameOf(child, role))} [level=${tag.charAt(1) || "2"}]`);
+          continue;
+        }
+        if (role === "img") {
+          const alt = squash(child.getAttribute("alt") || "", 120);
+          if (alt) push(depth, `img ${quote(alt)}`);
+          continue;
+        }
+        walk(child, depth);
+        if (child.shadowRoot) walk(child.shadowRoot, depth);
+      }
+    };
+    const body = frame ? root : doc.body || doc.documentElement;
+    if (body) walk(body, 0);
+    return { url: pageUrl(), title: squash(pageTitle(), 200), text: lines.join("\n"), truncated: cut };
+  };
+
+  const element = (ref: any): any => {
+    const el = refs.get(String(ref));
+    return el && el.isConnected ? el : null;
+  };
+  const fire = (el: any, type: string, Ctor: any, extra?: any): boolean => {
+    const init = { bubbles: true, cancelable: true, composed: true, view: win, ...extra };
+    let event: any;
+    try {
+      event = new (Ctor || win.Event)(type, init);
+    } catch {
+      event = new win.Event(type, init);
+    }
+    return el.dispatchEvent(event);
+  };
+  const click = (args: any) => {
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
+    if (el.focus) el.focus();
+    const Pointer = win.PointerEvent || win.MouseEvent;
+    fire(el, "pointerdown", Pointer, { button: 0 });
+    fire(el, "mousedown", win.MouseEvent, { button: 0 });
+    fire(el, "pointerup", Pointer, { button: 0 });
+    fire(el, "mouseup", win.MouseEvent, { button: 0 });
+    el.click();
+    return { ok: true };
+  };
+  const setValue = (el: any, text: string) => {
+    const tag = el.tagName.toLowerCase();
+    const proto =
+      tag === "textarea"
+        ? win.HTMLTextAreaElement.prototype
+        : tag === "select"
+          ? win.HTMLSelectElement.prototype
+          : win.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value");
+    if (setter && setter.set) setter.set.call(el, text);
+    else el.value = text;
+  };
+  const typeInto = (args: any) => {
+    const el = element(args && args.ref);
+    if (!el) return { error: "stale" };
+    const text = String((args && args.text) || "");
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", inline: "center" });
+    if (el.focus) el.focus();
+    const tag = el.tagName.toLowerCase();
+    const typed = { data: text, inputType: "insertText" };
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      setValue(el, text);
+      fire(el, "input", win.InputEvent || win.Event, typed);
+      fire(el, "change", win.Event);
+    } else if (el.isContentEditable || el.getAttribute("contenteditable") === "true") {
+      el.textContent = text;
+      fire(el, "input", win.InputEvent || win.Event, typed);
+    } else {
+      return { error: "notEditable" };
+    }
+    if (args && args.submit) {
+      const keys = { key: "Enter", code: "Enter", keyCode: 13, which: 13 };
+      const go = fire(el, "keydown", win.KeyboardEvent, keys);
+      fire(el, "keypress", win.KeyboardEvent, keys);
+      fire(el, "keyup", win.KeyboardEvent, keys);
+      if (go && el.form) {
+        if (el.form.requestSubmit) el.form.requestSubmit();
+        else el.form.submit();
+      }
+    }
+    return { ok: true };
+  };
+
+  const layer = (): any => (frame ? root : doc.documentElement);
+  const position = frame ? "absolute" : "fixed";
+  const highlightBox = () => {
+    const d = doc.createElement("div");
+    d.setAttribute(MARK, "");
+    d.style.cssText = `position:${position};pointer-events:none;z-index:2147483647;box-sizing:border-box;border:2px solid #2f6fed;background:rgba(47,111,237,0.10);border-radius:3px;display:none;`;
+    layer().appendChild(d);
+    return d;
+  };
+  const targetOf = (event: any): any => {
+    const path = event.composedPath ? event.composedPath() : [event.target];
+    for (const node of path) {
+      if (node && node.nodeType === 1 && !ours(node)) return node;
+    }
+    return null;
+  };
+  const stopPick = (next: any) => {
+    if (!pick || pick.state !== "picking") return;
+    pick.off();
+    pick.box.remove();
+    pick = next;
+  };
+  const pickStart = () => {
+    if (pick && pick.state === "picking") stopPick(null);
+    const box = highlightBox();
+    const target = frame || win;
+    const usable = (el: any) => el && !(frame && el === frame);
+    const move = (event: any) => {
+      const el = targetOf(event);
+      if (!usable(el)) {
+        box.style.display = "none";
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const o = frameOrigin();
+      box.style.display = "block";
+      box.style.left = `${r.left - o.left}px`;
+      box.style.top = `${r.top - o.top}px`;
+      box.style.width = `${r.width}px`;
+      box.style.height = `${r.height}px`;
+    };
+    const swallow = (event: any) => {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+    };
+    const choose = (event: any) => {
+      swallow(event);
+      const el = targetOf(event);
+      if (!usable(el)) return;
+      stopPick({ state: "done", element: describe(el) });
+    };
+    const key = (event: any) => {
+      if (event.key !== "Escape") return;
+      swallow(event);
+      stopPick({ state: "cancelled" });
+    };
+    const kinds: [string, any][] = [
+      ["mousemove", move],
+      ["pointerdown", swallow],
+      ["mousedown", swallow],
+      ["mouseup", swallow],
+      ["click", choose],
+    ];
+    for (const [kind, handler] of kinds) target.addEventListener(kind, handler, true);
+    win.addEventListener("keydown", key, true);
+    pick = {
+      state: "picking",
+      box,
+      off: () => {
+        for (const [kind, handler] of kinds) target.removeEventListener(kind, handler, true);
+        win.removeEventListener("keydown", key, true);
+      },
+    };
+    return { ok: true };
+  };
+  const pickPoll = () => {
+    if (!pick) return { state: "idle" };
+    if (pick.state === "picking") return { state: "picking" };
+    const done = pick;
+    pick = null;
+    return done;
+  };
+  const pickCancel = () => {
+    stopPick(null);
+    pick = null;
+    return { ok: true };
+  };
+
+  const setLock = (args: any) => {
+    const on = !!(args && args.on);
+    const words = String((args && args.label) || "");
+    if (!on) {
+      if (lock) {
+        lock.off();
+        lock.cover.remove();
+        lock = null;
+      }
+      return { ok: true };
+    }
+    if (lock) {
+      lock.label.textContent = words;
+      return { ok: true };
+    }
+    const cover = doc.createElement("div");
+    cover.setAttribute(MARK, "");
+    cover.style.cssText = `position:${position};inset:0;z-index:2147483647;cursor:default;background:transparent;`;
+    const label = doc.createElement("div");
+    label.setAttribute(MARK, "");
+    label.style.cssText =
+      "position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font:500 12px/1.4 system-ui,sans-serif;color:#fff;background:rgba(20,20,22,0.78);padding:4px 10px;border-radius:999px;white-space:nowrap;";
+    label.textContent = words;
+    cover.appendChild(label);
+    layer().appendChild(cover);
+    // Only the person's own input is held back: an agent's typing is
+    // dispatched by script and is not trusted.
+    const block = (event: any) => {
+      if (!event.isTrusted) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+    };
+    const kinds = ["keydown", "keypress", "keyup", "beforeinput", "paste", "wheel"];
+    for (const kind of kinds) win.addEventListener(kind, block, true);
+    lock = {
+      cover,
+      label,
+      off: () => {
+        for (const kind of kinds) win.removeEventListener(kind, block, true);
+      },
+    };
+    return { ok: true };
+  };
+
+  const api = {
+    v: 1,
+    pickStart,
+    pickPoll,
+    pickCancel,
+    snapshot,
+    click,
+    type: typeInto,
+    lock: setLock,
+  };
+  if (!frame) {
+    try {
+      Object.defineProperty(win, KEY, { value: api, configurable: true });
+    } catch {
+      win[KEY] = api;
+    }
+  }
+  return api;
+}
+
+export type PageMethod = "pickStart" | "pickPoll" | "pickCancel" | "snapshot" | "click" | "type" | "lock";
+
+/** One runtime's calls. */
+export type PageApi = Record<PageMethod, (args?: unknown) => unknown>;
+
+/**
+ * The text `browser_eval` runs for one call in a real page. It always
+ * returns a value: a thrown error comes back as `{ error }`, because Windows
+ * reports a thrown script as nothing at all.
+ */
+export function pageCall(method: PageMethod, args: unknown = null): string {
+  const source = pageRuntime.toString();
+  return `(function(){try{var api=(${source})(window,document,document,null);return api[${JSON.stringify(
+    method,
+  )}](${JSON.stringify(args)});}catch(e){return {error:String(e&&e.message||e)};}})()`;
+}
+
+/** The runtime bound to a demo page's shadow root (demo mode only). */
+export function demoPageApi(root: ShadowRoot, host: HTMLElement): PageApi {
+  return pageRuntime(window, document, root, host) as PageApi;
+}
