@@ -26,7 +26,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   hasPreviewOrigin,
-  PREVIEW_LOADER_PATH,
+  MCP_APP_LOADER_PATH,
   preparePreviewFrame,
   previewCapabilities,
   releasePreviewFrame,
@@ -339,7 +339,7 @@ export default function McpAppFrame({
   const server = app.server;
   const loader = useMemo(
     () =>
-      state.kind === "ready" && !state.url && isHostedWeb() ? withBase(PREVIEW_LOADER_PATH) : null,
+      state.kind === "ready" && !state.url && isHostedWeb() ? withBase(MCP_APP_LOADER_PATH) : null,
     [state],
   );
 

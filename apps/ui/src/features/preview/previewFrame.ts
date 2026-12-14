@@ -86,6 +86,14 @@ function shellInternals(): TauriInternals | null {
  */
 export const PREVIEW_LOADER_PATH = "/preview-frame.html";
 
+/**
+ * The same loader for MCP Apps (ADR-149). The relay serves it with the same
+ * sandbox but a header policy wide enough that the app's own declared policy,
+ * written into its document, decides (a declared WebSocket feed, frame or
+ * blob image works as it does in the shells). HTML previews never use it.
+ */
+export const MCP_APP_LOADER_PATH = "/mcp-app-frame.html";
+
 /** True when the app runs inside a Tauri shell. */
 export function hasPreviewOrigin(): boolean {
   return shellInternals() !== null;

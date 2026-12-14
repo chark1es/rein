@@ -19,7 +19,11 @@
 //! `Referrer-Policy: no-referrer`. The preview loader beside it
 //! ([`APP_PREVIEW_LOADER`]) renders workspace HTML instead, so it gets the
 //! preview's own policy and a CSP sandbox: an opaque origin with no access to
-//! the app's storage, even when it is opened on its own. The live demo
+//! the app's storage, even when it is opened on its own. MCP Apps get a
+//! loader of their own ([`APP_MCP_APP_LOADER`]): the same sandbox, under a
+//! header policy wide enough that the app's own declared policy (a meta tag
+//! the app writes into its document) decides, as in the desktop and phone
+//! shells (ADR-149). The live demo
 //! ([`DEMO_PATH`]) shares this origin, so it runs in a CSP sandbox too, and
 //! the website gets a policy that only runs its own scripts.
 //!
@@ -56,6 +60,23 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' d
 font-src 'self' data:; connect-src 'self' wss:; frame-src 'self'; worker-src 'self'; \
 manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
 frame-ancestors 'none'";
+
+/// The page the hosted app frames MCP Apps in (`apps/web` writes it).
+pub const APP_MCP_APP_LOADER: &str = "/app/mcp-app-frame.html";
+
+/// The MCP App loader's policy (ADR-149): a CSP sandbox matching the app
+/// frame's own (`APP_SANDBOX` in apps/ui/src/features/mcpApps/document.ts,
+/// without `allow-same-origin`), so the page stays on an opaque origin even
+/// when opened on its own, framed only by the app. The rest matches the
+/// shells' `MCP_APP_CSP` (apps/desktop and apps/mobile `preview.rs`): wide
+/// enough that the policy the app declared, which rein writes into its
+/// document as a meta tag, decides what it reaches. It is never `'self'`,
+/// so an app cannot load the hosted app's files.
+pub const APP_MCP_APP_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; \
+script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; \
+img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; \
+connect-src https: wss:; frame-src blob: https:; object-src 'none'; base-uri https:; \
+form-action 'none'; frame-ancestors 'self'";
 
 /// The preview loader's policy: the preview's own (`PREVIEW_CSP` in
 /// apps/ui/src/features/preview/htmlPreview.ts) plus a sandbox that keeps the
@@ -99,6 +120,8 @@ pub enum Area {
     App,
     /// The hosted app's preview loader, [`APP_PREVIEW_LOADER`].
     AppPreview,
+    /// The hosted app's MCP App loader, [`APP_MCP_APP_LOADER`].
+    AppMcpApp,
     /// The website's live demo, under [`DEMO_PATH`].
     Demo,
     /// Everything else: the website.
@@ -123,11 +146,15 @@ pub fn area(path: &str) -> Area {
     let rest: Vec<&str> = segments.collect();
     match first {
         Some(app) if Some(app) == APP_PATH.strip_prefix('/') => {
-            let loader = APP_PREVIEW_LOADER
-                .strip_prefix(APP_PATH)
-                .and_then(|rest| rest.strip_prefix('/'));
-            if rest.len() == 1 && Some(rest[0]) == loader {
+            let file = |loader: &'static str| {
+                loader
+                    .strip_prefix(APP_PATH)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            if rest.len() == 1 && Some(rest[0]) == file(APP_PREVIEW_LOADER) {
                 Area::AppPreview
+            } else if rest.len() == 1 && Some(rest[0]) == file(APP_MCP_APP_LOADER) {
+                Area::AppMcpApp
             } else {
                 Area::App
             }
@@ -170,7 +197,7 @@ fn percent_decode(path: &str) -> String {
 
 /// Whether `path` is the hosted app or something under it.
 pub fn is_app_path(path: &str) -> bool {
-    matches!(area(path), Area::App | Area::AppPreview)
+    matches!(area(path), Area::App | Area::AppPreview | Area::AppMcpApp)
 }
 
 /// Adds the security headers for `path`'s area to its response.
@@ -179,6 +206,7 @@ fn area_headers(path: &str, headers: &mut HeaderMap) {
     let csp = match area {
         Area::App => APP_CSP,
         Area::AppPreview => APP_PREVIEW_CSP,
+        Area::AppMcpApp => APP_MCP_APP_CSP,
         Area::Demo => DEMO_CSP,
         Area::Site => SITE_CSP,
     };
@@ -398,6 +426,7 @@ mod tests {
         write("app/assets/index-abc.js", b"js");
         write("app/assets/transport-abc.wasm", b"\0asm");
         write("app/preview-frame.html", b"loader");
+        write("app/mcp-app-frame.html", b"app loader");
         dir
     }
 
@@ -470,6 +499,53 @@ mod tests {
         assert!(csp.starts_with("sandbox allow-scripts;"));
         assert!(!csp.contains("allow-same-origin"));
         assert!(csp.contains("frame-ancestors 'self'"));
+    }
+
+    #[tokio::test]
+    async fn mcp_apps_get_their_own_loader_whose_header_lets_the_app_decide() {
+        // ADR-149: an app's declared feed (a WebSocket, a frame, a blob
+        // image) works on the hosted web app as in the shells, while an
+        // ordinary HTML preview keeps the narrow policy.
+        let dir = app_site();
+        for path in [
+            APP_MCP_APP_LOADER,
+            "/%61pp/mcp-app-frame.html",
+            "//app//mcp-app-frame%2Ehtml",
+        ] {
+            let (status, headers, body) = response(dir.path(), path).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "app loader"),
+                "{path}"
+            );
+            let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+            assert_eq!(csp, APP_MCP_APP_CSP, "{path}");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        }
+        let csp = APP_MCP_APP_CSP;
+        assert!(csp.starts_with("sandbox allow-scripts allow-forms;"));
+        assert!(!csp.contains("allow-same-origin"));
+        assert_eq!(csp.matches("'self'").count(), 1, "only framing by the app");
+        for directive in [
+            "connect-src https: wss:;",
+            "frame-src blob: https:;",
+            "img-src data: blob: https:;",
+            "object-src 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'self'",
+        ] {
+            assert!(csp.contains(directive), "{directive}");
+        }
+        // The HTML preview loader stays as it was: no sockets, no frames.
+        let (_, headers) = headers(dir.path(), APP_PREVIEW_LOADER).await;
+        let preview = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert_eq!(preview, APP_PREVIEW_CSP);
+        assert!(preview.contains("connect-src https:;"));
+        assert!(!preview.contains("wss:") && !preview.contains("frame-src"));
+        assert!(!preview.contains("blob:"));
+        assert_eq!(area("/App/MCP-App-Frame.HTML"), Area::AppMcpApp);
+        assert_eq!(area("/app/mcp-app-frame.html/x"), Area::App);
+        assert!(is_app_path(APP_MCP_APP_LOADER));
     }
 
     async fn response(dir: &Path, path: &str) -> (StatusCode, HeaderMap, String) {
