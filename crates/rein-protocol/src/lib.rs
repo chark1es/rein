@@ -57,6 +57,7 @@ mod proxy;
 mod relay_status;
 mod rewind;
 mod schedules;
+mod secrets;
 mod server;
 pub mod skills;
 mod subagents;
@@ -213,6 +214,10 @@ pub use text_generation::{
 pub use transport::{
     TransportPathKind, TransportPathState, TransportPathStatus, TransportSessionState,
     TransportStatus,
+};
+pub use secrets::{
+    OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
+    SecretRequest, SecretRequestField, SecretRequestStatus, SecretValues, SecretsStatus,
 };
 pub use usage::*;
 pub use worktrees::{

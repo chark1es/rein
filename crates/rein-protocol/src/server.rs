@@ -393,6 +393,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<crate::MachineAppearance>", optional)]
         appearance: crate::MachineAppearance,
+        /// Whether this daemon reads `op://` references and opens secret
+        /// cards (ADR-151). An older daemon omits it, and Settings → Secrets
+        /// says to update it.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        secrets: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -548,6 +554,16 @@ pub enum ResponseBody {
     MachineAppearance {
         /// What is saved now.
         appearance: crate::MachineAppearance,
+    },
+    /// Whether this computer can read `op://` references (ADR-151).
+    SecretsStatus {
+        /// What the daemon found.
+        status: crate::SecretsStatus,
+    },
+    /// Whether one `op://` reference could be read; never its value.
+    SecretReferenceChecked {
+        /// The outcome.
+        check: crate::SecretReferenceCheck,
     },
     /// This machine's Labs switch for git actions.
     GitSettings {
@@ -1979,6 +1995,27 @@ pub enum Event {
         parent_thread_id: ThreadId,
         /// Final view, including the result.
         subagent: SubagentView,
+    },
+    /// An agent asked for a secret in a private card (ADR-151).
+    ///
+    /// The card holds what the agent wrote, never a value. A card whose turn
+    /// ended without [`Event::SecretRequestResolved`] is no longer waiting.
+    SecretRequested {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn that asked.
+        turn_id: TurnId,
+        /// The card.
+        request: crate::SecretRequest,
+    },
+    /// A secret card was answered, declined, cancelled or timed out.
+    SecretRequestResolved {
+        /// Thread.
+        thread_id: ThreadId,
+        /// The card's id.
+        request_id: String,
+        /// How it ended; never [`crate::SecretRequestStatus::Pending`].
+        status: crate::SecretRequestStatus,
     },
 }
 
