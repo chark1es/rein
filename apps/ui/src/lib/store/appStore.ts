@@ -57,6 +57,7 @@ import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/in
 import { topOfRunOrderKey } from "@/lib/orderKey";
 import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
+import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import {
   applyDrop,
@@ -2260,23 +2261,7 @@ function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
   if (computerName) tellComputerNamed(key, computerName);
 }
 
-/** Told when a connected computer says its name (ADR-141). */
-type ComputerNamedListener = (key: MachineKey, name: string) => void;
-const computerNamedListeners = new Set<ComputerNamedListener>();
-
-/**
- * Tells `listener` the name each connected computer says it has, from its
- * `hello` and live from `hosts_changed`, so Connect's machine list follows
- * at once (ADR-141).
- */
-export function onComputerNamed(listener: ComputerNamedListener): () => void {
-  computerNamedListeners.add(listener);
-  return () => computerNamedListeners.delete(listener);
-}
-
-function tellComputerNamed(key: MachineKey, name: string): void {
-  for (const listener of [...computerNamedListeners]) listener(key, name);
-}
+export { onComputerNamed } from "./computerNamed";
 
 /**
  * Takes the name a connected computer says it has now (ADR-141): its answer

@@ -72,7 +72,6 @@ import {
   keepMachine,
   navigate,
   noteMachineRenamed,
-  onComputerNamed,
   onConnectionReady,
   pushToast,
   releaseMachine,
@@ -83,6 +82,7 @@ import {
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
+import { onComputerNamed } from "@/lib/store/computerNamed";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
 import {
   type ActiveRemote,
