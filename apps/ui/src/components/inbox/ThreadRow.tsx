@@ -2,12 +2,14 @@ import {
   AlarmClockOffIcon,
   CircleCheckIcon,
   GitBranchIcon,
+  Layers2Icon,
   type LucideIcon,
   MessageSquareDashedIcon,
   MoreHorizontalIcon,
   PinIcon,
   PinOffIcon,
   RotateCcwIcon,
+  UngroupIcon,
 } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -60,6 +62,8 @@ const VERB_ICONS: Record<DropVerb, LucideIcon> = {
   settle: CircleCheckIcon,
   unsettle: RotateCcwIcon,
   wake: AlarmClockOffIcon,
+  group: Layers2Icon,
+  ungroup: UngroupIcon,
 };
 
 type ThreadRowProps = {

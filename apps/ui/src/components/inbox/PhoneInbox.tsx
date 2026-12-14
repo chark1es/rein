@@ -34,6 +34,7 @@ import {
   useProjectListsLoading,
   useProjectNames,
 } from "@/features/projects/store";
+import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -44,6 +45,7 @@ import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { groupOf } from "@/lib/threadGroups";
 
 /**
  * The connection while it is coming up and nothing is wrong yet (ADR-092):
@@ -179,13 +181,16 @@ export function PhoneInbox() {
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(all);
   const grouped = settings.groupByProject;
+  // Thread groups (ADR-145): a grouped thread stays with its group in Active.
+  const inGroups = useInGroups();
   const parts = useMemo(
     () =>
       inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
+        inGroup: (thread) => groupOf(thread, inGroups) !== null,
       }),
-    [inboxInput, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped, inGroups],
   );
   // In the flat inbox, offer folders only until the first thread exists.
   const groups = useProjectGroups(parts.active, all, true);

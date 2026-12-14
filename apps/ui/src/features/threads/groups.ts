@@ -275,6 +275,11 @@ export function useClosedGroups(): ReadonlySet<string> {
   );
 }
 
+/** The groups this device has closed, outside React. */
+export function closedGroups(): ReadonlySet<string> {
+  return closed;
+}
+
 /** Re-reads storage; tests use it after seeding `localStorage`. */
 export function reloadClosedGroups(): void {
   closed = new Set(readJson<string[]>(CLOSED_KEY, []));

@@ -240,6 +240,7 @@
       "search": "Nombre del grupo",
       "placeholder": "Busca un grupo o escribe el nombre de uno nuevo",
       "create": "Crear el grupo «{{name}}»",
+      "createShort": "Crear grupo",
       "none": "Aún no hay grupos. Escribe un nombre para crear uno.",
       "noMatch": "Ningún grupo se llama así. Créalo abajo.",
       "add": "Añadir",
@@ -251,8 +252,6 @@
       "name": "Nombre",
       "save": "Cambiar nombre"
     },
-    "dropJoin": "Añadir al grupo",
-    "dropLeave": "Quitar del grupo",
     "draft": "Se une a {{name}}",
     "draftRemove": "Empezarlo fuera del grupo",
     "toasts": {
@@ -337,7 +336,9 @@
       "settle": "Resolver",
       "unsettle": "Reabrir",
       "wake": "Reactivar",
-      "reorder": "Reordenar"
+      "reorder": "Reordenar",
+      "group": "Añadir al grupo",
+      "ungroup": "Quitar del grupo"
     }
   },
   "arrange": {

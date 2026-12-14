@@ -1,10 +1,18 @@
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon } from "lucide-react";
-import { type ReactNode, useMemo, useRef } from "react";
+import { Fragment, type ReactNode, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
 import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
 import { settleManyAndAdvance } from "@/features/threads/flow";
+import {
+  groupOfRow,
+  setThreadsGroup,
+  useAnyGroups,
+  useClosedGroups,
+  useInGroups,
+} from "@/features/threads/groups";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
@@ -13,6 +21,7 @@ import { projectName } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import {
   type InboxPartition,
+  inboxOrder,
   SETTLED_TAIL_PAGE,
   type ShelfSection,
   settledShown as settledRows,
@@ -29,6 +38,13 @@ import {
 } from "@/lib/store/appStore";
 import { splitThreadId } from "@/lib/store/machines";
 import { buildListItems } from "@/lib/threadDrop";
+import {
+  asGroup,
+  mergeGroups,
+  type SectionUnit,
+  sectionUnits,
+  shownUnitRows,
+} from "@/lib/threadGroups";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
 
@@ -249,17 +265,50 @@ export function ThreadSections({
     [parts],
   );
   const dragEnabled = variant === "side" && !folders && arrange && !searching && !mixed;
+  // Thread groups (ADR-145) list in the one list only; project folders hold
+  // Active by project instead.
+  const inGroups = useInGroups();
+  const groupsOn = useAnyGroups() && !folders;
+  const closedGroups = useClosedGroups();
+  const groups = useMemo(
+    () => (groupsOn ? mergeGroups(inboxOrder(parts), inGroups) : null),
+    [groupsOn, parts, inGroups],
+  );
+  const pinnedUnits = groups ? sectionUnits(parts.pinned, "pinned", groups, inGroups) : null;
+  const activeUnits = groups ? sectionUnits(parts.active, "active", groups, inGroups) : null;
+  const pinnedShown = pinnedUnits
+    ? shownUnitRows(pinnedUnits, closedGroups, revealId)
+    : parts.pinned;
+  const activeShown = activeUnits
+    ? shownUnitRows(activeUnits, closedGroups, revealId)
+    : parts.active;
+  // Joining and leaving a group by dragging works across computers, since
+  // each thread changes on its own computer; reordering needs one computer.
+  const groupDrag = variant === "side" && groups !== null && !searching;
+  const anyDrag = dragEnabled || groupDrag;
   const ids = (rows: readonly ThreadSummary[]) => rows.map((row) => row.thread_id);
   // Cheap to build each render: a few markers and the rows already shown.
   const items = buildListItems({
-    pinned: ids(parts.pinned),
-    active: ids(parts.active),
+    pinned: ids(pinnedShown),
+    active: ids(activeShown),
     working: { count: parts.working.length, shown: ids(workingShown) },
     snoozed: { count: parts.snoozed.length, shown: ids(snoozedShown) },
     settled: ids(settledShown),
   });
   const drag = useThreadDrag({
-    enabled: dragEnabled,
+    enabled: anyDrag,
+    arrange: dragEnabled,
+    groups:
+      groupDrag && groups
+        ? {
+            of: (key) => groupOfRow(key),
+            join: (key, id) => {
+              const group = groups.get(id);
+              if (group) void setThreadsGroup([key], asGroup(group));
+            },
+            leave: (key) => void setThreadsGroup([key], null),
+          }
+        : null,
     rootRef,
     parts,
     items,
@@ -285,9 +334,9 @@ export function ThreadSections({
     (section: ThreadSection) =>
     (thread: ThreadSummary): RowDrag => ({
       section,
+      ...(anyDrag ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) } : {}),
       ...(dragEnabled
         ? {
-            onPointerDown: (event) => drag.onRowPointerDown(event, thread, section),
             onSweepPointerDown: (event, action) =>
               drag.onSweepPointerDown(event, thread, section, action, (key) => {
                 const other = threads[key];
@@ -316,14 +365,64 @@ export function ThreadSections({
     />
   );
 
+  // A section with groups: runs of loose rows, and each group's block.
+  const unitList = (
+    units: SectionUnit[],
+    section: "pinned" | "active",
+    className: string,
+  ): ReactNode => {
+    if (units.length === 0) return null;
+    const out: ReactNode[] = [];
+    let loose: ThreadSummary[] = [];
+    const flush = () => {
+      if (loose.length === 0) return;
+      out.push(<Fragment key={`rows:${loose[0]?.thread_id}`}>{rows(loose, section)}</Fragment>);
+      loose = [];
+    };
+    for (const unit of units) {
+      if (unit.kind === "thread") {
+        loose.push(unit.thread);
+        continue;
+      }
+      flush();
+      const closed = closedGroups.has(unit.group.id);
+      out.push(
+        <ThreadGroupBlock
+          key={`group:${unit.group.id}`}
+          group={unit.group}
+          rows={unit.rows}
+          section={section}
+          closed={closed}
+          selectedId={selectedId}
+          now={now}
+          variant={variant}
+          dropTarget={view?.group === unit.group.id}
+        >
+          {rows(
+            closed ? unit.rows.filter((row) => row.thread_id === revealId) : unit.rows,
+            section,
+            "q-tg-rows",
+          )}
+        </ThreadGroupBlock>,
+      );
+    }
+    flush();
+    return <div className={className}>{out}</div>;
+  };
+
   return (
     <div
       ref={rootRef}
       className={cn(variant === "phone" ? "q-inbox q-ph-pg" : "q-inbox", view && "dragging")}
     >
-      {view ? <DragBoundary view={view} /> : null}
-      {rows(parts.pinned, "pinned", "q-inbox-pinned")}
-      {folders ?? rows(parts.active, "active", "q-inbox-active")}
+      {view && dragEnabled ? <DragBoundary view={view} /> : null}
+      {pinnedUnits
+        ? unitList(pinnedUnits, "pinned", "q-inbox-pinned")
+        : rows(parts.pinned, "pinned", "q-inbox-pinned")}
+      {folders ??
+        (activeUnits
+          ? unitList(activeUnits, "active", "q-inbox-active")
+          : rows(parts.active, "active", "q-inbox-active"))}
       {afterActive}
       <div className="q-shelves">
         {parts.working.length > 0 ? (

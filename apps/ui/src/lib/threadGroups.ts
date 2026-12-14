@@ -155,6 +155,22 @@ export function sectionUnits(
   ];
 }
 
+/**
+ * The rows a section's units show: a closed group shows none of its rows
+ * except the thread on screen, which never hides (T3).
+ */
+export function shownUnitRows(
+  units: readonly SectionUnit[],
+  closed: ReadonlySet<string>,
+  revealId: string | null,
+): ThreadSummary[] {
+  return units.flatMap((unit) => {
+    if (unit.kind === "thread") return [unit.thread];
+    if (!closed.has(unit.group.id)) return unit.rows;
+    return unit.rows.filter((thread) => thread.thread_id === revealId);
+  });
+}
+
 /** The rows a section's units list, in order. */
 export function unitRows(units: readonly SectionUnit[]): ThreadSummary[] {
   return units.flatMap((unit) => (unit.kind === "thread" ? [unit.thread] : unit.rows));

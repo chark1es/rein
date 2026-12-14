@@ -89,6 +89,7 @@ import {
   useRemote,
 } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
+import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -118,6 +119,7 @@ import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
+import { groupOf } from "@/lib/threadGroups";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
   ["78%", "42%"],
@@ -727,13 +729,16 @@ function ThreadsSidebar() {
   const anyOnline = useAnyMachineOnline();
 
   const grouped = settings.groupByProject;
+  // Thread groups (ADR-145): a grouped thread stays with its group in Active.
+  const inGroups = useInGroups();
   const parts = useMemo(
     () =>
       inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
+        inGroup: (thread) => groupOf(thread, inGroups) !== null,
       }),
-    [inboxInput, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped, inGroups],
   );
   const [dragging, setDragging] = useProjectDrag();
   // Empty folders are entry points before the first thread. Once a thread

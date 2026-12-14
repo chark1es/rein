@@ -234,6 +234,7 @@
       "search": "Group name",
       "placeholder": "Find a group or name a new one",
       "create": "Create group “{{name}}”",
+      "createShort": "Create group",
       "none": "No groups yet. Type a name to create one.",
       "noMatch": "No group is called that. Create it below.",
       "add": "Add",
@@ -245,8 +246,6 @@
       "name": "Name",
       "save": "Rename"
     },
-    "dropJoin": "Add to group",
-    "dropLeave": "Remove from group",
     "draft": "Joins {{name}}",
     "draftRemove": "Start it outside the group",
     "toasts": {
@@ -327,7 +326,9 @@
       "settle": "Settle",
       "unsettle": "Un-settle",
       "wake": "Wake",
-      "reorder": "Reorder"
+      "reorder": "Reorder",
+      "group": "Add to group",
+      "ungroup": "Remove from group"
     }
   },
   "arrange": {

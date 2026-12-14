@@ -68,6 +68,8 @@ const SCROLL_EDGE = 40;
 export type DragView = {
   key: string;
   from: ThreadSection;
+  /** The thread group a drop would join (its heading takes the accent), ADR-145. */
+  group: string | null;
   /** The section a drop would land in, or `null` where nothing can drop. */
   target: ThreadSection | null;
   /** The verb a drop into another section shows on the row. */
@@ -114,8 +116,35 @@ type Session = {
   exit: DragSession | null;
   plan: ReturnType<typeof planDrop> | null;
   dropSection: "pinned" | "active" | "settled" | null;
+  /** What a release does to the thread's group (ADR-145). */
+  groupDrop: { join: string } | { leave: true } | null;
   view: DragView | null;
 };
+
+/** Joining and leaving thread groups by dragging (ADR-145). */
+export type GroupDrag = {
+  /** The group a row is in, while its computer lists groups. */
+  of: (key: string) => string | null;
+  join: (key: string, groupId: string) => void;
+  leave: (key: string) => void;
+};
+
+/** The thread group block under a point, skipping the dragged row itself. */
+function groupUnder(
+  root: HTMLElement,
+  row: HTMLElement,
+  clientX: number,
+  clientY: number,
+): string | null {
+  if (typeof document.elementsFromPoint !== "function") return null;
+  for (const element of document.elementsFromPoint(clientX, clientY)) {
+    if (row.contains(element)) continue;
+    const block = element.closest<HTMLElement>("[data-group-drop]");
+    if (block && root.contains(block)) return block.dataset.groupDrop ?? null;
+    if (root.contains(element)) return null;
+  }
+  return null;
+}
 
 function contentY(scroller: HTMLElement, clientY: number): number {
   return clientY - scroller.getBoundingClientRect().top + scroller.scrollTop;
@@ -158,6 +187,13 @@ function swallowNextClick(): void {
 
 export function useThreadDrag(input: {
   enabled: boolean;
+  /**
+   * Whether a drop may move the thread between sections or reorder it. Off
+   * (rows of several computers) a drag only joins or leaves a group.
+   */
+  arrange?: boolean;
+  /** Joining and leaving thread groups, while any computer lists them. */
+  groups?: GroupDrag | null;
   rootRef: RefObject<HTMLElement | null>;
   parts: InboxPartition;
   items: readonly ListItem[];
@@ -288,9 +324,22 @@ export function useThreadDrag(input: {
       draggedIndex,
       dropProbe(source.center + delta, pointer, edge),
     );
-    const target = overList(scroller, current.clientX, current.clientY)
-      ? resolveDropTarget(items, current.key, slot)
-      : null;
+    const inList = overList(scroller, current.clientX, current.clientY);
+    const arrange = latest.current.arrange !== false;
+    // A thread group under the pointer takes the drop (ADR-145): over
+    // another group's block it joins that group; dragged off its own
+    // group's block, it leaves it.
+    const groupDrag = latest.current.groups ?? null;
+    const root = latest.current.rootRef.current;
+    const own = groupDrag?.of(current.key) ?? null;
+    const under =
+      groupDrag && inList && root
+        ? groupUnder(root, current.row, current.clientX, current.clientY)
+        : null;
+    const joins = under !== null && under !== own ? under : null;
+    const leaves = own !== null && inList && joins === null && under !== own;
+    current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
+    const target = inList && arrange && joins === null ? resolveDropTarget(items, current.key, slot) : null;
     const thread = threads[current.key];
     const plan =
       target && thread
@@ -336,15 +385,23 @@ export function useThreadDrag(input: {
     }
 
     const section = target ? target.section : null;
-    const verb = valid ? resolveDropVerb(current.from, section) : null;
+    const verb = joins
+      ? "group"
+      : ((valid ? resolveDropVerb(current.from, section) : null) ?? (leaves ? "ungroup" : null));
     const previous = current.view;
-    if (!previous || previous.target !== (valid ? section : null) || previous.verb !== verb) {
+    if (
+      !previous ||
+      previous.target !== (valid ? section : null) ||
+      previous.verb !== verb ||
+      previous.group !== joins
+    ) {
       const pinnedLine =
         current.measured.find((entry) => entry.id === "marker:pinned-divider")?.top ??
         current.rootTop;
       current.view = {
         key: current.key,
         from: current.from,
+        group: joins,
         target: valid ? section : null,
         verb,
         labels: { active: pinnedLine - current.rootTop, pins: parts.pinned.length > 0 },
@@ -391,6 +448,12 @@ export function useThreadDrag(input: {
     swallowNextClick();
     const plan = current.plan;
     const section = current.dropSection;
+    const groupDrop = commit ? current.groupDrop : null;
+    const groups = latest.current.groups;
+    if (groupDrop && groups) {
+      if ("join" in groupDrop) groups.join(current.key, groupDrop.join);
+      else groups.leave(current.key);
+    }
     if (commit && plan && section) {
       // The store shows the drop in this same render; the layout effect then
       // takes the transforms off before the frame paints.
@@ -495,6 +558,7 @@ export function useThreadDrag(input: {
       exit: null,
       plan: null,
       dropSection: null,
+      groupDrop: null,
       view: null,
     };
     session.current = current;

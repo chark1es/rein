@@ -228,6 +228,7 @@
       "search": "分组名称",
       "placeholder": "查找分组，或输入新分组的名称",
       "create": "新建分组“{{name}}”",
+      "createShort": "新建分组",
       "none": "还没有分组。输入名称即可新建。",
       "noMatch": "没有叫这个名字的分组。可在下方新建。",
       "add": "加入",
@@ -239,8 +240,6 @@
       "name": "名称",
       "save": "重命名"
     },
-    "dropJoin": "加入分组",
-    "dropLeave": "移出分组",
     "draft": "将加入 {{name}}",
     "draftRemove": "在分组外开始",
     "toasts": {
@@ -317,7 +316,9 @@
       "settle": "了结",
       "unsettle": "取消了结",
       "wake": "取消稍后提醒",
-      "reorder": "调整顺序"
+      "reorder": "调整顺序",
+      "group": "加入分组",
+      "ungroup": "移出分组"
     }
   },
   "arrange": {
