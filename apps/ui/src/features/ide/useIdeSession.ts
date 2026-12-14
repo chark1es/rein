@@ -10,7 +10,6 @@ import type {
   FsSearchMatch,
   FsTurnChanges,
   FsWriteConflict,
-  GitFileStatus,
   HarnessKind,
   HostId,
   ProtoError,

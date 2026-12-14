@@ -44,7 +44,7 @@ describe("attachments while their bytes load", () => {
   it("holds an image-shaped block in the preview instead of a Loading sentence", async () => {
     render(<MessageAttachments attachments={[image]} />);
     fireEvent.click(screen.getByRole("button", { name: /shot\.png/ }));
-    await expectSkeletonLoad("Loading shot.png…", screen.getByRole("dialog"));
+    await expectSkeletonLoad("Loading shot.png…", await screen.findByRole("dialog"));
   });
 
   it("draws a bar on a chip's meta line while the file is read, then the percentage", async () => {

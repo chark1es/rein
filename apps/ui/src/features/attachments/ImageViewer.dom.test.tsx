@@ -37,15 +37,15 @@ function image(id: string, name: string): Attachment {
 
 const images = [image("att_1", "one.png"), image("att_2", "two.png"), image("att_3", "three.png")];
 
-function openViewer(name: RegExp) {
+async function openViewer(name: RegExp) {
   render(<MessageAttachments attachments={images} />);
   fireEvent.click(screen.getByRole("button", { name }));
-  return screen.getByRole("dialog");
+  return screen.findByRole("dialog");
 }
 
 describe("the image viewer", () => {
-  it("opens on the tapped image and names its place in the message", () => {
-    const viewer = openViewer(/two\.png/);
+  it("opens on the tapped image and names its place in the message", async () => {
+    const viewer = await openViewer(/two\.png/);
     expect(within(viewer).getByRole("heading", { name: "two.png" })).toBeTruthy();
     expect(within(viewer).getByText("2 of 3")).toBeTruthy();
     // The neighbours are drawn beside it, hidden from assistive tech.
@@ -53,8 +53,8 @@ describe("the image viewer", () => {
     expect(viewer.querySelectorAll('[aria-hidden="true"] img')).toHaveLength(2);
   });
 
-  it("moves between images with the buttons and the arrow keys", () => {
-    const viewer = openViewer(/one\.png/);
+  it("moves between images with the buttons and the arrow keys", async () => {
+    const viewer = await openViewer(/one\.png/);
     const previous = within(viewer).getByRole("button", { name: "Previous image" });
     expect((previous as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(viewer).getByRole("button", { name: "Next image" }));
@@ -68,20 +68,20 @@ describe("the image viewer", () => {
     expect(within(viewer).getByText("2 of 3")).toBeTruthy();
   });
 
-  it("offers the open image's download and closes", () => {
-    const viewer = openViewer(/three\.png/);
+  it("offers the open image's download and closes", async () => {
+    const viewer = await openViewer(/three\.png/);
     expect(within(viewer).getByRole("button", { name: "Download three.png" })).toBeTruthy();
     fireEvent.click(within(viewer).getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("heading", { name: "three.png" })).toBeNull();
   });
 
-  it("explains the gestures to a screen reader", () => {
-    const viewer = openViewer(/one\.png/);
+  it("explains the gestures to a screen reader", async () => {
+    const viewer = await openViewer(/one\.png/);
     expect(viewer.textContent).toContain("Pinch or double-tap to zoom.");
   });
 
-  it("loads only the open image at full size, and its neighbours as thumbnails", () => {
-    const viewer = openViewer(/two\.png/);
+  it("loads only the open image at full size, and its neighbours as thumbnails", async () => {
+    const viewer = await openViewer(/two\.png/);
     const sources = () =>
       [...viewer.querySelectorAll<HTMLImageElement>(".q-viewer-slide img")].map((img) => ({
         src: img.getAttribute("src"),
@@ -100,7 +100,7 @@ describe("the image viewer", () => {
     ]);
   });
 
-  it("keeps both copies of an image a message carries twice", () => {
+  it("keeps both copies of an image a message carries twice", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const twice = [
@@ -111,7 +111,7 @@ describe("the image viewer", () => {
       render(<MessageAttachments attachments={twice} />);
       expect(screen.getAllByRole("button", { name: /one\.png/ })).toHaveLength(2);
       fireEvent.click(screen.getAllByRole("button", { name: /one\.png/ })[1] as HTMLElement);
-      const viewer = screen.getByRole("dialog");
+      const viewer = await screen.findByRole("dialog");
       expect(within(viewer).getByText("2 of 3")).toBeTruthy();
       expect(viewer.querySelectorAll(".q-viewer-slide")).toHaveLength(3);
       fireEvent.click(within(viewer).getByRole("button", { name: "Previous image" }));
@@ -124,8 +124,8 @@ describe("the image viewer", () => {
     }
   });
 
-  it("follows the finger without easing when a pinch carries on as a pan", () => {
-    const viewer = openViewer(/one\.png/);
+  it("follows the finger without easing when a pinch carries on as a pan", async () => {
+    const viewer = await openViewer(/one\.png/);
     const stage = viewer.querySelector(".q-viewer-stage") as HTMLElement;
     const at = (pointerId: number, clientX: number, clientY = 0) => ({
       pointerId,
@@ -145,8 +145,8 @@ describe("the image viewer", () => {
     expect(viewer.querySelector("[data-animate]")).toBeNull();
   });
 
-  it("does not pair a tap on one image with a tap on the next into a zoom", () => {
-    const viewer = openViewer(/one\.png/);
+  it("does not pair a tap on one image with a tap on the next into a zoom", async () => {
+    const viewer = await openViewer(/one\.png/);
     const stage = viewer.querySelector(".q-viewer-stage") as HTMLElement;
     const tap = () => {
       const at = { pointerId: 1, pointerType: "touch", clientX: 0, clientY: 0 };
@@ -165,9 +165,10 @@ describe("the image viewer", () => {
     expect(openImage()?.style.transform).not.toContain("scale(1)");
   });
 
-  it("shows a lone image without a pager", () => {
+  it("shows a lone image without a pager", async () => {
     render(<MessageAttachments attachments={[images[0] as Attachment]} />);
     fireEvent.click(screen.getByRole("button", { name: /one\.png/ }));
+    await screen.findByRole("dialog");
     expect(screen.queryByRole("button", { name: "Next image" })).toBeNull();
   });
 });

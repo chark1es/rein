@@ -9,7 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
-import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
+import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -43,8 +43,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import { GuestRequestCard } from "./GuestRequestCard";
 import { ThreadCite } from "./MessageActions";
-import { PhoneApprovalSheet, PhoneApprovalSummary } from "./PhoneApproval";
-import { RewindDialog } from "./RewindDialog";
+import { PhoneApprovalSummary } from "./PhoneApprovalSummary";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";

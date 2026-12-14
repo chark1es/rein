@@ -770,3 +770,39 @@ export function CreatePullRequestDialog({
     </Dialog>
   );
 }
+
+/** Confirms pushing straight to a default branch before running the git chain. */
+export function GitDefaultBranchConfirmDialog({
+  open,
+  title,
+  description,
+  cancelLabel,
+  continueLabel,
+  onCancel,
+  onContinue,
+}: {
+  open: boolean;
+  title: string;
+  description: string;
+  cancelLabel: string;
+  continueLabel: string;
+  onCancel: () => void;
+  onContinue: () => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onCancel}>
+            {cancelLabel}
+          </Button>
+          <Button onClick={onContinue}>{continueLabel}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

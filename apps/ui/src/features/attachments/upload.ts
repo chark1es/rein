@@ -3,7 +3,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { formatNumber, i18n } from "@/lib/i18n";
 
-import { blake3Hex, chunkBytes, MAX_ATTACHMENT_BYTES } from "./chunker";
+import { chunkBytes, MAX_ATTACHMENT_BYTES } from "./chunker";
 import { BinaryKind, binaryRouterFor, encodeFrame } from "./frames";
 
 export type UploadPhase =
@@ -260,6 +260,7 @@ export class AttachmentUploader {
         if (this.bytes.byteLength !== this.file.size) {
           throw new Error(i18n.t("composer:attachments.errors.changed"));
         }
+        const { blake3Hex } = await import("./blake3");
         this.transition({ type: "hashed", digest: blake3Hex(this.bytes) });
       }
 

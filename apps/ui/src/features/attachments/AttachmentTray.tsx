@@ -8,7 +8,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { ImageAnnotator } from "./ImageAnnotator";
+import { LazyImageAnnotator } from "./LazyMedia";
 import { describeUploadFailure, formatBytes } from "./upload";
 import type { AttachmentDraft } from "./use-attachments";
 import { useBlobUrl } from "./use-blob";
@@ -125,7 +125,7 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
         </span>
       )}
       {editing ? (
-        <ImageAnnotator
+        <LazyImageAnnotator
           itemKey={task.key}
           original={task.annotation?.original ?? task.file}
           initialMarks={task.annotation?.marks ?? []}

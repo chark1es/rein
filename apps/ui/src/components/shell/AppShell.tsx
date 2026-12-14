@@ -1,13 +1,21 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { CommandPalette } from "@/components/dialogs/CommandPalette";
-import { NewThreadDialog } from "@/components/dialogs/NewThreadDialog";
-import { ShortcutsDialog } from "@/components/dialogs/ShortcutsDialog";
-import { CustomSnoozeDialog } from "@/components/inbox/CustomSnoozeDialog";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
-import { ThreadArrangementSheet } from "@/components/inbox/ThreadArrangementSheet";
-import { UnpinConfirmDialog } from "@/components/inbox/UnpinConfirmDialog";
+import {
+  AddProjectDialog,
+  AppUpdateRestartDialog,
+  CommandPalette,
+  CustomSnoozeDialog,
+  GuestShareDialog,
+  HarnessSwitchCommand,
+  LinkPullRequestDialog,
+  McpApprovalCard,
+  NewThreadDialog,
+  ShortcutsDialog,
+  ThreadArrangementSheet,
+  UnpinConfirmDialog,
+} from "@/components/shell/lazyDialogs";
 import {
   AddComputerPage,
   ApproveComputerPage,
@@ -29,23 +37,17 @@ import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
-import { HarnessSwitchCommand } from "@/components/thread/HarnessSwitch";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { ThreadPane } from "@/components/thread/ThreadPane";
 import { Toaster } from "@/components/ui/sonner";
 import { DemoBanner } from "@/features/demo/DemoBanner";
-import { LinkPullRequestDialog } from "@/features/forge/LinkPullRequestDialog";
-import { GuestShareDialog } from "@/features/guest/GuestShareDialog";
-import { McpApprovalCard } from "@/features/mcp/McpApprovalCard";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
-import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
-import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
