@@ -1,6 +1,6 @@
 import type { ITheme } from "@xterm/xterm";
 
-import { parseColor, toHex } from "@/lib/theme/color";
+import { lift, parseColor, toHex } from "@/lib/theme/color";
 
 /**
  * Maps the Quiet native palette onto xterm's ANSI slots.
@@ -69,6 +69,29 @@ export function isDarkTheme(): boolean {
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
 }
 
+/** xterm's sixteen ANSI text colours. */
+const ANSI_SLOTS = [
+  "black",
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "white",
+  "brightBlack",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+  "brightWhite",
+] as const;
+
+/** Terminal text clears the same 4.5:1 as the rest of the page's text. */
+const ANSI_FLOOR = 4.5;
+
 /** `#rrggbb` as `rgba()` at `alpha`. */
 function withAlpha(hex: string, alpha: number): string {
   const n = Number.parseInt(hex.slice(1), 16);
@@ -78,8 +101,11 @@ function withAlpha(hex: string, alpha: number): string {
 /**
  * The terminal's palette for the page as it is now. Quiet keeps the
  * hand-tuned palette above; any other theme (ADR-150) gives the terminal its
- * sunk surface, text, dim text and accent, so the drawer matches the page.
- * A terminal pinned dark keeps the dark palette whatever the theme.
+ * sunk surface, text, dim text and accent, so the drawer matches the page,
+ * and moves each ANSI colour in lightness until it reads 4.5:1 on that
+ * surface: the hand-tuned hues assume Quiet's background, and a custom page
+ * can sit anywhere. A terminal pinned dark keeps the dark palette whatever
+ * the theme.
  */
 export function currentTerminalTheme(): ITheme {
   const dark = isDarkTheme();
@@ -97,11 +123,18 @@ export function currentTerminalTheme(): ITheme {
   const foreground = read("--fg");
   const cursor = read("--accent-tx");
   const dim = read("--fg-3");
-  return {
+  const theme: ITheme = {
     ...base,
     ...(background ? { background, cursorAccent: background } : {}),
     ...(foreground ? { foreground } : {}),
     ...(cursor ? { cursor, selectionBackground: withAlpha(cursor, dark ? 0.26 : 0.18) } : {}),
     ...(dim ? { brightBlack: dim } : {}),
   };
+  const surface = parseColor(theme.background ?? "");
+  if (!surface) return theme;
+  for (const slot of ANSI_SLOTS) {
+    const color = parseColor(theme[slot] ?? "");
+    if (color) theme[slot] = toHex(lift(color, [surface], ANSI_FLOOR, surface.l < 0.5));
+  }
+  return theme;
 }
