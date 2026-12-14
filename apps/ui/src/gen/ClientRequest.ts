@@ -307,7 +307,15 @@ thread_id: ThreadId, } | { "type": "force_stop_agent",
 /**
  * Thread whose agent should stop.
  */
-thread_id: ThreadId, } | { "type": "respond_approval", 
+thread_id: ThreadId, 
+/**
+ * The agent the person chose: its [`crate::LoadAgent::agent_id`].
+ * When another agent has replaced it on the thread since, nothing is
+ * stopped and the request is refused as a conflict ("that agent
+ * already ended"). Absent from older clients, which stop whichever
+ * agent the thread runs now.
+ */
+agent_id?: string, } | { "type": "respond_approval", 
 /**
  * Thread raising the hand.
  */

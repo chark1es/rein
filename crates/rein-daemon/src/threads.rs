@@ -21114,7 +21114,9 @@ impl Inner {
         mut record: tokio::sync::MutexGuard<'_, ThreadRecord>,
         generation: u64,
     ) {
-        let owed = record.owe_history_after_retiring().then(|| record.meta.clone());
+        let owed = record
+            .owe_history_after_retiring()
+            .then(|| record.meta.clone());
         let retired = record.retire_idle_session(generation);
         if record.force_stopping == Some(generation) {
             record.force_stopping = None;
@@ -26919,7 +26921,10 @@ mod tests {
             .await
             .expect("stop B");
         assert!(manager.live_agents().await.is_empty(), "B was stopped");
-        assert!(killer.ended().is_empty(), "both were idle: retired, not killed");
+        assert!(
+            killer.ended().is_empty(),
+            "both were idle: retired, not killed"
+        );
     }
 
     /// An ACP thread whose agent can neither load nor resume a session, so a

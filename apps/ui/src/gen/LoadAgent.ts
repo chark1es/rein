@@ -15,6 +15,14 @@ thread_id: ThreadId,
  */
 harness: HarnessKind, 
 /**
+ * Opaque id of this one agent run (the thread's harness session) on this
+ * daemon: a later agent on the same thread has another. A client sends it
+ * back with [`crate::ClientRequest::ForceStopAgent`], so a stop chosen
+ * from an older sample can never end the agent that replaced it. Absent
+ * from older daemons.
+ */
+agent_id?: string, 
+/**
  * Resident memory of the harness and every process it started, rounded
  * coarsely (to within an eighth) so ordinary growth sends nothing.
  */
