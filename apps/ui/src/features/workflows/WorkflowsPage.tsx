@@ -565,6 +565,9 @@ function RunState({ status }: { status: WorkflowRunStatus }) {
   );
 }
 
+/** What the computer says about a run cancelled with nothing left to report. */
+const PLAIN_CANCEL = "Cancelled.";
+
 function RunRow({ run }: { run: WorkflowRunSummary }) {
   const { t } = useTranslation("workflows");
   const now = useNow();
@@ -773,6 +776,9 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
       </div>
       {summary.detail &&
       (summary.status === "stopped" ||
+        // While an agent's turn is still stopping, the computer says why.
+        summary.status === "running" ||
+        (summary.status === "cancelled" && summary.detail !== PLAIN_CANCEL) ||
         (summary.status === "failed" && !run.steps.some((step) => step.error))) ? (
         <p className={cn("q-wf-detail", summary.status === "failed" && "danger")}>
           {summary.detail}

@@ -202,6 +202,33 @@ describe("the Workflows page", () => {
     );
   });
 
+  it("says why a cancelled run's agent turn is still stopping", async () => {
+    await turnOn();
+    const stopping =
+      "Stopping the agent's turn failed: the harness is not answering. rein keeps trying, and the next run starts once the turn ends.";
+    const answer = (request: WorkflowRequest) =>
+      new Promise<ResponseBody>((resolve, reject) =>
+        backend.handle(request, {
+          ok: resolve,
+          err: (code, message, hint) => reject(new ReinRequestError({ code, message, hint })),
+          transient: () => {},
+        }),
+      );
+    setWorkflowRequesterForTests(async (request) => {
+      const body = await answer(request);
+      if (body.type !== "workflow_run") return body;
+      return {
+        ...body,
+        run: {
+          ...body.run,
+          summary: { ...body.run.summary, status: "cancelled", detail: stopping },
+        },
+      };
+    });
+    render(<WorkflowsPage path="/library/workflows/runs/wfr_demo_release" />);
+    expect(await screen.findByText(stopping)).toBeTruthy();
+  });
+
   it("renders a question's body as Markdown, not as `##` and `-`", async () => {
     await turnOn();
     render(<WorkflowsPage path="/library/workflows" />);
@@ -298,10 +325,10 @@ describe("the Workflows page", () => {
       for (const release of held) release();
       await Promise.all([settings, asks]);
     });
-    expect(await started).toBeNull();
     expect(getWorkflowsState().settings).toBeNull();
     expect(getWorkflowsState().supported).toBeNull();
     expect(getWorkflowsState().asks).toEqual([]);
+    expect(await started).toBeNull();
     expect(navigate).not.toHaveBeenCalled();
   });
 
