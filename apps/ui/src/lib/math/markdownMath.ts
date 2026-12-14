@@ -269,8 +269,11 @@ function scan(text: string, formulas: Formula[]): string {
   return out;
 }
 
-/** Takes the formulas out of one block of Markdown. */
-export function extractMath(block: string): ExtractedMath {
+/**
+ * Takes the formulas out of one block of Markdown. With `fences: false` a
+ * ```` ```math ```` fence stays a code block (math turned off).
+ */
+export function extractMath(block: string, { fences = true } = {}): ExtractedMath {
   const formulas: Formula[] = [];
   // A block that already holds the placeholder characters is left alone
   // rather than risk mixing its text up with a formula.
@@ -318,7 +321,7 @@ export function extractMath(block: string): ExtractedMath {
     if (marker) {
       flush();
       fence = marker;
-      if (/^ {0,3}(`{3,}|~{3,})[ \t]*math[ \t]*$/.test(line)) {
+      if (fences && /^ {0,3}(`{3,}|~{3,})[ \t]*math[ \t]*$/.test(line)) {
         mathFence = [line];
         continue;
       }

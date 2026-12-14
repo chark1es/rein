@@ -509,28 +509,5 @@
     "previous": "Previous match",
     "next": "Next match",
     "close": "Close find"
-  },
-  "mcpApp": {
-    "title": "{{server}} app",
-    "loading": "Loading the {{server}} app…",
-    "failed": "Couldn’t load the {{server}} app.",
-    "outdated": "The {{server}} app needs a newer rein on this thread’s computer. Update it to see the app.",
-    "offline": "Connect to this thread’s computer to see the {{server}} app.",
-    "retry": "Try again",
-    "stopped": "The {{server}} app left its page and was stopped.",
-    "show": "Show app",
-    "scriptsBlocked": "The {{server}} app couldn’t start: this device didn’t run its scripts.",
-    "deviceWebView": "Apps need a newer Android System WebView. Update it from Google Play, then try again.",
-    "askTool": "Let {{server}} run {{tool}}?",
-    "askLink": "Open {{host}} in your browser?",
-    "askMessage": "Send this message from {{server}} to the thread?",
-    "allow": "Allow",
-    "open": "Open",
-    "send": "Send",
-    "off": "Apps are off for {{server}} on this thread’s computer.",
-    "arguments": "Arguments",
-    "message": "Message",
-    "showAll": "Show all",
-    "showLess": "Show less"
   }
 }

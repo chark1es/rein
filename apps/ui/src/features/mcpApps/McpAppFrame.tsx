@@ -12,6 +12,7 @@
  * computer finds the app's server and document in its own journal.
  */
 import "@/styles/mcpApps.css";
+import "./strings";
 import {
   type ReactNode,
   useCallback,
@@ -117,7 +118,7 @@ export default function McpAppFrame({
   threadId: string;
   toolCall: ToolCall;
 }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["mcpApps", "common"]);
   // biome-ignore lint/style/noNonNullAssertion: McpAppSlot renders this only for a call with an app
   const app = toolCall.mcp_app!;
   const toolCallId = toolCall.tool_call_id;
@@ -423,7 +424,7 @@ export default function McpAppFrame({
  * before they take a click, so a click the app timed cannot land on Allow.
  */
 export function AskBar({ ask, server }: { ask: Ask; server: string }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["mcpApps", "common"]);
   const [armed, setArmed] = useState(false);
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {

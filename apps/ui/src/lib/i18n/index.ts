@@ -44,6 +44,7 @@ export const NAMESPACES = [
   "ide",
   "issues",
   "library",
+  "mcpApps",
   "memory",
   "pairing",
   "preview",
@@ -67,6 +68,10 @@ export const LOCALE_NAMES: Record<Locale, string> = {
   ja: "日本語",
 };
 
+/**
+ * English for every namespace except `mcpApps`, whose English loads with the
+ * MCP App frame's own chunk (ADR-149) so the startup bundle does not carry it.
+ */
 export const englishResources = {
   common: enCommon,
   commands: enCommands,
@@ -482,3 +487,13 @@ export function formatList(
 }
 
 export { i18n };
+
+/**
+ * Adds English for a namespace that loads with its feature's chunk rather
+ * than at startup (see `englishResources`).
+ */
+export function addEnglishCatalogue(namespace: Namespace, bundle: ResourceLanguage[string]): void {
+  if (!i18n.hasResourceBundle(DEFAULT_LOCALE, namespace)) {
+    i18n.addResourceBundle(DEFAULT_LOCALE, namespace, bundle, true, true);
+  }
+}

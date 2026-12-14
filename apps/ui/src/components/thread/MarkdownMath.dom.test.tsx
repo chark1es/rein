@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setMathRendering } from "@/lib/math/detect";
+import { copyMath, setMathRendering } from "@/lib/math/detect";
 
 const loads = vi.hoisted(() => ({ count: 0 }));
 
@@ -14,7 +14,9 @@ vi.mock("./MathMarkdownBlock", async (importOriginal) => {
   return importOriginal();
 });
 
-import { copyKeepingTex, Markdown } from "./Markdown";
+import { copyKeepingTex } from "@/lib/math/copy";
+
+import { Markdown } from "./Markdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -150,7 +152,8 @@ describe("math in replies", () => {
     selection?.removeAllRanges();
     selection?.addRange(range);
     let copied = "";
-    copyKeepingTex({
+    // The handler Markdown calls; the math chunk installed the real one.
+    copyMath({
       clipboardData: {
         setData: (_type: string, value: string) => {
           copied = value;
@@ -181,14 +184,17 @@ describe("math in replies", () => {
     // Only a dynamic import may name the math chunk; a static import would
     // put KaTeX in the startup bundle (docs/performance.md).
     const source = readFileSync(`${process.cwd()}/src/components/thread/Markdown.tsx`, "utf8");
-    expect(source).not.toMatch(/from "katex"|from "\.\/MathMarkdownBlock"|markdownMath"/);
+    expect(source).not.toMatch(
+      /from "katex"|from "\.\/MathMarkdownBlock"|from "@\/lib\/math\/(markdownMath|copy)"/,
+    );
     expect(source).toMatch(/lazy\(\(\) => import\("\.\/MathMarkdownBlock"\)\)/);
-    // Math turned off loads the scanner only, never KaTeX.
-    expect(source).toMatch(/lazy\(\(\) => import\("\.\/MathSourceBlock"\)\)/);
-    const sourceBlock = readFileSync(
-      `${process.cwd()}/src/components/thread/MathSourceBlock.tsx`,
+    // The scanner's chunk never names KaTeX; only its own nested chunk does,
+    // so math turned off never loads it.
+    const block = readFileSync(
+      `${process.cwd()}/src/components/thread/MathMarkdownBlock.tsx`,
       "utf8",
     );
-    expect(sourceBlock).not.toMatch(/katex|MathMarkdownBlock/);
+    expect(block).not.toMatch(/from "katex"|katex\.min\.css/);
+    expect(block).toMatch(/import\("@\/lib\/math\/katexRender"\)/);
   });
 });

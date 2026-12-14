@@ -1,59 +1,71 @@
 /**
- * One block of a reply that holds math (ADR-149), typeset with KaTeX.
+ * One block of a reply that holds math (ADR-149).
  *
- * This module and KaTeX (with its stylesheet and fonts) are their own chunk:
- * `Markdown.tsx` loads it only for a block that `mayContainMath` let through,
- * and shows the block as plain Markdown until it arrives.
+ * This module (the formula scanner, no KaTeX) is its own chunk: `Markdown.tsx`
+ * loads it only for a block that `mayContainMath` let through, and shows the
+ * block as plain Markdown until it arrives. With math on each formula is
+ * typeset by `katexRender.ts`, a further chunk with KaTeX; until that arrives,
+ * and always with math off, a formula shows the source its author wrote
+ * (Markdown alone would turn `\(x\)` into `(x)`).
  */
-import "katex/dist/katex.min.css";
 import "@/styles/math.css";
-import katex from "katex";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 
-import { extractMath, type Formula, rehypeFormulas } from "@/lib/math/markdownMath";
-import { cn } from "@/lib/utils";
+import { copyKeepingTex } from "@/lib/math/copy";
+import { setMathCopyHandler } from "@/lib/math/detect";
+import {
+  extractMath,
+  type Formula,
+  rehypeFormulaSources,
+  rehypeFormulas,
+} from "@/lib/math/markdownMath";
 
-/** Typeset formulas, so a block that re-renders while streaming reuses them. */
-const typeset = new Map<string, string>();
-const TYPESET_MAX = 500;
+type Katex = typeof import("@/lib/math/katexRender");
+let katexModule: Katex | null = null;
+let katexLoad: Promise<Katex> | null = null;
 
-function renderTex(tex: string, display: boolean): string {
-  const key = `${display ? "D" : "I"}${tex}`;
-  const cached = typeset.get(key);
-  if (cached !== undefined) return cached;
-  const html = katex.renderToString(tex, {
-    displayMode: display,
-    // A formula KaTeX cannot read shows its source, marked, instead of
-    // breaking the reply.
-    throwOnError: false,
-    errorColor: "var(--danger)",
-    output: "htmlAndMathml",
-    strict: "ignore",
-    // No \href, \url, \includegraphics or \htmlClass: a reply cannot add
-    // links or markup through a formula.
-    trust: false,
-    maxSize: 50,
-    maxExpand: 500,
-  });
-  if (typeset.size >= TYPESET_MAX) {
-    const oldest = typeset.keys().next().value;
-    if (oldest !== undefined) typeset.delete(oldest);
-  }
-  typeset.set(key, html);
-  return html;
+/** KaTeX, loaded the first time a formula is typeset. */
+function useKatex(): Katex | null {
+  const [module, setModule] = useState(katexModule);
+  useEffect(() => {
+    if (module) return;
+    let live = true;
+    katexLoad ??= import("@/lib/math/katexRender").then((loaded) => {
+      katexModule = loaded;
+      return loaded;
+    });
+    void katexLoad.then((loaded) => {
+      if (live) setModule(loaded);
+    });
+    return () => {
+      live = false;
+    };
+  }, [module]);
+  return module;
 }
 
-/** Test seam: how many typeset formulas are cached. */
-export function typesetCount(): number {
-  return typeset.size;
-}
+// Copying across formulas gives back their TeX from now on.
+setMathCopyHandler(copyKeepingTex);
 
+/** A formula: typeset once KaTeX is here, its source until then. */
 export function FormulaView({ formula }: { formula: Formula }) {
-  const html = useMemo(() => renderTex(formula.tex, formula.display), [formula]);
+  const katex = useKatex();
+  const html = useMemo(
+    () => (katex ? katex.renderTex(formula.tex, formula.display) : null),
+    [katex, formula],
+  );
+  const className = formula.display ? "rein-math rein-math-display" : "rein-math";
+  if (html === null) {
+    return (
+      <span className={className} data-tex-source={formula.source}>
+        {formula.source}
+      </span>
+    );
+  }
   return (
     <span
-      className={cn("rein-math", formula.display && "rein-math-display")}
+      className={className}
       data-tex-source={formula.source}
       // KaTeX escapes the TeX it typesets, and `trust: false` keeps commands
       // that would add links or attributes out.
@@ -67,21 +79,31 @@ type HastProperties = { properties?: Record<string, unknown> };
 
 export default function MathMarkdownBlock({
   text,
+  typeset,
   remarkPlugins,
   rehypePlugins,
   components,
   urlTransform,
 }: {
   text: string;
+  /** Typeset with KaTeX; `false` keeps every formula as its source text. */
+  typeset: boolean;
   remarkPlugins: Options["remarkPlugins"];
   rehypePlugins: Options["rehypePlugins"];
   components: Components;
   urlTransform?: Options["urlTransform"];
 }) {
-  const { text: replaced, formulas } = useMemo(() => extractMath(text), [text]);
+  // With math off a ```math fence stays the code block Markdown makes.
+  const { text: replaced, formulas } = useMemo(
+    () => extractMath(text, { fences: typeset }),
+    [text, typeset],
+  );
   const plugins = useMemo(
-    () => [...(rehypePlugins ?? []), rehypeFormulas(formulas)],
-    [rehypePlugins, formulas],
+    () => [
+      ...(rehypePlugins ?? []),
+      typeset ? rehypeFormulas(formulas) : rehypeFormulaSources(formulas),
+    ],
+    [rehypePlugins, formulas, typeset],
   );
   const withMath = useMemo<Components>(
     () => ({
@@ -114,7 +136,7 @@ export default function MathMarkdownBlock({
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
       rehypePlugins={plugins}
-      components={withMath}
+      components={typeset ? withMath : components}
       {...(urlTransform ? { urlTransform } : {})}
     >
       {replaced}

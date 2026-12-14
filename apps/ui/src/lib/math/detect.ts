@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { type ClipboardEvent, useSyncExternalStore } from "react";
 
 /**
  * The startup half of math in replies (ADR-149).
@@ -68,4 +68,20 @@ export function useMathRendering(): boolean {
     () => renderMath,
     () => true,
   );
+}
+
+type CopyHandler = (event: ClipboardEvent<HTMLElement>) => void;
+let mathCopyHandler: CopyHandler | null = null;
+
+/**
+ * The copy handler for a reply that may hold math. The math chunk installs
+ * the real one when it loads (`copy.ts`); until then no formula is on the
+ * page, so copying is left to the browser.
+ */
+export function copyMath(event: ClipboardEvent<HTMLElement>): void {
+  mathCopyHandler?.(event);
+}
+
+export function setMathCopyHandler(handler: CopyHandler): void {
+  mathCopyHandler = handler;
 }

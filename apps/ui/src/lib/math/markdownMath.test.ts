@@ -47,6 +47,8 @@ describe("extractMath", () => {
     const fence = "```math\nx^2\n```";
     const extracted = extractMath(`${fence}`);
     expect(extracted.formulas).toEqual([{ tex: "x^2", source: fence, display: true }]);
+    // With math off it stays a code block.
+    expect(extractMath(fence, { fences: false })).toEqual({ text: fence, formulas: [] });
     // Unclosed: it stays the code block Markdown reads.
     expect(extractMath("```math\nx^2").formulas).toEqual([]);
     expect(extractMath("```math\nx^2").text).toBe("```math\nx^2");
