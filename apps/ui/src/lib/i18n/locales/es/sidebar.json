@@ -366,6 +366,7 @@
     "agentOf": "Agente de {{harness}}",
     "cores_one": "{{cores}} núcleo",
     "cores_other": "{{cores}} núcleos",
+    "cores_many": "{{cores}} núcleos",
     "stop": "Detener",
     "stopping": "Deteniendo…",
     "stopped": "Detenido",
@@ -387,6 +388,7 @@
     "pillLabel": "{{title}}. {{details}}. Mostrar detalles",
     "rowMemory": "Usa {{size}} con poca memoria",
     "rowCpu_one": "Usa {{cores}} núcleo con el ordenador sobrecargado",
-    "rowCpu_other": "Usa {{cores}} núcleos con el ordenador sobrecargado"
+    "rowCpu_other": "Usa {{cores}} núcleos con el ordenador sobrecargado",
+    "rowCpu_many": "Usa {{cores}} núcleos con el ordenador sobrecargado"
   }
 }

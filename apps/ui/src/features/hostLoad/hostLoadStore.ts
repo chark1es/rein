@@ -97,34 +97,41 @@ export function useLoadCulprit(rowId: string, front: MachineKey | null): LoadAge
   return useSyncExternalStore(subscribe, read, read);
 }
 
-const wired = new WeakSet<ReinClient>();
+/** The computer each connection last spoke for. */
+const spokeFor = new WeakMap<ReinClient, MachineKey>();
 
 /**
- * Follows one computer's connection: its hello's state, each change after
- * it, and nothing once it is offline (what it said is stale by then).
- * `keyOf` names the connection's computer at the moment it is asked, or
- * null when it is no longer one.
+ * What one connection says about its computer's load: its hello's (the
+ * app's ready handler passes it) or a push. `key` is the connection's
+ * computer now, or null when it is no longer one. The computer in front can
+ * change while a connection lives: what it said goes with it.
  */
+export function noteHostLoad(app: ReinClient, key: MachineKey | null, load: HostLoad | null): void {
+  const last = spokeFor.get(app);
+  if (last !== undefined && last !== key) setHostLoad(last, null);
+  if (key === null) {
+    spokeFor.delete(app);
+    return;
+  }
+  spokeFor.set(app, key);
+  setHostLoad(key, load);
+}
+
+/** A connection went offline: what it said is stale. */
+export function forgetHostLoad(app: ReinClient): void {
+  const last = spokeFor.get(app);
+  if (last === undefined) return;
+  spokeFor.delete(app);
+  setHostLoad(last, null);
+}
+
+const wired = new WeakSet<ReinClient>();
+
+/** Follows one connection's pushes; `keyOf` names its computer when asked. */
 export function wireHostLoad(app: ReinClient, keyOf: () => MachineKey | null): void {
   if (wired.has(app)) return;
   wired.add(app);
-  // The computer in front can change while this connection lives: what it
-  // said goes with it.
-  let last: MachineKey | null = null;
-  const put = (load: HostLoad | null) => {
-    const key = keyOf();
-    if (last !== null && last !== key) setHostLoad(last, null);
-    last = key;
-    if (key !== null) setHostLoad(key, load);
-  };
-  app.onReady((info) => put(info.hostLoad ?? null));
-  app.onHostLoad((load) => put(load));
-  app.onStatus((connection) => {
-    if (connection.status === "offline" && last !== null) {
-      setHostLoad(last, null);
-      last = null;
-    }
-  });
+  app.onHostLoad((load) => noteHostLoad(app, keyOf(), load));
 }
 
 /** Resets the store between tests. */

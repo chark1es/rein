@@ -54,6 +54,7 @@ const fake = vi.hoisted(() => {
         handlers.available.push(listener);
         return () => undefined;
       },
+      onHostLoad: () => () => undefined,
       start() {
         client.started += 1;
       },

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
-import { wireHostLoad } from "@/features/hostLoad/hostLoadStore";
+import { forgetHostLoad, noteHostLoad, wireHostLoad } from "@/features/hostLoad/hostLoadStore";
 import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
@@ -2077,6 +2077,8 @@ function wireClient(app: ReinClient): void {
   app.followThreads(() => followedThreadIdsOf(app));
 
   app.onStatus((connection) => {
+    // What an offline computer said about its load is stale (ADR-140).
+    if (connection.status === "offline") forgetHostLoad(app);
     if (app !== client) {
       patchBackground(app, () => ({ connection }));
       const key = clientKeys.get(app);
@@ -2126,6 +2128,7 @@ function wireClient(app: ReinClient): void {
   });
 
   app.onReady((info) => {
+    noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     // A replay for the features bound to the front (`focusMachine`): this
     // connection already answered, and its list is already here.
     if (replayingReady) return;

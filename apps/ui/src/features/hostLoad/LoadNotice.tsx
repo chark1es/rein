@@ -45,7 +45,7 @@ import { machineName } from "@/hooks/use-inbox-input";
 import { useNow } from "@/hooks/use-now";
 import { toProtoError } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
-import { formatNumber, i18n } from "@/lib/i18n";
+import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { openThread, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
 import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
@@ -161,7 +161,7 @@ function useSubline(shown: Shown): string {
     return [shown.named ? name(target.machine) : null, ...parts].filter(Boolean).join(" · ");
   }
   return t("load.onComputers", {
-    computers: shown.targets.map((target) => name(target.machine)).join(", "),
+    computers: formatList(shown.targets.map((target) => name(target.machine))),
   });
 }
 

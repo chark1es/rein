@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { HostLoad } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 import { scopedThreadId } from "@/lib/store/machines";
 import {
+  forgetHostLoad,
   formatSize,
   getHostLoads,
   loadCulprit,
   loadWarns,
+  noteHostLoad,
   resetHostLoadsForTests,
   setHostLoad,
   wireHostLoad,
@@ -48,26 +49,27 @@ describe("the store", () => {
     expect(getHostLoads()).toEqual({});
   });
 
-  it("follows a connection's hello and pushes, and forgets it when it goes offline", () => {
-    const ready = new Set<(info: ReadyInfo) => void>();
+  it("keeps what each connection says, and forgets it when it goes offline", () => {
     const pushed = new Set<(load: HostLoad) => void>();
-    const status = new Set<(state: ConnectionSnapshot) => void>();
     const app = {
-      onReady: (listener: (info: ReadyInfo) => void) => ready.add(listener),
       onHostLoad: (listener: (load: HostLoad) => void) => pushed.add(listener),
-      onStatus: (listener: (state: ConnectionSnapshot) => void) => status.add(listener),
     } as unknown as ReinClient;
     wireHostLoad(app, () => "machine:a");
-    for (const listener of ready) listener({ hostLoad: heavy } as ReadyInfo);
+    // The hello's, as the app's ready handler passes it.
+    noteHostLoad(app, "machine:a", heavy);
     expect(getHostLoads()["machine:a"]).toBe(heavy);
     const calm = load({});
     for (const listener of pushed) listener(calm);
     expect(getHostLoads()["machine:a"]).toBe(calm);
-    for (const listener of status) listener({ status: "offline" } as ConnectionSnapshot);
+    forgetHostLoad(app);
     expect(getHostLoads()).toEqual({});
     // An older daemon's hello says nothing.
-    for (const listener of ready) listener({ hostLoad: null } as unknown as ReadyInfo);
+    noteHostLoad(app, "machine:a", null);
     expect(getHostLoads()).toEqual({});
+    // A connection that now speaks for another computer takes its word along.
+    noteHostLoad(app, "machine:a", heavy);
+    noteHostLoad(app, "local", calm);
+    expect(Object.keys(getHostLoads())).toEqual(["local"]);
   });
 });
 
