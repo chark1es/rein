@@ -216,6 +216,7 @@ function DemoPage({ tab }: { tab: BrowserTab }) {
     const parts = shadowParts(demoDocument(url));
     root.innerHTML = `<style>${parts.css}\n.page{min-height:100%}</style><div class="page">${parts.body}</div>`;
     element.setAttribute("data-url", url);
+    element.setAttribute("data-title", parts.title);
     attachDemoHost(tab.id, element, root);
     return () => attachDemoHost(tab.id, null, null);
   }, [tab.id, url]);

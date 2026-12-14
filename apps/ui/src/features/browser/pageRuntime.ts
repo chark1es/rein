@@ -57,6 +57,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     frame ? frame.getAttribute("data-url") || "" : String(win.location.href);
   const pageTitle = (): string => {
     if (!frame) return doc.title || "";
+    if (frame.getAttribute("data-title")) return frame.getAttribute("data-title");
     const title = root.querySelector("title");
     return title ? title.textContent || "" : "";
   };

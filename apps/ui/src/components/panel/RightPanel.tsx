@@ -1,4 +1,4 @@
-import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import { GlobeIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane } from "@/components/shell/lazyPanes";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
@@ -81,9 +81,12 @@ export function RightPanel({
               <span className="min-w-0 truncate">{t("panel.preview")}</span>
             </TabsTab>
             {/* The built-in browser (ADR-148); it says itself where it cannot run. */}
-            <TabsTab value="browser" className="shrink" title={t("panel.browser")}>
-              <span className="min-w-0 truncate">{t("panel.browser")}</span>
-            </TabsTab>
+            {/* An icon, so five text tabs keep their words at the panel's width. */}
+            <Tip label={t("panel.browser")}>
+              <TabsTab value="browser" className="shrink-0" aria-label={t("panel.browser")}>
+                <GlobeIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+              </TabsTab>
+            </Tip>
             <TabsTab value="subagents" className="shrink" title={t("panel.subagents")}>
               <span className="min-w-0 truncate">{t("panel.subagents")}</span>
               {subagentTotal > 0 ? <TabsCount>{formatNumber(subagentTotal)}</TabsCount> : null}

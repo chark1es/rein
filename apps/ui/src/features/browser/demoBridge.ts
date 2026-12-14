@@ -50,7 +50,9 @@ export function shadowParts(html: string): { css: string; body: string; title: s
   const css = [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)]
     .map((match) => match[1] ?? "")
     .join("\n")
-    .replace(/:root\s*\{/g, ":host{")
+    // A host's own styles lose to the app's, so the page's root rules go on
+    // the wrapper with its body's.
+    .replace(/:root\s*\{/g, ".page{")
     .replace(/(^|[}\s])body\s*\{/g, "$1.page{");
   const body = /<body[^>]*>([\s\S]*?)<\/body>/.exec(html)?.[1] ?? "";
   const title = /<title>([\s\S]*?)<\/title>/.exec(html)?.[1] ?? "";
