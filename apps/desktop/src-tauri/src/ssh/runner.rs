@@ -679,9 +679,8 @@ impl Ssh {
     /// Moves the staged release into place as `~/.rein/bin/reind`.
     pub fn install_staged(&self, target: &SshTarget) -> Result<(), Failure> {
         let dir = probe::INSTALL_DIR;
-        let script = format!(
-            "mv -f \"$HOME/{dir}/reind.staged\" \"$HOME/{dir}/reind\" && echo installed\n"
-        );
+        let script =
+            format!("mv -f \"$HOME/{dir}/reind.staged\" \"$HOME/{dir}/reind\" && echo installed\n");
         let output = self.script(target, &script, QUICK_TIMEOUT)?;
         if output.code == Some(0) {
             Ok(())
@@ -713,13 +712,15 @@ impl Ssh {
         binary: &HostBinary,
     ) -> Result<Offer, Failure> {
         let staged = *binary == HostBinary::Staged;
-        let first = self.mint(target, binary, 0).and_then(|minted| match &minted {
-            Minted::Outdated(outdated) => match outdated.busy() {
-                Some(problem) => Err(Failure::new(FailureKind::DaemonBusy, problem)),
-                None => Ok(minted),
-            },
-            _ => Ok(minted),
-        });
+        let first = self
+            .mint(target, binary, 0)
+            .and_then(|minted| match &minted {
+                Minted::Outdated(outdated) => match outdated.busy() {
+                    Some(problem) => Err(Failure::new(FailureKind::DaemonBusy, problem)),
+                    None => Ok(minted),
+                },
+                _ => Ok(minted),
+            });
         let first = match first {
             Ok(minted) => minted,
             Err(failure) => {
@@ -1164,7 +1165,10 @@ mod tests {
             }
             assert!(!dir.path().join("restarted").exists(), "not restarted");
             assert!(!dir.path().join("installed").exists(), "not replaced");
-            assert!(dir.path().join("discarded").exists(), "the staged copy goes");
+            assert!(
+                dir.path().join("discarded").exists(),
+                "the staged copy goes"
+            );
         }
     }
 

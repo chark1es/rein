@@ -11,8 +11,10 @@ All notable changes to rein are recorded here. The format follows
   SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a
   password), shows a new computer's key fingerprint before trusting it, and **Test connection**
   says which harnesses its login shell is missing. It then installs a signed reind there (or
-  keeps a newer one), starts it, and connects through an SSH tunnel the app keeps open and
-  reconnects after sleep. **Remove** revokes this app on the computer and closes the tunnel.
+  keeps a newer one), starts it (an older one is replaced and restarted only while no turn runs
+  there), and connects through an SSH tunnel the app keeps open and reconnects after sleep.
+  **Pair again** shows when the computer refused this app. **Remove** revokes every key this app
+  paired with the computer and closes the tunnel.
   It says when rein would stop while you're signed out of the computer (`loginctl
   enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. Linux and
   macOS computers. See docs/computers.md (ADR-142).
