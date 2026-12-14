@@ -1008,6 +1008,15 @@ impl McpSessionProvider for McpService {
     fn revoke_thread(&self, thread_id: &ThreadId) -> usize {
         self.hub.revoke_thread(thread_id)
     }
+
+    fn take_app_call(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        input: Option<&Value>,
+    ) -> Option<rein_protocol::McpAppRef> {
+        self.hub.take_app_call(thread_id, name, input)
+    }
 }
 
 /// Adapter that writes owner-side remote calls to the daemon audit trail.

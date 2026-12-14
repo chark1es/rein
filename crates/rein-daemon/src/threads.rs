@@ -121,6 +121,19 @@ pub trait McpSessionProvider: Send + Sync {
         let _ = thread_id;
         0
     }
+
+    /// The MCP App a finished tool call rendered (ADR-149): the hub ran the
+    /// call for this thread and the tool declares a `ui://` view. Each call
+    /// is handed out once. The default has no hub and no apps.
+    fn take_app_call(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        input: Option<&serde_json::Value>,
+    ) -> Option<rein_protocol::McpAppRef> {
+        let _ = (thread_id, name, input);
+        None
+    }
 }
 
 /// Resolves what one configured ACP agent really offers.
@@ -18714,7 +18727,22 @@ impl Inner {
                         });
                     }
                 }
-                HarnessEvent::ToolCall { tool_call } => {
+                HarnessEvent::ToolCall { mut tool_call } => {
+                    // A finished call of a tool with an MCP App carries the
+                    // app, so the thread can show it under the call (ADR-149).
+                    if tool_call.mcp_app.is_none()
+                        && matches!(
+                            tool_call.status,
+                            ToolCallStatus::Completed | ToolCallStatus::Failed
+                        )
+                        && let Some(mcp) = self.mcp.get()
+                    {
+                        tool_call.mcp_app = mcp.take_app_call(
+                            &thread_id,
+                            &tool_call.name,
+                            tool_call.input.as_ref(),
+                        );
+                    }
                     if let Some(active) = record.active.as_mut() {
                         // Any observed call is evidence the provider worked on
                         // this prompt, including one that has already finished
@@ -24085,6 +24113,117 @@ mod tests {
         }
     }
 
+    /// Hands out an MCP App for a finished `mcp__rein__chart__show` call and
+    /// records every name it was asked about.
+    struct AppMcp(std::sync::Mutex<Vec<String>>);
+
+    impl McpSessionProvider for AppMcp {
+        fn prepare(&self, _harness: HarnessKind, _thread_id: &ThreadId) -> Option<McpSession> {
+            None
+        }
+
+        fn take_app_call(
+            &self,
+            _thread_id: &ThreadId,
+            name: &str,
+            _input: Option<&serde_json::Value>,
+        ) -> Option<rein_protocol::McpAppRef> {
+            self.0.lock().unwrap().push(name.to_owned());
+            (name == "mcp__rein__chart__show").then(|| rein_protocol::McpAppRef {
+                server: "chart".into(),
+                tool: "show".into(),
+                resource_uri: "ui://chart/app.html".into(),
+                arguments: serde_json::json!({"n": 3}),
+                result: serde_json::json!({"content": [], "isError": false}),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_mcp_app_call_carries_its_app_into_the_transcript() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let started_at = chrono::Utc::now();
+        let tool = |id: &str, name: &str, status| rein_protocol::ToolCall {
+            tool_call_id: id.into(),
+            name: name.into(),
+            status,
+            summary: String::new(),
+            input: Some(serde_json::json!({"n": 3})),
+            output: None,
+            started_at,
+            completed_at: None,
+            stats: None,
+            mcp_app: None,
+        };
+        let harness = FakeHarness::with_session_scripts(vec![vec![
+            HarnessEvent::ToolCall {
+                tool_call: tool("t1", "mcp__rein__chart__show", ToolCallStatus::Running),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: tool("t1", "mcp__rein__chart__show", ToolCallStatus::Completed),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: tool("t2", "Bash", ToolCallStatus::Completed),
+            },
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+            },
+        ]]);
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mcp = Arc::new(AppMcp(std::sync::Mutex::new(Vec::new())));
+        manager.set_mcp_provider(Arc::clone(&mcp) as Arc<dyn McpSessionProvider>);
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "draw it"))
+            .await
+            .expect("create");
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match next_event(&mut events).await.event {
+                    Event::ToolCall { tool_call, .. } => seen.push(tool_call),
+                    Event::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn completed");
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen[0].mcp_app.is_none(),
+            "a running call has no result yet"
+        );
+        let app = seen[1]
+            .mcp_app
+            .as_ref()
+            .expect("the finished call carries its app");
+        assert_eq!(app.resource_uri, "ui://chart/app.html");
+        assert!(seen[2].mcp_app.is_none());
+        assert_eq!(
+            *mcp.0.lock().unwrap(),
+            vec!["mcp__rein__chart__show".to_owned(), "Bash".to_owned()],
+            "only finished calls are looked up"
+        );
+
+        let snapshot = manager
+            .get_thread_transcript(&created.thread_id, 0)
+            .await
+            .expect("transcript");
+        let kept = snapshot.events.iter().any(|event| {
+            matches!(
+                &event.event,
+                Event::ToolCall { tool_call, .. }
+                    if tool_call.mcp_app.as_ref().is_some_and(|app| app.server == "chart")
+            )
+        });
+        assert!(kept, "the app is journaled with the call");
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_proxy_routed_session_keeps_its_mcp_token() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -27970,6 +28109,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            mcp_app: None,
         };
         harness_events.emit(HarnessEvent::ToolCall {
             tool_call: tool(ToolCallStatus::Running),
@@ -36677,6 +36817,7 @@ mod tests {
                     started_at,
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             },
             HarnessEvent::Plan {
@@ -36988,6 +37129,7 @@ mod tests {
                         started_at,
                         completed_at: None,
                         stats: None,
+                        mcp_app: None,
                     },
                 })
                 .await;
@@ -37612,6 +37754,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            mcp_app: None,
         };
         injector.emit(HarnessEvent::ToolCall {
             tool_call: tool(ToolCallStatus::Running),
@@ -40611,6 +40754,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                mcp_app: None,
             },
         };
         let harness = FakeHarness::with_events(vec![
@@ -40694,6 +40838,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                mcp_app: None,
             },
         };
         let text = |text: &str| HarnessEvent::TextDelta { text: text.into() };
@@ -48678,6 +48823,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: Some(chrono::Utc::now()),
             stats: None,
+            mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {
             content: "run the tests".into(),

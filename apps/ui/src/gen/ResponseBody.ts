@@ -69,6 +69,8 @@ import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
 import type { MachineAppearance } from "./MachineAppearance";
+import type { McpAppDocument } from "./McpAppDocument";
+import type { McpAppToolInfo } from "./McpAppToolInfo";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
@@ -933,7 +935,23 @@ tools: Array<McpToolInfo>, } | { "type": "mcp_call",
 /**
  * Flattened result.
  */
-result: McpTestCallResult, } | { "type": "mcp_approvals", 
+result: McpTestCallResult, } | { "type": "mcp_app_document", 
+/**
+ * The part and what the document declares.
+ */
+document: McpAppDocument, } | { "type": "mcp_app_tool", 
+/**
+ * Callability and read-only hint.
+ */
+info: McpAppToolInfo, } | { "type": "mcp_app_tool_result", 
+/**
+ * `CallToolResult` JSON.
+ */
+result: unknown, } | { "type": "mcp_app_resource", 
+/**
+ * `contents` array.
+ */
+contents: unknown[], } | { "type": "mcp_approvals", 
 /**
  * Pending requests, oldest first.
  */

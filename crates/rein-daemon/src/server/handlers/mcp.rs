@@ -44,6 +44,13 @@ pub(super) async fn handle(
             refuse_remote_confirm(conn.origin.is_remote())?;
             conn.state.mcp.handle(request).await
         }
+        ClientRequest::Mcp {
+            request:
+                request @ (McpRequest::ReadAppDocument { .. }
+                | McpRequest::GetAppTool { .. }
+                | McpRequest::CallAppTool { .. }
+                | McpRequest::ReadAppResource { .. }),
+        } => app_request(conn, request).await,
         ClientRequest::Mcp { request } => conn.state.mcp.handle(request).await,
         ClientRequest::McpList => conn.state.mcp.handle(McpRequest::ListServers).await,
         ClientRequest::McpUpsert { input } => {
@@ -53,6 +60,87 @@ pub(super) async fn handle(
             conn.state.mcp.handle(McpRequest::Remove { name }).await
         }
         other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+/// The thread an MCP App request names, and the MCP scope its harness has
+/// (ADR-149): an app reaches its server only as far as the thread's own agent
+/// could.
+async fn app_scope(
+    conn: &Connection,
+    thread_id: &rein_protocol::ThreadId,
+) -> Result<rein_mcp::session::McpScope, ProtoError> {
+    let meta = conn
+        .state
+        .manager
+        .thread_meta(thread_id)
+        .await
+        .ok_or_else(|| {
+            ProtoError::plain(
+                rein_protocol::ProtoErrorCode::NotFound,
+                format!("thread {thread_id} is not on this computer"),
+            )
+        })?;
+    Ok(rein_mcp::session::McpScope::harness(
+        meta.harness,
+        conn.state.mcp.hub().local_host().clone(),
+        Some(thread_id.clone()),
+    ))
+}
+
+/// Answers one MCP App request under its thread's scope.
+async fn app_request(conn: &Connection, request: McpRequest) -> Result<ResponseBody, ProtoError> {
+    let hub = conn.state.mcp.hub();
+    let error = rein_mcp::hub::HubError::into_proto;
+    match request {
+        McpRequest::ReadAppDocument {
+            thread_id,
+            server,
+            resource_uri,
+            offset,
+            digest,
+        } => {
+            let scope = app_scope(conn, &thread_id).await?;
+            hub.read_app_document(&scope, &server, &resource_uri, offset, digest.as_deref())
+                .await
+                .map(|document| ResponseBody::McpAppDocument { document })
+                .map_err(error)
+        }
+        McpRequest::GetAppTool {
+            thread_id,
+            server,
+            tool,
+        } => {
+            let scope = app_scope(conn, &thread_id).await?;
+            hub.app_tool_info(&scope, &server, &tool)
+                .await
+                .map(|info| ResponseBody::McpAppTool { info })
+                .map_err(error)
+        }
+        McpRequest::CallAppTool {
+            thread_id,
+            server,
+            tool,
+            arguments,
+        } => {
+            let scope = app_scope(conn, &thread_id).await?;
+            hub.call_app_tool(&scope, &server, &tool, arguments)
+                .await
+                .map(|result| ResponseBody::McpAppToolResult { result })
+                .map_err(error)
+        }
+        McpRequest::ReadAppResource {
+            thread_id,
+            server,
+            uri,
+        } => {
+            let scope = app_scope(conn, &thread_id).await?;
+            hub.read_app_resource(&scope, &server, &uri)
+                .await
+                .map(|contents| ResponseBody::McpAppResource { contents })
+                .map_err(error)
+        }
+        other => conn.state.mcp.handle(other).await,
     }
 }
 

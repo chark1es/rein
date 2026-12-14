@@ -6182,6 +6182,7 @@ mod tests {
                     started_at: Utc::now(),
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             },
             Event::Plan {
@@ -6671,6 +6672,7 @@ mod tests {
             started_at,
             completed_at: Some(started_at),
             stats: None,
+            mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {
             content: "look".into(),

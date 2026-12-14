@@ -7,6 +7,7 @@ import type { McpServerInput } from "./McpServerInput";
 import type { McpSharePolicy } from "./McpSharePolicy";
 import type { McpSyncResolution } from "./McpSyncResolution";
 import type { OutsideAgentLevel } from "./OutsideAgentLevel";
+import type { ThreadId } from "./ThreadId";
 
 /**
  * One MCP operation from the UI.
@@ -169,4 +170,73 @@ decision: ApprovalDecision,
 /**
  * Level to grant, when approving.
  */
-level: OutsideAgentLevel | null, };
+level: OutsideAgentLevel | null, } | { "type": "set_apps_enabled", 
+/**
+ * Server name.
+ */
+name: string, 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "read_app_document", 
+/**
+ * Thread whose tool call rendered the app; its MCP scope applies.
+ */
+thread_id: ThreadId, 
+/**
+ * Server namespace from [`McpAppRef::server`].
+ */
+server: string, 
+/**
+ * `ui://` resource from [`McpAppRef::resource_uri`].
+ */
+resource_uri: string, 
+/**
+ * Byte offset of the part to read; `0` fetches the document.
+ */
+offset: number, 
+/**
+ * The first part's digest; a later part is refused if the document
+ * changed in between.
+ */
+digest?: string, } | { "type": "get_app_tool", 
+/**
+ * Thread whose MCP scope applies.
+ */
+thread_id: ThreadId, 
+/**
+ * The app's server.
+ */
+server: string, 
+/**
+ * Unqualified tool name.
+ */
+tool: string, } | { "type": "call_app_tool", 
+/**
+ * Thread whose MCP scope applies.
+ */
+thread_id: ThreadId, 
+/**
+ * The app's server.
+ */
+server: string, 
+/**
+ * Unqualified tool name.
+ */
+tool: string, 
+/**
+ * JSON arguments.
+ */
+arguments: unknown, } | { "type": "read_app_resource", 
+/**
+ * Thread whose MCP scope applies.
+ */
+thread_id: ThreadId, 
+/**
+ * The app's server.
+ */
+server: string, 
+/**
+ * Resource URI as the server names it.
+ */
+uri: string, };
