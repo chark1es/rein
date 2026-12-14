@@ -1657,7 +1657,10 @@ async fn cancelling_a_step_paused_at_a_limit_disarms_its_resume_and_frees_the_sl
         detail.steps[0].thread_id.is_some()
     })
     .await;
-    assert!(!armed().await, "the cancelled step's auto-resume is still armed");
+    assert!(
+        !armed().await,
+        "the cancelled step's auto-resume is still armed"
+    );
     assert!(
         !manager
             .thread_turn_state(&thread)

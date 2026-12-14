@@ -195,7 +195,11 @@ impl ManagerAgentHost {
             .get_thread(thread_id, 0)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        let events: Vec<Event> = snapshot.events.into_iter().map(|event| event.event).collect();
+        let events: Vec<Event> = snapshot
+            .events
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
         Ok(lineage(&events))
     }
 
@@ -574,7 +578,10 @@ mod tests {
     fn a_silent_continuation_does_not_inherit_an_earlier_reply() {
         let events = log(vec![
             typed("t1").into(),
-            vec![said("t1", "first answer"), ended("t1", TurnStatus::Interrupted)],
+            vec![
+                said("t1", "first answer"),
+                ended("t1", TurnStatus::Interrupted),
+            ],
             // The restart's continuation finished without saying anything.
             opened("t2", restart_continue_item_id(&turn("t1"))).into(),
             vec![ended("t2", TurnStatus::Completed)],
