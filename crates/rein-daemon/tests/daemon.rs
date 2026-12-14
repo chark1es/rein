@@ -421,6 +421,7 @@ impl Client {
                 | ServerFrame::ProjectCloneEvent { .. }
                 | ServerFrame::LocalServersChanged { .. }
                 | ServerFrame::TunnelClosed { .. }
+                | ServerFrame::DeviceStreamEnded { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }

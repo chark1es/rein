@@ -8,6 +8,7 @@ import type { AutoResumePolicy } from "./AutoResumePolicy";
 import type { BlobRange } from "./BlobRange";
 import type { DeviceId } from "./DeviceId";
 import type { DeviceInfo } from "./DeviceInfo";
+import type { DevicesRequest } from "./DevicesRequest";
 import type { DictationSettings } from "./DictationSettings";
 import type { DiffAgainst } from "./DiffAgainst";
 import type { ForgeAgentTarget } from "./ForgeAgentTarget";
@@ -2399,7 +2400,11 @@ host: HostId, } | { "type": "local_servers",
 /**
  * The operation.
  */
-request: LocalServersRequest, } | { "type": "set_machine_appearance", 
+request: LocalServersRequest, } | { "type": "devices", 
+/**
+ * The operation.
+ */
+request: DevicesRequest, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */

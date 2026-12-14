@@ -10,6 +10,7 @@ import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
+import type { DevicesView } from "./DevicesView";
 import type { DictationSettings } from "./DictationSettings";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
@@ -344,6 +345,12 @@ daemon_boot_id?: string,
  * update instead of sending a request it cannot parse.
  */
 local_servers?: boolean, 
+/**
+ * Whether the daemon answers `Devices` requests and sends
+ * `device_frame` binary frames (ADR-153). An older daemon omits it
+ * (`false`); a client then says the computer needs an update.
+ */
+devices?: boolean, 
 /**
  * This machine's load warnings (ADR-140); later changes come as
  * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
@@ -1344,6 +1351,14 @@ custom: boolean, } | { "type": "ack" } | { "type": "local_servers",
 view: LocalServersView, } | { "type": "tunnel_opened", 
 /**
  * The binary stream id for this tunnel, unique on the connection.
+ */
+stream_id: number, } | { "type": "devices", 
+/**
+ * The list as this connection sees it.
+ */
+view: DevicesView, } | { "type": "device_watch", 
+/**
+ * The binary stream id for this watch, unique on the connection.
  */
 stream_id: number, } | { "type": "preview_tunnel_settings", 
 /**
