@@ -173,7 +173,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
-            tx,
+            tx: tx.clone(),
             origin,
             watches: HashMap::new(),
             chunks: HashMap::new(),
@@ -182,6 +182,7 @@ mod tests {
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
             setup_client: client,
+            local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
         };
         (connection, rx)
     }

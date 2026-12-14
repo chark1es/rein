@@ -154,6 +154,8 @@ pub struct AppState {
     pub memory: Arc<crate::memory::MemoryService>,
     /// Whether this machine is usually on (ADR-115).
     pub uptime: Arc<crate::uptime::UptimeTracker>,
+    /// Dev servers threads started, and the preview tunnel setting (ADR-139).
+    pub local_servers: Arc<crate::local_servers::LocalServerService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1122,6 +1124,9 @@ struct Connection {
     /// This connection as harness setup tells clients apart: a sign-in's
     /// prompt goes only to the connection that started it (ADR-116).
     setup_client: Arc<crate::harness_setup::SetupClient>,
+    /// The preview tunnels this connection opened and the thread whose
+    /// dev servers it follows (ADR-139).
+    local_servers: Arc<crate::local_servers::ConnectionServers>,
 }
 
 impl Connection {
@@ -1581,6 +1586,7 @@ where
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
         thread_watch: Arc::default(),
         setup_client,
+        local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1813,6 +1819,24 @@ impl Connection {
             return None;
         }
 
+        // A dev-server watch waits for a scan, and a tunnel for a dial
+        // (ADR-139); answer them from their own task.
+        if handlers::local_servers::defers_reply(&body) {
+            handlers::local_servers::spawn_deferred(
+                id,
+                body,
+                handlers::local_servers::Deferred {
+                    service: Arc::clone(&self.state.local_servers),
+                    devices: Arc::clone(&self.state.devices),
+                    origin: self.origin.clone(),
+                    servers: Arc::clone(&self.local_servers),
+                    tx: self.tx.clone(),
+                    frame_limit: self.frame_limit(),
+                },
+            );
+            return None;
+        }
+
         // Adding a skills.sh package runs the skills CLI, which downloads;
         // answer it from its own task so this socket keeps serving frames.
         if let Some(host) = handlers::skills::defers_reply(&body) {
@@ -1992,6 +2016,7 @@ impl Connection {
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
+                            local_servers: true,
                         })
                     }
                 }
@@ -3067,12 +3092,38 @@ impl Connection {
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error.into_proto()))),
                 }
             }
+            // Preview tunnel bytes and credit (ADR-139). Stream ids are this
+            // connection's own, so a frame can only reach a tunnel it opened;
+            // the scope is checked again because the device's grant can
+            // change while the tunnel is open.
+            BinaryKind::TunnelData | BinaryKind::TunnelAck => {
+                if let Err(error) = crate::remote::authorize_scope(
+                    &self.state.devices,
+                    &self.origin,
+                    PairScope::Terminal,
+                ) {
+                    self.local_servers.tunnels.close(frame.stream_id);
+                    return Some(Outbound::Text(binary_error_frame(seq, error)));
+                }
+                if frame.kind == BinaryKind::TunnelAck {
+                    self.local_servers.tunnels.ack(frame.stream_id, frame.seq);
+                    return None;
+                }
+                match self
+                    .local_servers
+                    .tunnels
+                    .data(frame.stream_id, frame.payload)
+                {
+                    Ok(()) => None,
+                    Err(error) => Some(Outbound::Text(binary_error_frame(seq, error))),
+                }
+            }
             other => Some(Outbound::Text(binary_error_frame(
                 seq,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input and blob_chunk; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data and tunnel_ack; output is daemon-to-client",
                 ),
             ))),
         }
@@ -4283,7 +4334,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
-            tx,
+            tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             chunks: HashMap::new(),
@@ -4292,6 +4343,7 @@ mod tests {
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
+            local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
         };
         (connection, rx)
     }

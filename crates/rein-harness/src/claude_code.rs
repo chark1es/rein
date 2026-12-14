@@ -699,6 +699,10 @@ impl ClaudeCodeSession {
 
 #[async_trait]
 impl HarnessSession for ClaudeCodeSession {
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
     fn session_instructions_applied(&self) -> bool {
         self.instructions.is_some()
     }

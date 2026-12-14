@@ -990,6 +990,10 @@ struct Inner {
     /// appends to let through first, and the message.
     append_failure: std::sync::Mutex<Option<(usize, String)>>,
     threads: Mutex<HashMap<String, ThreadHandle>>,
+    /// The harness process each live session runs as, with the session's
+    /// generation, for the thread's dev-server list (ADR-139). An entry whose
+    /// session has gone is dropped the next time it is read.
+    session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, u32)>>,
     /// Client start id → the thread it created, for every thread that has one.
     ///
     /// Filled from the journal at restore and by each create, so a start a
@@ -5390,6 +5394,7 @@ impl ThreadManager {
             append_failure: std::sync::Mutex::new(None),
             emit_lock: Arc::new(Mutex::new(())),
             threads: Mutex::new(HashMap::new()),
+            session_processes: std::sync::Mutex::new(HashMap::new()),
             start_index: std::sync::Mutex::new(HashMap::new()),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -6421,6 +6426,12 @@ impl ThreadManager {
     /// thread list across a reconnect only while this id is unchanged.
     pub fn boot_id(&self) -> &str {
         &self.inner.boot_id
+    }
+
+    /// The harness process of every thread whose session is live, for the
+    /// dev-server list (ADR-139).
+    pub async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
+        self.inner.session_processes().await
     }
 
     /// The journal's random id, which `Hello` reports so a client's saved
@@ -13629,6 +13640,61 @@ impl Inner {
         })
     }
 
+    /// The harness process of every thread whose session is live (ADR-139).
+    ///
+    /// An entry is checked against its thread's slot: one whose session ended
+    /// or was replaced is dropped, so a recycled process id never names a
+    /// thread. A record that is busy right now keeps its entry; the next read
+    /// checks it.
+    async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
+        let entries: Vec<(ThreadId, (u64, u32))> = self
+            .session_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(thread, entry)| (thread.clone(), *entry))
+            .collect();
+        let handles = self.threads.lock().await;
+        let mut live = Vec::with_capacity(entries.len());
+        let mut gone = Vec::new();
+        for (thread_id, (generation, pid)) in entries {
+            let Some(handle) = handles.get(thread_id.as_str()) else {
+                gone.push((thread_id, generation));
+                continue;
+            };
+            let current = match handle.try_lock() {
+                Ok(record) => match &record.session {
+                    SessionSlot::Live {
+                        generation: current,
+                        ..
+                    } => Some(*current == generation),
+                    SessionSlot::None | SessionSlot::Starting(_) => Some(false),
+                },
+                Err(_) => None,
+            };
+            if current == Some(false) {
+                gone.push((thread_id, generation));
+            } else {
+                live.push((thread_id, pid));
+            }
+        }
+        drop(handles);
+        if !gone.is_empty() {
+            let mut processes = self
+                .session_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (thread_id, generation) in gone {
+                // Only the entry that was checked: a session that started
+                // since has a newer generation and stays.
+                if processes.get(&thread_id).map(|entry| entry.0) == Some(generation) {
+                    processes.remove(&thread_id);
+                }
+            }
+        }
+        live
+    }
+
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
         self.threads
             .lock()
@@ -15741,6 +15807,7 @@ impl Inner {
         let stream = session.events();
         let health = session.transport_health();
         let controls = session.controls();
+        let process_id = session.process_id();
         let session: SharedSession = Arc::new(Mutex::new(session));
         // No settings lock here: it is not what keeps a value the person picked
         // while the harness was booting. The only write below that could undo
@@ -15771,6 +15838,12 @@ impl Inner {
                 ceiling: turn.ceiling(),
                 grant: turn.grant().cloned(),
             };
+            if let Some(pid) = process_id {
+                self.session_processes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(thread_id.clone(), (generation, pid));
+            }
             record.native_memory = native_memory.take();
             // A new session that names a catalogue replaces the last one; a
             // session that names none leaves it alone, because the harness and

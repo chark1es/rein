@@ -813,6 +813,16 @@ pub trait HarnessSession: Send {
         None
     }
 
+    /// The process the harness CLI runs as, when this session has its own.
+    ///
+    /// The daemon lists the ports that this process's descendants listen on
+    /// as the thread's dev servers (ADR-139); the process's own ports are the
+    /// harness's, not the thread's. Adapters without a child process of their
+    /// own keep the default.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
     /// A hint for the orb/glyph state derived from the harness's own activity.
     ///
     /// The daemon's projection owns the authoritative state; this is the
