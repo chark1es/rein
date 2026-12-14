@@ -676,7 +676,9 @@ async fn the_switches_and_the_pairing_registry_keep_to_their_own_files() {
     );
 }
 
-#[tokio::test]
+// Multi-threaded like the daemon, so a forwarder that is not held back
+// races the reply on another worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_viewer_joining_a_live_loop_gets_its_reply_before_its_first_still() {
     let fake = Fake::new();
     let data = tempfile::tempdir().unwrap();
@@ -688,7 +690,7 @@ async fn a_viewer_joining_a_live_loop_gets_its_reply_before_its_first_still() {
 
     // The loop runs and holds a still: a second viewer, on another
     // connection and on the same one, is told its stream id first.
-    for _ in 0..5 {
+    for _ in 0..20 {
         let (tx2, mut rx2) = mpsc::channel(16);
         let second = ConnectionDevices::new(tx2);
         let id = watch_on(&second, &service, &mut rx2).await;
