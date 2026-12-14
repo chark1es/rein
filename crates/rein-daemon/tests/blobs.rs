@@ -269,6 +269,7 @@ impl Client {
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }
@@ -474,6 +475,7 @@ async fn thread_messages_carry_attachment_metadata_and_materialise_a_path() {
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");
@@ -880,6 +882,7 @@ async fn thread_whose_agent_wrote(client: &mut Client, reply: &str) -> rein_prot
             start_from_origin: false,
             chat: false,
             start_id: None,
+            group: None,
         })
         .await
         .expect("create thread");

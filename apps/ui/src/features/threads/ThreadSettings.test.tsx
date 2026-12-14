@@ -103,6 +103,19 @@ describe("Settings → Threads → Auto-settle", () => {
     expect(days.value).toBe("14");
   });
 
+  it("never sends a Thread groups switch it did not change (ADR-145)", async () => {
+    // Another device may have turned Thread groups on since this one read
+    // the settings; an unrelated save leaves the stored switch alone.
+    stored = { ...stored, thread_groups: false };
+    render(<AutoSettleSettings />);
+    const keep = await screen.findByRole("switch", { name: "Keep threads with a pull request" });
+    await act(async () => {
+      fireEvent.click(keep);
+    });
+    await waitFor(() => expect(sent().at(-1)?.keep_pull_requests).toBe(true));
+    expect(sent().at(-1)).not.toHaveProperty("thread_groups");
+  });
+
   it("refuses a day count outside 1 to 90 and puts the saved one back", async () => {
     render(<AutoSettleSettings />);
     const days = (await screen.findByRole("spinbutton", {

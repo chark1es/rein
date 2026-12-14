@@ -2,12 +2,14 @@ import {
   AlarmClockOffIcon,
   CircleCheckIcon,
   GitBranchIcon,
+  Layers2Icon,
   type LucideIcon,
   MessageSquareDashedIcon,
   MoreHorizontalIcon,
   PinIcon,
   PinOffIcon,
   RotateCcwIcon,
+  UngroupIcon,
 } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -52,6 +54,8 @@ export type RowDrag = {
   lifted: boolean;
   /** What dropping it here would do; shown on the lifted row. */
   verb: DropVerb | null;
+  /** A second thing the same drop does (leaving its group), shown after `verb`. */
+  alsoVerb?: DropVerb | null;
   /** A range action is sweeping over this row. */
   swept: boolean;
 };
@@ -62,6 +66,8 @@ const VERB_ICONS: Record<DropVerb, LucideIcon> = {
   settle: CircleCheckIcon,
   unsettle: RotateCcwIcon,
   wake: AlarmClockOffIcon,
+  group: Layers2Icon,
+  ungroup: UngroupIcon,
 };
 
 type ThreadRowProps = {
@@ -310,6 +316,7 @@ export function ThreadRow({
   const RowActionIcon = rowAction?.icon;
   const lifted = drag?.lifted ?? false;
   const VerbIcon = drag?.verb ? VERB_ICONS[drag.verb] : null;
+  const AlsoIcon = drag?.verb && drag.alsoVerb ? VERB_ICONS[drag.alsoVerb] : null;
 
   return (
     <Menu>
@@ -420,6 +427,13 @@ export function ThreadRow({
                   <span className="q-row-verb">
                     <VerbIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
                     {t(`drag.verbs.${drag.verb}`)}
+                    {drag.alsoVerb && AlsoIcon ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <AlsoIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+                        {t(`drag.verbs.${drag.alsoVerb}`)}
+                      </>
+                    ) : null}
                   </span>
                 ) : null
               ) : (

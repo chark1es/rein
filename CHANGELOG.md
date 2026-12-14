@@ -24,6 +24,16 @@ All notable changes to rein are recorded here. The format follows
   keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
+- **Thread groups (Labs).** Turn on **Settings → Labs → Thread groups** for a computer to keep
+  threads with a shared goal together in the sidebar, across projects and computers, as in T3
+  Code. Add a thread from its menu, the palette or by dragging it onto a group; take it out the
+  same way. A group's heading folds away and then says its most urgent status, and its menu
+  renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
+  A group whose threads are all settled is no longer offered. Each computer has its own switch,
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back and has sent its
+  up-to-date list; an ungroup delivered late leaves threads added to the group since, and a
+  late pin skips a thread that left the group. Unpin group offers one Undo for the whole group.
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
