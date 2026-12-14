@@ -10644,7 +10644,9 @@ its own computer, and every client merges members by id.
   says its most urgent status (needs you, then unread, then working) where the count was, and the
   thread on screen stays visible. The heading's ⋯ and its right-click (a long press on the phone)
   offer New thread in group, Rename group…, Pin group or Unpin group, and Ungroup. Pin group pins
-  the threads under the heading; Unpin group unpins every pinned member, snoozed ones too (T3),
+  the threads under the heading, plus a member elsewhere only when an unpin is queued or in
+  flight for it (pinning wakes a snoozed thread and reopens a settled one, so a member with
+  nothing queued is never touched); Unpin group unpins every pinned member, snoozed ones too (T3),
   whether or not it asks first. Its one Undo covers the whole operation: it pins back the threads
   already unpinned and cancels each unpin still waiting for an offline computer (one sent
   meanwhile is followed by a pin). Undo claims name a thread by its computer and that computer's
@@ -10664,8 +10666,9 @@ has no order key of its own, and moving its members' keys across computers is a 
 Settled and Snoozed do not show group headings. There is no multi-select, so Add to group acts
 on one thread. Agents get no group tools yet. The New thread in group draft shares the project's
 draft text, with a line saying which group it joins and a button to start it outside the group.
-Moving the draft to another computer or project keeps its group, and keeps the choice to start
-outside it; on a computer with groups off (or an older daemon) it starts outside the group, says
+Moving the draft to another computer or project, or to a chat ("or start without a project"),
+keeps its group, and keeps the choice to start outside it; every such move goes through one
+helper (`moveDraftTo` / `moveDraftToChat`), and a source test keeps the screen's controls on it; on a computer with groups off (or an older daemon) it starts outside the group, says
 so, and joins again if it moves back. The phone can start a thread in a group.
 
 **Consequences.**

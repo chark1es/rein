@@ -31,8 +31,8 @@ use groups there.
   on the open thread.
 - **New thread in group** (the heading's menu or the palette) opens a draft in the project of the
   group's newest thread. A line above the box says which group it joins; the × starts it outside
-  the group. Moving the draft to another computer or project keeps the group (or your choice to
-  leave it out). On a computer with Thread groups off, it starts outside the group and says so.
+  the group. Moving the draft to another computer or project, or choosing **or start without a
+  project**, keeps the group (or your choice to leave it out). On a computer with Thread groups off, it starts outside the group and says so.
 - **Forks join their source's group.** Forking a thread that has no group puts both in a new group
   named after it. Subagents and side chats never join a group, because they list under their
   thread.
@@ -50,7 +50,9 @@ thread you have open stays visible.
 
 The heading's ⋯ (or a right-click, or a long press on the phone) has **New thread in group**,
 **Rename group…**, **Pin group** (or **Unpin group** in Pinned) and **Ungroup**. Pin acts on every
-thread under the heading. **Unpin group** unpins every pinned thread in the group, snoozed ones
+thread under the heading, and leaves the group's threads under other headings alone: pinning a
+snoozed thread would wake it, and pinning a settled one would reopen it. (The one exception is a
+thread with an unpin still on its way to its computer; Pin group cancels it.) **Unpin group** unpins every pinned thread in the group, snoozed ones
 too, and one **Undo** puts them all back, including those on a computer that is offline: their
 unpin is cancelled before it is sent. With **Confirm before unpinning** on (Settings → Threads),
 **Unpin group** asks once for the whole group.
