@@ -2,6 +2,8 @@
  * Code-block highlighting (ADR-150). Loaded with Shiki, on the first code
  * block, so none of it is in the startup bundle.
  */
+import { codeToHtml, createCssVariablesTheme } from "shiki";
+
 import { TOKEN_CODE_THEME } from "./themeIds";
 
 /**
@@ -41,15 +43,14 @@ export const CODE_TOKEN_COLORS = {
   "ansi-bright-white": "fg",
 } as const;
 
-type Shiki = typeof import("shiki");
-type ShikiTheme = ReturnType<Shiki["createCssVariablesTheme"]>;
+type ShikiTheme = ReturnType<typeof createCssVariablesTheme>;
 
 let tokenTheme: ShikiTheme | null = null;
 
 /** What Shiki is given for `name`: a bundled theme's name, or rein's token theme. */
-function themeFor(name: string, shiki: Shiki): string | ShikiTheme {
+function themeFor(name: string): string | ShikiTheme {
   if (name !== TOKEN_CODE_THEME) return name;
-  tokenTheme ??= shiki.createCssVariablesTheme({
+  tokenTheme ??= createCssVariablesTheme({
     name: TOKEN_CODE_THEME,
     variableDefaults: Object.fromEntries(
       Object.entries(CODE_TOKEN_COLORS).map(([key, token]) => [key, `var(--${token})`]),
@@ -61,6 +62,5 @@ function themeFor(name: string, shiki: Shiki): string | ShikiTheme {
 
 /** `code` highlighted as `language` in the Shiki theme `name`. */
 export async function highlightCode(code: string, language: string, name: string) {
-  const shiki = await import("shiki");
-  return shiki.codeToHtml(code, { lang: language, theme: themeFor(name, shiki) });
+  return codeToHtml(code, { lang: language, theme: themeFor(name) });
 }

@@ -174,12 +174,12 @@
       "contrast": "Text on the page: {{ratio}}:1",
       "lowContrast": "Text on the page is {{ratio}}:1, below 4.5:1. Pick a darker text or a lighter page to keep it readable.",
       "unreadable": {
-        "message": "{{where}}, some text can’t reach 4.5:1 on these colors, even after rein adjusts it. {{advice}}{{accent}}",
+        "message": "{{where}}, some text stays under 4.5:1 even after rein adjusts it. {{advice}}{{accent}}",
         "light": "In light mode",
         "dark": "In dark mode",
-        "both": "In light and dark mode",
-        "advice": "Bring the page and sidebar closer in lightness, and further from the text.",
-        "accent": " A different accent can help too."
+        "both": "In both modes",
+        "advice": "Bring the page and sidebar closer in lightness and further from the text.",
+        "accent": " Another accent may help."
       },
       "export": "Export JSON",
       "import": "Import JSON",

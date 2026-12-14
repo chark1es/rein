@@ -179,7 +179,7 @@
         "message": "{{where}}, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}{{accent}}",
         "light": "En modo claro",
         "dark": "En modo oscuro",
-        "both": "En los modos claro y oscuro",
+        "both": "En ambos modos",
         "advice": "Acerca la luminosidad de la página y la barra lateral, y aléjala de la del texto.",
         "accent": " Otro color de acento también puede ayudar."
       },

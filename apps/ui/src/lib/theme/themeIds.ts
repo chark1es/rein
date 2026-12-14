@@ -29,8 +29,6 @@ export const QUIET_THEME_COLOR: Readonly<Record<Mode, string>> = {
   dark: "#131416",
 };
 
-const GITHUB = { light: "github-light-default", dark: "github-dark-default" } as const;
-
 /**
  * The code-block theme that paints with the page's own syntax tokens
  * (`--syn-kw` and the rest), which palette.ts lifts over 4.5:1 on the sunk
@@ -38,23 +36,18 @@ const GITHUB = { light: "github-light-default", dark: "github-dark-default" } as
  * block suits every palette.
  */
 export const TOKEN_CODE_THEME = "rein-tokens";
-const TOKENS = { light: TOKEN_CODE_THEME, dark: TOKEN_CODE_THEME } as const;
 
 /**
- * The Shiki themes code blocks use with each built-in. A fixed theme stays
- * only where a test shows its colours read on that theme's sunk surface:
- * GitHub's comment grey falls under 4.5:1 on Paper's and Graphite's.
+ * The Shiki theme code blocks use for a palette in `mode`. A fixed theme
+ * stays only where a test shows its colours read on that theme's sunk
+ * surface: Quiet's GitHub pair and High contrast's. GitHub's comment grey
+ * falls under 4.5:1 on Paper's and Graphite's, and a custom page can be
+ * any colour, so those paint with the theme's own tokens.
  */
-const CODE_THEMES: Record<BuiltInId, Record<Mode, string>> = {
-  quiet: GITHUB,
-  paper: TOKENS,
-  contrast: { light: "github-light-high-contrast", dark: "github-dark-high-contrast" },
-  graphite: TOKENS,
-};
-
-/** The Shiki theme code blocks use for a palette in `mode`. */
 export function paletteCodeTheme(id: PaletteId, mode: Mode): string {
-  return (id === "custom" ? TOKENS : CODE_THEMES[id])[mode];
+  if (id === "quiet") return `github-${mode}-default`;
+  if (id === "contrast") return `github-${mode}-high-contrast`;
+  return TOKEN_CODE_THEME;
 }
 
 /** Whether `value` is a plain `#rrggbb` colour, the only form a custom theme stores. */

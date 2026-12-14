@@ -60,13 +60,6 @@ export function withoutComments(css: string): string {
   return out;
 }
 
-/**
- * CSS's own whitespace (CSS Syntax §4.2): space, tab and the newlines. A
- * no-break space or any other Unicode space is part of a URL, not padding
- * around it, so it is never trimmed (JavaScript's `\s` and `trim()` would).
- */
-const LEADING_SPACE = /^[ \t\n\r\f]+/;
-
 /** CSS with its escapes decoded, so `\75rl(` reads as `url(`. */
 function unescapeCss(css: string): string {
   return css
@@ -82,8 +75,10 @@ function problemIn(css: string): CustomCssProblem | null {
   if (text.includes("@import")) return "import";
   if (/image-set\s*\(|(^|[^a-z-])src\s*\(/.test(text)) return "imageSet";
   for (const match of text.matchAll(/url\s*\([ \t\n\r\f]*(['"]?)([^)'"]*)/g)) {
-    // Only CSS whitespace is padding; the URL parser drops it too.
-    const target = (match[2] ?? "").replace(LEADING_SPACE, "");
+    // Only CSS whitespace (space, tab, newlines; CSS Syntax §4.2) is padding,
+    // as the URL parser agrees. A no-break space or other Unicode space is
+    // part of the address, so JavaScript's `\s` and `trim()` are not used.
+    const target = (match[2] ?? "").replace(/^[ \t\n\r\f]+/, "");
     if (!target.startsWith("data:") && !target.startsWith("#")) return "url";
   }
   return null;

@@ -81,31 +81,29 @@ describe("the theme editor's warning (ADR-150)", () => {
 
   it("says when the colours leave some text unreadable, and in which mode", () => {
     edit(SPLIT);
-    const warning = screen.getByText(/some text can’t reach 4\.5:1 on these colors/);
+    const warning = screen.getByText(/some text stays under 4\.5:1/);
     expect(warning.textContent).toMatch(/^In light mode,/);
   });
 
   it("says nothing when rein can keep it all readable", () => {
     edit(GREY);
-    expect(screen.queryByText(/some text can’t reach 4\.5:1/)).toBeNull();
+    expect(screen.queryByText(/some text stays under 4\.5:1/)).toBeNull();
   });
 
   it("warns about dark mode while the light colours are on screen (council r2)", () => {
     edit(GREY, { bg: "#111111", side: "#eeeeee", fg: "#f4f4f4", accent: "#1f6fd1" });
-    const warning = screen.getByText(/some text can’t reach 4\.5:1/);
+    const warning = screen.getByText(/some text stays under 4\.5:1/);
     expect(warning.textContent).toMatch(/^In dark mode,/);
   });
 
   it("names both modes when both fall short", () => {
     edit(SPLIT, { bg: "#111111", side: "#eeeeee", fg: "#f4f4f4", accent: "#1f6fd1" });
-    expect(screen.getByText(/some text can’t reach 4\.5:1/).textContent).toMatch(
-      /^In light and dark mode,/,
-    );
+    expect(screen.getByText(/some text stays under 4\.5:1/).textContent).toMatch(/^In both modes,/);
   });
 
   it("points at the page and sidebar, not the accent, when the accent is fine (council r2)", () => {
     edit(SPLIT);
-    const warning = screen.getByText(/some text can’t reach 4\.5:1/).textContent ?? "";
+    const warning = screen.getByText(/some text stays under 4\.5:1/).textContent ?? "";
     expect(warning).toContain("Bring the page and sidebar closer in lightness");
     expect(warning).not.toMatch(/accent/i);
   });
@@ -117,7 +115,7 @@ describe("the theme editor's warning (ADR-150)", () => {
     expect(unreadableWarning({ light: fine, dark: fine }, t)).toBeNull();
     expect(unreadableWarning({ light: short(["fg-3"]), dark: fine }, t)).not.toMatch(/accent/);
     expect(unreadableWarning({ light: fine, dark: short(["accent-tx"]) }, t)).toMatch(
-      /^In dark mode,.*further from the text\. A different accent can help too\.$/,
+      /^In dark mode,.*further from the text\. Another accent may help\.$/,
     );
   });
 });
