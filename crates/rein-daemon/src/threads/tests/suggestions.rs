@@ -38,7 +38,10 @@ async fn finished(kind: HarnessKind) -> Setup {
     manager.set_limit_gauge(Arc::clone(&gauge) as Arc<dyn AccountLimitGauge>);
     let mut events = manager.subscribe();
     let created = manager
-        .create_thread(new_thread(host, workspace.path(), "fix the test"))
+        .create_thread(NewThread {
+            harness: kind,
+            ..new_thread(host, workspace.path(), "fix the test")
+        })
         .await
         .expect("create");
     assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
@@ -290,7 +293,10 @@ async fn harnesses_without_suggestions_get_no_gate() {
         let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
         manager
-            .create_thread(new_thread(host, workspace.path(), "hello"))
+            .create_thread(NewThread {
+                harness: kind,
+                ..new_thread(host, workspace.path(), "hello")
+            })
             .await
             .expect("create");
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
