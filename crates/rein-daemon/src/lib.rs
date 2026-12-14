@@ -65,6 +65,7 @@ pub mod issue_links;
 pub mod journal;
 pub mod legacy;
 pub mod linear;
+pub mod machine_appearance;
 pub mod mcp;
 pub mod mcp_peers;
 pub mod mcp_server;

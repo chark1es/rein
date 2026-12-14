@@ -265,6 +265,7 @@ impl Client {
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
                 | ServerFrame::HostLoadChanged { .. }
+                | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }

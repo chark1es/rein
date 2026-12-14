@@ -65,7 +65,8 @@ export type CommandId =
   | "nav.forward"
   | "focus.next"
   | "focus.previous"
-  | "panel.maximize";
+  | "panel.maximize"
+  | "appearance.reset";
 
 /**
  * A command's name is not kept here: it lives once, per language, in the
@@ -557,6 +558,15 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "panel.maximize",
     group: "Panels",
     binding: "mod+alt+e",
+    inInputs: true,
+  },
+  {
+    // The way back from a theme or custom CSS that broke the page
+    // (ADR-150): Quiet, custom CSS off. Works from any field, since a broken
+    // sheet may leave nothing else to click.
+    id: "appearance.reset",
+    group: "General",
+    binding: "mod+shift+alt+0",
     inInputs: true,
   },
 ];

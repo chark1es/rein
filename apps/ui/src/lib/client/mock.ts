@@ -38,6 +38,8 @@ import type {
   LimitStatus,
   LimitsReport,
   LimitWindow,
+  MachineAppearance,
+  MachineColor,
   McpImportPreview,
   McpRequest,
   McpServerInput,
@@ -160,6 +162,9 @@ const PAIR_SCOPE_ORDER: readonly PairScope[] = ["view", "approve", "terminal", "
 const NETWORK_PORT = 47810;
 
 const iso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
+/** The colour each mock computer wears in the demo (ADR-150). */
+const MOCK_COMPUTER_COLORS: Record<string, MachineColor> = { atlas: "teal", orion: "violet" };
+
 /** The mock account's atlas (`remoteStore`), which the plain mock daemon is. */
 const MOCK_ATLAS_MACHINE_ID = "mock-machine-atlas";
 
@@ -2249,6 +2254,7 @@ class MockDaemon {
   /** Settings → Labs → Rewind files with Edit from here, off by default. */
   private rewindFilesEnabled = false;
   private gitForkPrs = false;
+  private appearance: MachineAppearance = { color: null };
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
   private usageHiddenModels = new Set<string>();
@@ -2384,6 +2390,9 @@ class MockDaemon {
       // on both, at different paths (ADR-134).
       this.projects = mockComputerProjects(computer.host);
     }
+    // Demo colours for the dev account's computers (ADR-150), so the sidebar
+    // shows their marks; the plain mock daemon is atlas.
+    this.appearance = { color: MOCK_COMPUTER_COLORS[computer?.host ?? "atlas"] ?? null };
     this.mcpServers = buildMcpServers();
     this.skillInventory = buildSkillInventory();
     this.skillConflicts = buildSkillConflicts();
@@ -2709,6 +2718,8 @@ class MockDaemon {
             not_applied_version: null,
           },
           ...(this.hostLoad ? { host_load: this.hostLoad } : {}),
+          machine_appearance: true,
+          appearance: this.appearance,
         });
         return;
       case "force_stop_agent": {
@@ -2725,6 +2736,15 @@ class MockDaemon {
             () => this.handlers.onMessage(wire({ kind: "host_load_changed", load: next })),
             400,
           );
+        }
+        return;
+      }
+      case "set_machine_appearance": {
+        this.appearance = body.appearance;
+        this.ok(frame.id, { type: "machine_appearance", appearance: this.appearance });
+        if (!this.disposed) {
+          const pushed: ServerFrame = { kind: "machine_appearance", appearance: this.appearance };
+          this.handlers.onMessage(wire(pushed));
         }
         return;
       }

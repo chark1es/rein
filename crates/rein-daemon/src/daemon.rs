@@ -478,6 +478,10 @@ impl DaemonBuilder {
         let git_settings = Arc::new(crate::git_settings::GitSettingsStore::open(
             &self.config.data_dir,
         ));
+        // This computer's colour, shown on every device that connects (ADR-150).
+        let machine_appearance = Arc::new(crate::machine_appearance::MachineAppearanceStore::open(
+            &self.config.data_dir,
+        ));
 
         // Scheduled tasks share the journal so the timer, secrets and run
         // history survive a restart. The runner starts once the worktree
@@ -1059,6 +1063,7 @@ impl DaemonBuilder {
             worktree_settings,
             rewind_settings,
             git_settings,
+            machine_appearance,
             hosts,
             terminals,
             blobs,
@@ -1101,6 +1106,7 @@ pub struct Daemon {
     worktree_settings: Arc<crate::worktrees::settings::WorktreeSettingsStore>,
     rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
     git_settings: Arc<crate::git_settings::GitSettingsStore>,
+    machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
     hosts: Arc<HostInventory>,
     terminals: Arc<TerminalManager>,
     blobs: Arc<BlobStore>,
@@ -1429,6 +1435,7 @@ impl Daemon {
             worktree_settings: Arc::clone(&self.worktree_settings),
             rewind_settings: Arc::clone(&self.rewind_settings),
             git_settings: Arc::clone(&self.git_settings),
+            machine_appearance: Arc::clone(&self.machine_appearance),
             hosts,
             terminals: Arc::clone(&self.terminals),
             blobs: Arc::clone(&self.blobs),

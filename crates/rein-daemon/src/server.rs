@@ -82,6 +82,8 @@ pub struct AppState {
     pub rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
     /// This machine's Labs switch for git actions (fork pull requests).
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
+    /// This computer's colour (ADR-150).
+    pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
     /// Daemon-owned PTY terminals.
@@ -1995,6 +1997,8 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             host_load: Some(self.state.host_load.current()),
+                            machine_appearance: true,
+                            appearance: self.state.machine_appearance.get(),
                         })
                     }
                 }

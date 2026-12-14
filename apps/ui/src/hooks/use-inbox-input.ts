@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from "react";
-import type { ThreadSummary } from "@/gen";
+import type { MachineColor, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import type { InboxInput } from "@/lib/inbox";
 import { useApp } from "@/lib/store/appStore";
@@ -40,6 +40,8 @@ export type RowMachine = {
   name: string;
   /** Its rein-connect machine id, for its face: the same one Settings → Hosts shows. */
   seed: string;
+  /** Its colour (ADR-150), when it has one. */
+  color?: MachineColor | null;
 };
 
 /**
@@ -62,7 +64,12 @@ export function useRowMachine(): (thread: ThreadSummary) => RowMachine | null {
       const key = machineOfRow(thread.thread_id, focus);
       if (key === null) return null;
       const seed = machineIdOf(key) ?? own ?? key;
-      return { key, name: machineName(key, machines[key]?.name), seed };
+      return {
+        key,
+        name: machineName(key, machines[key]?.name),
+        seed,
+        color: machines[key]?.color ?? null,
+      };
     },
     [count, focus, machines, own],
   );

@@ -26,6 +26,7 @@ pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
+pub(super) mod machine_appearance;
 pub(super) mod mcp;
 pub(super) mod memory;
 pub(super) mod network_access;
@@ -120,6 +121,7 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     HostLoad => host_load,
+    MachineAppearance => machine_appearance,
 }
 
 /// Spawns every registered service's forwarder for one connection.
