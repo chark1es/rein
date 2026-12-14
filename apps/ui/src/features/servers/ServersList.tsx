@@ -1,10 +1,10 @@
 /**
- * The Servers list in a thread's Preview tab (ADR-139): every port the
+ * The Servers list in a thread's Preview tab (ADR-158): every port the
  * thread's agent or terminals listen on, with Open.
  */
 
 import { ExternalLinkIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
@@ -16,7 +16,7 @@ import { isPhoneApp } from "@/lib/platform/phoneStart";
 import { getClient, openPreview } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { type BlockedReason, type OpenPlan, planFor, serverPreview } from "./openServer";
-import type { ServersState } from "./serversStore";
+import { type ServersState, useThreadServers } from "./serversStore";
 
 /** `localhost:5173`, the label a server goes by everywhere. */
 export function serverLabel(port: number): string {
@@ -69,7 +69,7 @@ function ServerRow({
     setBusy(true);
     setError(null);
     try {
-      const preview = await serverPreview(getClient(), threadId, server, plan);
+      const preview = await serverPreview(getClient(), threadId, server, plan, where);
       if (where === "browser") await openExternalUrl(preview.url);
       else openPreview(label, threadId, preview);
     } catch (caught) {
@@ -162,4 +162,14 @@ export function ServersList({ threadId, state }: { threadId: string; state: Serv
       ) : null}
     </section>
   );
+}
+
+/** The Servers list of `threadId`, watched while it shows. */
+export function ServersSection({ threadId }: { threadId: string }) {
+  const state = useThreadServers(threadId);
+  // An opened page mounts at once and takes its forward before it retires.
+  useEffect(() => {
+    void import("./ServerPage").catch(() => undefined);
+  }, []);
+  return <ServersList threadId={threadId} state={state} />;
 }

@@ -1,4 +1,4 @@
-//! Local forwards for preview tunnels (ADR-139), shared by the desktop and
+//! Local forwards for preview tunnels (ADR-158), shared by the desktop and
 //! phone shells (the phone includes this file by path).
 //!
 //! The app opens a dev server that runs on another computer by asking for a

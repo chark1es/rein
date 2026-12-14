@@ -114,7 +114,7 @@ jobs:
               - 'deploy/site.*'
               - 'PRIVACY.md'
             # The desktop and mobile shells are their own Cargo workspaces; their
-            # one path dependency on crates/* is the preview forward (ADR-139).
+            # one path dependency on crates/* is the preview forward (ADR-158).
             # tauri-desktop tests both.
             desktop:
               - *ci
@@ -135,7 +135,7 @@ jobs:
               - 'apps/mobile/**'
               - 'scripts/mobile-android.sh'
               - 'scripts/gradle-maven-mirror.sh'
-              # Native code the phone compiles from outside apps/mobile (ADR-139).
+              # Native code the phone compiles from outside apps/mobile (ADR-158).
               - 'apps/desktop/src-tauri/src/port_forward.rs'
               - 'crates/rein-port-forward/**'
               - 'rust-toolchain.toml'
@@ -145,7 +145,7 @@ jobs:
               - *js
               - 'apps/mobile/**'
               - 'scripts/mobile-ios-notifications.sh'
-              # Native code the phone compiles from outside apps/mobile (ADR-139).
+              # Native code the phone compiles from outside apps/mobile (ADR-158).
               - 'apps/desktop/src-tauri/src/port_forward.rs'
               - 'crates/rein-port-forward/**'
               - 'rust-toolchain.toml'

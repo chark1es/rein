@@ -79,7 +79,7 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
-/** Requests only a daemon that reports `hello.local_servers` understands (ADR-139). */
+/** Requests only a daemon that reports `hello.local_servers` understands (ADR-158). */
 const LOCAL_SERVER_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["local_servers"]);
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
 const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
@@ -1262,7 +1262,7 @@ export class ReinClient {
 
   /**
    * Whether the daemon last reached lists a thread's dev servers and opens
-   * preview tunnels (ADR-139). `false` before the first hello and for an
+   * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
    */
   get localServers(): boolean {
@@ -1285,7 +1285,7 @@ export class ReinClient {
   /**
    * The daemon connection behind this client ended: its socket closed, a new
    * one replaced it, or the client stopped. Whatever lived on that connection
-   * (preview tunnels, ADR-139) is gone. A `degraded` path that keeps its
+   * (preview tunnels, ADR-158) is gone. A `degraded` path that keeps its
    * encrypted session is not an end: the daemon still holds the connection.
    */
   onSessionEnd(listener: () => void): () => void {
@@ -1305,7 +1305,7 @@ export class ReinClient {
     for (const listener of [...this.sessionEndListeners]) listener();
   }
 
-  /** A preview tunnel this client opened closed (ADR-139). */
+  /** A preview tunnel this client opened closed (ADR-158). */
   onTunnelClosed(
     listener: (closed: { streamId: number; reason: TunnelCloseReason }) => void,
   ): () => void {
@@ -1986,7 +1986,7 @@ export class ReinClient {
     }
 
     // Dev servers of the thread this client watches, and its tunnels'
-    // closes (ADR-139); neither is replayed.
+    // closes (ADR-158); neither is replayed.
     if (frame.kind === "local_servers_changed") {
       emitLocalServersFrame(this, frame.view);
       return;

@@ -1,5 +1,5 @@
 /**
- * Demo mode's dev server page (ADR-139): what a forwarded Vite app looks
+ * Demo mode's dev server page (ADR-158): what a forwarded Vite app looks
  * like, so the demo and its screenshots show the Preview tab doing its job.
  * Only demo mode frames it; a real server's page always comes from the server.
  */

@@ -33,7 +33,7 @@ interface talks to:
   shape the generated native projects;
 - native code the phone compiles from outside its folder: the preview forward's
   IPC (`apps/desktop/src-tauri/src/port_forward.rs`, a `#[path]` module) and
-  `crates/rein-port-forward` (a path dependency), ADR-139.
+  `crates/rein-port-forward` (a path dependency), ADR-158.
   `node scripts/ota-fingerprint.mjs --self-test` runs in CI and fails when a
   `#[path]` module or path dependency of the phone crate is not listed.
 

@@ -4,7 +4,7 @@ When an agent or a terminal in a thread starts a dev server (`npm run dev`, `pyt
 http.server`, `cargo run` with a web UI), the thread's **Preview** tab lists it under
 **Servers**, and **Open** shows the page right there, whichever device you are on. This page
 describes what is listed, how a page reaches another device, and what you can switch off. The
-decision record is ADR-139 in [decisions.md](decisions.md).
+decision record is ADR-158 in [decisions.md](decisions.md).
 
 ## What is listed
 
@@ -22,9 +22,10 @@ decision record is ADR-139 in [decisions.md](decisions.md).
 - How ports are read: `/proc/net/tcp{,6}` and `/proc/<pid>/fd` on Linux; `ps` and `lsof` on macOS;
   `GetExtendedTcpTable` and a Toolhelp process snapshot on Windows. Only the processes a thread
   owns have their sockets read.
-- **No polling from the app.** The panel asks the computer to watch one thread; the daemon pushes
-  a new list only when it changes. While no panel watches, the daemon scans nothing; while one
-  does, it scans every two seconds. `REIN_PORT_DISCOVERY=0` in the daemon's environment turns
+- **No polling from the app.** The panel asks the computer to watch the thread; the daemon pushes
+  a new list only when it changes. A forwarded page that is still in use (in the app or in your
+  browser) keeps its own thread watched too. While nothing watches, the daemon scans nothing;
+  while something does, it scans every two seconds. `REIN_PORT_DISCOVERY=0` in the daemon's environment turns
   discovery off, and the list says so.
 
 ## Opening a page
@@ -39,10 +40,16 @@ decision record is ADR-139 in [decisions.md](decisions.md).
 - The page runs on its own origin (`localhost:<port>` or `127.0.0.1:<forward>`), never the app's:
   it cannot read rein, its storage or its cookies, and it cannot navigate the app's window. It
   keeps its own storage and scripts, as a dev server needs.
-- A forward lasts until its server is gone (the list drops it, or the computer refuses a tunnel
-  to it), the tunnel is turned off, the computer is removed from the app, the app's page reloads
-  or takes an interface update, or the app quits. That holds whether or not the Preview tab is
-  open, so a page you opened in your browser keeps working after the panel closes. A forward
+- A forward opened in the Preview tab lasts while the tab shows its page. One you opened in your
+  browser lasts until its server is gone, whether or not the Preview tab is open.
+- **A restart is not "gone".** A server that drops out of the list, or a tunnel the computer
+  refuses, starts a ten-second grace; the forward stops only if the server is still not listed
+  when it ends. So a dev server that restarts on save (`node --watch`, nodemon, Django's
+  `runserver`) keeps its page and its address. A forward stops at once when the tunnel is turned
+  off or the device may not tunnel, when the computer is removed from the app, when the app's
+  page reloads or takes an interface update, or when the app quits.
+- **Reload** on a server page opens it through a live forward: if the old one stopped (the server
+  was down for longer than the grace), it starts a new one and the page moves to its address. A forward
   outlives a dropped connection: the page's next request opens a new tunnel on the new
   connection, and a connection that is only degraded (same encrypted session, path coming back)
   keeps its open sockets. Any program on your device can connect to a forward's port while it is
@@ -55,13 +62,13 @@ decision record is ADR-139 in [decisions.md](decisions.md).
   an IPv6 one, never "the other family first". The client names a thread and a port, never a
   host, so the tunnel is not a general proxy: a port the thread did not start, another thread's
   port and any other address are refused before anything is dialled.
-- **Ownership is checked right before each dial.** The daemon trusts its list only while a panel
-  watches the thread and the last scan worked and is under four seconds old; otherwise it scans
-  again first. A scan that fails or times out refuses the tunnel, so a port another process took
-  since the list was read is never reached. The Preview tab keeps watching while one of the
-  thread's server pages is open.
+- **Ownership is checked right before each dial.** The daemon trusts its list when it names this
+  thread's port and the last scan worked and is under four seconds old, so a page's burst of
+  connections waits for one scan; otherwise it scans again first. A scan that fails or times out
+  refuses the tunnel, so a port another process took since the list was read is never reached.
 - A connection holds at most 64 tunnels, counting the ones still opening; an open waiting for a
-  scan or a dial ends as soon as the setting is turned off or the connection closes.
+  scan or a dial ends as soon as the setting is turned off or the connection closes, and never
+  dials after it.
 - Bytes travel as `tunnel_data` binary frames inside the same end-to-end encrypted connection as
   everything else (direct or through the relay; see [transport.md](transport.md)). Each direction
   has a 256 KiB credit window acknowledged with `tunnel_ack` frames, so a slow phone slows the
@@ -83,7 +90,9 @@ decision record is ADR-139 in [decisions.md](decisions.md).
 
 The panel sheet always has a **Preview** segment. With nothing open it shows the thread's servers,
 or why there are none to show: nothing running, the tunnel turned off on that computer, or a
-computer that needs a newer rein. An open file or server page has a button back to the list.
+computer that needs a newer rein, and says a preview comes from an HTML file in a message or a
+server in the list (the phone has no Files tab). An open file or server page has a button back to
+the list. Closing the sheet retires the page's forward.
 Android's app bridge carries bytes as JSON; the phone's forward accepts that as well as raw bytes.
 
 ## Older computers

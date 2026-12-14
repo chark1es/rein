@@ -29,7 +29,7 @@ use tauri::plugin::PluginHandle;
 
 mod device_info;
 mod ota;
-/// Local forwards for preview tunnels (ADR-139), the same code as the desktop's.
+/// Local forwards for preview tunnels (ADR-158), the same code as the desktop's.
 #[path = "../../../desktop/src-tauri/src/port_forward.rs"]
 mod port_forward;
 mod preview;

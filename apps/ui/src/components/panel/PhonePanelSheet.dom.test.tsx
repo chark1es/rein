@@ -2,7 +2,7 @@
 
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServersState } from "@/features/servers/serversStore";
 import type { LocalServersView, ThreadSummary } from "@/gen";
 import { closePreview, getState, openPreview } from "@/lib/store/appStore";
@@ -92,8 +92,21 @@ async function sheet(initialTab: "changes" | "preview") {
       <PhonePanelSheet thread={thread} initialTab={initialTab} onClose={() => undefined} />,
     ),
   );
+  await settle();
   return container;
 }
+
+// The Servers list loads on first use; loaded here, React's lazy part
+// resolves within a tick.
+beforeAll(async () => {
+  await import("@/features/servers/ServersList");
+});
+
+/** Lets the Servers list, which loads on first use, land. */
+const settle = () =>
+  act(async () => {
+    for (let step = 0; step < 5; step += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 
 const tab = (label: string) =>
   [...document.querySelectorAll("[role=tab]")].find((element) => element.textContent === label);
@@ -147,6 +160,7 @@ describe("the phone sheet's Preview segment", () => {
     expect(back).not.toBeNull();
     act(() => back?.click());
     expect(getState().ui.preview).toBeNull();
+    await settle();
     expect(container.textContent).toContain("No servers running");
   });
 });

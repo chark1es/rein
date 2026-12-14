@@ -1,5 +1,5 @@
 /**
- * How a dev server's page opens on this device (ADR-139).
+ * How a dev server's page opens on this device (ADR-158).
  *
  * - The same computer (the plain loopback connection): `http://localhost:<port>/`.
  * - Another computer, from the desktop or phone app: through a local forward
@@ -15,6 +15,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { type ForwardBridge, shellForwardBridge } from "@/lib/platform/portForward";
 import type { ServerPreview } from "@/lib/store/appStore";
+import { holdServers, latestServers } from "./serversStore";
 import { type ActiveForward, linkFor, startForward } from "./tunnelForward";
 
 /** Why a server cannot open here. */
@@ -71,23 +72,49 @@ export function planFor(client: ReinClient, view: LocalServersView): OpenPlan {
 /**
  * Open forwards, per client and `thread|port`, so a second Open reuses one.
  *
- * A forward lives on its own, apart from any list on screen: a page opened in
- * the system browser keeps using it after the panel closes. So it is stopped
- * by what ends its use, whether or not a view watches the thread:
+ * A forward lives apart from any list on screen: a page opened in the system
+ * browser keeps using it after the panel closes. Its life follows what lasts,
+ * never a single sample:
  *
- * - its server is gone from the thread's list (`stopGoneForwards`, while a
- *   view watches), or the computer refuses a tunnel to it outright;
- * - the computer turns the tunnel off (a watched view says so, or any of the
- *   client's tunnels closes as `turned_off`);
- * - the client stops (its computer was removed or replaced);
- * - the page reloads or the interface updates: the shell's forwards are
- *   stopped when the bridge first starts (`shellForwardBridge`).
+ * - it holds its own watch of its thread (`holdServers`), so it hears its
+ *   server and the tunnel whether or not a panel is open;
+ * - a server missing from the list, or a tunnel the computer refuses
+ *   (`forbidden`), starts a grace period ([`GONE_GRACE_MS`]); the forward
+ *   stops only if the port is still not listed when it ends, so a dev server
+ *   that restarts on save keeps its page;
+ * - it stops at once when the computer says the tunnel is turned off or not
+ *   permitted, when the client stops (its computer was removed or replaced),
+ *   or when the page reloads or the interface updates (the shell's forwards
+ *   are stopped when the bridge first starts, `shellForwardBridge`);
+ * - a forward opened in the app retires once no view shows its page; one
+ *   handed to the system browser is kept until its server is gone or the
+ *   tunnel is off.
  */
+type Forward = {
+  threadId: string;
+  port: number;
+  started: Promise<ActiveForward>;
+  /** Handed to the system browser: kept without a view. */
+  external: boolean;
+  /** The port went missing; the forward stops if it still is when this fires. */
+  missing: ReturnType<typeof setTimeout> | null;
+  retire: ReturnType<typeof setTimeout> | null;
+  /** Releases the forward's watch of its thread. */
+  release: () => void;
+};
+
 type ClientForwards = {
-  open: Map<string, Promise<ActiveForward>>;
+  open: Map<string, Forward>;
+  /** Views showing each `thread|port` page; outlives the forward behind it. */
+  uses: Map<string, number>;
   /** Unsubscribes from the client's stop and tunnel-close events. */
   off: () => void;
 };
+
+/** How long a port may be missing before its forward stops. */
+export const GONE_GRACE_MS = 10_000;
+/** How long an in-app forward waits for a view before it retires. */
+export const RETIRE_MS = 3_000;
 
 const forwards = new WeakMap<ReinClient, ClientForwards>();
 
@@ -108,6 +135,7 @@ function forwardsOf(client: ReinClient): ClientForwards {
   });
   entry = {
     open: new Map(),
+    uses: new Map(),
     off: () => {
       offStop();
       offClosed();
@@ -117,20 +145,73 @@ function forwardsOf(client: ReinClient): ClientForwards {
   return entry;
 }
 
-/** Stops one forward, if it is still the one registered under `id`. */
-function stopForward(client: ReinClient, id: string, started: Promise<ActiveForward>): void {
+function clearTimers(forward: Forward): void {
+  if (forward.missing) clearTimeout(forward.missing);
+  if (forward.retire) clearTimeout(forward.retire);
+  forward.missing = null;
+  forward.retire = null;
+}
+
+/** Stops one forward, if it is still the one registered under its key. */
+function stopForward(client: ReinClient, forward: Forward): void {
   const entry = forwards.get(client);
-  if (!entry || entry.open.get(id) !== started) return;
+  const id = key(forward.threadId, forward.port);
+  if (!entry || entry.open.get(id) !== forward) return;
   entry.open.delete(id);
-  stopStarted(started);
+  clearTimers(forward);
+  forward.release();
+  stopStarted(forward.started);
+}
+
+function listed(view: LocalServersView | null, port: number): boolean {
+  return !!view && view.servers.some((server) => server.port === port);
+}
+
+/** The port is missing (or refused): stop when the grace ends, unless it is back. */
+function startGrace(client: ReinClient, forward: Forward): void {
+  if (forward.missing) return;
+  forward.missing = setTimeout(() => {
+    forward.missing = null;
+    const view = latestServers(client, forward.threadId);
+    // No answer yet (a reconnect): the next one decides.
+    if (!view) return;
+    if (view.tunnel !== "available" || !listed(view, forward.port)) stopForward(client, forward);
+  }, GONE_GRACE_MS);
+}
+
+function heard(client: ReinClient, forward: Forward, view: LocalServersView): void {
+  if (view.tunnel !== "available") {
+    // Turned off or not permitted: the computer said so, not a sample.
+    stopForward(client, forward);
+    return;
+  }
+  if (listed(view, forward.port)) {
+    if (forward.missing) clearTimeout(forward.missing);
+    forward.missing = null;
+  } else {
+    startGrace(client, forward);
+  }
+}
+
+/** Retires an in-app forward that no view shows, after a short wait. */
+function scheduleRetire(client: ReinClient, forward: Forward): void {
+  if (forward.external || forward.retire) return;
+  forward.retire = setTimeout(() => {
+    forward.retire = null;
+    const entry = forwards.get(client);
+    const id = key(forward.threadId, forward.port);
+    if (forward.external || (entry?.uses.get(id) ?? 0) > 0) return;
+    stopForward(client, forward);
+  }, RETIRE_MS);
 }
 
 /** Where the page for `server` loads, starting a forward when it needs one. */
 export async function serverPreview(
   client: ReinClient,
   threadId: string,
-  server: LocalServer,
+  server: Pick<LocalServer, "port">,
   plan: OpenPlan,
+  where: "here" | "browser" = "here",
 ): Promise<ServerPreview> {
   switch (plan.kind) {
     case "local":
@@ -141,40 +222,77 @@ export async function serverPreview(
       // i18n-ignore-next-line: a programming error, never shown; the list disables Open first
       throw new Error(`a server cannot open here: ${plan.reason}`);
     case "tunnel": {
-      const { open } = forwardsOf(client);
+      const entry = forwardsOf(client);
       const id = key(threadId, server.port);
-      let started = open.get(id);
-      if (!started) {
-        const mine: Promise<ActiveForward> = startForward({
-          link: linkFor(client),
-          bridge: plan.bridge,
+      let forward = entry.open.get(id);
+      if (!forward) {
+        const created: Forward = {
           threadId,
           port: server.port,
-          onRefused: () => stopForward(client, id, mine),
-        });
-        started = mine;
-        open.set(id, mine);
+          external: false,
+          missing: null,
+          retire: null,
+          release: () => undefined,
+          started: startForward({
+            link: linkFor(client),
+            bridge: plan.bridge,
+            threadId,
+            port: server.port,
+            onRefused: () => startGrace(client, created),
+          }),
+        };
+        forward = created;
+        entry.open.set(id, created);
+        created.release = holdServers(client, threadId, (view) => heard(client, created, view));
         // A forward that failed to start is not kept for the next Open.
-        mine.catch(() => {
-          if (open.get(id) === mine) open.delete(id);
-        });
+        created.started.catch(() => stopForward(client, created));
       }
-      const forward = await started;
-      return { port: server.port, url: `http://127.0.0.1:${forward.localPort}/`, via: "tunnel" };
+      if (where === "browser") {
+        forward.external = true;
+        if (forward.retire) clearTimeout(forward.retire);
+        forward.retire = null;
+      } else if ((entry.uses.get(id) ?? 0) === 0) {
+        // The view that shows it takes its use when it mounts.
+        scheduleRetire(client, forward);
+      }
+      const started = await forward.started;
+      return { port: server.port, url: `http://127.0.0.1:${started.localPort}/`, via: "tunnel" };
     }
   }
 }
 
-/** Stops the forwards of `threadId`'s servers that are no longer listed. */
-export function stopGoneForwards(client: ReinClient, threadId: string, ports: number[]): void {
-  const entry = forwards.get(client);
-  if (!entry) return;
-  const listed = new Set(ports.map((port) => key(threadId, port)));
-  for (const [id, started] of entry.open) {
-    if (!id.startsWith(`${threadId}|`) || listed.has(id)) continue;
-    entry.open.delete(id);
-    stopStarted(started);
+/**
+ * A view shows the page of `threadId`'s server on `port`: its forward stays
+ * while any view does. Returns the release.
+ */
+export function showForwardedPage(client: ReinClient, threadId: string, port: number): () => void {
+  const entry = forwardsOf(client);
+  const id = key(threadId, port);
+  entry.uses.set(id, (entry.uses.get(id) ?? 0) + 1);
+  const forward = entry.open.get(id);
+  if (forward?.retire) {
+    clearTimeout(forward.retire);
+    forward.retire = null;
   }
+  let used = true;
+  return () => {
+    if (!used) return;
+    used = false;
+    const count = (entry.uses.get(id) ?? 1) - 1;
+    if (count > 0) entry.uses.set(id, count);
+    else entry.uses.delete(id);
+    const current = forwards.get(client)?.open.get(id);
+    if (count <= 0 && current) scheduleRetire(client, current);
+  };
+}
+
+/** The page of `threadId`'s server on `port` is also open in the system browser. */
+export function keepForBrowser(client: ReinClient, threadId: string, port: number): void {
+  const forward = forwards.get(client)?.open.get(key(threadId, port));
+  if (!forward) return;
+  forward.external = true;
+  if (forward.retire) clearTimeout(forward.retire);
+  forward.retire = null;
 }
 
 /** Stops every forward of `client`'s servers (a turned-off tunnel, a stopped client). */
@@ -183,7 +301,11 @@ export function stopAllForwards(client: ReinClient): void {
   if (!entry) return;
   forwards.delete(client);
   entry.off();
-  for (const started of entry.open.values()) stopStarted(started);
+  for (const forward of entry.open.values()) {
+    clearTimers(forward);
+    forward.release();
+    stopStarted(forward.started);
+  }
 }
 
 /** Test seam: the forwards `client` holds, by `thread|port`. */

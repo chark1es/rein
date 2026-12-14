@@ -13,6 +13,7 @@
   "empty": {
     "title": "没有打开的预览",
     "body": "在“文件”中选择一个 HTML 文件并打开它的预览。页面在沙盒中运行，无法访问 rein、它的 Cookie 或存储。",
+    "bodyPhone": "点按消息中的 HTML 文件，或从上方列表中打开一个服务器，即可在这里预览。页面在沙盒中运行，无法访问 rein、它的 Cookie 或存储。",
     "showFiles": "显示文件"
   },
   "missing_other": "{{count, number}} 个文件未加载：它们不存在、位于工作区之外，或超出了大小限制。",

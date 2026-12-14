@@ -121,7 +121,7 @@ export type Theme = "light" | "dark" | "system";
 export type UiView = "thread" | "ide";
 export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat";
 
-/** A dev server's page in the Preview tab (ADR-139). */
+/** A dev server's page in the Preview tab (ADR-158). */
 export type ServerPreview = {
   port: number;
   /** What the frame loads: `http://localhost:<port>/` on the same computer, the
@@ -187,7 +187,7 @@ export type UiState = {
   /** The HTML file the Preview tab shows, scoped to its thread. */
   /**
    * The open preview: a workspace file, or a dev server's page when `server`
-   * is set (then `path` is its label, `localhost:<port>`, ADR-139).
+   * is set (then `path` is its label, `localhost:<port>`, ADR-158).
    */
   preview: { threadId: ThreadId; path: string; server?: ServerPreview } | null;
   /** The preview is open full-width in the main area instead of the panel. */
@@ -1356,6 +1356,17 @@ export function setPanelTab(panelTab: PanelTab): void {
 
 /** The custom event a phone listens for to open the preview sheet. */
 export const PREVIEW_EVENT = "rein:preview";
+
+/**
+ * Points the open server page at a new address, without moving the panel: a
+ * Reload that had to start the page's forward again (ADR-158).
+ */
+export function updateServerPreview(threadId: ThreadId, path: string, server: ServerPreview): void {
+  const state = getState();
+  const current = state.ui.preview;
+  if (!current?.server || current.threadId !== threadId || current.path !== path) return;
+  setState({ ...state, ui: { ...state.ui, preview: { ...current, server } } });
+}
 
 /**
  * Opens one HTML file in the Preview tab.

@@ -8,7 +8,11 @@ export type LocalServersRequest = { "type": "watch",
 /**
  * The thread, or `None` to stop.
  */
-thread_id: ThreadId | null, } | { "type": "open_tunnel", 
+thread_id: ThreadId | null, } | { "type": "unwatch", 
+/**
+ * The thread.
+ */
+thread_id: ThreadId, } | { "type": "open_tunnel", 
 /**
  * The thread whose list names the port.
  */

@@ -1,5 +1,5 @@
 /**
- * Settings → Sharing & access → Preview tunnel (ADR-139): whether this
+ * Settings → Sharing & access → Preview tunnel (ADR-158): whether this
  * computer lets other devices open the dev servers its threads start. The
  * daemon owns the setting; off refuses new tunnels and closes open ones.
  */

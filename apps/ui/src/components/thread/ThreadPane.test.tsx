@@ -93,7 +93,7 @@ vi.mock("@/lib/store/appStore", () => ({
   visitThread: mock.visitThread,
   rewindRefusal: () => null,
   filesRewindAvailable: () => false,
-  // The phone sheet asks the computer for the thread's dev servers (ADR-139).
+  // The phone sheet asks the computer for the thread's dev servers (ADR-158).
   onClientChange: () => () => undefined,
   restartContinueSupported: () => false,
   continueThread: vi.fn(async () => true),
@@ -108,7 +108,7 @@ vi.mock("@/lib/store/appStore", () => ({
   editQueuedMessage: async () => true,
   setUi: () => undefined,
   // The workspace is never read; the phone sheet only asks for the thread's
-  // dev servers (ADR-139), which this client never answers.
+  // dev servers (ADR-158), which this client never answers.
   getClient: () => ({
     localServers: false,
     onReady: () => () => undefined,

@@ -13,6 +13,7 @@
   "empty": {
     "title": "No preview open",
     "body": "Choose an HTML file in Files and open its preview. The page runs sandboxed and can’t touch rein, its cookies or its storage.",
+    "bodyPhone": "Tap an HTML file in a message, or open a server from the list above, to preview it here. The page runs sandboxed and can’t touch rein, its cookies or its storage.",
     "showFiles": "Show files"
   },
   "missing_one": "{{count, number}} file wasn’t loaded: it is missing, outside the workspace, or over the size limit.",

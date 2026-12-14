@@ -21,7 +21,7 @@ import { prepareI18n } from "./lib/i18n";
 // so no credential has to live in localStorage.
 import { preparePlatform } from "./lib/platform/mobile";
 // Forwards to dev servers belong to the page that started them: a reload or
-// an interface update stops the ones the last page left (ADR-139).
+// an interface update stops the ones the last page left (ADR-158).
 import { resetShellForwards } from "./lib/platform/portForward";
 // A screen loaded on first use whose code a deploy since renamed reloads the
 // page once, instead of failing (ADR-114).

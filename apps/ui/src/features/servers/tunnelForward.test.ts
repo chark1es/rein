@@ -1,15 +1,25 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LocalServersView, TunnelCloseReason } from "@/gen";
 import { BinaryKind, decodeBinaryFrame, encodeBinaryFrame } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
+import { emitLocalServersFrame } from "@/lib/client/frames";
 import type { ConnectionSnapshot } from "@/lib/client/types";
 import {
   decodeForwardEvents,
   type ForwardBridge,
   type ForwardEvent,
 } from "@/lib/platform/portForward";
-import { openForwardKeys, openPlan, serverPreview } from "./openServer";
+import {
+  GONE_GRACE_MS,
+  keepForBrowser,
+  openForwardKeys,
+  openPlan,
+  RETIRE_MS,
+  serverPreview,
+  showForwardedPage,
+} from "./openServer";
+import { resetServersStore, watchedThreads } from "./serversStore";
 import { linkFor, startForward, type TunnelLink } from "./tunnelForward";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -265,6 +275,7 @@ function fakeClient() {
     status: new Set<(snapshot: ConnectionSnapshot) => void>(),
     sessionEnd: new Set<() => void>(),
     stop: new Set<() => void>(),
+    ready: new Set<() => void>(),
   };
   const on =
     <T>(set: Set<T>) =>
@@ -276,9 +287,30 @@ function fakeClient() {
   const sent: ReturnType<typeof decodeBinaryFrame>[] = [];
   const requests: unknown[] = [];
   const refuse = { next: null as ReinRequestError | null };
+  /** What the computer lists for each thread, and whether it may tunnel. */
+  const listing = {
+    ports: [5173, 3000] as number[],
+    tunnel: "available" as LocalServersView["tunnel"],
+  };
+  const viewOf = (threadId: string): LocalServersView => ({
+    thread_id: threadId,
+    servers: listing.ports.map((port) => ({
+      port,
+      all_interfaces: false,
+      process_name: "node",
+      pid: 42,
+      source: { kind: "agent" as const },
+    })),
+    discovery: "on",
+    tunnel: listing.tunnel,
+  });
   const client = {
-    request: vi.fn(async (body: { request: { type: string } }) => {
+    localServers: true,
+    request: vi.fn(async (body: { request: { type: string; thread_id?: string | null } }) => {
       requests.push(body);
+      if (body.request.type === "watch" && body.request.thread_id) {
+        return { type: "local_servers", view: viewOf(body.request.thread_id) };
+      }
       if (body.request.type !== "open_tunnel") return { type: "ack" };
       const error = refuse.next;
       refuse.next = null;
@@ -291,6 +323,7 @@ function fakeClient() {
     onStatus: on(listeners.status),
     onSessionEnd: on(listeners.sessionEnd),
     onStop: on(listeners.stop),
+    onReady: on(listeners.ready),
     getSnapshot: () => ({ status: "online" }),
   };
   return {
@@ -298,6 +331,17 @@ function fakeClient() {
     sent,
     requests,
     refuse,
+    listing,
+    /** The computer pushes its current list of `threadId`. */
+    push(threadId = "t1") {
+      emitLocalServersFrame(client, viewOf(threadId));
+    },
+    /** What the client asked about lists, as `watch t1` / `unwatch t1`. */
+    watches: () =>
+      (requests as Array<{ request: { type: string; thread_id?: string | null } }>)
+        .map((body) => body.request)
+        .filter((request) => request.type === "watch" || request.type === "unwatch")
+        .map((request) => `${request.type} ${request.thread_id ?? "-"}`),
     status(status: string) {
       for (const listener of [...listeners.status]) {
         listener({ status } as unknown as ConnectionSnapshot);
@@ -366,59 +410,175 @@ describe("a forward across a degraded path", () => {
   });
 });
 
-describe("forward lifetime with no panel watching", () => {
-  const server = {
-    port: 5173,
-    all_interfaces: false,
-    process_name: "node",
-    pid: 42,
-    source: { kind: "agent" as const },
-  };
+describe("forward lifetime", () => {
+  // Timers drive the grace and retire waits; promises settle on a zero step.
+  const settle = () => vi.advanceTimersByTimeAsync(0);
 
-  async function opened(daemon: ReturnType<typeof fakeClient>, port = 5173) {
+  afterEach(() => {
+    resetServersStore();
+    vi.useRealTimers();
+  });
+
+  async function opened(
+    daemon: ReturnType<typeof fakeClient>,
+    port = 5173,
+    where: "here" | "browser" = "browser",
+  ) {
     const shell = fakeBridge();
-    const preview = await serverPreview(
+    const preview = serverPreview(
       daemon.client,
       "t1",
-      { ...server, port },
-      {
-        kind: "tunnel",
-        bridge: shell.bridge,
-      },
+      { port },
+      { kind: "tunnel", bridge: shell.bridge },
+      where,
     );
-    expect(preview.via).toBe("tunnel");
+    await settle();
+    expect((await preview).via).toBe("tunnel");
+    await settle();
     return shell;
   }
 
-  it("stops a forward whose server the computer no longer lists", async () => {
+  it("keeps a forward whose server drops out of one push and comes back", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const shell = await opened(daemon);
+    // The forward follows its own thread, with no panel open.
+    expect(daemon.watches()).toEqual(["watch t1"]);
+    // The server restarts on save: one scan misses it, the next sees it.
+    daemon.listing.ports = [3000];
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS / 2);
+    daemon.listing.ports = [5173, 3000];
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS * 2);
+    expect(shell.calls).not.toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    // And it still serves: a new page connection gets a tunnel.
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await settle();
+    expect(daemon.sent.at(-1)).toMatchObject({ kind: BinaryKind.TunnelAck, seq: 0 });
+    daemon.stop();
+  });
+
+  it("keeps a forward through one refused open while its server restarts", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const shell = await opened(daemon);
+    // The page's live-reload client reconnects in the gap and is refused.
+    daemon.refuse.next = forbidden();
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await settle();
+    expect(shell.calls).toContain("close 1");
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS * 2);
+    // The list never lost it: the forward stays.
+    expect(shell.calls).not.toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    daemon.stop();
+  });
+
+  it("stops a forward whose server stays gone past the grace, with no panel or stream", async () => {
+    vi.useFakeTimers();
     const daemon = fakeClient();
     const gone = await opened(daemon, 5173);
     const kept = await opened(daemon, 3000);
     expect(openForwardKeys(daemon.client).sort()).toEqual(["t1|3000", "t1|5173"]);
-    // The browser in another app reconnects to 5173; the server is gone.
-    daemon.refuse.next = forbidden();
-    gone.push([{ kind: "opened", conn: 1 }]);
-    await flush();
-    await flush();
-    await flush();
+    daemon.listing.ports = [3000];
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS - 100);
+    expect(gone.calls).not.toContain("stop 7");
+    await vi.advanceTimersByTimeAsync(200);
     expect(gone.calls).toContain("stop 7");
     expect(kept.calls).not.toContain("stop 7");
     expect(openForwardKeys(daemon.client)).toEqual(["t1|3000"]);
+    // The last forward goes when the tunnel is turned off, at once, and the
+    // thread is unwatched once nothing follows it.
+    daemon.listing.tunnel = "turned_off";
+    daemon.push();
+    await settle();
+    expect(kept.calls).toContain("stop 7");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(watchedThreads(daemon.client)).toEqual([]);
+    expect(daemon.watches()).toEqual(["watch t1", "unwatch t1"]);
+  });
+
+  it("stops a refused forward whose server is gone once the grace ends", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const shell = await opened(daemon);
+    daemon.listing.ports = [];
+    daemon.refuse.next = forbidden();
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await settle();
+    // The refusal alone does not stop it.
+    expect(shell.calls).not.toContain("stop 7");
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS + 100);
+    expect(shell.calls).toContain("stop 7");
+  });
+
+  it("retires an in-app forward once no view shows its page", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const shell = await opened(daemon, 5173, "here");
+    // The panel shows the page, then the phone sheet closes.
+    const release = showForwardedPage(daemon.client, "t1", 5173);
+    await vi.advanceTimersByTimeAsync(RETIRE_MS * 2);
+    expect(shell.calls).not.toContain("stop 7");
+    release();
+    await vi.advanceTimersByTimeAsync(RETIRE_MS + 100);
+    expect(shell.calls).toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(watchedThreads(daemon.client)).toEqual([]);
+  });
+
+  it("keeps a forward handed to the system browser without a view", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const shell = await opened(daemon, 5173, "here");
+    const release = showForwardedPage(daemon.client, "t1", 5173);
+    keepForBrowser(daemon.client, "t1", 5173);
+    release();
+    await vi.advanceTimersByTimeAsync(RETIRE_MS * 4);
+    expect(shell.calls).not.toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    daemon.stop();
+    await settle();
+    expect(shell.calls).toContain("stop 7");
+  });
+
+  it("starts a stopped forward again on the next open, as Reload does", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const first = await opened(daemon);
+    // A restart longer than the grace stops the forward.
+    daemon.listing.ports = [];
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS + 100);
+    expect(first.calls).toContain("stop 7");
+    // The server is back; opening again gives a live forward.
+    daemon.listing.ports = [5173];
+    const again = await opened(daemon);
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    again.push([{ kind: "opened", conn: 1 }]);
+    await settle();
+    expect(daemon.sent.at(-1)).toMatchObject({ kind: BinaryKind.TunnelAck, seq: 0 });
     daemon.stop();
   });
 
-  it("stops every forward when the tunnel is turned off, and when the client stops", async () => {
+  it("stops every forward when a tunnel closes as turned off, and when the client stops", async () => {
+    vi.useFakeTimers();
     const daemon = fakeClient();
     const shell = await opened(daemon);
     daemon.tunnelClosed(61, { kind: "turned_off" });
-    await flush();
+    await settle();
     expect(shell.calls).toContain("stop 7");
     expect(openForwardKeys(daemon.client)).toEqual([]);
 
     const again = await opened(daemon);
     expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
     daemon.stop();
-    await flush();
+    await settle();
     expect(again.calls).toContain("stop 7");
     expect(openForwardKeys(daemon.client)).toEqual([]);
   });

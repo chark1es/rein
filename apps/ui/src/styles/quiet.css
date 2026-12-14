@@ -8339,7 +8339,7 @@ html.q-scanning #root {
   margin: 0 0 12px;
   max-width: 46ch;
 }
-/* The thread's dev servers above the Preview tab's hint (ADR-139). */
+/* The thread's dev servers above the Preview tab's hint (ADR-158). */
 .q-srv {
   flex: none;
   padding: 12px 12px 4px;

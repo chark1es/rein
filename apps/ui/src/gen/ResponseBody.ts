@@ -337,7 +337,7 @@ thread_watch?: boolean,
 daemon_boot_id?: string, 
 /**
  * Whether the daemon answers `LocalServers` requests and accepts
- * `tunnel_data` and `tunnel_ack` binary frames (ADR-139). An older
+ * `tunnel_data` and `tunnel_ack` binary frames (ADR-158). An older
  * daemon omits it (`false`); a client then says the computer needs an
  * update instead of sending a request it cannot parse.
  */

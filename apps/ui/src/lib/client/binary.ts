@@ -25,9 +25,9 @@ export const BinaryKind = {
   BlobChunk: 4,
   Ack: 5,
   Resize: 6,
-  /** Preview tunnel bytes, either way; an empty payload is a half-close (ADR-139). */
+  /** Preview tunnel bytes, either way; an empty payload is a half-close (ADR-158). */
   TunnelData: 7,
-  /** Preview tunnel credit: `seq` is the running total consumed (ADR-139). */
+  /** Preview tunnel credit: `seq` is the running total consumed (ADR-158). */
   TunnelAck: 8,
 } as const;
 

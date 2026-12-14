@@ -244,7 +244,7 @@ export function PhonePanelSheet({
               </TabsTab>
               {/* Always a segment: with nothing open it lists the thread's dev
                   servers or says why it can't (none running, the tunnel off,
-                  a computer to update), ADR-139. */}
+                  a computer to update), ADR-158. */}
               <TabsTab value="preview">{t("panel.preview")}</TabsTab>
               <TabsTab value="subagents">
                 {t("panel.subagents")}

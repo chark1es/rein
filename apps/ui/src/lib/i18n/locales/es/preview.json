@@ -13,6 +13,7 @@
   "empty": {
     "title": "No hay ninguna vista previa abierta",
     "body": "Elige un archivo HTML en Archivos y abre su vista previa. La página se ejecuta aislada y no puede tocar rein, sus cookies ni su almacenamiento.",
+    "bodyPhone": "Toca un archivo HTML en un mensaje, o abre un servidor de la lista de arriba, para verlo aquí. La página se ejecuta aislada y no puede tocar rein, sus cookies ni su almacenamiento.",
     "showFiles": "Mostrar archivos"
   },
   "missing_one": "{{count, number}} archivo no se cargó: falta, está fuera del espacio de trabajo o supera el límite de tamaño.",

@@ -1027,7 +1027,7 @@ function buildThreads(scenario: string): Map<string, MockThread> {
   return map;
 }
 
-/** Demo threads that run dev servers (ADR-139). */
+/** Demo threads that run dev servers (ADR-158). */
 const DEMO_SERVER_THREADS = new Set(["thr_a", "thr_b"]);
 
 const DEMO_THREAD_IDS = new Set(["thr_a", "thr_h", "thr_j", "thr_l", "thr_p"]);
@@ -2664,11 +2664,11 @@ class MockDaemon {
     return head;
   }
 
-  /** Demo mode's preview tunnel switch (ADR-139). */
+  /** Demo mode's preview tunnel switch (ADR-158). */
   private previewTunnelEnabled = true;
 
   /**
-   * A thread's dev servers in demo mode (ADR-139): a Vite app the agent
+   * A thread's dev servers in demo mode (ADR-158): a Vite app the agent
    * started and an API run from a terminal. Demo pages are drawn by the app
    * itself; nothing is tunnelled.
    */
@@ -2713,6 +2713,7 @@ class MockDaemon {
       case "open_tunnel":
         this.err(id, "unsupported", "The demo has no dev servers to reach.", "");
         return;
+      case "unwatch":
       case "close_tunnel":
         this.ok(id, { type: "ack" });
         return;

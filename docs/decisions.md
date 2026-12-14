@@ -10386,7 +10386,7 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
   not a route); on the desktop the computer chip's label is the machine's name without T3's
   "on" (the phone shows "on ‹machine›", as T3's phone app does).
 
-## ADR-139: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
+## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).
 
@@ -10412,25 +10412,31 @@ scans every two seconds and publishes a new snapshot only when an answer changed
 `REIN_PORT_DISCOVERY=0` turns it off.
 
 **The protocol is additive.** `ClientRequest::LocalServers { request }` carries `watch`,
-`open_tunnel`, `close_tunnel`, `get_settings` and `set_tunnel_enabled`. A watch answers with the
-thread's `LocalServersView` and pushes `local_servers_changed` until a newer watch or the
-connection ends; a replaced watch still answers its request. `hello.local_servers` says a daemon
+`unwatch`, `open_tunnel`, `close_tunnel`, `get_settings` and `set_tunnel_enabled`. A connection
+follows up to 32 threads at once (the panel's, and each thread whose forwarded page is still in
+use). A watch answers with the thread's `LocalServersView` and pushes `local_servers_changed` until
+that thread is unwatched or watched again, or the connection ends; `watch` with no thread ends
+them all. An ended watch still answers its request. `hello.local_servers` says a daemon
 understands all of this; a client never sends it to one that does not and says to update that
 computer instead. `tunnel_closed` reports a tunnel's end. Watch and open run off the connection's
 request loop, since they wait on a scan or a dial.
 
 **A tunnel is raw bytes over the existing connection, to a listed port only.** `open_tunnel` names
 a thread and a port, never a host. Ownership is checked right before the dial against a *current*
-answer: the snapshot counts only while a connection watches (so the scanner keeps it fresh), its
-last scan succeeded, and that scan started under four seconds ago (two intervals); otherwise the
-daemon scans first, and a scan that fails or times out refuses the tunnel. A snapshot nobody keeps
-current is never enough, because another thread or process may have taken the port since.
+answer: a positive answer about this exact thread and port counts when the last scan succeeded
+and started under four seconds ago (two intervals), whether or not a connection watches, so a burst
+of page connections waits for one scan, not one each. Otherwise the daemon scans first, and a scan
+that fails or times out refuses the tunnel. An older answer is never enough, because another thread
+or process may have taken the port since.
 Discovery keeps each socket's bind (`127.0.0.1`, `::1`, `0.0.0.0` or `::`), and the dialler tries
 only the loopback address of the thread's own sockets' family (exact binds before wildcards), so a
 thread on `::1` is never reached through whatever holds `127.0.0.1` on the same port. Sockets on
 other `127.x.x.x` addresses are not listed: the dialler could not reach them. An open reserves its
 place under the 64-tunnel cap before it waits, and gives up when the setting turns off or the
-connection closes, so no dial starts after either. Bytes travel as two new binary kinds,
+connection's socket closes, so no dial starts after either. The socket's end is signalled
+explicitly when the read loop stops, not inferred from the outbound queue closing: the
+connection's writer drains that queue after the socket ends, and a pending open holds one of its
+senders. Bytes travel as two new binary kinds,
 `tunnel_data` (7; an empty payload is a half-close) and `tunnel_ack` (8; `seq` is the running total
 consumed), each direction with a 256 KiB window. The daemon sends the server's bytes only after
 the client's first ack, which proves the client has the stream id, so nothing arrives before its
@@ -10477,11 +10483,19 @@ origin, never the app's) and has no top-navigation grant.
 - A thread's dev server can be checked from a phone or a second computer without exposing a port
   to the network; the relay sees only encrypted frames.
 - While a forward is open, any program on the device can connect to its port, as with `ssh -L`.
-  A forward is tracked apart from any list on screen and ends when its server leaves the list or
-  the computer refuses a tunnel to it, when the tunnel is turned off (a watched view says so, or a
-  tunnel closes as `turned_off`), when its client stops, when the page reloads or takes an
-  interface update (the view calls `forward_stop_all` once at startup), or when the app quits.
-  Its page sockets close only when the daemon session ends, not when the path is degraded.
+  A forward is tracked apart from any list on screen and holds its own watch of its thread, so it
+  hears its server and the tunnel with no panel open and with another computer in front. Its life
+  follows what lasts, never one sample: a port missing from the list, or a `forbidden` refusal,
+  starts a ten-second grace, and the forward stops only if the port is still not listed when it
+  ends, so a dev server that restarts on save keeps its page. It stops at once when the computer
+  says the tunnel is turned off or not permitted (or a tunnel closes as `turned_off`), when its
+  client stops, when the page reloads or takes an interface update (the view calls
+  `forward_stop_all` once at startup), or when the app quits. A forward opened in the app retires
+  once no view shows its page; one handed to the system browser stays until its server is gone or
+  the tunnel is off. Reload on a server page opens it again through a live forward, starting one
+  if the old one stopped. Its page sockets close only when the daemon session ends, not when the
+  path is degraded.
+- The servers list, the page view and the forward code load on first use, not with the app.
 - The phone compiles native code from outside `apps/mobile` (the forward IPC by `#[path]` and
   `rein-port-forward` by path), so both count toward the OTA fingerprint (ADR-120), and
   `ota-fingerprint.mjs --self-test` in CI fails when such a source is not counted.

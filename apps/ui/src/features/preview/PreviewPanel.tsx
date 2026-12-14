@@ -8,14 +8,11 @@ import {
   RefreshCwIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import { ServerPage } from "@/features/servers/ServerPage";
-import { ServersList } from "@/features/servers/ServersList";
-import { useThreadServers } from "@/features/servers/serversStore";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
@@ -25,6 +22,7 @@ import {
   closePreview,
   collapsePreview,
   expandPreview,
+  getClient,
   type ServerPreview,
   setPanelTab,
 } from "@/lib/store/appStore";
@@ -36,6 +34,27 @@ import type { PreviewFailure as PreviewFailureKind } from "./loadPreview";
 import { MarkdownFile } from "./MarkdownFile";
 import { PREVIEW_LOADER_PATH, type PreviewCapabilities, previewCapabilities } from "./previewFrame";
 import { useHtmlPreview } from "./useHtmlPreview";
+
+// A thread's dev servers and their pages load on first use, not with the app
+// (ADR-158): first paint needs neither.
+const ServerPage = lazy(() =>
+  import("@/features/servers/ServerPage").then((module) => ({ default: module.ServerPage })),
+);
+const ServersSection = lazy(() =>
+  import("@/features/servers/ServersList").then((module) => ({
+    default: module.ServersSection,
+  })),
+);
+
+/** Opens a server's page in the system browser, keeping its forward for it. */
+function openServerInBrowser(threadId: string | null, server: ServerPreview): void {
+  if (server.via === "tunnel" && threadId) {
+    void import("@/features/servers/openServer")
+      .then((module) => module.keepForBrowser(getClient(), threadId, server.port))
+      .catch(() => undefined);
+  }
+  void openExternalUrl(server.url);
+}
 
 function fileName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
@@ -393,7 +412,7 @@ export function PreviewPanel({
 }: {
   thread: ThreadSummary;
   path: string | null;
-  /** A dev server's page instead of a file (ADR-139); `path` is its label. */
+  /** A dev server's page instead of a file (ADR-158); `path` is its label. */
   server?: ServerPreview | null;
   variant?: "panel" | "full" | "phone";
 }) {
@@ -414,12 +433,9 @@ export function PreviewPanel({
   // asks again, and the nonce keeps the two in step.
   const capabilities = usePreviewCapabilities(path !== null && !server, preview.revision);
   const name = server ? path : path ? fileName(path) : null;
-  // The thread's dev servers, listed while nothing is open (ADR-139). The
-  // watch also stays while one of its server pages is open, so a server that
-  // goes away stops its forward. A thread on a computer not in front names
-  // nothing on this connection.
+  // The thread's dev servers, listed while nothing is open (ADR-158). A
+  // thread on a computer not in front names nothing on this connection.
   const serverThreadId = thread.thread_id ? frontThreadId(thread.thread_id) : null;
-  const servers = useThreadServers(!path || server ? serverThreadId : null);
   const loading = !server && preview.loading;
   const BarIcon = server ? GlobeIcon : EyeIcon;
   const external =
@@ -429,7 +445,7 @@ export function PreviewPanel({
           type="button"
           className="q-ibtn"
           aria-label={t("servers.openInBrowserLabel", { server: path })}
-          onClick={() => void openExternalUrl(server.url)}
+          onClick={() => openServerInBrowser(serverThreadId, server)}
         >
           <ExternalLinkIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         </button>
@@ -530,13 +546,25 @@ export function PreviewPanel({
 
       <div className="q-pv-body">
         {server && path ? (
-          <ServerPage server={server} label={path} revision={serverRevision} />
+          <Suspense fallback={null}>
+            <ServerPage
+              threadId={serverThreadId}
+              server={server}
+              label={path}
+              revision={serverRevision}
+            />
+          </Suspense>
         ) : !path ? (
           <>
-            {serverThreadId ? <ServersList threadId={serverThreadId} state={servers} /> : null}
+            {serverThreadId ? (
+              <Suspense fallback={null}>
+                <ServersSection threadId={serverThreadId} />
+              </Suspense>
+            ) : null}
             <div className="q-sub-empty q-pv-state">
               <p className="q-pv-state-t">{t("empty.title")}</p>
-              <p>{t("empty.body")}</p>
+              {/* The phone has no Files tab: its own words say where a preview comes from. */}
+              <p>{variant === "phone" ? t("empty.bodyPhone") : t("empty.body")}</p>
               {variant === "panel" ? (
                 <button
                   type="button"

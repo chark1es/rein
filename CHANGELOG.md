@@ -16,8 +16,9 @@ All notable changes to rein are recorded here. The format follows
   computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
   opening a server from another device needs terminal access. The computer checks that the port
   still belongs to the thread right before each connection, and reaches it only on the address
-  the thread's server listens on. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it looking for
-  servers. See [docs/dev-servers.md](docs/dev-servers.md).
+  the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
+  brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
+  looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
 
 ### Changed
 

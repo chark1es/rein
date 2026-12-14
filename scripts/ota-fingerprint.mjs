@@ -24,7 +24,7 @@
 //   apps/desktop/src-tauri/src/port_forward.rs, crates/rein-port-forward/**
 //                              native code the phone compiles from outside its
 //                              folder (a `#[path]` module and a path dependency,
-//                              ADR-139); `--self-test` fails when another
+//                              ADR-158); `--self-test` fails when another
 //                              such source is not listed here
 // What does not:
 //   apps/mobile/src-tauri/icons/**   artwork, not part of the JS<->native contract

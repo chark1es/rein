@@ -1,5 +1,5 @@
 /**
- * Joins a shell's local forward to a computer's preview tunnels (ADR-139).
+ * Joins a shell's local forward to a computer's preview tunnels (ADR-158).
  *
  * Each connection a page makes to `127.0.0.1:<port>` in the shell becomes one
  * tunnel to the dev server on the computer that runs it. Bytes go both ways
@@ -98,9 +98,10 @@ export async function startForward({
   threadId: string;
   port: number;
   /**
-   * The computer refused a tunnel outright (`forbidden`): the server is no
-   * longer the thread's, or the tunnel was turned off. The forward has
-   * nothing left to serve; its owner stops it.
+   * The computer refused a tunnel outright (`forbidden`): the port is not
+   * listed for the thread right now (a server restarting on save, or gone),
+   * or the tunnel was turned off. One refusal is a sample, not a verdict;
+   * its owner decides whether the forward stops.
    */
   onRefused?: () => void;
 }): Promise<ActiveForward> {

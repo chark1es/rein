@@ -4,18 +4,32 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalServersView } from "@/gen";
-import { resetServersStore, type ServersState, useThreadServers } from "./serversStore";
+import {
+  holdServers,
+  resetServersStore,
+  type ServersState,
+  useThreadServers,
+  watchedThreads,
+} from "./serversStore";
 
 type Request = { type: string; request: { type: string; thread_id?: string | null } };
 
 function fakeClient(name: string) {
   const ready = new Set<() => void>();
+  const stop = new Set<() => void>();
   return {
     name,
     localServers: true,
     onReady: (listener: () => void) => {
       ready.add(listener);
       return () => ready.delete(listener);
+    },
+    onStop: (listener: () => void) => {
+      stop.add(listener);
+      return () => stop.delete(listener);
+    },
+    reconnect: () => {
+      for (const listener of [...ready]) listener();
     },
     request: vi.fn(async (body: Request) => {
       const threadId = body.request.thread_id;
@@ -61,11 +75,15 @@ function switchTo(client: Fake) {
   for (const listener of [...app.changes]) listener(client);
 }
 
+/** `watch t1`, `unwatch t1`: what the client asked its computer, in order. */
 const watches = (client: Fake) =>
   client.request.mock.calls
     .map(([body]) => body.request)
-    .filter((request) => request.type === "watch")
-    .map((request) => request.thread_id ?? null);
+    .filter((request) => request.type === "watch" || request.type === "unwatch")
+    .map((request) => `${request.type} ${request.thread_id ?? "-"}`);
+
+/** Past the store's release wait. */
+const released = () => act(async () => await new Promise((resolve) => setTimeout(resolve, 300)));
 
 let seen: ServersState | null = null;
 function Probe({ threadId }: { threadId: string }) {
@@ -90,45 +108,80 @@ afterEach(() => {
 });
 
 describe("switching computers", () => {
-  it("ends the old computer's watch and never shows its list under the new one", async () => {
+  it("ends the old computer's watch and asks the new one, never showing the old list under it", async () => {
     const a = fakeClient("a");
     const b = fakeClient("b");
-    app.keys.set(a, "machine-a");
-    app.keys.set(b, "machine-b");
     app.current = a;
     act(() => root?.render(<Probe threadId="t1" />));
     await flush();
-    expect(watches(a)).toEqual(["t1"]);
+    expect(watches(a)).toEqual(["watch t1"]);
     expect(seen?.view?.servers[0]?.port).toBe(5173);
 
-    await act(async () => switchTo(b));
-    await flush();
-    // The old daemon is told to stop scanning; the new one is not asked
-    // about a thread id that names nothing there.
-    expect(watches(a)).toEqual(["t1", null]);
-    expect(watches(b)).toEqual([]);
+    // The view keeps its thread id; the client in front changed.
+    act(() => switchTo(b));
     expect(seen?.status).toBe("loading");
-
-    // The view re-renders with the new computer's thread.
-    act(() => root?.render(<Probe threadId="u1" />));
     await flush();
-    expect(watches(b)).toEqual(["u1"]);
-    expect(watches(a)).toEqual(["t1", null]);
+    expect(watches(b)).toEqual(["watch t1"]);
     expect(seen?.view?.servers[0]?.port).toBe(8000);
+    // The old daemon is told to stop scanning once nothing there needs it.
+    await released();
+    expect(watches(a)).toEqual(["watch t1", "unwatch t1"]);
+    expect(watchedThreads(a as never)).toEqual([]);
   });
 
-  it("keeps watching the same thread through a new client for the same computer", async () => {
+  it("asks a new client for the same computer for the same thread", async () => {
     const before = fakeClient("a");
     const after = fakeClient("a");
-    app.keys.set(before, "machine-a");
-    app.keys.set(after, "machine-a");
     app.current = before;
     act(() => root?.render(<Probe threadId="t1" />));
     await flush();
-    await act(async () => switchTo(after));
+    act(() => switchTo(after));
     await flush();
-    expect(watches(before)).toEqual(["t1", null]);
-    expect(watches(after)).toEqual(["t1"]);
+    await released();
+    expect(watches(before)).toEqual(["watch t1", "unwatch t1"]);
+    expect(watches(after)).toEqual(["watch t1"]);
     expect(seen?.status).toBe("ready");
+  });
+});
+
+describe("a forward's own watch", () => {
+  it("keeps a thread watched after its last view closes, and hears every change", async () => {
+    const a = fakeClient("a");
+    app.current = a;
+    act(() => root?.render(<Probe threadId="t1" />));
+    await flush();
+    const heard: number[][] = [];
+    const release = holdServers(a as never, "t1", (view) =>
+      heard.push(view.servers.map((server) => server.port)),
+    );
+    // The view's answer is heard at once.
+    expect(heard).toEqual([[5173]]);
+    act(() => root?.render(null));
+    await released();
+    // The panel closed; the forward still follows the thread.
+    expect(watches(a)).toEqual(["watch t1"]);
+    // A reconnect watches it again, and the forward hears the answer.
+    a.reconnect();
+    await flush();
+    expect(watches(a)).toEqual(["watch t1", "watch t1"]);
+    expect(heard).toEqual([[5173], [5173]]);
+    release();
+    await released();
+    expect(watches(a)).toEqual(["watch t1", "watch t1", "unwatch t1"]);
+  });
+
+  it("follows a second thread alongside the panel's", async () => {
+    const a = fakeClient("a");
+    app.current = a;
+    act(() => root?.render(<Probe threadId="t1" />));
+    await flush();
+    const release = holdServers(a as never, "t2", () => undefined);
+    await flush();
+    expect(watches(a)).toEqual(["watch t1", "watch t2"]);
+    expect(watchedThreads(a as never).sort()).toEqual(["t1", "t2"]);
+    release();
+    await released();
+    expect(watches(a)).toEqual(["watch t1", "watch t2", "unwatch t2"]);
+    expect(watchedThreads(a as never)).toEqual(["t1"]);
   });
 });

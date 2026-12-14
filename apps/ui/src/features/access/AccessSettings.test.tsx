@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 
 vi.mock("@/lib/store/appStore", () => ({
-  // The Preview tunnel section follows the client's hello (ADR-139).
+  // The Preview tunnel section follows the client's hello (ADR-158).
   getClient: () => ({
     request: vi.fn(),
     onReady: () => () => undefined,
