@@ -927,10 +927,7 @@ mod tests {
             registry.replace(&old.id, &new).await.unwrap();
             assert_eq!(
                 registry.apps_off().await.unwrap(),
-                BTreeSet::from([
-                    local_apps_key("srv_new"),
-                    "remote:host_b/chart".to_owned()
-                ])
+                BTreeSet::from([local_apps_key("srv_new"), "remote:host_b/chart".to_owned()])
             );
         }
     }
