@@ -6,6 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalServersView, ThreadSummary } from "@/gen";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
+import type { ReinClient } from "@/lib/client/client";
+import {
+  openForwardKeys,
+  planFor,
+  RETIRE_MS,
+  serverPreview,
+  stopAllForwards,
+} from "./openServer";
 import { SERVER_FRAME_SANDBOX } from "./ServerPage";
 import { ServersList } from "./ServersList";
 import { resetServersStore, type ServersState } from "./serversStore";
@@ -14,8 +22,9 @@ const client = vi.hoisted(() => {
   const state = {
     sameComputer: true,
     transport: "direct",
-    /** Whether the computer answers a watch (with 5173 listed, tunnel on). */
+    /** Whether the computer answers a watch (with 5173 listed). */
     answers: false,
+    tunnel: "available" as "available" | "turned_off",
   };
   const none = () => () => undefined;
   const fake = {
@@ -51,7 +60,7 @@ const client = vi.hoisted(() => {
                 },
               ],
               discovery: "on",
-              tunnel: "available",
+              tunnel: state.tunnel,
             },
           })
         : new Promise(() => undefined),
@@ -65,7 +74,7 @@ vi.mock("@/lib/store/appStore", async (original) => {
 });
 
 // A shell, when `present`, that listens on a new local port for each forward.
-const shell = vi.hoisted(() => ({ present: false, next: 60000, listens: 0 }));
+const shell = vi.hoisted(() => ({ present: false, next: 60000, listens: 0, stops: 0 }));
 vi.mock("@/lib/platform/portForward", async (original) => {
   const actual = await original<typeof import("@/lib/platform/portForward")>();
   return {
@@ -81,7 +90,9 @@ vi.mock("@/lib/platform/portForward", async (original) => {
         credit: async () => undefined,
         eof: async () => undefined,
         close: async () => undefined,
-        stop: async () => undefined,
+        stop: async () => {
+          shell.stops += 1;
+        },
       }) ||
       null,
   };
@@ -90,16 +101,40 @@ vi.mock("@/lib/platform/portForward", async (original) => {
 /** Lets lazy parts and pending answers land. */
 const settle = () =>
   act(async () => {
-    for (let step = 0; step < 5; step += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let step = 0; step < 5; step += 1) {
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+      else await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   });
 
-function render(element: ReactElement): HTMLElement {
+function mount(element: ReactElement): { container: HTMLElement; root: Root } {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   act(() => root.render(element));
   roots.push(root);
-  return container;
+  return { container, root };
+}
+
+function render(element: ReactElement): HTMLElement {
+  return mount(element).container;
+}
+
+/** Every address a frame in `container` points at, as it changes. */
+function frameSources(container: HTMLElement): string[] {
+  const seen: string[] = [];
+  const note = () => {
+    const src = container.querySelector("iframe")?.getAttribute("src");
+    if (src && seen.at(-1) !== src) seen.push(src);
+  };
+  note();
+  new MutationObserver(note).observe(container, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["src"],
+  });
+  return seen;
 }
 
 let roots: Root[] = [];
@@ -109,15 +144,22 @@ beforeEach(() => {
   client.sameComputer = true;
   client.transport = "direct";
   client.answers = false;
+  client.tunnel = "available";
   shell.present = false;
+  shell.next = 60000;
+  shell.listens = 0;
+  shell.stops = 0;
   closePreview();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   act(() => {
     for (const root of roots) root.unmount();
   });
   roots = [];
+  // Forwards outlive a test's views; each test starts without any.
+  stopAllForwards(client.fake as unknown as ReinClient);
   document.body.innerHTML = "";
   resetServersStore();
 });
@@ -203,17 +245,19 @@ function Live({ thread }: { thread: ThreadSummary }) {
 
 describe("PreviewPanel with a server", () => {
   it("frames the server on its own origin, never the app's", async () => {
+    client.sameComputer = false;
+    client.answers = true;
+    shell.present = true;
     const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
-    const container = render(
-      <PreviewPanel
-        thread={thread}
-        path="localhost:5173"
-        server={{ port: 5173, url: "http://127.0.0.1:54321/", via: "tunnel" }}
-      />,
-    );
+    openPreview("localhost:5173", "t1", {
+      port: 5173,
+      url: "http://127.0.0.1:54321/",
+      via: "tunnel",
+    });
+    const container = render(<Live thread={thread} />);
     await settle();
     const frame = container.querySelector("iframe");
-    expect(frame?.getAttribute("src")).toBe("http://127.0.0.1:54321/");
+    expect(frame?.getAttribute("src")).toBe("http://127.0.0.1:60000/");
     expect(frame?.getAttribute("sandbox")).toBe(SERVER_FRAME_SANDBOX);
     expect(frame?.getAttribute("sandbox")).not.toContain("allow-top-navigation");
     expect(container.textContent).toContain("localhost:5173");
@@ -251,21 +295,78 @@ describe("PreviewPanel with a server", () => {
     const stale = { port: 5173, url: "http://127.0.0.1:54321/", via: "tunnel" } as const;
     openPreview("localhost:5173", "t1", stale);
     const container = render(<Live thread={thread} />);
+    const sources = frameSources(container);
     await settle();
-    expect(container.querySelector("iframe")?.getAttribute("src")).toBe(stale.url);
-    const listens = shell.listens;
-    act(() => button(container, "Reload preview")?.click());
-    await settle();
-    // Reload started a forward again and moved the page to it.
-    expect(shell.listens).toBe(listens + 1);
+    // Mounting started a forward again and moved the page to it, without
+    // ever loading the old address.
+    expect(shell.listens).toBe(1);
     const url = getState().ui.preview?.server?.url;
-    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:6\d{4}\/$/);
-    expect(container.querySelector("iframe")?.getAttribute("src")).toBe(url);
-    // A second Reload reuses the live forward.
+    expect(url).toBe("http://127.0.0.1:60000/");
+    expect(sources).toEqual([url]);
+    // Reload reuses the live forward.
     act(() => button(container, "Reload preview")?.click());
     await settle();
-    expect(shell.listens).toBe(listens + 1);
+    expect(shell.listens).toBe(1);
     expect(getState().ui.preview?.server?.url).toBe(url);
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe(url);
+  });
+
+  it("opens a live forward when the page shows again after its forward retired", async () => {
+    vi.useFakeTimers();
+    client.sameComputer = false;
+    client.answers = true;
+    shell.present = true;
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    openPreview("localhost:5173", "t1", { port: 5173, url: "http://127.0.0.1:1/", via: "tunnel" });
+    const first = mount(<Live thread={thread} />);
+    await settle();
+    const before = getState().ui.preview?.server?.url;
+    expect(before).toBe("http://127.0.0.1:60000/");
+    expect(first.container.querySelector("iframe")?.getAttribute("src")).toBe(before);
+
+    // The phone sheet closes (or another tab or thread comes to the front):
+    // nothing shows the page, and its forward retires.
+    act(() => first.root.unmount());
+    await act(() => vi.advanceTimersByTimeAsync(RETIRE_MS + 500));
+    expect(shell.stops).toBe(1);
+    expect(getState().ui.preview?.server?.url).toBe(before);
+
+    // The shell hands the freed local port to another server's forward.
+    shell.next = 60000;
+    const fake = client.fake as unknown as ReinClient;
+    const plan = planFor(fake, ready().view as LocalServersView);
+    const other = await act(() => serverPreview(fake, "t1", { port: 3000 }, plan));
+    expect(other.url).toBe(before);
+
+    // The page shows again: it waits for a live forward of its own and never
+    // loads the old address, which now serves the other server.
+    const again = mount(<Live thread={thread} />);
+    const sources = frameSources(again.container);
+    expect(again.container.querySelector("iframe")).toBeNull();
+    expect(again.container.querySelector("[aria-busy='true']")).not.toBeNull();
+    await settle();
+    const after = getState().ui.preview?.server?.url;
+    expect(after).toBe("http://127.0.0.1:60001/");
+    expect(sources).toEqual([after]);
+
+    // It holds that forward while it shows; the other server's, which no
+    // view shows, retires.
+    await act(() => vi.advanceTimersByTimeAsync(RETIRE_MS * 3));
+    expect(openForwardKeys(fake)).toEqual(["t1|5173"]);
+  });
+
+  it("says why a forwarded page cannot open while the tunnel is off", async () => {
+    client.sameComputer = false;
+    shell.present = true;
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    client.answers = true;
+    client.tunnel = "turned_off";
+    openPreview("localhost:5173", "t1", { port: 5173, url: "http://127.0.0.1:1/", via: "tunnel" });
+    const container = render(<Live thread={thread} />);
+    await settle();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("preview tunnel is off");
+    expect(shell.listens).toBe(0);
   });
 });
 

@@ -566,6 +566,33 @@ describe("forward lifetime", () => {
     daemon.stop();
   });
 
+  it("keeps a shown page's view across a turned-off tunnel, so its next forward stays", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const first = await opened(daemon, 5173, "here");
+    const release = showForwardedPage(daemon.client, "t1", 5173);
+    // The host turns the tunnel off while the page's live-reload socket is
+    // open, then on again; the page is still on screen.
+    daemon.tunnelClosed(61, { kind: "turned_off" });
+    await settle();
+    expect(first.calls).toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual([]);
+    // Reload (or the page itself) opens a forward again: it is kept while
+    // the page shows, and it serves.
+    const again = await opened(daemon, 5173, "here");
+    await vi.advanceTimersByTimeAsync(RETIRE_MS * 3);
+    expect(again.calls).not.toContain("stop 7");
+    expect(openForwardKeys(daemon.client)).toEqual(["t1|5173"]);
+    again.push([{ kind: "opened", conn: 1 }]);
+    await settle();
+    expect(daemon.sent.at(-1)).toMatchObject({ kind: BinaryKind.TunnelAck, seq: 0 });
+    // Once the page goes, the forward retires.
+    release();
+    await vi.advanceTimersByTimeAsync(RETIRE_MS + 100);
+    expect(again.calls).toContain("stop 7");
+    daemon.stop();
+  });
+
   it("stops every forward when a tunnel closes as turned off, and when the client stops", async () => {
     vi.useFakeTimers();
     const daemon = fakeClient();

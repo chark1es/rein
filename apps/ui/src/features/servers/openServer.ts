@@ -83,7 +83,9 @@ export function planFor(client: ReinClient, view: LocalServersView): OpenPlan {
  *   stops only if the port is still not listed when it ends, so a dev server
  *   that restarts on save keeps its page;
  * - it stops at once when the computer says the tunnel is turned off or not
- *   permitted, when the client stops (its computer was removed or replaced),
+ *   permitted (the views that show its page stay counted, so the forward a
+ *   page starts again once the tunnel is back is kept while it shows), when
+ *   the client stops (its computer was removed or replaced),
  *   or when the page reloads or the interface updates (the shell's forwards
  *   are stopped when the bridge first starts, `shellForwardBridge`);
  * - a forward opened in the app retires once no view shows its page; one
@@ -131,7 +133,9 @@ function forwardsOf(client: ReinClient): ClientForwards {
   if (entry) return entry;
   const offStop = client.onStop(() => stopAllForwards(client));
   const offClosed = client.onTunnelClosed(({ reason }) => {
-    if (reason.kind === "turned_off") stopAllForwards(client);
+    // The pages still on screen keep their views: one that resolves its
+    // forward again once the tunnel is back holds it as before.
+    if (reason.kind === "turned_off") stopOpenForwards(client);
   });
   entry = {
     open: new Map(),
@@ -295,17 +299,29 @@ export function keepForBrowser(client: ReinClient, threadId: string, port: numbe
   forward.retire = null;
 }
 
-/** Stops every forward of `client`'s servers (a turned-off tunnel, a stopped client). */
-export function stopAllForwards(client: ReinClient): void {
+/**
+ * Stops every forward of `client`'s servers (a turned-off tunnel) but keeps
+ * the count of views that show each page, which outlives the forwards.
+ */
+function stopOpenForwards(client: ReinClient): void {
   const entry = forwards.get(client);
   if (!entry) return;
-  forwards.delete(client);
-  entry.off();
-  for (const forward of entry.open.values()) {
+  const open = [...entry.open.values()];
+  entry.open.clear();
+  for (const forward of open) {
     clearTimers(forward);
     forward.release();
     stopStarted(forward.started);
   }
+}
+
+/** Stops every forward of `client`'s servers and forgets the client (it stopped). */
+export function stopAllForwards(client: ReinClient): void {
+  const entry = forwards.get(client);
+  if (!entry) return;
+  stopOpenForwards(client);
+  forwards.delete(client);
+  entry.off();
 }
 
 /** Test seam: the forwards `client` holds, by `thread|port`. */

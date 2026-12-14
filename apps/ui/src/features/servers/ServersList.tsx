@@ -40,7 +40,7 @@ function SourceLine({ server }: { server: LocalServer }) {
   );
 }
 
-const BLOCKED = {
+export const BLOCKED = {
   hosted: "servers.blocked.hosted",
   noShell: "servers.blocked.noShell",
   turnedOff: "servers.blocked.turnedOff",

@@ -40,14 +40,19 @@ decision record is ADR-158 in [decisions.md](decisions.md).
 - The page runs on its own origin (`localhost:<port>` or `127.0.0.1:<forward>`), never the app's:
   it cannot read rein, its storage or its cookies, and it cannot navigate the app's window. It
   keeps its own storage and scripts, as a dev server needs.
-- A forward opened in the Preview tab lasts while the tab shows its page. One you opened in your
-  browser lasts until its server is gone, whether or not the Preview tab is open.
+- A forward opened in the Preview tab lasts while the tab shows its page, and stops a few seconds
+  after nothing shows it (you closed the phone's sheet, or another tab or thread is in front). When
+  the page shows again, it first opens a live forward (the same one if it is still running, or a new
+  one) and only then loads, so it never loads an address that has stopped or that your device has
+  since given to another server's forward. One you opened in your browser lasts until its server is
+  gone, whether or not the Preview tab is open.
 - **A restart is not "gone".** A server that drops out of the list, or a tunnel the computer
   refuses, starts a ten-second grace; the forward stops only if the server is still not listed
   when it ends. So a dev server that restarts on save (`node --watch`, nodemon, Django's
   `runserver`) keeps its page and its address. A forward stops at once when the tunnel is turned
   off or the device may not tunnel, when the computer is removed from the app, when the app's
-  page reloads or takes an interface update, or when the app quits.
+  page reloads or takes an interface update, or when the app quits. A page on screen while the
+  tunnel is off says so, and opens a new forward once the tunnel is back on.
 - **Reload** on a server page opens it through a live forward: if the old one stopped (the server
   was down for longer than the grace), it starts a new one and the page moves to its address. A forward
   outlives a dropped connection: the page's next request opens a new tunnel on the new
@@ -92,7 +97,8 @@ The panel sheet always has a **Preview** segment. With nothing open it shows the
 or why there are none to show: nothing running, the tunnel turned off on that computer, or a
 computer that needs a newer rein, and says a preview comes from an HTML file in a message or a
 server in the list (the phone has no Files tab). An open file or server page has a button back to
-the list. Closing the sheet retires the page's forward.
+the list. Closing the sheet stops the page's forward a few seconds later; open the sheet again and
+the page opens a live forward before it loads.
 Android's app bridge carries bytes as JSON; the phone's forward accepts that as well as raw bytes.
 
 ## Older computers
