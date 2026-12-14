@@ -223,6 +223,10 @@
     "rename": "Cambiar nombre del grupo…",
     "pin": "Fijar grupo",
     "unpin": "Desfijar grupo",
+    "unpinConfirm": {
+      "title": "¿Desfijar «{{name}}»?",
+      "body": "Todos los hilos fijados de este grupo salen de «Fijados», en cada computadora que tenga alguno."
+    },
     "newThread": "Nuevo hilo en el grupo",
     "ungroup": "Desagrupar",
     "urgency": {

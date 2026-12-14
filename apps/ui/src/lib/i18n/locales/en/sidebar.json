@@ -217,6 +217,10 @@
     "rename": "Rename group…",
     "pin": "Pin group",
     "unpin": "Unpin group",
+    "unpinConfirm": {
+      "title": "Unpin “{{name}}”?",
+      "body": "Every pinned thread in this group moves out of Pinned, on each computer that has one."
+    },
     "newThread": "New thread in group",
     "ungroup": "Ungroup",
     "urgency": {

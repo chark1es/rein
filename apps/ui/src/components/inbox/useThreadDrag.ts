@@ -123,6 +123,12 @@ type Session = {
 
 /** Joining and leaving thread groups by dragging (ADR-145). */
 export type GroupDrag = {
+  /**
+   * Whether a row can join or leave a group by dragging: its own computer
+   * has Thread groups on (a daemon from before them, or one with the switch
+   * off, offers no group drop and is never asked).
+   */
+  can: (key: string) => boolean;
   /** The group a row is in, while its computer lists groups. */
   of: (key: string) => string | null;
   join: (key: string, groupId: string) => void;
@@ -329,7 +335,8 @@ export function useThreadDrag(input: {
     // A thread group under the pointer takes the drop (ADR-145): over
     // another group's block it joins that group; dragged off its own
     // group's block, it leaves it.
-    const groupDrag = latest.current.groups ?? null;
+    const offered = latest.current.groups ?? null;
+    const groupDrag = offered?.can(current.key) ? offered : null;
     const root = latest.current.rootRef.current;
     const own = groupDrag?.of(current.key) ?? null;
     const under =
@@ -337,8 +344,11 @@ export function useThreadDrag(input: {
         ? groupUnder(root, current.row, current.clientX, current.clientY)
         : null;
     const joins = under !== null && under !== own ? under : null;
-    const target =
-      inList && arrange && joins === null ? resolveDropTarget(items, current.key, slot) : null;
+    // Where the pointer is in the list, whether or not this list reorders:
+    // with rows of several computers it does not, and a release over
+    // Settled must still not count as leaving the group.
+    const spot = inList ? resolveDropTarget(items, current.key, slot) : null;
+    const target = arrange && joins === null ? spot : null;
     const thread = threads[current.key];
     const plan =
       target && thread
@@ -358,13 +368,14 @@ export function useThreadDrag(input: {
           })
         : null;
     const valid = plan !== null && plan.kind !== "none";
-    // Settling by dragging keeps the thread in its group, as in T3.
+    // Only a release outside the group, in Pinned or Active, leaves it.
+    // Settling by dragging keeps the thread in its group, as in T3, and so
+    // does a release anywhere else.
     const leaves =
       own !== null &&
-      inList &&
       joins === null &&
       under !== own &&
-      !(valid && target?.section === "settled");
+      (spot?.section === "pinned" || spot?.section === "active");
     current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
     current.plan = valid ? plan : null;
     current.dropSection = valid && target ? target.section : null;

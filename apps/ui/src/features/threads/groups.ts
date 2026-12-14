@@ -21,6 +21,7 @@ import {
   clientFor,
   getState,
   openNewThreadOn,
+  patchMachine,
   pinThread,
   store,
   threadTarget,
@@ -37,6 +38,8 @@ import {
   staleGroupNames,
 } from "@/lib/threadGroups";
 import { pushToast } from "@/lib/toast";
+import { openGroupUnpin } from "./groupDialogs";
+import { getThreadSettings } from "./settings";
 
 // ---------------------------------------------------------------------------
 // Which computers list groups
@@ -61,6 +64,11 @@ function machinesIn(state: AppState): MachineKey[] {
 /** Whether a computer has Thread groups on (an older daemon has no switch). */
 export function groupsOnMachine(key: MachineKey | null, state: AppState = getState()): boolean {
   return sliceIn(key, state)?.threadGroups === true;
+}
+
+/** Whether the computer of a merged-list id lists groups now. */
+export function groupsOnRow(id: string, state: AppState = getState()): boolean {
+  return groupsOnMachine(machineOfRow(id, state.focus), state);
 }
 
 /** Whether a merged-list row's computer lists groups. */
@@ -120,28 +128,41 @@ export function makeGroup(name: string): ThreadGroup {
   );
 }
 
-/** Puts threads (merged-list ids) in `group`, or takes them out with `null`. */
+/** Whether a computer can take a group write now: connected and online. */
+function reachable(key: MachineKey | null, state: AppState = getState()): boolean {
+  return clientFor(key) !== null && sliceIn(key, state)?.connection.status === "online";
+}
+
+/**
+ * Puts threads (merged-list ids) in `group`, or takes them out with `null`.
+ * A thread whose computer does not list groups (switched off, or a daemon
+ * from before them) is never asked; each thread is asked on its own, so one
+ * failure does not stop the rest.
+ */
 export async function setThreadsGroup(
   ids: readonly string[],
   group: ThreadGroup | null,
 ): Promise<boolean> {
+  let error: unknown = null;
   let ok = true;
   for (const id of ids) {
-    const { threadId, client } = threadTarget(id);
-    if (!client) {
+    const { key, threadId, client } = threadTarget(id);
+    if (!client || !groupsOnMachine(key)) {
       ok = false;
       continue;
     }
     try {
       await client.request({ type: "set_thread_group", thread_id: threadId, group });
-    } catch (error) {
+    } catch (caught) {
       ok = false;
-      failed(
-        i18n.t(group ? "sidebar:groups.toasts.joinFailed" : "sidebar:groups.toasts.leaveFailed"),
-        error,
-      );
-      break;
+      error ??= caught;
     }
+  }
+  if (error !== null) {
+    failed(
+      i18n.t(group ? "sidebar:groups.toasts.joinFailed" : "sidebar:groups.toasts.leaveFailed"),
+      error,
+    );
   }
   return ok;
 }
@@ -157,58 +178,172 @@ function memberMachines(group: MergedGroup, state: AppState = getState()): Machi
 }
 
 /**
+ * One group write on every computer it concerns (ADR-145): each online
+ * computer is asked on its own, and a failure there never stops the next;
+ * a computer that is not online, or whose request failed, is remembered as
+ * pending and asked again once it is back (`syncThreadGroups`). A failure
+ * raises one notice. Answers whether every online computer took it.
+ */
+async function eachComputer(
+  machines: readonly MachineKey[],
+  later: (key: MachineKey) => PendingWrite,
+  send: (key: MachineKey) => Promise<boolean>,
+  failure: string,
+): Promise<boolean> {
+  let error: unknown = null;
+  let ok = true;
+  for (const key of machines) {
+    const write = later(key);
+    if (!reachable(key)) {
+      remember(write);
+      continue;
+    }
+    try {
+      if (await send(key)) {
+        // Anything older still waiting for this computer is covered now.
+        forget(write);
+        continue;
+      }
+      ok = false;
+    } catch (caught) {
+      ok = false;
+      error ??= caught;
+    }
+    remember(write);
+  }
+  if (error !== null) failed(failure, error);
+  return ok;
+}
+
+/**
  * Renames a group on every computer with a member. A computer that cannot
- * be reached keeps the old name until it is back: the newer name reaches it
- * then (`syncThreadGroups`).
+ * be reached now takes the new name when it is back.
  */
 export async function renameThreadGroup(group: MergedGroup, name: string): Promise<boolean> {
   const renamed: ThreadGroup = { id: group.id, name, named_at: new Date().toISOString() };
+  return eachComputer(
+    memberMachines(group),
+    (machine) => ({ kind: "rename", machine, group: renamed }),
+    async (key) => {
+      await clientFor(key)?.request({ type: "rename_thread_group", group: renamed });
+      return true;
+    },
+    i18n.t("sidebar:groups.toasts.renameFailed"),
+  );
+}
+
+/**
+ * The newest join time this device saw for a group's members on one
+ * computer: an ungroup takes out those, and never a thread that joined on
+ * that computer later (each join time is that computer's own clock).
+ */
+function newestJoin(group: MergedGroup, key: MachineKey, state: AppState): string | null {
+  let newest: string | null = null;
+  for (const member of group.members) {
+    if (machineOfRow(member.thread_id, state.focus) !== key || !member.group) continue;
+    const at = member.group.joined_at;
+    if (newest === null || Date.parse(at) > Date.parse(newest)) newest = at;
+  }
+  return newest;
+}
+
+/**
+ * Takes every thread out of a group, on every computer with a member. A
+ * computer this device cannot reach now is asked when it is back, for the
+ * members it had then.
+ */
+export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
+  const state = getState();
+  const machines = memberMachines(group, state);
+  const cutoffs = new Map(machines.map((key) => [key, newestJoin(group, key, state)]));
+  const request = (key: MachineKey) => {
+    const joinedBefore = cutoffs.get(key);
+    return {
+      type: "ungroup_threads" as const,
+      group_id: group.id,
+      ...(joinedBefore ? { joined_before: joinedBefore } : {}),
+    };
+  };
+  return eachComputer(
+    machines,
+    (machine) => ({
+      kind: "ungroup",
+      machine,
+      groupId: group.id,
+      joinedBefore: cutoffs.get(machine) ?? new Date().toISOString(),
+    }),
+    async (key) => {
+      await clientFor(key)?.request(request(key));
+      return true;
+    },
+    i18n.t("sidebar:groups.toasts.ungroupFailed"),
+  );
+}
+
+/**
+ * Pins every row under a heading that is not pinned yet, or unpins every
+ * pinned one. Each row changes on its own computer; a computer that is not
+ * online, or that refused, is asked again when it is back, while the row is
+ * still in the group.
+ */
+export async function pinThreadGroup(
+  group: MergedGroup,
+  rows: readonly ThreadSummary[],
+  pin: boolean,
+): Promise<boolean> {
+  const state = getState();
   let ok = true;
-  for (const key of memberMachines(group)) {
-    const client = clientFor(key);
-    if (!client) continue;
-    try {
-      await client.request({ type: "rename_thread_group", group: renamed });
-    } catch (error) {
+  for (const row of rows) {
+    if (row.pinned === pin) continue;
+    const { key, threadId } = threadTarget(row.thread_id, state);
+    if (key === null) continue;
+    const write: PendingWrite = { kind: "pin", machine: key, groupId: group.id, threadId, pin };
+    if (!reachable(key)) {
+      remember(write);
+      continue;
+    }
+    const done = pin ? await pinThread(row.thread_id) : await unpinThread(row.thread_id);
+    if (done) forget(write);
+    else {
       ok = false;
-      failed(i18n.t("sidebar:groups.toasts.renameFailed"), error);
-      break;
+      remember(write);
     }
   }
   return ok;
 }
 
 /**
- * Takes every thread out of a group, on every computer with a member. A
- * computer this device cannot reach now is asked when it is back.
+ * **Unpin group** from a menu or the palette: with "Confirm before
+ * unpinning" on, it asks once for the whole group first.
  */
-export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
-  const at = new Date().toISOString();
-  let ok = true;
-  for (const key of memberMachines(group)) {
-    const client = clientFor(key);
-    const online = sliceIn(key, getState())?.connection.status === "online";
-    if (!client || !online) {
-      rememberUngroup(key, group.id, at);
-      continue;
-    }
-    try {
-      await client.request({ type: "ungroup_threads", group_id: group.id });
-    } catch (error) {
-      ok = false;
-      failed(i18n.t("sidebar:groups.toasts.ungroupFailed"), error);
-      break;
-    }
+export function requestUnpinGroup(group: MergedGroup, rows: readonly ThreadSummary[]): void {
+  if (getThreadSettings().confirmUnpin) {
+    openGroupUnpin(group.id);
+    return;
   }
-  return ok;
+  void pinThreadGroup(group, rows, false);
 }
 
-/** Pins every row under a heading that is not pinned yet, or unpins every pinned one. */
-export async function pinThreadGroup(rows: readonly ThreadSummary[], pin: boolean): Promise<void> {
-  for (const row of rows) {
-    if (row.pinned === pin) continue;
-    if (pin) await pinThread(row.thread_id);
-    else await unpinThread(row.thread_id);
+/** Turns Thread groups on or off on the computer in front, and nothing else. */
+export async function setThreadGroupsOn(enabled: boolean): Promise<boolean> {
+  const key = getState().focus;
+  const client = clientFor(key);
+  if (!client) return false;
+  try {
+    const response = await client.request({ type: "set_thread_groups_enabled", enabled });
+    const saved =
+      response.type === "thread_lifecycle_settings"
+        ? (response.settings.thread_groups ?? enabled)
+        : enabled;
+    // The answer belongs to the computer that was asked, whichever is in
+    // front by now; its broadcast says the same a moment later.
+    patchMachine(key, (slice) =>
+      slice.threadGroups === null || slice.threadGroups === saved ? null : { threadGroups: saved },
+    );
+    return true;
+  } catch (error) {
+    failed(i18n.t("settings:labs.threadGroupsFailed"), error);
+    return false;
   }
 }
 
@@ -243,9 +378,20 @@ export function startThreadInGroup(group: MergedGroup): boolean {
 // ---------------------------------------------------------------------------
 
 const CLOSED_KEY = "rein.threadGroups.closed";
-const PENDING_KEY = "rein.threadGroups.pendingUngroups";
+const PENDING_KEY = "rein.threadGroups.pending";
+/** A write still waiting after this long is dropped: its thread is likely gone. */
+const PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-type PendingUngroup = { machine: MachineKey; groupId: string; at: string };
+/**
+ * A group write a computer has not taken yet (ADR-145), kept on this
+ * device until that computer answers it.
+ */
+export type PendingWrite =
+  | { kind: "rename"; machine: MachineKey; group: ThreadGroup }
+  | { kind: "ungroup"; machine: MachineKey; groupId: string; joinedBefore: string }
+  | { kind: "pin"; machine: MachineKey; groupId: string; threadId: ThreadId; pin: boolean };
+
+type Stored = PendingWrite & { id: string; at: number };
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -299,12 +445,47 @@ export function reloadClosedGroups(): void {
   for (const listener of [...closedListeners]) listener();
 }
 
-function rememberUngroup(machine: MachineKey, groupId: string, at: string): void {
-  const pending = readJson<PendingUngroup[]>(PENDING_KEY, []).filter(
-    (entry) => !(entry.machine === machine && entry.groupId === groupId),
-  );
-  pending.push({ machine, groupId, at });
+/** What a pending write replaces: one per computer and group, or per thread for a pin. */
+function slot(write: PendingWrite): string {
+  if (write.kind === "pin") return `pin:${write.machine}:${write.threadId}`;
+  if (write.kind === "rename") return `rename:${write.machine}:${write.group.id}`;
+  return `ungroup:${write.machine}:${write.groupId}`;
+}
+
+let pendingSerial = 0;
+
+function readPending(): Stored[] {
+  const now = Date.now();
+  const all = readJson<Stored[]>(PENDING_KEY, []);
+  return Array.isArray(all) ? all.filter((entry) => now - entry.at < PENDING_TTL_MS) : [];
+}
+
+function remember(write: PendingWrite): void {
+  const key = slot(write);
+  const pending = readPending().filter((entry) => slot(entry) !== key);
+  pendingSerial += 1;
+  pending.push({ ...write, id: `${Date.now().toString(36)}.${pendingSerial}`, at: Date.now() });
   writeJson(PENDING_KEY, pending);
+}
+
+/** Drops what is waiting in `write`'s place (a newer write reached the computer). */
+function forget(write: PendingWrite): void {
+  const key = slot(write);
+  const pending = readPending();
+  const left = pending.filter((entry) => slot(entry) !== key);
+  if (left.length !== pending.length) writeJson(PENDING_KEY, left);
+}
+
+/** Drops one stored entry once its computer answered it, unless a newer one replaced it. */
+function acknowledge(id: string): void {
+  const pending = readPending();
+  const left = pending.filter((entry) => entry.id !== id);
+  if (left.length !== pending.length) writeJson(PENDING_KEY, left);
+}
+
+/** The group writes still waiting for a computer; tests read it. */
+export function pendingGroupWrites(): PendingWrite[] {
+  return readPending().map(({ id: _id, at: _at, ...write }) => write as PendingWrite);
 }
 
 // ---------------------------------------------------------------------------
@@ -312,13 +493,17 @@ function rememberUngroup(machine: MachineKey, groupId: string, at: string): void
 // ---------------------------------------------------------------------------
 
 const inFlight = new Set<string>();
+/** A request that failed waits this long before the next try, so a refusal never loops. */
+const RETRY_MS = 15_000;
+const retryAt = new Map<string, number>();
 
 /**
  * Brings every connected computer up to date with the groups (ADR-145):
- * a computer that missed a rename gets the newest name, and an ungroup this
- * device could not deliver is sent once the computer is back, to the
- * members that joined before it. Runs on every list change; each request is
- * sent once at a time, and the daemon ignores a repeat.
+ * a computer that missed a rename gets the newest name, and every group
+ * write this device could not deliver (a rename, an ungroup for the members
+ * it had then, a pin or unpin) is sent once the computer is back, and kept
+ * until it answers. Runs on every list and connection change; each request
+ * is sent once at a time, and the daemon ignores a repeat.
  */
 export function syncThreadGroups(state: AppState = getState()): void {
   const machines = machinesIn(state).filter(
@@ -341,42 +526,71 @@ export function syncThreadGroups(state: AppState = getState()): void {
       group,
     });
   }
-  const pending = readJson<PendingUngroup[]>(PENDING_KEY, []);
-  if (pending.length === 0) return;
-  const left = pending.filter((entry) => {
-    if (!machines.includes(entry.machine)) return true;
-    const stale = rows.some(
-      ({ machine, thread }) =>
-        machine === entry.machine &&
-        thread.group?.id === entry.groupId &&
-        Date.parse(thread.group.joined_at) <= Date.parse(entry.at),
-    );
-    if (stale) {
-      send(`ungroup:${entry.machine}:${entry.groupId}`, entry.machine, {
+  for (const entry of readPending()) {
+    if (!machines.includes(entry.machine)) continue;
+    const request = replay(entry, sliceIn(entry.machine, state)?.threads ?? {});
+    if (request === "drop") acknowledge(entry.id);
+    else if (request)
+      send(`pending:${entry.id}`, entry.machine, request, () => acknowledge(entry.id));
+  }
+}
+
+/**
+ * What a pending write sends now that its computer is back: the request,
+ * `"drop"` when it no longer applies, or `null` to wait (its row is not
+ * listed yet). An ungroup and a rename are checked by the daemon, under
+ * each thread's lock (the cutoff, the newer name); a pin is checked here,
+ * against the thread's row as that computer lists it now.
+ */
+function replay(
+  entry: Stored,
+  threads: Record<string, ThreadSummary>,
+): GroupRequest | "drop" | null {
+  switch (entry.kind) {
+    case "rename":
+      return { type: "rename_thread_group", group: entry.group };
+    case "ungroup":
+      return {
         type: "ungroup_threads",
         group_id: entry.groupId,
-      });
+        joined_before: entry.joinedBefore,
+      };
+    case "pin": {
+      const row = threads[entry.threadId];
+      if (!row) return null;
+      if (row.group?.id !== entry.groupId || row.pinned === entry.pin) return "drop";
+      return entry.pin
+        ? { type: "pin_thread", thread_id: entry.threadId }
+        : { type: "unpin_thread", thread_id: entry.threadId };
     }
-    return false;
-  });
-  if (left.length !== pending.length) writeJson(PENDING_KEY, left);
+  }
 }
+
+type GroupRequest =
+  | { type: "rename_thread_group"; group: ThreadGroup }
+  | { type: "ungroup_threads"; group_id: string; joined_before?: string }
+  | { type: "pin_thread"; thread_id: ThreadId }
+  | { type: "unpin_thread"; thread_id: ThreadId };
 
 function send(
   key: string,
   machine: MachineKey,
-  request:
-    | { type: "rename_thread_group"; group: ThreadGroup }
-    | { type: "ungroup_threads"; group_id: string },
+  request: GroupRequest,
+  answered?: () => void,
 ): void {
-  if (inFlight.has(key)) return;
+  if (inFlight.has(key) || (retryAt.get(key) ?? 0) > Date.now()) return;
   const client = clientFor(machine);
   if (!client) return;
   inFlight.add(key);
   void client
     .request(request)
+    .then(() => {
+      retryAt.delete(key);
+      answered?.();
+    })
     .catch(() => {
-      // The next list change tries again.
+      // Still pending: a list or connection change after the pause tries again.
+      retryAt.set(key, Date.now() + RETRY_MS);
     })
     .finally(() => inFlight.delete(key));
 }

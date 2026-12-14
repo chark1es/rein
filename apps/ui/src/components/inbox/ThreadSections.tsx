@@ -8,6 +8,7 @@ import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox
 import { settleManyAndAdvance } from "@/features/threads/flow";
 import {
   groupOfRow,
+  groupsOnRow,
   setThreadsGroup,
   useAnyGroups,
   useClosedGroups,
@@ -301,6 +302,7 @@ export function ThreadSections({
     groups:
       groupDrag && groups
         ? {
+            can: (key) => groupsOnRow(key),
             of: (key) => groupOfRow(key),
             join: (key, id) => {
               const group = groups.get(id);
@@ -378,7 +380,9 @@ export function ThreadSections({
     let loose: ThreadSummary[] = [];
     const flush = () => {
       if (loose.length === 0) return;
-      out.push(<Fragment key={`rows:${loose[0]?.thread_id}`}>{rows(loose, section)}</Fragment>);
+      out.push(
+        <Fragment key={`rows:${loose[0]?.thread_id}`}>{rows(loose, section, "q-tg-run")}</Fragment>,
+      );
       loose = [];
     };
     for (const unit of units) {
@@ -409,7 +413,8 @@ export function ThreadSections({
       );
     }
     flush();
-    return <div className={className}>{out}</div>;
+    // One list: its runs and blocks space themselves (phone.css on phones).
+    return <div className={cn(className, "q-tg-sec")}>{out}</div>;
   };
 
   return (

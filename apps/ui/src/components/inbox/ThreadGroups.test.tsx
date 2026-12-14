@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadGroupRef, ThreadSummary } from "@/gen";
-import { getState, store } from "@/lib/store/appStore";
+import { getState, sliceOf, store } from "@/lib/store/appStore";
+import { scopedThreadId } from "@/lib/store/machines";
 import { installPopupStubs } from "@/test/popups";
 
 const calls = vi.hoisted(() => ({ setThreadsGroup: vi.fn(async () => true) }));
@@ -93,22 +94,47 @@ const ROWS = [
   }),
 ];
 
+const LAPTOP = "machine:m_laptop";
+
 function renderList(
   rows: ThreadSummary[],
-  options: { groups?: boolean; variant?: "side" | "phone"; lifecycle?: number } = {},
+  options: {
+    groups?: boolean;
+    variant?: "side" | "phone";
+    lifecycle?: number;
+    /** A second computer's rows, by its own ids, with its own switch. */
+    laptop?: { rows: ThreadSummary[]; groups: boolean | null };
+  } = {},
 ) {
   const on = options.groups ?? true;
+  const laptop = options.laptop;
+  const elsewhere = laptop
+    ? {
+        [LAPTOP]: {
+          ...sliceOf(getState()),
+          threadGroups: laptop.groups,
+          threads: Object.fromEntries(laptop.rows.map((row) => [row.thread_id, row])),
+        },
+      }
+    : {};
+  const merged = [
+    ...rows,
+    ...(laptop?.rows ?? []).map((row) => ({
+      ...row,
+      thread_id: scopedThreadId(LAPTOP, row.thread_id),
+    })),
+  ];
   store.setState({
     ...getState(),
     focus: "local",
-    elsewhere: {},
+    elsewhere,
     threadGroups: on,
     threadLifecycle: options.lifecycle ?? 3,
     dropOverlay: null,
     threads: Object.fromEntries(rows.map((row) => [row.thread_id, row])),
     ui: { ...getState().ui, query: "" },
   });
-  const parts = partitionThreads(rows, {
+  const parts = partitionThreads(merged, {
     now: Date.now(),
     workingSection: true,
     ...(on ? { inGroup: (row: ThreadSummary) => row.group != null } : {}),
@@ -142,7 +168,13 @@ afterEach(() => {
   cleanup();
   window.localStorage.clear();
   reloadClosedGroups();
-  store.setState({ ...getState(), focus: null, threadGroups: null, threadLifecycle: 1 });
+  store.setState({
+    ...getState(),
+    focus: null,
+    elsewhere: {},
+    threadGroups: null,
+    threadLifecycle: 1,
+  });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -199,24 +231,40 @@ describe("thread groups in the sidebar (ADR-145)", () => {
 });
 
 describe("dragging threads into and out of a group (ADR-145)", () => {
+  const ROW = 40;
+  /**
+   * Lays the measured rows and markers out top to bottom, `ROW` pixels each,
+   * in document order; `group()` is what the pointer is over in its band.
+   */
   function stubLayout(group: () => Element | null, inGroupBand: (y: number) => boolean) {
     vi.stubGlobal("requestAnimationFrame", () => 1);
     vi.stubGlobal("cancelAnimationFrame", () => undefined);
+    const measured = () => [
+      ...document.querySelectorAll<HTMLElement>("[data-drag-item], [data-drag-marker]"),
+    ];
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
       this: HTMLElement,
     ) {
       const scroller = this.classList.contains("q-scroll");
+      const index = measured().indexOf(this);
+      const top = scroller || index === -1 ? 0 : index * ROW;
+      const height = scroller ? 600 : index === -1 ? 0 : ROW;
       return {
-        top: 0,
-        bottom: scroller ? 600 : 0,
+        top,
+        bottom: top + height,
         left: 0,
-        right: scroller ? 200 : 0,
-        width: scroller ? 200 : 0,
-        height: scroller ? 600 : 0,
+        right: 200,
+        width: 200,
+        height,
         x: 0,
-        y: 0,
+        y: top,
         toJSON: () => ({}),
       };
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return measured().includes(this) ? ROW : 0;
     });
     Object.defineProperty(document, "elementsFromPoint", {
       configurable: true,
@@ -274,11 +322,63 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
       (y) => y < 40,
     );
     press(row("r1") as HTMLElement, 20);
-    moveTo(200);
+    moveTo(110);
     expect(row("r1")?.textContent).toContain("Remove from group");
-    release(200);
+    release(110);
     expect(calls.setThreadsGroup).toHaveBeenCalledWith(["r1"], null);
   });
+
+  it("keeps a member in its group when it is released over Settled, even without reordering", () => {
+    // Two computers listed: reordering is off, but the drop still lands
+    // somewhere, and Settled is not "outside the group".
+    renderList(
+      [
+        ...ROWS,
+        thread("done", {
+          title: "Done thread",
+          settled_override: "settled",
+          section: "settled",
+          tab: "settled",
+        }),
+      ],
+      { lifecycle: 2, laptop: { rows: [thread("lap", { title: "Laptop thread" })], groups: true } },
+    );
+    const shelf = screen.queryByRole("button", { name: /^Settled/ });
+    if (shelf && shelf.getAttribute("aria-expanded") === "false") fireEvent.click(shelf);
+    stubLayout(
+      () => document.querySelector("[data-group-drop='g1']"),
+      (y) => y < 40,
+    );
+    press(row("r1") as HTMLElement, 20);
+    moveTo(5000);
+    expect(row("r1")?.textContent).not.toContain("Remove from group");
+    release(5000);
+    expect(calls.setThreadsGroup).not.toHaveBeenCalled();
+  });
+
+  for (const [label, groups] of [
+    ["an older daemon", null],
+    ["Thread groups off", false],
+  ] as const) {
+    it(`offers no group drop for a row whose computer has ${label}`, () => {
+      // The computer in front lists groups; the laptop does not.
+      renderList(ROWS, {
+        lifecycle: 2,
+        laptop: { rows: [thread("lap", { title: "Laptop thread" })], groups },
+      });
+      stubLayout(
+        () => document.querySelector(".q-tg-h"),
+        (y) => y < 40,
+      );
+      const id = scopedThreadId(LAPTOP, "lap");
+      press(row(id) as HTMLElement, 100);
+      moveTo(10);
+      expect(row(id)?.textContent).not.toContain("Add to group");
+      expect(document.querySelector(".q-tg-h[data-drop-target]")).toBeNull();
+      release(10);
+      expect(calls.setThreadsGroup).not.toHaveBeenCalled();
+    });
+  }
 
   it("changes nothing when a member is dropped back in its own group", () => {
     renderList(ROWS);

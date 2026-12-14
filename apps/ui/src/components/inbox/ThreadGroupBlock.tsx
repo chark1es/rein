@@ -23,6 +23,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { openGroupRename } from "@/features/threads/groupDialogs";
 import {
   pinThreadGroup,
+  requestUnpinGroup,
   startThreadInGroup,
   toggleGroup,
   ungroupThreadGroup,
@@ -76,7 +77,9 @@ export function ThreadGroupBlock({
       </MenuItem>
       <MenuItem
         icon={pinned ? <PinOffIcon /> : <PinIcon />}
-        onSelect={() => void pinThreadGroup(rows, !pinned)}
+        onSelect={() =>
+          pinned ? requestUnpinGroup(group, rows) : void pinThreadGroup(group, rows, true)
+        }
       >
         {pinned ? t("groups.unpin") : t("groups.pin")}
       </MenuItem>

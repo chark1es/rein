@@ -10351,30 +10351,41 @@ its own computer, and every client merges members by id.
   transient `thread_groups_changed` frame on `threads`, so every device follows it at once. While
   it is off the daemon keeps each thread's group but refuses `SetThreadGroup`,
   `RenameThreadGroup` and `UngroupThreads`, ignores a start's group and makes no fork groups;
-  clients list that computer's threads as ordinary rows. A settings save that leaves the field out
-  (an older client) keeps the stored value, and this client sends it only when the save is the
-  switch itself, so a device that read the settings before another one turned groups on cannot
-  turn them off again by changing an unrelated setting.
+  clients list that computer's threads as ordinary rows. The Labs switch has a request of its
+  own, `SetThreadGroupsEnabled { enabled }`, which changes only that field under the settings'
+  write lock, so turning groups on for one computer never carries another computer's (or an
+  older read's) auto-settle, snooze or restart rules with it. A settings save that leaves the
+  field out (an older client, and every save from this one) keeps the stored value, so a device
+  that read the settings before another one turned groups on cannot turn them off again by
+  changing an unrelated setting.
 - **Requests.** `SetThreadGroup { thread_id, group | null }` joins, moves or leaves (a thread
   already in that group keeps its join time and the newer name). `RenameThreadGroup { group }`
-  renames every member on that computer, and `UngroupThreads { group_id }` takes every member
-  there out, in any section; both answer how many threads changed. `CreateThread.group` is
+  renames every member on that computer, and `UngroupThreads { group_id, joined_before? }` takes
+  every member there out, in any section (with `joined_before`, only members that joined at or
+  before it, checked under each thread's lock); both answer how many threads changed. `CreateThread.group` is
   **New thread in group**: the thread joins once it exists, and a failed join leaves an ordinary
   thread rather than failing the start. A subagent child or a side chat is refused: it lists
   under its thread, as in T3.
-- **Across computers.** A client sends a rename to each connected computer that has a member, and
-  one request per thread to join or leave. The newest name wins everywhere: the larger
+- **Across computers.** A client sends a rename, an ungroup or a group pin to each online
+  computer that has a member, each on its own: a failure on one never stops the next. It sends
+  one request per thread to join or leave, and only for threads whose computer lists groups (a
+  drag from an older or switched-off computer offers no group drop). The newest name wins everywhere: the larger
   `(named_at, name)`, the same comparison on every daemon and every device, and a daemon ignores a
   rename that is not newer than what it has, so a late or repeated rename never undoes a newer one.
 - **An offline computer catches up on reconnect.** Renames: any device that sees a computer's
   members carry an older name than the newest one another computer reports sends that computer
   the newest name (`syncThreadGroups`, run on each list change; the daemon's forward-only rule
-  makes a repeat harmless). The device need not be the one that renamed. Ungroups leave no trace
-  on the computers that took them, so the device that ungrouped remembers the computers it could
-  not reach (`rein.threadGroups.pendingUngroups`, this device's storage) and sends the ungroup when
-  each is back, to members that joined at or before the ungroup; a thread added to the group since
-  stays in it. Until then, or if that device never sees the computer again, the group shows again
-  with that computer's threads, and Ungroup works on it as on any group.
+  makes a repeat harmless). The device need not be the one that renamed. Besides, the device
+  that made a write remembers every computer that did not take it (not online, or the request
+  failed) in its own storage (`rein.threadGroups.pending`): the rename, the ungroup, or the pin or
+  unpin of each thread. It sends each one when that computer is back and drops it only when that
+  computer answers, so a reconnect whose list arrives empty, or a first request that fails, loses
+  nothing (a failed one waits 15 s before the next try). An ungroup carries the newest join time
+  the device saw on that computer as `joined_before` (that computer's own clock), so a thread
+  added to the group since stays in it. A pin is checked against the thread's row first and
+  dropped once the thread left the group or is already pinned or unpinned. Until then, or if
+  that device never sees the computer again (an entry lapses after 30 days), the group shows
+  again with that computer's threads, and Ungroup works on it as on any group.
 - **What joins by itself.** A fork joins its source's group; a source with no group joins a new
   group with its first fork, named after its title (cut to 80 characters, one line). Subagents
   and side chats never join. rein gives agents no tool that starts a top-level thread (an agent's

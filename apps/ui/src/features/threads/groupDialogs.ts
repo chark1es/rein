@@ -1,6 +1,7 @@
 /**
  * Which thread-group dialog is open (ADR-145): **Add to group…** (or Move)
- * for some threads, or **Rename group…** for a group. Opened from menus,
+ * for some threads, **Rename group…** for a group, or the confirmation
+ * **Unpin group** asks for with "Confirm before unpinning" on. Opened from menus,
  * the palette and the group heading; drawn by `ThreadGroupDialogs`, which
  * the shell mounts once.
  */
@@ -9,6 +10,7 @@ import { useSyncExternalStore } from "react";
 export type GroupDialog =
   | { kind: "assign"; ids: string[] }
   | { kind: "rename"; groupId: string }
+  | { kind: "unpin"; groupId: string }
   | null;
 
 let open: GroupDialog = null;
@@ -27,6 +29,11 @@ export function openGroupAssign(ids: readonly string[]): void {
 /** Opens Rename group for a group. */
 export function openGroupRename(groupId: string): void {
   set({ kind: "rename", groupId });
+}
+
+/** Asks before **Unpin group** unpins every pinned thread in a group. */
+export function openGroupUnpin(groupId: string): void {
+  set({ kind: "unpin", groupId });
 }
 
 export function closeGroupDialog(): void {

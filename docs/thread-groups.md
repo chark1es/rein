@@ -22,8 +22,9 @@ use groups there.
   name of a group that is listed joins it. A grouped thread shows **Move to group…** and **Remove
   from group**.
 - **By dragging** (desktop): drop a thread on a group's heading or its rows to add it; drag a
-  thread out of its group to take it out. Dragging a grouped thread into **Settled** settles it and
-  keeps it in its group.
+  thread out of its group, into Pinned or Active, to take it out. Dragging a grouped thread into
+  **Settled** settles it and keeps it in its group, and so does letting go anywhere else. A thread
+  on a computer with Thread groups off (or an older rein) cannot be dragged into a group.
 - **From the command palette**: **Add to group…**, **Move to group…** and **Remove from group** act
   on the open thread.
 - **New thread in group** (the heading's menu or the palette) opens a draft in the project of the
@@ -46,7 +47,8 @@ thread you have open stays visible.
 
 The heading's ⋯ (or a right-click, or a long press on the phone) has **New thread in group**,
 **Rename group…**, **Pin group** (or **Unpin group** in Pinned) and **Ungroup**. Pin acts on every
-thread under the heading.
+thread under the heading. With **Confirm before unpinning** on (Settings → Threads), **Unpin group**
+asks once for the whole group.
 
 Snoozed and Settled threads list as ordinary rows in their sections. A group whose threads are all
 settled has no heading and is not offered by **Add to group**; reopen one of its threads to list it
@@ -54,12 +56,16 @@ again. Typing a settled group's name makes a separate group.
 
 ## Across computers
 
-A group is the same group on every computer: rein matches it by an id, not by its name. Renaming
-or ungrouping reaches every computer that has one of its threads. A computer that was offline:
+A group is the same group on every computer: rein matches it by an id, not by its name.
+Renaming, ungrouping and pinning reach every computer that has one of its threads, each on its
+own, so a sleeping laptop never holds up the desktop. A computer that was offline, or that could
+not take the change:
 
 - **gets the new name** as soon as any of your devices sees it again;
-- **is ungrouped** when the device that ungrouped sees it again. Until then its threads still show
-  the group.
+- **is ungrouped, pinned or unpinned** when the device that made the change sees it again. The
+  device keeps the change until that computer confirms it. An ungroup takes out only the threads
+  that were in the group when you ungrouped; one added since stays. Until then its threads still
+  show the group.
 
 ## What it cannot do yet
 

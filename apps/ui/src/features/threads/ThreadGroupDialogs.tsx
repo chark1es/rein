@@ -2,6 +2,7 @@ import { Layers2Icon, PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,6 +26,7 @@ import { closeGroupDialog, useGroupDialog } from "./groupDialogs";
 import {
   groupOfRow,
   makeGroup,
+  pinThreadGroup,
   renameThreadGroup,
   setThreadsGroup,
   useThreadGroups,
@@ -39,7 +41,36 @@ export function ThreadGroupDialogs() {
     return <AssignForm key={dialog.ids.join("\u0000")} ids={dialog.ids} groups={groups} />;
   }
   const group = groups.get(dialog.groupId);
-  return group ? <RenameForm key={group.id} group={group} /> : null;
+  if (!group) return null;
+  if (dialog.kind === "unpin") return <UnpinGroupConfirm key={group.id} group={group} />;
+  return <RenameForm key={group.id} group={group} />;
+}
+
+/**
+ * **Unpin group** with "Confirm before unpinning" on: one question for the
+ * whole group, as one thread's unpin asks. Cancel changes nothing.
+ */
+function UnpinGroupConfirm({ group }: { group: MergedGroup }) {
+  const { t } = useTranslation("sidebar");
+  return (
+    <ConfirmDialog
+      open
+      tone="default"
+      title={t("groups.unpinConfirm.title", { name: group.name })}
+      description={t("groups.unpinConfirm.body")}
+      confirmLabel={t("groups.unpin")}
+      onOpenChange={(open) => {
+        if (!open) closeGroupDialog();
+      }}
+      onConfirm={() => {
+        void pinThreadGroup(
+          group,
+          group.members.filter((member) => member.pinned),
+          false,
+        );
+      }}
+    />
+  );
 }
 
 /**

@@ -13,7 +13,9 @@ All notable changes to rein are recorded here. The format follows
   same way. A group's heading folds away and then says its most urgent status, and its menu
   renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
   A group whose threads are all settled is no longer offered. Each computer has its own switch,
-  and renames reach a computer that was offline when it is back.
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back; an ungroup
+  delivered late leaves threads added to the group since.
 
 ## 2.6.0 — 2026-12-12
 

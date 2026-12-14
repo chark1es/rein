@@ -29,6 +29,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
+import { setThreadGroupsOn } from "./groups";
 
 /**
  * Settings → Threads → New threads: the permission mode a new thread starts
@@ -344,7 +345,8 @@ export function SidebarThreadSettings() {
 /**
  * Settings → Labs → Thread groups (ADR-145): the computer in front's own
  * switch, off by default. Every device follows it, so it is read from the
- * daemon's hello and its broadcasts, never from this device.
+ * daemon's hello and its broadcasts, never from this device, and a change
+ * sends the switch alone (`set_thread_groups_enabled`).
  */
 export function ThreadGroupsSetting() {
   const { t } = useTranslation("settings");
@@ -352,7 +354,7 @@ export function ThreadGroupsSetting() {
   const computer = useApp((state) =>
     state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
   );
-  const { settings, saving } = useLifecycleSettings();
+  const [saving, setSaving] = useState(false);
   const older = enabled === null;
   return (
     <>
@@ -365,10 +367,14 @@ export function ThreadGroupsSetting() {
           <Switch
             checked={enabled === true}
             aria-label={t("labs.threadGroups")}
-            disabled={older || saving || settings === null}
-            onCheckedChange={() =>
-              void saveLifecycleSettings({ thread_groups: enabled !== true }, "threadGroups")
-            }
+            disabled={older || saving}
+            onCheckedChange={async () => {
+              // Only the switch is sent: every other lifecycle setting stays
+              // as that computer stored it (ADR-145).
+              setSaving(true);
+              await setThreadGroupsOn(enabled !== true);
+              setSaving(false);
+            }}
           />
         </div>
       </div>

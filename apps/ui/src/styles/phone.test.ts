@@ -61,6 +61,22 @@ describe("the phone control scale", () => {
   });
 });
 
+describe("thread groups on a phone (ADR-145)", () => {
+  it("spaces a section with groups once, not once per run or group", () => {
+    const css = code(phone);
+    // The phone list's own 16 px end padding is for the end of a list only.
+    expect(rule(quiet, ".q-rows", quiet.indexOf("@media (max-width: 639px) {\n  .q-side"))).toMatch(
+      /padding: 0 0 16px/,
+    );
+    expect(rule(css, ".q-tg-sec > .q-rows,\n  .q-tg-sec .q-tg-rows")).toMatch(/padding-bottom: 0/);
+    expect(rule(css, ".q-tg-sec")).toMatch(/padding-bottom: 16px/);
+    // One hairline between blocks instead of the desktop's stacked margins.
+    const between = rule(css, ".q-tg-sec > * + .q-tg,\n  .q-tg-sec > * + .q-rows");
+    expect(between).toMatch(/margin-top: 0/);
+    expect(between).toMatch(/border-top: 1px solid var\(--line\)/);
+  });
+});
+
 describe("phone.css", () => {
   it("puts every rule inside the phone media query", () => {
     const css = code(phone);
