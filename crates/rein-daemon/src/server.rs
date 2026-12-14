@@ -2472,6 +2472,7 @@ impl Connection {
                                     cwd,
                                     shell,
                                     args,
+                                    env: Vec::new(),
                                     cols,
                                     rows,
                                 },

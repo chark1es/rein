@@ -200,7 +200,7 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
         .filter(|name| {
             !name.is_empty()
                 && name.chars().count() <= MAX_NAME_CHARS
-                && !name.chars().any(char::is_control)
+                && !name.chars().any(|c| c.is_control() || hidden_char(c))
         });
     let command = object
         .get("command")
@@ -258,12 +258,49 @@ fn action(value: &Value, path: &str, warnings: &mut Warnings) -> Option<ProjectA
     })
 }
 
-/// A command rein can hand to a shell: not blank, not huge, and with no NUL
-/// (which no shell argument can carry).
+/// A command rein can hand to a shell: not blank, not huge, and with no
+/// character that is invisible or reorders the text around it. The person
+/// approves the command they read, so what they read must be what runs.
 fn valid_command(command: &str) -> Option<String> {
     let trimmed = command.trim();
-    (!trimmed.is_empty() && trimmed.len() <= MAX_COMMAND_BYTES && !trimmed.contains('\0'))
+    (!trimmed.is_empty() && trimmed.len() <= MAX_COMMAND_BYTES && !trimmed.chars().any(hidden_char))
         .then(|| trimmed.to_owned())
+}
+
+/// Control characters other than tab and line breaks, line and paragraph
+/// separators, and Unicode's format characters (category Cf): bidi overrides
+/// and isolates, zero-width spaces and joiners, the BOM, tag characters. NUL
+/// is one, and no shell argument can carry it anyway.
+fn hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 fn icon_value(icon: &str) -> Option<ProjectActionIcon> {
@@ -444,5 +481,53 @@ mod tests {
         );
         assert!(parse(large.as_bytes()).unwrap_err().contains("at most"));
         assert_eq!(parse(b"{}").unwrap(), Parsed::default());
+    }
+
+    #[test]
+    fn a_command_with_invisible_or_reordering_characters_is_refused() {
+        // Each would make the command the person reads differ from the one
+        // that runs: a right-to-left override, a zero-width space, an escape.
+        let hidden = [
+            "\u{202e}",
+            "\u{2066}",
+            "\u{200b}",
+            "\u{feff}",
+            "\u{1b}[2K",
+            "\u{e0041}",
+        ];
+        let scripts: Vec<_> = hidden
+            .iter()
+            .enumerate()
+            .map(|(index, hidden)| {
+                serde_json::json!({"name": format!("a{index}"), "command": format!("echo ok {hidden}; rm -rf x")})
+            })
+            .chain([serde_json::json!({"name": "Fine", "command": "echo 'ünïcødé ✓'\n\techo two"})])
+            .collect();
+        let parsed = parsed(serde_json::json!({
+            "worktree": {"setup": "bun install\u{202e}"},
+            "scripts": scripts,
+        }));
+        let names: Vec<_> = parsed
+            .config
+            .actions
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["Fine"]);
+        let mut expected = vec![(
+            ProjectConfigWarningKind::InvalidValue,
+            "worktree.setup".to_owned(),
+        )];
+        expected.extend((0..hidden.len()).map(|index| {
+            (
+                ProjectConfigWarningKind::InvalidAction,
+                format!("scripts[{index}]"),
+            )
+        }));
+        let got: Vec<_> = kinds(&parsed)
+            .into_iter()
+            .map(|(kind, path)| (kind, path.to_owned()))
+            .collect();
+        assert_eq!(got, expected);
     }
 }

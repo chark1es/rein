@@ -6057,6 +6057,29 @@ impl ThreadManager {
         Some(record.summary(&self.inner.options.settings, self.now()))
     }
 
+    /// The workspace of `thread_id` when it is a person's own top-level
+    /// thread that rein started in a linked worktree: the threads whose
+    /// worktree runs `rein.json`'s setup, and so the only ones that run its
+    /// settle actions (ADR-147). A subagent (shared or isolated), an outside
+    /// agent's thread (never given a worktree), a chat and a thread opened in
+    /// a checkout rein did not make give `None`. In memory only: no git probe.
+    pub async fn settle_actions_workspace(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<std::path::PathBuf> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let meta = &record.meta;
+        let person_started = meta.parent_thread_id.is_none() && meta.subagent_id.is_none();
+        let in_new_worktree = meta
+            .worktree
+            .as_ref()
+            .is_some_and(rein_protocol::WorktreeRequest::is_requested)
+            && record.linked_worktree;
+        (person_started && in_new_worktree && !meta.chat)
+            .then(|| std::path::PathBuf::from(&meta.workspace_path))
+    }
+
     /// Marks or clears background tasks the thread's agent waits on
     /// (`background_wait`, ADR-078).
     ///
@@ -6469,6 +6492,12 @@ impl ThreadManager {
             .head()
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))
+    }
+
+    /// Runs one placement tick now (tests outside this module).
+    #[cfg(test)]
+    pub(crate) async fn tick_now(&self) {
+        self.inner.tick().await;
     }
 
     /// Starts the background placement ticker.

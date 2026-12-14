@@ -6,14 +6,17 @@
 //!
 //! - a person, from the actions menu ([`ProjectActions::run_manual`]);
 //! - a new worktree for a thread a person started (`runOnWorktreeCreate`);
-//! - a thread settling in its own worktree (`runOnSettle`), one at a time
+//! - that thread settling in its worktree (`runOnSettle`), one at a time
 //!   across the daemon, each bounded by [`SETTLE_ACTION_TIMEOUT`].
 //!
-//! Nothing runs unless this computer approved the file's exact content. An
-//! automatic run that is refused is still recorded, as skipped, so a client
-//! can say what did not happen and offer the review. A failed run's terminal
-//! is kept as long as a running one, so its output stays reachable; the
-//! settle itself never waits for any of it.
+//! Nothing runs unless this computer approved the file's exact content, and
+//! that is checked again right before each command starts
+//! ([`ProjectActions::launch_approved`]): a file edited, or an approval
+//! withdrawn, while an earlier command runs or a settle waits its turn stops
+//! every later command. An automatic run that is refused is still recorded,
+//! as skipped, so a client can say what did not happen and offer the review.
+//! A failed or stopped run's terminal is kept as long as a running one, so
+//! its output stays reachable; the settle itself never waits for any of it.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -24,7 +27,7 @@ use chrono::Utc;
 use rein_protocol::{
     DeviceId, DeviceInfo, HostId, ProjectAction, ProjectActionEvent, ProjectActionRun,
     ProjectActionSkip, ProjectActionTrigger, ProjectConfigView, ProtoError, ProtoErrorCode,
-    TerminalExit, ThreadId,
+    TerminalExit, TerminalId, ThreadId,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -33,17 +36,119 @@ use super::store::{FolderConfig, ProjectConfigStore, RunRefusal, read_folder};
 use crate::terminal::{OpenSpec, TerminalManager};
 use crate::threads::ThreadManager;
 
-/// How many runs the daemon remembers for clients that reconnect.
+/// How many finished or skipped runs the daemon remembers for clients that
+/// reconnect. Runs still going are kept apart and never dropped.
 const KEEP_RUNS: usize = 200;
 /// How long a settle action may run before rein stops it.
 pub const SETTLE_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The terminal size an automatic run starts at; the first viewer resizes it.
 const AUTO_COLS: u16 = 120;
 const AUTO_ROWS: u16 = 32;
+/// The variable `cmd.exe` reads an action's command from.
+pub const ACTION_ENV: &str = "REIN_ACTION";
 
 struct Entry {
     run: ProjectActionRun,
     stop_on_settle: bool,
+}
+
+/// Recent runs: the ones whose command may still be going, and a bounded
+/// history of the rest. A long-running dev server stays tracked (for
+/// `stopOnSettle` and its exit) however many runs come after it.
+#[derive(Default)]
+struct RunBook {
+    /// Started and not yet exited, oldest first.
+    active: Vec<Entry>,
+    /// Exited or skipped, oldest first, at most [`KEEP_RUNS`].
+    done: VecDeque<ProjectActionRun>,
+}
+
+impl RunBook {
+    fn add(&mut self, run: ProjectActionRun, stop_on_settle: bool) {
+        if run.terminal_id.is_some() && run.exit.is_none() {
+            self.active.push(Entry {
+                run,
+                stop_on_settle,
+            });
+        } else {
+            self.keep(run);
+        }
+    }
+
+    fn keep(&mut self, run: ProjectActionRun) {
+        self.done.push_back(run);
+        while self.done.len() > KEEP_RUNS {
+            self.done.pop_front();
+        }
+    }
+
+    /// Records an exit or a skip reason; a run that exited moves to the
+    /// history. Returns the run's new state.
+    fn update(
+        &mut self,
+        run_id: &str,
+        exit: Option<TerminalExit>,
+        skipped: Option<ProjectActionSkip>,
+    ) -> Option<ProjectActionRun> {
+        let apply = |run: &mut ProjectActionRun| {
+            if run.exit.is_none() {
+                run.exit = exit.clone();
+            }
+            if skipped.is_some() {
+                run.skipped = skipped;
+            }
+        };
+        if let Some(index) = self
+            .active
+            .iter()
+            .position(|entry| entry.run.run_id == run_id)
+        {
+            apply(&mut self.active[index].run);
+            let run = self.active[index].run.clone();
+            if run.exit.is_some() {
+                self.active.remove(index);
+                self.keep(run.clone());
+            }
+            return Some(run);
+        }
+        let run = self.done.iter_mut().find(|run| run.run_id == run_id)?;
+        apply(run);
+        Some(run.clone())
+    }
+
+    /// The terminals of `thread_id`'s running actions that stop on settle.
+    fn stop_on_settle(&self, thread_id: &ThreadId) -> Vec<TerminalId> {
+        self.active
+            .iter()
+            .filter(|entry| entry.stop_on_settle && entry.run.thread_id.as_ref() == Some(thread_id))
+            .filter_map(|entry| entry.run.terminal_id.clone())
+            .collect()
+    }
+
+    /// Every run, oldest first, optionally only one thread's.
+    fn list(&self, thread_id: Option<&ThreadId>) -> Vec<ProjectActionRun> {
+        let mut runs: Vec<ProjectActionRun> = self
+            .done
+            .iter()
+            .chain(self.active.iter().map(|entry| &entry.run))
+            .filter(|run| thread_id.is_none_or(|id| run.thread_id.as_ref() == Some(id)))
+            .cloned()
+            .collect();
+        // Run ids are UUIDv7, so they order by start as well.
+        runs.sort_by(|left, right| {
+            (left.started_at, &left.run_id).cmp(&(right.started_at, &right.run_id))
+        });
+        runs
+    }
+}
+
+/// What an automatic batch or a manual run was approved as: the project and
+/// the exact file content. Every command in the batch must still match it
+/// when it starts.
+#[derive(Clone, Debug)]
+struct Approval {
+    project: PathBuf,
+    hash: String,
 }
 
 /// Runs project actions and remembers recent runs.
@@ -52,11 +157,15 @@ pub struct ProjectActions {
     store: Arc<ProjectConfigStore>,
     terminals: Arc<TerminalManager>,
     manager: OnceLock<Weak<ThreadManager>>,
-    runs: Mutex<VecDeque<Entry>>,
+    runs: Mutex<RunBook>,
     events: broadcast::Sender<ProjectActionEvent>,
     /// Settle actions run one at a time across the daemon, as in T3 Code.
     settle_queue: Arc<tokio::sync::Mutex<()>>,
     settle_timeout: Duration,
+    /// Holds settle work at its first await, so a test can prove the settle
+    /// itself never waits for it.
+    #[cfg(test)]
+    settle_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl std::fmt::Debug for ProjectActions {
@@ -77,12 +186,30 @@ fn automatic_device() -> DeviceInfo {
     }
 }
 
-/// The arguments that make `shell` run `command` once and exit.
+/// How `shell` runs one command and exits: its arguments and any variables
+/// the command travels in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launch {
+    /// The shell's arguments.
+    pub args: Vec<String>,
+    /// Variables to set for the shell.
+    pub env: Vec<(String, String)>,
+}
+
+/// How `shell` runs `command` once and exits.
 ///
 /// POSIX shells get a login shell (`-l -c`) so the person's profile sets
-/// `PATH` the way their own terminal does; `cmd.exe` and PowerShell get their
-/// own forms. The command is one argument, never split or re-quoted.
-pub fn command_args(shell: &str, command: &str) -> Vec<String> {
+/// `PATH` the way their own terminal does, and PowerShell gets `-Command`;
+/// each takes the command as one argument, never split or re-quoted.
+///
+/// `cmd.exe` is different: Windows passes one command line, and the PTY
+/// quotes each argument with backslash escapes that `cmd.exe` does not read,
+/// so `node "a b.js"` would reach it as `node \"a b.js\"`. The command goes in
+/// [`ACTION_ENV`] instead, and `cmd /d /v:off /s /c %REIN_ACTION%` (no space or
+/// quote, so never re-quoted) expands it once and parses the result exactly
+/// as typed. `cmd.exe` expands variables only once, so a `%NAME%` inside the
+/// command stays as written.
+pub fn launch(shell: &str, command: &str) -> Launch {
     // Either separator, so a Windows path reads the same on every host.
     let name = shell
         .rsplit(['/', '\\'])
@@ -90,14 +217,27 @@ pub fn command_args(shell: &str, command: &str) -> Vec<String> {
         .unwrap_or(shell)
         .to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
-    let mut args: Vec<String> = match name {
-        "cmd" => vec!["/d".into(), "/s".into(), "/c".into()],
-        "pwsh" | "powershell" => vec!["-NoLogo".into(), "-Command".into()],
-        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" => vec!["-l".into(), "-c".into()],
-        _ => vec!["-c".into()],
+    let one = |flags: &[&str]| Launch {
+        args: flags
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .chain([command.to_owned()])
+            .collect(),
+        env: Vec::new(),
     };
-    args.push(command.to_owned());
-    args
+    match name {
+        "cmd" => Launch {
+            args: ["/d", "/v:off", "/s", "/c"]
+                .iter()
+                .map(|flag| (*flag).to_owned())
+                .chain([format!("%{ACTION_ENV}%")])
+                .collect(),
+            env: vec![(ACTION_ENV.to_owned(), command.to_owned())],
+        },
+        "pwsh" | "powershell" => one(&["-NoLogo", "-Command"]),
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" => one(&["-l", "-c"]),
+        _ => one(&["-c"]),
+    }
 }
 
 fn refusal_error(refusal: RunRefusal) -> ProtoError {
@@ -120,6 +260,14 @@ fn refusal_error(refusal: RunRefusal) -> ProtoError {
     }
 }
 
+/// Why [`ProjectActions::start`] started nothing.
+enum NotStarted {
+    /// The approval no longer holds.
+    Refused(RunRefusal),
+    /// The terminal could not be opened (recorded as skipped).
+    SpawnFailed,
+}
+
 impl ProjectActions {
     /// A runner for `host` that opens terminals through `terminals`.
     pub fn new(
@@ -133,10 +281,12 @@ impl ProjectActions {
             store,
             terminals,
             manager: OnceLock::new(),
-            runs: Mutex::new(VecDeque::new()),
+            runs: Mutex::new(RunBook::default()),
             events,
             settle_queue: Arc::new(tokio::sync::Mutex::new(())),
             settle_timeout: SETTLE_ACTION_TIMEOUT,
+            #[cfg(test)]
+            settle_hold: Mutex::new(None),
         }
     }
 
@@ -169,11 +319,7 @@ impl ProjectActions {
 
     /// Recent runs, oldest first, optionally only one thread's.
     pub fn runs(&self, thread_id: Option<&ThreadId>) -> Vec<ProjectActionRun> {
-        lock(&self.runs)
-            .iter()
-            .filter(|entry| thread_id.is_none_or(|id| entry.run.thread_id.as_ref() == Some(id)))
-            .map(|entry| entry.run.clone())
-            .collect()
+        lock(&self.runs).list(thread_id)
     }
 
     /// Reads `folder`'s `rein.json` off the runtime.
@@ -211,33 +357,12 @@ impl ProjectActions {
     }
 
     fn record(&self, run: ProjectActionRun, stop_on_settle: bool) {
-        let mut runs = lock(&self.runs);
-        runs.push_back(Entry {
-            run: run.clone(),
-            stop_on_settle,
-        });
-        while runs.len() > KEEP_RUNS {
-            runs.pop_front();
-        }
-        drop(runs);
+        lock(&self.runs).add(run.clone(), stop_on_settle);
         self.publish(&run);
     }
 
     fn finish(&self, run_id: &str, exit: Option<TerminalExit>, skipped: Option<ProjectActionSkip>) {
-        let updated = {
-            let mut runs = lock(&self.runs);
-            runs.iter_mut()
-                .find(|entry| entry.run.run_id == run_id)
-                .map(|entry| {
-                    if entry.run.exit.is_none() {
-                        entry.run.exit = exit;
-                    }
-                    if skipped.is_some() {
-                        entry.run.skipped = skipped;
-                    }
-                    entry.run.clone()
-                })
-        };
+        let updated = lock(&self.runs).update(run_id, exit, skipped);
         if let Some(run) = updated {
             if run.failed()
                 && let Some(terminal) = &run.terminal_id
@@ -252,7 +377,7 @@ impl ProjectActions {
     fn new_run(
         &self,
         action: &ProjectAction,
-        cwd: &Path,
+        cwd: &str,
         thread_id: Option<ThreadId>,
         trigger: ProjectActionTrigger,
     ) -> ProjectActionRun {
@@ -263,7 +388,7 @@ impl ProjectActions {
             action: action.name.clone(),
             command: action.command.clone(),
             trigger,
-            cwd: cwd.to_string_lossy().into_owned(),
+            cwd: cwd.to_owned(),
             terminal_id: None,
             started_at: Utc::now(),
             exit: None,
@@ -276,46 +401,83 @@ impl ProjectActions {
     fn skip(
         &self,
         action: &ProjectAction,
-        cwd: &Path,
+        folder: &FolderConfig,
         thread_id: Option<ThreadId>,
         trigger: ProjectActionTrigger,
         reason: ProjectActionSkip,
     ) {
-        let mut run = self.new_run(action, cwd, thread_id, trigger);
+        let mut run = self.new_run(action, &folder.display_folder(), thread_id, trigger);
         run.skipped = Some(reason);
         self.record(run, false);
     }
 
-    /// Opens the action's terminal and records the run. The returned task
-    /// resolves with the exit once the command ends.
+    /// The one gate every command passes right before it starts: `folder`'s
+    /// `rein.json`, read again now, must still be the content `approval`
+    /// names, for the same project, and that content must still be approved
+    /// on this computer. Returns the action as the file holds it now.
+    async fn launch_approved(
+        &self,
+        folder: &Path,
+        approval: &Approval,
+        action: &ProjectAction,
+    ) -> Result<(FolderConfig, ProjectAction), RunRefusal> {
+        let config = Self::read(folder.to_path_buf()).await;
+        if config.project != approval.project {
+            return Err(RunRefusal::Untrusted);
+        }
+        let current = self.store.approved(&config, Some(&approval.hash))?;
+        // The same content, so the same action; looked up by name and command
+        // all the same, so nothing but what was read can start.
+        let action = current
+            .into_iter()
+            .find(|current| current.name == action.name && current.command == action.command)
+            .ok_or(RunRefusal::Changed)?;
+        Ok((config, action))
+    }
+
+    /// Checks the approval once more, then opens the action's terminal and
+    /// records the run. The returned task resolves with the exit once the
+    /// command ends. A refusal records nothing: the caller decides how to say
+    /// it.
     async fn start(
         self: &Arc<Self>,
+        folder: &Path,
+        approval: &Approval,
         action: &ProjectAction,
-        cwd: &Path,
         thread_id: Option<ThreadId>,
         trigger: ProjectActionTrigger,
         size: (u16, u16),
         device: &DeviceInfo,
-    ) -> (ProjectActionRun, Option<JoinHandle<Option<TerminalExit>>>) {
-        let mut run = self.new_run(action, cwd, thread_id.clone(), trigger);
+    ) -> Result<(ProjectActionRun, JoinHandle<Option<TerminalExit>>), NotStarted> {
+        let (config, action) = self
+            .launch_approved(folder, approval, action)
+            .await
+            .map_err(NotStarted::Refused)?;
+        let mut run = self.new_run(
+            &action,
+            &config.display_folder(),
+            thread_id.clone(),
+            trigger,
+        );
         let shell = crate::terminal::default_shell();
+        let launch = launch(&shell, &action.command);
         let spec = OpenSpec {
             thread_id,
             host: self.host.clone(),
             cwd: run.cwd.clone(),
-            args: command_args(&shell, &action.command),
+            args: launch.args,
+            env: launch.env,
             shell: Some(shell),
             cols: size.0,
             rows: size.1,
         };
-        let opened = self.terminals.open(spec, device).await;
-        let terminal = match opened {
+        let terminal = match self.terminals.open(spec, device).await {
             Ok(terminal) => terminal,
             Err(error) => {
                 tracing::warn!(%error, action = %action.name, "could not start a project action");
                 run.skipped = Some(ProjectActionSkip::SpawnFailed);
-                self.record(run.clone(), false);
-                return (run, None);
+                self.record(run, false);
+                return Err(NotStarted::SpawnFailed);
             }
         };
         run.terminal_id = Some(terminal.terminal_id.clone());
@@ -335,7 +497,7 @@ impl ProjectActions {
             this.finish(&run_id, exit.clone(), None);
             exit
         });
-        (run, Some(waiter))
+        Ok((run, waiter))
     }
 
     /// Runs `name` from `folder`'s approved `rein.json`, which must still be
@@ -365,24 +527,30 @@ impl ProjectActions {
                 "Open the actions menu again to see the current list",
             ));
         };
-        let (run, _) = self
+        let approval = Approval {
+            project: config.project.clone(),
+            hash: seen.to_owned(),
+        };
+        match self
             .start(
-                action,
                 &config.folder,
+                &approval,
+                action,
                 thread_id,
                 ProjectActionTrigger::Manual,
                 size,
                 device,
             )
-            .await;
-        if run.skipped.is_some() {
-            return Err(ProtoError::new(
+            .await
+        {
+            Ok((run, _)) => Ok(run),
+            Err(NotStarted::Refused(refusal)) => Err(refusal_error(refusal)),
+            Err(NotStarted::SpawnFailed) => Err(ProtoError::new(
                 ProtoErrorCode::Internal,
                 format!("the terminal for {name} could not be started"),
                 "Check that the computer's default shell works, then try again",
-            ));
+            )),
         }
-        Ok(run)
     }
 
     fn manager(&self) -> Option<Arc<ThreadManager>> {
@@ -428,6 +596,70 @@ impl ProjectActions {
         }
     }
 
+    /// Runs `actions` from `config` in order, each after the previous one
+    /// ends (or, with `timeout`, is stopped), each through the approval gate.
+    async fn run_batch(
+        self: &Arc<Self>,
+        config: &FolderConfig,
+        actions: &[ProjectAction],
+        thread_id: &ThreadId,
+        trigger: ProjectActionTrigger,
+        timeout: Option<Duration>,
+    ) {
+        let approval = match (self.store.approved(config, None), &config.hash) {
+            (Ok(_), Some(hash)) => Some(Approval {
+                project: config.project.clone(),
+                hash: hash.clone(),
+            }),
+            _ => None,
+        };
+        let device = automatic_device();
+        for action in actions {
+            let started = match &approval {
+                Some(approval) => {
+                    self.start(
+                        &config.folder,
+                        approval,
+                        action,
+                        Some(thread_id.clone()),
+                        trigger,
+                        (AUTO_COLS, AUTO_ROWS),
+                        &device,
+                    )
+                    .await
+                }
+                None => Err(NotStarted::Refused(RunRefusal::Untrusted)),
+            };
+            let (run, waiter) = match started {
+                Ok(started) => started,
+                Err(NotStarted::Refused(_)) => {
+                    self.skip(
+                        action,
+                        config,
+                        Some(thread_id.clone()),
+                        trigger,
+                        ProjectActionSkip::Untrusted,
+                    );
+                    continue;
+                }
+                Err(NotStarted::SpawnFailed) => continue,
+            };
+            let Some(timeout) = timeout else {
+                let _ = waiter.await;
+                continue;
+            };
+            if tokio::time::timeout(timeout, waiter).await.is_err() {
+                // Recorded as timed out before the stop, so the stop's own
+                // exit cannot make it look like an ordinary failure. The
+                // terminal stays, so its output can still be read.
+                self.finish(&run.run_id, None, Some(ProjectActionSkip::TimedOut));
+                if let Some(terminal) = &run.terminal_id {
+                    self.terminals.stop(terminal).await;
+                }
+            }
+        }
+    }
+
     /// A thread a person started now runs in a new worktree: run the file's
     /// `runOnWorktreeCreate` actions there, in file order, each after the
     /// previous one ends.
@@ -442,60 +674,40 @@ impl ProjectActions {
         if setup.is_empty() {
             return;
         }
-        let approved = self.store.approved(&config, None);
-        let device = automatic_device();
-        for action in &setup {
-            if approved.is_err() {
-                self.skip(
-                    action,
-                    &config.folder,
-                    Some(thread_id.clone()),
-                    ProjectActionTrigger::WorktreeCreate,
-                    ProjectActionSkip::Untrusted,
-                );
-                continue;
-            }
-            let (_, waiter) = self
-                .start(
-                    action,
-                    &config.folder,
-                    Some(thread_id.clone()),
-                    ProjectActionTrigger::WorktreeCreate,
-                    (AUTO_COLS, AUTO_ROWS),
-                    &device,
-                )
-                .await;
-            if let Some(waiter) = waiter {
-                let _ = waiter.await;
-            }
-        }
+        self.run_batch(
+            &config,
+            &setup,
+            &thread_id,
+            ProjectActionTrigger::WorktreeCreate,
+            None,
+        )
+        .await;
     }
 
-    /// `thread_id` settled just now: close the terminals of its actions that
-    /// stop on settle, then (in its own worktree only) run the file's
-    /// `runOnSettle` actions in the background.
-    pub async fn thread_settled(self: &Arc<Self>, thread_id: ThreadId) {
-        let stop: Vec<_> = lock(&self.runs)
-            .iter()
-            .filter(|entry| {
-                entry.stop_on_settle
-                    && entry.run.exit.is_none()
-                    && entry.run.thread_id.as_ref() == Some(&thread_id)
-            })
-            .filter_map(|entry| entry.run.terminal_id.clone())
-            .collect();
+    /// `thread_id` settled just now. Returns at once: the work runs in its
+    /// own task, so no terminal, file or git check delays the settle.
+    pub fn dispatch_settled(self: &Arc<Self>, thread_id: ThreadId) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move { this.thread_settled(thread_id).await });
+    }
+
+    /// `thread_id` settled: close the terminals of its actions that stop on
+    /// settle, then (for a person's thread in the worktree rein made for it)
+    /// run the file's `runOnSettle` actions, after every earlier settle's.
+    async fn thread_settled(self: &Arc<Self>, thread_id: ThreadId) {
+        #[cfg(test)]
+        self.wait_for_settle_hold().await;
+        let stop = lock(&self.runs).stop_on_settle(&thread_id);
         for terminal in stop {
             let _ = self.terminals.close(&terminal).await;
         }
 
-        let Some(workspace) = (match self.manager() {
-            Some(manager) => manager
-                .thread_summary(&thread_id)
-                .await
-                .filter(|summary| !summary.chat)
-                .map(|summary| PathBuf::from(summary.workspace_path)),
-            None => None,
-        }) else {
+        // The same threads as worktree setup: a subagent shares or discards
+        // its parent's checkout, and an outside agent's thread never got one.
+        let Some(manager) = self.manager() else {
+            return;
+        };
+        let Some(workspace) = manager.settle_actions_workspace(&thread_id).await else {
             return;
         };
         let linked = tokio::task::spawn_blocking({
@@ -520,10 +732,11 @@ impl ProjectActions {
             return;
         }
         if self.store.approved(&config, None).is_err() {
+            // Said at once, not after the queue: nothing will run.
             for action in &actions {
                 self.skip(
                     action,
-                    &config.folder,
+                    &config,
                     Some(thread_id.clone()),
                     ProjectActionTrigger::Settle,
                     ProjectActionSkip::Untrusted,
@@ -531,38 +744,24 @@ impl ProjectActions {
             }
             return;
         }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let queue = Arc::clone(&this.settle_queue);
-            let _turn = queue.lock().await;
-            let device = automatic_device();
-            for action in &actions {
-                let (run, waiter) = this
-                    .start(
-                        action,
-                        &config.folder,
-                        Some(thread_id.clone()),
-                        ProjectActionTrigger::Settle,
-                        (AUTO_COLS, AUTO_ROWS),
-                        &device,
-                    )
-                    .await;
-                let Some(waiter) = waiter else {
-                    continue;
-                };
-                if tokio::time::timeout(this.settle_timeout, waiter)
-                    .await
-                    .is_err()
-                {
-                    // Recorded as timed out before the close, so the close's
-                    // own exit cannot make it look like an ordinary failure.
-                    this.finish(&run.run_id, None, Some(ProjectActionSkip::TimedOut));
-                    if let Some(terminal) = &run.terminal_id {
-                        let _ = this.terminals.close(terminal).await;
-                    }
-                }
-            }
-        });
+        let queue = Arc::clone(&self.settle_queue);
+        let _turn = queue.lock().await;
+        self.run_batch(
+            &config,
+            &actions,
+            &thread_id,
+            ProjectActionTrigger::Settle,
+            Some(self.settle_timeout),
+        )
+        .await;
+    }
+
+    #[cfg(test)]
+    async fn wait_for_settle_hold(&self) {
+        let hold = lock(&self.settle_hold).clone();
+        if let Some(hold) = hold {
+            let _ = hold.acquire().await;
+        }
     }
 }
 
@@ -584,7 +783,7 @@ impl crate::threads::SettleHook for ProjectActions {
     async fn settled(&self, _thread_id: &ThreadId) {}
 
     async fn settled_now(self: Arc<Self>, thread_id: &ThreadId) {
-        self.thread_settled(thread_id.clone()).await;
+        self.dispatch_settled(thread_id.clone());
     }
 }
 
@@ -599,42 +798,195 @@ impl crate::threads::WorktreeHook for ProjectActions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_config::read_folder;
-    use crate::terminal::TracingAudit;
-    use crate::threads::{NewThread, SettleHook, ThreadManagerOptions, WorktreeHook};
-    use rein_protocol::{PROJECT_CONFIG_FILE, RuntimeMode, WorktreeRequest};
 
-    fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .status()
-            .expect("git");
-        assert!(status.success(), "git {args:?}");
+    fn run(id: &str, terminal: Option<&str>, thread: &str) -> ProjectActionRun {
+        ProjectActionRun {
+            run_id: id.to_owned(),
+            host: HostId::new("h"),
+            thread_id: Some(ThreadId::new(thread)),
+            action: "Dev".into(),
+            command: "bun dev".into(),
+            trigger: ProjectActionTrigger::Manual,
+            cwd: "/w".into(),
+            terminal_id: terminal.map(TerminalId::new),
+            started_at: Utc::now(),
+            exit: None,
+            skipped: None,
+            preview_url: None,
+        }
     }
 
-    struct Fixture {
-        _data: tempfile::TempDir,
-        repo: tempfile::TempDir,
-        manager: Arc<ThreadManager>,
-        actions: Arc<ProjectActions>,
-        store: Arc<ProjectConfigStore>,
-        host: HostId,
+    #[test]
+    fn a_running_action_is_tracked_however_many_runs_come_after_it() {
+        let mut book = RunBook::default();
+        let thread = ThreadId::new("t");
+        book.add(run("dev", Some("term_dev"), "t"), true);
+        // Far more finished and skipped runs than the history keeps.
+        for n in 0..(KEEP_RUNS * 2) {
+            let mut skipped = run(&format!("skip{n}"), None, "t");
+            skipped.skipped = Some(ProjectActionSkip::Untrusted);
+            book.add(skipped, false);
+            book.add(run(&format!("quick{n}"), Some("term_q"), "t"), false);
+            book.update(
+                &format!("quick{n}"),
+                Some(TerminalExit {
+                    status: 0,
+                    signal: None,
+                }),
+                None,
+            );
+        }
+        assert_eq!(book.done.len(), KEEP_RUNS);
+        // The dev server still stops on settle, and its exit still lands.
+        assert_eq!(book.stop_on_settle(&thread), [TerminalId::new("term_dev")]);
+        assert!(
+            book.list(Some(&thread))
+                .iter()
+                .any(|run| run.run_id == "dev")
+        );
+        let ended = book
+            .update(
+                "dev",
+                Some(TerminalExit {
+                    status: 130,
+                    signal: None,
+                }),
+                None,
+            )
+            .expect("the run is still known");
+        assert_eq!(ended.exit.map(|exit| exit.status), Some(130));
+        assert!(book.active.is_empty());
+        assert!(book.stop_on_settle(&thread).is_empty());
+        assert_eq!(book.done.len(), KEEP_RUNS);
+        assert_eq!(book.done.back().map(|run| run.run_id.as_str()), Some("dev"));
     }
 
-    /// A repository whose `rein.json` sets up new worktrees and cleans up on
-    /// settle, each leaving a marker file, and a manager wired like the
-    /// daemon's.
-    async fn fixture() -> Fixture {
-        let data = tempfile::tempdir().expect("data");
-        let repo = tempfile::tempdir().expect("repo");
-        git(repo.path(), &["init", "-q", "-b", "main"]);
+    #[test]
+    fn each_shell_gets_its_own_run_once_form() {
+        let args = |shell: &str, command: &str| launch(shell, command).args;
+        assert_eq!(args("/bin/zsh", "bun dev"), ["-l", "-c", "bun dev"]);
+        assert_eq!(args("/usr/bin/fish", "make"), ["-l", "-c", "make"]);
+        assert_eq!(
+            args("pwsh", "npm test"),
+            ["-NoLogo", "-Command", "npm test"]
+        );
+        assert_eq!(args("/opt/bin/xonsh", "ls"), ["-c", "ls"]);
+        // The command stays one argument, quotes and all.
+        assert_eq!(
+            args("/bin/bash", "echo 'a b' && false")
+                .last()
+                .map(String::as_str),
+            Some("echo 'a b' && false")
+        );
+        assert!(launch("/bin/bash", "true").env.is_empty());
+
+        // cmd.exe never gets the command as an argument the PTY would
+        // re-quote: it reads it from a variable, exactly as written.
+        let command =
+            r#""C:\Program Files\nodejs\node.exe" "scripts/setup.js" && git commit -m "a b""#;
+        let cmd = launch("C:\\Windows\\System32\\cmd.exe", command);
+        assert_eq!(cmd.args, ["/d", "/v:off", "/s", "/c", "%REIN_ACTION%"]);
+        assert!(
+            cmd.args.iter().all(|arg| !arg.contains([' ', '"', '\t'])),
+            "no argument is quoted on the command line"
+        );
+        assert_eq!(cmd.env, [(ACTION_ENV.to_owned(), command.to_owned())]);
+        assert_eq!(
+            launch("CMD.EXE", "dir").args.last().map(String::as_str),
+            Some("%REIN_ACTION%")
+        );
+    }
+
+    /// The command line `cmd.exe` really receives, through a real PTY: a
+    /// quoted executable path with a space, and quoted arguments.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_runs_a_quoted_command_exactly_as_written() {
+        use crate::terminal::TracingAudit;
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("with space");
+        std::fs::create_dir(&spaced).unwrap();
         std::fs::write(
-            repo.path().join(PROJECT_CONFIG_FILE),
+            spaced.join("hello.cmd"),
+            "@echo off\r\n>\"%~dp0hello.txt\" echo hi %~1\r\n",
+        )
+        .unwrap();
+        let hello = spaced.join("hello.cmd");
+        let echoed = spaced.join("echo.txt");
+        let command = format!(
+            r#""{}" "x y" & echo "a b">"{}""#,
+            hello.display(),
+            echoed.display()
+        );
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+        let launch = launch(&shell, &command);
+        let host = HostId::new("h");
+        let terminals = TerminalManager::new(host.clone(), Arc::new(TracingAudit));
+        let opened = terminals
+            .open(
+                OpenSpec {
+                    thread_id: None,
+                    host,
+                    cwd: dir.path().display().to_string(),
+                    shell: Some(shell),
+                    args: launch.args,
+                    env: launch.env,
+                    cols: 80,
+                    rows: 24,
+                },
+                &automatic_device(),
+            )
+            .await
+            .expect("open");
+        let mut exit = terminals.exit_watch(&opened.terminal_id).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(30), exit.wait_for(Option::is_some))
+            .await
+            .expect("cmd exits")
+            .unwrap()
+            .clone();
+        assert_eq!(exit.map(|exit| exit.status), Some(0));
+        let hello = std::fs::read_to_string(spaced.join("hello.txt")).unwrap();
+        assert_eq!(hello.trim_end(), "hi x y");
+        let echoed = std::fs::read_to_string(echoed).unwrap();
+        assert_eq!(echoed.trim_end(), r#""a b""#);
+    }
+
+    /// Everything that runs real commands through a POSIX shell: a git
+    /// repository, a thread manager wired like the daemon's, and its hooks.
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use crate::project_config::read_folder;
+        use crate::terminal::TracingAudit;
+        use crate::threads::{NewThread, SettleHook, ThreadManagerOptions, WorktreeHook};
+        use rein_protocol::{PROJECT_CONFIG_FILE, RuntimeMode, SubagentId, WorktreeRequest};
+
+        fn git(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+
+        struct Fixture {
+            data: tempfile::TempDir,
+            repo: tempfile::TempDir,
+            /// A folder outside the repository for files the commands wait on.
+            outside: tempfile::TempDir,
+            manager: Arc<ThreadManager>,
+            actions: Arc<ProjectActions>,
+            store: Arc<ProjectConfigStore>,
+            host: HostId,
+        }
+
+        /// The default file: setup and a cleanup that each leave a marker.
+        fn default_config(_outside: &Path) -> serde_json::Value {
             serde_json::json!({
                 "worktree": {"setup": "touch setup-ran"},
                 "scripts": [
@@ -642,111 +994,161 @@ mod tests {
                     {"name": "Fail", "command": "exit 3"}
                 ]
             })
-            .to_string(),
-        )
-        .expect("rein.json");
-        git(repo.path(), &["add", "."]);
-        git(repo.path(), &["commit", "-q", "-m", "init"]);
-
-        let host = HostId::new("host_test");
-        let manager = Arc::new(
-            ThreadManager::open(
-                Arc::new(
-                    crate::journal::SqliteJournal::in_memory()
-                        .await
-                        .expect("journal"),
-                ),
-                Arc::new(crate::harnesses::StaticHarnessCatalog::with(Arc::new(
-                    rein_harness::FakeHarness::new(),
-                ))),
-                host.clone(),
-                ThreadManagerOptions {
-                    tick_interval: Duration::from_secs(3600),
-                    ..ThreadManagerOptions::default()
-                },
-                None,
-            )
-            .await
-            .expect("manager"),
-        );
-        let store = Arc::new(ProjectConfigStore::in_memory());
-        let terminals = Arc::new(TerminalManager::new(host.clone(), Arc::new(TracingAudit)));
-        let actions = Arc::new(ProjectActions::new(
-            host.clone(),
-            Arc::clone(&store),
-            terminals,
-        ));
-        actions.set_manager(&manager);
-        manager.set_settle_hook(Arc::clone(&actions) as Arc<dyn SettleHook>);
-        manager.set_worktree_hook(Arc::clone(&actions) as Arc<dyn WorktreeHook>);
-        manager.set_worktree_creator(Arc::new(
-            crate::worktrees::create::WorktreeCreator::new(
-                data.path().to_path_buf(),
-                Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
-            )
-            .with_project_config(Arc::clone(&store)),
-        ));
-        Fixture {
-            _data: data,
-            repo,
-            manager,
-            actions,
-            store,
-            host,
         }
-    }
 
-    impl Fixture {
-        async fn thread(&self, worktree: bool) -> (ThreadId, PathBuf) {
-            let created = self
-                .manager
-                .create_thread(NewThread {
-                    thread_id: None,
-                    parent_thread_id: None,
-                    subagent_id: None,
-                    host: self.host.clone(),
-                    harness: rein_protocol::HarnessKind::ClaudeCode,
-                    agent_id: None,
-                    workspace_path: self.repo.path().display().to_string(),
-                    model: "default".into(),
-                    prompt: "set things up".into(),
-                    attachments: Vec::new(),
-                    runtime_mode: RuntimeMode::ApprovalRequired,
-                    reasoning_effort: None,
-                    fast: false,
-                    worktree: worktree.then_some(WorktreeRequest::Generated(true)),
-                    start_from_origin: false,
-                    chat: false,
-                    start_id: None,
+        async fn fixture() -> Fixture {
+            fixture_with(default_config, SETTLE_ACTION_TIMEOUT).await
+        }
+
+        async fn open_manager(
+            data: &Path,
+            host: &HostId,
+            store: &Arc<ProjectConfigStore>,
+            timeout: Duration,
+        ) -> (Arc<ThreadManager>, Arc<ProjectActions>) {
+            let manager = Arc::new(
+                ThreadManager::open(
+                    Arc::new(
+                        crate::journal::SqliteJournal::open(data.join("journal.db"))
+                            .await
+                            .expect("journal"),
+                    ),
+                    Arc::new(crate::harnesses::StaticHarnessCatalog::with(Arc::new(
+                        rein_harness::FakeHarness::new(),
+                    ))),
+                    host.clone(),
+                    ThreadManagerOptions {
+                        tick_interval: Duration::from_secs(3600),
+                        ..ThreadManagerOptions::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("manager"),
+            );
+            let terminals = Arc::new(TerminalManager::new(host.clone(), Arc::new(TracingAudit)));
+            let actions = Arc::new(
+                ProjectActions::new(host.clone(), Arc::clone(store), terminals)
+                    .with_settle_timeout(timeout),
+            );
+            actions.set_manager(&manager);
+            manager.set_settle_hook(Arc::clone(&actions) as Arc<dyn SettleHook>);
+            manager.set_worktree_hook(Arc::clone(&actions) as Arc<dyn WorktreeHook>);
+            manager.set_worktree_creator(Arc::new(
+                crate::worktrees::create::WorktreeCreator::new(
+                    data.to_path_buf(),
+                    Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+                )
+                .with_project_config(Arc::clone(store)),
+            ));
+            (manager, actions)
+        }
+
+        /// A repository whose `rein.json` is `config(outside)`, and a manager
+        /// wired like the daemon's.
+        async fn fixture_with(
+            config: impl Fn(&Path) -> serde_json::Value,
+            timeout: Duration,
+        ) -> Fixture {
+            let data = tempfile::tempdir().expect("data");
+            let repo = tempfile::tempdir().expect("repo");
+            let outside = tempfile::tempdir().expect("outside");
+            git(repo.path(), &["init", "-q", "-b", "main"]);
+            std::fs::write(
+                repo.path().join(PROJECT_CONFIG_FILE),
+                config(outside.path()).to_string(),
+            )
+            .expect("rein.json");
+            git(repo.path(), &["add", "."]);
+            git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+            let host = HostId::new("host_test");
+            let store = Arc::new(ProjectConfigStore::in_memory());
+            let (manager, actions) = open_manager(data.path(), &host, &store, timeout).await;
+            Fixture {
+                data,
+                repo,
+                outside,
+                manager,
+                actions,
+                store,
+                host,
+            }
+        }
+
+        impl Fixture {
+            async fn thread(&self, worktree: bool) -> (ThreadId, PathBuf) {
+                self.thread_in(worktree, self.repo.path(), None).await
+            }
+
+            async fn thread_in(
+                &self,
+                worktree: bool,
+                workspace: &Path,
+                parent: Option<&ThreadId>,
+            ) -> (ThreadId, PathBuf) {
+                let created = self
+                    .manager
+                    .create_thread(NewThread {
+                        thread_id: None,
+                        parent_thread_id: parent.cloned(),
+                        subagent_id: parent.map(|_| SubagentId::new("sub_shared")),
+                        host: self.host.clone(),
+                        harness: rein_protocol::HarnessKind::ClaudeCode,
+                        agent_id: None,
+                        workspace_path: workspace.display().to_string(),
+                        model: "default".into(),
+                        prompt: "set things up".into(),
+                        attachments: Vec::new(),
+                        runtime_mode: RuntimeMode::ApprovalRequired,
+                        reasoning_effort: None,
+                        fast: false,
+                        worktree: worktree.then_some(WorktreeRequest::Generated(true)),
+                        start_from_origin: false,
+                        chat: false,
+                        start_id: None,
+                    })
+                    .await
+                    .expect("create");
+                let id = created.thread_id;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while self.manager.thread_is_busy(&id).await {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                 })
                 .await
-                .expect("create");
-            let id = created.thread_id;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while self.manager.thread_is_busy(&id).await {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the first turn finishes");
-            (id, PathBuf::from(created.summary.workspace_path))
-        }
+                .expect("the first turn finishes");
+                (id, PathBuf::from(created.summary.workspace_path))
+            }
 
-        fn approve(&self) {
-            let hash = read_folder(self.repo.path()).hash.expect("hash");
-            self.store
-                .set_trust(self.repo.path(), Some(&hash))
-                .expect("approve");
+            fn approve(&self) {
+                let hash = read_folder(self.repo.path()).hash.expect("hash");
+                self.store
+                    .set_trust(self.repo.path(), Some(&hash))
+                    .expect("approve");
+            }
+
+            fn go(&self) {
+                std::fs::write(self.outside.path().join("go"), "").unwrap();
+            }
+
+            async fn until(
+                &self,
+                what: &str,
+                done: impl Fn(&[ProjectActionRun]) -> bool,
+            ) -> Vec<ProjectActionRun> {
+                until(&self.actions, what, done).await
+            }
         }
 
         async fn until(
-            &self,
+            actions: &ProjectActions,
             what: &str,
             done: impl Fn(&[ProjectActionRun]) -> bool,
         ) -> Vec<ProjectActionRun> {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    let runs = self.actions.runs(None);
+                    let runs = actions.runs(None);
                     if done(&runs) {
                         return runs;
                     }
@@ -754,265 +1156,523 @@ mod tests {
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{what}: {:?}", self.actions.runs(None)))
+            .unwrap_or_else(|_| panic!("{what}: {:?}", actions.runs(None)))
         }
-    }
 
-    fn of(
-        runs: &[ProjectActionRun],
-        thread: &ThreadId,
-        trigger: ProjectActionTrigger,
-    ) -> Vec<ProjectActionRun> {
-        runs.iter()
-            .filter(|run| run.thread_id.as_ref() == Some(thread) && run.trigger == trigger)
-            .cloned()
-            .collect()
-    }
+        fn of(
+            runs: &[ProjectActionRun],
+            thread: &ThreadId,
+            trigger: ProjectActionTrigger,
+        ) -> Vec<ProjectActionRun> {
+            runs.iter()
+                .filter(|run| run.thread_id.as_ref() == Some(thread) && run.trigger == trigger)
+                .cloned()
+                .collect()
+        }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn worktree_setup_runs_only_once_the_file_is_approved() {
-        let fixture = fixture().await;
+        fn named<'a>(runs: &'a [ProjectActionRun], name: &str) -> Option<&'a ProjectActionRun> {
+            runs.iter().find(|run| run.action == name)
+        }
 
-        // Not approved: the setup is recorded as skipped and nothing runs.
-        let (first, first_dir) = fixture.thread(true).await;
-        let runs = fixture
-            .until("a skipped setup", |runs| {
-                !of(runs, &first, ProjectActionTrigger::WorktreeCreate).is_empty()
-            })
+        /// A command that waits until the test says go.
+        fn wait_for_go(outside: &Path) -> String {
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done",
+                outside.join("go").display()
+            )
+        }
+
+        #[tokio::test]
+        async fn worktree_setup_runs_only_once_the_file_is_approved() {
+            let fixture = fixture().await;
+
+            // Not approved: the setup is recorded as skipped and nothing runs.
+            let (first, first_dir) = fixture.thread(true).await;
+            let runs = fixture
+                .until("a skipped setup", |runs| {
+                    !of(runs, &first, ProjectActionTrigger::WorktreeCreate).is_empty()
+                })
+                .await;
+            let skipped = of(&runs, &first, ProjectActionTrigger::WorktreeCreate);
+            assert_eq!(skipped[0].skipped, Some(ProjectActionSkip::Untrusted));
+            assert_eq!(skipped[0].terminal_id, None);
+            assert!(!first_dir.join("setup-ran").exists());
+
+            // Approved: the next worktree runs it in its own checkout.
+            fixture.approve();
+            let (second, second_dir) = fixture.thread(true).await;
+            let runs = fixture
+                .until("the setup finishes", |runs| {
+                    of(runs, &second, ProjectActionTrigger::WorktreeCreate)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            let setup = &of(&runs, &second, ProjectActionTrigger::WorktreeCreate)[0];
+            assert_eq!(setup.action, "Setup");
+            assert_eq!(setup.exit.as_ref().map(|exit| exit.status), Some(0));
+            assert!(second_dir.join("setup-ran").exists());
+            assert_eq!(PathBuf::from(&setup.cwd), canonical(&second_dir));
+
+            // A thread in the main checkout gets no worktree, so no setup.
+            let (local, _) = fixture.thread(false).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                of(
+                    &fixture.actions.runs(None),
+                    &local,
+                    ProjectActionTrigger::WorktreeCreate
+                )
+                .is_empty()
+            );
+        }
+
+        /// Approval withdrawn while the first setup command runs: the second
+        /// one, waiting its turn, never starts.
+        #[tokio::test]
+        async fn a_setup_command_waiting_its_turn_is_checked_again_before_it_starts() {
+            let fixture = fixture_with(
+                |outside| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Wait", "command": wait_for_go(outside), "runOnWorktreeCreate": true},
+                        {"name": "Second", "command": "touch second-ran", "runOnWorktreeCreate": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
             .await;
-        let skipped = of(&runs, &first, ProjectActionTrigger::WorktreeCreate);
-        assert_eq!(skipped[0].skipped, Some(ProjectActionSkip::Untrusted));
-        assert_eq!(skipped[0].terminal_id, None);
-        assert!(!first_dir.join("setup-ran").exists());
-
-        // Approved: the next worktree runs it in its own checkout.
-        fixture.approve();
-        let (second, second_dir) = fixture.thread(true).await;
-        let runs = fixture
-            .until("the setup finishes", |runs| {
-                of(runs, &second, ProjectActionTrigger::WorktreeCreate)
-                    .iter()
-                    .any(|run| run.exit.is_some())
-            })
-            .await;
-        let setup = &of(&runs, &second, ProjectActionTrigger::WorktreeCreate)[0];
-        assert_eq!(setup.action, "Setup");
-        assert_eq!(setup.exit.as_ref().map(|exit| exit.status), Some(0));
-        assert!(second_dir.join("setup-ran").exists());
-        assert_eq!(PathBuf::from(&setup.cwd), canonical(&second_dir));
-
-        // A thread in the main checkout gets no worktree, so no setup.
-        let (local, _) = fixture.thread(false).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            of(
-                &fixture.actions.runs(None),
-                &local,
-                ProjectActionTrigger::WorktreeCreate
-            )
-            .is_empty()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn settling_runs_cleanup_in_its_worktree_but_never_in_the_main_checkout() {
-        let fixture = fixture().await;
-        fixture.approve();
-        let (thread, dir) = fixture.thread(true).await;
-        fixture
-            .manager
-            .settle_thread(&thread)
-            .await
-            .expect("settle");
-        let runs = fixture
-            .until("the settle action finishes", |runs| {
-                of(runs, &thread, ProjectActionTrigger::Settle)
-                    .iter()
-                    .any(|run| run.exit.is_some())
-            })
-            .await;
-        let clean = &of(&runs, &thread, ProjectActionTrigger::Settle)[0];
-        assert_eq!(clean.action, "Clean");
-        assert_eq!(clean.exit.as_ref().map(|exit| exit.status), Some(0));
-        assert!(dir.join("settle-ran").exists());
-
-        // A restart's catch-up tells the hooks again; nothing runs twice.
-        SettleHook::settled(&*fixture.actions, &thread).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            of(
-                &fixture.actions.runs(None),
-                &thread,
-                ProjectActionTrigger::Settle
-            )
-            .len(),
-            1
-        );
-
-        let (local, local_dir) = fixture.thread(false).await;
-        fixture.manager.settle_thread(&local).await.expect("settle");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            of(
-                &fixture.actions.runs(None),
-                &local,
-                ProjectActionTrigger::Settle
-            )
-            .is_empty()
-        );
-        assert!(!local_dir.join("settle-ran").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_settle_in_a_changed_file_is_skipped_until_approved_again() {
-        let fixture = fixture().await;
-        fixture.approve();
-        let (thread, dir) = fixture.thread(true).await;
-        // The agent edits rein.json in its worktree: that content was never
-        // approved, so its settle commands must not run.
-        std::fs::write(
-            dir.join(PROJECT_CONFIG_FILE),
-            serde_json::json!({"scripts": [{"name": "Clean", "command": "touch pwned", "runOnSettle": true}]})
-                .to_string(),
-        )
-        .unwrap();
-        fixture
-            .manager
-            .settle_thread(&thread)
-            .await
-            .expect("settle");
-        let runs = fixture
-            .until("a skipped settle", |runs| {
-                !of(runs, &thread, ProjectActionTrigger::Settle).is_empty()
-            })
-            .await;
-        let skipped = &of(&runs, &thread, ProjectActionTrigger::Settle)[0];
-        assert_eq!(skipped.skipped, Some(ProjectActionSkip::Untrusted));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!dir.join("pwned").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_manual_run_needs_approval_and_the_content_the_person_saw() {
-        let fixture = fixture().await;
-        let (thread, dir) = fixture.thread(false).await;
-        let hash = read_folder(&dir).hash.unwrap();
-        let device = automatic_device();
-        let refused = fixture
-            .actions
-            .run_manual(
-                dir.clone(),
-                Some(thread.clone()),
-                "Fail",
-                &hash,
-                (80, 24),
-                &device,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, ProtoErrorCode::Forbidden);
-
-        fixture.approve();
-        let stale = fixture
-            .actions
-            .run_manual(
-                dir.clone(),
-                Some(thread.clone()),
-                "Fail",
-                "0000",
-                (80, 24),
-                &device,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(stale.code, ProtoErrorCode::Conflict);
-        let missing = fixture
-            .actions
-            .run_manual(
-                dir.clone(),
-                Some(thread.clone()),
-                "Deploy",
-                &hash,
-                (80, 24),
-                &device,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(missing.code, ProtoErrorCode::NotFound);
-        let elsewhere = fixture
-            .actions
-            .run_manual(
-                std::env::temp_dir(),
-                Some(thread.clone()),
-                "Fail",
-                &hash,
-                (80, 24),
-                &device,
-            )
-            .await
-            .unwrap_err();
-        assert_ne!(elsewhere.code, ProtoErrorCode::Internal, "{elsewhere:?}");
-
-        let run = fixture
-            .actions
-            .run_manual(
-                dir.clone(),
-                Some(thread.clone()),
-                "Fail",
-                &hash,
-                (80, 24),
-                &device,
-            )
-            .await
-            .expect("run");
-        assert_eq!(run.trigger, ProjectActionTrigger::Manual);
-        let terminal = run.terminal_id.clone().expect("a terminal");
-        let runs = fixture
-            .until("the run fails", |runs| {
-                runs.iter()
-                    .any(|r| r.run_id == run.run_id && r.exit.is_some())
-            })
-            .await;
-        let done = runs.iter().find(|r| r.run_id == run.run_id).unwrap();
-        assert_eq!(done.exit.as_ref().map(|exit| exit.status), Some(3));
-        assert!(done.failed());
-        assert!(
-            fixture.actions.terminals.exit_watch(&terminal).is_some(),
-            "a failed run's terminal stays"
-        );
-        assert!(
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
             fixture
+                .until("the first command runs", |runs| {
+                    named(runs, "Wait").is_some_and(|run| run.terminal_id.is_some())
+                })
+                .await;
+            fixture.store.set_trust(fixture.repo.path(), None).unwrap();
+            fixture.go();
+            let runs = fixture
+                .until("the second command is decided", |runs| {
+                    named(runs, "Second").is_some()
+                })
+                .await;
+            let second = named(&runs, "Second").unwrap();
+            assert_eq!(second.skipped, Some(ProjectActionSkip::Untrusted));
+            assert_eq!(second.terminal_id, None);
+            assert_eq!(second.thread_id.as_ref(), Some(&thread));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!dir.join("second-ran").exists());
+        }
+
+        /// One settle's cleanup blocks the daemon-wide queue; the next
+        /// thread's file is edited while it waits, so its cleanup never runs.
+        #[tokio::test]
+        async fn a_queued_settle_action_is_checked_again_before_it_starts() {
+            let fixture = fixture_with(
+                |outside| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Clean", "command": format!("{}; touch cleaned", wait_for_go(outside)), "runOnSettle": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let (first, first_dir) = fixture.thread(true).await;
+            let (second, second_dir) = fixture.thread(true).await;
+            fixture.manager.settle_thread(&first).await.expect("settle");
+            fixture
+                .until("the first cleanup runs", |runs| {
+                    of(runs, &first, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.terminal_id.is_some())
+                })
+                .await;
+            fixture
+                .manager
+                .settle_thread(&second)
+                .await
+                .expect("settle");
+            // Let the second settle reach the queue behind the first.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                of(
+                    &fixture.actions.runs(None),
+                    &second,
+                    ProjectActionTrigger::Settle
+                )
+                .is_empty()
+            );
+            std::fs::write(
+                second_dir.join(PROJECT_CONFIG_FILE),
+                serde_json::json!({"scripts": [
+                    {"name": "Clean", "command": "touch pwned", "runOnSettle": true}
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+            fixture.go();
+            let runs = fixture
+                .until("both settles are decided", |runs| {
+                    of(runs, &first, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                        && !of(runs, &second, ProjectActionTrigger::Settle).is_empty()
+                })
+                .await;
+            assert_eq!(
+                of(&runs, &first, ProjectActionTrigger::Settle)[0]
+                    .exit
+                    .as_ref()
+                    .map(|exit| exit.status),
+                Some(0)
+            );
+            assert!(first_dir.join("cleaned").exists());
+            let skipped = &of(&runs, &second, ProjectActionTrigger::Settle)[0];
+            assert_eq!(skipped.skipped, Some(ProjectActionSkip::Untrusted));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!second_dir.join("cleaned").exists());
+            assert!(!second_dir.join("pwned").exists());
+        }
+
+        #[tokio::test]
+        async fn settling_runs_cleanup_in_its_worktree_but_never_in_the_main_checkout() {
+            let fixture = fixture().await;
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            let runs = fixture
+                .until("the settle action finishes", |runs| {
+                    of(runs, &thread, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            let clean = &of(&runs, &thread, ProjectActionTrigger::Settle)[0];
+            assert_eq!(clean.action, "Clean");
+            assert_eq!(clean.exit.as_ref().map(|exit| exit.status), Some(0));
+            assert!(dir.join("settle-ran").exists());
+
+            let (local, local_dir) = fixture.thread(false).await;
+            fixture.manager.settle_thread(&local).await.expect("settle");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                of(
+                    &fixture.actions.runs(None),
+                    &local,
+                    ProjectActionTrigger::Settle
+                )
+                .is_empty()
+            );
+            assert!(!local_dir.join("settle-ran").exists());
+        }
+
+        /// A daemon restart tells the hooks about every settled thread again;
+        /// the cleanup that already ran must not run a second time.
+        #[tokio::test]
+        async fn a_restart_does_not_run_a_settled_threads_cleanup_again() {
+            let fixture = fixture().await;
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            fixture
+                .until("the cleanup finishes", |runs| {
+                    of(runs, &thread, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            std::fs::remove_file(dir.join("settle-ran")).unwrap();
+            fixture.manager.shutdown().await;
+
+            let (manager, actions) = open_manager(
+                fixture.data.path(),
+                &fixture.host,
+                &fixture.store,
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            assert!(
+                manager
+                    .thread_summary(&thread)
+                    .await
+                    .is_some_and(|summary| summary.lifecycle.settled_at.is_some()),
+                "the thread comes back settled"
+            );
+            // The first tick after a start is the restart catch-up.
+            manager.tick_now().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(
+                of(&actions.runs(None), &thread, ProjectActionTrigger::Settle).is_empty(),
+                "{:?}",
+                actions.runs(None)
+            );
+            assert!(!dir.join("settle-ran").exists());
+        }
+
+        /// A parent and its shared-workspace subagent settle together: the
+        /// cleanup runs once, for the parent.
+        #[tokio::test]
+        async fn a_subagent_settling_runs_no_cleanup() {
+            let fixture = fixture_with(
+                |_| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Clean", "command": "echo x >> settle-count", "runOnSettle": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let (parent, dir) = fixture.thread(true).await;
+            let (child, child_dir) = fixture.thread_in(false, &dir, Some(&parent)).await;
+            assert_eq!(child_dir, dir, "the child shares its parent's worktree");
+            fixture
+                .manager
+                .settle_thread(&child)
+                .await
+                .expect("settle child");
+            fixture
+                .manager
+                .settle_thread(&parent)
+                .await
+                .expect("settle parent");
+            fixture
+                .until("the parent's cleanup finishes", |runs| {
+                    of(runs, &parent, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let runs = fixture.actions.runs(None);
+            let settles: Vec<_> = runs
+                .iter()
+                .filter(|run| run.trigger == ProjectActionTrigger::Settle)
+                .collect();
+            assert_eq!(settles.len(), 1, "{settles:?}");
+            assert_eq!(settles[0].thread_id.as_ref(), Some(&parent));
+            assert!(of(&runs, &child, ProjectActionTrigger::Settle).is_empty());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("settle-count"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+
+        /// The settle returns while its actions' work is still held at its
+        /// first step; the cleanup follows once that work may go on.
+        #[tokio::test]
+        async fn settling_never_waits_for_its_actions() {
+            let fixture = fixture().await;
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            *lock(&fixture.actions.settle_hold) = Some(Arc::clone(&hold));
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.manager.settle_thread(&thread),
+            )
+            .await
+            .expect("the settle does not wait for the held work")
+            .expect("settle");
+            assert!(!dir.join("settle-ran").exists());
+            hold.add_permits(16);
+            fixture
+                .until("the cleanup runs", |runs| {
+                    of(runs, &thread, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            assert!(dir.join("settle-ran").exists());
+        }
+
+        /// A cleanup that runs too long is stopped, but its terminal and
+        /// output stay, so "Show output" still opens it.
+        #[tokio::test]
+        async fn a_timed_out_cleanup_keeps_its_output() {
+            let fixture = fixture_with(
+                |_| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Clean", "command": "echo cleaning-started; sleep 30", "runOnSettle": true}
+                    ]})
+                },
+                Duration::from_millis(1500),
+            )
+            .await;
+            fixture.approve();
+            let (thread, _) = fixture.thread(true).await;
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            let runs = fixture
+                .until("the cleanup is stopped", |runs| {
+                    of(runs, &thread, ProjectActionTrigger::Settle)
+                        .iter()
+                        .any(|run| run.exit.is_some())
+                })
+                .await;
+            let clean = &of(&runs, &thread, ProjectActionTrigger::Settle)[0];
+            assert_eq!(clean.skipped, Some(ProjectActionSkip::TimedOut));
+            assert!(clean.failed());
+            let terminal = clean.terminal_id.clone().expect("a terminal");
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let attached = fixture
                 .actions
                 .terminals
-                .list(Some(&thread))
-                .iter()
-                .any(|info| info.terminal_id == terminal),
-        );
-    }
+                .attach(
+                    &terminal,
+                    fixture.actions.terminals.next_viewer_id(),
+                    tx,
+                    None,
+                    None,
+                    true,
+                )
+                .expect("the stopped terminal can still be attached");
+            assert!(
+                attached.snapshot.ansi.contains("cleaning-started"),
+                "{:?}",
+                attached.snapshot.ansi
+            );
+        }
 
-    #[test]
-    fn each_shell_gets_its_own_run_once_form() {
-        assert_eq!(command_args("/bin/zsh", "bun dev"), ["-l", "-c", "bun dev"]);
-        assert_eq!(command_args("/usr/bin/fish", "make"), ["-l", "-c", "make"]);
-        assert_eq!(
-            command_args("C:\\Windows\\System32\\cmd.exe", "npm test"),
-            ["/d", "/s", "/c", "npm test"]
-        );
-        assert_eq!(
-            command_args("pwsh", "npm test"),
-            ["-NoLogo", "-Command", "npm test"]
-        );
-        assert_eq!(command_args("/opt/bin/xonsh", "ls"), ["-c", "ls"]);
-        // The command stays one argument, quotes and all.
-        assert_eq!(
-            command_args("/bin/bash", "echo 'a b' && false")
-                .last()
-                .map(String::as_str),
-            Some("echo 'a b' && false")
-        );
+        #[tokio::test]
+        async fn a_settle_in_a_changed_file_is_skipped_until_approved_again() {
+            let fixture = fixture().await;
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
+            // The agent edits rein.json in its worktree: that content was never
+            // approved, so its settle commands must not run.
+            std::fs::write(
+                dir.join(PROJECT_CONFIG_FILE),
+                serde_json::json!({"scripts": [{"name": "Clean", "command": "touch pwned", "runOnSettle": true}]})
+                    .to_string(),
+            )
+            .unwrap();
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            let runs = fixture
+                .until("a skipped settle", |runs| {
+                    !of(runs, &thread, ProjectActionTrigger::Settle).is_empty()
+                })
+                .await;
+            let skipped = &of(&runs, &thread, ProjectActionTrigger::Settle)[0];
+            assert_eq!(skipped.skipped, Some(ProjectActionSkip::Untrusted));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!dir.join("pwned").exists());
+        }
+
+        #[tokio::test]
+        async fn a_manual_run_needs_approval_and_the_content_the_person_saw() {
+            let fixture = fixture().await;
+            let (thread, dir) = fixture.thread(false).await;
+            let hash = read_folder(&dir).hash.unwrap();
+            let device = automatic_device();
+            let refused = fixture
+                .actions
+                .run_manual(
+                    dir.clone(),
+                    Some(thread.clone()),
+                    "Fail",
+                    &hash,
+                    (80, 24),
+                    &device,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+            fixture.approve();
+            let stale = fixture
+                .actions
+                .run_manual(
+                    dir.clone(),
+                    Some(thread.clone()),
+                    "Fail",
+                    "0000",
+                    (80, 24),
+                    &device,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(stale.code, ProtoErrorCode::Conflict);
+            let missing = fixture
+                .actions
+                .run_manual(
+                    dir.clone(),
+                    Some(thread.clone()),
+                    "Deploy",
+                    &hash,
+                    (80, 24),
+                    &device,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(missing.code, ProtoErrorCode::NotFound);
+            let elsewhere = fixture
+                .actions
+                .run_manual(
+                    std::env::temp_dir(),
+                    Some(thread.clone()),
+                    "Fail",
+                    &hash,
+                    (80, 24),
+                    &device,
+                )
+                .await
+                .unwrap_err();
+            assert_ne!(elsewhere.code, ProtoErrorCode::Internal, "{elsewhere:?}");
+
+            let run = fixture
+                .actions
+                .run_manual(
+                    dir.clone(),
+                    Some(thread.clone()),
+                    "Fail",
+                    &hash,
+                    (80, 24),
+                    &device,
+                )
+                .await
+                .expect("run");
+            assert_eq!(run.trigger, ProjectActionTrigger::Manual);
+            let terminal = run.terminal_id.clone().expect("a terminal");
+            let runs = fixture
+                .until("the run fails", |runs| {
+                    runs.iter()
+                        .any(|r| r.run_id == run.run_id && r.exit.is_some())
+                })
+                .await;
+            let done = runs.iter().find(|r| r.run_id == run.run_id).unwrap();
+            assert_eq!(done.exit.as_ref().map(|exit| exit.status), Some(3));
+            assert!(done.failed());
+            assert!(
+                fixture.actions.terminals.exit_watch(&terminal).is_some(),
+                "a failed run's terminal stays"
+            );
+            assert!(
+                fixture
+                    .actions
+                    .terminals
+                    .list(Some(&thread))
+                    .iter()
+                    .any(|info| info.terminal_id == terminal),
+            );
+        }
     }
 }

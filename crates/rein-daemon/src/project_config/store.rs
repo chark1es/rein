@@ -1,10 +1,10 @@
 //! This computer's approvals and overrides for `rein.json` (ADR-147).
 //!
 //! `<data_dir>/project-config.json` keeps, per project (its main checkout),
-//! the SHA-256 of the one file content the person approved and the project's
-//! overrides, plus this computer's settings. It never holds the file itself:
-//! the file is read from the folder every time, so a change on disk is seen
-//! at once and needs approval again.
+//! the SHA-256 of each file content the person approved (the last
+//! [`KEEP_APPROVED`]) and the project's overrides, plus this computer's
+//! settings. It never holds the file itself: the file is read from the folder
+//! every time, so a change on disk is seen at once and needs approval again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,13 +27,33 @@ pub const MAX_ICON_BYTES: u64 = 64 * 1024;
 
 const FILE: &str = "project-config.json";
 
+/// How many approved contents a project keeps, newest first. More than one,
+/// so a worktree on a branch whose `rein.json` differs from the main
+/// checkout's does not undo the other's approval each time one is approved.
+pub const KEEP_APPROVED: usize = 4;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
-    /// The approved content's SHA-256, hex.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The one approved content's SHA-256, as the first version of this file
+    /// kept it. Read once and moved into `trusted_hashes`.
+    #[serde(default, skip_serializing)]
     trusted_hash: Option<String>,
+    /// The approved contents' SHA-256s, hex, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_hashes: Vec<String>,
     #[serde(default)]
     overrides: ProjectConfigOverrides,
+}
+
+impl Entry {
+    /// Moves a first-version `trusted_hash` into the list.
+    fn migrate(&mut self) {
+        if let Some(hash) = self.trusted_hash.take()
+            && !self.trusted_hashes.contains(&hash)
+        {
+            self.trusted_hashes.insert(0, hash);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -47,7 +67,9 @@ struct StoreFile {
 /// What one folder's `rein.json` holds right now.
 #[derive(Clone, Debug)]
 pub struct FolderConfig {
-    /// The folder, canonical.
+    /// The folder, canonical as the platform reports it (on Windows, with its
+    /// verbatim prefix), so files resolve inside it. Show it with
+    /// [`FolderConfig::display_folder`].
     pub folder: PathBuf,
     /// The project key approval and overrides use.
     pub project: PathBuf,
@@ -60,6 +82,11 @@ pub struct FolderConfig {
 }
 
 impl FolderConfig {
+    /// The folder as people read it, and as a terminal's working directory.
+    pub fn display_folder(&self) -> String {
+        display(&self.folder)
+    }
+
     /// The file's actions when it parsed.
     pub fn actions(&self) -> &[ProjectAction] {
         match &self.parsed {
@@ -99,7 +126,7 @@ impl ProjectConfigStore {
     /// empty with a warning: nothing is approved, which is the safe side.
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE);
-        let state = match std::fs::read(&path) {
+        let mut state: StoreFile = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %path.display(), "ignoring unreadable project config approvals");
                 StoreFile::default()
@@ -110,6 +137,7 @@ impl ProjectConfigStore {
                 StoreFile::default()
             }
         };
+        state.projects.values_mut().for_each(Entry::migrate);
         Self {
             path: Some(path),
             state: Mutex::new(state),
@@ -173,16 +201,20 @@ impl ProjectConfigStore {
             .unwrap_or_default()
     }
 
-    /// Whether `hash` is the approved content for `project`.
+    /// Whether `hash` is an approved content for `project`.
     pub fn trust(&self, project: &Path, hash: &str) -> ProjectConfigTrust {
-        match self.entry(project).trusted_hash {
-            Some(trusted) if trusted == hash => ProjectConfigTrust::Trusted,
-            Some(_) => ProjectConfigTrust::Changed,
-            None => ProjectConfigTrust::Untrusted,
+        let trusted = self.entry(project).trusted_hashes;
+        if trusted.iter().any(|trusted| trusted == hash) {
+            ProjectConfigTrust::Trusted
+        } else if trusted.is_empty() {
+            ProjectConfigTrust::Untrusted
+        } else {
+            ProjectConfigTrust::Changed
         }
     }
 
-    /// Approves `hash` for the folder's project, or withdraws approval.
+    /// Approves `hash` for the folder's project (keeping the last
+    /// [`KEEP_APPROVED`] approvals), or withdraws every approval.
     ///
     /// The file is read again here: a `hash` that is not the file's content
     /// now (it changed after the person was shown it) is refused, so an
@@ -199,7 +231,14 @@ impl ProjectConfigStore {
         }
         self.update(|state| {
             let entry = state.projects.entry(key(&current.project)).or_default();
-            entry.trusted_hash = hash.map(str::to_owned);
+            match hash {
+                Some(hash) => {
+                    entry.trusted_hashes.retain(|kept| kept != hash);
+                    entry.trusted_hashes.insert(0, hash.to_owned());
+                    entry.trusted_hashes.truncate(KEEP_APPROVED);
+                }
+                None => entry.trusted_hashes.clear(),
+            }
             if *entry == Entry::default() {
                 state.projects.remove(&key(&current.project));
             }
@@ -324,14 +363,27 @@ fn key(project: &Path) -> String {
     project.to_string_lossy().into_owned()
 }
 
-fn display(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+/// A path as people read it: without Windows' `\\?\` verbatim prefix.
+pub(crate) fn display(path: &Path) -> String {
+    crate::service::strip_verbatim_prefix(path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
+/// The key form of a path: canonical, without Windows' verbatim prefix, so a
+/// key reads the same however the folder was named. Never used to resolve a
+/// file: [`resolve_inside`] needs the canonical form it compares against.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .map(crate::service::strip_verbatim_prefix)
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The canonical path exactly as the platform reports it (on Windows, with
+/// its verbatim prefix), which [`resolve_inside`] needs: it canonicalises the
+/// file too and checks the file starts with the folder.
+fn resolvable(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The key a folder's approval and overrides are kept under: the same place
@@ -357,7 +409,7 @@ pub fn project_key(folder: &Path) -> PathBuf {
 /// The file must resolve inside the folder, so a `rein.json` that links
 /// elsewhere is not read.
 pub fn read_folder(folder: &Path) -> FolderConfig {
-    let folder = canonical(folder);
+    let folder = resolvable(folder);
     let project = project_key(&folder);
     let config_path = folder.join(PROJECT_CONFIG_FILE);
     let empty = |parsed| FolderConfig {
@@ -607,7 +659,7 @@ mod tests {
             project.path().join("logo.png"),
         )
         .unwrap();
-        assert_eq!(icon_data_url(&canonical(project.path()), "logo.png"), None);
+        assert_eq!(icon_data_url(&resolvable(project.path()), "logo.png"), None);
     }
 
     #[test]
@@ -620,7 +672,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("assets/fake.png"), "not an image").unwrap();
-        let folder = canonical(dir.path());
+        let folder = resolvable(dir.path());
         let svg = icon_data_url(&folder, "assets/logo.svg").unwrap();
         assert!(svg.starts_with("data:image/svg+xml;base64,"));
         assert_eq!(icon_data_url(&folder, "assets/fake.png"), None);
@@ -664,5 +716,83 @@ mod tests {
         let worktree = read_folder(&linked);
         assert_eq!(worktree.hash.as_deref(), Some(hash.as_str()));
         assert!(store.approved(&worktree, None).is_ok());
+    }
+
+    #[test]
+    fn a_project_keeps_its_last_few_approvals_and_withdrawing_forgets_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectConfigStore::in_memory();
+        let mut hashes = Vec::new();
+        for n in 0..=KEEP_APPROVED {
+            write(
+                dir.path(),
+                serde_json::json!({"scripts": [{"name": "Test", "command": format!("echo {n}")}]}),
+            );
+            let hash = read_folder(dir.path()).hash.unwrap();
+            store.set_trust(dir.path(), Some(&hash)).unwrap();
+            hashes.push(hash);
+        }
+        let project = project_key(dir.path());
+        // The main checkout and a worktree on another branch can both stay
+        // approved: approving one does not undo the other.
+        for hash in &hashes[1..] {
+            assert_eq!(store.trust(&project, hash), ProjectConfigTrust::Trusted);
+        }
+        // Only the last few are kept.
+        assert_eq!(
+            store.trust(&project, &hashes[0]),
+            ProjectConfigTrust::Changed
+        );
+
+        store.set_trust(dir.path(), None).unwrap();
+        for hash in &hashes {
+            assert_eq!(store.trust(&project, hash), ProjectConfigTrust::Untrusted);
+        }
+    }
+
+    #[test]
+    fn a_first_version_approval_is_still_honoured() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), serde_json::json!({"scripts": []}));
+        let hash = read_folder(dir.path()).hash.unwrap();
+        let project = project_key(dir.path());
+        std::fs::write(
+            data.path().join(FILE),
+            serde_json::json!({"projects": {key(&project): {"trusted_hash": hash}}}).to_string(),
+        )
+        .unwrap();
+        let store = ProjectConfigStore::open(data.path());
+        assert_eq!(store.trust(&project, &hash), ProjectConfigTrust::Trusted);
+    }
+
+    /// Windows canonical paths carry a `\\?\` prefix. The folder keeps it, so
+    /// the file (canonicalised with the same prefix) is found inside it; only
+    /// what people see drops it.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_folder_reads_its_file_and_icon_and_shows_a_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("logo.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        write(
+            dir.path(),
+            serde_json::json!({"icon": "logo.svg", "scripts": [{"name": "Test", "command": "echo hi"}]}),
+        );
+        let folder = read_folder(dir.path());
+        assert!(matches!(folder.parsed, Some(Ok(_))), "{:?}", folder.parsed);
+        assert!(folder.hash.is_some());
+        let view = ProjectConfigStore::in_memory().view(&HostId::new("h"), &folder);
+        assert!(view.icon.is_some(), "the icon inside the folder is read");
+        assert!(!view.path.starts_with(r"\\?\"), "{}", view.path);
+        assert!(
+            !view.config_path.starts_with(r"\\?\"),
+            "{}",
+            view.config_path
+        );
+        assert!(!folder.display_folder().starts_with(r"\\?\"));
     }
 }
