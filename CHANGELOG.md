@@ -11,8 +11,9 @@ All notable changes to rein are recorded here. The format follows
   **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
   Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
   screen live. Click to tap, drag to swipe and type while the screen has focus, with Back, Home,
-  Recent apps and Rotate in the tool bar; on the phone it is view and tap. iOS Simulators are
-  view-only for now. The tab says which tools the computer is missing (adb, the Android Emulator,
+  Recent apps (and Rotate for emulators) in the tool bar; on the phone it is view and tap. iOS
+  Simulators are view-only for now, and watching or driving needs a device paired with terminal
+  access. The tab says which tools the computer is missing (adb, the Android Emulator,
   Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
   tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
   tab is open. See [docs/devices.md](docs/devices.md).

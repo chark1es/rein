@@ -15,7 +15,7 @@ not shown.
 
 | To use | Install on the computer |
 | --- | --- |
-| Android emulators and phones | Android SDK Platform-Tools (`adb`), on `PATH` or under `ANDROID_HOME` / `ANDROID_SDK_ROOT` / the usual SDK folder |
+| Android emulators and phones | Android SDK Platform-Tools (`adb`), on `PATH` or under `ANDROID_HOME` / `ANDROID_SDK_ROOT` / the usual SDK folder (in WSL, the Windows SDK's `adb.exe` works too) |
 | Starting an emulator from rein | The Android Emulator (Android Studio's SDK Manager) and a virtual device (Device Manager) |
 | iOS Simulators | A Mac with Xcode |
 
@@ -28,20 +28,25 @@ shows up like a plugged-in one.
 
 ## The Device tab
 
-- Pick a device from the menu at the top left. Running devices come first.
+- Pick a device from the menu at the top left. Running devices come first. The tab stays on the
+  device you picked: an emulator you start keeps its place, and if a device goes away the tab asks
+  you to pick another rather than switching on its own.
 - **Start** starts an emulator (an AVD) or boots a Simulator; **Stop** shuts it down. A phone
   cannot be turned off from rein.
 - Click the screen to tap, drag to swipe, and hold to long-press. While the screen has focus, what
   you type goes to the focused field on the device; Enter and Backspace work, and pasting sends the
   text. Android types plain ASCII this way only.
-- The tool bar has **Back**, **Home**, **Recent apps** and **Rotate** (portrait and landscape).
+- The tool bar has **Back**, **Home**, **Recent apps** and, for emulators, **Rotate** (portrait and
+  landscape). rein does not rotate a phone, because that turns off its auto-rotate.
 - On the phone the tab is in the panel sheet: view, tap and swipe.
 - iOS Simulators are view-only for now: use the Simulator app on that Mac to tap and type.
-- A device paired without terminal access can watch but not drive.
+- Watching a screen needs the same access as driving it, since a screen can show your own phone:
+  a device paired without terminal access sees the list of devices but no screen.
 
-The screen arrives as still images, up to four a second, only while the tab is open. Nothing is
-sent while the screen does not change, and a slow connection skips to the newest image instead of
-falling behind. Closing the tab stops the stream; the device keeps running.
+The screen arrives as still images, up to four a second, only while the tab is open and the window
+can be seen. Nothing is sent while the screen does not change, and a slow connection skips to the
+newest image instead of falling behind. Closing the tab, or hiding the window, stops the stream; the
+device keeps running. Taps and typing reach the device one at a time, in the order you made them.
 
 ## Agents
 

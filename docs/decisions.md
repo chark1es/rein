@@ -11190,7 +11190,8 @@ connection, and the clients are views.
 ### Decision
 
 **The daemon owns a device hub** (`crates/rein-daemon/src/devices`). It finds `adb` (on `PATH`
-first, then `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the usual SDK folder), the Android Emulator (the
+first, then `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the usual SDK folder; inside WSL also the
+Windows `adb.exe`, on `PATH` or under each Windows user's SDK folder), the Android Emulator (the
 SDK's `emulator/` first, since an `emulator` on `PATH` is often the old stub) and, on macOS,
 `xcrun`, again on every listing, so a tool installed while the daemon runs is found without a
 restart. It lists Android devices with `adb devices -l` (plus `getprop` for the model, OS version
@@ -11213,9 +11214,13 @@ native helper (`serve-sim`) for iOS. rein streams stills instead: Android's `adb
 screencap` raw framebuffer (much faster for the phone than a PNG, with `-p` as the fallback for a
 pixel format the reader does not know) and `xcrun simctl io <udid> screenshot --type=jpeg`, scaled
 to at most 1280 px on the long side and encoded as a JPEG under 400 KB. One capture loop runs per
-watched device, shared by every connection that watches it, at most four stills a second; it sends
-nothing for an unchanged screen (a fingerprint of the pixels), takes the next still at once after an
-input, and stops as soon as its last watcher leaves. Stills travel as a new binary kind,
+watched device, shared by every connection that watches it. Captures start at most four times a
+second, whatever wakes the loop (an input takes the next still soon, but never sooner than that);
+a capture is skipped while every watcher already has a still waiting for room. Nothing is sent for
+an unchanged screen: the fingerprint is a hash of every byte of the scaled still, since a sample at
+a fixed stride can miss a colour channel entirely. A device whose raw screenshot the reader refuses
+gets `-p` PNGs for the rest of that loop rather than both on every capture. The loop stops as soon
+as its last watcher leaves. Stills travel as a new binary kind,
 `device_frame` (9), on the stream id `DevicesRequest::Watch` returned. **The client says when it has
 drawn a still** by sending an empty `device_frame` with that seq; the daemon keeps at most two
 stills in flight per watch and then sends only the newest, so a slow link or a hidden window drops
@@ -11224,31 +11229,52 @@ failing three times) sends `device_stream_ended` with the reason. Video (H.264 t
 `screenrecord` or scrcpy, decoded with WebCodecs) can replace the stills later behind the same
 request; stills need no new dependency on the computer and decode everywhere the app runs.
 
+**A watch's reply comes before its first still.** The forwarder that sends a watch's stills waits
+until the `DeviceWatch` reply naming its stream is queued on the connection, so a viewer that joins
+a running loop gets its first still after it knows the stream id (a client also holds a still for an
+unnamed stream until the answer comes). Credit counts only stills actually sent: an acknowledgement
+past the last one sent, or one that carries a payload, is ignored. A watch whose client never draws
+its first still within 30 seconds (its request timed out, so it will never unwatch) ends. The client
+watches again once, at the next handshake, when the connection that held a watch ends, also if it
+ended while the watch was being set up, and unwatches while its page is hidden.
+
 **Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
 Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
-through `adb shell input` and `settings`. Positions are fractions of the screen as drawn, mapped to
+through `adb shell input` and `settings`. Rotate is for emulators only: it turns auto-rotate off,
+which a person's own phone would keep. Each device has one input queue in the daemon, shared by
+every client and agent: an input joins it when its request arrives and runs after the ones before
+it, so typed text, a pause, more text and Enter land in that order. The switches an input needs
+(Devices; for an agent also Agents can use devices) are checked again before each command it runs,
+so turning one off stops the rest of a multi-line paste and everything still queued. Positions are fractions of the screen as drawn, mapped to
 device pixels with the newest still's size, so a client never needs the device's resolution. iOS
 input needs an XCTest runner build on the Mac (what T3's `agent-device` does), so iOS Simulators are
 view-only here and the view says so.
 
-**It is Labs, per computer, off by default.** `devices.json` in the data folder holds
-**Devices** and **Agents can use devices**. While Devices is off nothing is listed and no tool runs;
+**It is Labs, per computer, off by default.** `device-tools.json` in the data folder holds
+**Devices** and **Agents can use devices**; `devices.json` is the paired-device registry and is not
+touched. While Devices is off nothing is listed and no tool runs;
 turning it off ends every stream. `hello.devices` reports the switch (absent from an older daemon,
 whose clients show no Device tab and refuse a `devices` request with "update this computer"), and
-`devices_enabled` pushes a change on the `hosts` topic. Listing and watching need the `view` scope;
-start, stop and input need `terminal`, like a shell; the switches need `admin`. Start, stop and the
+`devices_enabled` pushes a change on the `hosts` topic. Listing needs the `view` scope; watching
+needs `terminal`, like reading a terminal's output, since a screen can show the person's own USB
+phone; start, stop and input need `terminal`, like a shell; the switches need `admin`. The Device
+tab shows a device without terminal access the list but no screen. Start, stop and the
 switches are written to the remote audit trail.
 
 **The Device tab is a lazy pane.** `DevicePanel` and its `devices` namespace load through
 `lazyPane` and `PANE_NAMESPACES.devicePanel` when the tab first opens; the right panel shows the
 tab while the computer's switch is on (with tighter tab gaps, so five labels fit the default
 400 px panel), and the phone's panel sheet gets a Device segment on the same terms. The tab lists
-again every four seconds while open and visible, and never while closed. Click taps, drag swipes,
+again four seconds after each listing finishes while open and visible, and never while closed; one
+listing runs per client at a time and every caller shares its answer. The device shown is pinned
+once chosen: `DeviceSummary.avd` names an emulator's AVD, so `avd:<name>` follows to the serial it
+starts as and back, and a device that goes away makes the picker ask instead of falling back to
+another one (a person's phone, say). Click taps, drag swipes,
 and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
 
 **Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its
-size), `device_tap`, `device_swipe` and `device_type`. Positions are pixels of the agent's newest
-screenshot of that device. They are listed only while both switches are on, the harness's
+size), `device_tap`, `device_swipe` and `device_type`. Positions are pixels of the newest screenshot
+of that device taken by the same thread. They are listed only while both switches are on, the harness's
 rein-tools switch is on, and the session belongs to a thread on this computer, so an agent reaches
 the devices beside its own thread and never another computer's.
 

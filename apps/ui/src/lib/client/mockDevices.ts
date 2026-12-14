@@ -67,6 +67,9 @@ export class MockDevices {
   private seq = 0;
   private disposed = false;
 
+  /** The console port the next started AVD gets, as the emulator numbers them. */
+  private nextPort = 5556;
+
   constructor(scenario: string) {
     const tokens = scenario.split(",");
     this.noTools = tokens.includes("devices-setup");
@@ -82,6 +85,7 @@ export class MockDevices {
             state: "running",
             os_version: "15",
             accepts_input: true,
+            avd: "Pixel_8_API_35",
           },
           {
             id: "avd:Pixel_Tablet_API_34",
@@ -91,6 +95,7 @@ export class MockDevices {
             state: "off",
             os_version: null,
             accepts_input: false,
+            avd: "Pixel_Tablet_API_34",
           },
           {
             id: "6F1A2C3D-4B5E-4F60-8A7B-9C0D1E2F3A4B",
@@ -177,6 +182,11 @@ export class MockDevices {
         device.state = "booting";
         call.ok({ type: "ack" });
         call.later(2400, () => {
+          // Like adb: a started AVD is listed by its emulator serial.
+          if (device.id.startsWith("avd:")) {
+            device.id = `emulator-${this.nextPort}`;
+            this.nextPort += 2;
+          }
           device.state = "running";
           device.accepts_input = device.platform === "android";
           if (device.platform === "android") device.os_version = "14";
@@ -186,6 +196,7 @@ export class MockDevices {
         device.state = "off";
         device.accepts_input = false;
         this.endFor(device.id, call);
+        if (device.avd) device.id = `avd:${device.avd}`;
         call.ok({ type: "ack" });
         return;
       case "watch": {
