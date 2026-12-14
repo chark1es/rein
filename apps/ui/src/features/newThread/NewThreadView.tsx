@@ -1530,7 +1530,8 @@ export function NewThreadView() {
   const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
   const workspacePicker = !gitProject ? null : isPhone ? (
     // Named by the word it shows (WCAG 2.5.3), with New worktree as its
-    // pressed state and what a tap does as its description.
+    // pressed state and what a tap does as its description. Locked while a
+    // start runs, as T3 locks its draft controls.
     <>
       <button
         type="button"
@@ -1538,6 +1539,7 @@ export function NewThreadView() {
         data-picker="workspace"
         aria-pressed={worktree}
         aria-describedby={workspaceHintId}
+        disabled={starting}
         onClick={() => {
           setEnvMode((current) => (current === "local" ? "worktree" : "local"));
           setOriginError(null);
@@ -1560,6 +1562,7 @@ export function NewThreadView() {
       label={t("newThread.branch.where")}
       placeholder={t("newThread.branch.local")}
       value={envMode}
+      disabled={starting}
       groups={[
         {
           key: "where",

@@ -2691,6 +2691,51 @@ describe("NewThreadView drafts", () => {
     );
   });
 
+  it("locks where the agent works while a start runs, as T3 locks its draft", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const toggle = screen.getByRole("button", { name: "Local" }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(false);
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(toggle.disabled).toBe(true));
+    // The start answers, so nothing is left running for the next draft.
+    await act(async () => answer(true));
+  });
+
+  it("locks the desktop's Local / New worktree menu while a start runs", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect((workspaceTrigger() as HTMLButtonElement).disabled).toBe(true));
+    await act(async () => answer(true));
+  });
+
   it("keeps T3's Local / New worktree menu on a desktop", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
