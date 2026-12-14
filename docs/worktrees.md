@@ -8,9 +8,9 @@ written to. The design is recorded in
 
 ## Starting one
 
-In the new-thread draft's branch toolbar, choose **New worktree**. The option
-is offered for a registered git project on the thread's host. Leave the branch
-field empty and the daemon generates a name; type one to use your own.
+In the row under the new-thread draft's composer, open **Local** and choose
+**New worktree** (`⌘⇧X` switches between them). The option is offered for a
+registered git project on the thread's host. The daemon names the branch.
 
 **From origin** (on by default; the choice is remembered on each device)
 starts the new branch from the remote's default branch, fetched first, like

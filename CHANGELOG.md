@@ -18,6 +18,17 @@ All notable changes to rein are recorded here. The format follows
   **Settings → Projects** shows each project's file and lets a project or the computer override its
   settings. See [docs/project-config.md](docs/project-config.md).
 
+### Changed
+
+- **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
+  should we build in ‹project›?" with the project as an inline picker (a search list on desktop),
+  and "or start without a project" sits under it. When the sentence does not fit, it stacks. The
+  composer sits just above the middle of the view, so notices no longer move it, and it slides
+  down while the thread starts. The row under it holds the computer, **Local** or **New
+  worktree**, **From origin** and the permission mode. A draft opened over a thread gets the same
+  heading. On a phone the heading sits in the middle of the screen with the computer under it,
+  and the composer waits at the bottom. The box asks "Ask anything".
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers
