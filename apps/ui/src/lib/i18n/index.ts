@@ -48,6 +48,7 @@ export const NAMESPACES = [
   "pairing",
   "preview",
   "pullRequests",
+  "secrets",
   "settings",
   "shell",
   "sidebar",
@@ -99,6 +100,24 @@ const catalogueLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>
   "./locales/*/*.json",
   "!./locales/en/*.json",
 ]);
+
+/**
+ * Namespaces whose English loads with the screen that uses them instead of
+ * the startup bundle. Their screens call {@link ensureLazyEnglish} before
+ * they render; a non-English catalogue loads like every other one.
+ */
+const lazyEnglish = import.meta.glob<{ default: ResourceLanguage[string] }>([
+  "./locales/en/secrets.json",
+]);
+
+/** Loads the English (fallback) catalogue of a lazy namespace once. */
+export async function ensureLazyEnglish(namespace: "secrets"): Promise<void> {
+  if (i18n.hasResourceBundle(DEFAULT_LOCALE, namespace)) return;
+  const load = lazyEnglish[`./locales/en/${namespace}.json`];
+  if (!load) return;
+  const module = await load();
+  i18n.addResourceBundle(DEFAULT_LOCALE, namespace, module.default, true, false);
+}
 
 /**
  * The supported language for a BCP 47 tag, or null when rein has none.

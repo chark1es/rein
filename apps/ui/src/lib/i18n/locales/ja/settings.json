@@ -37,7 +37,8 @@
       "account": "アカウントとリレー",
       "access": "共有とアクセス",
       "memory": "メモリ",
-      "voice": "音声"
+      "voice": "音声",
+      "secrets": "シークレット"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

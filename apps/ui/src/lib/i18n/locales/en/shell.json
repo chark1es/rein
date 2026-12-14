@@ -394,6 +394,10 @@
     "machineAppearanceUnsupported": {
       "message": "This computer can't keep a color yet.",
       "hint": "Update rein on that computer, then pick its color again."
+    },
+    "secretsUnsupported": {
+      "message": "This computer can't read secrets yet.",
+      "hint": "Update rein on that computer to use 1Password references and secret cards."
     }
   },
   "notifications": {

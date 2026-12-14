@@ -88,7 +88,18 @@ const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "set_machine_appearance"
   ? Extract<ResponseBody, { type: "machine_appearance" }>
-  : ResponseOfOthers<T>;
+  : T extends "get_secrets_status"
+    ? Extract<ResponseBody, { type: "secrets_status" }>
+    : T extends "check_secret_reference"
+      ? Extract<ResponseBody, { type: "secret_reference_checked" }>
+      : ResponseOfOthers<T>;
+
+/** Requests only a daemon that reports `hello.secrets` understands (ADR-151). */
+const SECRETS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "get_secrets_status",
+  "check_secret_reference",
+  "answer_secret_request",
+]);
 
 type ResponseOfOthers<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
@@ -1001,6 +1012,8 @@ export class ReinClient {
   private promptEnhancementSupported = false;
   /** Whether the daemon stores a computer colour (ADR-150). */
   private machineAppearanceSupported = false;
+  /** Whether the daemon reads `op://` references and opens secret cards (ADR-151). */
+  private secretsSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1315,6 +1328,9 @@ export class ReinClient {
     if (body.type === "set_machine_appearance" && !this.machineAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "machineAppearanceUnsupported"));
     }
+    if (SECRETS_REQUESTS.has(body.type) && !this.secretsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "secretsUnsupported"));
+    }
     for (;;) {
       try {
         return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -1538,6 +1554,7 @@ export class ReinClient {
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
+      this.secretsSupported = hello.secrets ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

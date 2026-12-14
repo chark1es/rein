@@ -391,6 +391,10 @@
     "machineAppearanceUnsupported": {
       "message": "このコンピューターはまだ色を保存できません。",
       "hint": "そのコンピューターの rein を更新してから、もう一度色を選んでください。"
+    },
+    "secretsUnsupported": {
+      "message": "このコンピューターはまだシークレットを読み取れません。",
+      "hint": "1Password の参照とシークレットカードを使うには、そのコンピューターの rein を更新してください。"
     }
   },
   "notifications": {

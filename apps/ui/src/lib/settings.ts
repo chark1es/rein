@@ -8,6 +8,7 @@ import {
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
   InboxIcon,
+  KeyRoundIcon,
   LayersIcon,
   MessageSquareIcon,
   MicIcon,
@@ -44,6 +45,7 @@ export type SettingsSectionKey =
   | "resume"
   | "forges"
   | "memory"
+  | "secrets"
   | "labs"
   | "account"
   | "access";
@@ -68,6 +70,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "resume", icon: TimerIcon, group: "Machines" },
   { key: "forges", icon: GitPullRequestIcon, group: "Machines" },
   { key: "memory", icon: BookMarkedIcon, group: "Machines" },
+  { key: "secrets", icon: KeyRoundIcon, group: "Machines" },
   { key: "labs", icon: FlaskConicalIcon, group: "Machines" },
   { key: "account", icon: UserIcon, group: "Account" },
   { key: "access", icon: Share2Icon, group: "Account" },

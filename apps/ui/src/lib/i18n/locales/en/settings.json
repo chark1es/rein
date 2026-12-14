@@ -39,7 +39,8 @@
       "account": "Account & relay",
       "access": "Sharing & access",
       "memory": "Memory",
-      "voice": "Voice"
+      "voice": "Voice",
+      "secrets": "Secrets"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",

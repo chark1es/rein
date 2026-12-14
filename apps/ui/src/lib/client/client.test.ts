@@ -820,6 +820,45 @@ describe("ReinClient", () => {
     client.stop();
   });
 
+  it("never sends a secret answer to a daemon without secret cards (ADR-151)", async () => {
+    const hellos: Reply[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello") return false;
+          hellos.push(reply);
+          return true;
+        }),
+    );
+    client.start();
+    const queued = client
+      .request({
+        type: "answer_secret_request",
+        thread_id: "th_1",
+        request_id: "sr_1",
+        answer: { type: "decline" },
+      })
+      .catch((caught: unknown) => caught);
+    await settle();
+    // An older daemon: its hello says nothing about secrets.
+    hellos[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.6.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+    });
+    const error = await queued;
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("secretsUnsupported");
+    const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    expect(sent).not.toContain("answer_secret_request");
+    client.stop();
+  });
+
   it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
     vi.useFakeTimers();
     try {

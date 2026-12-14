@@ -529,6 +529,35 @@ function buildHistory(thread: ThreadSummary): Event[] {
     return events;
   }
 
+  if (thread.thread_id === "thr_f") {
+    // A private secret card the agent is waiting on (ADR-151).
+    events.push(
+      assistantMessage(
+        thread.thread_id,
+        turnId,
+        `msg_${thread.thread_id}_a0`,
+        "The current pairing frames are in the design file, so I'll read them before drafting copy. That needs a Figma token.",
+      ),
+      {
+        type: "secret_requested",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        request: {
+          request_id: "sr_f_figma",
+          label: "Figma personal access token",
+          reason:
+            "To read the pairing screen frames from the design file. Create one with read-only file access.",
+          url: "https://www.figma.com/settings",
+          fields: [{ name: "value", label: "Figma personal access token", secret: true }],
+          delivery: "file",
+          created_at: iso(-30_000),
+          expires_at: iso(9 * 60_000),
+        },
+      },
+    );
+    return events;
+  }
+
   events.push(
     assistantMessage(
       thread.thread_id,
@@ -2749,6 +2778,7 @@ class MockDaemon {
           },
           machine_appearance: true,
           appearance: this.appearance,
+          secrets: true,
         });
         return;
       case "set_machine_appearance": {
@@ -3288,6 +3318,47 @@ class MockDaemon {
         });
         return;
       }
+      case "get_secrets_status":
+        this.ok(frame.id, {
+          type: "secrets_status",
+          status: {
+            one_password: {
+              installed: true,
+              version: "2.31.0",
+              mode: "desktop",
+              signed_in: true,
+              account: "my.1password.com",
+            },
+            delivered_files: 1,
+          },
+        });
+        return;
+      case "check_secret_reference": {
+        const shape = /^op:\/\/[^/]+\/[^/]+\/[^/]+/.test(body.reference.trim());
+        this.later(200, () =>
+          this.ok(frame.id, {
+            type: "secret_reference_checked",
+            check: shape
+              ? { ok: true }
+              : {
+                  ok: false,
+                  problem: `1Password could not read ${body.reference.trim()}: it is not a 1Password reference like op://vault/item/field`,
+                },
+          }),
+        );
+        return;
+      }
+      case "answer_secret_request":
+        this.ok(frame.id, { type: "ack" });
+        this.later(60, () =>
+          this.emit(body.thread_id, {
+            type: "secret_request_resolved",
+            thread_id: body.thread_id,
+            request_id: body.request_id,
+            status: body.answer.type === "save" ? "saved" : "declined",
+          }),
+        );
+        return;
       case "respond_approval": {
         const approval = this.approvals.get(body.approval_id);
         this.ok(frame.id, { type: "ack" });

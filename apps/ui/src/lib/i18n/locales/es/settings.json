@@ -41,7 +41,8 @@
       "account": "Cuenta y relay",
       "access": "Compartir y acceso",
       "memory": "Memoria",
-      "voice": "Voz"
+      "voice": "Voz",
+      "secrets": "Secretos"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
