@@ -4408,6 +4408,7 @@ async fn a_delegated_child_inherits_the_turns_ceiling_and_grant() {
         task: "read the tests".into(),
         harness: Some(HarnessKind::ClaudeCode),
         host: None,
+        workspace: None,
         model: None,
         isolation: SubagentIsolation::Shared,
         context: SubagentContext::None,

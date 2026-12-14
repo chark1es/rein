@@ -107,6 +107,9 @@ pub struct McpService {
     /// (review round 8), so no second sync runs detached over the same
     /// tables.
     sync: tokio::sync::OnceCell<(Arc<rein_mcp::sync::McpSync>, JoinHandle<()>)>,
+    /// Runs subagents the account's other computers ask for (ADR-157), on
+    /// the same peer-only route.
+    subagent_peers: std::sync::OnceLock<crate::subagents::PeerSubagents>,
 }
 
 impl McpService {
@@ -181,6 +184,7 @@ impl McpService {
             agent_tools: std::sync::OnceLock::new(),
             sqlite,
             sync: tokio::sync::OnceCell::new(),
+            subagent_peers: std::sync::OnceLock::new(),
         };
         service.start_background();
         Ok(service)
@@ -300,6 +304,11 @@ impl McpService {
     /// Wires rein's own tool switches. Called once by the daemon builder.
     pub fn set_agent_tools(&self, settings: Arc<crate::mcp_server::AgentToolSettingsStore>) {
         let _ = self.agent_tools.set(settings);
+    }
+
+    /// Lets peer daemons run subagents here (ADR-157).
+    pub fn set_subagent_peers(&self, peers: crate::subagents::PeerSubagents) {
+        let _ = self.subagent_peers.set(peers);
     }
 
     /// Starts the periodic upstream health and token-expiry pass.
@@ -596,6 +605,52 @@ impl McpService {
             let _ = sender.send(AppFrame::text(error.response(Value::Null).to_string()));
             return;
         };
+        // A subagent another computer of the account asks to run here
+        // (ADR-157). The same verified identity names the computer.
+        if let Some(version) = value
+            .get(crate::subagents::wire::HANDSHAKE_KEY)
+            .and_then(Value::as_str)
+        {
+            let refuse = |message: String| {
+                let error = json!({ "error": { "kind": "unsupported", "message": message } });
+                let _ = sender.send(AppFrame::text(error.to_string()));
+            };
+            if version != crate::subagents::wire::HANDSHAKE {
+                refuse(format!(
+                    "this computer speaks {}, not {version}; update rein on both computers",
+                    crate::subagents::wire::HANDSHAKE
+                ));
+                return;
+            }
+            let Some(server) = self.subagent_peers.get().cloned() else {
+                refuse("this computer does not run subagents for other computers".into());
+                return;
+            };
+            let name = self
+                .peers
+                .peers()
+                .into_iter()
+                .find(|peer| peer.host == machine)
+                .map_or_else(|| machine.to_string(), |peer| peer.name);
+            let registry = self.devices();
+            let verified = machine.clone();
+            let still_peer: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                verified_peer(registry.as_deref(), &device)
+                    .is_some_and(|(current, _)| current == verified)
+            });
+            server
+                .serve(
+                    crate::subagents::RemoteOrigin {
+                        machine,
+                        machine_name: name,
+                    },
+                    still_peer,
+                    sender,
+                    frames,
+                )
+                .await;
+            return;
+        }
         if value
             .get(rein_protocol::legacy::LEGACY_MCP_GRANTS_KEY)
             .and_then(Value::as_str)

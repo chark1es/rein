@@ -425,6 +425,7 @@ export type * from "./SubagentFileChange";
 export type * from "./SubagentId";
 export type * from "./SubagentIsolation";
 export type * from "./SubagentProgress";
+export type * from "./SubagentRemote";
 export type * from "./SubagentRequest";
 export type * from "./SubagentResult";
 export type * from "./SubagentState";

@@ -144,6 +144,7 @@ fn subagent_view(
         started_at: None,
         finished_at: state.is_terminal().then(Utc::now),
         result: None,
+        remote: None,
     }
 }
 
@@ -1508,6 +1509,7 @@ async fn clear_through_the_tracker_sees_a_thread_the_listing_missed() {
             task: "finish the thing".into(),
             harness: Some(HarnessKind::Codex),
             host: None,
+            workspace: None,
             model: None,
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
@@ -2683,6 +2685,7 @@ async fn an_owned_row_stays_listed_while_its_registration_remains() {
             task: "leave a registration".into(),
             harness: Some(HarnessKind::Codex),
             host: None,
+            workspace: None,
             model: None,
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),
@@ -4169,6 +4172,7 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
             task: "settle and leave the branch".into(),
             harness: Some(HarnessKind::Codex),
             host: None,
+            workspace: None,
             model: None,
             isolation: SubagentIsolation::Worktree,
             context: Default::default(),

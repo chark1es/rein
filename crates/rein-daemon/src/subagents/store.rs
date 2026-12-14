@@ -37,6 +37,12 @@ pub struct StoredRecord {
     pub paused_ms: u64,
     /// When the current pause started, as Unix milliseconds.
     pub paused_since_ms: Option<i64>,
+    /// The computer that asked for this child, when it is another (ADR-157).
+    #[serde(default)]
+    pub origin: Option<super::RemoteOrigin>,
+    /// A stop decided here that the child's computer has not confirmed yet.
+    #[serde(default)]
+    pub stop_owed: bool,
 }
 
 impl StoredRecord {
@@ -191,6 +197,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
         };
         store
             .upsert(&StoredRecord {
@@ -204,6 +211,8 @@ mod tests {
                 worktree: None,
                 paused_ms: 0,
                 paused_since_ms: None,
+                origin: None,
+                stop_owed: false,
             })
             .await
             .expect("upsert");

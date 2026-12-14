@@ -23,9 +23,18 @@ task: string,
  */
 harness: HarnessKind | null, 
 /**
- * Host to run on; only the local host is supported today.
+ * Computer to run on: this daemon's host (the default), or another
+ * computer on the same account by its host id, machine id or name
+ * (ADR-157).
  */
 host: HostId | null, 
+/**
+ * On another computer, the folder the child runs in there: a project's
+ * path or name on that computer. Without it the child runs in that
+ * computer's checkout of the parent's repository, else in a new folder
+ * there. Refused for a child on the parent's own computer.
+ */
+workspace?: string, 
 /**
  * Model slug. Absent or blank uses the parent's model on the parent's
  * harness, and the harness's own default on another harness; `default` is

@@ -8159,6 +8159,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
         }
     }
 

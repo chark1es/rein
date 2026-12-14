@@ -226,6 +226,30 @@ pub struct SubagentView {
     pub finished_at: Option<DateTime<Utc>>,
     /// Result, once the child finished.
     pub result: Option<SubagentResult>,
+    /// The other computer the child runs on, when it is not this daemon's
+    /// (ADR-157). Absent for a child on the parent's own computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote: Option<SubagentRemote>,
+}
+
+/// The computer a subagent runs on when it is not its parent's (ADR-157).
+///
+/// The parent's daemon keeps the record and follows the child over the
+/// peer link; the child thread itself lives on that computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentRemote {
+    /// The rein-connect machine id of that computer, when it has one.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// That computer's name.
+    pub machine_name: String,
+    /// Whether the parent's daemon can reach it now. While it cannot, the
+    /// view keeps the last state that computer reported.
+    pub reachable: bool,
+    /// When the parent's daemon last heard from it about this subagent.
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
 }
 
 impl SubagentView {
@@ -323,9 +347,18 @@ pub struct SpawnSubagentRequest {
     /// Harness to run; defaults to the parent's harness.
     #[serde(default)]
     pub harness: Option<HarnessKind>,
-    /// Host to run on; only the local host is supported today.
+    /// Computer to run on: this daemon's host (the default), or another
+    /// computer on the same account by its host id, machine id or name
+    /// (ADR-157).
     #[serde(default)]
     pub host: Option<HostId>,
+    /// On another computer, the folder the child runs in there: a project's
+    /// path or name on that computer. Without it the child runs in that
+    /// computer's checkout of the parent's repository, else in a new folder
+    /// there. Refused for a child on the parent's own computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<String>,
     /// Model slug. Absent or blank uses the parent's model on the parent's
     /// harness, and the harness's own default on another harness; `default` is
     /// the harness's own default, as for a thread.

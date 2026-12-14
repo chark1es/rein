@@ -191,7 +191,7 @@ pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,
     NativeSubagent, NativeSubagentStatus, SpawnSubagentRequest, SubagentBudget, SubagentContext,
     SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation,
-    SubagentProgress, SubagentRequest, SubagentResult, SubagentState, SubagentView,
+    SubagentProgress, SubagentRemote, SubagentRequest, SubagentResult, SubagentState, SubagentView,
 };
 pub use terminal::{
     CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, TerminalExit, TerminalExitNotice, TerminalInfo,

@@ -941,6 +941,11 @@ impl DaemonBuilder {
         );
         mcp.hub()
             .register_provider(Arc::new(SubagentProvider::new(Arc::clone(&subagents))));
+        // A subagent can run on another of the account's computers, and
+        // theirs here (ADR-157): this side picks the child's folder from its
+        // projects and serves peers on `/secure-mcp`.
+        subagents.set_projects(Arc::clone(&projects));
+        mcp.set_subagent_peers(crate::subagents::PeerSubagents::new((*subagents).clone()));
         subagents.start();
 
         // Worktrees rein made, plus the ones threads and their harnesses use.
@@ -1254,6 +1259,11 @@ impl Daemon {
         self.hosts.local_id().clone()
     }
 
+    /// Registered projects (tests and diagnostics).
+    pub fn projects(&self) -> Arc<crate::projects::ProjectService> {
+        Arc::clone(&self.projects)
+    }
+
     /// Subagent supervisor handle (tests and diagnostics).
     pub fn subagents(&self) -> Arc<SubagentManager> {
         Arc::clone(&self.subagents)
@@ -1394,6 +1404,13 @@ impl Daemon {
                 service.options().identity.clone(),
                 Some(Arc::clone(&self.relay_dialer)),
             );
+            // The same peers, key and relay carry subagents to the account's
+            // other computers (ADR-157).
+            self.subagents.attach_peers(crate::subagents::RemoteDial {
+                peers: self.mcp.peers(),
+                identity: service.options().identity.clone(),
+                relay: Some(Arc::clone(&self.relay_dialer)),
+            });
         }
 
         let hosts = Arc::clone(&self.hosts);
