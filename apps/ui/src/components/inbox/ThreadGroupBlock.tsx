@@ -78,7 +78,7 @@ export function ThreadGroupBlock({
       <MenuItem
         icon={pinned ? <PinOffIcon /> : <PinIcon />}
         onSelect={() =>
-          pinned ? requestUnpinGroup(group, rows) : void pinThreadGroup(group, rows, true)
+          pinned ? requestUnpinGroup(group) : void pinThreadGroup(group, rows, true)
         }
       >
         {pinned ? t("groups.unpin") : t("groups.pin")}

@@ -26,9 +26,9 @@ import { closeGroupDialog, useGroupDialog } from "./groupDialogs";
 import {
   groupOfRow,
   makeGroup,
-  pinThreadGroup,
   renameThreadGroup,
   setThreadsGroup,
+  unpinThreadGroup,
   useThreadGroups,
 } from "./groups";
 
@@ -63,11 +63,7 @@ function UnpinGroupConfirm({ group }: { group: MergedGroup }) {
         if (!open) closeGroupDialog();
       }}
       onConfirm={() => {
-        void pinThreadGroup(
-          group,
-          group.members.filter((member) => member.pinned),
-          false,
-        );
+        void unpinThreadGroup(group);
       }}
     />
   );

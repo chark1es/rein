@@ -224,8 +224,9 @@ const online = () => ({
   error: null,
 });
 
+/** The newest client of that name: a second window's, once there is one. */
 function clientNamed(name: string): FakeClient {
-  const found = fake.made.find((client) => client.name === name);
+  const found = [...fake.made].reverse().find((client) => client.name === name);
   if (!found) throw new Error(`no client ${name}`);
   return found;
 }
@@ -266,6 +267,14 @@ beforeEach(async () => {
   fake.made.length = 0;
   fake.toasts.length = 0;
   for (const key of Object.keys(fake.overrides)) delete fake.overrides[key];
+  await boot();
+});
+
+/**
+ * A window of the app (fresh modules, sharing this device's storage): the
+ * desktop in front and the laptop kept, both online and listed.
+ */
+async function boot(): Promise<void> {
   vi.resetModules();
   store = await import("@/lib/store/appStore");
   groups = await import("./groups");
@@ -284,7 +293,7 @@ beforeEach(async () => {
     () => fake.makeClient("laptop") as unknown as ReinClient,
   );
   await laptopBack();
-});
+}
 
 afterEach(() => {
   stopSync?.();
@@ -710,9 +719,8 @@ describe("thread group writes across computers (ADR-145)", () => {
     const { setConfirmUnpin } = await import("./settings");
     const { ThreadGroupDialogs } = await import("./ThreadGroupDialogs");
     setConfirmUnpin(true);
-    const pinned = group().members.map((row) => ({ ...row, pinned: true }));
     render(createElement(ThreadGroupDialogs));
-    act(() => groups.requestUnpinGroup(group(), pinned));
+    act(() => groups.requestUnpinGroup(group()));
     expect(await screen.findByRole("alertdialog")).toBeTruthy();
     expect(screen.getByText("Unpin “Beta”?")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -763,5 +771,193 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(sent("local", "set_thread_groups_enabled")).toEqual([]);
     expect(store.getState().threadGroups).toBe(false);
     expect(store.getState().elsewhere.local?.threadGroups).toBe(true);
+  });
+
+  describe("Unpin group", () => {
+    /** Both members pinned; the laptop's is snoozed, so it lists under Snoozed, not Pinned. */
+    function pinBoth(): void {
+      store.upsertThreadOn(
+        store.getState().focus,
+        thread("t_desk", "host_desk", { ...member(T2), pinned: true, section: "pinned" }),
+      );
+      const until = new Date(Date.now() + 3_600_000).toISOString();
+      store.upsertThreadOn(
+        LAPTOP,
+        thread("t_lap", "host_laptop", {
+          ...member(T1),
+          pinned: true,
+          snoozed_until: until,
+          section: "snoozed",
+        }),
+      );
+    }
+
+    async function noticeRecorder() {
+      const undo = await import("@/lib/threadUndo");
+      const shown: Array<{ action: string; count: number } | null> = [];
+      undo.setUndoNoticeView({ show: (notice) => shown.push(notice), undone: () => undefined });
+      return { undo, shown };
+    }
+
+    it("unpins every pinned member, a snoozed one too, with no confirmation", async () => {
+      pinBoth();
+      groups.requestUnpinGroup(group());
+      await settle();
+      await settle();
+      expect(sent("local", "unpin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+      expect(sent("laptop", "unpin_thread").map((body) => body.thread_id)).toEqual(["t_lap"]);
+    });
+
+    it("unpins the same members once confirmed", async () => {
+      const { setConfirmUnpin } = await import("./settings");
+      const { ThreadGroupDialogs } = await import("./ThreadGroupDialogs");
+      setConfirmUnpin(true);
+      pinBoth();
+      render(createElement(ThreadGroupDialogs));
+      act(() => groups.requestUnpinGroup(group()));
+      expect(await screen.findByRole("alertdialog")).toBeTruthy();
+      expect(sent("local", "unpin_thread")).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "Unpin group" }));
+      await settle();
+      await settle();
+      expect(sent("local", "unpin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+      expect(sent("laptop", "unpin_thread").map((body) => body.thread_id)).toEqual(["t_lap"]);
+    });
+
+    it("offers one Undo with a sleeping laptop, and Undo means the laptop never receives the unpin", async () => {
+      runSync();
+      const { undo, shown } = await noticeRecorder();
+      pinBoth();
+      setStatus("laptop", "offline");
+      await groups.unpinThreadGroup(group());
+      expect(sent("local", "unpin_thread")).toHaveLength(1);
+      expect(shown.at(-1)).toEqual({ action: "unpinned", count: 2 });
+
+      expect(undo.undoLatestThreadAction()).toBe(true);
+      await settle();
+      expect(sent("local", "pin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+
+      // The laptop wakes up still listing its member pinned in the group.
+      fake.lists.laptop = [thread("t_lap", "host_laptop", { ...member(T1), pinned: true })];
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([]);
+    });
+
+    it("offers Undo when every member's computer is offline", async () => {
+      const { undo, shown } = await noticeRecorder();
+      pinBoth();
+      setStatus("local", "offline");
+      setStatus("laptop", "offline");
+      await groups.unpinThreadGroup(group());
+      expect(groups.pendingGroupWrites()).toHaveLength(2);
+      expect(shown.at(-1)).toEqual({ action: "unpinned", count: 2 });
+      expect(undo.undoLatestThreadAction()).toBe(true);
+      await settle();
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("pins a member back after Undo when its unpin already reached its computer", async () => {
+      runSync();
+      const { undo } = await noticeRecorder();
+      pinBoth();
+      setStatus("laptop", "offline");
+      await groups.unpinThreadGroup(group());
+      // The laptop comes back and takes the unpin before Undo is pressed.
+      fake.lists.laptop = [thread("t_lap", "host_laptop", { ...member(T1), pinned: true })];
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([
+        { type: "pin_group_member", thread_id: "t_lap", group_id: "g1", pinned: false },
+      ]);
+      store.upsertThreadOn(LAPTOP, thread("t_lap", "host_laptop", { ...member(T1) }));
+      expect(undo.undoLatestThreadAction()).toBe(true);
+      await settle();
+      await settle();
+      expect(pinsTo("laptop").at(-1)).toEqual({
+        type: "pin_group_member",
+        thread_id: "t_lap",
+        group_id: "g1",
+        pinned: true,
+      });
+    });
+
+    it("stops counting a member in the Undo once it is pinned again from its own row", async () => {
+      const { undo } = await noticeRecorder();
+      pinBoth();
+      await groups.unpinThreadGroup(group());
+      expect(undo.currentUndoNotice()).toEqual({ action: "unpinned", count: 2 });
+      // The desktop's row names its thread by the plain id.
+      await store.pinThread("t_desk");
+      expect(undo.currentUndoNotice()).toEqual({ action: "unpinned", count: 1 });
+    });
+  });
+
+  describe("with two windows open on this device", () => {
+    it("keeps both windows' pending writes, and each window takes in the other's", async () => {
+      const first = groups;
+      setStatus("laptop", "offline");
+      // A second window opens before either one queues anything.
+      await boot();
+      const second = groups;
+      setStatus("laptop", "offline");
+
+      await first.pinThreadGroup(first.groupById("g1") as never, [...group().members], true);
+      await second.renameThreadGroup(second.groupById("g1") as never, "Launch");
+      // Each window hears of the other's save.
+      window.dispatchEvent(new StorageEvent("storage", { key: null }));
+      for (const window of [first, second]) {
+        expect(window.pendingGroupWrites()).toEqual([
+          expect.objectContaining({ kind: "pin", machine: LAPTOP, threadId: "t_lap", pin: true }),
+          expect.objectContaining({ kind: "rename", machine: LAPTOP }),
+        ]);
+      }
+
+      // Both windows close; the app starts again.
+      vi.resetModules();
+      const reloaded = await import("./groups");
+      expect(reloaded.pendingGroupWrites()).toEqual([
+        expect.objectContaining({ kind: "pin", machine: LAPTOP, threadId: "t_lap" }),
+        expect.objectContaining({ kind: "rename", machine: LAPTOP }),
+      ]);
+    });
+
+    it("drops only what this window's computer answered, and the other window follows", async () => {
+      const first = groups;
+      setStatus("laptop", "offline");
+      await first.renameThreadGroup(group(), "Launch");
+      await boot();
+      const second = groups;
+      setStatus("laptop", "offline");
+      await second.pinThreadGroup(group(), [...group().members], true);
+      // The first window takes in the second's pin; the second read the rename when it opened.
+      window.dispatchEvent(new StorageEvent("storage", { key: null }));
+      expect(first.pendingGroupWrites()).toHaveLength(2);
+      expect(second.pendingGroupWrites()).toHaveLength(2);
+
+      // In the second window, the laptop comes back and takes both.
+      runSync();
+      later();
+      await laptopBack();
+      await settle();
+      expect(second.pendingGroupWrites()).toEqual([]);
+      window.dispatchEvent(new StorageEvent("storage", { key: null }));
+      expect(first.pendingGroupWrites()).toEqual([]);
+    });
+  });
+
+  it("lets go of a failed write's retry pause once a newer write took its place", async () => {
+    fake.overrides.laptop = (body) =>
+      body.type === "pin_thread" ? Promise.reject(new Error("busy")) : undefined;
+    await groups.pinThreadGroup(group(), group().members, true);
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    expect(groups.pendingRetries()).toBe(1);
+    delete fake.overrides.laptop;
+    await groups.pinThreadGroup(group(), group().members, true);
+    expect(groups.pendingGroupWrites()).toEqual([]);
+    expect(groups.pendingRetries()).toBe(0);
   });
 });

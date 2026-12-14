@@ -18,6 +18,7 @@ import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
 import {
   type AppState,
+  claimThreadUndo,
   clientFor,
   getState,
   openNewThreadOn,
@@ -25,7 +26,7 @@ import {
   pinThread,
   store,
   threadTarget,
-  unpinThreads,
+  unpinThreadsQuietly,
   useApp,
 } from "@/lib/store/appStore";
 import { type MachineKey, machineOfRow, mergedRows, scopedThreadId } from "@/lib/store/machines";
@@ -37,6 +38,7 @@ import {
   newGroup,
   staleGroupNames,
 } from "@/lib/threadGroups";
+import { showUndoNotices, type UndoEntry } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
 import { openGroupUnpin } from "./groupDialogs";
 import { getThreadSettings } from "./settings";
@@ -293,11 +295,14 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
 
 /**
  * Pins every row under a heading that is not pinned yet, or unpins every
- * pinned one, with one Undo for an unpin. Each row changes on its own
- * computer, by that computer's own id, both read before anything is sent,
- * so the computer in front can change meanwhile. A computer that is not
- * online, or that refused, is asked again when it is back, while the row is
- * still in the group (ADR-145).
+ * pinned one. Each row changes on its own computer, by that computer's own
+ * id, both read before anything is sent, so the computer in front can
+ * change meanwhile. A computer that is not online, or that refused, is asked
+ * again when it is back, while the row is still in the group (ADR-145).
+ *
+ * An unpin offers one Undo for the whole operation: it pins back the rows
+ * already unpinned, and cancels each unpin still waiting for its computer
+ * (or, once that one was sent, pins the row back there too).
  */
 export async function pinThreadGroup(
   group: MergedGroup,
@@ -305,43 +310,83 @@ export async function pinThreadGroup(
   pin: boolean,
 ): Promise<boolean> {
   const state = getState();
-  const now: Array<{ id: string; write: PendingWrite }> = [];
+  const now: Array<{ id: string; write: PinWrite }> = [];
+  const waiting: UndoEntry[] = [];
+  const wait = (id: string, write: PinWrite, entry: string) => {
+    if (!pin) waiting.push(pendingUnpinUndo(id, write, entry));
+  };
   for (const row of rows) {
     if (row.pinned === pin) continue;
     const { key, threadId } = threadTarget(row.thread_id, state);
     if (key === null) continue;
-    const write: PendingWrite = { kind: "pin", machine: key, groupId: group.id, threadId, pin };
-    if (reachable(key, state)) now.push({ id: scopedThreadId(key, threadId), write });
-    else remember(write);
+    const id = scopedThreadId(key, threadId);
+    const write: PinWrite = { kind: "pin", machine: key, groupId: group.id, threadId, pin };
+    if (reachable(key, state)) now.push({ id, write });
+    else wait(id, write, remember(write));
   }
   let done: Set<string>;
+  let undos: UndoEntry[] = [];
   if (pin) {
     done = new Set();
     for (const { id } of now) if (await pinThread(id)) done.add(id);
   } else {
-    done = await unpinThreads(now.map(({ id }) => id));
+    ({ unpinned: done, undos } = await unpinThreadsQuietly(now.map(({ id }) => id)));
   }
   let ok = true;
   for (const { id, write } of now) {
     if (done.has(id)) forget(write);
     else {
       ok = false;
-      rememberFailed(write);
+      wait(id, write, rememberFailed(write));
     }
   }
+  if (!pin) showUndoNotices([...undos, ...waiting]);
   return ok;
+}
+
+type PinWrite = Extract<PendingWrite, { kind: "pin" }>;
+
+/**
+ * The Undo for one unpin still waiting for its computer: claimed by the
+ * thread's computer-scoped id, so pinning it again from its row replaces
+ * it. An unpin not sent yet is cancelled, and that computer never receives
+ * it; one already sent (or on its way) is followed by a pin, sent once that
+ * computer has listed the thread still in the group.
+ */
+function pendingUnpinUndo(id: string, write: PinWrite, entry: string): UndoEntry {
+  return {
+    action: "unpinned",
+    claim: claimThreadUndo("pin", id),
+    undo: async () => {
+      if (!inFlight.has(`pending:${entry}`) && acknowledge(entry)) return true;
+      remember({ ...write, pin: true });
+      syncThreadGroups();
+      return true;
+    },
+  };
+}
+
+/** The members **Unpin group** unpins: every pinned one, snoozed ones too, as in T3. */
+export function pinnedMembers(group: MergedGroup): ThreadSummary[] {
+  return group.members.filter((member) => member.pinned);
+}
+
+/** **Unpin group**, once confirmed or with no confirmation asked. */
+export function unpinThreadGroup(group: MergedGroup): Promise<boolean> {
+  return pinThreadGroup(group, pinnedMembers(group), false);
 }
 
 /**
  * **Unpin group** from a menu or the palette: with "Confirm before
- * unpinning" on, it asks once for the whole group first.
+ * unpinning" on, it asks once for the whole group first. Both ways unpin
+ * the same members (`pinnedMembers`).
  */
-export function requestUnpinGroup(group: MergedGroup, rows: readonly ThreadSummary[]): void {
+export function requestUnpinGroup(group: MergedGroup): void {
   if (getThreadSettings().confirmUnpin) {
     openGroupUnpin(group.id);
     return;
   }
-  void pinThreadGroup(group, rows, false);
+  void unpinThreadGroup(group);
 }
 
 /** Turns Thread groups on or off on the computer in front, and nothing else. */
@@ -398,7 +443,8 @@ export function startThreadInGroup(group: MergedGroup): boolean {
 // ---------------------------------------------------------------------------
 
 const CLOSED_KEY = "rein.threadGroups.closed";
-const PENDING_KEY = "rein.threadGroups.pending";
+/** Each pending write is saved under this prefix and its slot. */
+const PENDING_PREFIX = "rein.threadGroups.pending:";
 /** A write still waiting after this long is dropped: its thread is likely gone. */
 const PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -413,6 +459,12 @@ export type PendingWrite =
   | { kind: "pin"; machine: MachineKey; groupId: string; threadId: ThreadId; pin: boolean };
 
 type Stored = PendingWrite & { id: string; at: number };
+
+const inFlight = new Set<string>();
+/** A request that failed waits this long before the next try, so a refusal never loops. */
+const RETRY_MS = 15_000;
+/** When each paused request may go again, by its send key. */
+const retryAt = new Map<string, number>();
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -476,25 +528,62 @@ function slot(write: PendingWrite): string {
   return `ungroup:${write.machine}:${write.groupId}`;
 }
 
-function unexpired(entries: unknown): Stored[] {
-  const now = Date.now();
-  return Array.isArray(entries)
-    ? (entries as Stored[]).filter((entry) => now - entry.at < PENDING_TTL_MS)
-    : [];
+function fresh(entry: Stored, now = Date.now()): boolean {
+  return now - entry.at < PENDING_TTL_MS;
+}
+
+function parseEntry(raw: string | null): Stored | null {
+  if (!raw) return null;
+  try {
+    const entry = JSON.parse(raw) as Stored;
+    return entry && typeof entry.id === "string" && typeof entry.at === "number" ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Every saved entry by its slot, or `null` when this device's storage cannot be read. */
+function storedEntries(): Map<string, Stored> | null {
+  try {
+    const storage = window.localStorage;
+    const found: Array<[string, Stored]> = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (!key?.startsWith(PENDING_PREFIX)) continue;
+      const entry = parseEntry(storage.getItem(key));
+      if (entry) found.push([key.slice(PENDING_PREFIX.length), entry]);
+    }
+    found.sort((a, b) => a[1].at - b[1].at);
+    return new Map(found);
+  } catch {
+    return null;
+  }
+}
+
+function storedAt(key: string): Stored | null {
+  try {
+    return parseEntry(window.localStorage.getItem(PENDING_PREFIX + key));
+  } catch {
+    return null;
+  }
 }
 
 /**
- * The queue (ADR-145): in memory first, so a write this device could not
- * save still reaches its computer in this session, and saved as a best
- * effort so it survives a restart.
+ * The queue (ADR-145), by slot. It lives in memory first, so a write this
+ * device could not save still reaches its computer in this session, and
+ * each entry is saved under a key of its own (its computer and slot), so
+ * windows and tabs that share this device's storage never overwrite one
+ * another's entries: a save writes one entry, and a removal removes only an
+ * entry this window holds, by its id.
  */
-let pending: Stored[] = unexpired(readJson<unknown>(PENDING_KEY, []));
+let pending = new Map<string, Stored>();
+/** Ids of entries this window could not save; they stay in memory only. */
+const unsaved = new Set<string>();
 let pendingSerial = 0;
 let unsavedWarned = false;
 
-function setPending(next: Stored[]): void {
-  pending = next;
-  if (writeJson(PENDING_KEY, pending) || unsavedWarned) return;
+function warnUnsaved(): void {
+  if (unsavedWarned) return;
   unsavedWarned = true;
   pushToast({
     variant: "error",
@@ -503,42 +592,102 @@ function setPending(next: Stored[]): void {
   });
 }
 
+/** An entry left the queue: its retry pause goes with it. */
+function released(entry: Stored): void {
+  unsaved.delete(entry.id);
+  retryAt.delete(`pending:${entry.id}`);
+}
+
+/**
+ * Takes in what other windows saved or removed (on load and on each
+ * `storage` event): storage is the queue, plus what this window could not
+ * save, unless storage holds a newer write in that slot.
+ */
+function reconcile(): void {
+  const stored = storedEntries();
+  if (stored === null) return;
+  const now = Date.now();
+  const next = new Map<string, Stored>();
+  for (const [key, entry] of stored) {
+    if (fresh(entry, now)) next.set(key, entry);
+    else removeStored(key, entry.id);
+  }
+  for (const [key, entry] of pending) {
+    if (!unsaved.has(entry.id) || !fresh(entry, now)) continue;
+    const other = next.get(key);
+    if (!other || other.at < entry.at) next.set(key, entry);
+  }
+  for (const [key, entry] of pending) if (next.get(key)?.id !== entry.id) released(entry);
+  pending = next;
+}
+
+function removeStored(key: string, id: string): void {
+  if (storedAt(key)?.id !== id) return;
+  try {
+    window.localStorage.removeItem(PENDING_PREFIX + key);
+  } catch {
+    // A locked-down webview: nothing was saved there.
+  }
+}
+
+/** Drops entry `id` from `key`, here and in storage, only if it is still that entry. */
+function removeEntry(key: string, id: string): boolean {
+  const entry = pending.get(key);
+  removeStored(key, id);
+  if (entry?.id !== id) return false;
+  pending.delete(key);
+  released(entry);
+  return true;
+}
+
 function livePending(): Stored[] {
-  const left = unexpired(pending);
-  if (left.length !== pending.length) setPending(left);
-  return pending;
+  const now = Date.now();
+  for (const [key, entry] of [...pending]) if (!fresh(entry, now)) removeEntry(key, entry.id);
+  return [...pending.values()];
 }
 
 /** Keeps `write` until its computer answers it; answers its entry's id. */
 function remember(write: PendingWrite): string {
   const key = slot(write);
   pendingSerial += 1;
-  const id = `${Date.now().toString(36)}.${pendingSerial}`;
-  setPending([
-    ...livePending().filter((entry) => slot(entry) !== key),
-    { ...write, id, at: Date.now() },
-  ]);
-  return id;
+  const entry: Stored = {
+    ...write,
+    id: `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.${pendingSerial}`,
+    at: Date.now(),
+  };
+  const previous = pending.get(key);
+  if (previous) {
+    pending.delete(key);
+    released(previous);
+  }
+  pending.set(key, entry);
+  if (!writeJson(PENDING_PREFIX + key, entry)) {
+    unsaved.add(entry.id);
+    warnUnsaved();
+  }
+  return entry.id;
 }
 
-/** Keeps a write whose request failed, and tries it again after a pause. */
-function rememberFailed(write: PendingWrite): void {
+/** Keeps a write whose request failed, and tries it again after a pause; answers its id. */
+function rememberFailed(write: PendingWrite): string {
+  const id = remember(write);
   const at = Date.now() + RETRY_MS;
-  retryAt.set(`pending:${remember(write)}`, at);
+  retryAt.set(`pending:${id}`, at);
   armRetry(at);
+  return id;
 }
 
 /** Drops what is waiting in `write`'s place (a newer write reached the computer). */
 function forget(write: PendingWrite): void {
   const key = slot(write);
-  const left = livePending().filter((entry) => slot(entry) !== key);
-  if (left.length !== pending.length) setPending(left);
+  const entry = pending.get(key);
+  if (entry) removeEntry(key, entry.id);
 }
 
 /** Drops one entry once its computer answered it, unless a newer one replaced it. */
-function acknowledge(id: string): void {
-  const left = livePending().filter((entry) => entry.id !== id);
-  if (left.length !== pending.length) setPending(left);
+function acknowledge(id: string): boolean {
+  for (const [key, entry] of pending) if (entry.id === id) return removeEntry(key, id);
+  return false;
 }
 
 /** The group writes still waiting for a computer; tests read it. */
@@ -546,14 +695,24 @@ export function pendingGroupWrites(): PendingWrite[] {
   return livePending().map(({ id: _id, at: _at, ...write }) => write as PendingWrite);
 }
 
+/** How many retry pauses are held; tests read it. */
+export function pendingRetries(): number {
+  return retryAt.size;
+}
+
+reconcile();
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== null && !event.key.startsWith(PENDING_PREFIX)) return;
+    reconcile();
+    if (syncing) syncThreadGroups();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Catching a computer up
 // ---------------------------------------------------------------------------
 
-const inFlight = new Set<string>();
-/** A request that failed waits this long before the next try, so a refusal never loops. */
-const RETRY_MS = 15_000;
-const retryAt = new Map<string, number>();
 
 /**
  * Whether a computer's current connection has delivered its list (ADR-145):
@@ -580,6 +739,9 @@ function listedNow(key: MachineKey, state: AppState): boolean {
  * lock, so a repeat is harmless.
  */
 export function syncThreadGroups(state: AppState = getState()): void {
+  // A pause that has run out holds nothing back; it goes, so none is kept for good.
+  const now = Date.now();
+  for (const [key, at] of retryAt) if (at <= now) retryAt.delete(key);
   const machines = machinesIn(state).filter(
     (key) => groupsOnMachine(key, state) && listedNow(key, state),
   );

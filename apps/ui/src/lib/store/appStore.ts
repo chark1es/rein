@@ -79,8 +79,10 @@ import {
   showUndoNotices,
   type ThreadUndoPlan,
   type ThreadUndoStep,
+  type UndoClaim,
   UNDO_WINDOW_MS,
   type UndoEntry,
+  type UndoKind,
   type UndoThreadState,
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
@@ -4151,6 +4153,28 @@ export function startIdsSupported(state: AppState = getState()): boolean {
   return state.threadLifecycle >= 5;
 }
 
+/**
+ * The one identity an Undo claim has for a thread: its computer and that
+ * computer's own id. A merged-list id is plain for the computer in front and
+ * scoped for another, so the same thread can arrive either way (a row's own
+ * menu, or Unpin group, which scopes every member); claiming and dropping by
+ * this identity makes both name one claim.
+ */
+function undoIdentity(id: string, state: AppState = getState()): string {
+  const { key, threadId } = threadTarget(id, state);
+  return idOn(key, threadId);
+}
+
+/** Starts an Undo claim for a thread (any merged-list id), by its computer-scoped identity. */
+export function claimThreadUndo(kind: UndoKind, id: string): UndoClaim {
+  return beginUndoClaim(kind, undoIdentity(id));
+}
+
+/** Drops an Undo claim for a thread (any merged-list id) a later action replaced. */
+function dropThreadUndo(kind: UndoKind, id: string): void {
+  invalidateUndo(kind, undoIdentity(id));
+}
+
 /** The thread as an Undo plan reads it, from its summary before the action. */
 function undoState(summary: ThreadSummary | undefined): UndoThreadState | null {
   if (!summary) return null;
@@ -4174,9 +4198,9 @@ async function sendPin(
   sectionKeys?: ThreadOrderKey[],
 ): Promise<boolean> {
   // Pinning clears the snooze, so an older settle or snooze Undo would fight it.
-  invalidateUndo("pin", threadId);
-  invalidateUndo("settle", threadId);
-  invalidateUndo("snooze", threadId);
+  dropThreadUndo("pin", threadId);
+  dropThreadUndo("settle", threadId);
+  dropThreadUndo("snooze", threadId);
   if (!threadLifecycleSupported()) {
     return runThreadAction(threadId, "pin", {
       type: "set_thread_tab",
@@ -4208,7 +4232,7 @@ async function sendUnsettle(
   restoreUnsettledAt?: string | null,
   placement?: ActivePlacement,
 ): Promise<boolean> {
-  invalidateUndo("settle", threadId);
+  dropThreadUndo("settle", threadId);
   if (!threadLifecycleSupported()) {
     return runThreadAction(threadId, "unsettle", {
       type: "set_thread_tab",
@@ -4245,7 +4269,7 @@ function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean>
     case "unsettle":
       return sendUnsettle(threadId, step.restoreUnsettledAt);
     case "unsnooze":
-      invalidateUndo("snooze", threadId);
+      dropThreadUndo("snooze", threadId);
       return sendSnooze(threadId, null);
     case "pin":
       return sendPin(threadId, step.orderKey);
@@ -4261,7 +4285,7 @@ function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean>
       return sendSnooze(threadId, step.snoozedUntil);
     case "legacyMove":
       if (step.pinned) return sendPin(threadId);
-      invalidateUndo("settle", threadId);
+      dropThreadUndo("settle", threadId);
       return runThreadAction(threadId, "unsettle", {
         type: "set_thread_tab",
         thread_id: threadId,
@@ -4299,6 +4323,19 @@ export async function unpinThread(
  * threads the daemon unpinned.
  */
 export async function unpinThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
+  const { unpinned, undos } = await unpinThreadsQuietly(threadIds);
+  showUndoNotices(undos);
+  return unpinned;
+}
+
+/**
+ * `unpinThreads` without the notice: the threads unpinned and the Undo for
+ * each, for a caller that offers one Undo for more than these (Unpin group
+ * also undoes the unpins still waiting for an offline computer).
+ */
+export async function unpinThreadsQuietly(
+  threadIds: readonly ThreadId[],
+): Promise<{ unpinned: Set<ThreadId>; undos: UndoEntry[] }> {
   const undos: UndoEntry[] = [];
   const unpinned = new Set<ThreadId>();
   for (const threadId of threadIds) {
@@ -4306,8 +4343,7 @@ export async function unpinThreads(threadIds: readonly ThreadId[]): Promise<Set<
     if (ok) unpinned.add(threadId);
     if (undo) undos.push(undo);
   }
-  showUndoNotices(undos);
-  return unpinned;
+  return { unpinned, undos };
 }
 
 /** Unpins one thread; on success, the Undo entry that pins it back. */
@@ -4316,7 +4352,7 @@ async function sendUnpin(
   placement?: ActivePlacement,
 ): Promise<{ ok: boolean; undo: UndoEntry | null }> {
   const plan = planThreadUndo("unpin", undoState(summaryOf(threadId)));
-  const claim = beginUndoClaim("pin", threadId);
+  const claim = claimThreadUndo("pin", threadId);
   const ok = threadLifecycleSupported()
     ? await runThreadAction(threadId, "unpin", {
         type: "unpin_thread",
@@ -4383,9 +4419,9 @@ export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set
 async function sendSettle(threadId: ThreadId): Promise<{ ok: boolean; undo: UndoEntry | null }> {
   const plan = planThreadUndo("settle", undoState(summaryOf(threadId)));
   // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
-  invalidateUndo("pin", threadId);
-  invalidateUndo("snooze", threadId);
-  const claim = beginUndoClaim("settle", threadId);
+  dropThreadUndo("pin", threadId);
+  dropThreadUndo("snooze", threadId);
+  const claim = claimThreadUndo("settle", threadId);
   const ok = threadLifecycleSupported()
     ? await runThreadAction(threadId, "settle", { type: "settle_thread", thread_id: threadId })
     : await runThreadAction(threadId, "settle", {
@@ -4416,7 +4452,7 @@ export function toggleSettle(threadId: ThreadId): void {
 
 /** Snoozes a thread until `until` and offers Undo. */
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
-  const claim = beginUndoClaim("snooze", threadId);
+  const claim = claimThreadUndo("snooze", threadId);
   const ok = await sendSnooze(threadId, until);
   if (ok) {
     showUndoNotice({
@@ -4435,7 +4471,7 @@ export async function wakeThread(
   threadId: ThreadId,
   placement?: ActivePlacement,
 ): Promise<boolean> {
-  invalidateUndo("snooze", threadId);
+  dropThreadUndo("snooze", threadId);
   return sendSnooze(threadId, null, placement);
 }
 

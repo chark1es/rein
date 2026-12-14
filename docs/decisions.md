@@ -10460,12 +10460,14 @@ its own computer, and every client merges members by id.
   - *Retries.* An entry is dropped only when its computer answers. A failed request waits 15 s
     on a real timer, which checks again whether the computer is still reachable when it fires;
     stopping the sync cancels it, and a reconnect or list change tries again sooner.
-  - *Storage.* The queue lives in memory and is saved to this device's storage
-    (`rein.threadGroups.pending`) as a best effort, so it survives a restart. If saving fails (a
-    full or locked-down store), the writes stay in memory and still reach their computers in
-    this session, and one notice says that closing rein loses them. Each window keeps its own
-    copy; a write two windows both replay is harmless, because every replay's check is on the
-    daemon.
+  - *Storage.* The queue lives in memory and is saved to this device's storage as a best
+    effort, so it survives a restart: each entry under a key of its own,
+    `rein.threadGroups.pending:<slot>` (its computer and what it replaces), so windows and tabs
+    that share the storage never overwrite one another's entries. A window removes only an entry
+    it holds, by its id, and takes in the others' saves and removals from the `storage` event.
+    If saving fails (a full or locked-down store), the writes stay in memory and still reach
+    their computers in this session, and one notice says that closing rein loses them. A write
+    two windows both replay is harmless, because every replay's check is on the daemon.
 
   Until an entry is answered, or if that device never sees the computer again (an entry lapses
   after 30 days), the group shows again with that computer's threads, and Ungroup works on it as
@@ -10484,13 +10486,18 @@ its own computer, and every client merges members by id.
   its name creates a separate group. A heading folds the group away on this device; closed, it
   says its most urgent status (needs you, then unread, then working) where the count was, and the
   thread on screen stays visible. The heading's ⋯ and its right-click (a long press on the phone)
-  offer New thread in group, Rename group…, Pin group or Unpin group (each thread under the
-  heading; unpinning a group offers one Undo for all of it) and Ungroup. A row's menu and the palette offer Add to group… (Move to group… for a
+  offer New thread in group, Rename group…, Pin group or Unpin group, and Ungroup. Pin group pins
+  the threads under the heading; Unpin group unpins every pinned member, snoozed ones too (T3),
+  whether or not it asks first. Its one Undo covers the whole operation: it pins back the threads
+  already unpinned and cancels each unpin still waiting for an offline computer (one sent
+  meanwhile is followed by a pin). Undo claims name a thread by its computer and that computer's
+  own id, so pinning a member again from its row takes it out of the Undo. A row's menu and the palette offer Add to group… (Move to group… for a
   grouped thread), Remove from group, and for the open thread's group the group actions.
 - **Dragging.** Dropping a row on a group's block joins that group; dropping a grouped row outside
   its group's block takes it out, except into Settled, which settles it and keeps its group (T3).
-  Whether a drop joins or leaves is read from the section under the pointer; where the row lands
-  when reordering is still read from the row's centre, as T3 sorts.
+  One reading decides everything a release does, the section move, its cue and the group, so the
+  cue never disagrees with the outcome: the row's centre where the list reorders (as T3 sorts),
+  the pointer where it does not (rows of several computers, where no row moves).
   Joining and leaving work while rows of several computers are listed, when reordering is off,
   because each thread changes on its own computer.
 

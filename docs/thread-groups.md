@@ -22,8 +22,8 @@ use groups there.
   name of a group that is listed joins it. A grouped thread shows **Move to group…** and **Remove
   from group**.
 - **By dragging** (desktop): drop a thread on a group's heading or its rows to add it; drag a
-  thread out of its group, into Pinned or Active, to take it out. Where the pointer is when you let
-  go decides this, not where the dragged row is. Dragging a grouped thread into
+  thread out of its group, into Pinned or Active, to take it out. What the dragged row says
+  (**Settle**, **Remove from group**, …) is what happens when you let go. Dragging a grouped thread into
   **Settled** settles it and keeps it in its group, and so does letting go anywhere else. A thread
   on a computer with Thread groups off (or an older rein) cannot be dragged into a group.
 - **From the command palette**: **Add to group…**, **Move to group…** and **Remove from group** act
@@ -48,8 +48,10 @@ thread you have open stays visible.
 
 The heading's ⋯ (or a right-click, or a long press on the phone) has **New thread in group**,
 **Rename group…**, **Pin group** (or **Unpin group** in Pinned) and **Ungroup**. Pin acts on every
-thread under the heading, and one **Undo** after Unpin group pins all of them back. With **Confirm before unpinning** on (Settings → Threads), **Unpin group**
-asks once for the whole group.
+thread under the heading. **Unpin group** unpins every pinned thread in the group, snoozed ones
+too, and one **Undo** puts them all back, including those on a computer that is offline: their
+unpin is cancelled before it is sent. With **Confirm before unpinning** on (Settings → Threads),
+**Unpin group** asks once for the whole group.
 
 Snoozed and Settled threads list as ordinary rows in their sections. A group whose threads are all
 settled has no heading and is not offered by **Add to group**; reopen one of its threads to list it
@@ -69,7 +71,8 @@ not take the change:
   threads that were in the group when you ungrouped; one added since stays. A pin or unpin skips
   a thread that has left the group since. Until then its threads still show the group.
 
-The device remembers these changes across restarts. If it cannot save them (its storage is full
+The device remembers these changes across restarts, and every rein window or tab on it keeps the
+others' changes. If it cannot save them (its storage is full
 or blocked), it says so once: the changes still reach each computer while rein stays open, and
 closing rein loses them.
 
