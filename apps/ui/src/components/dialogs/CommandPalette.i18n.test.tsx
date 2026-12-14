@@ -3,13 +3,15 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
+import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { commandName } from "@/lib/keybindingLabels";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog } from "@/lib/store/projection";
 import { CommandPalette } from "./CommandPalette";
 
-await ensureNamespaces(["commands", "dialogs", "settings"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(DIALOG_NAMESPACES.commandPalette);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

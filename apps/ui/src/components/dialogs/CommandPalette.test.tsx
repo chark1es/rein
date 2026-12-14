@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
+import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
@@ -100,7 +101,8 @@ vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
 import { openNewThread, snoozeThread } from "@/lib/store/appStore";
 import { CommandPalette, rankGroups } from "./CommandPalette";
 
-await ensureNamespaces(["commands", "settings"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(DIALOG_NAMESPACES.commandPalette);
 
 beforeEach(() => {
   cleanup();

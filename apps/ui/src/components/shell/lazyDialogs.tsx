@@ -6,6 +6,7 @@ import {
   type LazyPane,
   lazyPane,
   PaneLoadBoundary,
+  returnFocusIfLost,
   useModalOpener,
 } from "@/components/shell/lazyPanes";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
@@ -265,6 +266,8 @@ export function LazyTransientOverlay<P extends object>({
         ? document.activeElement
         : null,
   }));
+  // Unmounting is its close: the timer outlives it on purpose.
+  useEffect(() => () => void returnFocusIfLost(opener.current), [opener]);
   const dismissError = () => {
     pane.reset();
     onClose();

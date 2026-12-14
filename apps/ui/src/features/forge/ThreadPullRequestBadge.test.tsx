@@ -11,10 +11,12 @@ import type {
   ThreadPullRequest,
 } from "@/gen";
 
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { LinkedPullRequestsMenu } from "./ThreadPullRequestBadge";
 
-await ensureNamespaces(["issues", "pullRequests"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const repo: ForgeRepoRef = {
   forge: "github",

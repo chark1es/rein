@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { createThreadLog } from "@/lib/store/projection";
@@ -20,7 +21,8 @@ import { setTitlebarTint } from "@/lib/theme/appearance";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader, ViewCluster } from "./ThreadHeader";
 
-await ensureNamespaces(["composer", "dialogs", "issues", "memory", "pullRequests"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

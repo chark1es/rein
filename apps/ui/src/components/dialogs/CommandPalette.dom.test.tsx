@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
+import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { createThreadLog } from "@/lib/store/projection";
@@ -23,7 +24,8 @@ import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { forkThread, getState, store } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
 
-await ensureNamespaces(["commands", "settings"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(DIALOG_NAMESPACES.commandPalette);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

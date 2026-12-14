@@ -267,17 +267,27 @@ export function useModalOpener(open: boolean): RefObject<HTMLElement | null> {
   wasOpen.current = open;
   useEffect(() => {
     if (open) return;
-    const target = opener.current;
-    if (!target) return;
-    const timer = window.setTimeout(() => {
-      const active = document.activeElement;
-      if (target.isConnected && (!active || active === document.body)) {
-        target.focus({ preventScroll: true });
-      }
-    });
+    const timer = returnFocusIfLost(opener.current);
     return () => window.clearTimeout(timer);
   }, [open]);
   return opener;
+}
+
+/**
+ * After a modal closes, puts focus back on `opener` if it was lost: the
+ * surface that held it went away and left it on the body. A real dialog that
+ * opened behind a pending frame recorded the frame, not the opener, as where
+ * focus returns, so this finishes its job. Focus the person moved on purpose
+ * is left alone.
+ */
+export function returnFocusIfLost(opener: HTMLElement | null): number | undefined {
+  if (!opener) return undefined;
+  return window.setTimeout(() => {
+    const active = document.activeElement;
+    if (opener.isConnected && (!active || active === document.body)) {
+      opener.focus({ preventScroll: true });
+    }
+  });
 }
 
 /** Reloads the page; replaced in tests. */

@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
@@ -182,16 +183,8 @@ vi.mock("@/features/usage/UsageFooter", () => ({ UsageFooter: () => null }));
 
 import { ThreadPane } from "./ThreadPane";
 
-await ensureNamespaces([
-  "composer",
-  "dialogs",
-  "ide",
-  "issues",
-  "memory",
-  "pullRequests",
-  "settings",
-  "usage",
-]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 function composer(): HTMLTextAreaElement {
   return screen.getByRole("textbox") as HTMLTextAreaElement;

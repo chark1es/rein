@@ -18,6 +18,7 @@ import type {
   TurnId,
 } from "@/gen";
 import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
@@ -183,7 +184,8 @@ import { IdePane } from "./IdePane";
 import { listReviewComments, resetReviewComments } from "./reviewComments";
 import { sourceDescription } from "./sources";
 
-await ensureNamespaces(["composer", "dialogs", "ide", "issues", "memory", "pullRequests"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.ide);
 
 const thread = "th_1" as ThreadId;
 const turn = "turn_1" as TurnId;

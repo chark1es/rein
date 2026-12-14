@@ -6,7 +6,6 @@ import {
   useContext,
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -45,8 +44,8 @@ const FrameDismiss = FrameDismissContext.Provider;
  * `opener` is the element that opened the modal, kept by the lazy wrapper for
  * the modal's whole life. Every dismissal (Escape, the backdrop, the header's
  * Close, the error footer's Close) returns focus to it. When the frame gives
- * way to the real dialog or to the error frame, it hands focus back to the
- * opener first, so the next surface records the opener as where focus returns.
+ * way to the real dialog, the wrapper (`useModalOpener`) returns focus to the
+ * opener once the dialog closes.
  */
 export function PendingModalFrame({
   title,
@@ -77,20 +76,6 @@ export function PendingModalFrame({
   };
   const dismissRef = useRef(dismiss);
   dismissRef.current = dismiss;
-
-  // Runs while the frame's nodes are still in the document, before the next
-  // surface mounts and records where focus should return.
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    return () => {
-      const previous = previousRef.current;
-      if (!previous?.isConnected) return;
-      const active = document.activeElement;
-      if (!active || active === document.body || dialog?.contains(active)) {
-        previous.focus({ preventScroll: true });
-      }
-    };
-  }, []);
 
   useEffect(() => {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;

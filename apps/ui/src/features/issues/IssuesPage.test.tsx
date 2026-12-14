@@ -14,6 +14,7 @@ import type {
   ForgeRepoRef,
   ResponseBody,
 } from "@/gen";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 const repo: ForgeRepoRef = {
@@ -458,7 +459,8 @@ vi.mock("@/features/projects/store", () => ({
 import { IssuesPage } from "./IssuesPage";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
-await ensureNamespaces(["ide", "issues", "pullRequests"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.issues);
 
 function resetTracker(
   options: {

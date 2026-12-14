@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary, ToolCall } from "@/gen";
 import { glyphForThread } from "@/lib/agent";
 import { formatCost, formatTokens, toolStatsLabel } from "@/lib/format";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 import { getState, rewindRefusal, store } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn } from "@/lib/store/projection";
@@ -15,7 +16,8 @@ import { ThreadReceipt } from "./ThreadStream";
 import { ToolCard } from "./ToolCard";
 import { TurnBlock } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "dialogs", "ide", "issues", "memory", "pullRequests"]);
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",
