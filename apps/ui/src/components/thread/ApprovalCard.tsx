@@ -15,7 +15,8 @@ import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
-import { PlanBody, PlanFeedback, QuestionFields, useQuestionDraft } from "./ApprovalAnswer";
+import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
+import { useQuestionDraft } from "./questionDraft";
 
 /**
  * The pending approval or question of `threadId`. `shortcuts` shows the

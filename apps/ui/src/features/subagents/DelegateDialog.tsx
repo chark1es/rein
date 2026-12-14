@@ -34,7 +34,8 @@ import {
   folderOptions,
   NEW_FOLDER_WORKSPACE,
 } from "./remoteSubagents";
-import { closeDelegate, spawnSubagent, useSubagentStore } from "./subagentStore";
+import { spawnSubagent } from "./subagentActions";
+import { closeDelegate, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 

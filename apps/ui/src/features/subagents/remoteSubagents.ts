@@ -51,19 +51,7 @@ export function subagentComputer(
   return { name: hosts[view.host]?.name ?? view.host, seed: machineSeed(view.host) };
 }
 
-/** "Can't reach <computer>" while an unfinished child's computer is out of reach. */
-export function unreachableLabel(view: Pick<SubagentView, "remote" | "state">): string | null {
-  if (!view.remote || view.remote.reachable) return null;
-  if (
-    view.state === "completed" ||
-    view.state === "failed" ||
-    view.state === "cancelled" ||
-    view.state === "budget_exceeded"
-  ) {
-    return null;
-  }
-  return i18n.t("thread:subagents.remote.unreachable", { name: view.remote.machine_name });
-}
+export { unreachableLabel } from "./subagentRows";
 
 /** The connected computer whose daemon is rein-connect machine `machineId`. */
 export function machineKeyOf(machineId: string, state: AppState = getState()): MachineKey | null {

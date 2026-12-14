@@ -6,9 +6,9 @@ import { ToolCard } from "@/components/thread/ToolCard";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, NativeTranscriptEntry, ThreadSummary } from "@/gen";
-
+import { useNativeTranscript } from "./subagentActions";
 import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
-import { useNativeTranscript, useNow } from "./subagentStore";
+import { useNow } from "./subagentStore";
 
 function Entry({ entry, scope }: { entry: NativeTranscriptEntry; scope: string }) {
   const item = entry.item;

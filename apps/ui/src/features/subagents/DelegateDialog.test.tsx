@@ -32,6 +32,9 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("./subagentStore", () => ({
   useSubagentStore: (selector: (state: unknown) => unknown) => selector(mock.subagents),
   closeDelegate: mock.closeDelegate,
+}));
+
+vi.mock("./subagentActions", () => ({
   spawnSubagent: mock.spawnSubagent,
 }));
 

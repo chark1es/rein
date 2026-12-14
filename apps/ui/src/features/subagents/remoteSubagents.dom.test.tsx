@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { SubagentView, ThreadSummary } from "@/gen";
@@ -11,6 +11,12 @@ import { installPopupStubs } from "@/test/popups";
 
 import { SubagentsPanel } from "./SubagentsPanel";
 import { subagentStore } from "./subagentStore";
+
+// The answer fields load lazily in the app; here they are there at once.
+vi.mock(
+  "@/components/thread/lazyAnswers",
+  async () => await import("@/components/thread/ApprovalAnswer"),
+);
 
 const initial = getState();
 const initialSubagents = subagentStore.getState();

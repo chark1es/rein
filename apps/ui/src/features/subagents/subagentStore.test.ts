@@ -17,13 +17,11 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: harness.toast,
 }));
 
+import { cancelSubagent, mergeTranscript, spawnSubagent } from "./subagentActions";
 import {
-  cancelSubagent,
   getSubagentEntry,
   initializeSubagents,
   loadSubagents,
-  mergeTranscript,
-  spawnSubagent,
   subagentStore,
 } from "./subagentStore";
 

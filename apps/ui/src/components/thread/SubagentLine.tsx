@@ -1,8 +1,8 @@
 import { CheckIcon, CircleSlashIcon, CircleXIcon } from "lucide-react";
+import { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
-import { SubagentHoverCard } from "@/features/subagents/SubagentHoverCard";
 import {
   elapsedLabel,
   rowFromNative,
@@ -16,6 +16,13 @@ import { harnessLabel } from "@/lib/entities";
 import { useApp } from "@/lib/store/appStore";
 import type { DelegatedItem, NativeSubagentItem } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
+
+/** The hover card's code loads with the first line that shows one. */
+const SubagentHoverCard = lazy(() =>
+  import("@/features/subagents/SubagentHoverCard").then((module) => ({
+    default: module.SubagentHoverCard,
+  })),
+);
 
 function lineGlyph(status: SubagentRow["status"], agentState: AgentState) {
   switch (status) {
@@ -77,9 +84,11 @@ function Line({
     >
       {lineGlyph(status, agentState)}
       {hover ? (
-        <SubagentHoverCard row={hover.row} harness={hover.harness}>
-          {label}
-        </SubagentHoverCard>
+        <Suspense fallback={label}>
+          <SubagentHoverCard row={hover.row} harness={hover.harness}>
+            {label}
+          </SubagentHoverCard>
+        </Suspense>
       ) : (
         label
       )}

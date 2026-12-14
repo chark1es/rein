@@ -342,3 +342,17 @@ export function placeSubagentLines(items: readonly TurnItem[]): TurnItem[] {
   }
   return placed;
 }
+
+/** "Can't reach <computer>" while an unfinished child's computer is out of reach. */
+export function unreachableLabel(view: Pick<SubagentView, "remote" | "state">): string | null {
+  if (!view.remote || view.remote.reachable) return null;
+  if (
+    view.state === "completed" ||
+    view.state === "failed" ||
+    view.state === "cancelled" ||
+    view.state === "budget_exceeded"
+  ) {
+    return null;
+  }
+  return i18n.t("thread:subagents.remote.unreachable", { name: view.remote.machine_name });
+}

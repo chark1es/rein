@@ -33,18 +33,20 @@ import {
 } from "@/features/subagents/remoteSubagents";
 import { FollowUp } from "@/features/subagents/SubagentsPanel";
 import {
+  cancelSubagent,
+  stopNativeSubagent,
+  stopNestedSubagent,
+} from "@/features/subagents/subagentActions";
+import {
   elapsedLabel,
   type SubagentRow as Row,
   rowFromView,
   rowStatusLabel,
 } from "@/features/subagents/subagentRows";
 import {
-  cancelSubagent,
   clearSubagentFocus,
   loadSubagents,
   openDelegate,
-  stopNativeSubagent,
-  stopNestedSubagent,
   useNow,
   useSubagentCount,
   useSubagentRows,

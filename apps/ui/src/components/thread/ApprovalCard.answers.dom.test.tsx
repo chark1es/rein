@@ -16,6 +16,9 @@ vi.mock("@/lib/store/appStore", async (original) => ({
   respondApproval,
 }));
 
+// The answer fields load lazily in the app; here they are there at once.
+vi.mock("./lazyAnswers", async () => await import("./ApprovalAnswer"));
+
 const initial = getState();
 
 beforeAll(installPopupStubs);

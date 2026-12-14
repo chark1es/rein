@@ -27,7 +27,8 @@ import { harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
-import { PlanBody, PlanFeedback, QuestionFields, useQuestionDraft } from "./ApprovalAnswer";
+import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
+import { useQuestionDraft } from "./questionDraft";
 
 function shortPath(path: string): string {
   return path.replace(/^\/(?:home|Users)\/[^/]+/, "~");

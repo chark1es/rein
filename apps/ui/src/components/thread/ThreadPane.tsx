@@ -6,10 +6,9 @@ import {
   RefreshCwIcon,
   ServerIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
-import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -48,6 +47,13 @@ import { RewindDialog } from "./RewindDialog";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";
+
+/** The phone's panel sheet loads when it first opens, not at startup. */
+const PhonePanelSheet = lazy(() =>
+  import("@/components/panel/PhonePanelSheet").then((module) => ({
+    default: module.PhonePanelSheet,
+  })),
+);
 
 /**
  * The header while the thread is first read: bars for the title, the meta
@@ -207,12 +213,14 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // header stays where it is while the stream fills in.
   const sheet =
     isPhone && phonePanel && summary ? (
-      <PhonePanelSheet
-        thread={summary}
-        initialTab={phonePanel}
-        onClose={() => setPhonePanel(null)}
-        onReview={() => setApprovalSheetOpen(true)}
-      />
+      <Suspense fallback={null}>
+        <PhonePanelSheet
+          thread={summary}
+          initialTab={phonePanel}
+          onClose={() => setPhonePanel(null)}
+          onReview={() => setApprovalSheetOpen(true)}
+        />
+      </Suspense>
     ) : null;
 
   if (!summary && !log && !threadError) {

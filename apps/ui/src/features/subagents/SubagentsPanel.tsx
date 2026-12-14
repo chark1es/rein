@@ -33,15 +33,17 @@ import {
   unreachableLabel,
 } from "./remoteSubagents";
 import { SubagentHoverCard } from "./SubagentHoverCard";
-import { elapsedLabel, rowFromView, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import {
   cancelSubagent,
-  clearSubagentFocus,
   followUpSubagent,
-  loadSubagents,
-  openDelegate,
   stopNativeSubagent,
   stopNestedSubagent,
+} from "./subagentActions";
+import { elapsedLabel, rowFromView, rowStatusLabel, type SubagentRow } from "./subagentRows";
+import {
+  clearSubagentFocus,
+  loadSubagents,
+  openDelegate,
   subagentStore,
   useNow,
   useSubagentError,

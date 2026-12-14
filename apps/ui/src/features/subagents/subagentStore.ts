@@ -9,32 +9,20 @@
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
-import type {
-  Event,
-  HarnessKind,
-  HostId,
-  NativeSubagent,
-  NativeSubagentTranscript,
-  SpawnSubagentRequest,
-  SubagentId,
-  SubagentIsolation,
-  SubagentView,
-  ThreadId,
-} from "@/gen";
+import type { Event, HarnessKind, HostId, SubagentId, SubagentView, ThreadId } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, onAppEvent, pushToast, threadTarget, useApp } from "@/lib/store/appStore";
+import { getClient, onAppEvent, useApp } from "@/lib/store/appStore";
 
-import { unreachableLabel } from "./remoteSubagents";
 import {
   groupSubagents,
   nativeSubagentsOf,
-  nestedId,
   nestedRows,
   rowFromNative,
   rowFromView,
   type SubagentGroups,
   type SubagentRow,
+  unreachableLabel,
 } from "./subagentRows";
 
 export type SubagentEntry = {
@@ -102,15 +90,18 @@ export function useSubagentStore<T>(selector: (state: SubagentStoreState) => T):
   );
 }
 
-function patch(next: Partial<SubagentStoreState>): void {
+/** @internal Shared with the actions module. */
+export function patch(next: Partial<SubagentStoreState>): void {
   subagentStore.setState({ ...subagentStore.getState(), ...next });
 }
 
-function entryFor(state: SubagentStoreState, threadId: ThreadId): SubagentEntry {
+/** @internal */
+export function entryFor(state: SubagentStoreState, threadId: ThreadId): SubagentEntry {
   return state.byThread[threadId] ?? emptyEntry();
 }
 
-function upsert(
+/** @internal */
+export function upsert(
   threadId: ThreadId,
   view: SubagentView,
   options: { selected?: boolean } = {},
@@ -132,7 +123,8 @@ function upsert(
   });
 }
 
-function remove(threadId: ThreadId, id: SubagentId): void {
+/** @internal */
+export function remove(threadId: ThreadId, id: SubagentId): void {
   const state = subagentStore.getState();
   const entry = entryFor(state, threadId);
   const views = { ...entry.views };
@@ -251,103 +243,6 @@ export function clearSubagentFocus(): void {
   patch({ focus: null, focusTranscript: false });
 }
 
-/** How often an open transcript is read again while its subagent works. */
-const TRANSCRIPT_POLL_MS = 1_500;
-
-export type TranscriptState = {
-  transcript: NativeSubagentTranscript | null;
-  loading: boolean;
-  error: string | null;
-};
-
-/**
- * Folds a partial answer (only the entries changed after the cursor) into
- * what was read before, by item id; a full answer replaces it.
- */
-export function mergeTranscript(
-  previous: NativeSubagentTranscript | null,
-  next: NativeSubagentTranscript,
-): NativeSubagentTranscript {
-  if (!next.partial || !previous) return next;
-  if (next.entries.length === 0) return { ...previous, cursor: next.cursor };
-  const entries = [...previous.entries];
-  const index = new Map(entries.map((entry, position) => [entry.item.item_id, position]));
-  for (const entry of next.entries) {
-    const at = index.get(entry.item.item_id);
-    if (at === undefined) {
-      index.set(entry.item.item_id, entries.length);
-      entries.push(entry);
-    } else {
-      entries[at] = entry;
-    }
-  }
-  return { ...next, entries, partial: false, truncated: previous.truncated || next.truncated };
-}
-
-/**
- * Reads what one of the harness's own subagents did, from the harness's own
- * record of it on the thread's computer (ADR-156). Read again every
- * {@link TRANSCRIPT_POLL_MS} while the subagent is live, and once more when
- * it finishes, so the view follows it as T3 Code's child thread does. Each
- * read after the first asks only for what changed since the last one.
- */
-export function useNativeTranscript(
-  threadId: ThreadId,
-  subagent: NativeSubagent,
-  live: boolean,
-): TranscriptState & { reload: () => void } {
-  const [state, setState] = useState<TranscriptState>({
-    transcript: null,
-    loading: true,
-    error: null,
-  });
-  const [round, setRound] = useState(0);
-  const { task_id: taskId } = subagent;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `round` is the reload trigger, and a live change reads once more as it finishes.
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    let current: NativeSubagentTranscript | null = null;
-    const read = async () => {
-      const { threadId: own, client } = threadTarget(threadId);
-      if (!client) {
-        setState((previous) => ({ ...previous, loading: false, error: null }));
-        return;
-      }
-      try {
-        const response = await client.request({
-          type: "subagent",
-          request: {
-            type: "get_native_subagent_transcript",
-            thread_id: own,
-            task_id: taskId,
-            ...(current?.found ? { after: current.cursor } : {}),
-          },
-        });
-        if (cancelled) return;
-        if (response.type === "native_subagent_transcript") {
-          current = mergeTranscript(current, response.transcript);
-          setState({ transcript: current, loading: false, error: null });
-        }
-      } catch (error) {
-        if (cancelled) return;
-        setState((previous) => ({
-          ...previous,
-          loading: false,
-          error: error instanceof Error ? error.message : String(error),
-        }));
-      }
-      if (live && !cancelled) timer = window.setTimeout(read, TRANSCRIPT_POLL_MS);
-    };
-    void read();
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [threadId, taskId, live, round]);
-  return { ...state, reload: () => setRound((value) => value + 1) };
-}
-
 export function openDelegate(): void {
   patch({ delegateOpen: true });
 }
@@ -408,193 +303,6 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
       },
     });
   }
-}
-
-export type SpawnInput = {
-  parentThread: ThreadId;
-  task: string;
-  harness: HarnessKind | null;
-  host: HostId | null;
-  /** On another computer, the project there to run in (ADR-157). */
-  workspace?: string | null;
-  model: string | null;
-  isolation: SubagentIsolation;
-  maxTurns: number | null;
-  maxWallTimeSecs: number | null;
-  maxTokens: number | null;
-  contextSummary: string | null;
-};
-
-/** Spawns a child and folds the returned view into the panel. */
-export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
-  const task = input.task.trim();
-  if (!task) return false;
-  patch({ spawning: true, error: null });
-  const request: SpawnSubagentRequest = {
-    parent_thread: input.parentThread,
-    task,
-    harness: input.harness,
-    host: input.host,
-    ...(input.workspace?.trim() ? { workspace: input.workspace.trim() } : {}),
-    model: input.model?.trim() ? input.model.trim() : null,
-    isolation: input.isolation,
-    context: input.contextSummary?.trim()
-      ? { kind: "summary", summary: input.contextSummary.trim() }
-      : { kind: "none" },
-    budget: {
-      max_turns: input.maxTurns,
-      max_wall_time_secs: input.maxWallTimeSecs,
-      max_tokens: input.maxTokens,
-    },
-  };
-  try {
-    const response = await getClient().request({
-      type: "subagent",
-      request: { type: "spawn_subagent", request },
-    });
-    if (response.type !== "subagent") return false;
-    upsert(input.parentThread, response.subagent, { selected: true });
-    pushToast({
-      variant: "success",
-      title: i18n.t("thread:subagents.toasts.delegated", {
-        harness: harnessLabel(response.subagent.harness),
-      }),
-    });
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.delegateFailed"),
-      description: message,
-    });
-    return false;
-  } finally {
-    patch({ spawning: false });
-  }
-}
-
-/** Cancels a child and updates its row from the daemon's answer. */
-export async function cancelSubagent(view: SubagentView): Promise<void> {
-  patch({ cancelling: view.subagent_id, error: null });
-  try {
-    const response = await getClient().request({
-      type: "subagent",
-      request: { type: "cancel_subagent", subagent_id: view.subagent_id },
-    });
-    if (response.type === "subagent") {
-      upsert(response.subagent.parent_thread_id, response.subagent);
-    }
-    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.cancelled") });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.cancelFailed"),
-      description: message,
-    });
-  } finally {
-    patch({ cancelling: null });
-  }
-}
-
-/**
- * Stops a subagent nested in a child on another computer (ADR-157): the
- * child's own harness subagent or a rein subagent it started. The request
- * goes through the parent's daemon to that computer, which decides; the
- * row updates from the child's next report.
- */
-export async function stopNestedSubagent(row: SubagentRow): Promise<boolean> {
-  const via = row.via;
-  if (!via) return false;
-  patch({ cancelling: row.key as SubagentId, error: null });
-  try {
-    await getClient().request({
-      type: "subagent",
-      request: {
-        type: "stop_nested_subagent",
-        subagent_id: via.subagent_id,
-        nested_id: nestedId(row),
-      },
-    });
-    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.stopped") });
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.stopFailed"),
-      description: message,
-    });
-    return false;
-  } finally {
-    patch({ cancelling: null });
-  }
-}
-
-/**
- * Hands a finished rein subagent a follow-up message (T3 Code's follow-up):
- * its thread continues with a new turn, on its own computer, and the record
- * follows it again.
- */
-export async function followUpSubagent(view: SubagentView, message: string): Promise<boolean> {
-  const text = message.trim();
-  if (!text) return false;
-  try {
-    const response = await getClient().request({
-      type: "subagent",
-      request: { type: "follow_up_subagent", subagent_id: view.subagent_id, message: text },
-    });
-    if (response.type === "subagent") {
-      upsert(response.subagent.parent_thread_id, response.subagent);
-    }
-    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.followUpSent") });
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.followUpFailed"),
-      description: message,
-    });
-    return false;
-  }
-}
-
-/**
- * Stops one of the harness's own subagents (ADR-155). The harness reports it
- * stopped through the thread's stream, which updates the row.
- */
-export async function stopNativeSubagent(threadId: ThreadId, taskId: string): Promise<boolean> {
-  patch({ cancelling: `native:${taskId}` as SubagentId, error: null });
-  try {
-    const { threadId: own, client } = threadTarget(threadId);
-    await (client ?? getClient()).request({
-      type: "subagent",
-      request: { type: "stop_native_subagent", thread_id: own, task_id: taskId },
-    });
-    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.stopped") });
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.stopFailed"),
-      description: message,
-    });
-    return false;
-  } finally {
-    patch({ cancelling: null });
-  }
-}
-
-/** Forgets a finished row locally; the daemon keeps its record. */
-export function dismissSubagent(threadId: ThreadId, id: SubagentId): void {
-  remove(threadId, id);
 }
 
 /**
@@ -802,3 +510,6 @@ export function approvalPromptText(approval: {
 }): string {
   return approval.subagentId ? approval.prompt.replace(/^\[Subagent\]\s*/, "") : approval.prompt;
 }
+
+// The actions and the transcript reader load with the screens that use them
+// (the Subagents tab, the phone sheet, the Delegate dialog), not at startup.
