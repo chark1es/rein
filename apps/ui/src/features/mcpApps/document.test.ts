@@ -2,8 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
-  APP_BOOTED,
-  APP_LEAVING,
+  APP_DOCUMENT_MESSAGE,
   APP_SANDBOX,
   appAllowAttribute,
   appContentSecurityPolicy,
@@ -47,6 +46,7 @@ describe("the app document", () => {
       '<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="default-src *"><p>app</p>',
       NONE,
       "dark",
+      "proof-123",
     );
     expect(
       html.startsWith(
@@ -54,19 +54,24 @@ describe("the app document", () => {
       ),
     ).toBe(true);
     const ours = html.indexOf("connect-src 'none'");
-    const bootstrap = html.indexOf(APP_BOOTED);
+    const bootstrap = html.indexOf(APP_DOCUMENT_MESSAGE);
     const app = html.indexOf("<p>app</p>");
     expect(ours).toBeGreaterThan(0);
     expect(bootstrap).toBeGreaterThan(ours);
     expect(app).toBeGreaterThan(bootstrap);
-    expect(html).toContain(APP_LEAVING);
+    // The bootstrap hands the host a private port with this document's proof.
+    expect(html).toContain("new MessageChannel()");
+    expect(html).toContain('proof:"proof-123"');
     // The app's own doctype is dropped; its policy can only narrow ours.
     expect(html.match(/<!doctype/gi)).toHaveLength(1);
   });
 
   it("cannot be broken out of by a hostile prefix", () => {
-    const html = buildAppDocument("<!--><script>evil()</script>", NONE, "light");
+    const html = buildAppDocument("<!--><script>evil()</script>", NONE, "light", "p");
     expect(html.indexOf("<script>evil()")).toBeGreaterThan(html.indexOf("Content-Security-Policy"));
+    // A proof cannot close the bootstrap's script either.
+    const odd = buildAppDocument("<p>x</p>", NONE, "light", "</script><script>evil()");
+    expect(odd).not.toContain("</script><script>evil()");
   });
 });
 

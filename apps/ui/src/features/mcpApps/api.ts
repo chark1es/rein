@@ -5,7 +5,7 @@
  * client only asks, through the same connection as everything else, so an
  * app works the same through the relay.
  */
-import type { McpAppCsp, McpAppPermissions, McpAppRef, McpAppToolInfo, McpRequest } from "@/gen";
+import type { McpAppCsp, McpAppPermissions, McpAppToolInfo, McpRequest } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 import { threadTarget } from "@/lib/store/appStore";
 
@@ -20,14 +20,25 @@ export type AppDocument = {
   csp: McpAppCsp;
   permissions: McpAppPermissions;
   prefersBorder: boolean;
+  /**
+   * The rendering tool's full MCP definition, for the app's `toolInfo`;
+   * `null` when the daemon could not name it (the frame then sends none).
+   */
+  tool: Record<string, unknown> | null;
 };
+
+/** Which app a request is for: the thread and its journaled tool call. */
+export type AppTarget = { threadId: string; toolCallId: string };
 
 /** Why an app request failed, in the words the frame shows. */
 export class AppRequestError extends Error {
   constructor(
     message: string,
-    /** `outdated`: the computer's rein predates MCP Apps. */
-    readonly kind: "outdated" | "offline" | "refused",
+    /**
+     * `outdated`: the computer's rein predates MCP Apps. `off`: the app's
+     * server has its apps turned off on that computer.
+     */
+    readonly kind: "outdated" | "offline" | "refused" | "off",
   ) {
     super(message);
   }
@@ -40,6 +51,16 @@ export function isOutdatedRefusal(error: unknown): boolean {
   return (
     proto.code === "invalid_request" && /unknown variant|unknown field/i.test(proto.message ?? "")
   );
+}
+
+/**
+ * The daemon's refusal for an app whose server has apps turned off: code
+ * `conflict`, message "MCP Apps are off ..." (ADR-149).
+ */
+export function isAppsOffRefusal(error: unknown): boolean {
+  if (!(error instanceof ReinRequestError)) return false;
+  const proto = error.proto as { code?: string; message?: string };
+  return proto.code === "conflict" && /^MCP Apps are off\b/.test(proto.message ?? "");
 }
 
 /** Test seam: replace the request path with a deterministic responder. */
@@ -61,6 +82,8 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
   } catch (error) {
     // i18n-ignore-next-line: the frame shows its own words for an outdated computer
     if (isOutdatedRefusal(error)) throw new AppRequestError("outdated", "outdated");
+    // i18n-ignore-next-line: the frame shows its own words for apps that are off
+    if (isAppsOffRefusal(error)) throw new AppRequestError("off", "off");
     const message =
       error instanceof ReinRequestError
         ? ((error.proto as { message?: string }).message ?? error.message)
@@ -73,18 +96,21 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
 }
 
 /** Reads the whole document, a part at a time. */
-export async function loadAppDocument(threadId: string, app: McpAppRef): Promise<AppDocument> {
+export async function loadAppDocument({ threadId, toolCallId }: AppTarget): Promise<AppDocument> {
   let html = "";
   let offset = 0;
   let digest: string | undefined;
-  let first: { csp: McpAppCsp; permissions: McpAppPermissions; prefers_border?: boolean } | null =
-    null;
+  let first: {
+    csp: McpAppCsp;
+    permissions: McpAppPermissions;
+    prefers_border?: boolean;
+    tool?: unknown;
+  } | null = null;
   for (let part = 0; part < MAX_PARTS; part += 1) {
     const response = await send(threadId, (own) => ({
       type: "read_app_document",
       thread_id: own,
-      server: app.server,
-      resource_uri: app.resource_uri,
+      tool_call_id: toolCallId,
       offset,
       ...(digest ? { digest } : {}),
     }));
@@ -99,6 +125,7 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
       csp: McpAppCsp;
       permissions: McpAppPermissions;
       prefers_border?: boolean;
+      tool?: unknown;
     };
     first ??= document;
     digest = document.digest;
@@ -111,6 +138,7 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
         csp: first.csp,
         permissions: first.permissions,
         prefersBorder: first.prefers_border === true,
+        tool: completeTool(first.tool),
       };
     }
     // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
@@ -121,15 +149,28 @@ export async function loadAppDocument(threadId: string, app: McpAppRef): Promise
   throw new AppRequestError("too many parts", "refused");
 }
 
+/**
+ * A tool definition complete enough for the MCP Apps SDK's `toolInfo.tool`:
+ * a name and an object `inputSchema`. Anything less is left out, because the
+ * SDK rejects `ui/initialize` with a partial one.
+ */
+export function completeTool(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const tool = value as Record<string, unknown>;
+  const schema = tool.inputSchema;
+  if (typeof tool.name !== "string" || tool.name === "") return null;
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return null;
+  return tool;
+}
+
 export async function appToolInfo(
-  threadId: string,
-  server: string,
+  { threadId, toolCallId }: AppTarget,
   tool: string,
 ): Promise<McpAppToolInfo> {
   const response = await send(threadId, (own) => ({
     type: "get_app_tool",
     thread_id: own,
-    server,
+    tool_call_id: toolCallId,
     tool,
   }));
   if (response.type !== "mcp_app_tool" || !("info" in response)) {
@@ -140,15 +181,14 @@ export async function appToolInfo(
 }
 
 export async function callAppTool(
-  threadId: string,
-  server: string,
+  { threadId, toolCallId }: AppTarget,
   tool: string,
   args: Record<string, unknown>,
 ): Promise<AppToolResult> {
   const response = await send(threadId, (own) => ({
     type: "call_app_tool",
     thread_id: own,
-    server,
+    tool_call_id: toolCallId,
     tool,
     arguments: args,
   }));
@@ -161,14 +201,13 @@ export async function callAppTool(
 }
 
 export async function readAppResource(
-  threadId: string,
-  server: string,
+  { threadId, toolCallId }: AppTarget,
   uri: string,
 ): Promise<{ contents: unknown[] }> {
   const response = await send(threadId, (own) => ({
     type: "read_app_resource",
     thread_id: own,
-    server,
+    tool_call_id: toolCallId,
     uri,
   }));
   if (response.type !== "mcp_app_resource" || !("contents" in response)) {

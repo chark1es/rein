@@ -510,6 +510,11 @@
     "askMessage": "将 {{server}} 的这条消息发送到线程？",
     "allow": "允许",
     "open": "打开",
-    "send": "发送"
+    "send": "发送",
+    "off": "此线程所在电脑已关闭 {{server}} 的应用。",
+    "arguments": "参数",
+    "message": "消息",
+    "showAll": "全部显示",
+    "showLess": "收起"
   }
 }

@@ -4,13 +4,23 @@
  * Its own chunk: `McpAppSlot` loads it only for a call that carries an app.
  * The daemon reads the app's document (in parts that fit the transport), the
  * frame runs it sandboxed with the app's declared policy, and the bridge
- * answers its JSON-RPC. A tool call that is not read-only, a link and a
- * message to the thread each wait for the person's yes in a bar above the
+ * answers its JSON-RPC over a private port bound to that one document
+ * (`documentLink.ts`). A tool call that is not read-only, a link and a
+ * message to the thread each wait for the person's yes in a bar under the
  * app: the app controls everything inside its frame, so it never decides
- * those by itself.
+ * those by itself. Every request names the thread and the tool call; the
+ * computer finds the app's server and document in its own journal.
  */
 import "@/styles/mcpApps.css";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -26,12 +36,13 @@ import { isHostedWeb } from "@/lib/platform/hosted";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { isPhoneApp } from "@/lib/platform/phoneStart";
 import { withBase } from "@/lib/router";
-import { resolvedTheme, sendMessage, useApp } from "@/lib/store/appStore";
+import { resolvedTheme, sendMessage, threadTarget, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import {
   type AppDocument,
   AppRequestError,
+  type AppTarget,
   appToolInfo,
   callAppTool,
   loadAppDocument,
@@ -46,27 +57,32 @@ import {
   createAppBridge,
   runAppTool,
 } from "./bridge";
-import {
-  APP_BOOTED,
-  APP_LEAVING,
-  APP_SANDBOX,
-  appAllowAttribute,
-  buildAppDocument,
-} from "./document";
+import { APP_SANDBOX, appAllowAttribute, buildAppDocument, newDocumentProof } from "./document";
+import { attachAppDocumentLink } from "./documentLink";
 
 type AskRequest =
-  | { kind: "tool"; tool: string; args: string }
+  | { kind: "tool"; tool: string; title: string | null; args: string }
   | { kind: "link"; host: string }
   | { kind: "message"; text: string };
 type Ask = AskRequest & { resolve: (yes: boolean) => void };
 
-type Ready = { kind: "ready"; doc: AppDocument; srcdoc: string; url: string | null };
+type Ready = {
+  kind: "ready";
+  doc: AppDocument;
+  srcdoc: string;
+  url: string | null;
+  proof: string;
+};
 type FrameState =
   | { kind: "loading" }
   | Ready
   | { kind: "failed"; error: AppRequestError | Error }
   | { kind: "stopped" }
+  | { kind: "off" }
   | { kind: "blocked"; device: boolean };
+
+/** How long the approval bar's buttons ignore clicks after it appears. */
+export const ASK_ARM_MS = 500;
 
 /** How long the app's scripts may take to start before the frame says so. */
 function bootTimeoutMs(bytes: number): number {
@@ -89,9 +105,9 @@ function styleVariables(): Record<string, string> {
   return Object.fromEntries(pairs.filter(([, value]) => value !== ""));
 }
 
-function argumentsPreview(args: Record<string, unknown>): string {
-  const text = JSON.stringify(args);
-  return text.length > 160 ? `${text.slice(0, 159)}…` : text;
+/** The exact arguments the person is asked about, all of them. */
+export function formatArguments(args: Record<string, unknown>): string {
+  return JSON.stringify(args, null, 2);
 }
 
 export default function McpAppFrame({
@@ -104,6 +120,8 @@ export default function McpAppFrame({
   const { t } = useTranslation(["thread", "common"]);
   // biome-ignore lint/style/noNonNullAssertion: McpAppSlot renders this only for a call with an app
   const app = toolCall.mcp_app!;
+  const toolCallId = toolCall.tool_call_id;
+  const target = useMemo<AppTarget>(() => ({ threadId, toolCallId }), [threadId, toolCallId]);
   const theme = resolvedTheme(useApp((state) => state.ui.theme));
   const [state, setState] = useState<FrameState>({ kind: "loading" });
   const [height, setHeight] = useState(APP_DEFAULT_HEIGHT);
@@ -112,7 +130,12 @@ export default function McpAppFrame({
   const frame = useRef<HTMLIFrameElement | null>(null);
   const box = useRef<HTMLDivElement | null>(null);
   const bridge = useRef<AppBridge | null>(null);
-  const live = useRef({ theme, width: 0, ask: null as Ask | null });
+  const live = useRef({
+    theme,
+    width: 0,
+    ask: null as Ask | null,
+    tool: null as Record<string, unknown> | null,
+  });
   live.current.theme = theme;
   live.current.ask = ask;
 
@@ -136,28 +159,48 @@ export default function McpAppFrame({
         if (!cancelled) setState({ kind: "blocked", device: false });
         return;
       }
-      const doc = await loadAppDocument(threadId, app);
-      const srcdoc = buildAppDocument(doc.html, doc.csp, live.current.theme);
-      const shell = hasPreviewOrigin() ? await preparePreviewFrame(srcdoc) : null;
+      const doc = await loadAppDocument(target);
+      const proof = newDocumentProof();
+      const srcdoc = buildAppDocument(doc.html, doc.csp, live.current.theme, proof);
+      const shell = hasPreviewOrigin() ? await preparePreviewFrame(srcdoc, "mcp-app") : null;
       prepared = shell?.url ?? null;
       if (cancelled) {
         void releasePreviewFrame(prepared);
         return;
       }
-      setState({ kind: "ready", doc, srcdoc, url: prepared });
+      setState({ kind: "ready", doc, srcdoc, url: prepared, proof });
     })().catch((error: unknown) => {
-      if (!cancelled) {
-        setState({
-          kind: "failed",
-          error: error instanceof Error ? error : new Error(String(error)),
-        });
+      if (cancelled) return;
+      if (error instanceof AppRequestError && error.kind === "off") {
+        setState({ kind: "off" });
+        return;
       }
+      setState({
+        kind: "failed",
+        error: error instanceof Error ? error : new Error(String(error)),
+      });
     });
     return () => {
       cancelled = true;
       void releasePreviewFrame(prepared);
     };
-  }, [threadId, app.server, app.resource_uri, attempt]);
+  }, [target, attempt]);
+
+  // The owning computer's apps switch reaches this app at once (ADR-149):
+  // only that computer's events, so a same-named server elsewhere is not it.
+  useEffect(() => {
+    const client = threadTarget(threadId).client;
+    if (!client) return;
+    return client.onEvent(({ event }) => {
+      if (event.type !== "mcp_apps_changed" || event.server !== app.server) return;
+      if (!event.enabled) {
+        setState({ kind: "off" });
+      } else {
+        setState((current) => (current.kind === "off" ? { kind: "loading" } : current));
+        setAttempt((n) => n + 1);
+      }
+    });
+  }, [threadId, app.server]);
 
   /** Waits for the person's answer in the bar above the app; one at a time. */
   const confirm = useCallback((next: AskRequest): Promise<boolean> => {
@@ -192,18 +235,23 @@ export default function McpAppFrame({
         hover: window.matchMedia("(hover: hover)").matches,
       },
       safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
-      toolInfo: { tool: { name: app.tool } },
+      // Only a complete definition: the SDK refuses ui/initialize otherwise.
+      ...(live.current.tool ? { toolInfo: { tool: live.current.tool } } : {}),
     }),
-    [app.tool],
+    [],
   );
 
-  // The bridge lives as long as one document does.
-  useEffect(() => {
+  // The bridge lives as long as one document does, bound to it by a private
+  // port. A layout effect, so the frame's first load is never missed.
+  useLayoutEffect(() => {
     if (state.kind !== "ready") return;
+    const element = frame.current;
+    if (!element) return;
     const srcdoc = state.srcdoc;
-    let booted = false;
+    live.current.tool = state.doc.tool;
+    let stopped = false;
     const appBridge = createAppBridge({
-      post: (message) => frame.current?.contentWindow?.postMessage(message, "*"),
+      post: (message) => link.post(message),
       hostContext,
       hostVersion: APP_VERSION,
       toolInput: toolInput.current,
@@ -211,24 +259,28 @@ export default function McpAppFrame({
       callTool: (name, args) =>
         runAppTool(
           {
-            info: (tool) => appToolInfo(threadId, app.server, tool),
-            confirm: (tool, input) =>
-              confirm({ kind: "tool", tool, args: argumentsPreview(input) }),
-            call: (tool, input) => callAppTool(threadId, app.server, tool, input),
+            info: (tool) => appToolInfo(target, tool),
+            confirm: (tool, title, input) =>
+              confirm({ kind: "tool", tool, title, args: formatArguments(input) }),
+            call: (tool, input) => {
+              // The person may have answered after the app went away.
+              if (stopped) return Promise.reject(new AppRefusal("the app has stopped"));
+              return callAppTool(target, tool, input);
+            },
           },
           name,
           args,
         ),
-      readResource: (uri) => readAppResource(threadId, app.server, uri),
+      readResource: (uri) => readAppResource(target, uri),
       openLink: async (url) => {
         const host = new URL(url).host;
-        if (!(await confirm({ kind: "link", host }))) {
+        if (!(await confirm({ kind: "link", host })) || stopped) {
           throw new AppRefusal("declined by the person");
         }
         await openExternalUrl(url);
       },
       sendMessage: async (text) => {
-        if (!(await confirm({ kind: "message", text }))) {
+        if (!(await confirm({ kind: "message", text })) || stopped) {
           throw new AppRefusal("declined by the person");
         }
         const sent = await sendMessage(threadId, text);
@@ -237,40 +289,33 @@ export default function McpAppFrame({
       onSize: setHeight,
     });
     bridge.current = appBridge;
-    const onMessage = (event: MessageEvent) => {
-      const source = frame.current?.contentWindow;
-      if (!source || event.source !== source) return;
-      const data = event.data as { type?: unknown } | null;
-      if (data?.type === "rein:preview-loader") {
-        // The hosted app's loader asks for the document it writes.
-        if (isHostedWeb()) source.postMessage({ type: "rein:preview-document", html: srcdoc }, "*");
-        return;
-      }
-      if (data?.type === APP_BOOTED) {
-        booted = true;
-        return;
-      }
-      if (data?.type === APP_LEAVING) {
-        // A page the app navigated to must not inherit the bridge.
-        appBridge.teardown("navigated");
-        live.current.ask?.resolve(false);
-        setState({ kind: "stopped" });
-        return;
-      }
-      appBridge.receive(event.data);
-    };
-    window.addEventListener("message", onMessage);
-    const timer = setTimeout(() => {
-      if (!booted) setState({ kind: "blocked", device: false });
-    }, bootTimeoutMs(srcdoc.length));
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
+    const halt = () => {
+      stopped = true;
       appBridge.teardown("closed");
       live.current.ask?.resolve(false);
+    };
+    const link = attachAppDocumentLink(element, {
+      proof: state.proof,
+      loads: !state.url && isHostedWeb() ? 2 : 1,
+      timeoutMs: bootTimeoutMs(srcdoc.length),
+      deliver: (data) => appBridge.receive(data),
+      onReady: () => undefined,
+      onLoaderRequest: (source) => {
+        // The hosted loader writes the app over itself; nothing ran yet.
+        source.postMessage({ type: "rein:preview-document", html: srcdoc }, "*");
+      },
+      onStop: (reason) => {
+        // A page the app navigated to, or wrote, never inherits the bridge.
+        halt();
+        setState(reason === "navigated" ? { kind: "stopped" } : { kind: "blocked", device: false });
+      },
+    });
+    return () => {
+      halt();
+      link.dispose();
       bridge.current = null;
     };
-  }, [state, threadId, app.server, hostContext, confirm]);
+  }, [state, threadId, target, hostContext, confirm]);
 
   // Theme and width changes reach the app as host-context changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a theme change is what the app must hear about
@@ -328,6 +373,9 @@ export default function McpAppFrame({
         </button>
       </div>
     );
+  } else if (state.kind === "off") {
+    // Turned off on the thread's computer: a quiet line, nothing to retry.
+    body = <p className="q-app-note">{t("mcpApp.off", { server })}</p>;
   } else if (state.kind === "blocked") {
     body = (
       <div className="q-app-note" role="alert">
@@ -361,37 +409,84 @@ export default function McpAppFrame({
       className={cn("q-app", state.kind === "ready" && state.doc.prefersBorder && "bordered")}
       data-mcp-app={server}
     >
-      {ask ? <AskBar ask={ask} server={server} /> : null}
       {body}
+      {/* Under the app, so asking never moves the frame under the cursor. */}
+      {ask ? <AskBar ask={ask} server={server} /> : null}
     </div>
   );
 }
 
-function AskBar({ ask, server }: { ask: Ask; server: string }) {
+/**
+ * The person's question. It names the real tool and shows the exact
+ * arguments or message, all of it (wrapping, and scrolling past a few lines,
+ * with "Show all" on a small screen). Its buttons wait {@link ASK_ARM_MS}
+ * before they take a click, so a click the app timed cannot land on Allow.
+ */
+export function AskBar({ ask, server }: { ask: Ask; server: string }) {
   const { t } = useTranslation(["thread", "common"]);
+  const [armed, setArmed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setArmed(true), ASK_ARM_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  const toolLabel =
+    ask.kind === "tool"
+      ? ask.title && ask.title !== ask.tool
+        ? `${ask.title} (${ask.tool})`
+        : ask.tool
+      : "";
   const question =
     ask.kind === "tool"
-      ? t("mcpApp.askTool", { server, tool: ask.tool })
+      ? t("mcpApp.askTool", { server, tool: toolLabel })
       : ask.kind === "link"
         ? t("mcpApp.askLink", { server, host: ask.host })
         : t("mcpApp.askMessage", { server });
   const detail = ask.kind === "tool" ? ask.args : ask.kind === "message" ? ask.text : null;
+  const long = detail !== null && (detail.length > 240 || detail.split("\n").length > 6);
   return (
-    <div className="q-app-ask" aria-live="polite">
+    <div className="q-app-ask" aria-live="polite" data-armed={armed || undefined}>
       <div className="q-app-ask-t">
         <span>{question}</span>
-        {detail ? <span className="q-app-ask-d">{detail}</span> : null}
+        {detail !== null ? (
+          // A scrolling region the keyboard can reach and read.
+          <section
+            className={cn("q-app-ask-d", expanded && "expanded")}
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolled region must be reachable by keyboard
+            tabIndex={0}
+            aria-label={ask.kind === "tool" ? t("mcpApp.arguments") : t("mcpApp.message")}
+          >
+            {detail}
+          </section>
+        ) : null}
+        {long ? (
+          <button type="button" className="q-app-ask-more" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? t("mcpApp.showLess") : t("mcpApp.showAll")}
+          </button>
+        ) : null}
       </div>
-      <button type="button" className="q-btn secondary" onClick={() => ask.resolve(false)}>
-        {t("common:cancel")}
-      </button>
-      <button type="button" className="q-btn primary" onClick={() => ask.resolve(true)}>
-        {ask.kind === "link"
-          ? t("mcpApp.open")
-          : ask.kind === "message"
-            ? t("mcpApp.send")
-            : t("mcpApp.allow")}
-      </button>
+      <div className="q-app-ask-b">
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={!armed}
+          onClick={() => ask.resolve(false)}
+        >
+          {t("common:cancel")}
+        </button>
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={!armed}
+          onClick={() => ask.resolve(true)}
+        >
+          {ask.kind === "link"
+            ? t("mcpApp.open")
+            : ask.kind === "message"
+              ? t("mcpApp.send")
+              : t("mcpApp.allow")}
+        </button>
+      </div>
     </div>
   );
 }

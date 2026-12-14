@@ -80,12 +80,37 @@ describe("math in replies", () => {
 
   it("shows the TeX as written when math is off on this device", async () => {
     setMathRendering(false);
-    const container = await render("Energy $E = mc^2$.");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
+    const container = await render(
+      "Energy $E = mc^2$.\n\nInline \\(x^2\\) and display:\n\n\\[\\frac{a}{b}\\]",
+    );
+    for (let tries = 0; tries < 50 && !container.textContent?.includes("\\("); tries += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    }
     expect(container.querySelector(".katex")).toBeNull();
     expect(container.textContent).toContain("$E = mc^2$");
+    // Markdown would have eaten the backslashes: (x^2) and [\frac{a}{b}].
+    expect(container.textContent).toContain("Inline \\(x^2\\) and display:");
+    expect(container.textContent).toContain("\\[\\frac{a}{b}\\]");
+  });
+
+  it("leaves link destinations and citations alone", async () => {
+    const container = await render(
+      "See [docs](https://example.com/\\(a\\)) and [edit](https://e.com/items/$id$/edit), " +
+        "as [1] says \\[1\\] and \\[2, 3\\]. Also <https://example.com/$a$> and $y$.",
+    );
+    await typeset(container);
+    const links = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(links).toEqual([
+      "https://example.com/(a)",
+      "https://e.com/items/$id$/edit",
+      "https://example.com/$a$",
+    ]);
+    // The citations stay text; only $y$ is a formula.
+    expect(container.textContent).toContain("says [1] and [2, 3].");
+    const formulas = container.querySelectorAll<HTMLElement>("[data-tex-source]");
+    expect([...formulas].map((formula) => formula.dataset.texSource)).toEqual(["$y$"]);
   });
 
   it("does not typeset a message that did not ask for math", async () => {
@@ -113,8 +138,43 @@ describe("math in replies", () => {
       preventDefault: vi.fn(),
     } as unknown as Parameters<typeof copyKeepingTex>[0];
     copyKeepingTex(event);
-    expect(copied.replace(/\s+/g, " ").trim()).toBe("A $x^2$ b.");
+    expect(copied).toBe("A $x^2$ b.");
     expect(event.preventDefault).toHaveBeenCalled();
+  });
+
+  /** Selects everything in `container` and returns what copying puts out. */
+  function copyAll(container: HTMLElement): string {
+    const range = document.createRange();
+    range.selectNodeContents(container);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    let copied = "";
+    copyKeepingTex({
+      clipboardData: {
+        setData: (_type: string, value: string) => {
+          copied = value;
+        },
+      },
+      preventDefault: vi.fn(),
+    } as unknown as Parameters<typeof copyKeepingTex>[0]);
+    return copied;
+  }
+
+  it("keeps paragraph and list breaks when copying across math", async () => {
+    const container = await render("Para A $x$.\n\nPara B.\n\n1. $a$ one\n2. $b$ two");
+    await typeset(container);
+    expect(copyAll(container)).toBe("Para A $x$.\n\nPara B.\n\n$a$ one\n$b$ two");
+  });
+
+  it("copies a fenced formula as the fence its author wrote", async () => {
+    const fence = "~~~~math\n\\int_0^1 x\\,dx\n~~~~";
+    const container = await render(`Before.\n\n${fence}\n\nAfter.`);
+    await typeset(container);
+    const formula = container.querySelector<HTMLElement>("[data-tex-source]");
+    expect(formula?.dataset.texSource).toBe(fence);
+    expect(formula?.classList.contains("rein-math-display")).toBe(true);
+    expect(copyAll(container)).toBe(`Before.\n\n${fence}\n\nAfter.`);
   });
 
   it("keeps KaTeX out of the startup code", () => {
@@ -123,5 +183,12 @@ describe("math in replies", () => {
     const source = readFileSync(`${process.cwd()}/src/components/thread/Markdown.tsx`, "utf8");
     expect(source).not.toMatch(/from "katex"|from "\.\/MathMarkdownBlock"|markdownMath"/);
     expect(source).toMatch(/lazy\(\(\) => import\("\.\/MathMarkdownBlock"\)\)/);
+    // Math turned off loads the scanner only, never KaTeX.
+    expect(source).toMatch(/lazy\(\(\) => import\("\.\/MathSourceBlock"\)\)/);
+    const sourceBlock = readFileSync(
+      `${process.cwd()}/src/components/thread/MathSourceBlock.tsx`,
+      "utf8",
+    );
+    expect(sourceBlock).not.toMatch(/katex|MathMarkdownBlock/);
   });
 });

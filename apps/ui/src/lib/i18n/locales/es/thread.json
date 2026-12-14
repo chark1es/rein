@@ -542,6 +542,11 @@
     "askMessage": "¿Enviar este mensaje de {{server}} al hilo?",
     "allow": "Permitir",
     "open": "Abrir",
-    "send": "Enviar"
+    "send": "Enviar",
+    "off": "Las apps de {{server}} están desactivadas en el ordenador de este hilo.",
+    "arguments": "Argumentos",
+    "message": "Mensaje",
+    "showAll": "Mostrar todo",
+    "showLess": "Mostrar menos"
   }
 }

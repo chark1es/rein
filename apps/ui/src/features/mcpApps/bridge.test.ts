@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -273,10 +274,107 @@ describe("runAppTool", () => {
   it("asks before a tool that changes things and respects a no", async () => {
     const declined = gate({ callable: true, read_only: false }, false);
     await expect(runAppTool(declined, "x", {})).rejects.toBeInstanceOf(AppRefusal);
-    expect(declined.confirm).toHaveBeenCalledWith("Refresh", {});
+    // The question names the real tool, not only the title the server chose.
+    expect(declined.confirm).toHaveBeenCalledWith("x", "Refresh", {});
     expect(declined.call).not.toHaveBeenCalled();
     const allowed = gate({ callable: true, read_only: false }, true);
     await runAppTool(allowed, "x", {});
     expect(allowed.call).toHaveBeenCalled();
+  });
+});
+
+/**
+ * Just enough JSON Schema (draft 2020-12, the keywords the vendored MCP Apps
+ * schema uses) to check a message the way the SDK's zod schema does.
+ */
+type Schema = Record<string, unknown>;
+function schemaErrors(schema: Schema, value: unknown, root: Schema, path = "$"): string[] {
+  if (typeof schema.$ref === "string") {
+    const name = schema.$ref.replace("#/$defs/", "");
+    return schemaErrors((root.$defs as Record<string, Schema>)[name] as Schema, value, root, path);
+  }
+  const errors: string[] = [];
+  if (Array.isArray(schema.anyOf)) {
+    const ok = (schema.anyOf as Schema[]).some(
+      (s) => schemaErrors(s, value, root, path).length === 0,
+    );
+    if (!ok) errors.push(`${path}: matches no anyOf branch`);
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const s of schema.allOf as Schema[]) errors.push(...schemaErrors(s, value, root, path));
+  }
+  if ("const" in schema && value !== schema.const)
+    errors.push(`${path}: not ${String(schema.const)}`);
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value))
+    errors.push(`${path}: not in enum`);
+  const type = schema.type;
+  const isObject = typeof value === "object" && value !== null && !Array.isArray(value);
+  if (type === "object" && !isObject) return [...errors, `${path}: not an object`];
+  if (type === "array" && !Array.isArray(value)) return [...errors, `${path}: not an array`];
+  if (type === "string" && typeof value !== "string") return [...errors, `${path}: not a string`];
+  if (type === "boolean" && typeof value !== "boolean")
+    return [...errors, `${path}: not a boolean`];
+  if ((type === "number" || type === "integer") && typeof value !== "number") {
+    return [...errors, `${path}: not a number`];
+  }
+  if (isObject) {
+    const record = value as Record<string, unknown>;
+    for (const key of (schema.required as string[] | undefined) ?? []) {
+      if (!(key in record)) errors.push(`${path}.${key}: required`);
+    }
+    const properties = (schema.properties as Record<string, Schema> | undefined) ?? {};
+    for (const [key, child] of Object.entries(record)) {
+      if (properties[key])
+        errors.push(...schemaErrors(properties[key], child, root, `${path}.${key}`));
+      else if (typeof schema.additionalProperties === "object") {
+        errors.push(
+          ...schemaErrors(schema.additionalProperties as Schema, child, root, `${path}.${key}`),
+        );
+      }
+    }
+  }
+  if (Array.isArray(value) && typeof schema.items === "object") {
+    value.forEach((item, index) => {
+      errors.push(...schemaErrors(schema.items as Schema, item, root, `${path}[${index}]`));
+    });
+  }
+  return errors;
+}
+
+describe("ui/initialize against the MCP Apps SDK schema", () => {
+  const schema = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/ext-apps-initialize-result.schema.json", import.meta.url),
+      "utf8",
+    ),
+  ) as Schema;
+  const initialize = (overrides: Partial<AppHost>) => {
+    const app = host(overrides);
+    createAppBridge(app).receive({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+    return app.posted[0]?.result;
+  };
+
+  it("passes without toolInfo, and with a complete tool", () => {
+    expect(schemaErrors(schema, initialize({}), schema)).toEqual([]);
+    const base = host().hostContext();
+    const withTool = initialize({
+      hostContext: () => ({
+        ...base,
+        toolInfo: {
+          tool: { name: "chart", inputSchema: { type: "object", properties: {} } },
+        },
+      }),
+    });
+    expect(schemaErrors(schema, withTool, schema)).toEqual([]);
+  });
+
+  it("rejects the name-only toolInfo the SDK would refuse", () => {
+    const base = host().hostContext();
+    const nameOnly = initialize({
+      hostContext: () => ({ ...base, toolInfo: { tool: { name: "chart" } } }),
+    });
+    expect(schemaErrors(schema, nameOnly, schema)).toContain(
+      "$.hostContext.toolInfo.tool.inputSchema: required",
+    );
   });
 });

@@ -104,7 +104,13 @@ import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
-import { DEMO_APP_SERVER, DEMO_MATH_REPLY, demoAppResponse, demoAppToolCall } from "./mockMcpApps";
+import {
+  DEMO_APP_SERVER,
+  DEMO_APP_TOOL_CALL_ID,
+  DEMO_MATH_REPLY,
+  demoAppResponse,
+  demoAppToolCall,
+} from "./mockMcpApps";
 import { MockMemory } from "./mockMemory";
 import type { Transport, TransportHandlers } from "./types";
 
@@ -551,7 +557,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
         turn_id: turnId,
         tool_call: demoAppToolCall(
           toolCall({
-            tool_call_id: "tool_i_chart",
+            tool_call_id: DEMO_APP_TOOL_CALL_ID,
             name: `mcp__rein__${DEMO_APP_SERVER}__bar_chart`,
             summary: "Tokens by harness, this week",
           }),
@@ -4782,6 +4788,17 @@ class MockDaemon {
   }
 
   private handleMcp(id: number, request: McpRequest): void {
+    const appRequest =
+      request.type === "read_app_document" ||
+      request.type === "get_app_tool" ||
+      request.type === "call_app_tool" ||
+      request.type === "read_app_resource";
+    const charts = this.mcpServers.find((entry) => entry.name === DEMO_APP_SERVER);
+    if (appRequest && charts?.apps_enabled === false) {
+      // As a daemon answers for a server whose apps are off (ADR-149).
+      this.err(id, "conflict", `MCP Apps are off for "${DEMO_APP_SERVER}" on this computer`, null);
+      return;
+    }
     try {
       const app = demoAppResponse(request);
       if (app) {
@@ -4800,6 +4817,11 @@ class MockDaemon {
       }
       server.apps_enabled = request.enabled;
       this.ok(id, { type: "mcp_server", server });
+      this.sendTransient({
+        type: "mcp_apps_changed",
+        server: server.name,
+        enabled: request.enabled,
+      });
       return;
     }
     switch (request.type) {

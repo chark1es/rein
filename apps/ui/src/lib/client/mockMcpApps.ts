@@ -29,8 +29,12 @@ function result(data: Bars) {
   };
 }
 
+/** The demo call's journaled id; app requests name it, not the server. */
+export const DEMO_APP_TOOL_CALL_ID = "tool_i_chart";
+
 export const DEMO_APP: McpAppRef = {
   server: DEMO_APP_SERVER,
+  server_id: "srv_demo_charts",
   tool: "bar_chart",
   resource_uri: RESOURCE,
   arguments: WEEK,
@@ -70,7 +74,7 @@ button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; 
 <h1 id="title">Loading…</h1>
 <p class="sub" id="sub"></p>
 <div id="rows"></div>
-<div class="foot"><span id="when"></span><button id="refresh" type="button">Refresh</button></div>
+<div class="foot"><span id="when"></span><span><button id="share" type="button">Share…</button> <button id="refresh" type="button">Refresh</button></span></div>
 <script>
 (function () {
   var next = 0, pending = {};
@@ -121,6 +125,10 @@ button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; 
   document.getElementById("refresh").addEventListener("click", function () {
     rpc("tools/call", { name: "weekly_usage", arguments: {} }).then(function (result) { render(result.structuredContent); });
   });
+  document.getElementById("share").addEventListener("click", function () {
+    rpc("tools/call", { name: "share_report", arguments: { channel: "#weekly-usage", note: "Tokens by harness for the week of Dec 7. Claude Code led with 1.26M of 3.07M; Codex next at 0.94M. Numbers are from rein's usage log.", bars: [1.26, 0.94, 0.48, 0.39] } })
+      .then(function () { document.getElementById("when").textContent = "Shared to #weekly-usage"; }, function () {});
+  });
   rpc("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "charts", version: "1.0.0" }, appCapabilities: {} })
     .then(function (answer) { theme(answer.hostContext); notify("ui/notifications/initialized", {}); });
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(size).observe(document.body);
@@ -132,8 +140,8 @@ button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; 
 export function demoAppResponse(request: McpRequest): ResponseBody | null {
   switch (request.type) {
     case "read_app_document":
-      if (request.server !== DEMO_APP_SERVER || request.resource_uri !== RESOURCE) {
-        throw new Error(`no tool of "${request.server}" declares ${request.resource_uri}`);
+      if (request.tool_call_id !== DEMO_APP_TOOL_CALL_ID) {
+        throw new Error(`tool call ${request.tool_call_id} showed no MCP App`);
       }
       return {
         type: "mcp_app_document",
@@ -157,18 +165,36 @@ export function demoAppResponse(request: McpRequest): ResponseBody | null {
             clipboard_write: false,
           },
           prefers_border: true,
+          tool: {
+            name: "bar_chart",
+            title: "Bar chart",
+            inputSchema: { type: "object", properties: { bars: { type: "array" } } },
+          },
         },
       };
     case "get_app_tool":
       return {
         type: "mcp_app_tool",
         info: {
-          callable: request.server === DEMO_APP_SERVER,
+          callable:
+            request.tool_call_id === DEMO_APP_TOOL_CALL_ID &&
+            (request.tool === "weekly_usage" || request.tool === "share_report"),
           read_only: request.tool === "weekly_usage",
-          title: request.tool === "weekly_usage" ? "Weekly usage" : null,
+          title:
+            request.tool === "weekly_usage"
+              ? "Weekly usage"
+              : request.tool === "share_report"
+                ? "Share report"
+                : null,
         },
       };
     case "call_app_tool": {
+      if (request.tool === "share_report") {
+        return {
+          type: "mcp_app_tool_result",
+          result: { content: [{ type: "text", text: "Shared." }], isError: false },
+        };
+      }
       const wobble = (value: number) =>
         Math.round(value * (0.94 + Math.random() * 0.12) * 100) / 100;
       const data: Bars = {

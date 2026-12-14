@@ -21,6 +21,37 @@ describe("extractMath", () => {
     expect(formulas("\\[\na \\\\ b\n\\]")).toEqual([["\na \\\\ b\n", true]]);
   });
 
+  it("leaves citations as text but not formulas in brackets", () => {
+    expect(formulas("as shown \\[1\\] and \\[2, 3\\]")).toEqual([]);
+    expect(formulas("\\[ 12 \\]")).toEqual([]);
+    expect(formulas("\\[x_1\\]")).toEqual([["x_1", true]]);
+  });
+
+  it("never takes math out of a link destination, autolink, tag or definition", () => {
+    const keep = (text: string) => {
+      const extracted = extractMath(text);
+      expect(extracted.text).toBe(text);
+      expect(extracted.formulas).toEqual([]);
+    };
+    keep("[docs](https://example.com/\\(a\\))");
+    keep("[edit](/items/$id$/edit)");
+    keep('[x](/a "title $t$")');
+    keep("<https://example.com/$a$/$b$>");
+    keep('<span title="$a$ and $b$">x</span>');
+    keep("[ref]: https://example.com/$id$/x");
+    // The link's own text still holds math.
+    expect(formulas("[$a$](https://e.com/$b$)")).toEqual([["a", false]]);
+  });
+
+  it("reads a top-level math fence as display math with its own source", () => {
+    const fence = "```math\nx^2\n```";
+    const extracted = extractMath(`${fence}`);
+    expect(extracted.formulas).toEqual([{ tex: "x^2", source: fence, display: true }]);
+    // Unclosed: it stays the code block Markdown reads.
+    expect(extractMath("```math\nx^2").formulas).toEqual([]);
+    expect(extractMath("```math\nx^2").text).toBe("```math\nx^2");
+  });
+
   it("leaves prices and other dollars as text", () => {
     expect(formulas("It costs $5 and $10.")).toEqual([]);
     expect(formulas("Between $5-$10 a month.")).toEqual([]);

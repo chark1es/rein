@@ -48,7 +48,8 @@ export type AppHostContext = {
   userAgent: string;
   deviceCapabilities: { touch: boolean; hover: boolean };
   safeAreaInsets: { top: number; right: number; bottom: number; left: number };
-  toolInfo?: { tool: { name: string } };
+  /** Only a complete MCP `Tool` (with `inputSchema`); the SDK rejects less. */
+  toolInfo?: { tool: Record<string, unknown> };
 };
 
 /** A refusal the app gets as a JSON-RPC error. */
@@ -324,7 +325,8 @@ export function createAppBridge(host: AppHost): AppBridge {
 /** What deciding one app tool call needs (`McpAppFrame` passes the real ones). */
 export type AppToolGate = {
   info(name: string): Promise<{ callable: boolean; read_only: boolean; title: string | null }>;
-  confirm(tool: string, args: Record<string, unknown>): Promise<boolean>;
+  /** Asks the person, showing the real tool name, its title and all arguments. */
+  confirm(tool: string, title: string | null, args: Record<string, unknown>): Promise<boolean>;
   call(name: string, args: Record<string, unknown>): Promise<AppToolResult>;
 };
 
@@ -340,7 +342,7 @@ export async function runAppTool(
 ): Promise<AppToolResult> {
   const info = await gate.info(name);
   if (!info.callable) throw new AppRefusal("this app cannot call that tool");
-  if (!info.read_only && !(await gate.confirm(info.title ?? name, args))) {
+  if (!info.read_only && !(await gate.confirm(name, info.title, args))) {
     throw new AppRefusal("declined by the person");
   }
   return gate.call(name, args);

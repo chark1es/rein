@@ -526,6 +526,11 @@
     "askMessage": "Send this message from {{server}} to the thread?",
     "allow": "Allow",
     "open": "Open",
-    "send": "Send"
+    "send": "Send",
+    "off": "Apps are off for {{server}} on this thread’s computer.",
+    "arguments": "Arguments",
+    "message": "Message",
+    "showAll": "Show all",
+    "showLess": "Show less"
   }
 }

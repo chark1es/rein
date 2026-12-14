@@ -16,8 +16,14 @@
  *   `$5-$10` stay text; `\$` is a literal dollar.
  * - `$$…$$`, `\[…\]` and `\(…\)` may span lines (within the block).
  *   `$$` and `\[` are display math.
- * - Nothing inside code (spans or fences) is math. ```` ```math ```` fences
- *   are rendered by the code component instead.
+ * - `\[…\]` needs something besides digits, commas and spaces, so a
+ *   citation such as `\[1\]` or `\[2, 3\]` stays text.
+ * - Nothing inside code (spans or fences) is math, and nothing inside a
+ *   Markdown token that is not text: a link's destination and title, an
+ *   autolink, an HTML tag or a link reference definition stay as written,
+ *   so the parser never sees (and percent-encodes) a placeholder there.
+ * - A top-level ```` ```math ```` fence is display math whose source is the
+ *   fence as written.
  *
  * This module is loaded only for a block that `mayContainMath` let through.
  */
@@ -115,6 +121,46 @@ function delimited(text: string, from: number, closer: string): [number, string]
   return null;
 }
 
+/** Whether `tex` is only a citation's digits, commas and spaces (`1, 2`). */
+function citationOnly(tex: string): boolean {
+  return /^[\d\s,\\]*$/.test(tex);
+}
+
+/**
+ * Where a link destination (and title) that starts at `index` with `](`
+ * ends, after its closing `)`, or -1. Parentheses nest and backslash escapes
+ * count, as CommonMark reads them; a destination never spans a blank line.
+ */
+function linkDestinationEnd(text: string, index: number): number {
+  let depth = 0;
+  for (let at = index + 2; at < text.length; at += 1) {
+    const char = text[at];
+    if (char === "\\") {
+      at += 1;
+      continue;
+    }
+    if (char === "\n" && text[at + 1] === "\n") return -1;
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      if (depth === 0) return at + 1;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+/** An autolink (`<https://…>`) or an HTML tag at `index`: its length, or 0. */
+function angleTokenLength(text: string, index: number): number {
+  const rest = text.slice(index, index + 2048);
+  const match =
+    /^<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>/.exec(rest) ??
+    /^<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>\n]*)?\/?>/.exec(rest);
+  return match ? match[0].length : 0;
+}
+
+/** A link reference definition (`[id]: url "title"`) starting a line. */
+const REFERENCE_DEFINITION = /^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*/;
+
 /** A block that is all indented code (four spaces or a tab on every line). */
 function indentedCode(block: string): boolean {
   const lines = block.split("\n").filter((line) => line.trim() !== "");
@@ -133,6 +179,33 @@ function scan(text: string, formulas: Formula[]): string {
   let at = 0;
   while (at < text.length) {
     const char = text[at] as string;
+    if (at === 0 || text[at - 1] === "\n") {
+      const lineEnd = text.indexOf("\n", at);
+      const definition = REFERENCE_DEFINITION.exec(
+        text.slice(at, lineEnd === -1 ? text.length : lineEnd),
+      );
+      if (definition) {
+        out += definition[0];
+        at += definition[0].length;
+        continue;
+      }
+    }
+    if (char === "]" && text[at + 1] === "(" && slashesBefore(text, at) % 2 === 0) {
+      const end = linkDestinationEnd(text, at);
+      if (end !== -1) {
+        out += text.slice(at, end);
+        at = end;
+        continue;
+      }
+    }
+    if (char === "<") {
+      const length = angleTokenLength(text, at);
+      if (length > 0) {
+        out += text.slice(at, at + length);
+        at += length;
+        continue;
+      }
+    }
     if (char === "`") {
       const end = codeSpanEnd(text, at);
       if (end === -1) {
@@ -151,7 +224,7 @@ function scan(text: string, formulas: Formula[]): string {
       const unescaped = slashesBefore(text, at) % 2 === 0;
       if (unescaped && (next === "(" || next === "[")) {
         const found = delimited(text, at + 2, next === "(" ? "\\)" : "\\]");
-        if (found) {
+        if (found && !(next === "[" && citationOnly(found[1]))) {
           const [end, tex] = found;
           formulas.push({ tex, source: text.slice(at, end), display: next === "[" });
           out += placeholder(formulas.length - 1);
@@ -206,29 +279,56 @@ export function extractMath(block: string): ExtractedMath {
   }
   const lines = block.split("\n");
   let fence: string | null = null;
+  // A top-level ```math fence being collected: its lines as written.
+  let mathFence: string[] | null = null;
   let pending: string[] = [];
   const parts: string[] = [];
   const flush = () => {
     if (pending.length > 0) parts.push(scan(pending.join("\n"), formulas));
     pending = [];
   };
+  const closes = (line: string, open: string) => {
+    const marker = fenceOf(line);
+    return (
+      marker !== null &&
+      marker[0] === open[0] &&
+      marker.length >= open.length &&
+      /^[ \t]{0,3}(?:>[ \t]?)*[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(line)
+    );
+  };
   for (const line of lines) {
     const marker = fenceOf(line);
     if (fence !== null) {
-      parts.push(line);
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length) {
-        if (/^[ \t]{0,3}(?:>[ \t]?)*[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(line)) fence = null;
+      if (mathFence) {
+        mathFence.push(line);
+        if (closes(line, fence)) {
+          const source = mathFence.join("\n");
+          const tex = mathFence.slice(1, -1).join("\n");
+          formulas.push({ tex, source, display: true });
+          parts.push(placeholder(formulas.length - 1));
+          mathFence = null;
+          fence = null;
+        }
+        continue;
       }
+      parts.push(line);
+      if (closes(line, fence)) fence = null;
       continue;
     }
     if (marker) {
       flush();
       fence = marker;
+      if (/^ {0,3}(`{3,}|~{3,})[ \t]*math[ \t]*$/.test(line)) {
+        mathFence = [line];
+        continue;
+      }
       parts.push(line);
       continue;
     }
     pending.push(line);
   }
+  // An unclosed ```math fence stays a code block, as Markdown reads it.
+  if (mathFence) parts.push(...mathFence);
   flush();
   // Each part is one fence line or one scanned stretch of lines, so joining
   // them with newlines gives back the block's own line breaks.
@@ -314,4 +414,25 @@ export function restore(value: string, formulas: Formula[]): string {
 function restoreText(node: HastNode, formulas: Formula[]) {
   if (node.type === "text" && node.value) node.value = restore(node.value, formulas);
   for (const child of node.children ?? []) restoreText(child, formulas);
+}
+
+/**
+ * The rehype step for math turned off: each placeholder becomes its formula's
+ * source again, delimiters included, as plain text. No KaTeX is loaded.
+ */
+export function rehypeFormulaSources(formulas: Formula[]) {
+  const walk = (node: HastNode) => {
+    if (node.type === "text" && node.value?.includes(OPEN)) {
+      node.value = restore(node.value, formulas);
+    }
+    if (node.type === "element" && node.properties) {
+      for (const [key, value] of Object.entries(node.properties)) {
+        if (typeof value === "string" && value.includes(OPEN)) {
+          node.properties[key] = restore(value, formulas);
+        }
+      }
+    }
+    for (const child of node.children ?? []) walk(child);
+  };
+  return () => (tree: HastNode) => walk(tree);
 }

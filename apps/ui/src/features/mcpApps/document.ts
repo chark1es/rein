@@ -6,20 +6,21 @@
  * its storage or its cookies, and no `allow-popups` or top navigation. The
  * document starts with a trusted prefix: our doctype, a CSP that allows only
  * the origins the app declared (no network at all when it declared none),
- * and a small script that tells the host the app started and when it leaves
- * its page. The app's own HTML follows; its leading doctype is dropped.
+ * and a bootstrap script that binds the bridge to this one document (see
+ * `documentLink.ts`). The app's own HTML follows; its leading doctype is
+ * dropped.
  *
  * In the desktop and phone shells the document is served from the
- * `rein-preview` origin, whose header policy (`connect-src https:` and so on)
- * applies too: a policy can only narrow another.
+ * `rein-preview` origin as an `mcp-app` document, whose header policy is wide
+ * enough for anything this prefix's policy may allow, so the app's declared
+ * origins decide there as they do on the web.
  */
 import type { McpAppCsp, McpAppPermissions } from "@/gen";
 
 export const APP_SANDBOX = "allow-scripts allow-forms";
 
-/** Messages the trusted bootstrap sends; the app cannot be them, only fake them. */
-export const APP_BOOTED = "rein:mcp-app-booted";
-export const APP_LEAVING = "rein:mcp-app-leaving";
+/** The trusted bootstrap's first message: it carries the document's port. */
+export const APP_DOCUMENT_MESSAGE = "rein:mcp-app-document";
 
 /** Only scheme-qualified origins, as the daemon already filtered them. */
 const ORIGIN = /^(?:https?|wss?):\/\/(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d{1,5})?$/i;
@@ -58,13 +59,53 @@ function escapeAttribute(value: string): string {
 }
 
 /**
- * The trusted script that runs before the app. It sets the colour scheme the
- * app first paints with, reports that scripts run (a WebView that blocks
- * inline scripts never sends it), and reports leaving the page: a page the
- * app navigates to must not inherit the bridge.
+ * The trusted script that runs before the app (after T3 Code's
+ * `injectMcpAppDocumentBootstrap`).
+ *
+ * The frame's window outlives its document: a page the app navigates to, or a
+ * document it writes over itself, keeps the same window. So the host never
+ * answers the window. This script makes a private `MessageChannel`, hands one
+ * end to the host with the `proof` only this document knows (it removes
+ * itself before the app runs), and:
+ * - forwards the host's replies to the app as `message` events from the
+ *   parent, as the MCP Apps SDK expects;
+ * - answers the host's liveness probe only while this document is still the
+ *   one in the frame (`document.open()` drops document listeners even when
+ *   the Document object survives, which the check event detects);
+ * - closes the port when the page goes away.
+ * It also sets the colour scheme the app first paints with.
  */
-function bootstrap(theme: "light" | "dark"): string {
-  return `<script>(function(){var parent=window.parent,post=parent.postMessage.bind(parent),on=window.addEventListener.bind(window);try{var meta=document.createElement("meta");meta.name="color-scheme";meta.content=${JSON.stringify(theme)};document.head.appendChild(meta);}catch(e){}post({type:${JSON.stringify(APP_BOOTED)}},"*");on("pagehide",function(){post({type:${JSON.stringify(APP_LEAVING)}},"*");},true);})();</script>`;
+function bootstrap(theme: "light" | "dark", proof: string): string {
+  const safe = (value: string) => JSON.stringify(value).replace(/</g, "\\u003c");
+  return `<script>(function(){
+var host=window.parent,channel=new MessageChannel(),port=channel.port1,live=true;
+var post=port.postMessage.bind(port),close=port.close.bind(port);
+var check=new Event("rein-mcp-app-document-check"),confirmed=false;
+var checkDocument=document.dispatchEvent.bind(document);
+var dispatch=window.dispatchEvent.bind(window);
+document.addEventListener(check.type,function(event){if(event===check)confirmed=true;},true);
+try{var meta=document.createElement("meta");meta.name="color-scheme";meta.content=${safe(theme)};(document.head||document.documentElement).appendChild(meta);}catch(e){}
+if(document.currentScript)document.currentScript.remove();
+function stop(){if(!live)return;live=false;post({closed:true});close();}
+window.addEventListener("pagehide",function(event){if(event.isTrusted)stop();},true);
+port.onmessage=function(event){
+var data=event.data;
+if(!live||!data)return;
+confirmed=false;
+checkDocument(check);
+if(!confirmed){stop();return;}
+if("alive" in data)post({alive:data.alive});
+else dispatch(new MessageEvent("message",{data:data.message,origin:data.origin,source:host}));
+};
+host.postMessage({type:${safe(APP_DOCUMENT_MESSAGE)},proof:${safe(proof)}},"*",[channel.port2]);
+})();</script>`;
+}
+
+/** A fresh secret for one document's bootstrap. */
+export function newDocumentProof(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /** Removes one leading doctype (behind whitespace only), if there is one. */
@@ -82,11 +123,12 @@ export function buildAppDocument(
   html: string,
   csp: McpAppCsp | null | undefined,
   theme: "light" | "dark",
+  proof: string,
 ): string {
   const policy = `<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(
     appContentSecurityPolicy(csp),
   )}">`;
-  return `<!doctype html>${policy}${bootstrap(theme)}${stripLeadingDoctype(html)}`;
+  return `<!doctype html>${policy}${bootstrap(theme, proof)}${stripLeadingDoctype(html)}`;
 }
 
 /** The `allow` attribute for the device features the app asked for. */

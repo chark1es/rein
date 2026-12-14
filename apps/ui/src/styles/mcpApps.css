@@ -46,14 +46,18 @@
 }
 
 /* What the app asks the person: a tool that changes things, a link, a
-   message. The app controls its frame, so the answer lives out here. */
+   message. The app controls its frame, so the answer lives out here, under
+   the frame (asking never moves the app), kept in view while the app is. */
 .q-app-ask {
+  position: sticky;
+  bottom: 8px;
+  z-index: 1;
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-  padding: 8px 12px;
+  align-items: flex-start;
+  gap: 8px 12px;
+  margin-top: 6px;
+  padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--bg-sunk);
@@ -61,24 +65,55 @@
 
 .q-app-ask-t {
   display: flex;
-  flex: 1 1 220px;
+  flex: 1 1 240px;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   min-width: 0;
   font-size: 12px;
   line-height: 16px;
   color: var(--fg);
 }
 
+/* The exact arguments or message: wrapped, scrolled past a few lines. */
 .q-app-ask-d {
-  overflow: hidden;
+  max-height: 8.5rem;
+  margin: 0;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--fg-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 15px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.q-app-ask .q-btn {
+.q-app-ask-d.expanded {
+  max-height: 60vh;
+}
+
+.q-app-ask-more {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.q-app-ask-b {
+  display: flex;
   flex: none;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.q-app-ask .q-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
