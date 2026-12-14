@@ -334,6 +334,27 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     expect(calls.setThreadsGroup).toHaveBeenCalledWith(["r1"], null);
   });
 
+  it("says both when a drop pins a member and takes it out of its group", () => {
+    const rows = [
+      thread("p", { title: "Pinned thread", pinned: true, section: "pinned" }),
+      ...ROWS,
+    ];
+    renderList(rows);
+    // The pointer is over no group's block: up in Pinned, outside the group.
+    stubLayout(
+      () => null,
+      () => false,
+    );
+    const member = row("r1") as HTMLElement;
+    const top = member.getBoundingClientRect().top;
+    press(member, top + 20);
+    moveTo(5);
+    const cue = member.querySelector(".q-row-verb")?.textContent;
+    expect(cue).toBe("Pin·Remove from group");
+    release(5);
+    expect(calls.setThreadsGroup).toHaveBeenCalledWith(["r1"], null);
+  });
+
   it("keeps a member in its group when it is released over Settled, even without reordering", () => {
     // Two computers listed: reordering is off, but the drop still lands
     // somewhere, and Settled is not "outside the group".

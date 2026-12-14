@@ -353,6 +353,7 @@ export function ThreadSections({
         : {}),
       lifted: view?.key === thread.thread_id,
       verb: view?.key === thread.thread_id ? view.verb : null,
+      alsoVerb: view?.key === thread.thread_id ? view.also : null,
       swept: sweep?.keys.has(thread.thread_id) ?? false,
     });
   const rows = (threads: ThreadSummary[], section: ThreadSection, className?: string) => (

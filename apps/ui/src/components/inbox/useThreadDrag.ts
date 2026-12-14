@@ -75,6 +75,11 @@ export type DragView = {
   /** The verb a drop into another section shows on the row. */
   verb: DropVerb | null;
   /**
+   * A second thing the same drop does, shown after the verb: a move to
+   * another section that also takes the row out of its group (ADR-145).
+   */
+  also: DropVerb | null;
+  /**
    * Where the Pinned/Active boundary sits, in the list's own coordinates,
    * and whether Pinned holds any rows (with none, the top edge pins).
    */
@@ -408,14 +413,16 @@ export function useThreadDrag(input: {
     }
 
     const section = target ? target.section : null;
-    const verb = joins
-      ? "group"
-      : ((valid ? resolveDropVerb(current.from, section) : null) ?? (leaves ? "ungroup" : null));
+    const move = valid ? resolveDropVerb(current.from, section) : null;
+    const verb = joins ? "group" : (move ?? (leaves ? "ungroup" : null));
+    // A drop that moves sections and leaves the group says both.
+    const also = !joins && move !== null && leaves ? "ungroup" : null;
     const previous = current.view;
     if (
       !previous ||
       previous.target !== (valid ? section : null) ||
       previous.verb !== verb ||
+      previous.also !== also ||
       previous.group !== joins
     ) {
       const pinnedLine =
@@ -427,6 +434,7 @@ export function useThreadDrag(input: {
         group: joins,
         target: valid ? section : null,
         verb,
+        also,
         labels: { active: pinnedLine - current.rootTop, pins: parts.pinned.length > 0 },
       };
       setView(current.view);
