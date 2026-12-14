@@ -65,13 +65,12 @@ export function withoutComments(css: string): string {
  * no-break space or any other Unicode space is part of a URL, not padding
  * around it, so it is never trimmed (JavaScript's `\s` and `trim()` would).
  */
-const CSS_SPACE = "[ \\t\\n\\r\\f]";
-const LEADING_SPACE = new RegExp(`^${CSS_SPACE}+`);
+const LEADING_SPACE = /^[ \t\n\r\f]+/;
 
 /** CSS with its escapes decoded, so `\75rl(` reads as `url(`. */
 function unescapeCss(css: string): string {
   return css
-    .replace(new RegExp(`\\\\([0-9a-f]{1,6})${CSS_SPACE}?`, "gi"), (_, hex: string) => {
+    .replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?/gi, (_, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     })
@@ -82,8 +81,7 @@ function problemIn(css: string): CustomCssProblem | null {
   const text = unescapeCss(css).toLowerCase();
   if (text.includes("@import")) return "import";
   if (/image-set\s*\(|(^|[^a-z-])src\s*\(/.test(text)) return "imageSet";
-  const urls = new RegExp(`url\\s*\\(${CSS_SPACE}*(['"]?)([^)'"]*)`, "g");
-  for (const match of text.matchAll(urls)) {
+  for (const match of text.matchAll(/url\s*\([ \t\n\r\f]*(['"]?)([^)'"]*)/g)) {
     // Only CSS whitespace is padding; the URL parser drops it too.
     const target = (match[2] ?? "").replace(LEADING_SPACE, "");
     if (!target.startsWith("data:") && !target.startsWith("#")) return "url";

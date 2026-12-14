@@ -176,11 +176,12 @@
       "contrast": "Texto sobre la página: {{ratio}}:1",
       "lowContrast": "El texto sobre la página tiene {{ratio}}:1, por debajo de 4,5:1. Elige un texto más oscuro o una página más clara para que siga siendo legible.",
       "unreadable": {
-        "light": "En modo claro, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}",
-        "dark": "En modo oscuro, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}",
-        "both": "En los modos claro y oscuro, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}",
+        "message": "{{where}}, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}{{accent}}",
+        "light": "En modo claro",
+        "dark": "En modo oscuro",
+        "both": "En los modos claro y oscuro",
         "advice": "Acerca la luminosidad de la página y la barra lateral, y aléjala de la del texto.",
-        "adviceAccent": "Acerca la luminosidad de la página y la barra lateral y aléjala de la del texto, o elige un color de acento con más contraste sobre la página."
+        "accent": " Otro color de acento también puede ayudar."
       },
       "export": "Exportar JSON",
       "import": "Importar JSON",

@@ -218,11 +218,12 @@ export function unreadableWarning(
   const dark = derived.dark.unreadable;
   if (light.length === 0 && dark.length === 0) return null;
   const accent = [...light, ...dark].some((token) => ACCENT_TOKENS.includes(token));
-  const advice = t(
-    accent ? "appearance.editor.unreadable.adviceAccent" : "appearance.editor.unreadable.advice",
-  );
   const which = light.length > 0 && dark.length > 0 ? "both" : light.length > 0 ? "light" : "dark";
-  return t(`appearance.editor.unreadable.${which}`, { advice });
+  return t("appearance.editor.unreadable.message", {
+    where: t(`appearance.editor.unreadable.${which}`),
+    advice: t("appearance.editor.unreadable.advice"),
+    accent: accent ? t("appearance.editor.unreadable.accent") : "",
+  });
 }
 
 /** The person's own theme: four colours per mode, a preview, import and export. */

@@ -117,7 +117,7 @@ describe("the theme editor's warning (ADR-150)", () => {
     expect(unreadableWarning({ light: fine, dark: fine }, t)).toBeNull();
     expect(unreadableWarning({ light: short(["fg-3"]), dark: fine }, t)).not.toMatch(/accent/);
     expect(unreadableWarning({ light: fine, dark: short(["accent-tx"]) }, t)).toMatch(
-      /^In dark mode,.*pick an accent with more contrast against the page\.$/,
+      /^In dark mode,.*further from the text\. A different accent can help too\.$/,
     );
   });
 });
