@@ -1000,6 +1000,55 @@ describe("thread group writes across computers (ADR-145)", () => {
       expect(pinsTo("laptop")).toEqual([]);
     });
 
+    describe("Pin group with nothing queued", () => {
+      /** One member in each section: the laptop's active, the desktop's snoozed and settled. */
+      function oneInEachSection(): Record<"active" | "snoozed" | "settled", ThreadSummary> {
+        const until = new Date(Date.now() + 3_600_000).toISOString();
+        store.upsertThreadOn(
+          store.getState().focus,
+          thread("t_desk", "host_desk", {
+            ...member(T2),
+            snoozed_until: until,
+            section: "snoozed",
+          }),
+        );
+        store.upsertThreadOn(
+          store.getState().focus,
+          thread("t_done", "host_desk", {
+            ...member(T2),
+            section: "settled",
+            settled_at: T2,
+          }),
+        );
+        const byTitle = (title: string) => {
+          const row = group().members.find((candidate) => candidate.title === title);
+          if (!row) throw new Error(`no member ${title}`);
+          return row;
+        };
+        return { active: byTitle("t_lap"), snoozed: byTitle("t_desk"), settled: byTitle("t_done") };
+      }
+
+      for (const [section, threadId, machine] of [
+        ["active", "t_lap", "laptop"],
+        ["snoozed", "t_desk", "local"],
+        ["settled", "t_done", "local"],
+      ] as const) {
+        it(`pins only the ${section} heading's own row`, async () => {
+          const rows = oneInEachSection();
+          expect(groups.pendingGroupWrites()).toEqual([]);
+          expect(await groups.pinThreadGroup(group(), [rows[section]], true)).toBe(true);
+          // Pinning wakes a snoozed thread and reopens a settled one, so no
+          // other member is touched.
+          const all = [...pinsTo("local"), ...pinsTo("laptop")];
+          expect(all.map((body) => body.thread_id)).toEqual([threadId]);
+          expect(pinsTo(machine)).toEqual([
+            expect.objectContaining({ type: "pin_thread", thread_id: threadId }),
+          ]);
+          expect(groups.pendingGroupWrites()).toEqual([]);
+        });
+      }
+    });
+
     it("stops counting a member in the Undo once it is pinned again from its own row", async () => {
       const { undo } = await noticeRecorder();
       pinBoth();

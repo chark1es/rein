@@ -316,12 +316,13 @@ export async function pinThreadGroup(
   const wait = (id: string, write: PinWrite, entry: string) => {
     if (!pin) waiting.push(pendingUnpinUndo(id, write, entry));
   };
-  // A member whose queued write would leave it the other way counts too,
-  // wherever its row lists now.
+  // The heading's own rows, plus a member elsewhere only when a write of the
+  // other way is queued or on its way for it: pinning wakes a snoozed thread
+  // and reopens a settled one, so a member with nothing queued stays put.
   const targets = [...rows];
   for (const member of group.members) {
     if (
-      intendedPin(member, state) !== pin &&
+      opposingPinWrite(member, pin, state) &&
       !targets.some((row) => row.thread_id === member.thread_id)
     ) {
       targets.push(member);
@@ -425,6 +426,19 @@ function intendedPin(row: ThreadSummary, state: AppState): boolean {
   if (key === null) return row.pinned;
   const entry = pending.get(`pin:${key}:${threadId}`);
   return entry?.kind === "pin" ? entry.pin : row.pinned;
+}
+
+/**
+ * Whether a pin or unpin the other way than `pin` is queued, or on its way,
+ * for a member on its computer.
+ */
+function opposingPinWrite(row: ThreadSummary, pin: boolean, state: AppState): boolean {
+  const { key, threadId } = threadTarget(row.thread_id, state);
+  if (key === null) return false;
+  const place = `pin:${key}:${threadId}`;
+  return [pending.get(place), busy.get(place)].some(
+    (entry) => entry?.kind === "pin" && entry.pin !== pin,
+  );
 }
 
 /**
