@@ -215,6 +215,57 @@
     "showMore_many": "Mostrar {{count, number}} más",
     "showMore_other": "Mostrar {{count, number}} más"
   },
+  "groups": {
+    "label": "Grupo {{name}}",
+    "actionsLabel": "Acciones del grupo {{name}}",
+    "actionsTitle": "Acciones del grupo",
+    "toggle": "Abrir o cerrar {{name}}",
+    "rename": "Cambiar nombre del grupo…",
+    "pin": "Fijar grupo",
+    "unpin": "Desfijar grupo",
+    "newThread": "Nuevo hilo en el grupo",
+    "ungroup": "Desagrupar",
+    "urgency": {
+      "needsYou": "Te necesita",
+      "unread": "Sin leer",
+      "working": "En curso"
+    },
+    "addToGroup": "Añadir a un grupo…",
+    "moveToGroup": "Mover a otro grupo…",
+    "removeFromGroup": "Quitar del grupo",
+    "dialog": {
+      "addTitle": "Añadir a un grupo",
+      "moveTitle": "Mover a otro grupo",
+      "description": "Un grupo reúne hilos con un mismo objetivo, entre proyectos y computadoras.",
+      "search": "Nombre del grupo",
+      "placeholder": "Busca un grupo o escribe el nombre de uno nuevo",
+      "create": "Crear el grupo «{{name}}»",
+      "none": "Aún no hay grupos. Escribe un nombre para crear uno.",
+      "noMatch": "Ningún grupo se llama así. Créalo abajo.",
+      "add": "Añadir",
+      "move": "Mover"
+    },
+    "renameDialog": {
+      "title": "Cambiar nombre del grupo",
+      "description": "El nuevo nombre aparece en todas las computadoras con un hilo de este grupo.",
+      "name": "Nombre",
+      "save": "Cambiar nombre"
+    },
+    "dropJoin": "Añadir al grupo",
+    "dropLeave": "Quitar del grupo",
+    "draft": "Se une a {{name}}",
+    "draftRemove": "Empezarlo fuera del grupo",
+    "toasts": {
+      "joinFailed": "No se pudo añadir el hilo al grupo",
+      "leaveFailed": "No se pudo quitar el hilo de su grupo",
+      "renameFailed": "No se pudo cambiar el nombre del grupo",
+      "ungroupFailed": "No se pudieron desagrupar los hilos",
+      "noComputer": "No hay ninguna computadora de este grupo en línea para empezar un hilo."
+    },
+    "count_one": "{{count, number}} hilo",
+    "count_many": "{{count, number}} de hilos",
+    "count_other": "{{count, number}} hilos"
+  },
   "menu": {
     "pin": "Fijar el hilo",
     "unpin": "Desfijar el hilo",

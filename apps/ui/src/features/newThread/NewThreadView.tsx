@@ -955,6 +955,8 @@ export function NewThreadView() {
       // The computer this draft is bound to (ADR-134): the start goes to its
       // client, and is refused if the draft moved since the press.
       ...(preset.machine ? { machine: preset.machine } : {}),
+      // **New thread in group** (ADR-145): it joins the group when it starts.
+      ...(preset.group ? { group: preset.group } : {}),
       // Only what the person picked is sent; an untouched form leaves the
       // model and level to the harness's own configuration (see
       // `modelToSend`), as does an agent that names no models.

@@ -441,6 +441,8 @@ export type * from "./TextGeneratorKind";
 export type * from "./TextGeneratorPatch";
 export type * from "./TextGeneratorTestReport";
 export type * from "./ThreadFilter";
+export type * from "./ThreadGroup";
+export type * from "./ThreadGroupRef";
 export type * from "./ThreadId";
 export type * from "./ThreadIssue";
 export type * from "./ThreadLifecycleSettings";

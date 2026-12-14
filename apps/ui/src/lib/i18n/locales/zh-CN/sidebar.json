@@ -203,6 +203,55 @@
     "settled": "已了结",
     "showMore_other": "再显示 {{count, number}} 个"
   },
+  "groups": {
+    "label": "分组 {{name}}",
+    "actionsLabel": "分组 {{name}} 的操作",
+    "actionsTitle": "分组操作",
+    "toggle": "展开或收起 {{name}}",
+    "rename": "重命名分组…",
+    "pin": "置顶分组",
+    "unpin": "取消置顶分组",
+    "newThread": "在分组中新建线程",
+    "ungroup": "取消分组",
+    "urgency": {
+      "needsYou": "需要你",
+      "unread": "未读",
+      "working": "进行中"
+    },
+    "addToGroup": "加入分组…",
+    "moveToGroup": "移到其他分组…",
+    "removeFromGroup": "移出分组",
+    "dialog": {
+      "addTitle": "加入分组",
+      "moveTitle": "移到其他分组",
+      "description": "分组把目标相同的线程放在一起，可以跨项目、跨电脑。",
+      "search": "分组名称",
+      "placeholder": "查找分组，或输入新分组的名称",
+      "create": "新建分组“{{name}}”",
+      "none": "还没有分组。输入名称即可新建。",
+      "noMatch": "没有叫这个名字的分组。可在下方新建。",
+      "add": "加入",
+      "move": "移动"
+    },
+    "renameDialog": {
+      "title": "重命名分组",
+      "description": "新名称会显示在这个分组有线程的每台电脑上。",
+      "name": "名称",
+      "save": "重命名"
+    },
+    "dropJoin": "加入分组",
+    "dropLeave": "移出分组",
+    "draft": "将加入 {{name}}",
+    "draftRemove": "在分组外开始",
+    "toasts": {
+      "joinFailed": "无法把线程加入分组",
+      "leaveFailed": "无法把线程移出分组",
+      "renameFailed": "无法重命名分组",
+      "ungroupFailed": "无法取消分组",
+      "noComputer": "这个分组没有在线的电脑可以新建线程。"
+    },
+    "count_other": "{{count, number}} 个线程"
+  },
   "menu": {
     "pin": "置顶对话",
     "unpin": "取消置顶",

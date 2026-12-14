@@ -332,7 +332,14 @@ thread_watch?: boolean,
  * it read that list from. An older daemon omits it, and the client
  * reads the list again, as it always did.
  */
-daemon_boot_id?: string, } | { "type": "host_update", 
+daemon_boot_id?: string, 
+/**
+ * This machine's Thread groups switch (ADR-145), from a daemon that
+ * answers `SetThreadGroup`, `RenameThreadGroup` and
+ * `UngroupThreads`. An older daemon omits it: its threads have no
+ * groups and cannot join one.
+ */
+thread_groups?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1236,7 +1243,11 @@ task_id: ScheduleTaskId,
 /**
  * The path to post to, absent when the task has no webhook URL.
  */
-path: string | null, } | { "type": "thread_renamed", 
+path: string | null, } | { "type": "thread_group_changed", 
+/**
+ * How many of this computer's threads changed.
+ */
+threads: number, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
  */

@@ -37,4 +37,14 @@ snooze_presets?: Array<SnoozePresetSetting>,
  * conversation. On by default; a thread can opt out on its own. A save
  * from a client that predates it turns it back on.
  */
-continue_after_restart?: boolean, };
+continue_after_restart?: boolean, 
+/**
+ * Thread groups (ADR-145, T3 Code's Labs → Thread groups): this
+ * machine's threads list in their groups on every device, and new
+ * forks join their source's group. Off by default.
+ *
+ * The daemon always answers with a value. A save that leaves it out (a
+ * client from before thread groups) keeps the stored value rather than
+ * turning the feature off.
+ */
+thread_groups?: boolean, };

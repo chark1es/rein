@@ -22187,6 +22187,7 @@ mod restore_probe_tests {
 #[cfg(test)]
 mod tests {
     mod extras;
+    mod groups;
     mod lifecycle;
     mod restart_resume;
     mod write_path;

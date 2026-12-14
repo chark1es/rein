@@ -649,6 +649,47 @@ mod tests {
         assert!(lifecycle_v2_events(&meta(), &reopened, anchor, at(30 * DAY)).is_empty());
     }
 
+    /// ADR-145: the Thread groups switch is off by default, a save from a
+    /// client that predates it keeps it, and every change is announced.
+    #[tokio::test]
+    async fn the_thread_groups_switch_survives_older_saves_and_is_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        let store = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        assert!(!store.thread_groups().await, "off by default");
+        let mut changes = store.subscribe_thread_groups();
+        let on = ThreadLifecycleSettings {
+            thread_groups: Some(true),
+            ..ThreadLifecycleSettings::default()
+        };
+        store.set(on).await.unwrap();
+        assert!(changes.try_recv().unwrap(), "turning it on is announced");
+        // An older client's save carries no switch: it stays on.
+        let older = ThreadLifecycleSettings {
+            auto_settle_after_days: Some(3),
+            thread_groups: None,
+            ..ThreadLifecycleSettings::default()
+        };
+        let saved = store.set(older).await.unwrap();
+        assert_eq!(saved.thread_groups, Some(true));
+        assert!(changes.try_recv().is_err(), "nothing changed, nothing announced");
+        // A file from before the switch reads as off.
+        tokio::fs::write(&path, br#"{"auto_settle_after_days":7,"settle_on_merge":true,"keep_pull_requests":false}"#)
+            .await
+            .unwrap();
+        let reloaded = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        assert_eq!(reloaded.get().await.thread_groups, Some(false));
+        // And the saved value reloads.
+        store
+            .set(ThreadLifecycleSettings {
+                thread_groups: Some(true),
+                ..ThreadLifecycleSettings::default()
+            })
+            .await
+            .unwrap();
+        assert!(ThreadLifecycleSettingsStore::load(path).await.thread_groups().await);
+    }
+
     #[tokio::test]
     async fn settings_persist_and_reject_out_of_range_days() {
         let dir = tempfile::tempdir().unwrap();

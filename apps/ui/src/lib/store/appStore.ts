@@ -30,6 +30,7 @@ import type {
   RuntimeMode,
   SelfUpdate,
   ThreadId,
+  ThreadGroup,
   ThreadOrderKey,
   ThreadSummary,
   TurnId,
@@ -352,6 +353,11 @@ export type AppState = {
    */
   continueAfterRestart: boolean | null;
   /**
+   * The connected daemon's Thread groups switch (`hello.thread_groups`,
+   * ADR-145): `null` for an older daemon, whose threads have no groups.
+   */
+  threadGroups: boolean | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -415,6 +421,7 @@ export const SLICE_KEYS = [
   "daemonTimezone",
   "threadLifecycle",
   "continueAfterRestart",
+  "threadGroups",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -496,6 +503,7 @@ function createInitialState(): AppState {
     daemonTimezone: null,
     threadLifecycle: 1,
     continueAfterRestart: null,
+    threadGroups: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -972,6 +980,8 @@ export type NewThreadTarget = (
    * on the draft it opens; a caller may leave it out and let the host say.
    */
   machine?: MachineKey;
+  /** **New thread in group** (ADR-145): the group the thread joins when it starts. */
+  group?: ThreadGroup;
 };
 
 /**
@@ -1092,10 +1102,11 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group"> = {},
 ): boolean {
   const rest = {
     machine: place.machine,
+    ...(extra.group ? { group: extra.group } : {}),
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
@@ -2109,6 +2120,21 @@ function wireClient(app: ReinClient): void {
     setState({ ...state, selfUpdate: next(state.selfUpdate), selfUpdateAt: at });
   });
 
+  // Thread groups was turned on or off on that computer (ADR-145): its rows
+  // list in or out of their groups at once, on every device.
+  app.onThreadGroupsChanged((enabled) => {
+    if (app !== client) {
+      patchBackground(app, (slice) =>
+        slice.threadGroups === null ? null : { threadGroups: enabled },
+      );
+      return;
+    }
+    const state = getState();
+    if (state.threadGroups !== null && state.threadGroups !== enabled) {
+      setState({ ...state, threadGroups: enabled });
+    }
+  });
+
   app.onEvent((envelope) => {
     enqueueEvent(envelope, app);
     const key = clientKeys.get(app);
@@ -2209,6 +2235,7 @@ function readyFields(
     daemonTimezone: info.daemonTimezone || null,
     threadLifecycle: info.threadLifecycle,
     continueAfterRestart: info.continueAfterRestart ?? null,
+    threadGroups: info.threadGroups ?? null,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -6110,6 +6137,8 @@ export type CreateThreadInput = {
   startFromOrigin?: boolean;
   /** A chat: no project; the daemon makes its folder and ignores `workspacePath`. */
   chat?: boolean;
+  /** The thread group the thread starts in (ADR-145, **New thread in group**). */
+  group?: ThreadGroup;
   /**
    * The computer the start is for (ADR-134): a draft's own, captured with
    * its text. `create_thread` is sent on that computer's client, never on
@@ -6545,6 +6574,7 @@ async function runStart(
           ...(input.startFromOrigin ? { start_from_origin: true } : {}),
           ...(input.chat ? { chat: true } : {}),
           ...(startId ? { start_id: startId } : {}),
+          ...(input.group ? { group: input.group } : {}),
         },
         input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
