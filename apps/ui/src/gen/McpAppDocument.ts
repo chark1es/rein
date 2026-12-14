@@ -41,4 +41,10 @@ permissions: McpAppPermissions,
 /**
  * Whether the app asked to be drawn with a border.
  */
-prefers_border?: boolean, };
+prefers_border?: boolean, 
+/**
+ * The full MCP `Tool` definition (name, `inputSchema`, ...) of the call
+ * that rendered the app, on the first part only, for the app's
+ * `hostContext.toolInfo`. `None` when the server no longer lists it.
+ */
+tool?: unknown, };

@@ -196,6 +196,13 @@ pub enum HubEvent {
         /// What happened to it.
         decision: rein_protocol::ApprovalDecision,
     },
+    /// One server's MCP Apps were turned on or off (ADR-149).
+    AppsChanged {
+        /// Server name.
+        server: String,
+        /// Whether its apps render now.
+        enabled: bool,
+    },
     /// MCP sync moved on (ADR-136); the server list may have changed too.
     SyncChanged {
         /// Where sync stands now.
@@ -1527,6 +1534,10 @@ impl McpHub {
         if !enabled && let Some(identity) = self.server_identity(&name).await {
             self.app_documents.forget_server(&identity);
         }
+        let _ = self.events.send(HubEvent::AppsChanged {
+            server: name.clone(),
+            enabled,
+        });
         self.list_servers()
             .await?
             .into_iter()

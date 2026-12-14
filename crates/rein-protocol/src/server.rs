@@ -1961,6 +1961,16 @@ pub enum Event {
         /// The status now.
         status: crate::mcp_sync::McpSyncStatus,
     },
+    /// One server's MCP Apps were turned on or off on this computer
+    /// (ADR-149). Transient: open apps of that server on this computer stop
+    /// at once; a reconnecting client learns the switch from the app request
+    /// it makes next.
+    McpAppsChanged {
+        /// Server name.
+        server: String,
+        /// Whether its apps render now.
+        enabled: bool,
+    },
     /// A pending shared MCP tool call was answered or expired.
     ///
     /// Transient for the same reason as

@@ -94,12 +94,28 @@ async fn resolve_app(
             format!("tool call {tool_call_id} in thread {thread_id} showed no MCP App"),
         ));
     };
+    // Apps turned off on this computer: a quiet refusal the client shows as
+    // such, before anything reaches the server.
+    if !conn.state.mcp.hub().apps_enabled(&app.server).await {
+        return Err(apps_off(&app.server));
+    }
     let scope = rein_mcp::session::McpScope::harness(
         harness,
         conn.state.mcp.hub().local_host().clone(),
         Some(thread_id.clone()),
     );
     Ok((scope, app))
+}
+
+/// The refusal for an app whose server's apps are off on this computer. The
+/// code is `conflict` and the message starts with "MCP Apps are off", which
+/// clients read to show a quiet line rather than a failure (ADR-149).
+fn apps_off(server: &str) -> ProtoError {
+    ProtoError::new(
+        rein_protocol::ProtoErrorCode::Conflict,
+        format!("MCP Apps are off for \"{server}\" on this computer"),
+        "Turn them on in Settings → MCP to show this app",
+    )
 }
 
 /// Answers one MCP App request for the app its thread journaled.
@@ -236,6 +252,7 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             decision,
         },
         HubEvent::SyncChanged { status } => Event::McpSyncChanged { status },
+        HubEvent::AppsChanged { server, enabled } => Event::McpAppsChanged { server, enabled },
         // Cache invalidation is internal; the UI learns the new list when it
         // asks for it.
         HubEvent::ToolsChanged { .. } => return None,
@@ -249,6 +266,13 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_off_is_a_conflict_clients_can_recognise() {
+        let error = apps_off("chart");
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::Conflict);
+        assert!(error.message.starts_with("MCP Apps are off"));
+    }
 
     #[test]
     fn only_this_computers_app_confirms_a_machine_for_mcp_secrets() {

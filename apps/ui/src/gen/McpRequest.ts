@@ -184,13 +184,9 @@ enabled: boolean, } | { "type": "read_app_document",
  */
 thread_id: ThreadId, 
 /**
- * Server namespace from [`McpAppRef::server`].
+ * The journaled tool call that carries the app.
  */
-server: string, 
-/**
- * `ui://` resource from [`McpAppRef::resource_uri`].
- */
-resource_uri: string, 
+tool_call_id: string, 
 /**
  * Byte offset of the part to read; `0` fetches the document.
  */
@@ -201,27 +197,27 @@ offset: number,
  */
 digest?: string, } | { "type": "get_app_tool", 
 /**
- * Thread whose MCP scope applies.
+ * Thread whose tool call rendered the app.
  */
 thread_id: ThreadId, 
 /**
- * The app's server.
+ * The journaled tool call that carries the app.
  */
-server: string, 
+tool_call_id: string, 
 /**
- * Unqualified tool name.
+ * Unqualified tool name on the app's own server.
  */
 tool: string, } | { "type": "call_app_tool", 
 /**
- * Thread whose MCP scope applies.
+ * Thread whose tool call rendered the app.
  */
 thread_id: ThreadId, 
 /**
- * The app's server.
+ * The journaled tool call that carries the app.
  */
-server: string, 
+tool_call_id: string, 
 /**
- * Unqualified tool name.
+ * Unqualified tool name on the app's own server.
  */
 tool: string, 
 /**
@@ -229,14 +225,14 @@ tool: string,
  */
 arguments: unknown, } | { "type": "read_app_resource", 
 /**
- * Thread whose MCP scope applies.
+ * Thread whose tool call rendered the app.
  */
 thread_id: ThreadId, 
 /**
- * The app's server.
+ * The journaled tool call that carries the app.
  */
-server: string, 
+tool_call_id: string, 
 /**
- * Resource URI as the server names it.
+ * A `ui://` resource URI on the app's own server.
  */
 uri: string, };

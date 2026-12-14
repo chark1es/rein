@@ -446,7 +446,15 @@ approval: McpShareApproval, } | { "type": "mcp_sync_changed",
 /**
  * The status now.
  */
-status: McpSyncStatus, } | { "type": "mcp_share_approval_resolved", 
+status: McpSyncStatus, } | { "type": "mcp_apps_changed", 
+/**
+ * Server name.
+ */
+server: string, 
+/**
+ * Whether its apps render now.
+ */
+enabled: boolean, } | { "type": "mcp_share_approval_resolved", 
 /**
  * Approval that is no longer pending.
  */

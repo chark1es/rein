@@ -443,8 +443,17 @@ async fn an_app_calls_only_its_own_servers_app_visible_tools() {
 async fn turning_apps_off_stops_the_view_but_not_the_tool() {
     let hub = hub().await;
     let scope = thread_scope("thr_off");
+    let mut events = hub.subscribe();
     let view = hub.set_apps_enabled("fixture", false).await.unwrap();
     assert!(!view.apps_enabled);
+    // Open apps hear about it at once.
+    let heard = loop {
+        match events.recv().await.unwrap() {
+            rein_mcp::hub::HubEvent::AppsChanged { server, enabled } => break (server, enabled),
+            _ => continue,
+        }
+    };
+    assert_eq!(heard, ("fixture".to_owned(), false));
     assert!(!hub.list_servers().await.unwrap()[0].apps_enabled);
 
     let result = call(&hub, &scope, "fixture__chart", json!({"values": []}))

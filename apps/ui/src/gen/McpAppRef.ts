@@ -14,6 +14,13 @@ export type McpAppRef = {
  */
 server: string, 
 /**
+ * The server's identity when the call ran: its registry id, or the
+ * sharing computer and name for a shared server. App requests are refused
+ * once a server of that name is a different one (removed and re-added,
+ * or replaced by another computer's share).
+ */
+server_id?: string, 
+/**
  * Tool name inside the server.
  */
 tool: string, 
