@@ -18,7 +18,7 @@
 //! A failed or stopped run's terminal is kept as long as a running one, so
 //! its output stays reachable; the settle itself never waits for any of it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -61,9 +61,54 @@ struct RunBook {
     active: Vec<Entry>,
     /// Exited or skipped, oldest first, at most [`KEEP_RUNS`].
     done: VecDeque<ProjectActionRun>,
+    /// How many times each thread settled. A worktree setup started before a
+    /// settle registers nothing after it.
+    settles: HashMap<ThreadId, u64>,
+}
+
+/// The settle count a worktree setup batch started under: a later settle of
+/// the same thread cancels the batch's pending steps.
+#[derive(Clone, Debug)]
+struct SetupGuard {
+    thread_id: ThreadId,
+    settles: u64,
 }
 
 impl RunBook {
+    /// How many times `thread_id` settled.
+    fn settles(&self, thread_id: &ThreadId) -> u64 {
+        self.settles.get(thread_id).copied().unwrap_or(0)
+    }
+
+    /// Whether `guard`'s thread settled since its batch started.
+    fn settled_since(&self, guard: Option<&SetupGuard>) -> bool {
+        guard.is_some_and(|guard| self.settles(&guard.thread_id) != guard.settles)
+    }
+
+    /// Records that `thread_id` settled and returns the terminals of its
+    /// running actions that stop on settle. One step under the book's lock,
+    /// so a setup step registered after it sees the settle and one registered
+    /// before it is in the list.
+    fn settle(&mut self, thread_id: &ThreadId) -> Vec<TerminalId> {
+        *self.settles.entry(thread_id.clone()).or_default() += 1;
+        self.stop_on_settle(thread_id)
+    }
+
+    /// Adds a started run unless `guard`'s thread settled since its batch
+    /// started. Returns whether it was added.
+    fn add_unless_settled(
+        &mut self,
+        run: ProjectActionRun,
+        stop_on_settle: bool,
+        guard: Option<&SetupGuard>,
+    ) -> bool {
+        if self.settled_since(guard) {
+            return false;
+        }
+        self.add(run, stop_on_settle);
+        true
+    }
+
     fn add(&mut self, run: ProjectActionRun, stop_on_settle: bool) {
         if run.terminal_id.is_some() && run.exit.is_none() {
             self.active.push(Entry {
@@ -194,6 +239,33 @@ pub struct Launch {
     pub args: Vec<String>,
     /// Variables to set for the shell.
     pub env: Vec<(String, String)>,
+    /// A batch file to write first, for a command of several lines under
+    /// `cmd.exe`; [`Launch::with_script`] names it in [`ACTION_ENV`].
+    pub script: Option<String>,
+}
+
+impl Launch {
+    /// Points [`ACTION_ENV`] at the batch file written for [`Launch::script`].
+    fn with_script(mut self, path: &Path) -> Self {
+        self.env = vec![(ACTION_ENV.to_owned(), format!("\"{}\"", path.display()))];
+        self
+    }
+}
+
+/// Writes a launch's batch file, when it has one. The file is removed when
+/// the returned path is dropped, once the command has ended.
+fn write_script(launch: Launch) -> std::io::Result<(Launch, Option<tempfile::TempPath>)> {
+    let Some(script) = launch.script.as_deref() else {
+        return Ok((launch, None));
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix("rein-action-")
+        .suffix(".cmd")
+        .tempfile()?;
+    std::io::Write::write_all(&mut file, script.as_bytes())?;
+    let path = file.into_temp_path();
+    let launch = launch.with_script(&path);
+    Ok((launch, Some(path)))
 }
 
 /// How `shell` runs `command` once and exits.
@@ -209,6 +281,12 @@ pub struct Launch {
 /// quote, so never re-quoted) expands it once and parses the result exactly
 /// as typed. `cmd.exe` expands variables only once, so a `%NAME%` inside the
 /// command stays as written.
+///
+/// `cmd.exe` also ends a command at the first line break, so a command of
+/// several lines would run only its first. Those go in a temporary batch
+/// file instead (`@echo off`, then each line), which runs every line the
+/// way the review showed them; inside a batch file `%NAME%` expands and a
+/// literal `%` is written `%%`.
 pub fn launch(shell: &str, command: &str) -> Launch {
     // Either separator, so a Windows path reads the same on every host.
     let name = shell
@@ -224,8 +302,18 @@ pub fn launch(shell: &str, command: &str) -> Launch {
             .chain([command.to_owned()])
             .collect(),
         env: Vec::new(),
+        script: None,
     };
     match name {
+        "cmd" if command.contains(['\n', '\r']) => Launch {
+            args: ["/d", "/v:off", "/s", "/c"]
+                .iter()
+                .map(|flag| (*flag).to_owned())
+                .chain([format!("%{ACTION_ENV}%")])
+                .collect(),
+            env: Vec::new(),
+            script: Some(batch_script(command)),
+        },
         "cmd" => Launch {
             args: ["/d", "/v:off", "/s", "/c"]
                 .iter()
@@ -233,11 +321,22 @@ pub fn launch(shell: &str, command: &str) -> Launch {
                 .chain([format!("%{ACTION_ENV}%")])
                 .collect(),
             env: vec![(ACTION_ENV.to_owned(), command.to_owned())],
+            script: None,
         },
         "pwsh" | "powershell" => one(&["-NoLogo", "-Command"]),
         "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" => one(&["-l", "-c"]),
         _ => one(&["-c"]),
     }
+}
+
+/// A batch file that runs `command`'s lines in order, without echoing them.
+fn batch_script(command: &str) -> String {
+    let mut script = String::from("@echo off\r\n");
+    for line in command.lines() {
+        script.push_str(line.trim_end_matches('\r'));
+        script.push_str("\r\n");
+    }
+    script
 }
 
 fn refusal_error(refusal: RunRefusal) -> ProtoError {
@@ -266,6 +365,8 @@ enum NotStarted {
     Refused(RunRefusal),
     /// The terminal could not be opened (recorded as skipped).
     SpawnFailed,
+    /// The thread settled while a setup step waited its turn.
+    Settled,
 }
 
 impl ProjectActions {
@@ -451,14 +552,26 @@ impl ProjectActions {
         trigger: ProjectActionTrigger,
         size: (u16, u16),
         device: &DeviceInfo,
+        guard: Option<&SetupGuard>,
     ) -> Result<(ProjectActionRun, JoinHandle<Option<TerminalExit>>), NotStarted> {
         let (config, action) = self
             .launch_approved(folder, approval, action)
             .await
             .map_err(NotStarted::Refused)?;
+        if lock(&self.runs).settled_since(guard) {
+            return Err(NotStarted::Settled);
+        }
         let mut run = self.new_run(&action, &config, thread_id.clone(), trigger);
         let shell = crate::terminal::default_shell();
-        let launch = launch(&shell, &action.command);
+        let (launch, script) = match write_script(launch(&shell, &action.command)) {
+            Ok(written) => written,
+            Err(error) => {
+                tracing::warn!(%error, action = %action.name, "could not write a project action's batch file");
+                run.skipped = Some(ProjectActionSkip::SpawnFailed);
+                self.record(run, false);
+                return Err(NotStarted::SpawnFailed);
+            }
+        };
         let spec = OpenSpec {
             thread_id,
             host: self.host.clone(),
@@ -480,10 +593,19 @@ impl ProjectActions {
         };
         run.terminal_id = Some(terminal.terminal_id.clone());
         let watch = self.terminals.exit_watch(&terminal.terminal_id);
-        self.record(run.clone(), action.stop_on_settle);
+        // A settle that came while the terminal opened has already looked for
+        // the thread's terminals, so this one closes itself.
+        let added = lock(&self.runs).add_unless_settled(run.clone(), action.stop_on_settle, guard);
+        if !added {
+            let _ = self.terminals.close(&terminal.terminal_id).await;
+            return Err(NotStarted::Settled);
+        }
+        self.publish(&run);
         let this = Arc::clone(self);
         let run_id = run.run_id.clone();
         let waiter = tokio::spawn(async move {
+            // The batch file stays until the command ends.
+            let _script = script;
             let exit = match watch {
                 Some(mut watch) => watch
                     .wait_for(Option::is_some)
@@ -538,12 +660,14 @@ impl ProjectActions {
                 ProjectActionTrigger::Manual,
                 size,
                 device,
+                None,
             )
             .await
         {
             Ok((run, _)) => Ok(run),
             Err(NotStarted::Refused(refusal)) => Err(refusal_error(refusal)),
-            Err(NotStarted::SpawnFailed) => Err(ProtoError::new(
+            // A manual run has no setup guard, so only a spawn failure is left.
+            Err(NotStarted::Settled | NotStarted::SpawnFailed) => Err(ProtoError::new(
                 ProtoErrorCode::Internal,
                 format!("the terminal for {name} could not be started"),
                 "Check that the computer's default shell works, then try again",
@@ -612,7 +736,18 @@ impl ProjectActions {
             _ => None,
         };
         let device = automatic_device();
+        // Setup belongs to a thread that is still working: once it settles,
+        // the steps still waiting their turn never start (a dev server that
+        // stops on settle must not outlive the settle).
+        let guard = (trigger == ProjectActionTrigger::WorktreeCreate).then(|| SetupGuard {
+            thread_id: thread_id.clone(),
+            settles: lock(&self.runs).settles(thread_id),
+        });
         for action in actions {
+            if lock(&self.runs).settled_since(guard.as_ref()) {
+                tracing::info!(%thread_id, "the thread settled; its remaining setup steps do not start");
+                return;
+            }
             let started = match &approval {
                 Some(approval) => {
                     self.start(
@@ -623,6 +758,7 @@ impl ProjectActions {
                         trigger,
                         (AUTO_COLS, AUTO_ROWS),
                         &device,
+                        guard.as_ref(),
                     )
                     .await
                 }
@@ -641,6 +777,7 @@ impl ProjectActions {
                     continue;
                 }
                 Err(NotStarted::SpawnFailed) => continue,
+                Err(NotStarted::Settled) => return,
             };
             let Some(timeout) = timeout else {
                 let _ = waiter.await;
@@ -695,7 +832,7 @@ impl ProjectActions {
     async fn thread_settled(self: &Arc<Self>, thread_id: ThreadId) {
         #[cfg(test)]
         self.wait_for_settle_hold().await;
-        let stop = lock(&self.runs).stop_on_settle(&thread_id);
+        let stop = lock(&self.runs).settle(&thread_id);
         for terminal in stop {
             let _ = self.terminals.close(&terminal).await;
         }
@@ -863,6 +1000,62 @@ mod tests {
         assert_eq!(book.done.back().map(|run| run.run_id.as_str()), Some("dev"));
     }
 
+    /// A settle and a setup step registering its terminal are ordered under
+    /// one lock: a step registered before the settle is in its stop list, and
+    /// one registered after it is refused.
+    #[test]
+    fn a_setup_step_registered_after_a_settle_is_refused() {
+        let thread = ThreadId::new("t");
+        let mut book = RunBook::default();
+        let guard = SetupGuard {
+            thread_id: thread.clone(),
+            settles: book.settles(&thread),
+        };
+        assert!(book.add_unless_settled(run("a", Some("term_a"), "t"), true, Some(&guard)));
+        assert_eq!(book.settle(&thread), vec![TerminalId::new("term_a")]);
+        assert!(book.settled_since(Some(&guard)));
+        assert!(!book.add_unless_settled(run("b", Some("term_b"), "t"), true, Some(&guard)));
+        assert!(book.list(None).iter().all(|run| run.run_id != "b"));
+        // Another thread's settle and unguarded runs are unaffected.
+        assert!(!book.settled_since(None));
+        assert!(book.add_unless_settled(run("c", Some("term_c"), "t"), true, None));
+        let other = SetupGuard {
+            thread_id: ThreadId::new("u"),
+            settles: 0,
+        };
+        assert!(!book.settled_since(Some(&other)));
+    }
+
+    /// `cmd.exe` stops at a line break, so a command of several lines runs
+    /// from a batch file that holds every line; other shells take it as is.
+    #[test]
+    fn a_multi_line_command_runs_every_line_under_cmd() {
+        let command = "bun install\nbun run build\r\n";
+        let plain = launch("C:\\Windows\\System32\\cmd.exe", command);
+        assert_eq!(plain.args, ["/d", "/v:off", "/s", "/c", "%REIN_ACTION%"]);
+        assert_eq!(
+            plain.script.as_deref(),
+            Some("@echo off\r\nbun install\r\nbun run build\r\n")
+        );
+        let (written, path) = write_script(plain).expect("batch file");
+        let path = path.expect("a batch file was written");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "@echo off\r\nbun install\r\nbun run build\r\n"
+        );
+        assert_eq!(
+            written.env,
+            [(ACTION_ENV.to_owned(), format!("\"{}\"", path.display()))]
+        );
+        let kept = path.to_path_buf();
+        drop(path);
+        assert!(!kept.exists(), "the batch file goes with the run");
+
+        assert_eq!(launch("/bin/bash", command).script, None);
+        assert_eq!(launch("pwsh", command).script, None);
+        assert_eq!(launch("cmd.exe", "bun install").script, None);
+    }
+
     #[test]
     fn each_shell_gets_its_own_run_once_form() {
         let args = |shell: &str, command: &str| launch(shell, command).args;
@@ -953,6 +1146,44 @@ mod tests {
         assert_eq!(hello.trim_end(), "hi x y");
         let echoed = std::fs::read_to_string(echoed).unwrap();
         assert_eq!(echoed.trim_end(), r#""a b""#);
+    }
+
+    /// Every line of a multi-line command runs under a real `cmd.exe`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_runs_every_line_of_a_multi_line_command() {
+        use crate::terminal::TracingAudit;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+        let (launch, _script) =
+            write_script(launch(&shell, "echo one>one.txt\necho two>two.txt")).unwrap();
+        let host = HostId::new("h");
+        let terminals = TerminalManager::new(host.clone(), Arc::new(TracingAudit));
+        let opened = terminals
+            .open(
+                OpenSpec {
+                    thread_id: None,
+                    host,
+                    cwd: dir.path().display().to_string(),
+                    shell: Some(shell),
+                    args: launch.args,
+                    env: launch.env,
+                    cols: 80,
+                    rows: 24,
+                },
+                &automatic_device(),
+            )
+            .await
+            .expect("open");
+        let mut exit = terminals.exit_watch(&opened.terminal_id).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(30), exit.wait_for(Option::is_some))
+            .await
+            .expect("cmd exits")
+            .unwrap()
+            .clone();
+        assert_eq!(exit.map(|exit| exit.status), Some(0));
+        assert!(dir.path().join("one.txt").exists());
+        assert!(dir.path().join("two.txt").exists());
     }
 
     /// Worktree setup runs its steps one after the other with no viewer
@@ -1310,6 +1541,52 @@ mod tests {
             assert_eq!(second.thread_id.as_ref(), Some(&thread));
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(!dir.join("second-ran").exists());
+        }
+
+        /// The thread settles while a long install runs: the dev server queued
+        /// behind it (which stops on settle) never starts.
+        #[tokio::test]
+        async fn settling_during_setup_cancels_the_steps_still_waiting() {
+            let fixture = fixture_with(
+                |outside| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Install", "command": wait_for_go(outside), "runOnWorktreeCreate": true},
+                        {"name": "Dev", "command": "touch dev-ran; sleep 30", "runOnWorktreeCreate": true, "stopOnSettle": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let (thread, dir) = fixture.thread(true).await;
+            fixture
+                .until("the install runs", |runs| {
+                    named(runs, "Install").is_some_and(|run| run.terminal_id.is_some())
+                })
+                .await;
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            // The settle's own work has run once the thread counts as settled.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while lock(&fixture.actions.runs).settles(&thread) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the settle reaches the runner");
+            fixture.go();
+            fixture
+                .until("the install ends", |runs| {
+                    named(runs, "Install").is_some_and(|run| run.exit.is_some())
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let runs = fixture.actions.runs(Some(&thread));
+            assert!(named(&runs, "Dev").is_none(), "{runs:?}");
+            assert!(!dir.join("dev-ran").exists());
         }
 
         /// One settle's cleanup blocks the daemon-wide queue; the next
