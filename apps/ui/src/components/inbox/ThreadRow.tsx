@@ -376,6 +376,11 @@ export function ThreadRow({
           tabIndex={tabStop ? 0 : -1}
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onMouseDown={(event) => {
+            // A Shift- or Cmd/Ctrl-click picks rows; it must not also select
+            // the list's text, as a browser does by default.
+            if (rowClickIntent(event, false) !== "open") event.preventDefault();
+          }}
           onClick={(event) => {
             const intent = rowClickIntent(event, selectMode);
             if (intent === "open") {
@@ -508,7 +513,8 @@ export function ThreadRow({
             </span>
           </span>
         </MenuContextTrigger>
-        <span className="q-row-tools">
+        {/* In Select mode a tap picks the row; its own actions step aside. */}
+        <span className="q-row-tools" hidden={selectMode}>
           {rowAction && RowActionIcon ? (
             <Tip label={rowAction.label} command={shortcut(rowAction.command)}>
               <button

@@ -122,6 +122,18 @@ describe("picking threads in the sidebar (ADR-146)", () => {
     expect(option("a2").getAttribute("aria-selected")).toBe("true");
   });
 
+  it("a Shift- or Ctrl-press does not select the list's text, a plain one does", () => {
+    renderList();
+    const press = (init: MouseEventInit) => {
+      const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true, ...init });
+      option("a2").dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(press({ shiftKey: true })).toBe(true);
+    expect(press({ ctrlKey: true })).toBe(true);
+    expect(press({})).toBe(false);
+  });
+
   it("a plain click lets go of the selection and opens the row", () => {
     renderList();
     fireEvent.click(option("a2"), { ctrlKey: true });
@@ -238,6 +250,10 @@ describe("the phone's Select mode (ADR-146)", () => {
     fireEvent.click(option("a3"));
     fireEvent.click(option("p1"));
     expect(picked()).toEqual(["p1", "a1"]);
+    // The rows' own actions step aside while a tap picks.
+    expect(option("a1").parentElement?.querySelector(".q-row-tools")?.hasAttribute("hidden")).toBe(
+      true,
+    );
     // Pin applies to one of the two, so it says so.
     expect(screen.getByRole("button", { name: "Pin (1)" })).toBeTruthy();
     await act(async () => {
