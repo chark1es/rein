@@ -163,7 +163,16 @@ pub fn run() {
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_opener::init())
+        // No click handler injected into pages: it would run in every
+        // webview, browser tabs too, and cancel their `target="_blank"` links
+        // before asking for a permission tabs lack (ADR-148). The main view
+        // hands its own new-window links to the opener itself
+        // (`installExternalLinks` in the view).
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_deep_link::init())
         // The OS notification channel. Clicks come back through
         // `rein://notification-click` below.
@@ -241,6 +250,7 @@ pub fn run() {
             browser::browser_screenshot,
             browser::browser_close,
             browser::browser_close_all,
+            browser::browser_policy,
         ]))
         .setup(move |app| {
             let handle = app.handle().clone();

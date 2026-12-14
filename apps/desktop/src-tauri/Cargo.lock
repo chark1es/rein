@@ -3310,6 +3310,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
+ "url",
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",
