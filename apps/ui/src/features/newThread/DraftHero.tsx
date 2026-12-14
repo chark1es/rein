@@ -162,6 +162,94 @@ export function DraftHeroProjectHeading({
 }
 
 /**
+ * The name as it fits in `room` px: whole when it does, else the longest
+ * start of it that fits with an ellipsis after it. `rights` are each
+ * character's right edge, measured unclipped from the name's left. The
+ * phone heading shortens the name itself rather than letting the browser
+ * clip it: a clipped name keeps its full box, so up to a character's width
+ * of blank would sit between the "…" and the "?" after it.
+ */
+export function fitName(
+  label: string,
+  rights: readonly number[],
+  ellipsis: number,
+  room: number,
+): string {
+  if (rights.length === 0 || (rights.at(-1) ?? 0) <= room) return label;
+  let fit = 0;
+  for (let index = 0; index < rights.length; index += 1) {
+    if ((rights[index] ?? 0) + ellipsis > room) break;
+    fit = index + 1;
+  }
+  return `${label.slice(0, fit)}…`;
+}
+
+/**
+ * The phone heading's project name, shortened to the room its line leaves
+ * after the words around it (see `fitName`); again when that room changes.
+ * Elsewhere (and before anything is measured) the whole name.
+ */
+function useFittedName(ref: { current: HTMLElement | null }, label: string, active: boolean) {
+  const [shown, setShown] = useState(label);
+  useLayoutEffect(() => {
+    const name = ref.current;
+    const body = name?.closest<HTMLElement>(".q-ph-hero-body");
+    const button = name?.parentElement;
+    const line = button?.parentElement;
+    if (!active || !name || !body || !button || !line) {
+      setShown(label);
+      return;
+    }
+    const measure = () => {
+      // Until it is measured, the whole of the current name.
+      setShown(label);
+      const style = getComputedStyle(name);
+      const probe = document.createElement("span");
+      probe.style.cssText =
+        "position:absolute;visibility:hidden;white-space:pre;left:-9999px;top:0";
+      for (const key of ["fontFamily", "fontSize", "fontWeight", "letterSpacing"] as const) {
+        probe.style[key] = style[key];
+      }
+      const text = document.createTextNode(label);
+      const dots = document.createElement("span");
+      dots.textContent = "…";
+      probe.append(text, dots);
+      document.body.append(probe);
+      try {
+        const left = probe.getBoundingClientRect().left;
+        const range = document.createRange();
+        if (typeof range.getBoundingClientRect !== "function") return;
+        const rights: number[] = [];
+        for (let index = 0; index < text.length; index += 1) {
+          range.setStart(text, index);
+          range.setEnd(text, index + 1);
+          rights.push(range.getBoundingClientRect().right - left);
+        }
+        // The line's room: the heading's width, less the words beside the
+        // name and the picker's own cap.
+        const others = [...line.children]
+          .filter((child) => child !== button)
+          .reduce((sum, child) => sum + child.getBoundingClientRect().width, 0);
+        const cap = Number.parseFloat(getComputedStyle(button).maxWidth);
+        // A pixel to spare: subpixel widths must not clip the shortened name.
+        const room = Math.min(body.clientWidth - others, Number.isNaN(cap) ? Infinity : cap) - 1;
+        if (room <= 0 || rights.length === 0) return;
+        setShown(fitName(label, rights, dots.getBoundingClientRect().width, room));
+      } finally {
+        probe.remove();
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    // The heading's width, not the line's: the line follows the name.
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [ref, label, active]);
+  return shown;
+}
+
+/**
  * The project in the heading, T3 Code's inline picker: the name in the
  * heading's own text, underlined on hover and while open. On a desktop it
  * opens a searchable list under it; on a phone it opens the full-screen
@@ -182,6 +270,7 @@ export function DraftProjectPicker({
   const { t } = useTranslation("dialogs");
   const [open, setOpen] = useState(false);
   const nameRef = useRef<HTMLSpanElement | null>(null);
+  const shown = useFittedName(nameRef, label, phone);
   const ariaLabel = t("newThread.changeProjectNamed", { name: label });
   // In whatever type it sits in: the heading's, or the 14 px line under it.
   const className = "q-hero-picker";
@@ -189,12 +278,12 @@ export function DraftProjectPicker({
   // English sentence), as T3's DraftProjectName does.
   const name = (
     <span ref={nameRef} dir="auto" className="min-w-0 truncate">
-      {label}
+      {shown}
     </span>
   );
   if (phone) {
     return (
-      <NameTip name={label} nameRef={nameRef}>
+      <NameTip name={label} nameRef={nameRef} cut={shown !== label}>
         <button
           type="button"
           className={className}
@@ -247,11 +336,14 @@ export function DraftProjectPicker({
 function NameTip({
   name,
   nameRef,
+  cut = false,
   disabled = false,
   children,
 }: {
   name: string;
   nameRef: { current: HTMLElement | null };
+  /** The name is shown shortened (the phone heading shortens it itself). */
+  cut?: boolean;
   disabled?: boolean;
   children: ReactElement;
 }) {
@@ -264,7 +356,7 @@ function NameTip({
       container={typeof document === "undefined" ? null : document.body}
       onOpenChange={(next, details) => {
         const node = nameRef.current;
-        if (next && node && node.scrollWidth <= node.clientWidth) details.cancel();
+        if (next && !cut && node && node.scrollWidth <= node.clientWidth) details.cancel();
       }}
     >
       <TooltipTrigger render={children} />

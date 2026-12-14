@@ -93,7 +93,13 @@ vi.mock("@/features/projects/store", async (importOriginal) => {
   };
 });
 
-import { DraftHero, DraftHeroProjectHeading, PhoneDraftHero, useDockTransition } from "./DraftHero";
+import {
+  DraftHero,
+  DraftHeroProjectHeading,
+  fitName,
+  PhoneDraftHero,
+  useDockTransition,
+} from "./DraftHero";
 
 function host(hostId: string, name: string): HostSummary {
   return {
@@ -460,5 +466,24 @@ describe("useDockTransition", () => {
     const view = render(<Composer docked={false} />);
     view.rerender(<Composer docked />);
     expect(animate).not.toHaveBeenCalled();
+  });
+});
+
+describe("fitName", () => {
+  // Characters 12 px wide; an 8 px ellipsis.
+  const rights = Array.from({ length: 20 }, (_, index) => (index + 1) * 12);
+  const name = "abcdefghijklmnopqrst";
+
+  it("keeps a name that fits whole", () => {
+    expect(fitName(name, rights, 8, 240)).toBe(name);
+  });
+
+  it("shortens to what fits with the ellipsis, so its box ends where its text does", () => {
+    // Seven characters (84 px) and the ellipsis (92 px) fit in 100 px.
+    expect(fitName(name, rights, 8, 100)).toBe("abcdefg…");
+  });
+
+  it("keeps at least the ellipsis when not even one character fits", () => {
+    expect(fitName(name, rights, 8, 10)).toBe("…");
   });
 });
