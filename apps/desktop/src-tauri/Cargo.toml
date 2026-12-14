@@ -42,10 +42,25 @@ tokio = { version = "1.54.1", features = ["sync", "time", "net", "io-util"] }
 tokio = { version = "1.54.1", features = ["rt"] }
 tempfile = "3.27.0"
 
+# The built-in browser's tabs are child webviews of the main window
+# (ADR-148): Tauri's multiwebview API, on macOS and Windows only. Linux
+# would pack them into a GtkBox and lose the main view's edge resizing.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+tauri = { version = "2.12.0", features = ["tray-icon", "unstable"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+# Browser tab screenshots (ADR-148): WebView2's CapturePreview, through the
+# same webview2-com and windows versions wry uses.
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -68,6 +83,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
     "objc2-core-foundation",
+    "NSBitmapImageRep",
+    "NSImage",
+    "NSImageRep",
     "NSButton",
     "NSControl",
     "NSEvent",
@@ -78,8 +96,19 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSData",
+    "NSDictionary",
+    "NSError",
     "NSGeometry",
     "NSProcessInfo",
     "NSString",
     "NSUserDefaults",
+] }
+# Browser tab screenshots (ADR-148).
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "WKSnapshotConfiguration",
+    "WKWebView",
 ] }
