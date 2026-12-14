@@ -955,6 +955,51 @@ mod tests {
         assert_eq!(echoed.trim_end(), r#""a b""#);
     }
 
+    /// Worktree setup runs its steps one after the other with no viewer
+    /// attached, on every platform: the first step's exit must be published
+    /// by itself (on Windows the console never closes its output on its own),
+    /// or the second step never starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_setup_step_starts_after_the_first_with_no_viewer() {
+        use crate::terminal::TracingAudit;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(rein_protocol::PROJECT_CONFIG_FILE),
+            serde_json::json!({"scripts": [
+                {"name": "One", "command": "echo one>one.txt", "runOnWorktreeCreate": true},
+                {"name": "Two", "command": "echo two>two.txt", "runOnWorktreeCreate": true}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let host = HostId::new("h");
+        let store = Arc::new(ProjectConfigStore::in_memory());
+        let hash = read_folder(dir.path()).hash.expect("hash");
+        store.set_trust(dir.path(), Some(&hash)).expect("approve");
+        let terminals = Arc::new(TerminalManager::new(host.clone(), Arc::new(TracingAudit)));
+        let actions = Arc::new(ProjectActions::new(host, store, terminals));
+        let thread = ThreadId::new("thr_setup");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            actions.worktree_created(thread.clone(), dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("both setup steps finish: {:?}", actions.runs(None)));
+        let runs = actions.runs(Some(&thread));
+        let step = |name: &str| {
+            runs.iter()
+                .find(|run| run.action == name)
+                .unwrap_or_else(|| panic!("{name} ran: {runs:?}"))
+                .clone()
+        };
+        let (one, two) = (step("One"), step("Two"));
+        assert_eq!(one.exit.as_ref().map(|exit| exit.status), Some(0));
+        assert_eq!(two.exit.as_ref().map(|exit| exit.status), Some(0));
+        assert!(two.started_at >= one.exit.as_ref().unwrap().at);
+        assert!(dir.path().join("one.txt").exists());
+        assert!(dir.path().join("two.txt").exists());
+    }
+
     /// Everything that runs real commands through a POSIX shell: a git
     /// repository, a thread manager wired like the daemon's, and its hooks.
     #[cfg(unix)]
