@@ -3,6 +3,16 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
+  **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
+  computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
+  A computer that is out of reach takes the name the next time it connects. Leave the name empty,
+  or run `reind name --reset`, to use the computer's host name again (ADR-141).
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers

@@ -67,6 +67,31 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+## Naming a computer
+
+A computer goes by its host name until you name it (ADR-141). To rename it, use the pencil on its
+row in **Settings → Hosts**, **Rename …** in the hosts menu (for the computer in use), or its row
+in Settings → Devices, or run this on the computer itself:
+
+```sh
+reind name               # print the name
+reind name "Big box"     # rename it (at most 64 characters, one line)
+reind name --reset       # use the host name again
+```
+
+`reind name` works whether or not rein is running; a running computer picks the name up within
+two seconds. Every device shows the new name at once: the sidebar's folder headers and row chips,
+the hosts menu and Settings. Leaving the name empty in the dialog gives the computer its host
+name back.
+
+The computer keeps its name. While this device is connected to it, a rename goes to the computer,
+which tells your other devices and rein-connect. A computer that is out of reach is renamed on
+rein-connect, and takes the name the next time it connects. If it was also renamed on the computer
+itself meanwhile (with `reind name`), the computer's name wins. A computer running an older rein
+can still be renamed through rein-connect, for your other devices; update it to rename it from
+there too. Renaming a computer never moves its threads, projects or shared MCP servers: those
+belong to its host, which keeps its host name underneath.
+
 ## Removing a computer on this device
 
 Settings → Hosts → **Remove from this device** stops connecting to a computer here and forgets the
