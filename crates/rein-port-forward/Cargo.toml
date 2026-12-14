@@ -1,0 +1,16 @@
+[package]
+name = "rein-port-forward"
+# Spelled out rather than inherited: the desktop and phone shells are not in
+# this workspace and use this crate by path.
+version = "2.6.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/chark1es/rein"
+description = "A loopback listener that hands each connection to the app, for preview tunnels (ADR-158)"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+rein-protocol = { path = "../rein-protocol" }

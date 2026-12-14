@@ -14,6 +14,18 @@ All notable changes to rein are recorded here. The format follows
   keeps a newer one), starts it, and connects through an SSH tunnel the app keeps open and
   reconnects after sleep. **Remove** revokes this app on the computer and closes the tunnel.
   Linux and macOS computers. See docs/computers.md (ADR-142).
+- **See a dev server running on another computer, from any device.** When the agent or a terminal
+  in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
+  `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
+  through a local forward on the desktop and phone apps, which carry the page over the same
+  encrypted connection (hot reload included). The phone's button reads **Open on this device**.
+  The hosted web app lists the servers and says to open them in the desktop or phone app. Each
+  computer has a **Preview tunnel** switch in **Settings → Sharing & access**, on by default;
+  opening a server from another device needs terminal access. The computer checks that the port
+  still belongs to the thread right before each connection, and reaches it only on the address
+  the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
+  brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
+  looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
 - **A notice when a computer runs short.** When one of your computers is low on memory or disk
   space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
   and names the computer. It lists the agents using the most, with a **Stop** that ends one to

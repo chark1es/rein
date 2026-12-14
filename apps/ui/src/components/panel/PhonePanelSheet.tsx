@@ -196,12 +196,9 @@ export function PhonePanelSheet({
   const views = useSubagentViews(thread.thread_id);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
-  const tabState = tab === "preview" && !previewPath ? "changes" : tab;
+  const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
 
   useEffect(() => setTab(initialTab), [initialTab]);
-  useEffect(() => {
-    if (!previewPath && tab === "preview") setTab("changes");
-  }, [previewPath, tab]);
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
@@ -229,7 +226,7 @@ export function PhonePanelSheet({
           </div>
           <Tabs
             className="shrink-0 px-4 pb-2.5"
-            value={tabState}
+            value={tab}
             onValueChange={(value) => {
               if (value !== "changes" && value !== "preview" && value !== "subagents") return;
               if (value !== "changes") setPanelTab(value);
@@ -245,7 +242,10 @@ export function PhonePanelSheet({
                 {t("panel.changes")}
                 {files.length > 0 ? <TabsCount>{formatNumber(files.length)}</TabsCount> : null}
               </TabsTab>
-              {previewPath ? <TabsTab value="preview">{t("panel.preview")}</TabsTab> : null}
+              {/* Always a segment: with nothing open it lists the thread's dev
+                  servers or says why it can't (none running, the tunnel off,
+                  a computer to update), ADR-158. */}
+              <TabsTab value="preview">{t("panel.preview")}</TabsTab>
               <TabsTab value="subagents">
                 {t("panel.subagents")}
                 {subagents.total > 0 ? (
@@ -258,14 +258,15 @@ export function PhonePanelSheet({
             </TabsList>
           </Tabs>
 
-          {tabState === "preview" ? (
+          {tab === "preview" ? (
             <PreviewPanel
               key={`${thread.thread_id}:${previewPath ?? "empty"}`}
               thread={thread}
               path={previewPath}
+              server={previewServer}
               variant="phone"
             />
-          ) : tabState === "subagents" ? (
+          ) : tab === "subagents" ? (
             <div className="q-ph-body">
               <div className="q-ph-gh" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span>

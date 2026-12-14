@@ -32,6 +32,7 @@ mod legacy;
 mod lifecycle;
 mod log_file;
 mod platform;
+mod port_forward;
 mod preview;
 mod remote_update;
 mod remote_updates;
@@ -183,6 +184,7 @@ pub fn run() {
         .manage(DaemonState::default())
         .manage(Quitting::default())
         .manage(preview::PreviewStore::default())
+        .manage(port_forward::Forwards::default())
         .manage(remote_updates::RemoteUpdates::default())
         .manage(ssh::SshState::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
@@ -197,6 +199,14 @@ pub fn run() {
             preview::preview_capabilities,
             preview::preview_prepare,
             preview::preview_release,
+            port_forward::forward_listen,
+            port_forward::forward_next,
+            port_forward::forward_write,
+            port_forward::forward_credit,
+            port_forward::forward_eof,
+            port_forward::forward_close,
+            port_forward::forward_stop,
+            port_forward::forward_stop_all,
             commands::keychain_get,
             commands::keychain_set,
             commands::keychain_delete,

@@ -9,7 +9,8 @@
 //! 2       1     version     1
 //! 3       1     kind        BinaryKind (1 = pty_output, 2 = pty_snapshot,
 //!                           3 = pty_input, 4 = blob_chunk, 5 = ack,
-//!                           6 = resize)
+//!                           6 = resize, 7 = tunnel_data,
+//!                           8 = tunnel_ack)
 //! 4       4     stream_id   u32
 //! 8       8     seq         u64, per-stream monotonic
 //! 16      ...   payload     rest of the message
@@ -139,6 +140,12 @@ pub enum BinaryKind {
     Ack = 5,
     /// A PTY resize request.
     Resize = 6,
+    /// Bytes of a preview tunnel, in either direction (ADR-158). An empty
+    /// payload means the sender will write no more (a TCP half-close).
+    TunnelData = 7,
+    /// Credit for a preview tunnel: `seq` is the total payload bytes of
+    /// `tunnel_data` the receiver has consumed on that stream (ADR-158).
+    TunnelAck = 8,
 }
 
 impl BinaryKind {
@@ -151,6 +158,8 @@ impl BinaryKind {
             4 => Some(Self::BlobChunk),
             5 => Some(Self::Ack),
             6 => Some(Self::Resize),
+            7 => Some(Self::TunnelData),
+            8 => Some(Self::TunnelAck),
             _ => None,
         }
     }
@@ -268,6 +277,8 @@ mod tests {
             BinaryKind::BlobChunk,
             BinaryKind::Ack,
             BinaryKind::Resize,
+            BinaryKind::TunnelData,
+            BinaryKind::TunnelAck,
         ] {
             let frame = BinaryFrame {
                 kind,

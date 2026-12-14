@@ -838,7 +838,10 @@ pub trait HarnessSession: Send {
     ///
     /// The daemon reads it once, as the session goes live, to attribute
     /// memory and CPU to the thread and to raise the process's OOM score
-    /// (ADR-140). Adapters without a process of their own keep the default.
+    /// (ADR-140), and lists the ports this process's descendants listen on as
+    /// the thread's dev servers (ADR-158); the process's own ports are the
+    /// harness's, not the thread's. Adapters without a process of their own
+    /// keep the default.
     fn process_id(&self) -> Option<u32> {
         None
     }

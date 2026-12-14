@@ -12,6 +12,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { readActiveRemote } from "@/features/remote/active";
+import { PreviewTunnelSetting } from "@/features/servers/PreviewTunnelSetting";
 import type { HarnessKind, OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { absoluteDateTime } from "@/lib/format";
@@ -315,6 +316,8 @@ export function AccessSettings() {
           );
         })}
       </div>
+
+      <PreviewTunnelSetting />
 
       <ConfirmDialog
         open={Boolean(revoking)}
