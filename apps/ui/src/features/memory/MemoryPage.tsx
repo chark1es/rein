@@ -24,6 +24,7 @@ import { errorWords } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
+import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { CATEGORIES, categoryLabel, SCOPES, scopeKindLabel, scopeLabel } from "./labels";
 import { MemoryDetail } from "./MemoryDetail";
