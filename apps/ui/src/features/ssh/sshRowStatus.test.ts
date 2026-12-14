@@ -19,3 +19,13 @@ describe("an SSH computer's row in Settings → Hosts (ADR-142)", () => {
     expect(sshRowStatus("stopped", "online")).toEqual({ tone: "off", kind: "stopped" });
   });
 });
+
+describe("a computer that refused this app (ADR-142)", () => {
+  it("is refused, not connecting, when the connection stopped on a refusal over a healthy tunnel", () => {
+    expect(sshRowStatus("up", "offline", "unauthorized")).toEqual({ tone: "off", kind: "refused" });
+    expect(sshRowStatus("up", "offline", "forbidden")).toEqual({ tone: "off", kind: "refused" });
+    // A dropped link still reconnects by itself.
+    expect(sshRowStatus("up", "offline", "internal")).toEqual({ tone: "wait", kind: "connecting" });
+    expect(sshRowStatus("up", "offline", null)).toEqual({ tone: "wait", kind: "connecting" });
+  });
+});

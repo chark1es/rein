@@ -352,3 +352,66 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     expect(await cache.loadHost("journal:jrn_box")).toBeNull();
   });
 });
+
+describe("This computer's controls reach this desktop's own daemon alone (ADR-142)", () => {
+  const ADMIN = new Set([
+    "get_network_access",
+    "set_network_access",
+    "create_direct_pairing",
+    "cancel_direct_pairing",
+    "list_direct_devices",
+    "revoke_direct_device",
+  ]);
+  const adminTypes = (name: string) =>
+    clientNamed(name)
+      .requests.filter((body) => ADMIN.has(body.type))
+      .map((body) => body.type);
+
+  beforeEach(async () => {
+    window.localStorage.clear();
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    store.startConnection();
+    connectClient("local", journalReady("host_desk", "m_desk", "jrn_desk"));
+    await flush();
+    store.keepMachine(
+      BOX,
+      { name: "box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    connectClient("box", journalReady("host_box", null, "jrn_box"));
+    await flush();
+  });
+
+  it("while an SSH computer is in front, and after this one is back", async () => {
+    const network = await import("@/features/remote/networkAccessStore");
+    network.resetNetworkAccessStoreForTests();
+    const all = async () => {
+      await network.loadNetworkAccess();
+      await network.setNetworkAccess(true);
+      await network.createDirectPairing([]);
+      await network.loadDirectDevices();
+      await network.revokeDirectDevice("ab".repeat(32));
+      await network.cancelDirectPairing();
+    };
+    expect(store.focusMachine(BOX)).toBe(true);
+    expect(network.localClient()).toBe(clientNamed("local"));
+    await all();
+    expect(store.focusMachine("local")).toBe(true);
+    await all();
+    expect(adminTypes("box")).toEqual([]);
+    expect(adminTypes("local")).toHaveLength(12);
+  });
+
+  it("asks nothing when this desktop's own daemon is not connected", async () => {
+    const network = await import("@/features/remote/networkAccessStore");
+    network.resetNetworkAccessStoreForTests();
+    expect(store.focusMachine(BOX)).toBe(true);
+    store.releaseMachine("local");
+    expect(network.localClient()).toBeNull();
+    expect(await network.setNetworkAccess(true)).toBe(false);
+    expect(await network.createDirectPairing([])).toBeNull();
+    expect(adminTypes("box")).toEqual([]);
+  });
+});

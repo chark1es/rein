@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
+  clientFor: () => ({ request }),
+  connectedMachines: () => ["local"],
 }));
 
 import type { PairScope } from "@/gen";

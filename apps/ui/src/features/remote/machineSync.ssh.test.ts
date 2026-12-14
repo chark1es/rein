@@ -4,6 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const app = vi.hoisted(() => ({
   keep: vi.fn((_key: string, _info: { name: string }, _make: () => unknown) => undefined),
   release: vi.fn((_key: string) => undefined),
+  focus: vi.fn((_key: string) => true),
+  front: "local",
+  readyListeners: new Set<(key: string) => void>(),
+  clients: new Map<string, { name: string }>(),
   connected: [] as string[],
   elsewhere: {} as Record<string, { daemonMachineId: string | null }>,
   remote: {
@@ -13,12 +17,27 @@ const app = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  clientFor: (key: string) => app.clients.get(key) ?? null,
   connectedMachines: () => app.connected,
-  focusMachine: vi.fn(() => true),
-  getState: () => ({ focus: "local", elsewhere: app.elsewhere, daemonMachineId: "desk" }),
+  focusMachine: app.focus,
+  getState: () => ({ focus: app.front, elsewhere: app.elsewhere, daemonMachineId: "desk" }),
   keepMachine: app.keep,
+  onMachineReady: (listener: (key: string) => void) => {
+    app.readyListeners.add(listener);
+    return () => app.readyListeners.delete(listener);
+  },
   releaseMachine: app.release,
   store: { subscribe: () => () => undefined },
+}));
+
+const revokes = vi.hoisted(() => ({ calls: [] as Array<[string, unknown]> }));
+
+vi.mock("@/features/ssh/sshComputers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/ssh/sshComputers")>()),
+  revokeRetiredSshKeys: async (id: string, client: unknown) => {
+    revokes.calls.push([id, client]);
+    return true;
+  },
 }));
 
 vi.mock("@/lib/platform/phoneStart", () => ({ hasLocalDaemon: () => true }));
@@ -57,7 +76,7 @@ vi.mock("./remoteStore", () => ({
 
 import { resetSshComputersForTests } from "@/features/ssh/sshComputers";
 import type { SshComputer } from "@/lib/platform/sshShell";
-import { syncMachines } from "./machineSync";
+import { machinesOverSsh, startMachineSync, syncMachines, withoutSshTwins } from "./machineSync";
 
 function computer(id: string, patch: Partial<SshComputer> = {}): SshComputer {
   return {
@@ -73,9 +92,25 @@ function computer(id: string, patch: Partial<SshComputer> = {}): SshComputer {
 
 const kept = () => app.keep.mock.calls.map(([key]) => key);
 
+function account(id: string) {
+  return {
+    id,
+    name: id,
+    online: true,
+    last_seen: null,
+    daemon_device_id: `daemon-${id}`,
+    hosts: [{ id: `host-${id}`, name: id, kind: "host", distro: null, enabled: true }],
+    addresses: [],
+    account_trusted: true,
+  };
+}
+
 beforeEach(() => {
   app.keep.mockClear();
   app.release.mockClear();
+  app.focus.mockClear();
+  app.front = "local";
+  app.clients.clear();
   app.connected = ["local"];
   app.elsewhere = {};
   app.remote = { user: null, machines: [] };
@@ -109,16 +144,6 @@ describe("computers added over SSH stay connected (ADR-142)", () => {
   });
 
   it("shows a computer that is on the account and added over SSH once, as the SSH one", () => {
-    const account = (id: string) => ({
-      id,
-      name: id,
-      online: true,
-      last_seen: null,
-      daemon_device_id: `daemon-${id}`,
-      hosts: [{ id: `host-${id}`, name: id, kind: "host", distro: null, enabled: true }],
-      addresses: [],
-      account_trusted: true,
-    });
     app.remote = { user: { id: "u_1" }, machines: [account("m_box"), account("m_other")] };
     resetSshComputersForTests([computer("0123456789abcdef", { label: "box" })]);
     app.connected = ["local", "ssh:0123456789abcdef"];
@@ -128,5 +153,57 @@ describe("computers added over SSH stay connected (ADR-142)", () => {
     expect(kept()).toContain("ssh:0123456789abcdef");
     expect(kept()).toContain("machine:m_other");
     expect(kept()).not.toContain("machine:m_box");
+  });
+
+  it("brings the SSH connection to the front when the account's copy of it is there, and lets that one go", () => {
+    app.remote = { user: { id: "u_1" }, machines: [account("m_box")] };
+    resetSshComputersForTests([computer("0123456789abcdef", { label: "box" })]);
+    // The person was using box through the account, then added it over SSH.
+    app.front = "machine:m_box";
+    app.connected = ["machine:m_box", "local", "ssh:0123456789abcdef"];
+    app.elsewhere = { "ssh:0123456789abcdef": { daemonMachineId: "m_box" } };
+    syncMachines();
+    expect(app.focus).toHaveBeenCalledWith("ssh:0123456789abcdef");
+    expect(app.release).toHaveBeenCalledWith("machine:m_box");
+    expect(kept()).not.toContain("machine:m_box");
+  });
+
+  it("keeps the account's copy in front while the SSH one cannot come forward", () => {
+    app.remote = { user: { id: "u_1" }, machines: [account("m_box")] };
+    resetSshComputersForTests([computer("0123456789abcdef", { label: "box" })]);
+    app.front = "machine:m_box";
+    app.connected = ["machine:m_box", "local", "ssh:0123456789abcdef"];
+    app.elsewhere = { "ssh:0123456789abcdef": { daemonMachineId: "m_box" } };
+    app.focus.mockReturnValueOnce(false);
+    syncMachines();
+    expect(app.release).not.toHaveBeenCalledWith("machine:m_box");
+  });
+
+  it("lists a computer on the account once in Settings when it is also added over SSH", () => {
+    app.connected = ["local", "ssh:0123456789abcdef"];
+    app.elsewhere = { "ssh:0123456789abcdef": { daemonMachineId: "m_box" } };
+    const state = { focus: "local", elsewhere: app.elsewhere, daemonMachineId: "desk" };
+    const over = machinesOverSsh(state as never);
+    expect([...over]).toEqual([["m_box", "ssh:0123456789abcdef"]]);
+    const machines = [account("m_box"), account("m_other")];
+    expect(withoutSshTwins(machines, [...over.keys()].join(",")).map((m) => m.id)).toEqual([
+      "m_other",
+    ]);
+    expect(withoutSshTwins(machines, "")).toBe(machines);
+  });
+});
+
+describe("a key Pair again replaced is revoked on a later connect (ADR-142)", () => {
+  it("asks over each SSH computer's session when it says hello, and over nothing else", () => {
+    const box = { name: "box" };
+    app.clients.set("ssh:0123456789abcdef", box);
+    app.clients.set("machine:m_box", { name: "account" });
+    startMachineSync();
+    for (const listener of app.readyListeners) {
+      listener("ssh:0123456789abcdef");
+      listener("machine:m_box");
+      listener("local");
+    }
+    expect(revokes.calls).toEqual([["0123456789abcdef", box]]);
   });
 });

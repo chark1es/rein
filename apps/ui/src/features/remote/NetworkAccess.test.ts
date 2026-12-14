@@ -12,7 +12,10 @@ const host = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
+  clientFor: () => ({ request }),
+  connectedMachines: () => ["local"],
+  // This desktop's own daemon is the one these tests drive.
+  sliceFor: (_key: string, state: unknown) => state,
   useApp: (
     selector: (state: {
       connection: { status: string; transport: string };
