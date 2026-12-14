@@ -11,6 +11,10 @@ const mock = vi.hoisted(() => {
     localHostId: string | null;
     threads: Record<string, unknown>;
     logs: Record<string, unknown>;
+    /** One computer: the heading's project list reads these. */
+    focus: string | null;
+    elsewhere: Record<string, unknown>;
+    machines: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -24,6 +28,9 @@ const mock = vi.hoisted(() => {
     localHostId: null,
     threads: {},
     logs: {},
+    focus: null,
+    elsewhere: {},
+    machines: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
@@ -97,11 +104,17 @@ const mock = vi.hoisted(() => {
   };
 });
 
-vi.mock("@/features/projects/store", async (importOriginal) => ({
-  shortPath: (await importOriginal<typeof import("@/features/projects/store")>()).shortPath,
-  useProjects: (selector: (value: unknown) => unknown) =>
-    selector({ projects: mock.projects, home: mock.home }),
-}));
+vi.mock("@/features/projects/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/features/projects/store")>();
+  return {
+    shortPath: real.shortPath,
+    placesOf: real.placesOf,
+    useProjects: (selector: (value: unknown) => unknown) =>
+      selector({ projects: mock.projects, home: mock.home, byMachine: {} }),
+    // The heading's project list has its own test (DraftHero.test.tsx).
+    useProjectGroups: () => [],
+  };
+});
 
 // The computer chip has its own test; with one computer it is the host chip.
 vi.mock("./DraftMachineChip", async (importOriginal) => ({
@@ -128,6 +141,13 @@ vi.mock("@/lib/store/appStore", () => ({
   startRunning: (startId: string) => mock.running.has(startId),
   closeNewThread: mock.closeNewThread,
   openNewThread: mock.openNewThread,
+  // The heading's project list (`useProjectChooser`) with one computer.
+  connectedMachines: () => [],
+  sliceFor: (_key: string | null, state: unknown) => state,
+  openNewThreadOn: vi.fn(),
+  openNewChat: vi.fn(),
+  openAddProject: vi.fn(),
+  closeNewThreadChooser: vi.fn(),
   startIdsSupported: () => mock.startIds,
   newStartId: () => `start-${++mock.startCounter}`,
 }));
@@ -2237,8 +2257,14 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.change(textarea(), { target: { value: "api work" } });
 
-    // The project is picked in the heading, which names it.
-    expect(screen.getByRole("button", { name: /Change project/ })).toBeTruthy();
+    // The project is picked in the heading: its picker opens the project list.
+    const picker = screen.getByRole("button", { name: /Change project/ });
+    await act(async () => {
+      fireEvent.pointerDown(picker);
+      fireEvent.click(picker);
+    });
+    expect(await screen.findByRole("listbox", { name: "New thread in…" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
 
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "~/code/web" };
     view.rerender(<NewThreadView />);
