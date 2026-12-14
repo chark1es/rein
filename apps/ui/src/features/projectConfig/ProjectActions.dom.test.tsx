@@ -103,10 +103,12 @@ vi.mock("../projects/store", () => ({
 import { emitProjectActionFrame, setFrameFront } from "@/lib/client/frames";
 import { openThread } from "@/lib/store/appStore";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
+import { resetNoticesForTests, showRunOutput } from "./notices";
+import { runProjectAction } from "./ProjectActionsItems";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
-import { resetProjectConfigForTests, runProjectAction, showRunOutput } from "./store";
+import { resetProjectConfigForTests } from "./store";
 
 const summary = {
   thread_id: "thread_1",
@@ -161,6 +163,7 @@ beforeEach(() => {
   listed = [];
   vi.mocked(openThread).mockClear();
   resetProjectConfigForTests();
+  resetNoticesForTests();
   resetTerminalAttachesForTests();
 });
 
@@ -204,7 +207,7 @@ describe("project actions", () => {
     await waitFor(() => expect(hasQueuedTerminal("thread_1")).toBe(true));
   });
 
-  it("names a failed automatic run once, with a way to its output", () => {
+  it("names a failed automatic run once, with a way to its output", async () => {
     // The fake client stands in for the computer in front.
     setFrameFront(null);
     const run: ProjectActionRun = {
@@ -227,7 +230,7 @@ describe("project actions", () => {
         run: { ...run, exit: { status: 2, signal: null, at: "2026-01-01T00:01:00Z" } },
       });
     });
-    expect(toasts).toHaveLength(1);
+    await waitFor(() => expect(toasts).toHaveLength(1));
     expect(toasts[0]?.title).toBe("Clean failed with exit status 2");
     expect(toasts[0]?.action?.label).toBe("Show output");
 
@@ -242,10 +245,11 @@ describe("project actions", () => {
         },
       });
     });
-    expect(toasts[1]?.action?.label).toBe("Review");
+    await waitFor(() => expect(toasts[1]?.action?.label).toBe("Review"));
+    expect(toasts).toHaveLength(2);
   });
 
-  it("says nothing when a settle stops a running dev server", () => {
+  it("says nothing when a settle stops a running dev server", async () => {
     setFrameFront(null);
     const dev: ProjectActionRun = {
       run_id: "run_dev",
@@ -270,7 +274,19 @@ describe("project actions", () => {
         },
       });
     });
-    expect(toasts).toHaveLength(0);
+    // A real failure after it is said; the stop before it never was.
+    act(() => {
+      emitProjectActionFrame(client, {
+        run: {
+          ...dev,
+          run_id: "run_fail",
+          action: "Setup",
+          exit: { status: 1, signal: null, at: "2026-01-01T00:02:00Z" },
+        },
+      });
+    });
+    await waitFor(() => expect(toasts).toHaveLength(1));
+    expect(toasts[0]?.title).toBe("Setup failed with exit status 1");
   });
 
   it("stops offering a run's output once its terminal is gone", async () => {
@@ -347,7 +363,7 @@ describe("project actions", () => {
     expect(await screen.findByRole("menuitem", { name: /^Lint/ })).toBeTruthy();
   });
 
-  it("says once that one unapproved file's commands were skipped across threads", () => {
+  it("says once that one unapproved file's commands were skipped across threads", async () => {
     setFrameFront(null);
     const skip = (runId: string, threadId: string, action: string): ProjectActionRun => ({
       run_id: runId,
@@ -368,7 +384,7 @@ describe("project actions", () => {
       emitProjectActionFrame(client, { run: skip("s3", "thread_2", "Clean") });
     });
     // Each new skip replaces the toast before it: one stays on screen.
-    expect(toasts).toHaveLength(3);
+    await waitFor(() => expect(toasts).toHaveLength(3));
     expect(dismissed).toEqual(["toast_1", "toast_2"]);
     expect(toasts[2]?.title).toBe("3 commands from rein.json didn't run: it isn't approved");
     expect(toasts[2]?.description).toBe("In 2 threads");
@@ -380,6 +396,7 @@ describe("project actions", () => {
         run: { ...skip("s4", "thread_3", "Clean"), config_hash: "zzz" },
       });
     });
+    await waitFor(() => expect(toasts).toHaveLength(4));
     expect(dismissed).toHaveLength(2);
     expect(toasts[3]?.title).toBe("Clean didn't run on settle: rein.json isn't approved");
   });

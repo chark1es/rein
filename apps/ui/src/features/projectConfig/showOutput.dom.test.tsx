@@ -58,7 +58,7 @@ import { readNewThreadDraft, writeNewThreadDraft } from "@/lib/drafts";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog } from "@/lib/store/projection";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
-import { showRunOutput } from "./store";
+import { showRunOutput } from "./notices";
 
 const thread = {
   thread_id: "thread_1",

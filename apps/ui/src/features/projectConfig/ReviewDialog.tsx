@@ -26,18 +26,42 @@ import {
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { ProjectActionIcon, ProjectConfigView, ProjectConfigWarning } from "@/gen";
 import { tildePath } from "@/lib/format";
-import { useApp } from "@/lib/store/appStore";
+import { getClient, useApp } from "@/lib/store/appStore";
+import { runProjectAction } from "./ProjectActionsItems";
 import {
-  approveProjectConfig,
   closeReview,
   configKey,
+  failure,
   getProjectConfigState,
   loadProjectConfig,
+  putView,
   revokeProjectConfig,
-  runProjectAction,
   useProjectConfig,
   useProjectConfigState,
 } from "./store";
+
+/**
+ * Approves exactly the content `view` shows. A file that changed since is
+ * refused by the daemon, and the review shows the new content instead.
+ */
+export async function approveProjectConfig(view: ProjectConfigView): Promise<boolean> {
+  const client = getClient();
+  if (!view.hash) return false;
+  try {
+    const reply = await client.request({
+      type: "set_project_config_trust",
+      host: view.host,
+      path: view.path,
+      hash: view.hash,
+    });
+    putView(reply.view, client);
+    return true;
+  } catch (error) {
+    failure(error);
+    void loadProjectConfig(view.host, view.path);
+    return false;
+  }
+}
 
 const ICONS: Record<ProjectActionIcon, LucideIcon> = {
   play: PlayIcon,

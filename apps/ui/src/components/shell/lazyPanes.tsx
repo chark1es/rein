@@ -38,8 +38,10 @@ import { cn } from "@/lib/utils";
  *
  * Rarely opened screens without a large library load the same way, to keep
  * the startup bundle in its budget: Settings (every page, Hosts & devices
- * included), the Move to project and side question dialogs, and the
- * rein.json review.
+ * included), the Move to project and side question dialogs, and with them
+ * the rein.json review, the project actions menu's rows and what rein says
+ * about a run (ADR-147). Those ride in the thread extras chunk, which already
+ * holds what they use, so they add no chunk of their own.
  */
 
 /** A screen's code could not be fetched. */
@@ -99,7 +101,7 @@ const threadExtras = lazyPane(() =>
 );
 
 const projectConfigReview = lazyPane(() =>
-  import("@/features/projectConfig/ReviewDialog").then(
+  import("@/features/threads/ThreadExtrasDialogs").then(
     (module) => module?.ProjectConfigReviewDialog,
   ),
 );

@@ -7,6 +7,7 @@ import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type {
   Project,
+  ProjectConfigDefaults,
   ProjectConfigOverrides,
   ProjectConfigView,
   ProjectSettingSource,
@@ -16,13 +17,73 @@ import { tildePath } from "@/lib/format";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { useProjects } from "../projects/store";
 import {
+  failure,
+  getProjectConfigState,
+  loadProjectConfig,
   openReview,
+  putView,
   revokeProjectConfig,
-  saveProjectConfigDefaults,
-  saveProjectOverrides,
+  set,
   useProjectConfig,
-  useProjectConfigDefaults,
+  useProjectConfigState,
 } from "./store";
+
+/** Replaces the project's overrides on its computer. */
+export async function saveProjectOverrides(
+  view: ProjectConfigView,
+  overrides: ProjectConfigOverrides,
+): Promise<boolean> {
+  const client = getClient();
+  try {
+    const reply = await client.request({
+      type: "set_project_config_overrides",
+      host: view.host,
+      path: view.path,
+      overrides,
+    });
+    putView(reply.view, client);
+    return true;
+  } catch (error) {
+    failure(error);
+    return false;
+  }
+}
+
+/** This computer's settings for every project, read once per computer. */
+export function useProjectConfigDefaults(host: string | null): ProjectConfigDefaults | null {
+  const online = useApp((app) => app.connection.status === "online");
+  const client = getClient();
+  const defaults = useProjectConfigState((current) => current.defaults);
+  const current = defaults && defaults.client === client ? defaults.value : null;
+  const missing = current === null;
+  useEffect(() => {
+    if (!online || !host || !missing || !client.projectConfig) return;
+    void client
+      .request({ type: "get_project_config_defaults", host })
+      .then((reply) => set({ defaults: { value: reply.defaults, client } }))
+      .catch(() => undefined);
+  }, [online, host, missing, client]);
+  return current;
+}
+
+export async function saveProjectConfigDefaults(
+  host: string,
+  defaults: ProjectConfigDefaults,
+): Promise<void> {
+  const client = getClient();
+  try {
+    const reply = await client.request({ type: "set_project_config_defaults", host, defaults });
+    set({ defaults: { value: reply.defaults, client } });
+    // Every resolved setting may have moved: read each folder again.
+    for (const [key, entry] of Object.entries(getProjectConfigState().entries)) {
+      if (entry.client !== client) continue;
+      const [entryHost, path] = key.split("\u0000");
+      if (entryHost && path) void loadProjectConfig(entryHost, path);
+    }
+  } catch (error) {
+    failure(error);
+  }
+}
 
 type SubmoduleChoice = WorktreeSubmodules | "inherit";
 
