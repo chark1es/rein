@@ -710,6 +710,107 @@ async fn a_remote_hub_proxies_a_shared_server_over_the_secure_tunnel() {
     a.stop().await;
 }
 
+#[tokio::test]
+async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
+    // ADR-149: the owner sends a shared server's app document over the
+    // 512 KiB tunnel a part at a time; the thread's computer puts it back
+    // together and serves it to its own client in parts again.
+    let a_identity = DeviceIdentity::generate().expect("A identity");
+    let b_identity = DeviceIdentity::generate().expect("B identity");
+    let a_secure = Arc::new(SecureService::new(
+        SecureOptions::new(a_identity.clone())
+            .with_policy(PairingPolicy::new([b_identity.public().noise_public])),
+    ));
+    let b = boot_with_secure(None).await;
+    let b_host = b.mcp.hub().local_host().clone();
+    let a_devices = Arc::new(DeviceRegistry::in_memory());
+    a_devices
+        .register_host(
+            b_host.clone(),
+            b_identity.public().noise_public,
+            Some("dev_b".into()),
+        )
+        .expect("persist");
+    let a = boot_with_devices(Some(Arc::clone(&a_secure)), Some(a_devices)).await;
+    let a_host = a.mcp.hub().local_host().clone();
+
+    let upstream = start_http_upstream("apps").await;
+    let mut a_client = Client::connect(&a).await;
+    a_client.hello().await;
+    a_client
+        .mcp(McpRequest::Upsert {
+            input: http_server(upstream),
+        })
+        .await
+        .expect("upsert on A");
+    a_client
+        .mcp(McpRequest::Share {
+            name: "local".into(),
+            to_machine: b_host.clone(),
+            policy: McpSharePolicy::default(),
+        })
+        .await
+        .expect("share");
+    let tunnel = TransportMcpTunnel::new(TunnelConnection {
+        paths: vec![rein_transport::client::ClientPath::websocket(
+            TransportPathKind::Direct,
+            format!("ws://{}/secure-mcp", a.addr),
+        )],
+        identity: b_identity,
+        daemon_public: a_secure.public_identity().noise_public,
+        machine: b_host.clone(),
+        device_id: Some("dev_b".into()),
+    });
+    let hub = b.mcp.hub();
+    hub.register_remote("local", a_host.clone(), Arc::new(tunnel))
+        .await;
+
+    let identity = hub.server_identity("local").await;
+    assert_eq!(identity, Some(format!("remote:{a_host}/local")));
+    let app = rein_protocol::McpAppRef {
+        server: "local".into(),
+        server_id: identity,
+        tool: "chart".into(),
+        resource_uri: "ui://apps/chart.html".into(),
+        arguments: json!({}),
+        result: json!({}),
+    };
+    let scope = McpScope::harness(
+        HarnessKind::ClaudeCode,
+        b_host.clone(),
+        Some(rein_protocol::ThreadId::new("th_shared")),
+    );
+    let first = hub
+        .read_app_document(&scope, &app, 0, None)
+        .await
+        .expect("the shared app's first part");
+    assert!(first.total_bytes > 512 * 1024, "{}", first.total_bytes);
+    assert_eq!(first.prefers_border, Some(true));
+    let mut html = first.html.clone();
+    let mut next = first.next_offset;
+    while let Some(offset) = next {
+        let part = hub
+            .read_app_document(&scope, &app, offset, Some(&first.digest))
+            .await
+            .expect("a later part");
+        html.push_str(&part.html);
+        next = part.next_offset;
+    }
+    assert_eq!(html, big_app_html());
+
+    // A share from another computer under the same name is another server.
+    let mut elsewhere = app.clone();
+    elsewhere.server_id = Some("remote:host_other/local".into());
+    assert!(
+        hub.read_app_document(&scope, &elsewhere, 0, None)
+            .await
+            .is_err()
+    );
+
+    b.stop().await;
+    a.stop().await;
+}
+
 /// Owner A with one shared server and a hand-built tunnel from key `b`.
 struct TunnelRig {
     a: TestDaemon,
