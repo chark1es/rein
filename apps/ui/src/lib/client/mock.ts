@@ -4839,6 +4839,16 @@ class MockDaemon {
       request.type === "call_app_tool" ||
       request.type === "read_app_resource";
     const charts = this.mcpServers.find((entry) => entry.name === DEMO_APP_SERVER);
+    if (appRequest && !charts) {
+      // As a daemon answers once the app's server was removed (ADR-149).
+      this.err(
+        id,
+        "conflict",
+        `"${DEMO_APP_SERVER}" is not the server that showed this app any more`,
+        "Run the tool again to show its app",
+      );
+      return;
+    }
     if (appRequest && charts?.apps_enabled === false) {
       // As a daemon answers for a server whose apps are off (ADR-149).
       this.err(id, "conflict", `MCP Apps are off for "${DEMO_APP_SERVER}" on this computer`, null);
