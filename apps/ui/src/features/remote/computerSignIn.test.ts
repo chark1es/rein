@@ -555,6 +555,45 @@ describe("the machine this desktop's own daemon is signed in as (ADR-100)", () =
     expect(reported).toHaveBeenLastCalledWith(null);
     stop();
   });
+
+  it("seeds from an already-completed local handshake when a delayed watcher subscribes", async () => {
+    const { watchLocalComputerMachine } = await import("./localDaemon");
+    const reported = vi.fn();
+    const stop = watchLocalComputerMachine({
+      onReady: () => () => undefined,
+      currentReady: () => ({ daemonMachineId: "machine-early" }),
+      attached: () => true,
+      report: reported,
+    });
+    expect(reported).toHaveBeenCalledWith("machine-early");
+    stop();
+  });
+
+  it("retries loading boot watchers after a transient dynamic-import failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const { loadBootWatchers } = await import("@/bootWatchersLoader");
+      const start = vi.fn();
+      let attempts = 0;
+      const stop = loadBootWatchers(async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("chunk fetch failed");
+        return { startBootWatchers: start };
+      }, [50]);
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(attempts).toBe(1);
+      expect(start).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(attempts).toBe(2);
+      expect(start).toHaveBeenCalledTimes(1);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a desktop that waits for approval (ADR-121)", () => {

@@ -66,18 +66,6 @@
       "acp": "ACP",
       "proxied": "代理的 hub 条目"
     },
-    "status": {
-      "unreachable": "无法访问",
-      "sharedFrom": "由 {{host}} 共享",
-      "needsCredential": "需要凭据",
-      "ready": "正常",
-      "starting": "正在启动",
-      "error": "出错",
-      "disabled": "已关闭",
-      "remote": "远程",
-      "stopped": "已停止",
-      "waiting": "等待密钥"
-    },
     "caller": {
       "harnessThread": "{{harness}} · {{thread}}",
       "device": "此设备",
@@ -171,7 +159,6 @@
       "keepBothLabel": "保留 {{name}} 的两个版本",
       "keepBothName": "这台电脑上服务器的名称",
       "keepBoth": "两个都保留",
-      "resolveFailed": "无法解决冲突",
       "thisKey": "这台电脑的公钥：",
       "fingerprintLabel": "公钥指纹",
       "confirmSection": "确认电脑",
@@ -185,7 +172,6 @@
       "confirmDecline": "不是这台电脑",
       "keyChanged": "自你在这里确认它以来，它的公钥已更改。",
       "confirmLocalOnly": "请在这台电脑上的 rein 应用中回答。",
-      "confirmFailed": "无法确认这台电脑",
       "awaitingTitle": "正在等待密钥 — 请在你的另一台电脑上确认这台电脑",
       "awaitingBody": "在已有这些服务器的电脑上打开 rein 的 MCP 服务器。它会询问是否把密钥发送到这里，并显示这台电脑的公钥。请确认一致；之后这台电脑会请你接受那台电脑：",
       "awaitingOnTitle": "正在等待密钥 — 请在 {{machines}} 上接受这台电脑",

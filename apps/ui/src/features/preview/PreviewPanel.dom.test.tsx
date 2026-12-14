@@ -5,9 +5,14 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceFileRow } from "@/components/panel/WorkspaceFiles";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { FileEntry } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewFrame, previewReadyTimeoutMs } from "./PreviewPanel";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.previewPanel);
 
 const bridgeTimeout = previewReadyTimeoutMs(new TextEncoder().encode("<p>hi</p>").length);
 

@@ -79,14 +79,14 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
       ]) {
         calls.endpoint = endpoint;
         await expect(adoptDirectPairing(DIRECT)).rejects.toThrow(
-          i18n.t("pairing:add.errors.directLinkInsecure"),
+          i18n.t("shell:pairingLinkErrors.directLinkInsecure"),
         );
       }
     }
     expect(calls.forgetSavedTarget).not.toHaveBeenCalled();
     expect(calls.setSecret).not.toHaveBeenCalled();
     expect(calls.restartOnOwnWayIn).not.toHaveBeenCalled();
-    expect(i18n.t("pairing:add.errors.directLinkInsecure")).not.toContain("reind pair");
+    expect(i18n.t("shell:pairingLinkErrors.directLinkInsecure")).not.toContain("reind pair");
   });
 
   it("is taken over wss, the one socket the relay's policy allows", async () => {

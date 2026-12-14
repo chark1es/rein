@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgeIssueSummary, LinearIssueSummary } from "@/gen";
-import { i18n, setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 
 import {
   forgeIssueRow,
@@ -14,6 +14,8 @@ import {
   linearIssueRow,
   relativeIssueAge,
 } from "./store";
+
+await ensureNamespaces(["issues", "pullRequests"]);
 
 const repo = {
   forge: "github" as const,

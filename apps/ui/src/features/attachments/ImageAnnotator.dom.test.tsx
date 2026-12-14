@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   flattened: null as File | null,
@@ -18,6 +19,8 @@ vi.mock("./use-attachments", () => ({ replaceAttachmentFile: mocks.replace }));
 import type { Mark } from "./annotation";
 import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import { ImageAnnotator } from "./ImageAnnotator";
+
+await ensureNamespaces(["composer"]);
 
 const mark: Mark = {
   kind: "arrow",

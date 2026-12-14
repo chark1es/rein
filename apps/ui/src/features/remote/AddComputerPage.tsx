@@ -75,17 +75,26 @@ const PAIR_COMMAND = "reind pair";
  * it. Resolves an error to show, or null once the value was handed on.
  */
 function useSubmit(): (input: AddInput) => Promise<string | null> {
-  const { t } = useTranslation("pairing");
+  const { t } = useTranslation(["pairing", "shell"]);
   const signedIn = useRemote((state) => state.user !== null);
   return async (input) => {
     if (input.kind === "empty") return null;
     if (input.kind === "invalid") {
-      if (input.reason === "missingDaemonOrToken") return t("errors.missingDaemonOrToken");
-      // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
-      if (input.reason === "daemonLinkDevOnly" && isHostedWeb()) {
-        return t("add.errors.daemonLinkHosted");
+      if (input.reason === "missingDaemonOrToken") {
+        return t("shell:pairingErrors.missingDaemonOrToken");
       }
-      return t(`add.errors.${input.reason}`);
+      // The hosted app never sends anyone to `reind pair --direct` (ADR-098).
+      if (input.reason === "daemonLinkDevOnly") {
+        return t(
+          isHostedWeb()
+            ? "shell:pairingLinkErrors.daemonLinkHosted"
+            : "shell:pairingLinkErrors.daemonLinkDevOnly",
+        );
+      }
+      if (input.reason === "notPairingLink") {
+        return t("shell:pairingLinkErrors.notPairingLink");
+      }
+      return t("add.errors.notCode");
     }
     // A typed code carries no relay of its own; the claim needs this
     // device's rein-connect session.
@@ -127,7 +136,7 @@ type Scan = {
  * "Scan QR code" both start it. Closing the camera is not an error.
  */
 function useScan(): Scan {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const submit = useSubmit();
   const [scanning, setScanning] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -154,7 +163,7 @@ function useScan(): Scan {
       const input = readAddInput(content);
       setError(
         input.kind === "invalid" && input.reason !== "daemonLinkDevOnly"
-          ? t("errors.notPairingLink")
+          ? t("shell:pairingErrors.notPairingLink")
           : await submit(input),
       );
     } catch (failure) {
@@ -176,7 +185,7 @@ function useScan(): Scan {
  * preview is behind the webview), leaving a frame to aim with and a way out.
  */
 function ScanOverlay() {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const titleId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
 
@@ -629,7 +638,7 @@ function PairFirst({
   // the path matches what the person sees there.
   const pairingPath = [
     t("sidebar:footer.settings"),
-    t("settings:nav.sections.hosts"),
+    t("sidebar:settingsNav.sections.hosts"),
     t("settings:hosts.pairThroughRelay"),
   ].join(" → ");
   const retry = async () => {
@@ -727,7 +736,7 @@ function CodeCheckNotes() {
 
 /** A kept code check's note: open it again, or set it aside. */
 function KeptCheckNote({ record }: { record: CodeCheckRecord }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const machineId = record.active.machineId;
   // A check kept for another device key or relay cannot be shown again.
   const resumable = useRemote((state) => pendingCodeCheckFor(state, machineId) !== null);
@@ -758,7 +767,7 @@ function KeptCheckNote({ record }: { record: CodeCheckRecord }) {
 
 /** The code check on screen, left before it was finished. */
 function CodeCheckNote({ pending }: { pending: SasConfirm }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const titleId = useId();
   const name = pending.machineName;
   return (
@@ -800,7 +809,7 @@ function CodeCheckNote({ pending }: { pending: SasConfirm }) {
  * claim goes on from here: the claim screen, then the code check.
  */
 function ResumePairing({ raw }: { raw: string }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const machines = useRemote((state) => state.machines);
   const payload = parseConnectPairing(raw);
   const name = payload
@@ -832,7 +841,7 @@ function ConnectSection({
   scan: Scan;
   pasteRef: RefObject<HTMLInputElement | null>;
 }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const signedIn = useRemote((state) => state.user !== null);
   const phase = useRemote((state) => state.phase);
   const error = useRemote((state) => state.error);
@@ -880,7 +889,7 @@ function ConnectSection({
 // ---------------------------------------------------------------------------
 
 function ScanSection({ scan }: { scan: Scan }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const { scanning, denied, error } = scan;
 
   return (
@@ -945,7 +954,7 @@ function ScanSection({ scan }: { scan: Scan }) {
 // ---------------------------------------------------------------------------
 
 function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const submit = useSubmit();
   const busy = useRemote((state) => state.busy);
   const [value, setValue] = useState("");
@@ -1033,7 +1042,7 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
  * build-time constant, so a release bundle does not contain this screen.
  */
 function AdvancedSection() {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const [daemon, setDaemon] = useState(DEFAULT_WS_URL);
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -1134,7 +1143,7 @@ function AdvancedSection() {
  * its own, so Back from the code check stays here.
  */
 export function AddComputerPage() {
-  const { t } = useTranslation(["pairing", "common"]);
+  const { t } = useTranslation(["pairing", "common", "shell"]);
   const scan = useScan();
   const pasteRef = useRef<HTMLInputElement>(null);
 

@@ -623,8 +623,17 @@ export class MockForge {
     linked_pull_requests: [],
   };
   private issueComments: ForgeIssueComment[] = [...ISSUE_COMMENTS];
-  /** Thread → issue keys, the same live link the daemon keeps in its journal. */
-  private issueLinks = new Map<string, Set<string>>();
+  /**
+   * Thread → issue keys, the same live link the daemon keeps in its journal.
+   * The demo's main thread starts linked to the Safari login issue, so its
+   * header shows a linked issue as a real one would.
+   */
+  private issueLinks = new Map<string, Set<string>>([
+    [
+      "thr_a",
+      new Set([issueScopeKey({ tracker: "forge", repo: REPO }, String(ISSUE_SUMMARY.number))]),
+    ],
+  ]);
   private threads = new Map<number, ForgeReviewThread[]>(
     Object.entries(THREADS).map(([number, list]) => [Number(number), cloneThreads(list)]),
   );

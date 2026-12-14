@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { AgentToolSettings, OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import {
   getAccessState,
   loadAccess,
@@ -12,6 +12,8 @@ import {
   setAgentToolsEnabled,
   setOutsideAgentEnabled,
 } from "./store";
+
+await ensureNamespaces(["settings"]);
 
 function agent(patch: Partial<OutsideAgentView> = {}): OutsideAgentView {
   return {

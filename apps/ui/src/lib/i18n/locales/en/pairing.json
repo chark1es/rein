@@ -61,22 +61,6 @@
     "match": "They match",
     "waitingHost": "Waiting for host…"
   },
-  "errors": {
-    "notPairingLink": "That QR code is not a rein pairing link.",
-    "expired": "That pairing code has expired. Generate a new one on the host.",
-    "signInToScan": "Sign in to rein-connect first, then scan the pairing code again.",
-    "signInToScanWeb": "Sign in to rein-connect first, then open the pairing link again.",
-    "signInToType": "Sign in to rein-connect first, then enter the code again.",
-    "otherConnect": "This code belongs to {{url}}. Sign out and sign in there first.",
-    "otherRelayApp": "That link is for another rein-connect relay. This web app signs in only to the relay that serves it, so open {{url}} instead.",
-    "claimFailed": "Could not complete that pairing.",
-    "notApproved": "{{name}} has not approved this device yet. Open Settings → Devices on {{name}}, confirm the same code, then try again.",
-    "codesDiffer": "The codes did not match, so this device was revoked. Pair again from a network you trust.",
-    "missingDaemonOrToken": "This pairing link has no daemon address or token. Copy the whole link from the host again."
-  },
-  "toasts": {
-    "paired": "Paired with {{name}}."
-  },
   "hostsPane": {
     "pairDevice": "Pair a device",
     "pairingLater": "Pairing arrives in phase 2",
@@ -88,15 +72,8 @@
   },
   "add": {
     "errors": {
-      "linkFailed": "Couldn't use that link",
-      "notPairingLink": "That isn't a rein pairing link or code.",
       "notCode": "Codes have 8 letters and numbers, like ABCD-EFGH.",
-      "daemonLinkDevOnly": "Daemon links work only in debug builds. Use rein-connect or a link from reind pair --direct.",
-      "signInForCode": "Sign in to rein-connect above to use a code.",
-      "badDirectLink": "This pairing link is incomplete or damaged. Run reind pair --direct on the computer again and scan or copy the new link.",
-      "directLinkInsecure": "The web app can't open this link: it reaches the computer directly without encryption (ws://), and the web app only opens encrypted connections. Sign that computer in to rein-connect with this account instead, and it shows up here by itself.",
-      "badDirectLinkHosted": "This pairing link is incomplete or damaged. Sign the computer in to rein-connect with this account instead, and it shows up here by itself.",
-      "daemonLinkHosted": "Daemon links work only in debug builds. Sign the computer in to rein-connect with this account instead."
+      "signInForCode": "Sign in to rein-connect above to use a code."
     },
     "back": "Back",
     "title": "Add a computer",
@@ -171,9 +148,7 @@
       "accessToken": "Access token",
       "tokenPlaceholder": "64-character hex token",
       "connect": "Connect",
-      "saving": "Saving the pairing…",
-      "enterUrl": "Enter a daemon URL.",
-      "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
+      "saving": "Saving the pairing…"
     }
   },
   "approve": {

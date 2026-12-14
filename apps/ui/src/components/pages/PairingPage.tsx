@@ -3,13 +3,8 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
-import {
-  isCompleteShortCode,
-  maskShortCode,
-  SCOPE_OPTIONS,
-  scopeLabel,
-  scopeSub,
-} from "@/features/remote/pairingScopes";
+import { scopeLabel, scopeSub } from "@/features/remote/pairingScopeLabels";
+import { isCompleteShortCode, maskShortCode, SCOPE_OPTIONS } from "@/features/remote/pairingScopes";
 import { remoteErrorText } from "@/features/remote/remoteError";
 import {
   confirmPairingSas,
@@ -80,7 +75,7 @@ function formatRemaining(ms: number): string {
  * link, the 8-character code from the host does the same job.
  */
 export function PairingPage() {
-  const { t } = useTranslation(["pairing", "common", "sidebar"]);
+  const { t } = useTranslation(["pairing", "common", "sidebar", "shell"]);
   const [code, setCode] = useState("");
   const [claiming, setClaiming] = useState(false);
   const user = useRemote((state) => state.user);
@@ -297,7 +292,7 @@ export function PairingPage() {
         </p>
         {error || expired ? (
           <p className="q-pair-note q-danger">
-            {expired ? t("errors.expired") : error ? remoteErrorText(error) : null}
+            {expired ? t("shell:pairingErrors.expired") : error ? remoteErrorText(error) : null}
           </p>
         ) : null}
       </div>

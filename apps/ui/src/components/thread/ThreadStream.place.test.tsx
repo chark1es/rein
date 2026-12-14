@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 
 const virtual = vi.hoisted(() => ({
@@ -52,6 +52,8 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
 import { ThreadStream } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 function turns(threadId: string, count: number, from = 0): StreamTurn[] {
   return Array.from({ length: count }, (_, index) => ({

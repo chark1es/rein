@@ -5,16 +5,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectClient } from "@/features/remote/connect";
 import { remoteStore } from "@/features/remote/remoteStore";
 import { setConnectClient } from "@/features/remote/session";
+import { ensureNamespaces } from "@/lib/i18n";
 import { deviceAlertsPlatform, deviceAlertsShell } from "@/lib/platform/push";
-
 import {
   deregisterDeviceAlertsOnSignOut,
-  deviceAvailabilityNote,
-  deviceStatusLine,
   disableDeviceAlerts,
   enableDeviceAlerts,
   readDeviceAlerts,
 } from "./devicePush";
+import { deviceAvailabilityNote, deviceStatusLine } from "./devicePushLabels";
+
+await ensureNamespaces(["settings"]);
 
 const IOS_USER_AGENT =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";

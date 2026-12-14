@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import type { AppUpdateBridge, AppUpdateState } from "@/lib/platform/appUpdate";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
@@ -19,6 +19,8 @@ import {
   connectAppUpdateBridgeForTests,
   resetAppUpdateStoreForTests,
 } from "./appUpdateStore";
+
+await ensureNamespaces(["settings"]);
 
 const ready: AppUpdateState = {
   enabled: true,

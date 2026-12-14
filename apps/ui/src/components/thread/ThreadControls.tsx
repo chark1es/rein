@@ -93,7 +93,7 @@ function providerGroups(
  * hides the row unless Fast is already on, so it can be turned off.
  */
 export function ThreadControls({ summary }: { summary: ThreadSummary }) {
-  const { t } = useTranslation(["composer", "common", "thread", "settings", "dialogs"]);
+  const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();
   useAcpAgents();
@@ -247,7 +247,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
     const list = catalogs[catalogKey("acp", entry.id)]?.models ?? NO_MODELS;
     const label = threadHarnessLabel("acp", entry.name || entry.id);
     const disabledHint = !entry.installed
-      ? t("settings:harnesses.acp.notInstalledOption", { name: entry.name || entry.id })
+      ? t("composer:picker.notInstalled", { name: entry.name || entry.id })
       : busy
         ? busyHint
         : undefined;

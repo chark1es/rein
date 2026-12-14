@@ -20,7 +20,7 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/compo
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 
-import { gitBadge } from "@/features/ide/useIdeSession";
+import { gitBadge } from "@/features/ide/gitBadge";
 import {
   absolutePath,
   copyPath,

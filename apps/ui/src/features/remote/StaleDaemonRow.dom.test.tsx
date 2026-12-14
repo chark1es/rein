@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const calls = vi.hoisted(() => ({
   renameDevice: vi.fn(async () => true),
@@ -23,6 +24,8 @@ import "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { getRemoteState, remoteStore } from "./remoteStore";
 import { LiveHostsForm } from "./SettingsRemote";
+
+await ensureNamespaces(["settings"]);
 
 beforeAll(installPopupStubs);
 afterEach(() => {

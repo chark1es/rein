@@ -142,15 +142,6 @@
       "failed": "Fallido",
       "cancelled": "Cancelado"
     },
-    "blocked": {
-      "uploading": "Espera a que terminen de subirse los adjuntos.",
-      "failed": "Reintenta o quita el adjunto fallido.",
-      "tooMany_one": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-      "tooMany_many": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-      "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-      "removeFailed": "Quita el adjunto que no se pudo adjuntar.",
-      "checking": "Comprobando que los adjuntos siguen en el ordenador…"
-    },
     "errors": {
       "empty": "Este archivo está vacío.",
       "emptyHint": "Elige un archivo con contenido o quítalo.",
@@ -217,38 +208,6 @@
     "moveUp": "Subir",
     "moveDown": "Bajar"
   },
-  "toasts": {
-    "unrecorded": {
-      "title": "Entregado, pero este hilo no pudo registrarlo.",
-      "description": "{{host}} tiene tu mensaje; falta su fila en la transcripción.",
-      "descriptionAnyHost": "El host tiene tu mensaje; falta su fila en la transcripción."
-    },
-    "unclear": {
-      "title": "Entregado, o puede que no.",
-      "draft": "{{message}} Tu borrador se queda en el compositor hasta que aparezca su fila en la cola; después se borra.",
-      "queue": "{{message}} Revisa el turno antes de volver a intentarlo."
-    },
-    "sendFailed": {
-      "title": "No se pudo enviar la respuesta a {{host}}.",
-      "titleAnyHost": "No se pudo enviar la respuesta al host.",
-      "description": "{{message}} Tu borrador sigue en el compositor.",
-      "kept": "{{message}} Se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
-    },
-    "notSent": {
-      "title": "Una respuesta no se envió.",
-      "description": "{{host}} estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla.",
-      "descriptionAnyHost": "El host estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla."
-    },
-    "outboxFull": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Tu borrador sigue en el compositor.",
-    "outboxFullRetry": "Ya hay demasiadas respuestas esperando a enviarse en este hilo. Esta se queda aquí; vuelve a intentarlo cuando se hayan enviado.",
-    "queueFailed": {
-      "edit": "No se pudo editar el mensaje en cola.",
-      "remove": "No se pudo quitar el mensaje en cola.",
-      "move": "No se pudo mover el mensaje en cola.",
-      "send": "No se pudo enviar el mensaje en cola.",
-      "steer": "No se pudo dirigir el mensaje en cola."
-    }
-  },
   "picker": {
     "providers": "Harnesses",
     "favorites": "Favoritos",
@@ -264,7 +223,8 @@
     "unstarShort": "Quitar de favoritos",
     "noFavoritesHere": "Todavía no hay favoritos aquí.",
     "loadingModels": "Leyendo los modelos de {{provider}}",
-    "useProvider": "Usar {{provider}}"
+    "useProvider": "Usar {{provider}}",
+    "notInstalled": "{{name}} · no instalado"
   },
   "references": {
     "label": "Hilos y pull requests citados",

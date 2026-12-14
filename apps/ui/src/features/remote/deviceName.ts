@@ -69,26 +69,24 @@ export function platformFromUserAgent(ua: string, touchPoints = 0): string {
 
 /** "Chrome on Windows", in the app's language; "Browser" parts it can't tell. */
 export function browserDeviceName(ua: string, touchPoints = 0): string {
-  const browser = browserName(ua) ?? i18n.t("settings:devices.autoName.browser");
+  const browser = browserName(ua) ?? i18n.t("shell:deviceAutoName.browser");
   const system = systemName(ua, touchPoints);
-  return system === null
-    ? browser
-    : i18n.t("settings:devices.autoName.browserOn", { browser, system });
+  return system === null ? browser : i18n.t("shell:deviceAutoName.browserOn", { browser, system });
 }
 
 /** A shell's name for a platform, when it reported no host name or model. */
 function fallbackName(platform: string): string {
   switch (platform) {
     case "android":
-      return i18n.t("settings:devices.autoName.androidPhone");
+      return i18n.t("shell:deviceAutoName.androidPhone");
     case "ios":
       return "iPhone";
     case "macos":
       return "Mac";
     case "windows":
-      return i18n.t("settings:devices.autoName.windowsPc");
+      return i18n.t("shell:deviceAutoName.windowsPc");
     default:
-      return i18n.t("settings:devices.autoName.computer");
+      return i18n.t("shell:deviceAutoName.computer");
   }
 }
 

@@ -138,13 +138,6 @@
       "failed": "失败",
       "cancelled": "已取消"
     },
-    "blocked": {
-      "uploading": "请等待附件上传完成。",
-      "failed": "请重试或移除失败的附件。",
-      "tooMany_other": "一条消息最多可带 {{max}} 个附件。发送前请移除 {{count, number}} 个。",
-      "removeFailed": "请移除无法附加的附件。",
-      "checking": "正在确认附件仍在这台电脑上…"
-    },
     "errors": {
       "empty": "此文件为空。",
       "emptyHint": "请选择有内容的文件，或将其移除。",
@@ -211,38 +204,6 @@
     "moveUp": "上移",
     "moveDown": "下移"
   },
-  "toasts": {
-    "unrecorded": {
-      "title": "已送达，但此对话未能记录。",
-      "description": "{{host}} 已收到你的消息，但对话记录中缺少这一行。",
-      "descriptionAnyHost": "主机已收到你的消息，但对话记录中缺少这一行。"
-    },
-    "unclear": {
-      "title": "可能已送达，也可能没有。",
-      "draft": "{{message}} 你的草稿会留在输入框中，直到它的排队行出现后再清除。",
-      "queue": "{{message}} 请先检查该回合再重试。"
-    },
-    "sendFailed": {
-      "title": "无法将回复发送到 {{host}}。",
-      "titleAnyHost": "无法将回复发送到主机。",
-      "description": "{{message}} 你的草稿仍在输入框中。",
-      "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
-    },
-    "notSent": {
-      "title": "有一条回复未发送。",
-      "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
-      "descriptionAnyHost": "主机两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。"
-    },
-    "outboxFull": "此对话中已有太多回复在等待发送。你的草稿仍在输入框中。",
-    "outboxFullRetry": "此对话中已有太多回复在等待发送。这条回复会留在这里；等它们发出后再重试。",
-    "queueFailed": {
-      "edit": "无法编辑排队的消息。",
-      "remove": "无法移除排队的消息。",
-      "move": "无法移动排队的消息。",
-      "send": "无法发送排队的消息。",
-      "steer": "无法引导排队的消息。"
-    }
-  },
   "picker": {
     "providers": "Harness",
     "favorites": "收藏",
@@ -258,7 +219,8 @@
     "unstarShort": "移出收藏",
     "noFavoritesHere": "这里还没有收藏。",
     "loadingModels": "正在读取 {{provider}} 模型",
-    "useProvider": "使用 {{provider}}"
+    "useProvider": "使用 {{provider}}",
+    "notInstalled": "{{name}} · 未安装"
   },
   "references": {
     "label": "引用的线程和拉取请求",

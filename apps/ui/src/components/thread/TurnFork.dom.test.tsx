@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { TurnBlock } from "./TurnBlock";
 
@@ -12,6 +13,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { forkThread } from "@/lib/store/appStore";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

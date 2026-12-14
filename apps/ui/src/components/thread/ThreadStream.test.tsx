@@ -1,10 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-
 import type { ThreadSummary, Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { nextTurnIndex, PendingTurn, ThreadReceipt } from "./ThreadStream";
 import { TurnBlock } from "./TurnBlock";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const usage: Usage = {
   input_tokens: 0,

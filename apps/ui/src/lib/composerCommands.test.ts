@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 vi.mock("@/lib/store/appStore", () => ({
   interruptThread: vi.fn(),
@@ -13,6 +13,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { composerCommands } from "./composerCommands";
 import { rankCommands } from "./composerMenu";
+
+await ensureNamespaces(["composer"]);
 
 const summary = {
   thread_id: "th_one",

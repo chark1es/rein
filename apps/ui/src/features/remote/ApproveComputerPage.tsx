@@ -34,7 +34,7 @@ type Step =
   | { kind: "approved"; name: string };
 
 export function ApproveComputerPage() {
-  const { t } = useTranslation(["pairing", "settings"]);
+  const { t } = useTranslation(["pairing", "settings", "sidebar"]);
   const isPhone = useIsPhone();
   const phase = useRemote((state) => state.phase);
   const user = useRemote((state) => state.user);
@@ -93,7 +93,7 @@ export function ApproveComputerPage() {
       {isPhone ? (
         <div className="q-ph-nav">
           <PhoneBackButton
-            label={t("settings:nav.sections.account")}
+            label={t("sidebar:settingsNav.sections.account")}
             onClick={() =>
               navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" })
             }

@@ -12,7 +12,7 @@ import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import { storageSize } from "./labels";
-import { openMemory } from "./MemoryPage";
+import { openMemory } from "./routes";
 import {
   deleteAllMemory,
   exportMemory,

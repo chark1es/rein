@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import "@/lib/i18n";
 import { getState as getAppState } from "@/lib/store/appStore";
@@ -20,6 +21,8 @@ vi.mock("./session", async (original) => ({
 }));
 
 import { ApproveComputerPage } from "./ApproveComputerPage";
+
+await ensureNamespaces(["pairing", "settings"]);
 
 beforeAll(installPopupStubs);
 afterEach(cleanup);

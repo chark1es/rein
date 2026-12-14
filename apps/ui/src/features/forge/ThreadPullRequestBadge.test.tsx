@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type {
   ForgeIssueSummary,
   ForgePrSummary,
@@ -10,9 +10,11 @@ import type {
   ThreadIssue,
   ThreadPullRequest,
 } from "@/gen";
-
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { LinkedPullRequestsMenu } from "./ThreadPullRequestBadge";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const repo: ForgeRepoRef = {
   forge: "github",

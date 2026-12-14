@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: vi.fn() }),
@@ -13,6 +13,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { AccessSettings } from "./AccessSettings";
 import { resetAccessStore, setAccessRequesterForTests } from "./store";
+
+await ensureNamespaces(["settings"]);
 
 const agent: OutsideAgentView = {
   client_id: "rein_client_1",
