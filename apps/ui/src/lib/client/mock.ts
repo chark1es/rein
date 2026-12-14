@@ -2228,6 +2228,12 @@ function mockModel(
 }
 
 /** An in-browser daemon used by `?mock=1` for development and screenshots. */
+/**
+ * The name each mock computer was given (ADR-141), kept for the page's life
+ * so a reconnect, or another connection to the same computer, says it too.
+ */
+const mockComputerNames = new Map<string, string | null>();
+
 class MockDaemon {
   private readonly threads: Map<string, MockThread>;
   private readonly hosts: HostSummary[];
@@ -2671,6 +2677,7 @@ class MockDaemon {
           daemon_machine_id: this.computer?.machineId ?? MOCK_ATLAS_MACHINE_ID,
           local_host: this.computer?.host ?? "atlas",
           hosts: this.hosts,
+          computer_name: this.computerName(),
           daemon_timezone: "Europe/Berlin",
           thread_lifecycle: 4,
           account_limits: true,
@@ -4050,6 +4057,19 @@ class MockDaemon {
       case "add_project":
         this.addProject(frame.id, body.host, body.source, body.name);
         return;
+      case "set_computer_name": {
+        const host = this.computer?.host ?? "atlas";
+        const name = body.name?.trim() || null;
+        if (name !== null && [...name].length > 64) {
+          this.err(frame.id, "invalid_request", "a computer's name can be at most 64 characters", null);
+          return;
+        }
+        mockComputerNames.set(host, name);
+        const now = this.computerName();
+        this.ok(frame.id, { type: "computer_name", name: now, custom: name !== null });
+        this.sendTransient({ type: "hosts_changed", hosts: this.hosts, computer_name: now });
+        return;
+      }
       case "rename_project": {
         const project = this.projects.find((entry) => entry.id === body.project_id);
         if (!project) {
@@ -6433,6 +6453,12 @@ class MockDaemon {
   private sendEvent(seq: number, event: Event): void {
     const frame: ServerFrame = { kind: "event", seq, event };
     this.handlers.onMessage(wire(frame));
+  }
+
+  /** The name this mock computer goes by: the one it was given, or its host's. */
+  private computerName(): string {
+    const host = this.computer?.host ?? "atlas";
+    return mockComputerNames.get(host) ?? host;
   }
 
   /** Sends a non-journaled event at the current watermark (fs hints, search). */

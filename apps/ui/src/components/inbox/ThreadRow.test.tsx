@@ -261,6 +261,36 @@ describe("ThreadRow", () => {
     expect(screen.getByText("Customer Portal")).toBeTruthy();
   });
 
+  it("never names a renamed computer's own host on its rows (ADR-141)", () => {
+    const machine = { key: "machine:m1", name: "Big box", seed: "m1", hostName: "atlas" };
+    const { unmount } = render(
+      <ThreadRow
+        thread={thread}
+        host={host}
+        selected={false}
+        now={Date.now()}
+        showHost
+        machine={machine}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(document.querySelector(".q-row-meta")?.textContent ?? "").not.toContain("atlas");
+    unmount();
+    // A WSL distribution on that computer is still named.
+    render(
+      <ThreadRow
+        thread={{ ...thread, host: "host_ubuntu" }}
+        host={{ ...host, host_id: "host_ubuntu", name: "Ubuntu" }}
+        selected={false}
+        now={Date.now()}
+        showHost
+        machine={machine}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(document.querySelector(".q-row-meta")?.textContent).toContain("Ubuntu");
+  });
+
   it("names every row under a folder by the folder's name", () => {
     render(
       <ThreadRows

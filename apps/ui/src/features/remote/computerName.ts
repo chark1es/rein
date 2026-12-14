@@ -71,10 +71,11 @@ export function renameRoute(
   ref: ComputerRef,
   app: AppState = getAppState(),
   signedIn: boolean = getRemoteState().user !== null,
+  clientOf: (key: MachineKey) => ReinClient | null = clientFor,
 ): RenameRoute {
   const info = ref.key === null ? undefined : app.machines[ref.key];
   const online = ref.key !== null && connectionOf(app, ref.key)?.status === "online";
-  const client = ref.key === null ? null : clientFor(ref.key);
+  const client = ref.key === null ? null : clientOf(ref.key);
   if (ref.key !== null && online && client && info?.renameable) {
     return { kind: "daemon", key: ref.key, client };
   }
