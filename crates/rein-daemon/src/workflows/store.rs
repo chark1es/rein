@@ -354,36 +354,30 @@ impl Store {
     }
 
     /// Every active run plus the newest `limit` finished ones, newest first.
+    ///
+    /// One statement, so a run that finishes while the list is read appears
+    /// once, on whichever side SQLite's snapshot puts it.
     pub async fn runs(&self, workflow: Option<&str>, limit: u32) -> Result<Vec<RunRow>> {
         let filter = if workflow.is_some() {
             "AND workflow = ?"
         } else {
             ""
         };
-        let active = format!(
-            "SELECT * FROM workflow_runs WHERE status IN {ACTIVE} {filter} ORDER BY created_at DESC, run_id DESC"
+        let sql = format!(
+            "SELECT * FROM workflow_runs
+             WHERE (status IN {ACTIVE} {filter})
+                OR run_id IN (
+                    SELECT run_id FROM workflow_runs
+                    WHERE status NOT IN {ACTIVE} {filter}
+                    ORDER BY created_at DESC, run_id DESC LIMIT ?)
+             ORDER BY created_at DESC, run_id DESC"
         );
-        let finished = format!(
-            "SELECT * FROM workflow_runs WHERE status NOT IN {ACTIVE} {filter} ORDER BY created_at DESC, run_id DESC LIMIT ?"
-        );
-        let mut query = sqlx::query(&active);
+        let mut query = sqlx::query(&sql);
         if let Some(workflow) = workflow {
-            query = query.bind(workflow);
+            query = query.bind(workflow).bind(workflow);
         }
-        let mut rows = query.fetch_all(&self.pool).await?;
-        let mut query = sqlx::query(&finished);
-        if let Some(workflow) = workflow {
-            query = query.bind(workflow);
-        }
-        rows.extend(query.bind(i64::from(limit)).fetch_all(&self.pool).await?);
-        let mut runs: Vec<RunRow> = rows.iter().map(run_from).collect::<Result<_>>()?;
-        runs.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| right.run_id.cmp(&left.run_id))
-        });
-        Ok(runs)
+        let rows = query.bind(i64::from(limit)).fetch_all(&self.pool).await?;
+        rows.iter().map(run_from).collect()
     }
 
     /// Active (running or waiting) and queued counts for one workflow.
