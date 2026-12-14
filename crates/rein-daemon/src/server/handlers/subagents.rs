@@ -74,6 +74,26 @@ pub(super) async fn handle(
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::threads::ManagerError::into_proto),
+        SubagentRequest::StopNestedSubagent {
+            subagent_id,
+            nested_id,
+        } => conn
+            .state
+            .subagents
+            .stop_nested(&subagent_id, &nested_id)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(SubagentError::into_proto),
+        SubagentRequest::FollowUpSubagent {
+            subagent_id,
+            message,
+        } => conn
+            .state
+            .subagents
+            .follow_up(&subagent_id, &message, None)
+            .await
+            .map(|subagent| ResponseBody::Subagent { subagent })
+            .map_err(SubagentError::into_proto),
         SubagentRequest::GetNativeSubagentTranscript {
             thread_id,
             task_id,

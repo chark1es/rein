@@ -18,6 +18,7 @@
 //! in [`provider`], scoped by the session token to its own thread.
 
 mod follow;
+mod followup;
 pub mod provider;
 mod serve;
 mod store;
@@ -217,6 +218,12 @@ struct Record {
     /// This side stopped a child on another computer that has not confirmed
     /// the stop yet; the link sends it again once that computer answers.
     stop_owed: bool,
+    /// The child thread's tokens before its current run: a follow-up starts
+    /// a new run whose budget counts only what it uses.
+    token_base: u64,
+    /// When the current run began (Unix ms), when a follow-up began it after
+    /// the record was created. Restores the run's clock after a restart.
+    run_since: Option<i64>,
 }
 
 impl Record {
@@ -248,6 +255,8 @@ impl Record {
                 .map(|since| (Utc::now() - since.elapsed()).timestamp_millis()),
             origin: self.origin.clone(),
             stop_owed: self.stop_owed,
+            token_base: self.token_base,
+            run_since_ms: self.run_since,
         }
     }
 }
@@ -598,7 +607,11 @@ impl Inner {
         let now_ms = Utc::now().timestamp_millis();
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
-            let elapsed = (now_ms - stored.view.created_at.timestamp_millis()).max(0) as u64;
+            // A follow-up started a new run, and its clock, after creation.
+            let since = stored
+                .run_since_ms
+                .unwrap_or_else(|| stored.view.created_at.timestamp_millis());
+            let elapsed = (now_ms - since).max(0) as u64;
             let created = now
                 .checked_sub(Duration::from_millis(elapsed))
                 .unwrap_or(now);
@@ -621,6 +634,8 @@ impl Inner {
                 paused_since,
                 origin: stored.origin,
                 stop_owed: stored.stop_owed,
+                token_base: stored.token_base,
+                run_since: stored.run_since_ms,
             };
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
@@ -850,6 +865,8 @@ impl Inner {
                     paused_since: None,
                     origin: None,
                     stop_owed: false,
+                    token_base: 0,
+                    run_since: None,
                 },
             );
         }
@@ -1048,7 +1065,10 @@ impl Inner {
                         return;
                     }
                     record.view.agent_state = summary.agent_state;
-                    record.view.progress.tokens = summary.usage.total_tokens();
+                    record.view.progress.tokens = summary
+                        .usage
+                        .total_tokens()
+                        .saturating_sub(record.token_base);
                     record.view.state = match summary.agent_state {
                         AgentState::AwaitingApproval => SubagentState::AwaitingApproval,
                         AgentState::Scheduled => SubagentState::Scheduled,
@@ -1232,6 +1252,7 @@ impl Inner {
         let tokens = self.threads.metered_tokens(&child).await?;
         let mut records = self.records.lock().await;
         let record = records.get_mut(id)?;
+        let tokens = tokens.saturating_sub(record.token_base);
         record.view.progress.tokens = record.view.progress.tokens.max(tokens);
         let max = record.view.budget.max_tokens?;
         (record.view.progress.tokens > max && record.budget_error.is_none()).then(|| {
@@ -1276,6 +1297,7 @@ impl Inner {
                     continue;
                 }
                 if let Some(tokens) = tokens {
+                    let tokens = tokens.saturating_sub(record.token_base);
                     record.view.progress.tokens = record.view.progress.tokens.max(tokens);
                     if let Some(max) = record.view.budget.max_tokens
                         && record.view.progress.tokens > max

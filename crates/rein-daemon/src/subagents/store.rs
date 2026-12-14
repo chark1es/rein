@@ -43,6 +43,13 @@ pub struct StoredRecord {
     /// A stop decided here that the child's computer has not confirmed yet.
     #[serde(default)]
     pub stop_owed: bool,
+    /// The child thread's tokens before its current run (a follow-up).
+    #[serde(default)]
+    pub token_base: u64,
+    /// When the current run began, as Unix milliseconds, when a follow-up
+    /// began it after the record was created.
+    #[serde(default)]
+    pub run_since_ms: Option<i64>,
 }
 
 impl StoredRecord {
@@ -213,6 +220,8 @@ mod tests {
                 paused_since_ms: None,
                 origin: None,
                 stop_owed: false,
+                token_base: 0,
+                run_since_ms: None,
             })
             .await
             .expect("upsert");

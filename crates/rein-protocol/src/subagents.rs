@@ -250,6 +250,17 @@ pub struct SubagentRemote {
     /// When the parent's daemon last heard from it about this subagent.
     #[serde(default)]
     pub last_seen: Option<DateTime<Utc>>,
+    /// The child's own harness subagents on that computer, as it last
+    /// reported them, so the parent's tab nests them under the child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<NativeSubagent>>")]
+    pub native_subagents: Vec<NativeSubagent>,
+    /// The rein subagents the child started itself, as that computer last
+    /// reported them. Stopping one, or answering its approvals, goes through
+    /// the child's record (`StopNestedSubagent`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<SubagentView>>")]
+    pub subagents: Vec<SubagentView>,
 }
 
 impl SubagentView {
@@ -450,6 +461,25 @@ pub enum SubagentRequest {
         thread_id: ThreadId,
         /// The harness's id for the subagent.
         task_id: String,
+    },
+    /// Stop a subagent nested in one of the parent's subagents: the child's
+    /// own harness subagent (by its task id) or a rein subagent the child
+    /// started (by its subagent id). For a child on another computer the
+    /// request travels there, and that computer decides (ADR-157).
+    StopNestedSubagent {
+        /// The parent's subagent the nested one runs in.
+        subagent_id: SubagentId,
+        /// The nested subagent: a harness task id or a rein subagent id.
+        nested_id: String,
+    },
+    /// Hand a finished subagent a follow-up message (T3 Code's follow-up):
+    /// its thread continues with a new turn and the record follows it again,
+    /// with a fresh budget, here or on the child's computer.
+    FollowUpSubagent {
+        /// The finished subagent.
+        subagent_id: SubagentId,
+        /// The message the child receives.
+        message: String,
     },
     /// Read what one of the harness's own subagents did (ADR-156), from the
     /// harness's own record of it on the thread's computer.

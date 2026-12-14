@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rein_protocol::{
-    AgentState, Event, RuntimeMode, SubagentCredential, SubagentId, SubagentIsolation,
-    SubagentProgress, SubagentState, SubagentView, ThreadId,
+    AgentState, Event, NativeSubagent, RuntimeMode, SubagentCredential, SubagentId,
+    SubagentIsolation, SubagentProgress, SubagentState, SubagentView, ThreadId,
 };
 use rein_transport::AppFrame;
 use rein_transport::server::SessionSender;
@@ -26,8 +26,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use super::wire::{
-    self, Incoming, RemoteRespond, RemoteSpawn, RemoteState, RemoteWatch, RemoteWatched,
-    RemoteWorkspace, SubagentRef, WireError,
+    self, Incoming, RemoteFollowUp, RemoteNested, RemoteRespond, RemoteSpawn, RemoteState,
+    RemoteStopNested, RemoteWatch, RemoteWatched, RemoteWorkspace, SubagentRef, WireError,
 };
 use super::{
     Inner, Record, RemoteOrigin, SubagentError, SubagentEvent, SubagentManager, depth_allowed,
@@ -103,7 +103,7 @@ impl PeerSubagents {
                         // A new child's hands follow its answer, in order: one
                         // raised before this session followed it is not lost.
                         let started = match (&outcome, method.as_str()) {
-                            (Ok(value), "spawn") => serde_json::from_value::<RemoteState>(value.clone())
+                            (Ok(value), "spawn" | "follow_up") => serde_json::from_value::<RemoteState>(value.clone())
                                 .ok()
                                 .and_then(|state| {
                                     state.view.child_thread_id.map(|child| (state.view.subagent_id, child))
@@ -123,7 +123,15 @@ impl PeerSubagents {
                 }
                 event = views.recv() => match event {
                     Ok(SubagentEvent::Updated(view)) => {
+                        // A subagent the followed child started itself is
+                        // pushed as part of that child (nested in it).
+                        let holder = watched.lock().await.by_child.get(&view.parent_thread_id).cloned();
                         push_view(&manager, &origin, &watched, &sender, view).await;
+                        if let Some(holder) = holder
+                            && let Some(view) = manager.get(&holder).await
+                        {
+                            push_view(&manager, &origin, &watched, &sender, view).await;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         resend_all(&manager, &origin, &watched, &sender).await;
@@ -132,6 +140,22 @@ impl PeerSubagents {
                 },
                 event = threads.recv() => match event {
                     Ok(wire_event) => {
+                        if let Event::NativeSubagentUpdated { thread_id, subagent, .. } = &wire_event.event {
+                            let holder = {
+                                let mut watched = watched.lock().await;
+                                let holder = watched.by_child.get(thread_id).cloned();
+                                if holder.is_some() {
+                                    watched.note_native(thread_id, subagent);
+                                }
+                                holder
+                            };
+                            if let Some(holder) = holder
+                                && let Some(view) = manager.get(&holder).await
+                            {
+                                push_view(&manager, &origin, &watched, &sender, view).await;
+                            }
+                            continue;
+                        }
                         let thread = match &wire_event.event {
                             Event::ApprovalRequested { thread_id, .. }
                             | Event::ApprovalResolved { thread_id, .. } => thread_id.clone(),
@@ -160,9 +184,12 @@ impl PeerSubagents {
 struct Watched {
     ids: HashSet<String>,
     by_child: HashMap<ThreadId, SubagentId>,
-    /// The last view pushed per subagent, without its clock, so a tick that
-    /// changed only the elapsed time sends nothing.
-    sent: HashMap<String, SubagentView>,
+    /// The last view and nested subagents pushed per subagent, without
+    /// clocks, so a tick that changed only elapsed times sends nothing.
+    sent: HashMap<String, (SubagentView, RemoteNested)>,
+    /// Each followed child's own harness subagents, read from its journal
+    /// once and then kept current from the thread's events.
+    natives: HashMap<ThreadId, Vec<NativeSubagent>>,
 }
 
 impl Watched {
@@ -173,12 +200,69 @@ impl Watched {
                 .insert(child.clone(), view.subagent_id.clone());
         }
     }
+
+    /// Folds one harness subagent's new record into a child's list, once
+    /// that list was read.
+    fn note_native(&mut self, child: &ThreadId, subagent: &NativeSubagent) {
+        let Some(list) = self.natives.get_mut(child) else {
+            return;
+        };
+        match list
+            .iter_mut()
+            .find(|known| known.task_id == subagent.task_id)
+        {
+            Some(known) => *known = subagent.clone(),
+            None => list.push(subagent.clone()),
+        }
+    }
 }
 
 fn without_clock(view: &SubagentView) -> SubagentView {
     let mut view = view.clone();
     view.progress.elapsed_ms = 0;
     view
+}
+
+fn nested_without_clock(nested: &RemoteNested) -> RemoteNested {
+    RemoteNested {
+        native_subagents: nested.native_subagents.clone(),
+        subagents: nested.subagents.iter().map(without_clock).collect(),
+    }
+}
+
+/// A followed child's own subagents, with its harness's list from the
+/// session's cache.
+async fn nested_of(
+    manager: &SubagentManager,
+    watched: &Arc<Mutex<Watched>>,
+    view: &SubagentView,
+) -> RemoteNested {
+    let Some(child) = &view.child_thread_id else {
+        return RemoteNested::default();
+    };
+    let cached = watched.lock().await.natives.get(child).cloned();
+    let native_subagents = match cached {
+        Some(natives) => natives,
+        None => {
+            let natives = manager
+                .inner
+                .threads
+                .native_subagents(child)
+                .await
+                .unwrap_or_default();
+            watched
+                .lock()
+                .await
+                .natives
+                .entry(child.clone())
+                .or_insert(natives)
+                .clone()
+        }
+    };
+    RemoteNested {
+        native_subagents,
+        subagents: manager.list(Some(child), true).await,
+    }
 }
 
 async fn push_view(
@@ -188,12 +272,13 @@ async fn push_view(
     sender: &SessionSender,
     view: SubagentView,
 ) {
+    if !watched.lock().await.ids.contains(view.subagent_id.as_str()) {
+        return;
+    }
+    let nested = nested_of(manager, watched, &view).await;
     {
         let mut watched = watched.lock().await;
-        if !watched.ids.contains(view.subagent_id.as_str()) {
-            return;
-        }
-        let bare = without_clock(&view);
+        let bare = (without_clock(&view), nested_without_clock(&nested));
         if watched.sent.get(view.subagent_id.as_str()) == Some(&bare) {
             return;
         }
@@ -205,7 +290,7 @@ async fn push_view(
     if !manager.inner.owned_by(&view.subagent_id, origin).await {
         return;
     }
-    let params = serde_json::json!({ "view": view });
+    let params = serde_json::json!({ "view": view, "nested": nested });
     let _ = sender.send(AppFrame::text(wire::notification("updated", params)));
 }
 
@@ -280,6 +365,34 @@ async fn answer(
         "respond" => {
             let respond: RemoteRespond = decode(params)?;
             manager.inner.respond_for_peer(origin, respond).await?;
+            Value::Null
+        }
+        "follow_up" => {
+            let RemoteFollowUp {
+                subagent_id,
+                message,
+            } = decode(params)?;
+            manager.inner.ensure_owned(origin, &subagent_id).await?;
+            let message = super::followup::follow_up_text(&message)?;
+            let view = manager
+                .inner
+                .follow_up_here(&subagent_id, message, None)
+                .await?;
+            watched.lock().await.follow(&view);
+            to_value(&manager.inner.state_for_peer(origin, &subagent_id).await?)?
+        }
+        "stop_nested" => {
+            let RemoteStopNested {
+                subagent_id,
+                nested_id,
+            } = decode(params)?;
+            manager.inner.ensure_owned(origin, &subagent_id).await?;
+            let child = manager
+                .get(&subagent_id)
+                .await
+                .and_then(|view| view.child_thread_id)
+                .ok_or_else(|| SubagentError::NotFound("the subagent has no thread yet".into()))?;
+            manager.stop_nested_in(&child, &nested_id).await?;
             Value::Null
         }
         "watch" => {
@@ -374,15 +487,48 @@ impl Inner {
             view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
             view
         };
-        let approvals = match &view.child_thread_id {
-            Some(child) => self
-                .threads
-                .pending_approval_cues(child)
-                .await
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let (approvals, nested) = match &view.child_thread_id {
+            Some(child) => (
+                self.threads
+                    .pending_approval_cues(child)
+                    .await
+                    .unwrap_or_default(),
+                Some(self.nested_for(child).await),
+            ),
+            None => (Vec::new(), None),
         };
-        Ok(RemoteState { view, approvals })
+        Ok(RemoteState {
+            view,
+            approvals,
+            nested,
+        })
+    }
+
+    /// The subagents the child thread `child` runs itself, read afresh.
+    async fn nested_for(&self, child: &ThreadId) -> RemoteNested {
+        let native_subagents = self
+            .threads
+            .native_subagents(child)
+            .await
+            .unwrap_or_default();
+        let now = Instant::now();
+        let mut subagents: Vec<SubagentView> = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .filter(|record| &record.view.parent_thread_id == child)
+                .map(|record| {
+                    let mut view = record.view.clone();
+                    view.progress.elapsed_ms = record.elapsed(now).as_millis() as u64;
+                    view
+                })
+                .collect()
+        };
+        subagents.sort_by_key(|view| std::cmp::Reverse(view.created_at));
+        RemoteNested {
+            native_subagents,
+            subagents,
+        }
     }
 
     /// Answers one of the child's hands for the computer that asked.
@@ -574,6 +720,8 @@ impl Inner {
                     paused_since: None,
                     origin: Some(origin.clone()),
                     stop_owed: false,
+                    token_base: 0,
+                    run_since: None,
                 },
             );
         }
@@ -656,7 +804,11 @@ impl Inner {
             .pending_approval_cues(&created.thread_id)
             .await
             .unwrap_or_default();
-        Ok(RemoteState { view, approvals })
+        Ok(RemoteState {
+            view,
+            approvals,
+            nested: None,
+        })
     }
 
     /// The folder a peer's child runs in here, the way T3 Code picks one: the
@@ -977,6 +1129,8 @@ mod tests {
                 paused_since: None,
                 origin: Some(studio.clone()),
                 stop_owed: false,
+                token_base: 0,
+                run_since: None,
             },
         );
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());

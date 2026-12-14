@@ -22,8 +22,9 @@ use rein_harness::{FakeHarness, HarnessEvent};
 use rein_mcp::session::McpScope;
 use rein_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion, ApprovalQuestionOption,
-    Event, HarnessKind, HostId, Item, RuntimeMode, SpawnSubagentRequest, SubagentId,
-    SubagentIsolation, SubagentState, SubagentView, ThreadFilter, ThreadId,
+    Event, HarnessKind, HostId, Item, NativeSubagent, NativeSubagentStatus, RuntimeMode,
+    SpawnSubagentRequest, SubagentId, SubagentIsolation, SubagentState, SubagentView, ThreadFilter,
+    ThreadId,
 };
 use rein_transport::keys::DeviceIdentity;
 use rein_transport::server::{SecureOptions, SecureService};
@@ -89,12 +90,39 @@ fn color_question() -> ApprovalQuestion {
     }
 }
 
+/// The harness subagent a Claude child on Studio starts.
+fn explorer() -> NativeSubagent {
+    NativeSubagent {
+        task_id: "agent_1".into(),
+        tool_call_id: Some("toolu_1".into()),
+        title: "Explore the palette".into(),
+        prompt: None,
+        agent_type: Some("Explore".into()),
+        model: None,
+        status: NativeSubagentStatus::AwaitingApproval,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: None,
+    }
+}
+
 fn catalog(name: &str) -> Arc<StaticHarnessCatalog> {
     let mut catalog = StaticHarnessCatalog::new();
     if name == "Studio" {
-        // Studio never runs a parent: its Claude child asks a structured
-        // question from one of its own harness subagents.
+        // Studio never runs a parent: its Claude child starts a harness
+        // subagent of its own, which asks a structured question.
         catalog.register(Arc::new(FakeHarness::with_events(vec![
+            HarnessEvent::NativeSubagent {
+                subagent: Box::new(explorer()),
+            },
             HarnessEvent::ApprovalRequested {
                 approval_id: "q1".into(),
                 kind: ApprovalKind::Question,
@@ -617,6 +645,208 @@ async fn a_remote_childs_question_is_answered_from_the_parent_card() {
         "the child's harness got the answers"
     );
     wait_resolved(&b.manager, &parent, Some(&card)).await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_finished_remote_child_takes_a_follow_up_there() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Codex,
+            "reply with pong",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    let done = wait_for(&b.subagents, &id, "the first run", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    let followed = b
+        .subagents
+        .follow_up(&id, "and once more", None)
+        .await
+        .expect("follow up on Studio");
+    // The fake child may already have answered; either way this is the new run.
+    assert_ne!(followed.started_at, done.started_at, "{followed:?}");
+    let again = wait_for(&b.subagents, &id, "the follow-up to finish", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(again.state, SubagentState::Completed, "{again:?}");
+    assert!(
+        again
+            .result
+            .as_ref()
+            .is_some_and(|result| result.text.contains("echo: and once more")),
+        "{again:?}"
+    );
+    // It ran there, as the same thread's next turn.
+    let there = a.subagents.get(&id).await.expect("Studio's record");
+    assert_eq!(there.state, SubagentState::Completed);
+    let turns = a
+        .manager
+        .get_thread(&child, 0)
+        .await
+        .expect("child")
+        .events
+        .iter()
+        .filter(|wire| matches!(wire.event, Event::TurnStarted { .. }))
+        .count();
+    assert_eq!(turns, 2, "the follow-up is the child's second turn there");
+
+    // A child still working takes none.
+    let busy = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Opencode, "wait"))
+        .await
+        .expect("spawn a waiting child");
+    let error = b
+        .subagents
+        .follow_up(&busy.subagent_id, "hurry", None)
+        .await
+        .expect_err("still working");
+    assert!(error.to_string().contains("still working"), "{error}");
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::ClaudeCode,
+            "pick a color",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+
+    // Its harness's own subagent reaches the parent's record.
+    let nested = wait_for(&b.subagents, &id, "the harness subagent", |view| {
+        view.remote.as_ref().is_some_and(|remote| {
+            remote
+                .native_subagents
+                .iter()
+                .any(|n| n.task_id == "agent_1")
+        })
+    })
+    .await;
+    let remote = nested.remote.expect("remote");
+    assert_eq!(remote.native_subagents[0].title, "Explore the palette");
+
+    // A rein subagent the child starts there nests under it too, and its
+    // hand asks on the parent's card, naming it.
+    let grandchild = a
+        .subagents
+        .spawn(SpawnSubagentRequest {
+            parent_thread: child.clone(),
+            task: "ask the grandchild's question".into(),
+            harness: Some(HarnessKind::Opencode),
+            host: None,
+            workspace: None,
+            model: None,
+            isolation: SubagentIsolation::Shared,
+            context: Default::default(),
+            budget: Default::default(),
+        })
+        .await
+        .expect("the child spawns its own subagent");
+    let grandchild_id = grandchild.subagent_id.clone();
+    let grandchild_thread = grandchild
+        .child_thread_id
+        .clone()
+        .expect("grandchild thread");
+    wait_for(&b.subagents, &id, "the nested rein subagent", |view| {
+        view.remote.as_ref().is_some_and(|remote| {
+            remote
+                .subagents
+                .iter()
+                .any(|nested| nested.subagent_id == grandchild_id)
+        })
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let card = loop {
+        let snapshot = b.manager.get_thread(&parent, 0).await.expect("parent");
+        let found = snapshot
+            .events
+            .into_iter()
+            .find_map(|wire| match wire.event {
+                Event::ApprovalRequested {
+                    approval_id,
+                    subagent_id: Some(owner),
+                    native_subagent: Some(asker),
+                    ..
+                } if owner == id && asker == grandchild_id.as_str() => Some(approval_id),
+                _ => None,
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the nested subagent's hand never reached the parent's card"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    b.manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer the nested subagent's hand");
+    wait_resolved(&a.manager, &grandchild_thread, None).await;
+
+    // Stopping the nested ones goes through Studio, which decides.
+    b.subagents
+        .stop_nested(&id, grandchild_id.as_str())
+        .await
+        .expect("stop the nested rein subagent");
+    let stopped = wait_for(&a.subagents, &grandchild_id, "stopped there", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(stopped.state, SubagentState::Cancelled, "{stopped:?}");
+    wait_for(&b.subagents, &id, "the nested stop on the parent", |view| {
+        view.remote.as_ref().is_some_and(|remote| {
+            remote.subagents.iter().any(|nested| {
+                nested.subagent_id == grandchild_id && nested.state == SubagentState::Cancelled
+            })
+        })
+    })
+    .await;
+    // The fake harness cannot stop its own subagents; Studio says so.
+    let error = b
+        .subagents
+        .stop_nested(&id, "agent_1")
+        .await
+        .expect_err("the fake harness cannot stop a subagent");
+    assert!(error.to_string().starts_with("Studio: "), "{error}");
+    // A subagent that is not nested in this child is not this child's.
+    let stranger = b
+        .subagents
+        .stop_nested(&id, "sa_not_nested_here")
+        .await
+        .expect_err("not nested");
+    assert!(stranger.to_string().starts_with("Studio: "), "{stranger}");
 
     a.stop().await;
     b.stop().await;

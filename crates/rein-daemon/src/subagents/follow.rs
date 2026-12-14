@@ -30,8 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::wire::{
-    self, Incoming, RemoteApprovals, RemoteRespond, RemoteSpawn, RemoteState, RemoteWatch,
-    RemoteWatched, RemoteWorkspace, SubagentRef, WireError,
+    self, Incoming, RemoteApprovals, RemoteFollowUp, RemoteNested, RemoteRespond, RemoteSpawn,
+    RemoteState, RemoteStopNested, RemoteWatch, RemoteWatched, RemoteWorkspace, SubagentRef,
+    WireError,
 };
 use super::{Inner, Record, SubagentError, child_model, compose_prompt, short_id};
 use crate::journal::ThreadMeta;
@@ -437,6 +438,8 @@ impl Inner {
                 machine_name: peer.name.clone(),
                 reachable: false,
                 last_seen: None,
+                native_subagents: Vec::new(),
+                subagents: Vec::new(),
             }),
         };
         {
@@ -458,6 +461,8 @@ impl Inner {
                     paused_since: None,
                     origin: None,
                     stop_owed: false,
+                    token_base: 0,
+                    run_since: None,
                 },
             );
         }
@@ -510,7 +515,7 @@ impl Inner {
                         .is_some_and(|record| record.view.child_thread_id.is_none())
                 };
                 if fresh {
-                    self.apply_remote_view(state.view).await;
+                    self.apply_remote_view(state.view, state.nested).await;
                 }
                 let view = self.announce_remote_spawn(&subagent_id, &admission).await;
                 view.ok_or_else(|| {
@@ -637,6 +642,153 @@ impl Inner {
         }
     }
 
+    /// Hands a finished child on another computer a follow-up message there.
+    pub(super) async fn follow_up_remote(
+        self: &Arc<Self>,
+        id: &SubagentId,
+        message: String,
+    ) -> Result<SubagentView, SubagentError> {
+        let (host, name, previous) = {
+            let mut records = self.records.lock().await;
+            let record = records
+                .get_mut(id.as_str())
+                .ok_or_else(|| SubagentError::NotFound(format!("subagent {id} does not exist")))?;
+            let name = record
+                .view
+                .remote
+                .as_ref()
+                .map(|remote| remote.machine_name.clone())
+                .unwrap_or_default();
+            if !record.view.is_terminal() {
+                return Err(SubagentError::Conflict(format!(
+                    "subagent {id} is still working; wait for it to finish or cancel it before \
+                     following up"
+                )));
+            }
+            if record.stop_owed {
+                return Err(SubagentError::Conflict(format!(
+                    "{name} has not confirmed this subagent's stop yet; follow up once {name} is \
+                     back"
+                )));
+            }
+            let previous = record.clone();
+            // Working again while the request is out, so the link stays up for
+            // it; the answer fills in the rest. A `watch` must not ask for it
+            // meanwhile: that computer may still report the earlier finish.
+            record.view.state = SubagentState::Starting;
+            record.view.agent_state = AgentState::Queued;
+            record.view.finished_at = None;
+            (record.view.host.clone(), name, previous)
+        };
+        self.followers
+            .starting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.clone());
+        let params = serde_json::to_value(RemoteFollowUp {
+            subagent_id: id.clone(),
+            message,
+        })
+        .map_err(|error| SubagentError::Internal(error.to_string()))?;
+        let outcome = self.call(&host, "follow_up", params, CALL_TIMEOUT).await;
+        self.followers
+            .starting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+        let restore = |previous: Record| async move {
+            self.records
+                .lock()
+                .await
+                .insert(id.as_str().to_owned(), previous);
+            self.persist_id(id.as_str()).await;
+        };
+        match outcome {
+            Ok(value) => {
+                let state: RemoteState = serde_json::from_value(value).map_err(|error| {
+                    SubagentError::Internal(format!(
+                        "{name} answered the follow-up with something unreadable: {error}"
+                    ))
+                })?;
+                {
+                    let mut records = self.records.lock().await;
+                    // A new run: its counters and result start over (unless
+                    // a push already reported it finished).
+                    if let Some(record) = records.get_mut(id.as_str())
+                        && !record.view.is_terminal()
+                    {
+                        record.view.result = None;
+                        record.view.progress = SubagentProgress::default();
+                    }
+                }
+                self.apply_remote_state(state).await;
+                let view = {
+                    let records = self.records.lock().await;
+                    records.get(id.as_str()).map(|record| record.view.clone())
+                }
+                .ok_or_else(|| {
+                    SubagentError::Internal("the subagent record went missing".into())
+                })?;
+                // The parent's line reads as working again, durably.
+                if let Err(error) = self
+                    .threads
+                    .append_wire_only(
+                        &view.parent_thread_id,
+                        vec![Event::SubagentSpawned {
+                            parent_thread_id: view.parent_thread_id.clone(),
+                            subagent: view.clone(),
+                        }],
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "could not record the remote follow-up on its parent");
+                }
+                Ok(view)
+            }
+            Err(CallError::Refused(error)) => {
+                restore(previous).await;
+                Err(error.into_error(&name))
+            }
+            Err(CallError::NotSent(reason)) => {
+                restore(previous).await;
+                Err(SubagentError::Conflict(format!(
+                    "can't reach {name}: {reason}"
+                )))
+            }
+            Err(CallError::Lost(reason)) => {
+                // It may have reached that computer; the next `watch` says.
+                self.persist_id(id.as_str()).await;
+                Err(SubagentError::Conflict(format!(
+                    "lost the link to {name} while it took the follow-up ({reason}); \
+                     get_subagent_status says whether it continued"
+                )))
+            }
+        }
+    }
+
+    /// Stops a subagent nested in a child on another computer, there.
+    pub(super) async fn stop_nested_remote(
+        self: &Arc<Self>,
+        id: &SubagentId,
+        nested_id: &str,
+    ) -> Result<(), SubagentError> {
+        let (host, name) = self.remote_target(id).await.ok_or_else(|| {
+            SubagentError::NotFound(format!("subagent {id} is not on another computer"))
+        })?;
+        let params = serde_json::to_value(RemoteStopNested {
+            subagent_id: id.clone(),
+            nested_id: nested_id.to_owned(),
+        })
+        .map_err(|error| SubagentError::Internal(error.to_string()))?;
+        match self.call(&host, "stop_nested", params, CALL_TIMEOUT).await {
+            Ok(_) => Ok(()),
+            Err(CallError::Refused(error)) => Err(error.into_error(&name)),
+            Err(CallError::NotSent(reason) | CallError::Lost(reason)) => Err(
+                SubagentError::Conflict(format!("can't reach {name}: {reason}")),
+            ),
+        }
+    }
+
     /// Stops a child on another computer.
     pub(super) async fn cancel_remote(
         self: &Arc<Self>,
@@ -732,7 +884,7 @@ impl Inner {
     /// Takes a state the child's computer reported.
     async fn apply_remote_state(&self, state: RemoteState) {
         let id = state.view.subagent_id.clone();
-        self.apply_remote_view(state.view).await;
+        self.apply_remote_view(state.view, state.nested).await;
         self.apply_remote_approvals(RemoteApprovals {
             subagent_id: id,
             approvals: state.approvals,
@@ -740,8 +892,9 @@ impl Inner {
         .await;
     }
 
-    /// Folds the child's record on its computer into this one.
-    async fn apply_remote_view(&self, reported: SubagentView) {
+    /// Folds the child's record on its computer into this one, with the
+    /// subagents it runs itself when that computer reported them.
+    async fn apply_remote_view(&self, reported: SubagentView, nested: Option<RemoteNested>) {
         let id = reported.subagent_id.clone();
         let (view, finished) = {
             let mut records = self.records.lock().await;
@@ -753,6 +906,10 @@ impl Inner {
             };
             remote.reachable = true;
             remote.last_seen = Some(Utc::now());
+            if let Some(nested) = nested {
+                remote.native_subagents = nested.native_subagents;
+                remote.subagents = nested.subagents;
+            }
             if record.view.is_terminal() {
                 // Ended here first (a stop while out of reach): that is the
                 // outcome the parent saw. The computer's terminal word only
@@ -1234,7 +1391,11 @@ async fn handle(this: &Arc<Inner>, waiting: &mut HashMap<u64, Waiter>, incoming:
                     .cloned()
                     .and_then(|view| serde_json::from_value::<SubagentView>(view).ok())
                 {
-                    this.apply_remote_view(view).await;
+                    let nested = params
+                        .get("nested")
+                        .cloned()
+                        .and_then(|nested| serde_json::from_value::<RemoteNested>(nested).ok());
+                    this.apply_remote_view(view, nested).await;
                 }
             }
             "approvals" => {

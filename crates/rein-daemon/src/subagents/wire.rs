@@ -9,18 +9,21 @@
 //! parent -> child host   {"rein_subagents": "rein-subagents-1"}
 //! parent -> child host   {"id": 1, "method": "spawn", "params": RemoteSpawn}
 //! child host -> parent   {"id": 1, "result": RemoteState}
-//! child host -> parent   {"method": "updated", "params": {"view": SubagentView}}
+//! child host -> parent   {"method": "updated", "params": {"view": SubagentView, "nested": RemoteNested}}
 //! child host -> parent   {"method": "approvals", "params": RemoteApprovals}
 //! ```
 //!
-//! Requests are `spawn`, `get`, `cancel`, `respond` and `watch`; each answer
-//! carries the request's `id`, and an error is `{"id", "error": WireError}`.
-//! The child's computer pushes `updated` and `approvals` for every subagent
-//! this session spawned or watches, so the parent never polls.
+//! Requests are `spawn`, `get`, `cancel`, `respond`, `watch`, `follow_up`
+//! and `stop_nested`; each answer carries the request's `id`, and an error is
+//! `{"id", "error": WireError}`. The child's computer pushes `updated` (with
+//! the child's own nested subagents) and `approvals` (the nested ones' too)
+//! for every subagent this session spawned or watches, so the parent never
+//! polls. A computer without `follow_up` or `stop_nested` answers that it does
+//! not know the request, which the parent reports as "update rein there".
 
 use rein_protocol::{
-    ApprovalDecision, HarnessKind, RuntimeMode, SubagentBudget, SubagentContext, SubagentId,
-    SubagentIsolation, SubagentView, ThreadId,
+    ApprovalDecision, HarnessKind, NativeSubagent, RuntimeMode, SubagentBudget, SubagentContext,
+    SubagentId, SubagentIsolation, SubagentView, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,6 +96,39 @@ pub struct RemoteState {
     /// Approvals and questions waiting on the child thread.
     #[serde(default)]
     pub approvals: Vec<RemoteApprovalCue>,
+    /// The child's own subagents. Absent from an older computer, which then
+    /// leaves the parent's copy as it was.
+    #[serde(default)]
+    pub nested: Option<RemoteNested>,
+}
+
+/// The subagents a child runs itself, on its computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteNested {
+    /// Its harness's own subagents, newest record of each.
+    #[serde(default)]
+    pub native_subagents: Vec<NativeSubagent>,
+    /// The rein subagents it spawned, newest first.
+    #[serde(default)]
+    pub subagents: Vec<SubagentView>,
+}
+
+/// A follow-up message for a finished child.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteFollowUp {
+    /// The subagent.
+    pub subagent_id: SubagentId,
+    /// The message its thread receives.
+    pub message: String,
+}
+
+/// A subagent nested in a child to stop.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteStopNested {
+    /// The child the nested one runs in.
+    pub subagent_id: SubagentId,
+    /// A harness task id or a rein subagent id inside it.
+    pub nested_id: String,
 }
 
 /// Every approval waiting on one subagent.

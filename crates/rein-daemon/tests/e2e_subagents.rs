@@ -567,6 +567,129 @@ async fn subagents_round_trip_through_the_mcp_hub() {
 }
 
 #[tokio::test]
+async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &parent);
+
+    let tools = hub.rpc("tools/list", json!({})).await;
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .expect("tool list")
+            .iter()
+            .any(|tool| tool["name"] == "rein__follow_up_subagent"),
+        "{tools}"
+    );
+
+    // A worktree child finishes; its worktree goes, its branch stays.
+    let spawned = hub
+        .spawn(json!({
+            "task": "reply with pong",
+            "harness": "codex",
+            "isolation": "worktree",
+            "budget": {"max_turns": 1}
+        }))
+        .await;
+    let id = subagent_id(&spawned);
+    let first = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": id, "wait_secs": 10}),
+        )
+        .await;
+    assert_eq!(
+        first["structuredContent"]["subagent"]["state"], "completed",
+        "{first}"
+    );
+    let worktree = daemon
+        .data_dir
+        .join("subagents")
+        .join(id.as_str())
+        .join("worktree");
+    assert!(!worktree.exists());
+
+    // The follow-up continues the same thread, in its worktree again, with a
+    // fresh budget (one turn was its whole budget the first time).
+    let followed = hub
+        .call(
+            "rein__follow_up_subagent",
+            json!({"subagent_id": id, "message": "now run the tests"}),
+        )
+        .await;
+    assert_eq!(followed["isError"], false, "{followed}");
+    let view = &followed["structuredContent"]["subagent"];
+    assert_ne!(view["state"], "completed", "{view}");
+    assert!(view["result"].is_null(), "{view}");
+    let done = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": id, "wait_secs": 10}),
+        )
+        .await;
+    let view = &done["structuredContent"]["subagent"];
+    assert_eq!(view["state"], "completed", "{view}");
+    assert_eq!(view["progress"]["turns_started"], 1, "{view}");
+    assert!(
+        view["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("echo: now run the tests")),
+        "{view}"
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree is removed again when the follow-up settles"
+    );
+    let child = ThreadId::new(view["child_thread_id"].as_str().expect("child thread"));
+    let child_events = daemon
+        .manager
+        .get_thread(&child, 0)
+        .await
+        .expect("child")
+        .events;
+    assert_eq!(
+        child_events
+            .iter()
+            .filter(|wire| matches!(wire.event, Event::TurnStarted { .. }))
+            .count(),
+        2,
+        "the follow-up is the child thread's second turn"
+    );
+    // The parent's journal saw it reopen and finish again.
+    let parent_events = daemon
+        .manager
+        .get_thread(&parent, 0)
+        .await
+        .expect("parent")
+        .events;
+    let finishes = parent_events
+        .iter()
+        .filter(|wire| {
+            matches!(&wire.event,
+            Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)
+        })
+        .count();
+    assert_eq!(finishes, 2, "one finish per run");
+
+    // A subagent that is still working takes no follow-up.
+    let waiting = hub
+        .spawn(json!({"task": "ask first", "harness": "opencode"}))
+        .await;
+    let busy = hub
+        .rpc(
+            "tools/call",
+            json!({"name": "rein__follow_up_subagent", "arguments": {
+                "subagent_id": subagent_id(&waiting), "message": "hurry"
+            }}),
+        )
+        .await;
+    assert!(busy.to_string().contains("still working"), "{busy}");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_wall_time_budget_interrupts_the_child() {
     let daemon = boot().await;
     let parent = create_parent(&daemon, daemon.data_dir.as_path()).await;

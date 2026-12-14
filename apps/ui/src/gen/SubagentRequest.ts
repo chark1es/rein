@@ -38,7 +38,23 @@ thread_id: ThreadId,
 /**
  * The harness's id for the subagent.
  */
-task_id: string, } | { "type": "get_native_subagent_transcript", 
+task_id: string, } | { "type": "stop_nested_subagent", 
+/**
+ * The parent's subagent the nested one runs in.
+ */
+subagent_id: SubagentId, 
+/**
+ * The nested subagent: a harness task id or a rein subagent id.
+ */
+nested_id: string, } | { "type": "follow_up_subagent", 
+/**
+ * The finished subagent.
+ */
+subagent_id: SubagentId, 
+/**
+ * The message the child receives.
+ */
+message: string, } | { "type": "get_native_subagent_transcript", 
 /**
  * Thread whose harness ran it.
  */

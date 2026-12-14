@@ -39,6 +39,36 @@ pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
         .map_err(|error| format!("git worktree add failed for {}: {error}", dest.display()))
 }
 
+/// Checks out the existing `branch` at `dest` again, for a follow-up to a
+/// child whose worktree was removed when it finished (its branch was kept).
+pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "could not create the subagent worktree directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    // A removed worktree can leave git metadata that refuses the path.
+    let _ = crate::worktrees::git::run_with_timeout(repo, ["worktree", "prune"], GIT_TIMEOUT);
+    let mut command = crate::worktrees::git::git_command();
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "add"])
+        .arg(dest)
+        .arg(branch);
+    crate::worktrees::git::run_command(&mut command, CREATE_TIMEOUT)
+        .map(drop)
+        .map_err(|error| {
+            format!(
+                "could not check out the subagent's branch {branch} again at {}: {error}",
+                dest.display()
+            )
+        })
+}
+
 /// How long `git worktree add` may take: it checks out every file, so it gets
 /// longer than the other calls here.
 const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);

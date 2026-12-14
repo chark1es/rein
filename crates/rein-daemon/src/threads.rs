@@ -3157,6 +3157,10 @@ pub struct RemoteApprovalCue {
     /// (ADR-155), by its task id on the child's thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_subagent: Option<String>,
+    /// The rein subagent nested in the child that asked, when one did: its
+    /// hand is mirrored onto the child's thread and answered through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<SubagentId>,
 }
 
 /// Delivers an answer to a subagent's approval on another computer
@@ -3212,6 +3216,9 @@ struct PendingApproval {
     questions: Vec<rein_protocol::ApprovalQuestion>,
     /// The harness's own subagent that asked, when one did (ADR-155).
     native_subagent: Option<String>,
+    /// The rein subagent whose hand this is, when a subagent's: the thread's
+    /// own one, or a child mirrored onto it.
+    subagent_id: Option<SubagentId>,
 }
 
 /// A mirrored approval that lets the parent inbox and the child session answer
@@ -5660,21 +5667,19 @@ impl ThreadManager {
     }
 
     /// The approvals and questions waiting on `thread_id`, as a peer following
-    /// its subagent shows them (ADR-157). Mirrored copies of a child's hand
-    /// are left out: the child's own thread lists it.
+    /// its subagent shows them (ADR-157). The hands of the subagents nested in
+    /// it are listed too, naming the nested subagent: they are mirrored onto
+    /// this thread, and answering the mirror here reaches them.
     pub async fn pending_approval_cues(
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<RemoteApprovalCue>, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let record = handle.lock().await;
+        let own = record.meta.subagent_id.as_ref();
         Ok(record
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| {
-                pending.remote.is_none()
-                    && (pending.forward.is_none() || record.meta.parent_thread_id.is_some())
-            })
             .map(|(approval_id, pending)| RemoteApprovalCue {
                 approval_id: approval_id.clone(),
                 kind: pending.kind,
@@ -5682,7 +5687,39 @@ impl ThreadManager {
                 options: pending.options.clone(),
                 questions: pending.questions.clone(),
                 native_subagent: pending.native_subagent.clone(),
+                subagent_id: pending
+                    .subagent_id
+                    .clone()
+                    .filter(|subagent| Some(subagent) != own),
             })
+            .collect())
+    }
+
+    /// Every one of the harness's own subagents `thread_id` has run, the
+    /// newest record of each (ADR-155), oldest first.
+    pub async fn native_subagents(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<rein_protocol::NativeSubagent>, ManagerError> {
+        let events = self
+            .inner
+            .journal
+            .read_wire_since(thread_id, 0)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        let mut order: Vec<String> = Vec::new();
+        let mut latest: HashMap<String, rein_protocol::NativeSubagent> = HashMap::new();
+        for wire in events {
+            if let Event::NativeSubagentUpdated { subagent, .. } = wire.event {
+                if !latest.contains_key(&subagent.task_id) {
+                    order.push(subagent.task_id.clone());
+                }
+                latest.insert(subagent.task_id.clone(), subagent);
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|task_id| latest.remove(&task_id))
             .collect())
     }
 
@@ -5743,6 +5780,7 @@ impl ThreadManager {
                     options: cue.options.clone(),
                     questions: cue.questions.clone(),
                     native_subagent: cue.native_subagent.clone(),
+                    subagent_id: Some(subagent.clone()),
                 },
             );
             domain.push(if cue.kind == ApprovalKind::Question {
@@ -5755,9 +5793,13 @@ impl ThreadManager {
                 turn_id: record.turn_id_for_event(),
                 approval_id,
                 subagent_id: Some(subagent.clone()),
-                // Names the remote child's own harness subagent; the card
-                // finds its title in the child's nested rows.
-                native_subagent: cue.native_subagent.clone(),
+                // Names the subagent nested in the remote child that asked
+                // (its harness's own by task id, or a rein one by subagent
+                // id); the card finds its title in the child's nested rows.
+                native_subagent: cue
+                    .native_subagent
+                    .clone()
+                    .or_else(|| cue.subagent_id.as_ref().map(|id| id.as_str().to_owned())),
                 questions: cue.questions.clone(),
                 kind: cue.kind,
                 prompt: format!("[Subagent] {}", cue.prompt),
@@ -13981,6 +14023,7 @@ impl Inner {
                 options: request.options.clone(),
                 questions: request.questions.clone(),
                 native_subagent: None,
+                subagent_id: request.subagent_id.clone(),
             },
         );
         let now = self.now();
@@ -19233,6 +19276,7 @@ impl Inner {
                             options: options.clone(),
                             questions: questions.clone(),
                             native_subagent: native_subagent.clone(),
+                            subagent_id: subagent_id.clone(),
                         },
                     );
                     if kind == ApprovalKind::Question {
@@ -49463,6 +49507,7 @@ mod tests {
                     options: Vec::new(),
                     questions: Vec::new(),
                     native_subagent: None,
+                    subagent_id: None,
                 },
             );
             record.scheduled_limit = Some(ScheduledLimit {
@@ -53910,6 +53955,7 @@ mod tests {
                 options: Vec::new(),
                 questions: Vec::new(),
                 native_subagent: None,
+                subagent_id: None,
             },
         );
         let refusal = manager

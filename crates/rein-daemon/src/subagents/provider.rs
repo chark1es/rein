@@ -180,6 +180,24 @@ impl ToolProvider for SubagentProvider {
                     "additionalProperties": false
                 }),
             ),
+            tool(
+                "follow_up_subagent",
+                "Send a finished subagent a follow-up message. Its thread continues where it \
+                 stopped, with a fresh budget, on the same harness and computer; poll \
+                 get_subagent_result for the new answer. Fails while it is still working.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "subagent_id": {"type": "string", "description": "Id returned by spawn_subagent."},
+                        "message": {
+                            "type": "string",
+                            "description": "What the subagent should do next. It remembers its own conversation, not this one."
+                        }
+                    },
+                    "required": ["subagent_id", "message"],
+                    "additionalProperties": false
+                }),
+            ),
             read_only_tool(
                 "list_subagents",
                 "List this thread's subagents, newest first.",
@@ -253,6 +271,30 @@ impl ToolProvider for SubagentProvider {
                 ensure_parent(&existing, &parent)?;
                 let view = self.manager().cancel(&id).await.map_err(to_tool_error)?;
                 Ok(view_result(&view, "cancelled"))
+            }
+            "follow_up_subagent" => {
+                let id = subagent_id(&arguments)?;
+                let message = arguments
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .ok_or_else(|| {
+                        ToolError::invalid("follow_up_subagent requires a non-empty \"message\"")
+                    })?
+                    .to_owned();
+                let existing = self
+                    .manager()
+                    .get(&id)
+                    .await
+                    .ok_or_else(|| not_found(&id))?;
+                ensure_parent(&existing, &parent)?;
+                let view = self
+                    .manager()
+                    .follow_up(&id, &message, Some(context.admission.clone()))
+                    .await
+                    .map_err(to_tool_error)?;
+                Ok(view_result(&view, "following up"))
             }
             "list_subagents" => {
                 let include_finished = arguments
