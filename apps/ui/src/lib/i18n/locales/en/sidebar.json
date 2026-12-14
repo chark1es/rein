@@ -98,7 +98,8 @@
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."
     },
-    "removeHere": "Remove {{name}} from this device"
+    "removeHere": "Remove {{name}} from this device",
+    "rename": "Rename {{name}}…"
   },
   "snoozed": {
     "wakesIn": "wakes in {{age}}",

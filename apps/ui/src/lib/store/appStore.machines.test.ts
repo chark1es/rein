@@ -416,6 +416,57 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.everyThread(state)).toHaveLength(2);
   });
 
+  it("names each computer as it names itself, live on every connection (ADR-141)", async () => {
+    const laptop = clientNamed("laptop");
+    const named: Array<[string, string]> = [];
+    const stop = store.onComputerNamed((key, name) => named.push([key, name]));
+    // The laptop's daemon says its name in its hello; Connect's older list
+    // read afterwards does not take it back.
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), computerName: "Big box" });
+    }
+    await settle();
+    expect(store.getState().machines[LAPTOP]).toMatchObject({
+      name: "Big box",
+      hostName: "host_laptop",
+      renameable: true,
+    });
+    store.keepMachine(LAPTOP, { name: "Laptop" }, () => {
+      throw new Error("already connected");
+    });
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Big box");
+
+    // Renamed from another device: every connection hears it at once.
+    for (const listener of laptop.handlers.event)
+      listener({
+        seq: 10,
+        event: {
+          type: "hosts_changed",
+          hosts: [host("host_laptop")],
+          computer_name: "Studio",
+        },
+      } as EventEnvelope);
+    await settle();
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Studio");
+    expect(named).toEqual([
+      [LAPTOP, "Big box"],
+      [LAPTOP, "Studio"],
+    ]);
+
+    // A rename rein-connect pushed is newer than what the computer said.
+    store.noteMachineRenamed(LAPTOP, "Desk");
+    expect(store.getState().machines[LAPTOP]?.name).toBe("Desk");
+    stop();
+  });
+
+  it("names a computer whose daemon predates names after its host", () => {
+    // The desktop's own daemon answered without a name.
+    expect(store.getState().machines.local).toMatchObject({
+      name: "host_desk",
+      renameable: false,
+    });
+  });
+
   it("applies a background computer's events to its own copy only", async () => {
     const laptop = clientNamed("laptop");
     const renamed = { ...thread("t_1", "host_laptop", "Laptop, renamed") };

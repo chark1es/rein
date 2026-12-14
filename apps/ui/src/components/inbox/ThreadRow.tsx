@@ -255,7 +255,17 @@ export function ThreadRow({
   // The computer names itself already; its host is said only when it is
   // another one (a WSL distribution).
   const layout = useThreadRowLayout();
-  const hostName = showHost ? (host?.name ?? thread.host) : null;
+  // With one computer connected no row names it, but its own host still goes
+  // by the computer's name once someone named it (ADR-141).
+  const front = useApp((state) => (state.focus === null ? undefined : state.machines[state.focus]));
+  const rawHostName = showHost ? (host?.name ?? thread.host) : null;
+  const hostName =
+    rawHostName !== null &&
+    machine === null &&
+    front?.named &&
+    front.hostName?.toLowerCase() === rawHostName.toLowerCase()
+      ? front.name
+      : rawHostName;
   // The state slot names the project: a list of mixed projects can be read by
   // its left edge, and the status word at the end of line 2 carries the state.
   const project =
@@ -264,10 +274,13 @@ export function ThreadRow({
       : thread.chat
         ? null
         : projectName(thread.project_path ?? thread.workspace_path ?? "");
-  const meta = [
-    layout.project ? context : null,
-    hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
-  ]
+  // A renamed computer's own host is still the computer (ADR-141).
+  const ownHost =
+    hostName !== null &&
+    [machine?.name, machine?.hostName].some(
+      (name) => name && name.toLowerCase() === hostName.toLowerCase(),
+    );
+  const meta = [layout.project ? context : null, hostName && !ownHost ? hostName : null]
     .filter(Boolean)
     .join(" · ");
 

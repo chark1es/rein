@@ -2259,7 +2259,11 @@ host: HostId,
 /**
  * Project to remove.
  */
-project_id: string, } | { "type": "browse_directories", 
+project_id: string, } | { "type": "set_computer_name", 
+/**
+ * The new name, under [`crate::normalize_computer_name`]'s rules.
+ */
+name: string | null, } | { "type": "browse_directories", 
 /**
  * Host to browse.
  */

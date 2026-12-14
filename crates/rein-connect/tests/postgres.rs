@@ -8221,6 +8221,30 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
     .execute(state.store.pool())
     .await
     .unwrap();
+    // ADR-141: a computer renamed under Devices before computer names is
+    // renamed itself, so its daemon takes that name; one nobody renamed
+    // keeps its machine's.
+    let renamed_machine = renamed_pc
+        .device
+        .machine_id
+        .expect("a daemon has a machine");
+    let plain_machine = plain_pc.device.machine_id.expect("a daemon has a machine");
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!(
+            "../migrations/0019_computer_names_from_devices.sql"
+        ))
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        listed_machine(&state, &renamed, renamed_machine).await["name"],
+        "Studio desk"
+    );
+    assert_eq!(
+        listed_machine(&state, &renamed, plain_machine).await["name"],
+        "garage"
+    );
 
     for actor in [&renamed, &automatic, &older] {
         let (status, body) = send(
@@ -8274,6 +8298,11 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
     }
     let listed = listed_device(&state, &renamed, &renamed_pc.device.id.to_string()).await;
     assert_eq!(listed["name"], "Studio desk", "{listed}");
+    // Signing in again leaves each machine's name alone (ADR-141).
+    assert_eq!(
+        listed_machine(&state, &renamed, renamed_machine).await["name"],
+        "Studio desk"
+    );
     let listed = listed_device(&state, &renamed, &plain_pc.device.id.to_string()).await;
     assert_eq!(listed["name"], "garage-host", "{listed}");
 }
@@ -8315,7 +8344,9 @@ async fn a_daemon_without_admin_still_cannot_remove_or_rename_another_device() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
+    // A computer's daemon row renames the computer, which no other computer
+    // may do, whatever it holds (ADR-141).
+    assert_eq!(body["code"], "machine_rename_forbidden");
     let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&second), None)).await;
     assert_eq!(status, StatusCode::OK, "the second computer is untouched");
 }
@@ -8363,4 +8394,603 @@ async fn rotate_session_does_not_deadlock_on_a_one_connection_pool() {
     .expect("grace replay must not deadlock on a 1-connection pool")
     .expect("grace replay");
     assert_eq!(replay.tokens.refresh_token, first.tokens.refresh_token);
+}
+
+/// A computer's name (ADR-141): the computer itself or any app of the account
+/// renames it, every device of the account hears it at once, its daemon's
+/// device row follows, and no name gives it its host name back.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_computer_is_renamed_by_itself_or_an_app_and_every_device_hears_it() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let pc = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("atlas"), &subject).await;
+    let other_pc =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("orion"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let stranger = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let machine_id = pc.device.machine_id.expect("a daemon has a machine");
+    let path = format!("/v1/machines/{machine_id}/name");
+    let rename = |actor: &Actor, name: serde_json::Value| {
+        request(
+            Method::PUT,
+            &path,
+            Some(actor),
+            Some(serde_json::json!({ "name": name })),
+        )
+    };
+    // The computer reported its own host first.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PUT,
+            &format!("/v1/machines/{machine_id}/hosts"),
+            Some(&pc),
+            Some(serde_json::json!({"hosts": [
+                {"name": "atlas", "kind": "host", "distro": null},
+                {"name": "Ubuntu", "kind": "wsl", "distro": "Ubuntu"}
+            ]})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut watcher = relay_socket(&base, &phone).await;
+    synced(&mut watcher).await;
+    let renamed_to = |name: &'static str| {
+        move |event: &rein_protocol::RelayServerEvent| {
+            matches!(event, rein_protocol::RelayServerEvent::MachineRenamed { renamed }
+                if renamed.machine_id == machine_id.to_string() && renamed.name == name)
+        }
+    };
+
+    // The computer passes on a rename made through it.
+    let (status, body) = send(&state, rename(&pc, "Big box".into())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Big box");
+    next_event(&mut watcher, renamed_to("Big box")).await;
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Big box"
+    );
+    let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
+    assert_eq!(row["name"], "Big box", "{row}");
+
+    // An app of the account renames it while it is out of reach.
+    let (status, body) = send(&state, rename(&phone, "  Studio ".into())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Studio");
+    next_event(&mut watcher, renamed_to("Studio")).await;
+
+    // Another computer may not, another account can't see it, and a name the
+    // computer could not have is refused.
+    let (status, body) = send(&state, rename(&other_pc, "mine".into())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "machine_rename_forbidden");
+    let (status, _) = send(&state, rename(&stranger, "mine".into())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let too_long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
+    let (status, body) = send(&state, rename(&phone, too_long.into())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_machine_name");
+    let (status, _) = send(&state, rename(&phone, "two\nlines".into())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Studio"
+    );
+
+    // No name: its own host's, not a WSL distribution's.
+    let (status, body) = send(&state, rename(&phone, serde_json::Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "atlas");
+    next_event(&mut watcher, renamed_to("atlas")).await;
+
+    // Renaming the computer's row under Devices renames the computer.
+    let device_path = format!("/v1/devices/{}", pc.device.id);
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &device_path,
+            Some(&phone),
+            Some(serde_json::json!({"name": "Desk"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    next_event(&mut watcher, renamed_to("Desk")).await;
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Desk"
+    );
+    let (status, _) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &device_path,
+            Some(&phone),
+            Some(serde_json::json!({"name": "y".repeat(100)})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a computer's rules apply");
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE target_id = $1 AND action = 'machine.renamed'",
+    )
+    .bind(machine_id.to_string())
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audited, 4);
+}
+
+/// Both routes that rename a computer follow one rule (ADR-141): another
+/// computer of the account may use neither, even holding `admin` by the
+/// unpaired default, and a refused rename changes and broadcasts nothing.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn another_computer_renames_a_computer_by_neither_route() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let pc = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("atlas"), &subject).await;
+    let other_pc =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("orion"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let machine_id = pc.device.machine_id.expect("a daemon has a machine");
+    // The other computer was never paired with anything: it holds every
+    // scope, `admin` included, on the account's machines.
+    let scopes: Vec<String> = state
+        .store
+        .machine_scopes(machine_id, other_pc.device.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|scope| scope.as_str().to_owned())
+        .collect();
+    assert!(scopes.iter().any(|scope| scope == "admin"), "{scopes:?}");
+
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut watcher = relay_socket(&base, &phone).await;
+    synced(&mut watcher).await;
+
+    let device_path = format!("/v1/devices/{}", pc.device.id);
+    let machine_path = format!("/v1/machines/{machine_id}/name");
+    let body = Some(serde_json::json!({"name": "mine"}));
+    for (method, path) in [(Method::PATCH, &device_path), (Method::PUT, &machine_path)] {
+        let (status, answer) =
+            send(&state, request(method, path, Some(&other_pc), body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
+        assert_eq!(answer["code"], "machine_rename_forbidden", "{answer}");
+    }
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas"
+    );
+    let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
+    assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
+
+    // The computer renames its own row, to a name nobody else asked for:
+    // the first rename anyone hears of is this one, so neither refused
+    // rename was broadcast.
+    let (status, answer) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &device_path,
+            Some(&pc),
+            Some(serde_json::json!({"name": "atlas two"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["name"], "atlas two");
+    let heard = next_event(&mut watcher, |event| {
+        matches!(
+            event,
+            rein_protocol::RelayServerEvent::MachineRenamed { .. }
+        )
+    })
+    .await;
+    let rein_protocol::RelayServerEvent::MachineRenamed { renamed } = heard else {
+        unreachable!()
+    };
+    assert_eq!(renamed.name, "atlas two", "a refused rename was broadcast");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas two"
+    );
+}
+
+/// Signs a daemon in to `subject`'s account under `name` with `seed`'s
+/// proof key, as `reind login` does, and gives it a live session.
+async fn daemon_signs_in(state: &AppState, subject: &str, seed: [u8; 32], name: &str) -> Actor {
+    let proof = SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .as_bytes()
+        .to_vec();
+    let (user, device) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            subject,
+            None,
+            true,
+            None,
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::Daemon,
+                name: name.to_string(),
+                proof_public_key: proof,
+                noise_static_public_key: Some(random_bytes(32)),
+                platform: Some("linux".to_string()),
+                machine_name: Some(name.to_string()),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("sign {name} in: {error:?}"));
+    let issued = state
+        .store
+        .issue_session(
+            &state.keystore,
+            &state.config,
+            user.id,
+            device.id,
+            None,
+            None,
+        )
+        .await
+        .expect("issue session");
+    Actor {
+        user,
+        device,
+        seed,
+        access: issued.tokens.access_token,
+        refresh: issued.tokens.refresh_token,
+    }
+}
+
+fn new_seed() -> [u8; 32] {
+    random_bytes(32).as_slice().try_into().unwrap()
+}
+
+async fn end_sessions(state: &AppState, device: Uuid) {
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE device_id = $1",
+    )
+    .bind(device)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+}
+
+async fn machine_daemon(state: &AppState, machine: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT daemon_device_id FROM machines WHERE id = $1")
+        .bind(machine)
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap()
+}
+
+/// Two computers whose default names match, such as two PCs' "Ubuntu" WSL
+/// distributions, each keep their own machine (ADR-141): a sign-in reuses a
+/// machine by name only when no live daemon holds it. A computer signing in
+/// again with a new key after its old one was signed out still finds its
+/// machine.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn two_computers_with_one_name_each_keep_their_own_machine() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let first = daemon_signs_in(&state, &subject, new_seed(), "Ubuntu").await;
+    let second = daemon_signs_in(&state, &subject, new_seed(), "Ubuntu").await;
+    let first_machine = first.device.machine_id.expect("a daemon has a machine");
+    let second_machine = second.device.machine_id.expect("a daemon has a machine");
+    assert_ne!(first_machine, second_machine, "the second took the first's");
+    assert_eq!(
+        machine_daemon(&state, first_machine).await,
+        Some(first.device.id)
+    );
+    assert_eq!(
+        machine_daemon(&state, second_machine).await,
+        Some(second.device.id)
+    );
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    for machine in [first_machine, second_machine] {
+        assert_eq!(
+            listed_machine(&state, &phone, machine).await["name"],
+            "Ubuntu"
+        );
+    }
+
+    // The first computer's daemon is signed out for good (reinstalled with a
+    // new key): the new one picks its machine up by name.
+    end_sessions(&state, first.device.id).await;
+    let reinstalled = daemon_signs_in(&state, &subject, new_seed(), "Ubuntu").await;
+    assert_eq!(reinstalled.device.machine_id, Some(first_machine));
+    assert_eq!(
+        machine_daemon(&state, first_machine).await,
+        Some(reinstalled.device.id)
+    );
+}
+
+/// Only a machine's current daemon renames it as the computer (ADR-141). A
+/// daemon whose machine was since picked up by another sign-in under the
+/// same name still points at it, and is refused on both routes.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_daemon_that_lost_its_machine_renames_it_by_neither_route() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let old = daemon_signs_in(&state, &subject, new_seed(), "atlas").await;
+    let machine_id = old.device.machine_id.expect("a daemon has a machine");
+    end_sessions(&state, old.device.id).await;
+    let new = daemon_signs_in(&state, &subject, new_seed(), "atlas").await;
+    assert_eq!(new.device.machine_id, Some(machine_id), "picked up by name");
+    assert_eq!(
+        machine_daemon(&state, machine_id).await,
+        Some(new.device.id)
+    );
+    // The old daemon still holds a token and still points at the machine.
+    let issued = state
+        .store
+        .issue_session(
+            &state.keystore,
+            &state.config,
+            old.user.id,
+            old.device.id,
+            None,
+            None,
+        )
+        .await
+        .expect("issue session");
+    let old = Actor {
+        device: state.store.device(old.device.id).await.unwrap(),
+        access: issued.tokens.access_token,
+        refresh: issued.tokens.refresh_token,
+        ..old
+    };
+    assert_eq!(old.device.machine_id, Some(machine_id));
+
+    let new_device_path = format!("/v1/devices/{}", new.device.id);
+    let machine_path = format!("/v1/machines/{machine_id}/name");
+    let body = Some(serde_json::json!({"name": "stale"}));
+    for (method, path) in [
+        (Method::PATCH, &new_device_path),
+        (Method::PUT, &machine_path),
+    ] {
+        let (status, answer) = send(&state, request(method, path, Some(&old), body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
+        assert_eq!(answer["code"], "machine_rename_forbidden", "{answer}");
+    }
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas"
+    );
+    // The current daemon may.
+    let (status, answer) = send(
+        &state,
+        request(Method::PUT, &machine_path, Some(&new), body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["name"], "stale");
+}
+
+/// The computer rule applies only to a computer's row under Devices: an
+/// app's own row keeps the device rule (120 bytes), so a 100-character name
+/// a computer may not have still names a desktop app (ADR-141).
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_long_name_still_names_an_app_but_not_a_computer() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let pc = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("atlas"), &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let long = "y".repeat(100);
+    assert!(long.chars().count() > rein_protocol::COMPUTER_NAME_MAX_CHARS);
+    let rename = |target: Uuid| {
+        request(
+            Method::PATCH,
+            &format!("/v1/devices/{target}"),
+            Some(&desktop),
+            Some(serde_json::json!({"name": long})),
+        )
+    };
+    let (status, answer) = send(&state, rename(desktop.device.id)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["name"], long.as_str());
+    let (status, answer) = send(&state, rename(pc.device.id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["code"], "invalid_machine_name", "{answer}");
+}
+
+/// A computer's name fits in what rein-connect keeps (ADR-141): 41 Chinese
+/// characters are under 64 characters but over 120 bytes. Either route
+/// refuses it whole, changing neither row and broadcasting nothing, and a
+/// name either route took signs in again.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_name_over_the_bytes_rein_connect_keeps_changes_nothing() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let pc = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("atlas"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let machine_id = pc.device.machine_id.expect("a daemon has a machine");
+    let (base, _server) = serve_relay(&state, std::future::pending()).await;
+    let mut watcher = relay_socket(&base, &phone).await;
+    synced(&mut watcher).await;
+
+    let wide = "界".repeat(41);
+    assert!(wide.chars().count() <= rein_protocol::COMPUTER_NAME_MAX_CHARS);
+    let device_path = format!("/v1/devices/{}", pc.device.id);
+    let machine_path = format!("/v1/machines/{machine_id}/name");
+    for (method, path) in [(Method::PATCH, &device_path), (Method::PUT, &machine_path)] {
+        let (status, answer) = send(
+            &state,
+            request(
+                method,
+                path,
+                Some(&phone),
+                Some(serde_json::json!({ "name": wide })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
+        assert_eq!(answer["code"], "invalid_machine_name", "{answer}");
+    }
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "atlas"
+    );
+    let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
+    assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
+
+    // 40 fit. The Devices route answers with the row its one transaction
+    // renamed, and the next rename anyone hears of is this one.
+    let fits = "界".repeat(40);
+    let (status, answer) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &device_path,
+            Some(&phone),
+            Some(serde_json::json!({ "name": fits })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["name"], fits.as_str());
+    let heard = next_event(&mut watcher, |event| {
+        matches!(
+            event,
+            rein_protocol::RelayServerEvent::MachineRenamed { .. }
+        )
+    })
+    .await;
+    let rein_protocol::RelayServerEvent::MachineRenamed { renamed } = heard else {
+        unreachable!()
+    };
+    assert_eq!(renamed.name, fits, "a refused rename was broadcast");
+
+    // A daemon's sign-in checks its name with the same rule: the name the
+    // Devices route took signs in again, and one it refused is refused here
+    // too, before anything is stored. (This mock has no provider, so a name
+    // that passes fails on later.)
+    let start = |name: &str| {
+        request(
+            Method::POST,
+            "/v1/auth/device/start",
+            None,
+            Some(serde_json::json!({
+                "provider": "test",
+                "device": {
+                    "name": name,
+                    "kind": "daemon",
+                    "proof_public_key": b64(SigningKey::from_bytes(&pc.seed).verifying_key().as_bytes()),
+                    "noise_static_public_key": b64(&random_bytes(32)),
+                    "platform": "linux",
+                    "machine_name": name,
+                },
+            })),
+        )
+    };
+    let (status, answer) = send(&state, start(&wide)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer["code"] == "invalid_machine_name" || answer["code"] == "invalid_device_name",
+        "{answer}"
+    );
+    // Under 120 bytes but over 64 characters: only the computer rule refuses
+    // it, and a daemon's sign-in follows it.
+    let long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
+    let (status, answer) = send(&state, start(&long)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["code"], "invalid_machine_name", "{answer}");
+    let (_, answer) = send(&state, start(&fits)).await;
+    assert_ne!(answer["code"], "invalid_machine_name", "{answer}");
+    assert_ne!(answer["code"], "invalid_device_name", "{answer}");
+}
+
+/// Signing in again never renames the computer (ADR-141). A rename made
+/// through rein-connect while the computer was signed out survives its next
+/// sign-in under the old name, with the same proof key, so its daemon takes
+/// it; a rename made on the computer meanwhile is pushed after and wins.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn signing_in_again_keeps_a_rename_made_while_signed_out() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let pc = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("atlas"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let machine_id = pc.device.machine_id.expect("a daemon has a machine");
+    let rename = |actor: &Actor, name: &str| {
+        request(
+            Method::PUT,
+            &format!("/v1/machines/{machine_id}/name"),
+            Some(actor),
+            Some(serde_json::json!({ "name": name })),
+        )
+    };
+    let sign_in_again = || async {
+        let proof = SigningKey::from_bytes(&pc.seed)
+            .verifying_key()
+            .as_bytes()
+            .to_vec();
+        state
+            .store
+            .complete_login(
+                "test",
+                "https://idp.test",
+                &subject,
+                None,
+                true,
+                None,
+                None,
+                serde_json::json!({"sub": subject}),
+                rein_connect::store::NewDevice {
+                    kind: ConnectDeviceKind::Daemon,
+                    name: "atlas".to_string(),
+                    proof_public_key: proof,
+                    noise_static_public_key: None,
+                    platform: Some("linux".to_string()),
+                    machine_name: Some("atlas".to_string()),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("sign the computer in again: {error:?}"));
+    };
+
+    // Renamed from the phone while the computer is signed out.
+    let (status, answer) = send(&state, rename(&phone, "Studio")).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    sign_in_again().await;
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Studio"
+    );
+    let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
+    assert_eq!(row["name"], "Studio", "{row}");
+
+    // Renamed on the computer too while it was out (`reind name Desk`, still
+    // pending): after signing in it pushes, and its name wins.
+    sign_in_again().await;
+    let pc_again = Actor {
+        user: pc.user.clone(),
+        device: state.store.device(pc.device.id).await.unwrap(),
+        seed: pc.seed,
+        access: pc.access.clone(),
+        refresh: pc.refresh.clone(),
+    };
+    let (status, answer) = send(&state, rename(&pc_again, "Desk")).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        listed_machine(&state, &phone, machine_id).await["name"],
+        "Desk"
+    );
 }

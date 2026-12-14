@@ -9,12 +9,13 @@ const mock = vi.hoisted(() => {
     connection: { status: string };
     hosts: Record<string, HostSummary>;
     localHostId: string | null;
+    /** The computer in front and what each connected computer says of itself (ADR-141). */
+    focus: string | null;
+    machines: Record<string, { name: string; named?: boolean }>;
     threads: Record<string, unknown>;
     logs: Record<string, unknown>;
     /** One computer: the heading's project list reads these. */
-    focus: string | null;
     elsewhere: Record<string, unknown>;
-    machines: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -26,11 +27,11 @@ const mock = vi.hoisted(() => {
     connection: { status: "online" },
     hosts: {},
     localHostId: null,
+    focus: "local",
+    machines: {},
     threads: {},
     logs: {},
-    focus: null,
     elsewhere: {},
-    machines: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
@@ -442,6 +443,8 @@ describe("NewThreadView drafts", () => {
     mock.state.connection.status = "online";
     mock.state.hosts = {};
     mock.state.localHostId = null;
+    mock.state.focus = "local";
+    mock.state.machines = {};
     mock.state.threads = {};
     mock.state.logs = {};
     mock.pushToast.mockReset();
@@ -1422,6 +1425,23 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
     });
+  });
+
+  it("names a renamed computer's own host after it, and starts on the host's own id", async () => {
+    mock.createThread.mockResolvedValue(true);
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.machines = { local: { name: "Big box", named: true } };
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Host: Big box" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "Host: atlas" })).toBeNull();
+
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    // The name is only a label: the host id is the host name's.
+    expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ host: "host_a" });
   });
 
   it("leaves the attachments of a draft opened for another project while a start ran", async () => {

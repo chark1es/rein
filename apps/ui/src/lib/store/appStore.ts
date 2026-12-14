@@ -59,6 +59,7 @@ import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/in
 import { topOfRunOrderKey } from "@/lib/orderKey";
 import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
+import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
 import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
 import {
@@ -2073,15 +2074,23 @@ function withMachineInfo(
 ): Record<MachineKey, MachineInfo> {
   const known = machines[key];
   const machineId = machineIdOf(key);
+  const named = patch.named ?? known?.named ?? false;
+  // A name the computer said itself outranks one read from Connect's list,
+  // which may predate it (ADR-141).
+  const name =
+    patch.named || !known?.named ? patch.name || known?.name || "" : known.name || patch.name || "";
   const next: MachineInfo = {
     key,
-    name: patch.name || known?.name || "",
+    name,
     kind: machineId === null ? "local" : "account",
     machineId,
     alwaysOn:
       patch.alwaysOn !== undefined
         ? patch.alwaysOn
         : (known?.alwaysOn ?? readAlwaysOn()[key] ?? null),
+    named,
+    hostName: patch.hostName !== undefined ? patch.hostName : (known?.hostName ?? null),
+    renameable: patch.renameable ?? known?.renameable ?? false,
     color:
       patch.color !== undefined ? patch.color : (known?.color ?? readMachineColors()[key] ?? null),
   };
@@ -2093,7 +2102,10 @@ function withMachineInfo(
     known.alwaysOn === next.alwaysOn &&
     known.color === next.color &&
     known.colorSupported === next.colorSupported &&
-    known.kind === next.kind
+    known.kind === next.kind &&
+    (known.named ?? false) === next.named &&
+    (known.hostName ?? null) === next.hostName &&
+    (known.renameable ?? false) === next.renameable
   ) {
     return machines;
   }
@@ -2163,6 +2175,14 @@ function wireClient(app: ReinClient): void {
   app.onEvent((envelope) => {
     enqueueEvent(envelope, app);
     const key = clientKeys.get(app);
+    // The computer was renamed, from any device (ADR-141).
+    if (
+      key !== undefined &&
+      envelope.event.type === "hosts_changed" &&
+      envelope.event.computer_name
+    ) {
+      noteComputerName(key, envelope.event.computer_name);
+    }
     if (key !== undefined) for (const listener of [...anyEventListeners]) listener(envelope, key);
     if (app !== client) return;
     // A planned native rewind can still be refused when the next session
@@ -2277,19 +2297,51 @@ function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
   if (alwaysOn !== null) writeAlwaysOn(key, alwaysOn);
   const state = getState();
   const local = key === LOCAL_MACHINE;
-  const ownHost = local
-    ? info.hosts.find((host) => host.host_id === info.localHostId)?.name
-    : undefined;
+  const hostName = info.hosts.find((host) => host.host_id === info.localHostId)?.name ?? null;
+  // The computer names itself (ADR-141); an older daemon doesn't, and this
+  // device's own computer is then named after its host.
+  const computerName = info.computerName ?? null;
+  const name = computerName ?? (local ? hostName : null);
   // An older daemon keeps no colour: what this device remembers stands.
   const colorSupported = info.machineAppearance ?? false;
   const color = colorSupported ? (info.appearance?.color ?? null) : undefined;
   if (color !== undefined) writeMachineColor(key, color);
   const machines = withMachineInfo(state.machines, key, {
     ...(alwaysOn !== null ? { alwaysOn } : {}),
-    ...(ownHost ? { name: ownHost } : {}),
+    ...(name ? { name } : {}),
+    ...(computerName ? { named: true } : {}),
+    hostName,
+    renameable: computerName !== null,
     ...(color !== undefined ? { color } : {}),
     colorSupported,
   });
+  if (machines !== state.machines) setState({ ...state, machines });
+  if (computerName) tellComputerNamed(key, computerName);
+}
+
+export { onComputerNamed } from "./computerNamed";
+
+/**
+ * Takes the name a connected computer says it has now (ADR-141): its answer
+ * to a rename, or a `hosts_changed` that carries it.
+ */
+export function noteComputerName(key: MachineKey, name: string): void {
+  if (!name) return;
+  const state = getState();
+  const machines = withMachineInfo(state.machines, key, { name, named: true });
+  if (machines !== state.machines) setState({ ...state, machines });
+  tellComputerNamed(key, name);
+}
+
+/**
+ * Takes a rename rein-connect pushed (ADR-141). It is newer than anything
+ * read before it, so it replaces even a name the computer said: the
+ * computer takes the same name when it next connects.
+ */
+export function noteMachineRenamed(key: MachineKey, name: string): void {
+  const state = getState();
+  if (!state.machines[key] || !name) return;
+  const machines = withMachineInfo(state.machines, key, { name, named: true });
   if (machines !== state.machines) setState({ ...state, machines });
 }
 

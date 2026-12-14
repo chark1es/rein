@@ -1900,6 +1900,16 @@ async fn handle_event(
         // Handled in the socket loop, which knows the session it came over
         // ([`sync_notice`]).
         RelayServerEvent::SyncChanged { .. } => {}
+        RelayServerEvent::MachineRenamed { renamed } => {
+            // A device renamed this computer through rein-connect (ADR-141).
+            // Another machine's new name reaches the peers with the next
+            // machine read.
+            if Some(renamed.machine_id.as_str()) == client.machine_id().as_deref() {
+                state.computer_names.relay_name(&renamed.name);
+            } else {
+                registry.topology().notify_one();
+            }
+        }
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
             tracing::debug!(

@@ -455,7 +455,10 @@ mod tests {
         let event = ForwardFrame::durable(
             ServerFrame::Event {
                 seq: 13,
-                event: rein_protocol::Event::HostsChanged { hosts: Vec::new() },
+                event: rein_protocol::Event::HostsChanged {
+                    hosts: Vec::new(),
+                    computer_name: None,
+                },
             },
             13,
         );

@@ -86,6 +86,8 @@ pub struct AppState {
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
+    /// The computer's name on disk and on rein-connect (ADR-141).
+    pub computer_names: Arc<crate::computer_name::ComputerNames>,
     /// Daemon-owned PTY terminals.
     pub terminals: Arc<TerminalManager>,
     /// Content-addressed attachment blobs (ADR-008).
@@ -2018,6 +2020,7 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
+                            computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
                         })

@@ -1218,7 +1218,7 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
         }]
     };
     let listed = |event: &Event| match event {
-        Event::HostsChanged { hosts } => hosts
+        Event::HostsChanged { hosts, .. } => hosts
             .iter()
             .find(|host| host.host_id == local)
             .map(|host| host.enabled),
@@ -1238,6 +1238,101 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
         .await;
     assert_eq!(listed(&event), Some(true), "{event:?}");
 
+    daemon.stop().await;
+}
+
+/// Renaming the computer (ADR-141) reaches every connected client at once,
+/// is in every later `hello`, survives a restart, and an empty name gives the
+/// computer its host name again.
+#[tokio::test]
+async fn a_renamed_computer_is_named_so_on_every_client_and_after_a_restart() {
+    let data_dir = tempfile::tempdir().expect("data");
+    let boot = || {
+        boot_at(
+            data_dir.path().to_path_buf(),
+            None,
+            ThreadManagerOptions::default(),
+            FakeHarness::new(),
+            true,
+            None,
+            None,
+        )
+    };
+    let computer_name = |hello: ResponseBody| match hello {
+        ResponseBody::Hello { computer_name, .. } => computer_name,
+        other => panic!("unexpected hello: {other:?}"),
+    };
+    let daemon = boot().await;
+    let host_name = daemon
+        .hosts
+        .clone()
+        .expect("boot keeps the inventory")
+        .local_name()
+        .to_owned();
+
+    let mut watcher = Client::connect(&daemon).await;
+    assert_eq!(
+        computer_name(watcher.hello().await),
+        Some(host_name.clone())
+    );
+    watcher
+        .request(ClientRequest::Subscribe {
+            topics: vec![Topic::Hosts],
+            since_seq: None,
+            accepts_snapshot: false,
+            thread_ids: None,
+        })
+        .await
+        .expect("subscribe");
+
+    let mut renamer = Client::connect(&daemon).await;
+    renamer.hello().await;
+    let answer = renamer
+        .request(ClientRequest::SetComputerName {
+            name: Some("  Big box ".into()),
+        })
+        .await
+        .expect("rename");
+    assert_eq!(
+        answer,
+        ResponseBody::ComputerName {
+            name: "Big box".into(),
+            custom: true
+        }
+    );
+    let (_, event) = watcher
+        .wait_event(|event| {
+            matches!(event, Event::HostsChanged { computer_name: Some(name), .. } if name == "Big box")
+        })
+        .await;
+    assert!(matches!(event, Event::HostsChanged { .. }));
+
+    // A name too long for a sidebar is refused, and nothing changes.
+    let refused = renamer
+        .request(ClientRequest::SetComputerName {
+            name: Some("x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1)),
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+
+    daemon.stop().await;
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    assert_eq!(computer_name(client.hello().await), Some("Big box".into()));
+
+    let answer = client
+        .request(ClientRequest::SetComputerName { name: None })
+        .await
+        .expect("clear");
+    assert_eq!(
+        answer,
+        ResponseBody::ComputerName {
+            name: host_name.clone(),
+            custom: false
+        }
+    );
+    let mut later = Client::connect(&daemon).await;
+    assert_eq!(computer_name(later.hello().await), Some(host_name));
     daemon.stop().await;
 }
 
