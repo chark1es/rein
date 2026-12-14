@@ -51,8 +51,15 @@ try; opening **Settings → Secrets** or testing a reference there clears it. A 
 longer than 45 seconds fails.
 
 While the server or agent runs, rein holds its 1Password values and removes them from everything
-it passes on from that process: tool results, errors, the server's stderr in the daemon's log, an
-ACP agent's error and its transcript.
+it passes on from that process: what the server lists when it starts (its instructions and its
+tools', resources' and prompts' names, descriptions, schemas and defaults), tool results, errors,
+the server's stderr in the daemon's log, an ACP agent's errors (a failed model switch that quotes
+its key included) and its transcript.
+
+A held value is removed from every thread's transcript, not only the one that started the process,
+and a reference to a plain field is held too: `PGUSER=op://Private/Postgres/username` hides the
+user name wherever it appears while that server runs. So only values of eight characters or more
+are held; a shorter one would blank ordinary words in every thread.
 
 ### When a read fails
 
@@ -145,14 +152,19 @@ its tool search and asks in chat instead.
 The card appears in the thread where the agent asked, on every device signed in to that computer,
 desktop, phone and web: the label, the reason, a link when the agent gave one, one input per value
 (masked, with a button to show it), **Decline** and **Save securely**. It says that the value goes
-to a private file on the computer the agent runs on for 24 hours, that programs running as your
-account there can read it, and that a value of four or more characters is hidden if the agent
-prints it in the thread.
+to a private file on the computer the agent runs on for 24 hours, and that programs running as your
+account there can read it. It also says which values are hidden if the agent prints them in the
+thread: only masked fields (those the agent marked secret), of four or more characters. A card that
+mixes them names its plain fields, such as an email next to a password, as ones that can appear as
+typed.
 
 A card counts as the agent asking for input: the thread shows **Needs input** on every device, your
 phone gets the same alert as for a question (with the thread's title, never the card's text), and
 a daemon restart treats the thread as waiting on you. A subagent's card also shows on its parent
-thread; answering either copy delivers to the subagent that asked.
+thread; answering either copy delivers to the subagent that asked. Each card waits on its own: the
+parent's own turn ending does not close the subagent's card, the parent keeps **Needs input** until
+its last card ends, and answering one of two cards leaves the other waiting. A parent with no turn
+of its own goes back to how its last turn ended once the card is answered.
 
 Once it ends, the card becomes one quiet line: its label and **Saved for the agent**, **Declined**,
 **No answer in time** or **Closed with the run**.
@@ -181,15 +193,24 @@ Once it ends, the card becomes one quiet line: its label and **Saved for the age
 
 Files are deleted after 24 hours (checked every five minutes and at daemon start). A file that
 cannot be deleted yet (Windows refuses while a program holds it open) stays tracked and redacted,
-and is retried until it is gone. Only files rein wrote there are ever deleted. Settings → Secrets
-shows how many are on the computer.
+and is retried until it is gone. A file the daemon cannot read back at start, or a half-written one
+it cannot delete, is tracked the same way: each sweep reads it again, so its value is redacted as
+soon as it can be, and deletes it once it can. Only files rein wrote there are ever deleted.
+Settings → Secrets shows how many are on the computer.
+
+If the folder cannot be opened safely when the daemon starts (it is a link, belongs to another
+account, or the disk takes no access list), the daemon still starts, but that computer offers no
+`request_secret` tool and refuses answers, and Settings → Secrets says secret cards are off and
+why. Fix the folder and restart rein.
 
 ### Redaction
 
 While a file lives, the value of a field the agent marked secret is removed from everything the
-thread records, in the thread that asked and its subagents (or, for a subagent's card, its parent
-and the parent's other subagents): streamed text, finished messages, tool calls, approval prompts,
+thread records, in the whole thread family it was asked in: the top thread and every subagent under
+it, however deep: streamed text, finished messages, tool calls, approval prompts,
 plans, errors and later cards become `[redacted]` before they are journaled or sent to any device.
+Everything inside a tool call's arguments counts as text, whatever its key: a value passed as
+`session_id` or `access_key_id` is redacted too.
 Streamed text that could be the start of a value is held back until the next piece arrives, so a
 value split across pieces is still caught, live, in the journal and in a replay. Other threads, and
 fields marked `secret: false`, are left as written. Outside agents reading any thread get every
@@ -205,6 +226,11 @@ A card ends without a value when:
 - you press **Decline** (`declined`);
 - its time runs out (`timed_out`);
 - the turn ends, you stop it, the agent drops its call, or the daemon restarts (`cancelled`).
+
+A call whose turn ended before its card opened (it waited on starting a server or on 1Password
+while you stopped the turn and sent another message) opens nothing in the new turn and hears
+`cancelled`. A card a restart cut short is closed as `cancelled` when the daemon comes back, on the
+asking thread and on the parent that showed it, and neither keeps waiting on you.
 
 An answer that arrives after that is refused with "this secret request is no longer waiting".
 
@@ -222,14 +248,23 @@ An answer that arrives after that is refused with "this secret request is no lon
 
 - `crates/rein-mcp/src/references.rs`: reference grammar, the environment's sign-in mode, error
   classification, and reads through a fake `op` on disk (values, caching, failures, timeouts,
-  a check queued behind a slow read, status), all built at runtime.
-- `crates/rein-mcp/tests/mcp_stdio.rs` and `upstream/stdio.rs`: a real stdio server that echoes its
-  1Password value in a result, an error and stderr gets it scrubbed while it runs.
+  a check queued behind a slow read, a check whose deadline ends mid-read caching its timeout,
+  status), all built at runtime.
+- `crates/rein-mcp/tests/mcp_stdio.rs` and `upstream/stdio.rs`: a real stdio server that copies its
+  1Password value into its first tool listing (a schema default), a resource, a prompt and its
+  instructions, and echoes it in a result, an error and stderr, gets it scrubbed while it runs.
+- `crates/rein-daemon/src/scrubbed_session.rs`: an ACP agent that quotes its value in an RPC error
+  during a model switch never hands it back.
 - `crates/rein-daemon/src/secret_requests.rs`: answers checked before anything is written, `0600`
   files, a stopped agent, restart and expiry, failed deletions, a linked folder refused, stray
-  files left alone, scope and plain fields, turn-bound retry keys, the Windows access list.
+  files left alone, scope and plain fields, turn-bound retry keys, the Windows access list, locked
+  and half-written files kept and retried, an unsafe folder turning cards off.
+- `crates/rein-daemon/src/threads/tests/secrets.rs`: a call from an ended turn opens nothing, a
+  three-level family shares one root (after a restart too), each card keeps its own wait on the
+  child and its parent, and cards a restart cut short are closed at startup.
 - `crates/rein-daemon/src/mcp_server/redact.rs`: approval prompts, errors and cards scrubbed, a
-  value split across pieces, scope.
+  value split across pieces, scope, tool arguments under any key, and held 1Password values in an
+  unrelated thread.
 - `crates/rein-daemon/src/server.rs`: an answer over plain loopback is refused.
 - `crates/rein-daemon/tests/secret_requests.rs`: a real daemon and session token; the agent calls
   `request_secret` through the hub, the card is answered through the client protocol, the agent gets

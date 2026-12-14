@@ -14,8 +14,10 @@ All notable changes to rein are recorded here. The format follows
   shows whether `op` is installed and signed in, and tests a reference. When an agent needs a
   value only you have, it now asks in a private card in its thread, on any of your devices:
   what you type travels end-to-end encrypted to a private file on that computer for a day, and
-  never into the thread, its history or the logs. If the agent prints it, even split across
-  pieces, the thread shows `[redacted]`; other threads are left alone. The thread shows **Needs
+  never into the thread, its history or the logs. If the agent prints a masked value, even split
+  across pieces or inside a tool's arguments, its thread family shows `[redacted]`; other threads
+  are left alone. A computer whose secret folder is not private keeps running with cards off, and
+  Settings → Secrets says why. The thread shows **Needs
   input** while it waits, and a subagent's card shows on its parent too. See
   [docs/secrets.md](docs/secrets.md) (ADR-151).
 - **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test

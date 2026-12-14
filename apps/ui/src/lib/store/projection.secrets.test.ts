@@ -98,4 +98,33 @@ describe("secret cards in the transcript (ADR-151)", () => {
     });
     expect(cards(next).map((card) => card.status)).toEqual(["pending"]);
   });
+
+  it("keeps a subagent's card shown on its parent open when the parent's turn ends", () => {
+    let log = foldEvent(createThreadLog(), {
+      type: "secret_requested",
+      thread_id: "t_parent",
+      turn_id: "turn_1",
+      request: { ...request("sr_child"), asked_in: "t_child" },
+    });
+    log = opened("sr_own", log);
+    log = foldEvent(log, {
+      type: "turn_completed",
+      thread_id: "t_parent",
+      turn_id: "turn_1",
+      usage: USAGE,
+      status: "completed",
+    });
+    expect(cards(log).map((card) => [card.request.request_id, card.status])).toEqual([
+      ["sr_child", "pending"],
+      ["sr_own", "cancelled"],
+    ]);
+    // It ends with its own resolution.
+    log = foldEvent(log, {
+      type: "secret_request_resolved",
+      thread_id: "t_parent",
+      request_id: "sr_child",
+      status: "saved",
+    });
+    expect(cards(log).map((card) => card.status)).toEqual(["saved", "cancelled"]);
+  });
 });

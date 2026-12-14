@@ -808,7 +808,11 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         // A card cannot outlive the turn that asked (ADR-151). A subagent's
         // card shown here was asked in the child's turn, not this one: it
         // ends with its own resolution.
-        if (item?.kind === "secret_request" && item.status === "pending" && !item.request.asked_in) {
+        if (
+          item?.kind === "secret_request" &&
+          item.status === "pending" &&
+          !item.request.asked_in
+        ) {
           turn.items[index] = { ...item, status: "cancelled" };
         }
       }

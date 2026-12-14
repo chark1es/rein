@@ -751,6 +751,110 @@ async fn a_value_streamed_in_pieces_never_leaves_the_daemon() {
     }
 }
 
+/// GPT P0: a Codex MCP tool call copies its arguments into the transcript.
+/// A delivered value passed as `access_key_id` or `session_id` never reaches
+/// the live stream, a replay, the journal or the logs, whatever the key.
+#[tokio::test]
+async fn a_value_in_tool_arguments_never_leaves_the_daemon_whatever_its_key() {
+    let (fake, gate) = FakeHarness::new().with_completion_gate();
+    let (fake, injector) = fake.with_event_injector();
+    let daemon = boot(fake).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (thread_id, token) = running_thread(&daemon, workspace.path()).await;
+    let mut events = daemon.manager.subscribe();
+    let call = ask(
+        &daemon,
+        &token,
+        json!({"label": "AWS key", "reason": "The deploy needs it."}),
+    );
+    let card = next_card(&mut events).await;
+    let secret = ["akv", &"R7t".repeat(10)].concat();
+    let mut client = Client::connect(&daemon).await;
+    client
+        .request(ClientRequest::AnswerSecretRequest {
+            thread_id: thread_id.clone(),
+            request_id: card.request_id.clone(),
+            answer: save(&[("value", &secret)]),
+        })
+        .await
+        .expect("answered");
+    assert_eq!(call.await.expect("call")["status"], "saved");
+
+    let mut live = daemon.manager.subscribe();
+    let tool_call = rein_protocol::ToolCall {
+        tool_call_id: "call_mcp_1".into(),
+        name: "mcp__aws__assume_role".into(),
+        status: rein_protocol::ToolCallStatus::Completed,
+        summary: "assume_role".into(),
+        input: Some(json!({
+            "access_key_id": secret,
+            "session_id": secret,
+            "credentials": {"id": secret},
+        })),
+        output: Some("ok".into()),
+        started_at: chrono::Utc::now(),
+        completed_at: Some(chrono::Utc::now()),
+        stats: None,
+    };
+    injector.emit(rein_harness::HarnessEvent::ToolCall { tool_call });
+    gate.release();
+    let published = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut published = String::new();
+        loop {
+            if let Ok(wire) = live.recv().await
+                && wire.thread_id == thread_id
+            {
+                published.push_str(&serde_json::to_string(&wire.event).unwrap());
+                if matches!(wire.event, Event::TurnCompleted { .. }) {
+                    return published;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the turn finished");
+    assert!(
+        published.contains("call_mcp_1"),
+        "the call was not published"
+    );
+    assert!(!published.contains(&secret), "{published}");
+    assert!(published.contains("[redacted]"), "{published}");
+
+    let mut replay = Client::connect(&daemon).await;
+    replay
+        .ws
+        .send(Message::Text(
+            serde_json::to_string(&ClientFrame {
+                id: 99,
+                body: ClientRequest::Subscribe {
+                    topics: vec![rein_protocol::Topic::All],
+                    since_seq: Some(0),
+                    accepts_snapshot: false,
+                    thread_ids: None,
+                },
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .expect("subscribe");
+    let mut replayed = String::new();
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(800), replay.ws.next()).await
+    {
+        replayed.push_str(&text);
+    }
+    assert!(replayed.contains("call_mcp_1"), "the replay held no call");
+    assert!(!replayed.contains(&secret), "the replay held the value");
+
+    let files_dir = daemon.dir.path().join("secret-files");
+    let dir = daemon.stop().await;
+    let leaked = contains_anywhere(dir.path(), secret.as_bytes(), &files_dir);
+    assert!(leaked.is_empty(), "the value was written to {leaked:?}");
+    let lines = logged(&secret);
+    assert!(lines.is_empty(), "the value was logged: {lines:#?}");
+}
+
 /// GPT P1: a retry key belongs to the turn that used it. An overlapping call
 /// with the same key waits for the first card instead of opening a second;
 /// a later turn (a new harness session included) asks the person again.

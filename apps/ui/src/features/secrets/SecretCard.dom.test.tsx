@@ -198,4 +198,43 @@ describe("SecretCard (ADR-151)", () => {
     expect(await screen.findByText("Waiting for you", {}, { timeout: 5000 })).toBeTruthy();
     expect(document.querySelector("form")).toBeNull();
   });
+
+  it("says only masked fields are hidden from echoes, naming the plain ones", async () => {
+    render(
+      <SecretCard
+        item={item({
+          fields: [
+            { name: "email", label: "Email", secret: false },
+            { name: "password", label: "Password", secret: true },
+          ],
+        })}
+        threadId="th_1"
+      />,
+    );
+    expect(
+      await screen.findByText(/Only masked fields are hidden/, {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.getByText(/Email can appear as typed/)).toBeTruthy();
+    expect(screen.queryByText(/one of these values/)).toBeNull();
+  });
+
+  it("promises echo hiding for every value when every field is masked", async () => {
+    render(<SecretCard item={item()} threadId="th_1" />);
+    expect(
+      await screen.findByText(/prints this value \(4 or more characters\)/, {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    cleanup();
+    render(
+      <SecretCard
+        item={item({
+          fields: [
+            { name: "user", label: "User", secret: true },
+            { name: "password", label: "Password", secret: true },
+          ],
+        })}
+        threadId="th_1"
+      />,
+    );
+    expect(await screen.findByText(/one of these values \(4 or more characters\)/)).toBeTruthy();
+  });
 });

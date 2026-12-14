@@ -109,7 +109,13 @@ export function SecretsSettings() {
       <div className="q-group">
         <h2>{t("settings.cards")}</h2>
         <p className="desc">{t("settings.cardsBody")}</p>
-        {status ? (
+        {status?.files_problem ? (
+          <p className="q-secret-off" role="status">
+            {t("settings.filesOff")}
+            <span className="why">{status.files_problem}</span>
+          </p>
+        ) : null}
+        {status && !status.files_problem ? (
           <div className="q-field">
             <div className="lab">
               <div className="t">{t("settings.liveFiles")}</div>

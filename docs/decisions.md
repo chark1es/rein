@@ -11211,6 +11211,37 @@ fold of the two events, the hello check and one error string.
 - A thread shows a pending card where the agent asked. Typed values live only in the card's own
   component state.
 
+### Amendments (review rounds)
+
+- **Free-form JSON is text.** The transcript walker keeps a string unchanged only for a structural
+  key (ids, times, enum tags) of rein's own event schema. Inside a free-form field (a tool call's
+  `input`) every string is scrubbed, whatever its key, so a value passed as `session_id` is caught.
+- **Discovery is scrubbed before it is cached.** A server started with 1Password values has the
+  tools, resources and prompts it listed while connecting, and its instructions, scrubbed of them
+  before the hub caches or lists them; a definition that cannot be rebuilt after scrubbing is
+  dropped.
+- **An ACP session is scrubbed at its boundary.** The daemon wraps a session started with
+  1Password values: every error and its stderr tail lose that agent's values, and the wrapper holds
+  them for the session's life. A control's error goes straight to a device, never through the
+  transcript.
+- **Held values need eight characters.** They are removed from every thread, and a reference can
+  name a plain field, so the floor is higher than a card's four.
+- **A card binds to the admitted turn and the family root.** MCP captures the calling turn before
+  any await; the card opens only if that turn still runs, checked under the thread lock. A thread's
+  family root (the top ancestor, found through a parent map filled at restore and on every emit)
+  scopes delivery, the files' names and publication, at any depth.
+- **Each card is its own wait.** A thread tracks its open cards by id, with the subagent that asked
+  for a mirrored one. "Needs input" ends only with the last card (or question approval); a mirrored
+  card re-raises it when the parent's own turn ends or starts, and carries `asked_in` so a client
+  does not close it with the parent's turn. A hand raised over an idle thread returns it to its
+  settled phase when lowered. Cards still open in the journal at startup are closed as cancelled.
+- **Files that cannot be read or deleted stay tracked**, at start and after a failed write, and each
+  sweep reads them again and then deletes them.
+- **A folder problem turns secret cards off, not the daemon.** `SecretsStatus.files_problem` says
+  why; the tool is not offered and answers are refused.
+- **A timed-out check caches its timeout.** The check's deadline is passed into the read, so an
+  attempted lookup always records how it ended.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

@@ -12,4 +12,10 @@ one_password: OnePasswordStatus,
 /**
  * How many secret files agents can read right now (each lasts a day).
  */
-delivered_files: number, };
+delivered_files: number, 
+/**
+ * Why this computer takes no secrets, when its secret files folder
+ * could not be opened safely at start. Secret cards are off until it
+ * can be.
+ */
+files_problem?: string, };

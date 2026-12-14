@@ -39,6 +39,30 @@ function hostOf(url: string): string {
 }
 
 /**
+ * What the card promises about echoes (ADR-151): only fields the agent
+ * marked secret are hidden if it prints them; a plain field (an email next
+ * to a password) is named as one that can appear as typed, in the
+ * language's own list form.
+ */
+export function echoNote(
+  fields: readonly SecretRequestField[],
+  language: string,
+): { key: "card.echoAll" | "card.echoNone" | "card.echoOne" | "card.echoSome"; plain: string } {
+  const plain = fields.filter((field) => !field.secret).map((field) => field.label);
+  if (plain.length === 0) {
+    return { key: fields.length === 1 ? "card.echoOne" : "card.echoAll", plain: "" };
+  }
+  if (plain.length === fields.length) return { key: "card.echoNone", plain: "" };
+  let list: string;
+  try {
+    list = new Intl.ListFormat(language, { type: "conjunction" }).format(plain);
+  } catch {
+    list = new Intl.ListFormat(undefined, { type: "conjunction" }).format(plain);
+  }
+  return { key: "card.echoSome", plain: list };
+}
+
+/**
  * A secret card an agent opened (ADR-151): a form while it waits, then one
  * quiet line that keeps the label and how it ended, never a value.
  */
@@ -64,8 +88,9 @@ function SecretLine({ item }: { item: SecretRequestItem }) {
 }
 
 function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: string }) {
-  const { t } = useTranslation("secrets");
+  const { t, i18n } = useTranslation("secrets");
   const { request } = item;
+  const echo = echoNote(request.fields, i18n.language);
   // A Map, never a plain object: a field may be called `constructor` or
   // `toString`, which an object would answer with an inherited function.
   const [values, setValues] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -145,7 +170,9 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
       </fieldset>
       <p className="q-secret-note">
         <LockIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
-        <span>{t("card.privacy")}</span>
+        <span>
+          {t("card.privacy")} {t(echo.key, { plain: echo.plain })}
+        </span>
       </p>
       {error ? (
         <p className="q-secret-error" role="alert">

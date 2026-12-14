@@ -110,4 +110,19 @@ describe("Settings → Secrets (ADR-151)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(daemon.requests).toHaveLength(2));
   });
+
+  it("says why secret cards are off when the computer's folder is not private", async () => {
+    daemon.status = {
+      one_password: { installed: true, mode: "desktop", signed_in: true },
+      delivered_files: 0,
+      files_problem:
+        "/data/secret-files belongs to another account; rein will not keep secrets there",
+    };
+    render(<SecretsSettings />);
+    expect(
+      await screen.findByText(/Secret cards are off on this computer/, {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.getByText(/belongs to another account/)).toBeTruthy();
+    expect(screen.queryByText("Secret files on this computer")).toBeNull();
+  });
 });

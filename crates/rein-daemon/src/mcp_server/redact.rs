@@ -717,6 +717,99 @@ mod tests {
         assert!(json.contains("ap_1"), "{json}");
     }
 
+    /// GPT P0: inside a tool call's arguments no key is structure. A
+    /// credential a Codex MCP call passes as `access_key_id` or `session_id`
+    /// is scrubbed, while the event's own ids stay as they are.
+    #[test]
+    fn tool_arguments_are_scrubbed_whatever_their_keys() {
+        let thread = ThreadId::new("th_1");
+        let secret = ["arg", &"W4n".repeat(9)].concat();
+        let (_data, redactor) = delivered(&thread, &[("token", true, &secret)]);
+        let turn = rein_protocol::TurnId::new("tu_1");
+        let call = ToolCall {
+            tool_call_id: "call_7".into(),
+            name: "mcp__aws__assume_role".into(),
+            status: rein_protocol::ToolCallStatus::Completed,
+            summary: "assume_role".into(),
+            input: Some(serde_json::json!({
+                "access_key_id": secret,
+                "session_id": secret,
+                "auth": {"id": secret, "type": secret, "kind": [secret]},
+            })),
+            output: None,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            stats: None,
+        };
+        let mut events = vec![
+            Event::ToolCall {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                tool_call: call.clone(),
+            },
+            Event::ItemCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn,
+                item: Item::ToolCall {
+                    item_id: "item_7".into(),
+                    tool_call: call,
+                },
+                at: None,
+            },
+        ];
+        redactor.redact_transcript(&thread, &mut events);
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains(&secret), "{json}");
+        assert_eq!(json.matches("[redacted]").count(), 10, "{json}");
+        for kept in ["th_1", "tu_1", "call_7", "item_7"] {
+            assert!(json.contains(kept), "{kept} was rewritten: {json}");
+        }
+    }
+
+    /// Opus P2: a 1Password value an ACP agent or MCP server holds is
+    /// scrubbed from every thread's transcript, its messages, errors and
+    /// approval prompts included, while it is held.
+    #[test]
+    fn held_1password_values_leave_every_transcript() {
+        let thread = ThreadId::new("th_unrelated");
+        let value = ["lvv", &"H2s".repeat(8)].concat();
+        let redactor = Redactor::new();
+        let turn = rein_protocol::TurnId::new("tu_1");
+        let events = || {
+            vec![
+                delta(&thread, "m", &format!("the key is {value}.")),
+                Event::Error {
+                    thread_id: Some(thread.clone()),
+                    message: format!("auth failed with {value}"),
+                    hint: Some(format!("check {value}")),
+                    retryable: false,
+                },
+                Event::ApprovalRequested {
+                    thread_id: thread.clone(),
+                    turn_id: turn.clone(),
+                    approval_id: "ap_1".into(),
+                    subagent_id: None,
+                    kind: rein_protocol::ApprovalKind::Command,
+                    prompt: format!("export KEY={value}"),
+                    options: Vec::new(),
+                },
+            ]
+        };
+        let guard = rein_mcp::references::live_values()
+            .hold(vec![Zeroizing::new(value.clone())])
+            .expect("held");
+        let mut scrubbed = events();
+        redactor.redact_transcript(&thread, &mut scrubbed);
+        let json = serde_json::to_string(&scrubbed).unwrap();
+        assert!(!json.contains(&value), "{json}");
+        assert_eq!(json.matches("[redacted]").count(), 4, "{json}");
+        // Released with its process: the transcript is left alone again.
+        drop(guard);
+        let mut untouched = events();
+        redactor.redact_transcript(&thread, &mut untouched);
+        assert_eq!(untouched, events());
+    }
+
     /// Both seats: a value streamed across two pieces is held back until it
     /// is whole, and nothing of it is published.
     #[test]

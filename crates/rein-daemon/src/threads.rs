@@ -15531,10 +15531,14 @@ impl Inner {
             // A secret card waits in this daemon's memory only (ADR-151): one
             // the restart cut short, the child's own or a subagent's shown
             // here, ends now, and the thread stops waiting on the person.
-            if record.state.pending_question {
+            if record.state.pending_question || record.state.phase.is_active() {
                 let open = self.unresolved_secret_cards(&record.meta.thread_id).await;
                 if !open.is_empty() {
-                    let domain = vec![ThreadEvent::QuestionAnswered { at: self.now() }];
+                    let domain = if record.state.pending_question {
+                        vec![ThreadEvent::QuestionAnswered { at: self.now() }]
+                    } else {
+                        Vec::new()
+                    };
                     let wire = open
                         .into_iter()
                         .map(|request_id| Event::SecretRequestResolved {
@@ -23418,6 +23422,7 @@ mod tests {
     mod groups;
     mod lifecycle;
     mod restart_resume;
+    mod secrets;
     mod suggestions;
     mod write_path;
 
