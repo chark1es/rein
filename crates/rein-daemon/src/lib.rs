@@ -82,6 +82,7 @@ pub mod schedules;
 pub mod secrets;
 pub mod server;
 pub mod service;
+pub mod ssh_pair;
 pub mod subagents;
 pub mod supervisor;
 pub mod terminal;
@@ -164,10 +165,31 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Pair {
+            ssh: true,
+            label,
+            scopes,
+            wait_secs,
+            ..
+        } => {
+            ssh_pair::pair_command(
+                &config,
+                label,
+                &scopes,
+                std::time::Duration::from_secs(wait_secs.min(120)),
+            )
+            .await
+        }
+        Command::Pair {
             direct,
             label,
             scopes,
+            ..
         } => pair(&config, direct, label, scopes).await,
+        Command::FetchRelease {
+            target,
+            version,
+            out,
+        } => ssh_pair::fetch_command(&target, version.as_deref(), out.as_deref()).await,
         Command::Service { command } => service::run(&config, command),
         Command::Update {
             check,

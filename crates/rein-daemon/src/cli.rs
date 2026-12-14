@@ -135,6 +135,15 @@ pub enum Command {
         /// Skip connect and pair over a LAN or Tailscale endpoint.
         #[arg(long)]
         direct: bool,
+        /// Pair the desktop app that reaches this daemon through an SSH port
+        /// forward to its loopback address (ADR-142). Prints one JSON line
+        /// for the app to read; network access does not need to be on.
+        #[arg(long, conflicts_with = "direct")]
+        ssh: bool,
+        /// With `--ssh`: wait up to this many seconds for the daemon to
+        /// answer before giving up with exit code 3.
+        #[arg(long, value_name = "SECS", default_value_t = 0, requires = "ssh")]
+        wait_secs: u64,
         /// Label printed on the QR (defaults to the host name).
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
@@ -151,6 +160,22 @@ pub enum Command {
         /// What to do with the service.
         #[command(subcommand)]
         command: crate::service::ServiceCommand,
+    },
+    /// Download and verify a signed release of reind for another computer
+    /// (ADR-142). The desktop app runs this before it copies reind to a
+    /// computer it adds over SSH; prints one JSON line.
+    #[command(hide = true)]
+    FetchRelease {
+        /// The release target, for example `x86_64-unknown-linux-musl`.
+        #[arg(long, value_name = "TRIPLE")]
+        target: String,
+        /// Fetch this exact version instead of the latest release.
+        #[arg(long, value_name = "X.Y.Z")]
+        version: Option<String>,
+        /// Where to write the verified binary. Without it only the version
+        /// is printed.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
     },
     /// Install the latest signed release, or roll back the last update.
     Update {
@@ -333,6 +358,50 @@ mod tests {
         assert_eq!(config.network_access, Some(true));
         assert_eq!(config.network_port, 47910);
         assert!(matches!(command, Command::Pair { direct: true, .. }));
+    }
+
+    #[test]
+    fn ssh_pairing_parses_and_refuses_direct_beside_it() {
+        let cli = Cli::try_parse_from(["reind", "pair", "--ssh", "--scope", "admin"]).unwrap();
+        let (_, command) = cli.into_parts().unwrap();
+        let Command::Pair {
+            ssh,
+            direct,
+            scopes,
+            ..
+        } = command
+        else {
+            panic!("pair");
+        };
+        assert!(ssh);
+        assert!(!direct);
+        assert_eq!(scopes, vec![rein_protocol::PairScope::Admin]);
+        assert!(Cli::try_parse_from(["reind", "pair", "--ssh", "--direct"]).is_err());
+    }
+
+    #[test]
+    fn fetch_release_takes_a_target_and_an_output() {
+        let cli = Cli::try_parse_from([
+            "reind",
+            "fetch-release",
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "--out",
+            "/tmp/reind-host",
+        ])
+        .unwrap();
+        let (_, command) = cli.into_parts().unwrap();
+        let Command::FetchRelease {
+            target,
+            version,
+            out,
+        } = command
+        else {
+            panic!("fetch-release");
+        };
+        assert_eq!(target, "x86_64-unknown-linux-musl");
+        assert_eq!(version, None);
+        assert_eq!(out, Some(PathBuf::from("/tmp/reind-host")));
     }
 
     #[test]
