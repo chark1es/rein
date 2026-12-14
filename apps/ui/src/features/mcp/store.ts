@@ -29,7 +29,7 @@ import type {
   ResponseBody,
 } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
+import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 import { MCP_HARNESSES } from "./status";
@@ -426,7 +426,7 @@ export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise
     const proto = toProtoError(error);
     set({ servers: replaceServer({ ...current, apps_enabled: current.apps_enabled }) });
     pushToast({
-      title: i18n.t("library:mcp.apps.failed", { name }),
+      title: await translateNamespace("library", "mcp.apps.failed", { name }),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
