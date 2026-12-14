@@ -2267,6 +2267,44 @@ describe("NewThreadView drafts", () => {
     }
   });
 
+  it("brings a refused start's actions into view on a desktop too, without taking the cursor", async () => {
+    mock.createThread.mockResolvedValueOnce(false);
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    const scrolled: Element[] = [];
+    const scroll = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scroll,
+    });
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      await chooseWorktree();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      textarea().focus();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      const alert = await screen.findByRole("alert");
+      const actions = within(alert).getByRole("button", { name: "Start from local branch" })
+        .parentElement as Element;
+      await waitFor(() => expect(scrolled).toContain(actions), { timeout: 2000 });
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+      expect(alert.closest(".q-draft-stage")).toBeTruthy();
+      // Scrolling moved no focus onto the notice.
+      expect(alert.contains(document.activeElement)).toBe(false);
+    } finally {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
   it("offers the local branch when the remote cannot be reached", async () => {
     mock.createThread.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mock.startError = {

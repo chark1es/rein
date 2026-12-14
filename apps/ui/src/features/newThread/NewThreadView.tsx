@@ -1291,11 +1291,19 @@ export function NewThreadView() {
   const docked = starting && !isPhone;
   const dockRef = useDockTransition(docked);
 
-  // A refused start's notice sits in the phone's scroll area: bring its
-  // Retry / Start from local branch into view, whatever else is above it.
+  // A refused start's notice can land out of sight: in the phone's scroll
+  // area, or under a tall desktop composer in a short window. Bring its
+  // Retry / Start from local branch into view. On a desktop it waits for the
+  // composer's slide back from the dock (240 ms) to end, so it scrolls to
+  // where the actions come to rest. Scrolling moves no focus: the cursor
+  // stays in the box, as after any start (T3 keeps focus in its composer).
   useEffect(() => {
-    if (!originError || !isPhone) return;
-    originActionsRef.current?.scrollIntoView?.({ block: "nearest" });
+    if (!originError) return;
+    const timer = window.setTimeout(
+      () => originActionsRef.current?.scrollIntoView?.({ block: "nearest" }),
+      isPhone ? 0 : 260,
+    );
+    return () => window.clearTimeout(timer);
   }, [originError, isPhone]);
 
   // The box grows with its text, from two lines to about nine, as T3's does.
@@ -1643,7 +1651,7 @@ export function NewThreadView() {
               <span className="font-medium">{t("newThread.origin.title")}</span>{" "}
               <span className="text-fg-2">{originError.message}</span>
             </p>
-            <div ref={originActionsRef} className="flex shrink-0 gap-1.5">
+            <div ref={originActionsRef} className="flex shrink-0 scroll-mb-4 gap-1.5">
               <Button size="sm" variant="ghost" onClick={() => void submit()}>
                 {t("newThread.origin.retry")}
               </Button>
