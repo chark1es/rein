@@ -8,6 +8,7 @@ type Handlers = {
   event: Array<(envelope: EventEnvelope) => void>;
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
+  groups: Array<(enabled: boolean) => void>;
   appearance: Array<(appearance: { color: string | null }) => void>;
 };
 
@@ -26,7 +27,14 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [], appearance: [] };
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      groups: [],
+      appearance: [],
+    };
     const requests: Body[] = [];
     const client = {
       name,
@@ -53,6 +61,10 @@ const fake = vi.hoisted(() => {
       },
       onHostUpdateAvailable: (listener: (version: string | null) => void) => {
         handlers.available.push(listener);
+        return () => undefined;
+      },
+      onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
+        handlers.groups.push(listener);
         return () => undefined;
       },
       onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
@@ -317,6 +329,24 @@ describe("every computer at once (ADR-115)", () => {
     // The release was pulled: the front stops offering it.
     for (const listener of local.handlers.available) listener(null);
     expect(store.getState().selfUpdate?.available_version).toBeUndefined();
+  });
+
+  it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_desk"), threadGroups: false });
+    }
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), threadGroups: false });
+    }
+    await settle();
+    // Another device turned it on for the laptop only.
+    for (const listener of laptop.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(false);
+    expect(store.getState().elsewhere[LAPTOP]?.threadGroups).toBe(true);
+    for (const listener of local.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(true);
   });
 
   it("shows each computer's colour from its daemon and follows changes from any device (ADR-150)", async () => {
@@ -913,9 +943,10 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project into a draft on the computer it added on, after a switch (ADR-134)", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
     // A desktop thread is open; New thread → Add project… → the laptop.
     store.openThread("t_1");
-    beginAddThenThread();
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
     markAdded(
@@ -945,7 +976,8 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project on its computer even with another in front by then", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     // Added on the laptop (a clone it finished, say) while the desktop is in front.
     markAdded(
@@ -969,7 +1001,8 @@ describe("every computer at once (ADR-115)", () => {
     const { beginAddThenThread, pendingAdd } = await import(
       "@/features/newThread/continueAfterAdd"
     );
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     store.closeAddProject();
     expect(store.getState().ui.newThreadOpen).toBe(false);

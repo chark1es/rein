@@ -566,6 +566,7 @@ impl Drop for WorktreeRollback {
 }
 
 mod extras;
+mod groups;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
 
@@ -3833,6 +3834,7 @@ impl ThreadRecord {
                     })
                 }),
             continue_after_restart: !self.meta.restart.opt_out,
+            group: self.meta.group.clone().map(Box::new),
         }
     }
 
@@ -6824,6 +6826,7 @@ impl ThreadManager {
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: Default::default(),
+            group: None,
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -7069,6 +7072,7 @@ impl ThreadManager {
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             restart: Default::default(),
+            group: None,
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -7223,7 +7227,12 @@ impl ThreadManager {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<ForkedThread, ManagerError> {
-        self.fork_thread_as(thread_id, turn_id, None).await
+        let mut forked = self.fork_thread_as(thread_id, turn_id, None).await?;
+        // A fork joins its source's group (ADR-145); a side chat never does.
+        if let Some(summary) = self.group_fork(thread_id, &forked.thread_id).await {
+            forked.summary = summary;
+        }
+        Ok(forked)
     }
 
     /// [`Self::fork_thread`], as a side chat titled `side_title` when given
@@ -7461,6 +7470,7 @@ impl ThreadManager {
             previous_harnesses: meta.previous_harnesses.clone(),
             side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
             restart: Default::default(),
+            group: None,
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -22403,6 +22413,7 @@ mod restore_probe_tests {
 #[cfg(test)]
 mod tests {
     mod extras;
+    mod groups;
     mod lifecycle;
     mod restart_resume;
     mod suggestions;

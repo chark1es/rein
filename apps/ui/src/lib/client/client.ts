@@ -536,6 +536,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                           : T extends
                                 | "get_thread_lifecycle_settings"
                                 | "set_thread_lifecycle_settings"
+                                | "set_thread_groups_enabled"
                             ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                             : T extends "terminal_shells"
                               ? Extract<ResponseBody, { type: "terminal_shells" }>
@@ -834,6 +835,7 @@ export class ReinClient {
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
+  private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -1157,6 +1159,15 @@ export class ReinClient {
   onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
     this.availableListeners.add(listener);
     return () => this.availableListeners.delete(listener);
+  }
+
+  /**
+   * This machine's Thread groups switch changed after its hello (ADR-145),
+   * from this device or another. An older daemon never sends it.
+   */
+  onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
+    this.threadGroupsListeners.add(listener);
+    return () => this.threadGroupsListeners.delete(listener);
   }
 
   /**
@@ -1640,6 +1651,7 @@ export class ReinClient {
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
+        threadGroups: hello.thread_groups ?? null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
@@ -1913,6 +1925,13 @@ export class ReinClient {
         return;
       }
       for (const listener of this.availableListeners) listener(frame.available_version);
+      return;
+    }
+
+    // Thread groups was turned on or off on this machine (ADR-145); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "thread_groups_changed") {
+      for (const listener of this.threadGroupsListeners) listener(frame.enabled);
       return;
     }
 

@@ -10619,6 +10619,151 @@ per device; on a phone it names the button instead of Tab and Escape.
   turning the switch on reaches it without a restart.
 - The mock client offers demo suggestions after finished Claude Code and Codex turns.
 
+## ADR-145: Thread groups live on their threads and merge by id across computers
+
+**Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.
+
+**Problem.** T3 Code's Labs → Thread groups keeps threads with a shared goal together in the
+sidebar, across projects and machines: threads join a group from a menu or by dragging, a group
+can be renamed, pinned, collapsed and ungrouped, a new thread can start in it, forks join their
+source's group, and a group whose threads are all settled stops being offered. rein had no way to
+say "these threads belong together" beyond a project folder, which is one repository.
+
+**Decision.** A group has no record of its own. Each member thread carries it on its own row on
+its own computer, and every client merges members by id.
+
+- **Model.** `ThreadSummary.group` is a `ThreadGroupRef { id, name, named_at, joined_at }`, stored
+  as `daemon_threads.group_json` (a column added in place; an older row has none). `id` is random
+  (`grp_` and a UUID), so two groups with one name stay apart, and a thread taken out of a group
+  never rejoins it by starting another thread. `named_at` is when the name was set;
+  `joined_at` is when this thread joined, which orders the group's rows (the first to join lists
+  first, new ones below).
+- **The switch belongs to the computer.** `ThreadLifecycleSettings.thread_groups`, reported in
+  `hello.thread_groups` (absent from an older daemon) and announced to every connection with a
+  transient `thread_groups_changed` frame on `threads`, so every device follows it at once. While
+  it is off the daemon keeps each thread's group but refuses `SetThreadGroup`,
+  `RenameThreadGroup` and `UngroupThreads`, ignores a start's group and makes no fork groups;
+  clients list that computer's threads as ordinary rows. The Labs switch has a request of its
+  own, `SetThreadGroupsEnabled { enabled }`, which changes only that field under the settings'
+  write lock, so turning groups on for one computer never carries another computer's (or an
+  older read's) auto-settle, snooze or restart rules with it. A settings save that leaves the
+  field out (an older client, and every save from this one) keeps the stored value, so a device
+  that read the settings before another one turned groups on cannot turn them off again by
+  changing an unrelated setting.
+- **Requests.** `SetThreadGroup { thread_id, group | null }` joins, moves or leaves (a thread
+  already in that group keeps its join time and the newer name). `RenameThreadGroup { group }`
+  renames every member on that computer, and `UngroupThreads { group_id, joined_before? }` takes
+  every member there out, in any section (with `joined_before`, only members that joined at or
+  before it, checked under each thread's lock); both answer how many threads changed.
+  `PinGroupMember { thread_id, group_id, pinned }` pins or unpins a thread only while it is still
+  in that group (a queued Pin group or Unpin group). `CreateThread.group` is
+  **New thread in group**: the thread joins once it exists, and a failed join leaves an ordinary
+  thread rather than failing the start. A subagent child or a side chat is refused: it lists
+  under its thread, as in T3.
+- **Across computers.** A client sends a rename, an ungroup or a group pin to each online
+  computer that has a member, each on its own: a failure on one never stops the next. It sends
+  one request per thread to join or leave, and only for threads whose computer lists groups (a
+  drag from an older or switched-off computer offers no group drop). The newest name wins everywhere: the larger
+  `(named_at, name)`, the same comparison on every daemon and every device, and a daemon ignores a
+  rename that is not newer than what it has, so a late or repeated rename never undoes a newer one.
+- **An offline computer catches up on reconnect.** Renames: any device that sees a computer's
+  members carry an older name than the newest one another computer reports sends that computer
+  the newest name (`syncThreadGroups`, run on each list change; the daemon's forward-only rule
+  makes a repeat harmless). The device need not be the one that renamed. Besides, the device
+  that made a write keeps a queue of every computer that did not take it (not online, or the
+  request failed): the rename, the ungroup, or the pin or unpin of each thread. The queue is one
+  design with five rules:
+  - *Identity.* Each entry names its computer and that computer's own thread ids, both read
+    before the first request is sent, so switching which computer is in front while a write is
+    in flight never sends one computer's id to another.
+  - *When to replay.* Only once that computer's current connection has delivered its list: a
+    full list read after the connection came online, or a resume whose replay finished (its
+    `lastSyncAt` is at or after the connection's `lastConnectedAt`, and the list is not the
+    saved copy). The bare "online" event is not enough, because the rows it would be checked
+    against are the previous connection's.
+  - *Checks on the daemon.* Each replay carries a condition the daemon checks under the
+    thread's lock, rather than a snapshot the device took: an ungroup carries `joined_before`
+    (the newest join time the device saw on that computer, on that computer's own clock, so a
+    thread added since stays), a rename only moves forward, and a pin or unpin is sent as
+    `PinGroupMember { thread_id, group_id, pinned }`, which changes nothing once the thread has
+    left that group. The device still drops a pin whose fresh row already left the group or
+    already has that pin, so nothing is sent for it. Each thread's pin slot holds one write at a
+    time: Pin group or Unpin group reads a member's pin from its queued write before its row, a
+    new write replaces an unsent one (and a reversal of an unsent one cancels it, so that
+    computer receives nothing), and a write made while one is in flight waits for that answer
+    and is then sent without the row check, because the row may not show the answer yet. Group times are stamped at millisecond
+    precision, the precision a client reads them at, so a cutoff a client picks from a list
+    always covers every member it saw.
+  - *Retries.* An entry is dropped only when its computer answers. A failed request waits 15 s
+    on a real timer, which checks again whether the computer is still reachable when it fires;
+    stopping the sync cancels it, and a reconnect or list change tries again sooner.
+  - *Storage.* The queue lives in memory and is saved to this device's storage as a best
+    effort, so it survives a restart: each entry under a key of its own,
+    `rein.threadGroups.pending:<slot>` (its computer and what it replaces), so windows and tabs
+    that share the storage never overwrite one another's entries. A window removes only an entry
+    it holds, by its id, and takes in the others' saves and removals from the `storage` event.
+    If saving fails (a full or locked-down store), the writes stay in memory and still reach
+    their computers in this session, and one notice says that closing rein loses them. A write
+    two windows both replay is harmless, because every replay's check is on the daemon.
+
+  Until an entry is answered, or if that device never sees the computer again (an entry lapses
+  after 30 days), the group shows again with that computer's threads, and Ungroup works on it as
+  on any group.
+- **What joins by itself.** A fork joins its source's group; a source with no group joins a new
+  group with its first fork, named after its title (cut to 80 characters, one line). Subagents
+  and side chats never join. rein gives agents no tool that starts a top-level thread (an agent's
+  only start is a subagent, which T3 also leaves out), so forks are the only automatic join
+  today; the rule lives in one place (`fork_group`, `group_fork`) for any start added later.
+- **The sidebar.** Groups list in the one-list sidebar's Pinned and Active, not in project
+  folders. In Active, groups list above the ungrouped threads, the group a thread most recently
+  joined first, so a group stays in place while its threads run or finish; in Pinned a group takes
+  the place of its first pinned thread. A grouped thread that is working stays with its group
+  instead of moving to Working (T3). Snoozed and Settled list their threads as ordinary rows, so a
+  group whose threads are all settled has no heading and is not offered by Add to group; typing
+  its name creates a separate group. A heading folds the group away on this device; closed, it
+  says its most urgent status (needs you, then unread, then working) where the count was, and the
+  thread on screen stays visible. The heading's ⋯ and its right-click (a long press on the phone)
+  offer New thread in group, Rename group…, Pin group or Unpin group, and Ungroup. Pin group pins
+  the threads under the heading, plus a member elsewhere only when an unpin is queued or in
+  flight for it (pinning wakes a snoozed thread and reopens a settled one, so a member with
+  nothing queued is never touched); Unpin group unpins every pinned member, snoozed ones too (T3),
+  whether or not it asks first. Its one Undo covers the whole operation: it pins back the threads
+  already unpinned and cancels each unpin still waiting for an offline computer (one sent
+  meanwhile is followed by a pin). Undo claims name a thread by its computer and that computer's
+  own id, so pinning a member again from its row takes it out of the Undo. A row's menu and the palette offer Add to group… (Move to group… for a
+  grouped thread), Remove from group, and for the open thread's group the group actions.
+- **Dragging.** Dropping a row on a group's block joins that group; dropping a grouped row outside
+  its group's block takes it out, except into Settled, which settles it and keeps its group (T3).
+  One reading decides everything a release does, the section move, its cue and the group, so the
+  cue never disagrees with the outcome: the row's centre where the list reorders (as T3 sorts),
+  the pointer where it does not (rows of several computers, where no row moves). A drop that
+  moves sections and leaves the group shows both ("Pin · Remove from group").
+  Joining and leaving work while rows of several computers are listed, when reordering is off,
+  because each thread changes on its own computer.
+
+**Deviations from T3, on purpose.** A group heading cannot be dragged to reorder groups: a group
+has no order key of its own, and moving its members' keys across computers is a later change.
+Settled and Snoozed do not show group headings. There is no multi-select, so Add to group acts
+on one thread. Agents get no group tools yet. The New thread in group draft shares the project's
+draft text, with a line saying which group it joins and a button to start it outside the group.
+Moving the draft to another computer or project, or to a chat ("or start without a project"),
+keeps its group, and keeps the choice to start outside it; every such move goes through one
+helper (`moveDraftTo` / `moveDraftToChat`), and a source test keeps the screen's controls on it.
+"Add project…" decides its move when it is chosen (`moveDraftAfterAdd`), and `closeAddProject`
+only runs it once the add is done, so the group survives the dialog; a draft the store copies
+(parked under a dialog, reopened) goes through `copyDraft`, which keeps the opt-out. On a
+computer with groups off (or an older daemon) it starts outside the group, says
+so, and joins again if it moves back. The phone can start a thread in a group.
+
+**Consequences.**
+
+- One column and one optional summary field; old daemons and old clients are unaffected: an old
+  client ignores `group`, an old daemon omits the switch and the client offers nothing.
+- Rename's last-writer rule uses the renaming device's clock. A device whose clock runs far
+  ahead wins a near-simultaneous rename from another device; both converge on its name.
+- The sync reads every connected computer's list on each change, which is the merged list the
+  sidebar already builds.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).

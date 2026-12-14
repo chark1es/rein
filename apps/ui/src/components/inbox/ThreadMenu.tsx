@@ -7,6 +7,7 @@ import {
   CircleCheckIcon,
   FolderInputIcon,
   FolderPlusIcon,
+  Layers2Icon,
   MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
@@ -14,6 +15,7 @@ import {
   RotateCcwIcon,
   Share2Icon,
   TimerIcon,
+  UngroupIcon,
 } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
@@ -43,6 +45,8 @@ import {
   useThreadExtras,
 } from "@/features/threads/extras";
 import { settleAndAdvance } from "@/features/threads/flow";
+import { openGroupAssign } from "@/features/threads/groupDialogs";
+import { setThreadsGroup, useGroupsFor } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
@@ -99,6 +103,9 @@ export function ThreadMenuItems({
   const id = thread.thread_id;
   const inline = useIsPhone();
   const extras = useThreadExtras(id);
+  // Thread groups (ADR-145), while the thread's computer lists them; a
+  // subagent or side chat lists under its thread and never joins one.
+  const groups = useGroupsFor(id) && thread.side_chat_of == null && thread.parent_thread_id == null;
   const { workingSection, groupByProject } = useThreadSettings();
   const layout = { workingSection, groupByProject };
   // Move up and Move down, where the thread's section keeps an order (T3).
@@ -269,6 +276,21 @@ export function ThreadMenuItems({
           <MenuGroup>
             <MenuGroupLabel>{t("menu.autoSettle")}</MenuGroupLabel>
             {autoSettleItems}
+          </MenuGroup>
+        </>
+      ) : null}
+      {groups ? (
+        <>
+          <MenuSeparator />
+          <MenuGroup>
+            <MenuItem icon={<Layers2Icon />} onSelect={() => openGroupAssign([id])}>
+              {thread.group ? t("groups.moveToGroup") : t("groups.addToGroup")}
+            </MenuItem>
+            {thread.group ? (
+              <MenuItem icon={<UngroupIcon />} onSelect={() => void setThreadsGroup([id], null)}>
+                {t("groups.removeFromGroup")}
+              </MenuItem>
+            ) : null}
           </MenuGroup>
         </>
       ) : null}

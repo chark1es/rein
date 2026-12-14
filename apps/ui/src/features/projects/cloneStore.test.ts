@@ -181,7 +181,7 @@ describe("a clone's computer (ADR-134)", () => {
   it("keeps a clone on the computer it was started on, whatever is in front when it answers", async () => {
     // Add project on the Studio, then the Mac comes to the front before the
     // daemon answers that it reused a checkout already there.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     cloneDialogShown(true);
     let answer: (value: unknown) => void = () => undefined;
@@ -240,7 +240,7 @@ describe("a clone's computer (ADR-134)", () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
     front.key = "studio";
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     const reply = later<unknown>();
     studioRequest.mockReturnValueOnce(reply.promise);
@@ -277,7 +277,7 @@ describe("a clone's computer (ADR-134)", () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
     front.key = "studio";
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     const reply = later<unknown>();
     studioRequest.mockReturnValueOnce(reply.promise);
@@ -370,7 +370,7 @@ describe("a clone's computer (ADR-134)", () => {
     // A clone from the thread chooser on the Mac; the dialog closes (sent to
     // the background) and a new one opens: it starts empty, and the clone's
     // end is a toast that still offers the thread.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
@@ -618,7 +618,7 @@ describe("background clones", () => {
   it("offers Start a thread when a clone for a new thread finishes in the background", async () => {
     // "Add project…" from the new-thread chooser, then the clone is sent to
     // the background: the draft must not open by itself minutes later.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
@@ -640,7 +640,7 @@ describe("background clones", () => {
 
   it("offers nothing extra when the dialog still shows the finished clone", async () => {
     // The chooser continues into the draft itself; the toast only says where it went.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
@@ -652,7 +652,7 @@ describe("background clones", () => {
   it("continues into the most recent project when the clone only reopened it", async () => {
     // The project is already listed last, so the list itself does not change
     // in a way that names it; the finished clone does.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     appState.ui.addProjectOpen = true;
     cloneDialogShown(true);
     request.mockResolvedValueOnce({
@@ -820,7 +820,7 @@ describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
   });
 
   it("takes the clone that echoes its submission id on reconnecting, for the start's own thread, and ends it in one notice", async () => {
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     studioRequest.mockRejectedValueOnce(dropped()).mockRejectedValueOnce(away());
     let result: Awaited<ReturnType<typeof startClone>> | null = null;
     const started = startClone({ url: "team-b/api", parent: null, folder: null }, "studio").then(
@@ -873,7 +873,7 @@ describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
   it("never takes another device's clone of a repository with the same name", async () => {
     // team-a/api is cloning there for another device; the reply to this
     // start of team-b/api is lost, and the daemon never took it.
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     cloneDialogShown(true);
     studioRequest.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
       type: "project_clones",

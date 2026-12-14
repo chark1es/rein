@@ -204,6 +204,61 @@
     "settled": "整理済み",
     "showMore_other": "さらに {{count, number}} 件を表示"
   },
+  "groups": {
+    "label": "グループ {{name}}",
+    "actionsLabel": "グループ {{name}} の操作",
+    "actionsTitle": "グループの操作",
+    "toggle": "{{name}} を開く/閉じる",
+    "rename": "グループ名を変更…",
+    "pin": "グループをピン留め",
+    "unpin": "グループのピン留めを外す",
+    "unpinConfirm": {
+      "title": "「{{name}}」のピン留めを外しますか？",
+      "body": "このグループでピン留めされたスレッドはすべて、それぞれのコンピューターで「ピン留め」から外れます。"
+    },
+    "newThread": "グループに新しいスレッド",
+    "ungroup": "グループを解除",
+    "urgency": {
+      "needsYou": "対応が必要",
+      "unread": "未読",
+      "working": "作業中"
+    },
+    "addToGroup": "グループに追加…",
+    "moveToGroup": "別のグループへ移動…",
+    "removeFromGroup": "グループから外す",
+    "dialog": {
+      "addTitle": "グループに追加",
+      "moveTitle": "別のグループへ移動",
+      "description": "グループは、同じ目的のスレッドをプロジェクトやコンピューターをまたいでまとめます。",
+      "search": "グループ名",
+      "placeholder": "グループを探すか、新しいグループの名前を入力",
+      "create": "グループ「{{name}}」を作成",
+      "createShort": "グループを作成",
+      "none": "グループはまだありません。名前を入力すると作成できます。",
+      "noMatch": "その名前のグループはありません。下から作成できます。",
+      "add": "追加",
+      "move": "移動"
+    },
+    "renameDialog": {
+      "title": "グループ名を変更",
+      "description": "新しい名前は、このグループのスレッドがあるすべてのコンピューターに表示されます。",
+      "name": "名前",
+      "save": "変更"
+    },
+    "draft": "{{name}} に参加",
+    "draftRemove": "グループの外で開始",
+    "draftSkipped": "{{name}} の外で始まります。このコンピューターではスレッドグループがオフです。",
+    "toasts": {
+      "joinFailed": "スレッドをグループに追加できませんでした",
+      "leaveFailed": "スレッドをグループから外せませんでした",
+      "renameFailed": "グループ名を変更できませんでした",
+      "ungroupFailed": "グループを解除できませんでした",
+      "noComputer": "このグループのコンピューターがオンラインでないため、スレッドを開始できません。",
+      "notSaved": "オフラインのコンピューター向けのグループの変更をこのデバイスに保存できません",
+      "notSavedHow": "rein を開いている間は、コンピューターがオンラインに戻ると届きます。rein を閉じると失われます。"
+    },
+    "count_other": "{{count, number}} 件のスレッド"
+  },
   "menu": {
     "pin": "スレッドをピン留め",
     "unpin": "ピン留めを外す",
@@ -269,7 +324,9 @@
       "settle": "整理",
       "unsettle": "整理を解除",
       "wake": "スヌーズを解除",
-      "reorder": "並べ替え"
+      "reorder": "並べ替え",
+      "group": "グループに追加",
+      "ungroup": "グループから外す"
     }
   },
   "arrange": {

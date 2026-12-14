@@ -146,16 +146,16 @@ describe("continuing after Add project", () => {
     markAdded(added);
     expect(pendingAdd()).toBeNull();
 
-    beginAddThenThread();
-    expect(pendingAdd()).toEqual({ added: null });
+    beginAddThenThread(() => true);
+    expect(pendingAdd()).toEqual({ added: null, continueInto: expect.any(Function) });
     markAdded(added);
     expect(pendingAdd()?.added).toBe(added);
   });
 
   it("forgets an older wait when a newer one is current", () => {
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     const older = pendingAdd();
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     if (older) clearPendingAdd(older);
     expect(pendingAdd()).not.toBeNull();
   });

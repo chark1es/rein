@@ -35,6 +35,24 @@ const mock = vi.hoisted(() => ({
   closeNewThreadChooser: vi.fn(),
 }));
 
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+// The draft's group is groups.ts's to carry (its own tests); here a move is
+// the store's, with nothing to carry.
+vi.mock("@/features/threads/groups", async () => {
+  const store = await import("@/lib/store/appStore");
+  return {
+    draftGroupTo: () => ({}),
+    moveDraftTo: (place: Parameters<typeof store.openNewThreadOn>[0], extra = {}) =>
+      store.openNewThreadOn(place, extra),
+    moveDraftToChat: () => store.openNewChat(() => ({})),
+    moveDraftAfterAdd:
+      () =>
+      ({ host, workspace, machine }: { host: string; workspace: string; machine: string | null }) =>
+        store.openNewThreadOn({ machine: machine ?? "local", host, workspace }, {}),
+  };
+});
+
 vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: (state: typeof mock.state) =>
     state.focus === null ? [] : [state.focus, ...Object.keys(state.elsewhere)],
