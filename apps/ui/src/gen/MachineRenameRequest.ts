@@ -10,6 +10,6 @@
  */
 export type MachineRenameRequest = { 
 /**
- * The new name, at most [`crate::COMPUTER_NAME_MAX_CHARS`] characters.
+ * The new name, under [`crate::normalize_computer_name`]'s rules.
  */
 name: string | null, };

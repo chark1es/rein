@@ -8341,7 +8341,9 @@ async fn a_daemon_without_admin_still_cannot_remove_or_rename_another_device() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
+    // A computer's daemon row renames the computer, which no other computer
+    // may do, whatever it holds (ADR-141).
+    assert_eq!(body["code"], "machine_rename_forbidden");
     let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&second), None)).await;
     assert_eq!(status, StatusCode::OK, "the second computer is untouched");
 }
@@ -8562,7 +8564,7 @@ async fn another_computer_renames_a_computer_by_neither_route() {
     }
     assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "atlas");
     let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
-    assert_eq!(row["name"], "atlas", "{row}");
+    assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
 
     // The computer renames its own row: the first rename anyone hears of.
     let (status, answer) = send(
@@ -8619,7 +8621,7 @@ async fn a_name_over_the_bytes_rein_connect_keeps_changes_nothing() {
     }
     assert_eq!(listed_machine(&state, &phone, machine_id).await["name"], "atlas");
     let row = listed_device(&state, &phone, &pc.device.id.to_string()).await;
-    assert_eq!(row["name"], "atlas", "{row}");
+    assert_eq!(row["name"], pc.device.name.as_str(), "{row}");
 
     // 40 fit. The Devices route answers with the row its one transaction
     // renamed, and the next rename anyone hears of is this one.
@@ -8668,6 +8670,15 @@ async fn a_name_over_the_bytes_rein_connect_keeps_changes_nothing() {
         )
     };
     let (status, answer) = send(&state, start(&wide)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer["code"] == "invalid_machine_name" || answer["code"] == "invalid_device_name",
+        "{answer}"
+    );
+    // Under 120 bytes but over 64 characters: only the computer rule refuses
+    // it, and a daemon's sign-in follows it.
+    let long = "x".repeat(rein_protocol::COMPUTER_NAME_MAX_CHARS + 1);
+    let (status, answer) = send(&state, start(&long)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(answer["code"], "invalid_machine_name", "{answer}");
     let (_, answer) = send(&state, start(&fits)).await;
