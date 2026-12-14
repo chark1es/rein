@@ -906,17 +906,37 @@ impl Inner {
             .map(str::trim)
             .filter(|requested| !requested.is_empty())
         {
+            // An exact id or path first; a name only when one project has it.
             let expanded = crate::threads::expand_home(requested);
-            let found = listed.iter().find(|project| {
-                project.id == requested
-                    || project.name.eq_ignore_ascii_case(requested)
-                    || same_path(Path::new(&project.path), Path::new(&expanded))
-            });
-            return match found {
-                Some(project) => Ok(Folder::Project(PathBuf::from(&project.path))),
-                None => Err(SubagentError::Invalid(format!(
+            let found = listed
+                .iter()
+                .find(|project| project.id == requested)
+                .or_else(|| {
+                    listed
+                        .iter()
+                        .find(|project| same_path(Path::new(&project.path), Path::new(&expanded)))
+                });
+            if let Some(project) = found {
+                return Ok(Folder::Project(PathBuf::from(&project.path)));
+            }
+            let named: Vec<&rein_protocol::Project> = listed
+                .iter()
+                .filter(|project| project.name.eq_ignore_ascii_case(requested))
+                .collect();
+            return match named.as_slice() {
+                [only] => Ok(Folder::Project(PathBuf::from(&only.path))),
+                [] => Err(SubagentError::Invalid(format!(
                     "{requested} is not a project on this computer; projects: {}",
                     names(&listed)
+                ))),
+                several => Err(SubagentError::Invalid(format!(
+                    "several projects on this computer are named {requested}: {}; name one by \
+                     its id or path",
+                    several
+                        .iter()
+                        .map(|project| format!("{} ({})", project.id, project.path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))),
             };
         }
@@ -1151,6 +1171,35 @@ mod tests {
             .expect("a new folder"),
             Folder::Chat
         );
+        // Two projects with one name: the name alone is refused, with their
+        // ids; an id picks one.
+        let other_api = home.path().join("other").join("API");
+        std::fs::create_dir_all(&other_api).expect("other api");
+        let named = projects
+            .add(
+                rein_protocol::ProjectSource::Existing {
+                    path: other_api.display().to_string(),
+                },
+                Some("api".into()),
+            )
+            .await
+            .expect("add the second api");
+        let error = folder(RemoteWorkspace {
+            requested: Some("API".into()),
+            ..RemoteWorkspace::default()
+        })
+        .await
+        .expect_err("ambiguous");
+        assert!(error.to_string().contains(&named.id), "{error}");
+        assert!(error.to_string().contains("several projects"), "{error}");
+        assert!(is(
+            folder(RemoteWorkspace {
+                requested: Some(named.id.clone()),
+                ..RemoteWorkspace::default()
+            })
+            .await,
+            &other_api
+        ));
         // A folder that is not a project here is refused, not opened.
         let error = folder(RemoteWorkspace {
             requested: Some("/etc".into()),

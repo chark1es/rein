@@ -702,6 +702,7 @@ impl DaemonBuilder {
         // start (ADR-090).
         let connect_client = Arc::clone(&connect);
         let owner_client = Arc::clone(&connect);
+        let here_client = Arc::clone(&connect);
 
         // The skill registry lives beside the journal and is shared by every
         // client of this daemon. Skills always get the connect client, signed
@@ -949,6 +950,10 @@ impl DaemonBuilder {
         // theirs here (ADR-157): this side picks the child's folder from its
         // projects and serves peers on `/secure-mcp`.
         subagents.set_projects(Arc::clone(&projects));
+        subagents.set_here(crate::subagents::Here {
+            name: hosts.local_name(),
+            machine_id: Arc::new(move || here_client.machine_id()),
+        });
         mcp.set_subagent_peers(crate::subagents::PeerSubagents::new((*subagents).clone()));
         subagents.start();
 

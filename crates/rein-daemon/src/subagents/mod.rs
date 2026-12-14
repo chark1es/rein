@@ -192,6 +192,18 @@ struct Inner {
     /// The harnesses' model lists, which a target is checked against and
     /// the capabilities tool reports.
     models: std::sync::OnceLock<Arc<crate::harness_models::HarnessModelService>>,
+    /// This computer's own name and machine id, which a spawn's `host` may
+    /// use for it.
+    here: std::sync::OnceLock<Here>,
+}
+
+/// How this computer is named, the way the account's other computers see it.
+#[derive(Clone)]
+pub struct Here {
+    /// Its name, as the sidebar shows it.
+    pub name: String,
+    /// Its rein-connect machine id, once signed in.
+    pub machine_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 /// The computer that asked for a child running here (ADR-157).
@@ -336,6 +348,7 @@ impl SubagentManager {
                 projects: std::sync::OnceLock::new(),
                 followers: follow::Followers::default(),
                 models: std::sync::OnceLock::new(),
+                here: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -345,6 +358,12 @@ impl SubagentManager {
     /// tool lists them.
     pub fn set_models(&self, models: Arc<crate::harness_models::HarnessModelService>) {
         let _ = self.inner.models.set(models);
+    }
+
+    /// Names this computer: a spawn whose `host` is its name or machine id
+    /// runs here, and the capabilities list it by name.
+    pub fn set_here(&self, here: Here) {
+        let _ = self.inner.here.set(here);
     }
 
     /// Lets a peer's child run in one of this computer's projects
@@ -753,6 +772,13 @@ impl Inner {
         // exists instead of failing later in `create_thread`.
         reject_bare_acp(harness)?;
 
+        // This computer named by its name or machine id is here.
+        let mut request = request;
+        if let Some(host) = &request.host
+            && self.is_here(host, &parent.host)?
+        {
+            request.host = None;
+        }
         // Another computer runs the child itself and decides what it may run
         // there (ADR-157); this side only checks what it can see.
         if let Some(host) = &request.host
@@ -1028,6 +1054,44 @@ impl Inner {
             let _ = self.threads.interrupt(&created.thread_id).await;
         }
         Ok(view)
+    }
+
+    /// Whether `host` names this computer: its host id or machine id, or its
+    /// name when no other computer of the account has that name too.
+    fn is_here(
+        &self,
+        host: &rein_protocol::HostId,
+        local: &rein_protocol::HostId,
+    ) -> Result<bool, SubagentError> {
+        let wanted = host.as_str().trim();
+        if wanted == local.as_str() || wanted == self.threads.local_host().as_str() {
+            return Ok(true);
+        }
+        let Some(here) = self.here.get() else {
+            return Ok(false);
+        };
+        if (here.machine_id)().as_deref() == Some(wanted) {
+            return Ok(true);
+        }
+        if !here.name.eq_ignore_ascii_case(wanted) {
+            return Ok(false);
+        }
+        let others: Vec<String> = self
+            .followers
+            .peers()
+            .into_iter()
+            .filter(|peer| peer.name.eq_ignore_ascii_case(wanted))
+            .map(|peer| peer.host.as_str().to_owned())
+            .collect();
+        if others.is_empty() {
+            return Ok(true);
+        }
+        Err(SubagentError::Invalid(format!(
+            "several computers on this account are named {wanted}: {} (this one), {}; name one \
+             by its host id",
+            local,
+            others.join(", ")
+        )))
     }
 
     /// Number of parent links above `thread`.

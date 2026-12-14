@@ -239,11 +239,31 @@ impl Inner {
         };
         let peers = dial.peers.peers();
         let wanted = wanted.as_str().trim();
-        let found = peers.iter().find(|peer| {
-            peer.host.as_str() == wanted
-                || peer.machine_id.as_deref() == Some(wanted)
-                || peer.name.eq_ignore_ascii_case(wanted)
+        // An exact host or machine id first; a name only when one computer
+        // has it.
+        let exact = peers.iter().find(|peer| {
+            peer.host.as_str() == wanted || peer.machine_id.as_deref() == Some(wanted)
         });
+        let named: Vec<&Peer> = peers
+            .iter()
+            .filter(|peer| peer.name.eq_ignore_ascii_case(wanted))
+            .collect();
+        let found = match (exact, named.as_slice()) {
+            (Some(peer), _) => Some(peer),
+            (None, [peer]) => Some(*peer),
+            (None, []) => None,
+            (None, several) => {
+                return Err(SubagentError::Invalid(format!(
+                    "several computers on this account are named {wanted}: {}; name one by its \
+                     host id",
+                    several
+                        .iter()
+                        .map(|peer| peer.host.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
         match found {
             Some(peer) => Ok(peer.clone()),
             None => Err(SubagentError::Invalid(format!(

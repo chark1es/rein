@@ -909,6 +909,58 @@ async fn a_remote_childs_own_subagents_nest_under_it_on_the_parent() {
     b.stop().await;
 }
 
+/// A computer is named by its exact id first; a name two computers share is
+/// refused with their ids, and this computer's own name means here.
+#[tokio::test]
+async fn computers_resolve_by_exact_id_and_never_by_a_shared_name() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+
+    // This computer by its own name runs here, and the capabilities name it.
+    let computers = b.subagents.capabilities().await;
+    assert_eq!(computers[0].name, "Laptop");
+    assert!(computers[0].here);
+    let mut here = spawn_on(&parent, "laptop", HarnessKind::Codex, "here");
+    here.workspace = None;
+    let view = b.subagents.spawn(here).await.expect("spawn here");
+    assert!(view.remote.is_none(), "{view:?}");
+
+    // A second computer also called Studio.
+    let twin = rein_daemon::mcp_peers::Peer {
+        host: HostId::new("host_twin"),
+        name: "Studio".into(),
+        ..a.as_peer()
+    };
+    b.mcp
+        .peers()
+        .replace_source("static", vec![a.as_peer(), twin]);
+    let error = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "which?"))
+        .await
+        .expect_err("ambiguous");
+    let message = error.to_string();
+    assert!(
+        message.contains("host_studio") && message.contains("host_twin"),
+        "{message}"
+    );
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "host_studio",
+            HarnessKind::Codex,
+            "this one",
+        ))
+        .await
+        .expect("by its id");
+    assert_eq!(view.host, a.host);
+
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A follow-up takes the parent's mode as it is for the calling turn, never
 /// the mode an earlier run had: a supervised turn never resumes a child that
 /// once ran with full access at full access (ADR-157).

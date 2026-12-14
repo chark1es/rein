@@ -59,12 +59,13 @@ impl ToolProvider for SubagentProvider {
         let computers = self.manager().computers();
         let host_description = if computers.is_empty() {
             "Another computer on this account to run the child on, by name or host id. \
-             Omit it to run here. No other computer is linked right now."
+             Omit it (or name this computer) to run here. No other computer is linked right now."
                 .to_owned()
         } else {
             format!(
-                "Another computer on this account to run the child on, by name or host id; omit \
-                 it to run here. The child runs there as a thread of its own, in that \
+                "Another computer on this account to run the child on, by host id or name (an \
+                 exact id wins; a name two computers share is refused); omit it, or name this \
+                 computer, to run here. The child runs there as a thread of its own, in that \
                  computer's checkout of this repository when it has one. Computers: {}.",
                 computers
                     .iter()

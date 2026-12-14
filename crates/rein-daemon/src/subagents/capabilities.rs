@@ -108,8 +108,14 @@ impl SubagentManager {
 impl Inner {
     async fn computer_capabilities(self: &Arc<Self>) -> Vec<ComputerCapability> {
         let host = self.threads.local_host();
+        let name = self
+            .here
+            .get()
+            .map(|here| here.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host.as_str().to_owned());
         let mut computers = vec![ComputerCapability {
-            name: host.as_str().to_owned(),
+            name,
             host: host.as_str().to_owned(),
             here: true,
             reachable: true,

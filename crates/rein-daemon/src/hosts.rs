@@ -114,6 +114,11 @@ impl HostInventory {
         self
     }
 
+    /// The name of the host this daemon process runs on.
+    pub fn local_name(&self) -> String {
+        self.local.name.clone()
+    }
+
     /// The id of the host this daemon process runs on.
     pub fn local_id(&self) -> HostId {
         self.local.host_id.clone()
