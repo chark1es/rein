@@ -11059,7 +11059,8 @@ harnesses; they are camelCase now and the old spelling is still read. The bootst
 inherits the bridge.
 
 **A per-server switch, on each computer.** `SetAppsEnabled` turns a server's apps off on this
-computer (`mcp_apps_disabled` in `mcp.db`, beside but not in the synced definition, by server name).
+computer (`mcp_apps_off` in `mcp.db`, beside but not in the synced definition; keyed by server,
+not name, since review round 4).
 With apps off the tools still run; the hub records no app, and refuses its document and tool calls.
 
 **Math loads only for blocks that may hold it.** A startup check (`mayContainMath`) lets through
@@ -11188,8 +11189,31 @@ And a peer could act on its own stale copy of the grants. It is replaced by:
   render apps.
 - A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
   bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
-- The apps switch itself is still keyed by name, so a rename starts with apps on (an open app
-  follows the server's identity and is checked under its new name).
+
+### Review round 4 (2026-12-14): the switch belongs to the server, not the name
+
+A switch saved by name followed the name. Turn a peer's `charts` off, add a local `charts`, and
+the share is bound again as an alias: its apps rendered again, and the local server took the off
+switch. Now:
+
+- **The switch is saved under a server key** in `mcp_apps_off (server_key)`: `local:<registry id>`
+  for a server configured here, `remote:<owner>/<name there>` for a share. Neither the alias here
+  nor the revision is part of it, so a share's switch survives a rebind under another alias and a
+  new upstream on its owner, and a local server keeps its switch across a rename. Removing a local
+  server deletes its row; a share's row stays (one short row) so a share that comes back is still
+  off.
+- **Replay checks the key from the journaled identity**, never the name the server has now.
+  `SetAppsEnabled` and the server list still take and show a name, which resolves to the key the
+  way a tool call resolves it (a local server wins the name).
+- **Rows from rounds 2 and 3 are dropped.** Those builds never shipped and kept switches by name,
+  which cannot be told apart from an alias, so the migration drops `mcp_apps_disabled` and every
+  switch starts on.
+- **A share never stands in for a local name in discovery.** `visible_records` checks a share's
+  name against every local server, not only the ones enabled for the scope, so a share still bound
+  under a disabled local server's name (until the next grant update moves it) does not bring that
+  name, or the local server's tools behind it, back.
+- The owner's revision check on `tools/call` has its own test: a stale call sent straight
+  through the tunnel is refused with -32051 and never reaches the upstream.
 
 ### Consequences
 

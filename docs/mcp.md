@@ -390,7 +390,10 @@ synced definition, not in it). With it off the tools still run; their views are 
 served (`SetAppsEnabled`). The change reaches open apps of that server on that computer at once
 (`McpAppsChanged`, which carries the server's identity, so an app shown before a rename closes
 when the server is switched off under its new name); they close, and a thread opened later shows a
-quiet "Apps are off" line in their place. Removing a server drops its switch. A server waiting for its synced secrets cannot be switched, like its other
+quiet "Apps are off" line in their place. The switch belongs to the server, not its name: a
+shared server keeps its switch when it is bound again under another name here, a server you add
+under a shared server's old name starts with its own, and a rename keeps it. Removing a server
+drops its switch. A server waiting for its synced secrets cannot be switched, like its other
 switches. An older daemon sends no switch, and the page hides it.
 
 ## Protocol operations

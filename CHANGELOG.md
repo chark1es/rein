@@ -39,7 +39,7 @@ All notable changes to rein are recorded here. The format follows
   (a new value for one of its variables or headers counts) or replaced. A rename keeps it. For a
   shared server, the computer that owns it does the checking. A shared server never takes the name
   of one you set up yourself. Turn a server's apps off in Settings → MCP; open apps close at once,
-  even after a rename. See [docs/mcp.md](docs/mcp.md#mcp-apps).
+  and the switch stays with that server through a rename or a shared server's new name here. See [docs/mcp.md](docs/mcp.md#mcp-apps).
 - **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
   "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text (`$A[i][j]$` is still
   math), and copying keeps the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
