@@ -1872,7 +1872,7 @@ export function NewThreadView() {
             aria-hidden={short || undefined}
             inert={short || undefined}
           >
-            <div ref={heroRoom.bodyRef}>
+            <div ref={heroRoom.bodyRef} className="q-ph-hero-body">
               <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
                 {short ? null : (
                   <>

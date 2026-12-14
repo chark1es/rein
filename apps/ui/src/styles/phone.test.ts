@@ -124,4 +124,16 @@ describe("the phone draft", () => {
     expect(rule(css, ".q-draft-ph-hero")).toMatch(/position: absolute/);
     expect(rule(css, ".q-draft-ph-hero.measuring")).toMatch(/visibility: hidden/);
   });
+
+  it("keeps the heading to the screen's width and ellipsizes a long project inside its sentence", () => {
+    const css = code(phone);
+    const body = rule(css, ".q-ph-hero-body");
+    expect(body).toMatch(/width: 100%/);
+    expect(body).toMatch(/min-width: 0/);
+    expect(rule(css, ".q-ph-hero-line")).toMatch(/min-width: 0/);
+    expect(rule(css, ".q-ph-hero-line > *")).toMatch(/flex-shrink: 0/);
+    const picker = rule(css, ".q-ph-hero-line > .q-hero-picker");
+    expect(picker).toMatch(/flex: 0 1 auto/);
+    expect(picker).toMatch(/min-width: 0/);
+  });
 });

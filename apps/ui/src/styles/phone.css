@@ -334,11 +334,26 @@
     color: var(--fg);
     overflow-wrap: anywhere;
   }
+  /* The heading's measured block keeps to the screen's width; in a line
+     with a long project, the project gives way (ellipsized, as T3's phone
+     heading does), never the words of the sentence around it. */
+  .q-ph-hero-body {
+    width: 100%;
+    min-width: 0;
+  }
   .q-ph-hero-line {
     display: flex;
+    min-width: 0;
     max-width: 100%;
     align-items: baseline;
     justify-content: center;
+  }
+  .q-ph-hero-line > * {
+    flex-shrink: 0;
+  }
+  .q-ph-hero-line > .q-hero-picker {
+    flex: 0 1 auto;
+    min-width: 0;
   }
   /* The project, underlined and tappable, as on T3's phone app. */
   .q-ph-hero-title .q-hero-picker {

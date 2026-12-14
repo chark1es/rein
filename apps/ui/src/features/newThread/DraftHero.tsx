@@ -188,7 +188,7 @@ export function DraftProjectPicker({
   // The name reads in its own direction (an Arabic or Hebrew project in an
   // English sentence), as T3's DraftProjectName does.
   const name = (
-    <span ref={nameRef} dir="auto" className="truncate">
+    <span ref={nameRef} dir="auto" className="min-w-0 truncate">
       {label}
     </span>
   );
