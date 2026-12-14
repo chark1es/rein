@@ -4,6 +4,7 @@ import {
   APP_BASE,
   hostedIndex,
   ICONS,
+  MCP_APP_LOADER_FILE,
   manifest,
   PREVIEW_LOADER_FILE,
   previewLoader,
@@ -77,6 +78,14 @@ describe("preview loader", () => {
     expect(ui).toContain(`PREVIEW_LOADER_PATH = "/${PREVIEW_LOADER_FILE}"`);
     const relay = await readFile(new URL("crates/rein-connect/src/web.rs", root), "utf8");
     expect(relay).toContain(`APP_PREVIEW_LOADER: &str = "/app/${PREVIEW_LOADER_FILE}"`);
+  });
+
+  it("has an MCP App twin where the app and the relay expect it", async () => {
+    const ui = await readFile(new URL("apps/ui/src/features/preview/previewFrame.ts", root), "utf8");
+    expect(ui).toContain(`MCP_APP_LOADER_PATH = "/${MCP_APP_LOADER_FILE}"`);
+    const relay = await readFile(new URL("crates/rein-connect/src/web.rs", root), "utf8");
+    expect(relay).toContain(`APP_MCP_APP_LOADER: &str = "/app/${MCP_APP_LOADER_FILE}"`);
+    expect(MCP_APP_LOADER_FILE).not.toBe(PREVIEW_LOADER_FILE);
   });
 
   it("asks its parent for the document and writes only that", () => {

@@ -37,6 +37,13 @@ describe("preview origin", () => {
     // second one for the frame.
     expect(prepared).toEqual({ url: "rein-preview://localhost/abc123" });
     expect(calls[0]).toEqual({ command: "preview_prepare", args: { html: "<p>hi</p>" } });
+    // An MCP App asks for its own header policy (ADR-149).
+    await preparePreviewFrame("<p>app</p>", "mcp-app");
+    expect(calls.at(-1)).toEqual({
+      command: "preview_prepare",
+      args: { html: "<p>app</p>", kind: "mcp-app" },
+    });
+    calls.splice(1);
 
     await releasePreviewFrame(prepared?.url ?? null);
     expect(calls[1]).toEqual({

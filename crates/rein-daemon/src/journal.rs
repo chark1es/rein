@@ -989,6 +989,16 @@ pub struct TranscriptPage {
     pub through: Option<u64>,
 }
 
+/// The app a journaled `ToolCall` event for `tool_call_id` carries.
+fn mcp_app_of(event: Event, tool_call_id: &str) -> Option<rein_protocol::McpAppRef> {
+    match event {
+        Event::ToolCall { tool_call, .. } if tool_call.tool_call_id == tool_call_id => {
+            tool_call.mcp_app.map(|app| *app)
+        }
+        _ => None,
+    }
+}
+
 /// Whether a projected event is a whole thread summary.
 pub fn is_summary_event(event: &Event) -> bool {
     matches!(event, Event::ThreadUpserted(_))
@@ -1185,6 +1195,24 @@ pub trait Journal: Send + Sync {
             more: page.more,
             through,
         })
+    }
+
+    /// The MCP App the journaled tool call `tool_call_id` of `thread_id`
+    /// rendered (ADR-149), from its latest event that carries one.
+    ///
+    /// App requests name only the thread and the call; the daemon takes the
+    /// app's server and resource from here, never from the client. The
+    /// default scans the thread; the SQLite journal narrows the rows first.
+    async fn find_mcp_app(
+        &self,
+        thread_id: &ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<rein_protocol::McpAppRef>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(events
+            .into_iter()
+            .rev()
+            .find_map(|event| mcp_app_of(event.event, tool_call_id)))
     }
 
     /// Projected events across every thread with `seq > after`, in order.
@@ -3431,6 +3459,34 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn find_mcp_app(
+        &self,
+        thread_id: &ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<rein_protocol::McpAppRef>, JournalError> {
+        // Only rows that mention an app and this call id are decoded; the
+        // decode then checks both exactly.
+        let needle = serde_json::to_string(tool_call_id)?;
+        let rows = sqlx::query(
+            "SELECT event_json FROM daemon_wire_events
+             WHERE thread_id = ? AND instr(event_json, '\"mcp_app\"') > 0
+               AND instr(event_json, ?) > 0
+             ORDER BY seq DESC",
+        )
+        .bind(thread_id.as_str())
+        .bind(needle)
+        .fetch_all(&self.reader)
+        .await?;
+        for row in rows {
+            let event_json: String = row.try_get("event_json")?;
+            let event: Event = serde_json::from_str(&event_json)?;
+            if let Some(app) = mcp_app_of(event, tool_call_id) {
+                return Ok(Some(app));
+            }
+        }
+        Ok(None)
     }
 
     async fn read_wire_page(
@@ -6217,6 +6273,7 @@ mod tests {
                     started_at: Utc::now(),
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             },
             Event::Plan {
@@ -6706,6 +6763,7 @@ mod tests {
             started_at,
             completed_at: Some(started_at),
             stats: None,
+            mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {
             content: "look".into(),

@@ -14,22 +14,43 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Caller-visible annotations for a tool (MCP `ToolAnnotations`).
+///
+/// MCP spells the hints in camelCase (`readOnlyHint`). They used to be read
+/// and written in snake_case, so a server's hints were dropped and rein's own
+/// never reached a harness; the snake_case names are still read.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
     /// Human-readable title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The tool does not modify its environment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "read_only_hint"
+    )]
     pub read_only_hint: Option<bool>,
     /// The tool may perform destructive updates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "destructive_hint"
+    )]
     pub destructive_hint: Option<bool>,
     /// Repeated calls with the same arguments have no additional effect.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "idempotent_hint"
+    )]
     pub idempotent_hint: Option<bool>,
     /// The tool interacts with an open world (network, third parties).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "open_world_hint"
+    )]
     pub open_world_hint: Option<bool>,
 }
 
@@ -61,6 +82,10 @@ pub struct ToolDefinition {
     /// Safety hints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<ToolAnnotations>,
+    /// Vendor metadata (`_meta`), passed through untouched. MCP Apps
+    /// (ADR-149) read `_meta.ui` from it.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 fn empty_schema() -> Value {
@@ -76,6 +101,7 @@ impl ToolDefinition {
             input_schema,
             output_schema: None,
             annotations: None,
+            meta: None,
         }
     }
 
@@ -177,6 +203,10 @@ pub struct CallToolResult {
     /// The tool ran but reported a failure.
     #[serde(default, rename = "isError")]
     pub is_error: bool,
+    /// Vendor metadata (`_meta`), passed through untouched. MCP Apps
+    /// (ADR-149) read `_meta.ui` from it.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 impl CallToolResult {
@@ -186,6 +216,7 @@ impl CallToolResult {
             content: vec![Content::text(text)],
             structured_content: None,
             is_error: false,
+            meta: None,
         }
     }
 
@@ -196,6 +227,7 @@ impl CallToolResult {
             content: vec![Content::text(message)],
             structured_content: None,
             is_error: true,
+            meta: None,
         }
     }
 
@@ -296,6 +328,10 @@ pub struct ResourceContents {
     /// Base64 binary contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// Vendor metadata (`_meta`), passed through untouched. MCP Apps
+    /// (ADR-149) read `_meta.ui` from it.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// A prompt argument.
@@ -445,6 +481,7 @@ pub fn parse_tools(result: &Value) -> Result<(Vec<ToolDefinition>, Option<String
             input_schema,
             output_schema,
             annotations,
+            meta: tool.get("_meta").filter(|meta| meta.is_object()).cloned(),
         });
     }
     let cursor = result
@@ -469,6 +506,7 @@ pub fn parse_call_result(result: &Value) -> Result<CallToolResult, String> {
         content,
         structured_content: result.get("structuredContent").cloned(),
         is_error,
+        meta: result.get("_meta").filter(|meta| meta.is_object()).cloned(),
     })
 }
 
@@ -511,6 +549,10 @@ fn parse_content(value: &Value) -> Option<Content> {
                         .get("blob")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    meta: resource
+                        .get("_meta")
+                        .filter(|meta| meta.is_object())
+                        .cloned(),
                 },
             }
         }
@@ -588,6 +630,10 @@ pub fn parse_resource_contents(result: &Value) -> Result<Vec<ResourceContents>, 
                     .get("blob")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                meta: content
+                    .get("_meta")
+                    .filter(|meta| meta.is_object())
+                    .cloned(),
             })
         })
         .collect())
@@ -665,11 +711,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn annotations_use_the_mcp_spelling_and_still_read_the_old_one() {
+        let (tools, _) = parse_tools(&json!({"tools": [
+            {"name": "a", "annotations": {"readOnlyHint": true, "destructiveHint": false}},
+            {"name": "b", "annotations": {"read_only_hint": true}}
+        ]}))
+        .unwrap();
+        assert!(tools[0].read_only() && tools[1].read_only());
+        let written = serde_json::to_value(&tools[0]).unwrap();
+        assert_eq!(written["annotations"]["readOnlyHint"], true);
+        assert_eq!(written["annotations"]["destructiveHint"], false);
+        assert!(written["annotations"].get("read_only_hint").is_none());
+    }
+
+    #[test]
     fn output_caps_are_utf8_safe_and_visible() {
         let mut result = CallToolResult {
             content: vec![Content::text("é".repeat(10))],
             structured_content: None,
             is_error: false,
+            meta: None,
         };
         assert!(result.cap_output(5));
         let text = result.text_output();

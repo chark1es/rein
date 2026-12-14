@@ -2843,6 +2843,7 @@ impl HarnessSession for FakeSession {
                     started_at: now,
                     completed_at: None,
                     stats: None,
+                    mcp_app: None,
                 },
             });
             let sender = self.sender.clone();
@@ -2871,6 +2872,7 @@ impl HarnessSession for FakeSession {
                                 started_at: now,
                                 completed_at: Some(chrono::Utc::now()),
                                 stats: Some(stats),
+                                mcp_app: None,
                             },
                         },
                     );

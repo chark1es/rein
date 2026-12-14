@@ -41,6 +41,21 @@ All notable changes to rein are recorded here. The format follows
   the thread's server listens on. A server that restarts on save keeps its page, and **Reload**
   brings a page back after a longer restart. Set `REIN_PORT_DISCOVERY=0` on a computer to stop it
   looking for servers. See [docs/dev-servers.md](docs/dev-servers.md).
+- **MCP Apps in threads.** A tool that comes with an MCP App now shows it under the tool call, on
+  the desktop, the phone and the web app, also through rein-connect. The app runs sandboxed with
+  only the network it declared, can call only its own server's tools as far as the thread could,
+  and asks you before a tool that changes things, a link or a message to the thread, showing the
+  exact arguments. Your computer looks the app up in its own thread history, so a device can't
+  point it at another server, and an app stops for good once its server is given another endpoint
+  (a new value for one of its variables or headers counts) or replaced. A rename keeps it. For a
+  shared server, the computer that owns it does the checking. A shared server never takes the name
+  of one you set up yourself. Turn a server's apps off in Settings → MCP; open apps close at once,
+  and the switch stays with that server through a rename or a shared server's new name here. See [docs/mcp.md](docs/mcp.md#mcp-apps).
+- **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
+  "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text (`$A[i][j]$` is still
+  math), and copying keeps the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
+  quotes too. Turn it off in Settings → Appearance to see the TeX as written. It loads only
+  when a reply has math.
 - **A notice when a computer runs short.** When one of your computers is low on memory or disk
   space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
   and names the computer. It lists the agents using the most, with a **Stop** that ends one to
@@ -92,6 +107,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- MCP tool hints (`readOnlyHint` and the rest) now use MCP's spelling: a server's read-only hint
+  was being dropped, and harnesses never saw rein's own.
 - **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP
   servers, Skills, Memory, Pairing, Welcome, Right panel), dialogs, sheets, image viewers,
   `ThreadPane`, `NewThreadView`, the forge HTML sanitizer (`parse5`), post-paint background

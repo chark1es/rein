@@ -287,6 +287,7 @@ fn structured(text: impl Into<String>, value: Value) -> CallToolResult {
         content: vec![Content::text(text.into())],
         structured_content: Some(value),
         is_error: false,
+        meta: None,
     }
 }
 
