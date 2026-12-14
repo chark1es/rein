@@ -78,7 +78,9 @@ function rowIdOf(machine: MachineKey, threadId: string, front: MachineKey | null
  * computer names no run, so its agents are told apart by thread only.
  */
 export function agentKey(agent: LoadAgent): string {
-  return agent.agent_id === undefined ? agent.thread_id : `${agent.thread_id}\u0000${agent.agent_id}`;
+  return agent.agent_id === undefined
+    ? agent.thread_id
+    : `${agent.thread_id}\u0000${agent.agent_id}`;
 }
 
 /**
