@@ -13,9 +13,11 @@ All notable changes to rein are recorded here. The format follows
   It works with the 1Password app, a service account or a Connect server. **Settings → Secrets**
   shows whether `op` is installed and signed in, and tests a reference. When an agent needs a
   value only you have, it now asks in a private card in its thread, on any of your devices:
-  what you type goes to a file that only that agent's commands can read for a day, and never
-  into the thread, its history or the logs. If the agent prints it, the thread shows
-  `[redacted]`. See [docs/secrets.md](docs/secrets.md) (ADR-151).
+  what you type travels end-to-end encrypted to a private file on that computer for a day, and
+  never into the thread, its history or the logs. If the agent prints it, even split across
+  pieces, the thread shows `[redacted]`; other threads are left alone. The thread shows **Needs
+  input** while it waits, and a subagent's card shows on its parent too. See
+  [docs/secrets.md](docs/secrets.md) (ADR-151).
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.

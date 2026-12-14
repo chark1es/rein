@@ -10751,33 +10751,66 @@ with its own `op`.
 **A secret card is a tool call that waits.** `request_secret` is a built-in tool for sessions rein
 runs (not for outside agents). It journals `SecretRequested` (label, reason, link, fields, expiry:
 what the agent wrote) on the running turn and waits for the person's answer, the deadline, the
-turn's end or the call being dropped. The answer, `AnswerSecretRequest` (approve scope, like an
-approval), carries the values over the end-to-end encrypted client connection. The daemon checks
-them (one non-empty value per field, at most 64 KiB) and writes each to a new `0600` file with a
-random name in `<data_dir>/secret-files/` (`0700`), created new and renamed into place, before it
-wakes the agent; a failure leaves the card waiting, and an agent that stopped meanwhile gets
-nothing and the files are deleted. The agent receives the paths. `SecretRequestResolved` records
-only how the card ended (saved, declined, cancelled, timed out). `SecretValues` has a `Debug` that
-prints field names only. Files last 24 hours.
+turn's end or the call being dropped. The card is bound to the turn that is running, checked under
+the thread's lock; a retry key (`client_request_id`) is reserved in the same step and held until
+the call ends, so a second call with it in that turn waits for the first card, and an answer is
+reused only within its own turn: a later turn, or another harness in the thread, asks again.
+
+**A value exists in three places only:** the channel it travels on, the daemon's memory, and its
+owner-only file. The answer, `AnswerSecretRequest` (approve scope, like an approval), is accepted
+only on a private channel: a Noise session (direct or relayed), or the desktop's own loopback
+WebSocket after the local token was checked on a loopback peer. That loopback socket already carries
+everything else the desktop shows (transcripts, terminals, files), so it is the same trust
+boundary; any other unencrypted path is refused. The daemon checks the values (one non-empty value
+per field, at most 64 KiB) and writes each to a new file with a random name in a private folder
+before it wakes the agent; a failure leaves the card waiting, and an agent that stopped meanwhile
+gets nothing and the files are deleted. The folder is refused if it is a link or junction (or, on
+Unix, owned by another account), made `0700` through a handle that does not follow links, and only
+files with names this module writes are ever read or deleted in it. On Windows it lives under the
+local profile (`data_local_dir`), not the roaming one, and the folder and each file get an explicit
+owner-only access list (protected, so nothing is inherited) before a value is written; if that
+cannot be set, nothing is written. Programs running as the same account can still read the files;
+the card says so. The agent receives the paths. `SecretRequestResolved` records only how the card
+ended (saved, declined, cancelled, timed out). `SecretValues` has a `Debug` that prints field names
+only. Files last 24 hours; a file whose deletion fails (Windows refuses while a process holds it
+open) stays tracked and redacted, and the sweep, a rollback and the next daemon start retry it.
 
 We deliver only files. T3 Code's default is a one-use reference that its own tools redeem; rein has
 no tool that takes one, so it would be an answer nothing can use.
 
-**A delivered value is redacted while its file lives.** The daemon's one redactor (which already
-cleans thread titles and outside agents' reads) holds the live values and replaces them with
-`[redacted]` in every transcript event a turn commits, before the journal or any client sees it:
-streamed text, finished messages, and tool calls' summary, input and output. The daemon reads live
-files back at start, so redaction survives a restart. Values under four characters are not
-redacted, and a value streamed back across two text chunks is caught only in the finished message.
+**A delivered value is redacted while its file lives.** Only fields the agent marked secret are
+redacted, and only in the asking thread's family: the thread, or for a subagent its parent, and
+their subagents. A plain field (an email address) is never rewritten anywhere, and a secret never
+rewrites another thread's text. The file name records the scope, so a restart keeps both rules.
+The daemon's one redactor scrubs every transcript-bearing event before the journal or any client
+sees it: it serialises the event, rewrites every string that is not structure (ids, times, enum
+tags), and deserialises it, so messages, tool calls, approval prompts and options, plans, errors
+and a later card's text are all covered without a list to keep current. Streamed text is held back
+while its end could be the start of a value (at most one byte less than the longest value), joined
+to the next piece, and released at the item's or turn's end, so a value split across pieces never
+leaves in part, live, in the journal or in a replay. Values under four characters are not redacted
+(they would blank ordinary words); the card says so. Outside agents' reads remove every live secret
+value, whatever the thread.
 
-**Nothing else may print one.** The daemon's log filter keeps `tungstenite` and
-`tokio_tungstenite` at `info` whatever level it runs at, because their `debug` and `trace` output
-prints whole WebSocket frames, which would include an answer (and any other request) verbatim.
+**1Password values are held while their process runs.** Each MCP server or ACP agent started with
+`op://` values registers them until the process ends; its RPC results, errors, stderr log lines,
+probe errors and transcript are scrubbed of them.
 
-**A card is a raised hand.** Phone alerts treat `SecretRequested` as a question and
-`SecretRequestResolved` as its answer, so a card raises "needs input" with the thread's title and
-never the card's text. Guest links do not receive card events. A client folds a card into its turn
-and closes a still-waiting card when the turn completes, which also covers a daemon restart.
+**Nothing else may print one.** A filter separate from the level filter caps `tungstenite` and
+`tokio_tungstenite` (every module inside them) at `info`, so no directive (`trace`,
+`tungstenite::protocol=trace`, `RUST_LOG`) can lift it: their `debug` and `trace` output prints
+whole WebSocket frames, which would include an answer verbatim.
+
+**A card is a raised hand.** Opening a card records `QuestionAsked` in the thread's lifecycle and
+its end `QuestionAnswered`, so the thread shows "Needs input" on every device and a restart's
+continuation sees the wait; phone alerts treat the events as a question and its answer, with the
+thread's title and never the card's text. A subagent's card is shown on its parent too, which waits
+on the person the same way, while the answer (from either copy) is delivered to the child that
+asked. Guest links do not receive card events. A client folds a card into its turn, closes a
+still-waiting card when the turn completes, and saves a card for offline as its label and state
+only. The two 1Password requests run off the connection's request loop; a check ends within 45
+seconds, waiting behind another read included, and the app waits that long plus transit. A
+timeout is remembered like any failed read.
 
 **The UI loads with the screens that show it.** The card is part of the thread pane and Settings →
 Secrets part of Settings, both loaded on demand since ADR-114's lazy panes, with their own styles

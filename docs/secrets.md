@@ -5,7 +5,7 @@ rein keeps credentials out of its own settings and out of your threads in two wa
 - **Secret references.** Write `op://vault/item/field` instead of a token, and rein reads it from
   1Password when the process that needs it starts.
 - **Secret cards.** When an agent needs a value only you have, it asks in a private card in its
-  thread. What you type goes to a file that only that agent's commands can read, and never into
+  thread. What you type goes to a private file on the computer the agent runs on, and never into
   the conversation.
 
 The design is [ADR-151](decisions.md#adr-151-secret-references-are-read-at-start-and-secret-cards-deliver-to-owner-only-files).
@@ -45,9 +45,14 @@ daemon's memory only:
   thread's resume id.
 
 A value read once is reused for ten minutes, so a server that restarts does not ask the 1Password
-app again each time. A failed read is remembered for two minutes, so a server retrying its start
-does not raise a new 1Password prompt on every try; opening **Settings → Secrets** or testing a
-reference there clears it. A read that takes longer than 45 seconds fails.
+app again each time; after that it leaves memory. A failed read, a timeout included, is remembered
+for two minutes, so a server retrying its start does not raise a new 1Password prompt on every
+try; opening **Settings → Secrets** or testing a reference there clears it. A read that takes
+longer than 45 seconds fails.
+
+While the server or agent runs, rein holds its 1Password values and removes them from everything
+it passes on from that process: tool results, errors, the server's stderr in the daemon's log, an
+ACP agent's error and its transcript.
 
 ### When a read fails
 
@@ -94,7 +99,8 @@ Shows, for the computer in front:
 - how it signs in (the app, a service account, Connect, or both set);
 - whether it is signed in, and to which account (Connect has no sign-in check; test a reference);
 - **Test a reference**: reads one reference once on that computer and says whether 1Password
-  returned a value. The value is never sent to the device you are on.
+  returned a value. The value is never sent to the device you are on. A test ends within 45
+  seconds, time to approve 1Password's prompt included, and other requests are not held behind it.
 
 Reading the status never asks the 1Password app to approve anything. A computer whose daemon is
 older says to update rein there.
@@ -121,7 +127,7 @@ to sessions with a thread and not to outside agents ([outside-agents.md](outside
 | `fields` | Several values in one card (1 to 8), each `{name, label, placeholder?, secret?}`. `secret: false` shows what is typed (an email address). |
 | `delivery` | Only `file`. |
 | `timeout_ms` | How long the card waits: 1 second to 1 hour, 10 minutes by default. |
-| `client_request_id` | A retry key: the same key in the same thread gets the same answer, without a second card. |
+| `client_request_id` | A retry key: in the same turn, a call with the same key gets the same answer (or waits for the card already open) without a second card. A later turn, or another harness in the thread, asks again. |
 
 The call waits for the person. It answers with:
 
@@ -139,12 +145,14 @@ its tool search and asks in chat instead.
 The card appears in the thread where the agent asked, on every device signed in to that computer,
 desktop, phone and web: the label, the reason, a link when the agent gave one, one input per value
 (masked, with a button to show it), **Decline** and **Save securely**. It says that the value goes
-to a private file only this agent's commands can read, on the computer it runs on, for 24 hours,
-and never appears in the thread.
+to a private file on the computer the agent runs on for 24 hours, that programs running as your
+account there can read it, and that a value of four or more characters is hidden if the agent
+prints it in the thread.
 
-A card counts as the agent asking for input: your phone gets the same "needs input" alert as for a
-question (with the thread's title, never the card's text), and the computer's activity shows it
-waiting for you.
+A card counts as the agent asking for input: the thread shows **Needs input** on every device, your
+phone gets the same alert as for a question (with the thread's title, never the card's text), and
+a daemon restart treats the thread as waiting on you. A subagent's card also shows on its parent
+thread; answering either copy delivers to the subagent that asked.
 
 Once it ends, the card becomes one quiet line: its label and **Saved for the agent**, **Declined**,
 **No answer in time** or **Closed with the run**.
@@ -152,33 +160,43 @@ Once it ends, the card becomes one quiet line: its label and **Saved for the age
 ### Where the value goes
 
 1. You type it on any of your devices. It travels in one request, `AnswerSecretRequest`, over the
-   same end-to-end encrypted connection as the rest of the protocol; the relay cannot read it. A
-   device needs the `approve` scope, the same as for answering an approval; guest links never see
-   cards.
+   same end-to-end encrypted connection as the rest of the protocol; the relay cannot read it. The
+   desktop app on the same computer sends it over its own loopback connection, which is
+   authenticated with the computer's local token and carries everything else the desktop shows.
+   An answer over any other unencrypted path is refused. A device needs the `approve` scope, the
+   same as for answering an approval; guest links never see cards.
 2. The computer trims surrounding whitespace, checks there is exactly one non-empty value per field
-   (64 KiB at most each), and writes each to a new file in `<data_dir>/secret-files/`: the folder
-   is `0700`, the file `0600` with a random 32-character name, created new (never through an
-   existing path or link) and renamed into place once complete. On Windows the files take the data
-   folder's permissions, which only your account can read.
+   (64 KiB at most each), and writes each to a new file in a private `secret-files` folder:
+   `<data_dir>/secret-files/` on macOS and Linux, and under the local (not roaming) profile on
+   Windows, `%LOCALAPPDATA%\rein\secret-files`. The folder is refused if it is a link or a
+   junction, or belongs to another account; it is `0700`, each file `0600` with a random name,
+   created new (never through an existing path or link) and renamed into place once complete. On
+   Windows the folder and each file get an access list that admits only your account, set before
+   anything is written; if it cannot be set, nothing is saved. Other programs running as your
+   account can read the files, as with any of your files.
 3. Only then does the agent's call return, with the paths. If the agent stopped waiting meanwhile,
    the files are deleted and you are told.
 4. The thread records the card and how it ended, never the value. Clients never store what you
    typed: not the thread store, a draft or the saved threads.
 
-Files are deleted after 24 hours (checked every five minutes and at daemon start). Settings →
-Secrets shows how many are live.
+Files are deleted after 24 hours (checked every five minutes and at daemon start). A file that
+cannot be deleted yet (Windows refuses while a program holds it open) stays tracked and redacted,
+and is retried until it is gone. Only files rein wrote there are ever deleted. Settings → Secrets
+shows how many are on the computer.
 
 ### Redaction
 
-While a file lives, its value is removed from everything the agent's turn writes to the thread:
-streamed text, finished messages and tool calls (summary, input and output) become `[redacted]`
-before they are journaled or sent to any device. Outside agents reading a thread get the same.
-The daemon reads live files back at start, so redaction survives a restart.
+While a file lives, the value of a field the agent marked secret is removed from everything the
+thread records, in the thread that asked and its subagents (or, for a subagent's card, its parent
+and the parent's other subagents): streamed text, finished messages, tool calls, approval prompts,
+plans, errors and later cards become `[redacted]` before they are journaled or sent to any device.
+Streamed text that could be the start of a value is held back until the next piece arrives, so a
+value split across pieces is still caught, live, in the journal and in a replay. Other threads, and
+fields marked `secret: false`, are left as written. Outside agents reading any thread get every
+live secret value removed. The daemon reads live files back at start, so redaction survives a
+restart. The app's offline copy of a thread keeps a card as its label and state only.
 
-Limits: a value shorter than four characters is not redacted, since it would blank ordinary words
-across every thread for a day; and a value the agent streams back split across two text chunks is
-not found in either chunk while it streams, though the finished message it ends in is redacted
-whole.
+Limit: a value shorter than four characters is not redacted, since it would blank ordinary words.
 
 ### Cancel and timeout
 
@@ -204,13 +222,21 @@ An answer that arrives after that is refused with "this secret request is no lon
 
 - `crates/rein-mcp/src/references.rs`: reference grammar, the environment's sign-in mode, error
   classification, and reads through a fake `op` on disk (values, caching, failures, timeouts,
-  status), all built at runtime.
+  a check queued behind a slow read, status), all built at runtime.
+- `crates/rein-mcp/tests/mcp_stdio.rs` and `upstream/stdio.rs`: a real stdio server that echoes its
+  1Password value in a result, an error and stderr gets it scrubbed while it runs.
 - `crates/rein-daemon/src/secret_requests.rs`: answers checked before anything is written, `0600`
-  files, a stopped agent, restart and expiry, retry keys.
+  files, a stopped agent, restart and expiry, failed deletions, a linked folder refused, stray
+  files left alone, scope and plain fields, turn-bound retry keys, the Windows access list.
+- `crates/rein-daemon/src/mcp_server/redact.rs`: approval prompts, errors and cards scrubbed, a
+  value split across pieces, scope.
+- `crates/rein-daemon/src/server.rs`: an answer over plain loopback is refused.
 - `crates/rein-daemon/tests/secret_requests.rs`: a real daemon and session token; the agent calls
   `request_secret` through the hub, the card is answered through the client protocol, the agent gets
   the file; the journal (WAL included), every other file in the data directory and the daemon's
-  logs at `trace` are scanned for the value; an echo in the agent's reply is redacted; declined,
-  timed-out, cancelled and retried cards.
+  logs at `trace` (with `tungstenite::protocol=trace`) are scanned for the value; an echo in the
+  agent's reply is redacted; a value echoed in three pieces never appears in part live, in a replay,
+  the journal or the logs; overlapping retries share one card; a subagent's card shows on its
+  parent; declined, timed-out, cancelled and retried cards.
 - `apps/ui/src/features/secrets/*.dom.test.tsx` and `projection.secrets.test.ts`: the card, the
   Settings page and how cards fold into a thread.
