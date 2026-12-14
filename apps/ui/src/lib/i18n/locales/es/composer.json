@@ -258,5 +258,11 @@
     "serviceDown": "El servicio de voz de este navegador no respondió. Elige El host en Ajustes → Voz.",
     "unavailable": "El dictado no está configurado en este dispositivo",
     "openSettings": "Ajustes de voz"
+  },
+  "suggestion": {
+    "use": "Usar sugerencia",
+    "useTitle": "Usar la indicación sugerida (Tab)",
+    "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla.",
+    "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia para escribirla."
   }
 }

@@ -157,6 +157,7 @@ const ALT = isApple ? "⌥" : "Alt";
 const ENTER = "↵";
 const BACKSPACE = "⌫";
 const ESC = "Esc";
+const TAB = "Tab";
 
 function shortcut(key: string): string {
   return isApple ? `${MOD} ${key}` : `${MOD}+${key}`;
@@ -175,4 +176,5 @@ export {
   SHIFT,
   ShortcutCaps,
   shortcut,
+  TAB,
 };

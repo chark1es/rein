@@ -214,6 +214,7 @@ import {
   type WorkspaceFileLister,
   WorkspaceFilesContext,
 } from "@/features/composer/workspaceFiles";
+import { resetDismissedSuggestions } from "@/features/suggestions/promptSuggestion";
 import type { FileEntry, FsListing } from "@/gen";
 import { setFollowUpBehavior, setMultilineEnter } from "@/lib/chatSettings";
 import {
@@ -3163,5 +3164,115 @@ describe("recall closes on every change that is not a recall step", () => {
     await waitFor(() => expect(input.value).toBe(""));
     flushDrafts();
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+});
+
+describe("Suggested next prompt (ADR-143)", () => {
+  const offered = {
+    suggested_prompt: { text: "Run the full test suite", turn_id: "turn_9" },
+  } satisfies Partial<ThreadSummary>;
+
+  beforeEach(() => {
+    resetDismissedSuggestions();
+  });
+
+  it("shows the suggestion as the empty box's placeholder and Tab takes it", () => {
+    renderComposer(offered);
+    const input = textarea();
+    expect(input.placeholder).toBe("Run the full test suite");
+
+    fireEvent.keyDown(input, { key: "Tab" });
+    runAnimationFrames();
+
+    expect(input.value).toBe("Run the full test suite");
+    expect(readThreadDraft(HOST, THREAD)).toBe("Run the full test suite");
+    expect(input.selectionStart).toBe(input.value.length);
+    // Nothing is sent: the person reads it and sends it themselves.
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("takes it with Right Arrow too", () => {
+    renderComposer(offered);
+    fireEvent.keyDown(textarea(), { key: "ArrowRight" });
+    expect(textarea().value).toBe("Run the full test suite");
+  });
+
+  it("dismisses it with Escape until the next turn's suggestion", () => {
+    const view = renderComposer(offered);
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(textarea().value).toBe("");
+    expect(textarea().placeholder).not.toBe("Run the full test suite");
+    // Tab is left to move focus again.
+    const tab = createEvent.keyDown(textarea(), { key: "Tab" });
+    fireEvent(textarea(), tab);
+    expect(tab.defaultPrevented).toBe(false);
+
+    // A remount keeps the dismissal; the next turn's suggestion shows.
+    view.unmount();
+    renderComposer(offered);
+    expect(textarea().placeholder).not.toBe("Run the full test suite");
+    cleanup();
+    renderComposer({ suggested_prompt: { text: "Open a pull request", turn_id: "turn_10" } });
+    expect(textarea().placeholder).toBe("Open a pull request");
+  });
+
+  it("leaves the keys alone once the box has text, and with a modifier", () => {
+    renderComposer(offered);
+    const input = textarea();
+    const shiftTab = createEvent.keyDown(input, { key: "Tab", shiftKey: true });
+    fireEvent(input, shiftTab);
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(input.value).toBe("");
+
+    fireEvent.change(input, { target: { value: "my own words" } });
+    fireEvent.keyDown(input, { key: "Tab" });
+    fireEvent.keyDown(input, { key: "ArrowRight" });
+    expect(input.value).toBe("my own words");
+  });
+
+  it("is not offered while a turn runs", () => {
+    renderComposer({ ...offered, agent_state: "thinking", active_turn_id: "turn_11" });
+    expect(textarea().placeholder).not.toBe("Run the full test suite");
+    fireEvent.keyDown(textarea(), { key: "Tab" });
+    expect(textarea().value).toBe("");
+  });
+
+  it("offers a keycap on a desktop that takes it", () => {
+    renderComposer(offered);
+    fireEvent.click(screen.getByRole("button", { name: "Use suggestion" }));
+    expect(textarea().value).toBe("Run the full test suite");
+    expect(screen.queryByRole("button", { name: "Use suggestion" })).toBeNull();
+  });
+
+  it("offers a Use suggestion button on the phone instead of Tab", () => {
+    mock.state.ui.phone = true;
+    const view = renderComposer(offered);
+    const use = screen.getByRole("button", { name: "Use suggestion" });
+    // The phone's own tap target, not the desktop's Tab keycap: a pill that
+    // says what it does, on its own line, outside the input row where the
+    // send button sits.
+    expect(use.classList.contains("q-suggest-use")).toBe(true);
+    expect(use.textContent).toBe("Use suggestion");
+    expect(use.querySelector("kbd, svg")).toBeNull();
+    expect(use.closest(".q-ph-comp")).toBeNull();
+    // A screen reader hears about the button, not keys a phone lacks.
+    const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
+    expect(live).toContain("Suggested next prompt: Run the full test suite");
+    expect(live).toContain("Tap Use suggestion");
+    expect(live).not.toContain("Tab");
+    expect(live).not.toContain("Escape");
+    fireEvent.click(use);
+    expect(textarea().value).toBe("Run the full test suite");
+    // The send button takes the slot back once there is something to send.
+    expect(screen.getByRole("button", { name: "Send reply" })).toBeTruthy();
+  });
+
+  it("announces each suggestion once to screen readers", () => {
+    const view = renderComposer(offered);
+    const live = () => view.container.querySelector("[aria-live='polite']");
+    expect(live()?.textContent).toContain("Suggested next prompt: Run the full test suite");
+    view.unmount();
+    const again = renderComposer(offered);
+    expect(again.container.querySelector("[aria-live='polite']")?.textContent).toBe("");
   });
 });

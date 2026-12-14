@@ -1153,6 +1153,88 @@ impl AccountLimitService {
     }
 }
 
+/// How full a limit window must be for its account to count as near its
+/// limit. Suggested prompts stop there (ADR-143): each one is a request
+/// against the same plan.
+pub const NEAR_LIMIT_PERCENT: f64 = 90.0;
+
+impl crate::threads::AccountLimitGauge for AccountLimitService {
+    /// Answers from this machine's last reads only; it never starts one. A
+    /// harness nothing has read yet is not near its limit.
+    ///
+    /// Only the sources the current routing sends `harness` through count,
+    /// and only a read made under that source's current revision: an unused
+    /// proxy's accounts, or a read from before a routing change, say nothing
+    /// about the account this harness runs on now.
+    fn near_limit(&self, harness: HarnessKind) -> bool {
+        let sources: Vec<(String, u64)> = plans_routing(self.plans(), harness)
+            .iter()
+            .map(|plan| (plan.key(), self.generation(plan)))
+            .collect();
+        let state = self.lock();
+        near_limit_in(
+            sources
+                .iter()
+                .filter_map(|(key, generation)| {
+                    state
+                        .cache
+                        .get(key)
+                        .filter(|cached| cached.generation == *generation)
+                })
+                .filter_map(|cached| cached.read.as_ref()),
+            harness,
+            Utc::now(),
+        )
+    }
+}
+
+/// The plans of `plans` whose accounts `harness` runs on: the local plan
+/// when it reads the harness's own account, and the proxy profile routing
+/// it.
+fn plans_routing(plans: Vec<Plan>, harness: HarnessKind) -> Vec<Plan> {
+    plans
+        .into_iter()
+        .filter(|plan| match plan {
+            Plan::Local(kinds) => kinds.contains(&harness),
+            Plan::Proxy { harnesses, .. } => harnesses.contains(&harness),
+        })
+        .collect()
+}
+
+/// Whether every account `harness` can run on in `sources` is near or over a
+/// limit: a window other than credits at [`NEAR_LIMIT_PERCENT`] or more that
+/// has not reset yet, or a cooldown that has not ended. A harness with no
+/// account read is not.
+///
+/// Every account, because a proxy rotates between the ones it holds: one
+/// full account does not stop the harness.
+fn near_limit_in<'a>(
+    sources: impl Iterator<Item = &'a AccountLimitSource>,
+    harness: HarnessKind,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let mut accounts = sources
+        .flat_map(|source| source.accounts.iter())
+        .filter(|account| {
+            account.harness == Some(harness) && account.state == AccountLimitState::Ok
+        })
+        .peekable();
+    if accounts.peek().is_none() {
+        return false;
+    }
+    accounts.all(|account| {
+        account.cooling_until.is_some_and(|until| until > now)
+            || account.windows.iter().any(|window| {
+                window.kind != rein_protocol::LimitWindowKind::Credits
+                    // A window that reset since it was read is empty again.
+                    && window.resets_at.is_none_or(|resets| resets > now)
+                    && window
+                        .used_percent
+                        .is_some_and(|used| used >= NEAR_LIMIT_PERCENT)
+            })
+    })
+}
+
 /// The words shown for a local harness whose limit read failed, chosen by
 /// the kind of failure alone.
 fn local_failure(error: &HarnessError) -> &'static str {
@@ -1347,6 +1429,99 @@ fn provider_for(kind: HarnessKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(
+        harness: HarnessKind,
+        kind: rein_protocol::LimitWindowKind,
+        used: f64,
+    ) -> AccountLimit {
+        AccountLimit {
+            harness: Some(harness),
+            state: AccountLimitState::Ok,
+            windows: vec![rein_protocol::LimitWindow {
+                kind,
+                used_percent: Some(used),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn source(accounts: Vec<AccountLimit>) -> AccountLimitSource {
+        AccountLimitSource {
+            accounts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn near_a_limit_is_every_account_of_the_harness_at_ninety_percent() {
+        use rein_protocol::LimitWindowKind::{Credits, Session, Weekly};
+        let now = Utc::now();
+        let claude = HarnessKind::ClaudeCode;
+        let near = |sources: &[AccountLimitSource]| near_limit_in(sources.iter(), claude, now);
+        // Nothing read: not near.
+        assert!(!near(&[]));
+        assert!(!near(&[source(vec![account(claude, Session, 40.0)])]));
+        assert!(near(&[source(vec![account(claude, Weekly, 90.0)])]));
+        // Another harness's full account says nothing about this one.
+        assert!(!near(&[source(vec![account(
+            HarnessKind::Codex,
+            Session,
+            99.0
+        )])]));
+        // Credits running low are not a plan limit.
+        assert!(!near(&[source(vec![account(claude, Credits, 99.0)])]));
+        // One full account of two: the other still serves the harness.
+        assert!(!near(&[source(vec![
+            account(claude, Session, 95.0),
+            account(claude, Session, 10.0),
+        ])]));
+        // A cooldown that has not ended counts as near.
+        let mut cooling = account(claude, Session, 0.0);
+        cooling.cooling_until = Some(now + chrono::Duration::minutes(5));
+        assert!(near(&[source(vec![cooling])]));
+        // A signed-out account is not one the harness runs on.
+        let mut signed_out = account(claude, Session, 99.0);
+        signed_out.state = AccountLimitState::SignedOut;
+        assert!(!near(&[source(vec![signed_out])]));
+        // A full window that has reset since the read is empty again; one
+        // that resets later is still full.
+        let mut reset = account(claude, Session, 99.0);
+        reset.windows[0].resets_at = Some(now - chrono::Duration::minutes(1));
+        assert!(!near(&[source(vec![reset.clone()])]));
+        reset.windows[0].resets_at = Some(now + chrono::Duration::minutes(1));
+        assert!(near(&[source(vec![reset])]));
+    }
+
+    #[test]
+    fn the_gauge_reads_only_the_plans_routing_the_harness() {
+        let codex = HarnessKind::Codex;
+        let local = Plan::Local(vec![HarnessKind::ClaudeCode, codex]);
+        let unused = Plan::Proxy {
+            id: ProxyProfileId::new("proxy_unused"),
+            harnesses: Vec::new(),
+        };
+        let routing = Plan::Proxy {
+            id: ProxyProfileId::new("proxy_routing"),
+            harnesses: vec![codex],
+        };
+        assert_eq!(
+            plans_routing(vec![local.clone(), unused.clone()], codex),
+            vec![local.clone()]
+        );
+        assert_eq!(
+            plans_routing(
+                vec![
+                    Plan::Local(vec![HarnessKind::ClaudeCode]),
+                    unused,
+                    routing.clone()
+                ],
+                codex
+            ),
+            vec![routing]
+        );
+    }
 
     #[test]
     fn the_local_key_names_its_harnesses() {
@@ -2044,6 +2219,81 @@ mod tests {
         for snapshot in &pushed {
             assert_eq!(shape(snapshot), expected, "{snapshot:?}");
         }
+    }
+
+    /// ADR-143: the gauge suggested prompts consult reads only the accounts
+    /// the current routing sends the harness through.
+    #[tokio::test]
+    async fn the_gauge_follows_the_harness_routing() {
+        use crate::threads::AccountLimitGauge;
+        let codex = HarnessKind::Codex;
+        let hub_spare = hub("spare-proxy", Duration::ZERO).await;
+        let (service, _dir) = service_with(codex_cli(), None);
+        let spare = service
+            .proxy
+            .add_profile(profile_draft("spare", &hub_spare))
+            .await
+            .expect("profile");
+        let used = |percent: f64| AccountLimitSource {
+            accounts: vec![account(
+                codex,
+                rein_protocol::LimitWindowKind::Session,
+                percent,
+            )],
+            ..Default::default()
+        };
+        let cache = |service: &AccountLimitService, plan: Plan, percent: f64| {
+            let generation = service.generation(&plan);
+            service.lock().cache.insert(
+                plan.key(),
+                Cached {
+                    read: Some(used(percent)),
+                    at: Instant::now(),
+                    generation,
+                },
+            );
+        };
+        // Local Codex is at 95%; a proxy profile that routes nothing holds a
+        // Codex account at 10%.
+        cache(&service, Plan::Local(vec![codex]), 95.0);
+        cache(
+            &service,
+            Plan::Proxy {
+                id: spare.id.clone(),
+                harnesses: Vec::new(),
+            },
+            10.0,
+        );
+        assert!(
+            service.near_limit(codex),
+            "an unused proxy's account is not one local Codex runs on"
+        );
+
+        // Codex now runs through that profile: its 10% account is the one.
+        service
+            .proxy
+            .set_harness_override(&spare.id, codex, true, None)
+            .await
+            .expect("route");
+        assert!(!service.near_limit(codex));
+
+        // A read from before the profile's last edit says nothing about it.
+        cache(
+            &service,
+            Plan::Proxy {
+                id: spare.id.clone(),
+                harnesses: vec![codex],
+            },
+            95.0,
+        );
+        assert!(service.near_limit(codex));
+        service
+            .lock()
+            .cache
+            .get_mut(&format!("proxy:{}", spare.id))
+            .expect("cached")
+            .generation += 1;
+        assert!(!service.near_limit(codex));
     }
 
     #[tokio::test]
