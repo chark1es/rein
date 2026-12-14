@@ -53,7 +53,8 @@ model when it is absent or blank and the child runs on the parent's harness (on
 another harness it runs that harness's own default), while `"default"` runs the
 harness's own default model, as it does for a thread; `effort` and `fast` default to the parent's on the
 parent's harness and to the harness's own otherwise. A model, effort or fast
-tier the target harness does not list is refused with what it does list
+tier you name that the target harness does not list is refused with what it
+does list (inherited settings are not checked)
 (models come from `subagent_capabilities`, never a fixed list). There is no
 permission field: the child runs in the parent's mode. `isolation` is `shared`
 (default) or `worktree`. `host` names

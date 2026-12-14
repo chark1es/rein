@@ -10588,8 +10588,9 @@ from the harnesses' own model lists (`HarnessModelService`; no id is hard-coded)
 every child runs in. `spawn_subagent` takes the whole target: `harness`, `model`, `effort`, `fast`,
 `host`, `workspace`, `isolation`. Omitted fields keep the documented defaults (the parent's harness;
 the parent's model, effort and fast on the parent's harness, else the harness's own); the
-permission mode is never a field. The computer that runs the child checks the target against its
-lists and refuses a model it does not list, an effort the model does not take, or fast where the
+permission mode is never a field. The computer that runs the child checks what the agent named
+(not what it inherited, so a parent's own setting never blocks its child) against its lists and
+refuses a model it does not list, an effort the model does not take, or fast where the
 model is known to lack it, naming what it does offer. `get_subagent_result` waits with a bounded
 timeout and returns the handoff; a timed-out wait says `wait_timed_out` and leaves the child
 running, as T3 Code's wait does. The Delegate dialog keeps its pickers and shows the permission
