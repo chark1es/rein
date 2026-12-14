@@ -724,13 +724,9 @@ impl ConnectClient {
         } else {
             std::env::consts::OS.to_owned()
         };
-        // A computer someone named signs in under that name (ADR-141).
-        let name = machine_name.map(ToOwned::to_owned).unwrap_or_else(|| {
-            crate::computer_name::read(&self.data_dir)
-                .ok()
-                .and_then(|stored| stored.name)
-                .unwrap_or_else(hosts::hostname)
-        });
+        let name = machine_name
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| sign_in_name(&self.data_dir));
         let request = DeviceGrantStartRequest {
             provider: provider.to_owned(),
             device: DeviceRegistration {
@@ -1202,8 +1198,11 @@ impl ConnectClient {
         let request = rein_protocol::MachineRenameRequest {
             name: Some(name.to_owned()),
         };
-        self.authorized_json(Method::PUT, &path, Some(&request))
-            .await
+        let body = serde_json::to_vec(&request).context("serialise request body")?;
+        // Decoded with its status and code, so a rein-connect older than
+        // computer names (no such route) is told apart from a refusal.
+        let response = self.authorized_any(Method::PUT, &path, Some(body)).await?;
+        decode(response, "rename this computer on rein-connect").await
     }
 
     /// Replaces the advertised address list for this daemon's machine.
@@ -1741,6 +1740,18 @@ impl rein_mcp::sync::McpSyncApi for ConnectClient {
     }
 }
 
+/// The name a computer signs in under when no `--name` was given (ADR-141):
+/// the one a person gave it, or else the name of the host its daemon runs
+/// on, its WSL distribution's inside WSL. That is the name it goes by when
+/// nobody named it, so the first reconcile finds the two agree rather than
+/// taking the Windows computer's name as a name a person chose.
+fn sign_in_name(data_dir: &std::path::Path) -> String {
+    crate::computer_name::read(data_dir)
+        .ok()
+        .and_then(|stored| stored.name)
+        .unwrap_or_else(hosts::local_host_name)
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
     if !response.status().is_success() {
         let status = response.status();
@@ -1770,6 +1781,19 @@ fn random_nonce() -> String {
 mod tests {
     use super::*;
     use rein_transport::keys::load_or_create;
+
+    /// A computer nobody named signs in under the host its daemon runs on,
+    /// its WSL distribution inside WSL, never the Windows computer's name a
+    /// first reconcile would take as a person's (ADR-141).
+    #[test]
+    fn a_computer_signs_in_under_its_own_name_or_its_own_host() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(sign_in_name(dir.path()), hosts::local_host_name());
+        crate::computer_name::rename_on_disk(dir.path(), Some("Studio".into())).unwrap();
+        assert_eq!(sign_in_name(dir.path()), "Studio");
+        crate::computer_name::rename_on_disk(dir.path(), None).unwrap();
+        assert_eq!(sign_in_name(dir.path()), hosts::local_host_name());
+    }
 
     #[test]
     fn proof_binds_method_path_timestamp_and_nonce() {

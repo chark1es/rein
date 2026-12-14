@@ -13,6 +13,7 @@ import {
 import { useApp } from "@/lib/store/appStore";
 import {
   COMPUTER_NAME_MAX,
+  COMPUTER_NAME_MAX_WIDE,
   type ComputerRef,
   checkComputerName,
   renameComputer,
@@ -46,12 +47,17 @@ export function RenameComputerDialog({
   const open = target !== null;
   const info = useApp((state) => (target?.key ? state.machines[target.key] : undefined));
   const signedIn = useRemote((state) => state.user !== null);
-  // Where the rename would go, re-read whenever the computer's connection
-  // changes; a string, so the selector's answer is stable.
+  const relayOnline = useRemote((state) =>
+    target?.machineId
+      ? state.machines.some((machine) => machine.id === target.machineId && machine.online)
+      : false,
+  );
+  // Where the rename would go, and why, re-read whenever the computer's
+  // connection changes; a string, so the selector's answer is stable.
   const route = useApp((state) => {
     if (!target) return null;
-    const found = renameRoute(target, state, signedIn);
-    return found.kind === "none" ? (`none:${found.why}` as const) : found.kind;
+    const found = renameRoute(target, state, signedIn, undefined, relayOnline);
+    return found.kind === "daemon" ? "daemon" : (`${found.kind}:${found.why}` as const);
   });
   const hostName = info?.hostName ?? null;
   const current = target?.name ?? "";
@@ -92,14 +98,17 @@ export function RenameComputerDialog({
     if (ok) onClose();
   };
 
+  // What happens to the name, by why it goes where it goes.
   const note =
     route === "none:olderComputer"
       ? t("hosts.rename.olderComputer", { name: current })
       : route === "none:unreachable"
         ? t("hosts.rename.unreachable", { name: current })
-        : route === "relay"
-          ? t("hosts.rename.later", { name: current })
-          : t("hosts.rename.everywhere");
+        : route === "relay:olderComputer"
+          ? t("hosts.rename.othersOnly", { name: current })
+          : route === "relay:offline"
+            ? t("hosts.rename.later", { name: current })
+            : t("hosts.rename.everywhere");
 
   return (
     <Dialog
@@ -146,7 +155,10 @@ export function RenameComputerDialog({
               </p>
             ) : (
               <p id={errorId} className="m-0 text-xs text-danger" role="alert">
-                {t(`hosts.rename.${check.reason}`, { max: COMPUTER_NAME_MAX })}
+                {t(`hosts.rename.${check.reason}`, {
+                  max: COMPUTER_NAME_MAX,
+                  wide: COMPUTER_NAME_MAX_WIDE,
+                })}
               </p>
             )}
           </form>

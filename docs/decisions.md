@@ -10345,9 +10345,12 @@ name`, and every device shows the new name at once.
 gave (`name`, absent for none), the name rein-connect had when the two last agreed (`synced`), and
 whether a rename made on this computer still has to reach rein-connect (`pending`). A computer
 nobody named goes by its host's name (its WSL distribution's inside WSL). Clearing the name gives
-it that again. A name is trimmed and holds at most 64 characters (Unicode scalar values) and no
-control characters; `rein_protocol::normalize_computer_name` is the one rule, used by the daemon,
-`reind name` and rein-connect, and mirrored by the app's dialog (`checkComputerName`).
+it that again. A name is trimmed and holds at most 64 characters (Unicode scalar values), at most
+120 bytes of UTF-8 (what rein-connect keeps for a device's name, so 40 Chinese or Japanese
+characters), and no control characters. `rein_protocol::normalize_computer_name` is the one rule,
+used by the daemon, `reind name`, both rein-connect rename routes and a daemon's sign-in, and
+mirrored by the app's dialog (`checkComputerName`), so a name one of them took is never refused by
+another, at the next sign-in included.
 
 **Host ids do not follow it.** A host id is still `host_<slug of the host name>`, and the host
 list a daemon publishes still names each host after its host name: peers derive host ids from
@@ -10357,26 +10360,49 @@ by the id. Renaming a computer moves nothing. The name is a separate field.
 **Every connected device hears it at once.** `hello` gains `computer_name` (additive, optional).
 `Event::HostsChanged` gains `computer_name` too, and the daemon sends it whenever the name changes,
 through the same host-list broadcast as a host switch (ADR-057). A new client request,
-`SetComputerName { name }`, renames the computer and answers `ComputerName { name, custom }`. It
-needs the `approve` scope, like renaming a project: it changes what devices show, not what the
-computer does. A client sends it only to a daemon whose `hello` carries `computer_name`; an older
-daemon could not parse it.
+`SetComputerName { name }`, renames the computer and answers `ComputerName { name, custom }`. The
+scope gate lets it in with `approve`; the daemon then also requires `admin`, or a grant
+rein-connect holds for the device through the account (ADR-097), or a loopback client. That is
+rein-connect's rule (an app of the account), so a device paired directly with the default `view`
+and `approve`, which need not be on the account, can't rename the computer across the account by
+having the daemon push the name as itself. An app the daemon refuses (`forbidden`) renames through
+rein-connect instead, which applies the account rule itself. A client sends the request only to a
+daemon whose `hello` carries `computer_name`; an older daemon could not parse it.
 
 **rein-connect keeps a copy.** `PUT /v1/machines/{id}/name` (`MachineRenameRequest`) renames the
-machine row and its daemon's device row in one transaction, and answers `MachineRenamed`. The
-machine's own daemon may call it, and so may any app the person signed in to (desktop, phone, web),
-as for renaming devices (ADR-100); another daemon is refused (`machine_rename_forbidden`), another
-account's machine does not exist (404). A blank name names the machine after the first host its
-daemon reported. rein-connect then pushes `RelayServerEvent::MachineRenamed` to every device of
-the account, so machine lists change without waiting for the next read. Older daemons log the
-unknown event and go on; older apps ignore it. Renaming a computer's daemon row under Settings →
-Devices (`PATCH /v1/devices/{id}`) renames the computer the same way, under the computer's rules,
-so an older app that only knows that path still renames the computer.
+machine row and its daemon's device row in one transaction, and answers `MachineRenamed`. Renaming
+a computer's daemon row under Settings → Devices (`PATCH /v1/devices/{id}`) renames the computer
+too, so an older app that only knows that path still renames it, and answers with the device row
+the same transaction renamed. Both routes go through one store function, `Store::rename_computer`,
+which checks under the machine's row lock, before it writes anything: the machine is the caller's
+account's (else 404); the caller, read in the transaction, is an app the person signed in to
+(desktop, phone, web) or the machine's own daemon, never another computer, whatever scopes it holds
+(an unpaired daemon holds `admin` on the account's machines by default) (else
+`machine_rename_forbidden`); and the name passes `normalize_computer_name` (else
+`invalid_machine_name`). A refused rename changes neither row and broadcasts nothing. A blank name
+names the machine after the first host its daemon reported. rein-connect then pushes
+`RelayServerEvent::MachineRenamed` to every device of the account, so machine lists change without
+waiting for the next read. Older daemons log the unknown event and go on; older apps ignore it.
+
+**Signing in again never renames the computer.** A daemon signs in under its computer's name (or,
+with none, its own host's: its WSL distribution's inside WSL, so the first reconcile finds the two
+agree rather than taking the Windows computer's name as a name a person chose). When the sign-in
+finds the machine already there, rein-connect leaves the machine's name alone: a device may have
+renamed it while the computer was signed out, and the daemon's reconcile below decides which name
+wins once it is in. (Before, the sign-in overwrote it with the name the daemon sent, losing that
+rename.) A daemon older than this that wanted `reind login --name` to rename a signed-in computer
+now has to use the app or update; a current one writes `--name` to its name file, which pushes.
 
 **Which copy wins.** The daemon pushes a rename made on it (`pending`) whenever it is signed in,
-retrying a minute after a failure. When it hears rein-connect's name (its machine list, read each
+retrying a minute after a failure. A rein-connect older than this route answers 404 or 405 with no
+error code of its own; the daemon says so once at info level and tries again only every six hours
+(a new rename still tries at once). When it hears rein-connect's name (its machine list, read each
 time the relay connects or the account's machines change, and every `MachineRenamed` push), it
-reconciles (`computer_name::reconcile`):
+reconciles (`computer_name::reconcile`). A machine list read that began before the name last
+changed on the daemon (a rename, a push rein-connect took, a name it pushed) is dropped, since it
+may carry the name from before and would look like case 4: the daemon counts each change
+(`ComputerNames::generation`), the read notes the count before it asks, and whatever changed the
+name reconciles on its own.
 
 1. rein-connect has the computer's name: the two agree (`synced` is updated).
 2. A rename made on the computer is still `pending`: **the computer's rename wins**, and it is
@@ -10408,15 +10434,25 @@ this device**: the menu's rows are themselves items, so a menu inside each row w
 interactive controls). Settings → Devices renames a computer's row through the same path. The app
 keeps a name the computer said over one read from rein-connect's list (`MachineInfo.named`), and a
 name heard after a machine read started is laid back over that read's rows (`withPushedNames`), as
-presence pushes are (ADR-092). The hosts menu names each computer's own row after the computer and
-a WSL distribution after itself; a thread row no longer names a renamed computer's own host.
+presence pushes are (ADR-092); the same goes for the computer's daemon row under Settings → Devices
+and an account read already out (`withPushedDeviceNames`). The dialog's note says what the rename
+will do by why it goes where it goes: through the computer, or through rein-connect to a computer
+online elsewhere, every device shows it; through rein-connect for a connected computer whose rein
+can't rename itself, the other devices show it and the note says to update rein there so it keeps
+it; only a computer that really is out of reach takes it when it next connects. The hosts menu
+names each computer's own row after the computer and a WSL distribution after itself; a computer's
+main host is found by its id, so a daemon run inside WSL, whose own host is a distribution, is a
+computer's row (with **Rename**), not a child row. A thread row no longer names a renamed
+computer's own host.
 
 ### Consequences
 
 - Renaming a computer anywhere renames it everywhere: the sidebar's folder headers and row
   chips, the hosts menu, Settings → Hosts and Settings → Devices, on every device.
-- rein-connect gains one route and one push event; no migration (the machine row's `name` already
-  existed).
+- rein-connect gains one route and one push event. Migration `0019_computer_names_from_devices`
+  copies a name a person gave a computer's daemon row under Settings → Devices before this (when
+  only that row changed) to its machine, if it is a valid computer name, so the computer takes it
+  on its first reconcile instead of keeping the two split.
 - Two renames made while the computer and rein-connect can't talk end with the computer's.
 - A daemon older than this keeps its host name and ignores the push; renaming it through
   rein-connect still renames it for every other device.

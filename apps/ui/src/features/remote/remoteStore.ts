@@ -1174,7 +1174,7 @@ export async function refresh(): Promise<boolean> {
         phase: "signed_in",
         user: me.user,
         device,
-        devices: me.devices,
+        devices: withPushedDeviceNames(me.devices, read.namePushes),
         waiting,
         requireDeviceApproval,
         ...librarySync(),
@@ -1196,7 +1196,7 @@ export async function refresh(): Promise<boolean> {
       phase: "signed_in",
       user: me.user,
       device,
-      devices: me.devices,
+      devices: withPushedDeviceNames(me.devices, read.namePushes),
       waiting,
       requireDeviceApproval,
       ...librarySync(),
@@ -1335,9 +1335,24 @@ function withPushedNames(machines: MachineSummary[], since: number): MachineSumm
 }
 
 /**
+ * A computer's daemon row under Settings → Devices carries the computer's
+ * name (ADR-141), so it follows a name pushed after an account read began.
+ */
+function withPushedDeviceNames(devices: ConnectDevice[], since: number): ConnectDevice[] {
+  if (namePushes === since) return devices;
+  return devices.map((device) => {
+    const pushed = device.machine_id ? pushedNames.get(device.machine_id) : undefined;
+    return device.kind === "daemon" && pushed && pushed.seq > since && pushed.name !== device.name
+      ? { ...device, name: pushed.name }
+      : device;
+  });
+}
+
+/**
  * Shows a computer's new name in every list of the account's machines
- * (ADR-141): the hosts menu, Settings → Hosts and the saved machine this
- * device connects to. A read already on its way can't take it back.
+ * (ADR-141): the hosts menu, Settings → Hosts, its daemon's row under
+ * Settings → Devices and the saved machine this device connects to. A read
+ * already on its way can't take it back.
  */
 export function applyComputerName(machineId: string, name: string): void {
   if (!name) return;
@@ -1348,9 +1363,15 @@ export function applyComputerName(machineId: string, name: string): void {
     machine.id === machineId && machine.name !== name ? { ...machine, name } : machine;
   const machines = state.machines.map(apply);
   const linkedMachines = state.linkedMachines.map(apply);
+  const devices = state.devices.map((device) =>
+    device.kind === "daemon" && device.machine_id === machineId && device.name !== name
+      ? { ...device, name }
+      : device,
+  );
   const changed =
     machines.some((machine, index) => machine !== state.machines[index]) ||
-    linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]);
+    linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]) ||
+    devices.some((device, index) => device !== state.devices[index]);
   const saved = readActiveRemote();
   if (saved?.machineId === machineId && saved.machineName !== name) {
     writeActiveRemote({ ...saved, machineName: name });
@@ -1359,7 +1380,7 @@ export function applyComputerName(machineId: string, name: string): void {
     state.active?.machineId === machineId && state.active.machineName !== name
       ? { ...state.active, machineName: name }
       : state.active;
-  if (changed || active !== state.active) patch({ machines, linkedMachines, active });
+  if (changed || active !== state.active) patch({ machines, linkedMachines, devices, active });
 }
 
 function machineReadIsFresh(read: MachineRead): boolean {

@@ -33,6 +33,7 @@ pub(super) async fn handle(
     let ClientRequest::SetComputerName { name } = request else {
         return Err(crate::server::not_implemented(&request));
     };
+    crate::remote::authorize_computer_rename(&conn.state.devices, &conn.origin)?;
     let name = rein_protocol::normalize_computer_name(name.as_deref().unwrap_or_default())
         .map_err(|error| {
             ProtoError::new(

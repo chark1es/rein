@@ -26,21 +26,37 @@ import { getRemoteState, renameMachineOnRelay } from "./remoteStore";
 /** The longest name a computer may have, in characters (the daemon's rule). */
 export const COMPUTER_NAME_MAX = 64;
 
+/**
+ * The most UTF-8 bytes a computer's name may take (the daemon's rule):
+ * rein-connect keeps a device's name in 120 bytes, so 40 characters of
+ * Chinese or Japanese.
+ */
+export const COMPUTER_NAME_MAX_BYTES = 120;
+
+/** How many three-byte characters (Chinese, Japanese, Korean) fit. */
+export const COMPUTER_NAME_MAX_WIDE = COMPUTER_NAME_MAX_BYTES / 3;
+
 export type ComputerNameCheck =
   | { ok: true; name: string | null }
   | { ok: false; reason: "tooLong" | "lineBreak" };
 
 /**
- * Checks a typed name with the daemon's rules: trimmed, empty means the host
- * name (`null`), at most {@link COMPUTER_NAME_MAX} characters and no control
- * characters.
+ * Checks a typed name with the daemon's rules (`normalize_computer_name`):
+ * trimmed, empty means the host name (`null`), at most
+ * {@link COMPUTER_NAME_MAX} characters and {@link COMPUTER_NAME_MAX_BYTES}
+ * bytes, no control characters.
  */
 export function checkComputerName(raw: string): ComputerNameCheck {
   const name = raw.trim();
   if (name === "") return { ok: true, name: null };
   // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is refused.
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(name)) return { ok: false, reason: "lineBreak" };
-  if ([...name].length > COMPUTER_NAME_MAX) return { ok: false, reason: "tooLong" };
+  if (
+    [...name].length > COMPUTER_NAME_MAX ||
+    new TextEncoder().encode(name).length > COMPUTER_NAME_MAX_BYTES
+  ) {
+    return { ok: false, reason: "tooLong" };
+  }
   return { ok: true, name };
 }
 
@@ -56,22 +72,41 @@ export function connectedKeyFor(
   return connectionOf(app, key) !== null ? key : null;
 }
 
+/**
+ * Why a rename goes through rein-connect, which decides what the dialog says
+ * will happen:
+ *
+ * - `elsewhere`: the computer is online, but not connected here. It takes
+ *   the name at once, and every device shows it.
+ * - `olderComputer`: it is connected here but runs a rein that can't rename
+ *   itself. Other devices show the name; the computer itself doesn't know it.
+ * - `offline`: it is out of reach and takes the name when it next connects.
+ */
+export type RelayRenameWhy = "elsewhere" | "olderComputer" | "offline";
+
 /** Where a rename goes, or why it can't be made now. */
 export type RenameRoute =
   | { kind: "daemon"; key: MachineKey; client: ReinClient }
-  | { kind: "relay"; machineId: string }
+  | { kind: "relay"; machineId: string; why: RelayRenameWhy }
   | { kind: "none"; why: "olderComputer" | "unreachable" };
+
+/** Whether rein-connect says an account machine is online now. */
+export function machineOnlineOnRelay(machineId: string | null): boolean {
+  if (!machineId) return false;
+  return getRemoteState().machines.some((machine) => machine.id === machineId && machine.online);
+}
 
 /**
  * Where a rename of `ref` goes: the computer itself while it is connected and
  * renames itself, else rein-connect while this device is signed in, else
- * nowhere.
+ * nowhere. `relayOnline` is whether rein-connect has the computer online.
  */
 export function renameRoute(
   ref: ComputerRef,
   app: AppState = getAppState(),
   signedIn: boolean = getRemoteState().user !== null,
   clientOf: (key: MachineKey) => ReinClient | null = clientFor,
+  relayOnline: boolean = machineOnlineOnRelay(ref.machineId),
 ): RenameRoute {
   const info = ref.key === null ? undefined : app.machines[ref.key];
   const online = ref.key !== null && connectionOf(app, ref.key)?.status === "online";
@@ -79,7 +114,11 @@ export function renameRoute(
   if (ref.key !== null && online && client && info?.renameable) {
     return { kind: "daemon", key: ref.key, client };
   }
-  if (ref.machineId && signedIn) return { kind: "relay", machineId: ref.machineId };
+  if (ref.machineId && signedIn) {
+    const why: RelayRenameWhy =
+      online && !info?.renameable ? "olderComputer" : online || relayOnline ? "elsewhere" : "offline";
+    return { kind: "relay", machineId: ref.machineId, why };
+  }
   return { kind: "none", why: online && !info?.renameable ? "olderComputer" : "unreachable" };
 }
 
@@ -106,9 +145,19 @@ export async function renameComputer(
   };
   try {
     if (route.kind === "daemon") {
-      const answer = await route.client.request({ type: "set_computer_name", name: check.name });
-      noteComputerName(route.key, answer.name);
-      return true;
+      try {
+        const answer = await route.client.request({ type: "set_computer_name", name: check.name });
+        noteComputerName(route.key, answer.name);
+        return true;
+      } catch (error) {
+        // A device the computer holds without `admin` or the account may not
+        // rename it there (ADR-141); an app of the account still may through
+        // rein-connect, which tells the computer at once.
+        const refused = error instanceof ReinRequestError && error.proto.code === "forbidden";
+        if (!refused || !ref.machineId || getRemoteState().user === null) throw error;
+        await renameMachineOnRelay(ref.machineId, check.name);
+        return true;
+      }
     }
     if (route.kind === "relay") {
       await renameMachineOnRelay(route.machineId, check.name);

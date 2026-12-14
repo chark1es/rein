@@ -2227,13 +2227,13 @@ function mockModel(
   };
 }
 
-/** An in-browser daemon used by `?mock=1` for development and screenshots. */
 /**
  * The name each mock computer was given (ADR-141), kept for the page's life
  * so a reconnect, or another connection to the same computer, says it too.
  */
 const mockComputerNames = new Map<string, string | null>();
 
+/** An in-browser daemon used by `?mock=1` for development and screenshots. */
 class MockDaemon {
   private readonly threads: Map<string, MockThread>;
   private readonly hosts: HostSummary[];
@@ -4060,11 +4060,15 @@ class MockDaemon {
       case "set_computer_name": {
         const host = this.computer?.host ?? "atlas";
         const name = body.name?.trim() || null;
-        if (name !== null && [...name].length > 64) {
+        // The daemon's rule: 64 characters and 120 bytes.
+        if (
+          name !== null &&
+          ([...name].length > 64 || new TextEncoder().encode(name).length > 120)
+        ) {
           this.err(
             frame.id,
             "invalid_request",
-            "a computer's name can be at most 64 characters",
+            "a computer's name can be at most 64 characters (120 bytes)",
             null,
           );
           return;

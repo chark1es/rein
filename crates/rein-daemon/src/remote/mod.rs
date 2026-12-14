@@ -305,6 +305,34 @@ pub fn authorize_scopes(
     authorize_scope(devices, origin, request.required_scope())
 }
 
+/// Who may rename this computer (ADR-141): a loopback client, or a device
+/// holding `admin` or admitted through the account, the rule rein-connect's
+/// rename route follows (an app of the account, never just any device paired
+/// with `approve`). The scope gate has already let the request in.
+pub fn authorize_computer_rename(
+    devices: &DeviceRegistry,
+    origin: &SessionOrigin,
+) -> Result<(), rein_protocol::ProtoError> {
+    use rein_protocol::{PairScope, ProtoError, ProtoErrorCode};
+    if !origin.is_remote() {
+        return Ok(());
+    }
+    let allowed = origin
+        .device_key
+        .and_then(|key| devices.authorization(&key))
+        .is_some_and(|auth| {
+            auth.role == Role::Client && (auth.account || auth.scopes.contains(&PairScope::Admin))
+        });
+    if allowed {
+        return Ok(());
+    }
+    Err(ProtoError::new(
+        ProtoErrorCode::Forbidden,
+        "renaming this computer needs the `admin` permission or an app signed in to its account",
+        "Rename it from an app signed in to the same account, or pair this device with `admin`",
+    ))
+}
+
 /// Scope gate shared by text requests, binary frames and their tests.
 ///
 /// Only a loopback session passes unconditionally. A remote session is
@@ -394,6 +422,53 @@ mod tests {
         assert!(denied.message.contains("admin"), "{}", denied.message);
         let admin = SessionOrigin::secure([2u8; KEY_LEN]);
         assert!(authorize_scopes(&devices, &admin, &merge).is_ok());
+    }
+
+    /// Renaming the computer follows rein-connect's rule (ADR-141): an app
+    /// of the account or a device with `admin`, never a device that holds
+    /// only the default `view` and `approve` a pairing gives.
+    #[test]
+    fn only_admin_or_the_account_may_rename_the_computer() {
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_scoped(
+                "paired",
+                [1u8; KEY_LEN],
+                vec![PairScope::View, PairScope::Approve],
+            )
+            .expect("persist");
+        devices
+            .insert_scoped("admin", [2u8; KEY_LEN], PairScope::ALL.to_vec())
+            .expect("persist");
+        devices
+            .insert_account(
+                "account-phone",
+                [3u8; KEY_LEN],
+                vec![PairScope::View, PairScope::Approve],
+                None,
+            )
+            .expect("persist");
+        let rename = ClientRequest::SetComputerName {
+            name: Some("Studio".into()),
+        };
+        let paired = SessionOrigin::secure([1u8; KEY_LEN]);
+        // `approve` lets the request in; the rename itself is refused.
+        assert!(authorize_scopes(&devices, &paired, &rename).is_ok());
+        assert_eq!(
+            authorize_computer_rename(&devices, &paired)
+                .unwrap_err()
+                .code,
+            ProtoErrorCode::Forbidden
+        );
+        for allowed in [
+            SessionOrigin::local(),
+            SessionOrigin::secure([2u8; KEY_LEN]),
+            SessionOrigin::secure([3u8; KEY_LEN]),
+        ] {
+            assert!(authorize_computer_rename(&devices, &allowed).is_ok());
+        }
+        let unknown = SessionOrigin::secure([9u8; KEY_LEN]);
+        assert!(authorize_computer_rename(&devices, &unknown).is_err());
     }
 
     #[test]

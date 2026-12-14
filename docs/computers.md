@@ -75,7 +75,7 @@ in Settings → Devices, or run this on the computer itself:
 
 ```sh
 reind name               # print the name
-reind name "Big box"     # rename it (at most 64 characters, one line)
+reind name "Big box"     # rename it (at most 64 characters, 40 in Chinese or Japanese, one line)
 reind name --reset       # use the host name again
 ```
 
@@ -87,9 +87,12 @@ name back.
 The computer keeps its name. While this device is connected to it, a rename goes to the computer,
 which tells your other devices and rein-connect. A computer that is out of reach is renamed on
 rein-connect, and takes the name the next time it connects. If it was also renamed on the computer
-itself meanwhile (with `reind name`), the computer's name wins. A computer running an older rein
-can still be renamed through rein-connect, for your other devices; update it to rename it from
-there too. Renaming a computer never moves its threads, projects or shared MCP servers: those
+itself meanwhile (with `reind name`), the computer's name wins, and signing the computer in again
+never undoes either. A computer running an older rein can still be renamed through rein-connect,
+for your other devices; update it so it keeps the name and can be renamed from there too. A name
+given to a computer's row in Settings → Devices before this existed becomes the computer's name
+once rein-connect is updated. Only the computer itself, an app signed in to your account, or a
+device paired with the **admin** permission can rename a computer. Renaming a computer never moves its threads, projects or shared MCP servers: those
 belong to its host, which keeps its host name underneath.
 
 ## Removing a computer on this device

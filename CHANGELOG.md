@@ -10,8 +10,10 @@ All notable changes to rein are recorded here. The format follows
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
-  A computer that is out of reach takes the name the next time it connects. Leave the name empty,
-  or run `reind name --reset`, to use the computer's host name again (ADR-141).
+  A computer that is out of reach takes the name the next time it connects, and signing it in again
+  keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
+  computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
+  name again (ADR-141).
 
 ## 2.6.0 — 2026-12-12
 

@@ -4,12 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
-import type { MachineSummary } from "@/gen";
+import type { ConnectDevice, MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import type { AppState } from "@/lib/store/appStore";
 import { COMPUTER_NAME_MAX, checkComputerName, renameRoute } from "./computerName";
-import { applyComputerName, refreshMachines, remoteStore } from "./remoteStore";
+import { applyComputerName, refresh, refreshMachines, remoteStore } from "./remoteStore";
 
 const initial = remoteStore.getState();
 
@@ -17,6 +17,32 @@ afterEach(() => {
   setConnectClient(null);
   remoteStore.setState(initial);
 });
+
+function daemonRow(id: string, machineId: string, name: string): ConnectDevice {
+  return {
+    id,
+    kind: "daemon",
+    name,
+    machine_id: machineId,
+    platform: "linux",
+    last_seen: null,
+    created_at: "2026-12-01T00:00:00Z",
+    scopes: [],
+  } as unknown as ConnectDevice;
+}
+
+function phoneRow(): ConnectDevice {
+  return {
+    id: "phone",
+    kind: "mobile",
+    name: "Phone",
+    machine_id: null,
+    platform: "ios",
+    last_seen: null,
+    created_at: "2026-12-01T00:00:00Z",
+    scopes: [],
+  } as unknown as ConnectDevice;
+}
 
 function machine(id: string, name = id): MachineSummary {
   return {
@@ -34,13 +60,18 @@ describe("a computer's name (ADR-141)", () => {
   it("checks a name with the daemon's rules", () => {
     expect(checkComputerName("  Big box ")).toEqual({ ok: true, name: "Big box" });
     expect(checkComputerName("   ")).toEqual({ ok: true, name: null });
-    // Characters, not bytes or UTF-16 units.
-    expect(checkComputerName("界".repeat(COMPUTER_NAME_MAX))).toMatchObject({ ok: true });
-    expect(checkComputerName("😀".repeat(COMPUTER_NAME_MAX))).toMatchObject({ ok: true });
+    // Characters, not UTF-16 units, and at most 120 bytes, which is what
+    // rein-connect keeps: 40 Chinese characters fit and 41 don't, though
+    // they are well under 64 characters.
+    expect(checkComputerName("x".repeat(COMPUTER_NAME_MAX))).toMatchObject({ ok: true });
     expect(checkComputerName("x".repeat(COMPUTER_NAME_MAX + 1))).toEqual({
       ok: false,
       reason: "tooLong",
     });
+    expect(checkComputerName("界".repeat(40))).toMatchObject({ ok: true });
+    expect(checkComputerName("界".repeat(41))).toEqual({ ok: false, reason: "tooLong" });
+    expect(checkComputerName("😀".repeat(30))).toMatchObject({ ok: true });
+    expect(checkComputerName("😀".repeat(31))).toEqual({ ok: false, reason: "tooLong" });
     expect(checkComputerName("two\nlines")).toEqual({ ok: false, reason: "lineBreak" });
   });
 
@@ -60,11 +91,49 @@ describe("a computer's name (ADR-141)", () => {
       ...initial,
       machines: [machine("m1"), machine("m2")],
       linkedMachines: [machine("m1")],
+      devices: [daemonRow("d1", "m1", "m1"), daemonRow("d2", "m2", "m2"), phoneRow()],
     });
     applyComputerName("m1", "Studio");
     const state = remoteStore.getState();
     expect(state.machines.map((row) => row.name)).toEqual(["Studio", "m2"]);
     expect(state.linkedMachines[0]?.name).toBe("Studio");
+    // Its daemon's row under Settings → Devices, and only that row.
+    expect(state.devices.map((row) => row.name)).toEqual(["Studio", "m2", "Phone"]);
+  });
+
+  it("keeps a new name on the Devices list when an older account read lands", async () => {
+    remoteStore.setState({
+      ...initial,
+      phase: "signed_in",
+      machines: [machine("m1", "atlas")],
+      devices: [daemonRow("d1", "m1", "atlas")],
+    });
+    let answerMe: (me: unknown) => void = () => undefined;
+    const self = phoneRow();
+    setConnectClient({
+      device: self,
+      me: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            answerMe = resolve;
+          }),
+      ),
+      machines: vi.fn(() => Promise.resolve([machine("m1", "atlas")])),
+      linkedMachines: vi.fn(() => Promise.resolve(null)),
+      listPairings: vi.fn(() => Promise.resolve([])),
+    } as unknown as ConnectClient);
+
+    const reading = refresh();
+    await Promise.resolve();
+    applyComputerName("m1", "Studio");
+    answerMe({
+      user: { id: "u1", email: null, display_name: null, avatar_url: null },
+      devices: [daemonRow("d1", "m1", "atlas"), self],
+    });
+    await reading;
+    const state = remoteStore.getState();
+    expect(state.devices.find((row) => row.id === "d1")?.name).toBe("Studio");
+    expect(state.machines[0]?.name).toBe("Studio");
   });
 
   it("keeps a new name that arrived while an older machine read was in flight", async () => {
@@ -110,14 +179,29 @@ describe("a computer's name (ADR-141)", () => {
       key: "local",
       client,
     });
-    // An older daemon: rein-connect renames it while this device is signed in.
-    expect(renameRoute(ref, connected(false), true)).toEqual({ kind: "relay", machineId: "m1" });
+    // An older daemon: rein-connect renames it while this device is signed in,
+    // and only the other devices show it.
+    expect(renameRoute(ref, connected(false), true)).toEqual({
+      kind: "relay",
+      machineId: "m1",
+      why: "olderComputer",
+    });
     expect(renameRoute(ref, connected(false), false)).toEqual({
       kind: "none",
       why: "olderComputer",
     });
-    // Out of reach.
-    expect(renameRoute(ref, connected(true, "offline"), true).kind).toBe("relay");
+    // Not connected here but online elsewhere: it takes the name at once.
+    expect(renameRoute(ref, connected(true, "offline"), true, () => null, true)).toEqual({
+      kind: "relay",
+      machineId: "m1",
+      why: "elsewhere",
+    });
+    // Out of reach: it takes the name when it next connects.
+    expect(renameRoute(ref, connected(true, "offline"), true, () => null, false)).toEqual({
+      kind: "relay",
+      machineId: "m1",
+      why: "offline",
+    });
     expect(renameRoute({ key: null, machineId: "m1" }, connected(true), false)).toEqual({
       kind: "none",
       why: "unreachable",

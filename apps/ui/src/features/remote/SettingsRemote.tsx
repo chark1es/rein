@@ -318,11 +318,14 @@ export function MachineRows({
                 </td>
                 <td className="r">
                   <span className="q-tbl-actions">
+                    {/* A labelled button on the phone, where a bare pencil
+                        reads as decoration beside "This computer"; the
+                        desktop's table keeps the quiet icon. */}
                     <button
                       type="button"
-                      className="q-ibtn q-host-rename"
+                      className={isPhone ? "q-btn ghost q-host-rename" : "q-ibtn q-host-rename"}
                       aria-label={t("hosts.rename.button", { name: machine.name })}
-                      title={t("hosts.rename.button", { name: machine.name })}
+                      title={isPhone ? undefined : t("hosts.rename.button", { name: machine.name })}
                       onClick={() =>
                         setRenaming({
                           key: own !== null ? key : null,
@@ -332,6 +335,7 @@ export function MachineRows({
                       }
                     >
                       <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {isPhone ? <span aria-hidden>{t("hosts.rename.label")}</span> : null}
                     </button>
                     {isPhone && facts && on ? (
                       <HostVersionAction machine={facts} target={target} />

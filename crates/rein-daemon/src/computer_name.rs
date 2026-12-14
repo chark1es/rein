@@ -18,6 +18,11 @@
 //!   name: the computer goes back to its host name.
 //! - A rein-connect name equal to `synced` while this computer's name moved
 //!   (its host name changed) is brought up to date by a push.
+//!
+//! A machine list read that began before the name last changed here (a
+//! rename, a push rein-connect took, a name it pushed) is not reconciled: it
+//! may carry the name from before, which would look like a rename made
+//! through rein-connect. Whatever changed the name reconciles on its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,6 +43,12 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// How long a push rein-connect refused or could not take waits before the
 /// next try. A rename made meanwhile tries at once.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a push waits after a rein-connect older than computer names
+/// (it has no rename route) answered. It is updated rarely, so trying each
+/// minute would only add a failing call; a rename made meanwhile still
+/// tries at once.
+const OLDER_RELAY_RETRY_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// What the file holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +172,18 @@ struct State {
     /// What this daemon last read from or wrote to the file, so a file
     /// `reind name` changed is told apart from one the daemon wrote.
     on_disk: Option<Stored>,
+    /// Counts every change to `stored`, so a machine list read can tell
+    /// whether the name moved while it was out ([`ComputerNames::generation`]).
+    generation: u64,
+}
+
+impl State {
+    fn set(&mut self, stored: Stored) {
+        if self.stored != stored {
+            self.stored = stored;
+            self.generation += 1;
+        }
+    }
 }
 
 impl ComputerNames {
@@ -178,7 +201,11 @@ impl ComputerNames {
         Arc::new(Self {
             data_dir: data_dir.to_owned(),
             hosts,
-            state: Mutex::new(State { stored, on_disk }),
+            state: Mutex::new(State {
+                stored,
+                on_disk,
+                generation: 0,
+            }),
             wake: Notify::new(),
         })
     }
@@ -198,11 +225,36 @@ impl ComputerNames {
         next.pending = true;
         write(&self.data_dir, &next)?;
         state.on_disk = Some(next.clone());
-        state.stored = next;
+        state.set(next);
         self.hosts.set_computer_name(state.stored.name.clone());
         drop(state);
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Where the name's changes stand now. A machine list read takes it
+    /// before it asks rein-connect and hands it to
+    /// [`Self::relay_name_read`] with the answer.
+    pub fn generation(&self) -> u64 {
+        let mut state = self.lock();
+        self.take_disk_changes(&mut state);
+        state.generation
+    }
+
+    /// [`Self::relay_name`] for a machine list read that began at
+    /// `generation`. An answer that began before the name last changed here
+    /// is dropped: it may carry the name from before. Returns whether it was
+    /// reconciled.
+    pub fn relay_name_read(&self, relay: &str, generation: u64) -> bool {
+        let mut state = self.lock();
+        self.take_disk_changes(&mut state);
+        if state.generation != generation {
+            tracing::debug!("dropped a machine list read older than this computer's name");
+            return false;
+        }
+        drop(state);
+        self.relay_name(relay);
+        true
     }
 
     /// Takes a name `reind name` wrote since the daemon last looked. Returns
@@ -235,14 +287,16 @@ impl ComputerNames {
             if reconciled.stored.name != state.stored.name {
                 tracing::info!(name = %relay, "took this computer's name from rein-connect");
             }
-            state.stored = reconciled.stored;
+            state.set(reconciled.stored);
             self.hosts.set_computer_name(state.stored.name.clone());
         }
         let push = reconciled.push.is_some() && !state.stored.pending;
         if push {
             // The two disagree and nothing here is waiting: mark it so the
             // push below is retried until rein-connect takes it.
-            state.stored.pending = true;
+            let mut next = state.stored.clone();
+            next.pending = true;
+            state.set(next);
         }
         drop(state);
         if reconciled.push.is_some() {
@@ -277,7 +331,13 @@ impl ComputerNames {
             Ok(()) => state.on_disk = Some(next.clone()),
             Err(error) => tracing::warn!(%error, "could not save the computer's name"),
         }
-        state.stored = next;
+        state.set(next);
+    }
+
+    /// [`Self::pushed`], for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn pushed_for_test(&self, sent: &str, recorded: &str) {
+        self.pushed(sent, recorded);
     }
 
     /// Takes the file's content when someone other than this daemon changed
@@ -293,7 +353,7 @@ impl ComputerNames {
         if disk == state.stored {
             return false;
         }
-        state.stored = disk;
+        state.set(disk);
         self.hosts.set_computer_name(state.stored.name.clone());
         true
     }
@@ -306,11 +366,13 @@ impl ComputerNames {
 
     /// Follows `reind name` and gives rein-connect each rename made here.
     /// Nothing is sent while signed out; a refused push is tried again after
-    /// a minute, or at once on the next rename.
+    /// a minute, or at once on the next rename. A rein-connect older than
+    /// computer names is said once and tried again only every few hours.
     pub async fn run(self: Arc<Self>, client: Arc<ConnectClient>) {
         let mut ticker = tokio::time::interval(WATCH_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut retry_at: Option<(tokio::time::Instant, String)> = None;
+        let mut older_relay_said = false;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -333,16 +395,41 @@ impl ComputerNames {
             match client.rename_machine(&name).await {
                 Ok(renamed) => {
                     retry_at = None;
+                    older_relay_said = false;
                     tracing::info!(name = %renamed.name, "rein-connect has this computer's name");
                     self.pushed(&name, &renamed.name);
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "could not give rein-connect this computer's name");
-                    retry_at = Some((tokio::time::Instant::now() + RETRY_AFTER, name));
+                    let wait = if is_older_relay(&error) {
+                        if !older_relay_said {
+                            older_relay_said = true;
+                            tracing::info!(
+                                "rein-connect predates computer names, so this computer's name \
+                                 stays on it until rein-connect is updated"
+                            );
+                        }
+                        OLDER_RELAY_RETRY_AFTER
+                    } else {
+                        tracing::debug!(%error, "could not give rein-connect this computer's name");
+                        RETRY_AFTER
+                    };
+                    retry_at = Some((tokio::time::Instant::now() + wait, name));
                 }
             }
         }
     }
+}
+
+/// Whether rein-connect answered as one older than computer names does: no
+/// such route (404 or 405) and none of its own error codes, which a
+/// `machine_not_found` 404 from a current one carries.
+pub fn is_older_relay(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::remote::connect::ConnectStatusError>())
+        .is_some_and(|status| {
+            matches!(status.status().as_u16(), 404 | 405) && status.code().is_none()
+        })
 }
 
 #[cfg(test)]
@@ -472,6 +559,34 @@ mod tests {
         names.rename(Some("Two".into())).unwrap();
         names.pushed("One", "One");
         assert_eq!(names.waiting().as_deref(), Some("Two"));
+    }
+
+    #[test]
+    fn a_relay_read_that_began_before_the_name_changed_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = inventory();
+        let names = ComputerNames::load(dir.path(), Arc::clone(&hosts));
+        names.relay_name("One");
+        assert_eq!(hosts.computer_name(), "One");
+
+        // A read begins; meanwhile a rename here is pushed and taken.
+        let began = names.generation();
+        names.rename(Some("Two".into())).unwrap();
+        names.pushed("Two", "Two");
+        assert!(!names.relay_name_read("One", began), "dropped");
+        assert_eq!(hosts.computer_name(), "Two");
+        assert_eq!(names.waiting(), None);
+
+        // A read begun after it is taken: a real rename through rein-connect.
+        let began = names.generation();
+        assert!(names.relay_name_read("Three", began));
+        assert_eq!(hosts.computer_name(), "Three");
+
+        // A rename rein-connect pushed while a read was out wins the same way.
+        let began = names.generation();
+        names.relay_name("Four");
+        assert!(!names.relay_name_read("Three", began));
+        assert_eq!(hosts.computer_name(), "Four");
     }
 
     #[test]

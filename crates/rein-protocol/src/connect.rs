@@ -741,7 +741,7 @@ pub struct MachineHostEnabledUpdate {
 /// blank name) names the machine after its daemon's own host again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct MachineRenameRequest {
-    /// The new name, at most [`crate::COMPUTER_NAME_MAX_CHARS`] characters.
+    /// The new name, under [`crate::normalize_computer_name`]'s rules.
     #[serde(default)]
     pub name: Option<String>,
 }

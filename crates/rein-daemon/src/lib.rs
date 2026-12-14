@@ -864,6 +864,115 @@ mod tests {
         );
     }
 
+    /// A machine read that began before a rename here was pushed answers
+    /// with the name from before. It must not be taken as a rename made
+    /// through rein-connect and put back over the name that won (ADR-141).
+    #[tokio::test]
+    async fn a_machine_read_older_than_a_pushed_rename_is_not_taken() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user": {"id": "user-1", "email": null, "display_name": null, "avatar_url": null},
+                "devices": [],
+            })))
+            .mount(&server)
+            .await;
+        let machine = rein_protocol::MachineSummary {
+            id: "machine-1".into(),
+            name: "One".into(),
+            online: true,
+            last_seen: None,
+            last_seen_at: None,
+            online_since: None,
+            daemon_device_id: None,
+            hosts: Vec::new(),
+            addresses: Vec::new(),
+            account_trusted: false,
+        };
+        // The list answers late, with the name the two agreed on before.
+        Mock::given(method("GET"))
+            .and(path("/v1/machines"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([machine]))
+                    .set_delay(std::time::Duration::from_millis(1500)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        computer_name::write(
+            dir.path(),
+            &computer_name::Stored {
+                name: Some("One".into()),
+                synced: Some("One".into()),
+                pending: false,
+            },
+        )
+        .unwrap();
+        let client = signed_in_computer(dir.path(), &server.uri());
+        let hosts = std::sync::Arc::new(
+            hosts::HostInventory::detect(std::sync::Arc::new(
+                harnesses::StaticHarnessCatalog::new(),
+            ))
+            .with_local(rein_protocol::HostId::new("host_box"), "box"),
+        );
+        let names = computer_name::ComputerNames::load(dir.path(), std::sync::Arc::clone(&hosts));
+
+        let read = {
+            let names = std::sync::Arc::clone(&names);
+            let hosts = std::sync::Arc::clone(&hosts);
+            tokio::spawn(async move {
+                crate::remote::peers::refresh(&client, &hosts, &names)
+                    .await
+                    .map(|_| ())
+            })
+        };
+        // While the read is out: renamed here, and rein-connect took it.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        names.rename(Some("Two".into())).unwrap();
+        names.pushed_for_test("Two", "Two");
+        read.await.unwrap().unwrap();
+
+        assert_eq!(hosts.computer_name(), "Two");
+        assert_eq!(
+            computer_name::read(dir.path()).unwrap(),
+            computer_name::Stored {
+                name: Some("Two".into()),
+                synced: Some("Two".into()),
+                pending: false,
+            }
+        );
+    }
+
+    /// A rein-connect older than computer names has no rename route: it
+    /// answers 404 with no code of its own, which a current one never does.
+    #[tokio::test]
+    async fn an_older_rein_connect_is_told_apart_from_a_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/machines/machine-1/name"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "code": "machine_not_found",
+                "message": "machine does not exist",
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = signed_in_computer(dir.path(), &server.uri());
+        let older = client.rename_machine("Big box").await.unwrap_err();
+        assert!(computer_name::is_older_relay(&older), "{older:#}");
+        let refused = client.rename_machine("Big box").await.unwrap_err();
+        assert!(!computer_name::is_older_relay(&refused), "{refused:#}");
+    }
+
     /// A rename made here reaches rein-connect, and the answer marks the two
     /// in step (ADR-141).
     #[tokio::test]

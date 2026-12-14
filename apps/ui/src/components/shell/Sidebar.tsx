@@ -275,7 +275,9 @@ function useHostRows(): HostRow[] {
             name: host.id === main?.id ? machine.name : host.name,
             online,
             lastSeen: online ? null : (machine.last_seen ?? null),
-            sub: host.kind === "wsl",
+            // The machine's main host is its own row, even when it is a WSL
+            // distribution (a daemon run inside WSL reports only that).
+            sub: host.kind === "wsl" && host.id !== main?.id,
             harnesses: (daemonHost?.harnesses ?? []).map(harnessLabel),
             latencyMs: online && latency !== null && latency !== undefined ? latency : null,
             path: path ? pathKind(path) : null,
@@ -296,10 +298,15 @@ function useHostRows(): HostRow[] {
       .map((host) =>
         own?.named && host.host_id === app.localHostId ? { ...host, name: own.name } : host,
       );
+    // The daemon's own host is found by its id: a daemon run inside WSL
+    // reports its distribution as its own host, which is then the computer's
+    // row rather than a child of one.
+    const isChild = (host: (typeof list)[number]) =>
+      host.platform.startsWith("wsl:") && host.host_id !== app.localHostId;
     const roots = list
-      .filter((host) => !host.platform.startsWith("wsl:"))
+      .filter((host) => !isChild(host))
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-    const children = list.filter((host) => host.platform.startsWith("wsl:"));
+    const children = list.filter(isChild);
     const rows: HostRow[] = [];
     const push = (host: (typeof list)[number], sub: boolean) => {
       rows.push({

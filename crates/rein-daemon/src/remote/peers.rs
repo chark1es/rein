@@ -44,11 +44,15 @@ pub async fn run_peer_sync(
     }
 }
 
-async fn refresh(
+/// One peer read: the account's machines, this one's switches and name.
+pub(crate) async fn refresh(
     client: &ConnectClient,
     hosts: &HostInventory,
     names: &ComputerNames,
 ) -> anyhow::Result<Vec<Peer>> {
+    // Taken before asking, so an answer that began before the name last
+    // changed here is not taken as a rename (ADR-141).
+    let names_at = names.generation();
     let me = client.me().await?;
     let machines = client.machines().await?;
     let own = client.machine_id();
@@ -62,7 +66,7 @@ async fn refresh(
         // The relay connected or the account's machines changed: a rename
         // made through rein-connect while this computer was away is taken
         // now, and one made here is pushed (ADR-141).
-        names.relay_name(&mine.name);
+        names.relay_name_read(&mine.name, names_at);
     }
     Ok(peers_from(&me, &machines, own.as_deref()))
 }

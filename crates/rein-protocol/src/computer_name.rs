@@ -12,10 +12,17 @@
 /// device name at the same length.
 pub const COMPUTER_NAME_MAX_CHARS: usize = 64;
 
+/// The most UTF-8 bytes a computer's name may take. rein-connect keeps a
+/// device's name in at most 120 bytes and a computer's daemon is a device
+/// named like the computer, so a name over it would be refused at the next
+/// sign-in. 40 characters of Chinese or Japanese fit.
+pub const COMPUTER_NAME_MAX_BYTES: usize = 120;
+
 /// Why a name was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputerNameError {
-    /// Longer than [`COMPUTER_NAME_MAX_CHARS`].
+    /// Longer than [`COMPUTER_NAME_MAX_CHARS`] characters or
+    /// [`COMPUTER_NAME_MAX_BYTES`] bytes.
     TooLong,
     /// Holds a control character (a line break, a tab, an escape).
     ControlCharacter,
@@ -26,7 +33,8 @@ impl std::fmt::Display for ComputerNameError {
         match self {
             Self::TooLong => write!(
                 f,
-                "a computer's name can be at most {COMPUTER_NAME_MAX_CHARS} characters"
+                "a computer's name can be at most {COMPUTER_NAME_MAX_CHARS} characters \
+                 ({COMPUTER_NAME_MAX_BYTES} bytes)"
             ),
             Self::ControlCharacter => {
                 write!(f, "a computer's name can't contain line breaks or tabs")
@@ -41,7 +49,10 @@ impl std::error::Error for ComputerNameError {}
 ///
 /// Leading and trailing white space is dropped. An empty name is no name:
 /// `Ok(None)` means "use the host name again". Anything else must be at most
-/// [`COMPUTER_NAME_MAX_CHARS`] characters with no control characters.
+/// [`COMPUTER_NAME_MAX_CHARS`] characters and [`COMPUTER_NAME_MAX_BYTES`]
+/// bytes, with no control characters. The daemon, `reind name`, the app and
+/// every rein-connect route that names a computer (its rename routes and a
+/// daemon's sign-in) check a name with this one function.
 pub fn normalize_computer_name(raw: &str) -> Result<Option<String>, ComputerNameError> {
     let name = raw.trim();
     if name.is_empty() {
@@ -50,7 +61,7 @@ pub fn normalize_computer_name(raw: &str) -> Result<Option<String>, ComputerName
     if name.chars().any(char::is_control) {
         return Err(ComputerNameError::ControlCharacter);
     }
-    if name.chars().count() > COMPUTER_NAME_MAX_CHARS {
+    if name.chars().count() > COMPUTER_NAME_MAX_CHARS || name.len() > COMPUTER_NAME_MAX_BYTES {
         return Err(ComputerNameError::TooLong);
     }
     Ok(Some(name.to_owned()))
@@ -71,12 +82,20 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_counts_characters_not_bytes() {
-        let wide = "界".repeat(COMPUTER_NAME_MAX_CHARS);
-        assert_eq!(normalize_computer_name(&wide), Ok(Some(wide.clone())));
+    fn the_limit_counts_characters_and_bytes() {
+        let ascii = "a".repeat(COMPUTER_NAME_MAX_CHARS);
+        assert_eq!(normalize_computer_name(&ascii), Ok(Some(ascii.clone())));
         let over = "a".repeat(COMPUTER_NAME_MAX_CHARS + 1);
         assert_eq!(
             normalize_computer_name(&over),
+            Err(ComputerNameError::TooLong)
+        );
+        // 40 three-byte characters fill the 120 bytes; 41 are under the
+        // character limit but over the bytes rein-connect keeps.
+        let wide = "界".repeat(40);
+        assert_eq!(normalize_computer_name(&wide), Ok(Some(wide.clone())));
+        assert_eq!(
+            normalize_computer_name(&"界".repeat(41)),
             Err(ComputerNameError::TooLong)
         );
     }

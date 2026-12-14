@@ -2471,9 +2471,12 @@ pub enum ClientRequest {
     /// copies it to rein-connect. Answered with `ComputerName`. A daemon that
     /// predates it reports no `computer_name` in its `hello`; a client checks
     /// that before asking.
+    ///
+    /// Needs `approve` to reach the daemon, and then `admin` or a grant
+    /// rein-connect holds through the account (ADR-141): the rule
+    /// rein-connect's own rename route follows.
     SetComputerName {
-        /// The new name, at most [`crate::COMPUTER_NAME_MAX_CHARS`]
-        /// characters.
+        /// The new name, under [`crate::normalize_computer_name`]'s rules.
         #[serde(default)]
         name: Option<String>,
     },

@@ -90,7 +90,9 @@ pub use common::{
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
     context_fill_percent, default_snooze_presets, queue_page,
 };
-pub use computer_name::{COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name};
+pub use computer_name::{
+    COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
+};
 pub use connect::*;
 pub use forge::*;
 pub use fs::{

@@ -76,6 +76,36 @@ pub struct IdentityRow {
     pub email_verified: bool,
 }
 
+/// Who asks to rename a computer (ADR-141): the signed-in device. The
+/// store reads its kind and machine itself, inside the rename.
+#[derive(Clone, Copy, Debug)]
+pub struct RenameBy {
+    /// The caller's account.
+    pub user_id: Uuid,
+    /// The caller's device.
+    pub device_id: Uuid,
+}
+
+/// Which computer a rename names.
+#[derive(Clone, Copy, Debug)]
+pub enum RenameTarget {
+    /// The machine itself.
+    Machine(Uuid),
+    /// The device row of the machine's daemon, as Settings → Devices lists it.
+    Device(Uuid),
+}
+
+/// A computer renamed by [`Store::rename_computer`].
+#[derive(Clone, Debug)]
+pub struct ComputerRenamed {
+    /// The machine.
+    pub machine_id: Uuid,
+    /// Its name now.
+    pub name: String,
+    /// Its daemon's device row, renamed with it, when it has a live one.
+    pub device: Option<DeviceRow>,
+}
+
 /// A device row.
 #[derive(Clone, Debug, FromRow)]
 pub struct DeviceRow {
@@ -2323,25 +2353,55 @@ impl Store {
         .ok_or_else(|| AppError::not_found("machine_not_found", "machine does not exist"))
     }
 
-    /// Renames one of the user's machines (ADR-141) and its daemon's device
-    /// row with it, so every list of the account names the computer the same.
-    /// `None` names it after the daemon's own host, the first host it
-    /// reported. Returns the name the machine has now.
+    /// Renames a computer (ADR-141): its machine row and its daemon's device
+    /// row, in one transaction, so every list of the account names it the
+    /// same and a refused rename changes nothing. Both rein-connect routes
+    /// that rename a computer (`PUT /v1/machines/{id}/name` and
+    /// `PATCH /v1/devices/{id}` on its daemon's row) come here, and so share
+    /// one rule, checked under the machine's row lock:
     ///
-    /// The name is the caller's, already checked against the computer name
-    /// rules.
-    pub async fn rename_machine(
+    /// - the machine belongs to `by`'s account (else `machine_not_found`);
+    /// - `by` is an app a person signed in to (`desktop`, `mobile`, `web`) or
+    ///   the computer's own daemon (else `machine_rename_forbidden`), never
+    ///   another computer, whatever scopes it holds;
+    /// - the name passes [`rein_protocol::normalize_computer_name`] (else
+    ///   `invalid_machine_name`). No name names the computer after its
+    ///   daemon's own host, the first host it reported.
+    ///
+    /// Returns `Ok(None)` when `target` is a device row that is not a live
+    /// computer's daemon, which the caller renames as a plain device.
+    pub async fn rename_computer(
         &self,
-        user_id: Uuid,
-        machine_id: Uuid,
+        by: &RenameBy,
+        target: RenameTarget,
         name: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Option<ComputerRenamed>> {
+        let name = rein_protocol::normalize_computer_name(name.unwrap_or_default())
+            .map_err(|error| AppError::bad_request("invalid_machine_name", error.to_string()))?;
         let mut tx = self.pool.begin().await?;
+        let machine_id = match target {
+            RenameTarget::Machine(id) => id,
+            RenameTarget::Device(device_id) => {
+                let machine: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT m.id FROM devices d JOIN machines m ON m.daemon_device_id = d.id
+                     WHERE d.id = $1 AND d.user_id = $2 AND m.user_id = $2
+                       AND d.kind = 'daemon' AND d.revoked_at IS NULL",
+                )
+                .bind(device_id)
+                .bind(by.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(machine) = machine else {
+                    return Ok(None);
+                };
+                machine
+            }
+        };
         let daemon: Option<(Option<Uuid>,)> = sqlx::query_as(
             "SELECT daemon_device_id FROM machines WHERE id = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(machine_id)
-        .bind(user_id)
+        .bind(by.user_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((daemon_device_id,)) = daemon else {
@@ -2350,8 +2410,28 @@ impl Store {
                 "machine does not exist",
             ));
         };
+        // Who is asking, read in the transaction rather than trusted from
+        // the token: a revoked or moved device is refused.
+        let caller: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT kind, machine_id FROM devices
+             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(by.device_id)
+        .bind(by.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let allowed = caller.is_some_and(|(kind, own_machine)| {
+            matches!(kind.as_str(), "desktop" | "mobile" | "web")
+                || (kind == "daemon" && own_machine == Some(machine_id))
+        });
+        if !allowed {
+            return Err(AppError::forbidden(
+                "machine_rename_forbidden",
+                "only the computer itself or an app signed in to the account may rename it",
+            ));
+        }
         let name = match name {
-            Some(name) => name.to_owned(),
+            Some(name) => name,
             None => sqlx::query_scalar::<_, String>(
                 "SELECT name FROM machine_hosts WHERE machine_id = $1
                  ORDER BY ordinal ASC, created_at ASC, id ASC LIMIT 1",
@@ -2371,18 +2451,28 @@ impl Store {
             .bind(&name)
             .execute(&mut *tx)
             .await?;
-        if let Some(device_id) = daemon_device_id {
-            sqlx::query(
-                "UPDATE devices SET name = $2, name_set_by_person = true
-                 WHERE id = $1 AND revoked_at IS NULL",
-            )
-            .bind(device_id)
-            .bind(&name)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let device = match daemon_device_id {
+            Some(device_id) => {
+                sqlx::query_as::<_, DeviceRow>(
+                    "UPDATE devices SET name = $2, name_set_by_person = true
+                     WHERE id = $1 AND revoked_at IS NULL
+                     RETURNING id, user_id, machine_id, kind, name, proof_public_key,
+                     noise_static_public_key, platform, last_seen, revoked_at, created_at,
+                     host_machine_id",
+                )
+                .bind(device_id)
+                .bind(&name)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            None => None,
+        };
         tx.commit().await?;
-        Ok(name)
+        Ok(Some(ComputerRenamed {
+            machine_id,
+            name,
+            device,
+        }))
     }
 
     /// Lists a user's machines with hosts. `online` is a snapshot of the relay
@@ -4864,14 +4954,18 @@ async fn attach_daemon_machine(
     .await?;
 
     let machine_id = match existing {
+        // The name stays the machine's own (ADR-141). Found by its daemon,
+        // this is the computer signing in again, and a person may have
+        // renamed it through rein-connect meanwhile: the daemon takes that
+        // name, or pushes one made on the computer, once it is in. Found by
+        // name, the name is the same.
         Some((id, _)) => {
             sqlx::query(
-                "UPDATE machines SET daemon_device_id = $2, name = $3, updated_at = now()
+                "UPDATE machines SET daemon_device_id = $2, updated_at = now()
                  WHERE id = $1",
             )
             .bind(id)
             .bind(device.id)
-            .bind(machine_name)
             .execute(&mut **tx)
             .await?;
             id
