@@ -46,6 +46,7 @@ pub mod import;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
+pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
@@ -124,6 +125,10 @@ pub use host_update::{
 pub use ids::{
     AttachmentId, AttachmentIdError, DeviceId, HostId, QueuedMessageId, ScheduleTaskId, SubagentId,
     TerminalId, ThreadId, TurnId,
+};
+pub use local_servers::{
+    LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
+    PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
 };
 pub use import::{
     ImportEvent, ImportProgress, ImportProject, ImportScan, ImportSource, ImportedSource,

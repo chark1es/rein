@@ -2607,6 +2607,13 @@ pub enum ClientRequest {
         /// Host to ask.
         host: HostId,
     },
+    /// Dev servers a thread started, and the preview tunnel to them
+    /// (ADR-139). Only a daemon whose `hello` reports `local_servers`
+    /// understands it.
+    LocalServers {
+        /// The operation.
+        request: crate::local_servers::LocalServersRequest,
+    },
 }
 
 impl ClientRequest {
@@ -2870,6 +2877,7 @@ impl ClientRequest {
                 _ => Admin,
             },
             Self::Memory { request } => request.required_scope(),
+            Self::LocalServers { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. } => View,

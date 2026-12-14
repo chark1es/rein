@@ -68,6 +68,7 @@ import type { LinearIssueComment } from "./LinearIssueComment";
 import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
+import type { LocalServersView } from "./LocalServersView";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
@@ -90,6 +91,7 @@ import type { OutsideAgentView } from "./OutsideAgentView";
 import type { PairScope } from "./PairScope";
 import type { PairingConfirmation } from "./PairingConfirmation";
 import type { PrLinkedThread } from "./PrLinkedThread";
+import type { PreviewTunnelSettings } from "./PreviewTunnelSettings";
 import type { Project } from "./Project";
 import type { ProjectClone } from "./ProjectClone";
 import type { ProjectSettings } from "./ProjectSettings";
@@ -332,7 +334,14 @@ thread_watch?: boolean,
  * it read that list from. An older daemon omits it, and the client
  * reads the list again, as it always did.
  */
-daemon_boot_id?: string, } | { "type": "host_update", 
+daemon_boot_id?: string, 
+/**
+ * Whether the daemon answers `LocalServers` requests and accepts
+ * `tunnel_data` and `tunnel_ack` binary frames (ADR-139). An older
+ * daemon omits it (`false`); a client then says the computer needs an
+ * update instead of sending a request it cannot parse.
+ */
+local_servers?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1279,4 +1288,20 @@ models: Array<string>, } | { "type": "harness_commands",
 /**
  * Every entry, without duplicates by invocation.
  */
-commands: Array<HarnessCommand>, } | { "type": "ack" };
+commands: Array<HarnessCommand>, } | { "type": "ack" } | { "type": "local_servers", 
+/**
+ * The list as this connection sees it.
+ */
+view: LocalServersView, } | { "type": "tunnel_opened", 
+/**
+ * The binary stream id for this tunnel, unique on the connection.
+ */
+stream_id: number, } | { "type": "preview_tunnel_settings", 
+/**
+ * The setting.
+ */
+settings: PreviewTunnelSettings, 
+/**
+ * Whether this connection may change it.
+ */
+editable: boolean, };
