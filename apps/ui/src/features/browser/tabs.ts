@@ -124,7 +124,9 @@ export function patchTab(state: TabsState, id: string, patch: Partial<BrowserTab
   if (!findTab(state, id)) return state;
   return {
     ...state,
-    tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, ...patch, id, threadId: tab.threadId } : tab)),
+    tabs: state.tabs.map((tab) =>
+      tab.id === id ? { ...tab, ...patch, id, threadId: tab.threadId } : tab,
+    ),
   };
 }
 

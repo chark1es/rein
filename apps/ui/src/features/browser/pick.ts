@@ -5,7 +5,7 @@
  */
 
 import { i18n } from "@/lib/i18n";
-import { shownUrl, type Forwarded } from "./address";
+import { type Forwarded, shownUrl } from "./address";
 
 export type PickedRect = { x: number; y: number; width: number; height: number };
 
@@ -122,7 +122,17 @@ export async function cropImage(image: Blob, rect: PickedRect, name: string): Pr
     const context = canvas.getContext("2d");
     // i18n-ignore-next-line: a developer-facing failure
     if (!context) throw new Error("no 2D canvas");
-    context.drawImage(bitmap, rect.x, rect.y, rect.width, rect.height, 0, 0, rect.width, rect.height);
+    context.drawImage(
+      bitmap,
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height,
+      0,
+      0,
+      rect.width,
+      rect.height,
+    );
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     // i18n-ignore-next-line: a developer-facing failure
     if (!blob) throw new Error("the crop could not be encoded");

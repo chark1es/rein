@@ -6,8 +6,8 @@
  * sites. Nothing is fetched.
  */
 
-import { i18n } from "@/lib/i18n";
 import { demoServerPage } from "@/features/servers/demoPage";
+import { i18n } from "@/lib/i18n";
 import { loopbackPort } from "./address";
 import type { BrowserBridge, TabEvent } from "./bridge";
 import { demoPageApi, type PageApi } from "./pageRuntime";
@@ -22,8 +22,11 @@ function emit(event: TabEvent): void {
   for (const listener of [...listeners]) listener(event);
 }
 
-function escape(text: string): string {
-  return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] ?? c);
+function escapeHtml(text: string): string {
+  return text.replace(
+    /[&<>"]/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] ?? c,
+  );
 }
 
 /** The demo page for `url`, as a full HTML document. */
@@ -31,12 +34,12 @@ export function demoDocument(url: string): string {
   const port = loopbackPort(url);
   if (port !== null) return demoServerPage(port);
   const t = i18n.getFixedT(null, "browser");
-  return `<!doctype html><html><head><title>${escape(t("demo.title"))}</title><style>
+  return `<!doctype html><html><head><title>${escapeHtml(t("demo.title"))}</title><style>
 :root{color-scheme:light;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1d2433;background:#fff}
 body{margin:0;display:grid;place-items:center;min-height:100%}
 main{max-width:420px;padding:40px 24px;text-align:center}
 h1{font-size:17px;margin:0 0 6px}p{margin:0;color:#6b7385}code{font:12px ui-monospace,monospace;color:#1d2433}
-</style></head><body><main><h1>${escape(t("demo.title"))}</h1><p>${escape(t("demo.body"))}</p><p><code>${escape(url)}</code></p></main></body></html>`;
+</style></head><body><main><h1>${escapeHtml(t("demo.title"))}</h1><p>${escapeHtml(t("demo.body"))}</p><p><code>${escapeHtml(url)}</code></p></main></body></html>`;
 }
 
 /**
@@ -84,7 +87,11 @@ export function onDemoPages(listener: () => void): () => void {
 }
 
 /** The pane hands over the element a demo tab's page is drawn in. */
-export function attachDemoHost(id: string, host: HTMLElement | null, root: ShadowRoot | null): void {
+export function attachDemoHost(
+  id: string,
+  host: HTMLElement | null,
+  root: ShadowRoot | null,
+): void {
   const tab = tabs.get(id);
   if (!tab) return;
   tab.host = host;

@@ -8,18 +8,31 @@
  * server list names, and the address bar keeps showing `localhost:<port>`.
  */
 
-import type { LocalServersView } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
-import { errorWords, toProtoError } from "@/lib/client/errors";
-import { appendToComposer, getClient, getState } from "@/lib/store/appStore";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { addAttachmentFiles, requestAnnotate } from "@/features/attachments/use-attachments";
 import { planFor, serverPreview, showForwardedPage } from "@/features/servers/openServer";
 import { holdServers, latestServers, serversStatus } from "@/features/servers/serversStore";
+import type { LocalServersView } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { appendToComposer, getClient, getState } from "@/lib/store/appStore";
 import { type Forwarded, loadUrl, loopbackPort, normaliseAddress, shownUrl } from "./address";
-import { type BrowserBridge, nativeBrowserBridge, refusalCode, type TabEvent, type TabLayout } from "./bridge";
+import {
+  type BrowserBridge,
+  nativeBrowserBridge,
+  refusalCode,
+  type TabEvent,
+  type TabLayout,
+} from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
-import { captureName, cropImage, cropRect, type PickedElement, pickedText, readPicked } from "./pick";
+import {
+  captureName,
+  cropImage,
+  cropRect,
+  type PickedElement,
+  pickedText,
+  readPicked,
+} from "./pick";
 import {
   addTab,
   findTab,
@@ -159,7 +172,12 @@ async function load(tabId: string, shown: string): Promise<void> {
     if (current.live) {
       await bridge.navigate(tabId, next.load);
     } else {
-      await bridge.open(tabId, next.load, current.owner === "agent", placements.get(tabId) ?? HIDDEN);
+      await bridge.open(
+        tabId,
+        next.load,
+        current.owner === "agent",
+        placements.get(tabId) ?? HIDDEN,
+      );
     }
     setTabs((state) => patchTab(state, tabId, { live: true, forwarded: next.forwarded }));
     if (!current.live) relayout();
@@ -209,11 +227,15 @@ export function selectTab(tabId: string): void {
 }
 
 export async function goBack(tabId: string): Promise<void> {
-  await browserBridge()?.go(tabId, -1).catch(() => undefined);
+  await browserBridge()
+    ?.go(tabId, -1)
+    .catch(() => undefined);
 }
 
 export async function goForward(tabId: string): Promise<void> {
-  await browserBridge()?.go(tabId, 1).catch(() => undefined);
+  await browserBridge()
+    ?.go(tabId, 1)
+    .catch(() => undefined);
 }
 
 /** Reloads a tab; one whose page never opened is loaded again from scratch. */
@@ -225,7 +247,9 @@ export async function reloadTab(tabId: string): Promise<void> {
     return;
   }
   setTabs((state) => patchTab(state, tabId, { problem: null }));
-  await browserBridge()?.reload(tabId).catch(() => undefined);
+  await browserBridge()
+    ?.reload(tabId)
+    .catch(() => undefined);
 }
 
 export function setViewport(tabId: string, viewport: Viewport): void {
@@ -341,16 +365,18 @@ async function applyLock(tabId: string, on: boolean): Promise<void> {
 /** The person takes an agent's tab: the agent's input is refused until they give it back. */
 export async function takeControl(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
-  if (!tab || tab.owner !== "agent" || tab.control === "person") return;
+  if (tab?.owner !== "agent" || tab.control === "person") return;
   setTabs((state) => patchTab(state, tabId, { control: "person" }));
   await applyLock(tabId, false);
-  await browserBridge()?.focus(tabId).catch(() => undefined);
+  await browserBridge()
+    ?.focus(tabId)
+    .catch(() => undefined);
 }
 
 /** The person gives an agent's tab back. */
 export async function releaseControl(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
-  if (!tab || tab.owner !== "agent" || tab.control === "agent") return;
+  if (tab?.owner !== "agent" || tab.control === "agent") return;
   setTabs((state) => patchTab(state, tabId, { control: "agent" }));
   await applyLock(tabId, true);
 }
@@ -361,7 +387,10 @@ const PICK_POLL_MS = 200;
 const PICK_LIMIT_MS = 5 * 60 * 1000;
 
 /** Picks one element in a tab; null when the person cancels or the tab goes. */
-export async function pickElement(tabId: string, signal: AbortSignal): Promise<PickedElement | null> {
+export async function pickElement(
+  tabId: string,
+  signal: AbortSignal,
+): Promise<PickedElement | null> {
   const bridge = browserBridge();
   if (!bridge) return null;
   await bridge.call(tabId, "pickStart");
@@ -371,7 +400,10 @@ export async function pickElement(tabId: string, signal: AbortSignal): Promise<P
     while (!signal.aborted && Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, PICK_POLL_MS));
       if (!findTab(getTabs(), tabId)) return null;
-      const answer = (await bridge.call(tabId, "pickPoll")) as { state?: string; element?: unknown };
+      const answer = (await bridge.call(tabId, "pickPoll")) as {
+        state?: string;
+        element?: unknown;
+      };
       if (answer?.state === "done") return readPicked(answer.element);
       if (answer?.state === "cancelled" || answer?.state === "idle") return null;
     }

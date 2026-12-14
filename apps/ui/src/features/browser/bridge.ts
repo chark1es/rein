@@ -5,9 +5,9 @@
  * pages itself (`features/browser/demoBridge.ts`).
  */
 
-import { type PageMethod, pageCall } from "./pageRuntime";
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
+import { type PageMethod, pageCall } from "./pageRuntime";
 
 /** Where a tab's page sits, in the view's CSS pixels. */
 export type TabLayout = {

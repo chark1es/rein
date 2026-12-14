@@ -256,6 +256,7 @@
     "changes": "変更",
     "files": "ファイル",
     "preview": "プレビュー",
+    "browser": "ブラウザ",
     "previewHint": "HTML ファイルをプレビュー",
     "subagents": "サブエージェント",
     "needsYou": "対応待ち",

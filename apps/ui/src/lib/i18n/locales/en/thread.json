@@ -260,6 +260,7 @@
     "changes": "Changes",
     "files": "Files",
     "preview": "Preview",
+    "browser": "Browser",
     "previewHint": "Preview an HTML file",
     "subagents": "Subagents",
     "needsYou": "needs you",

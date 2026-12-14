@@ -1,0 +1,98 @@
+{
+  "tab": "Browser",
+  "tabs": "Browser tabs",
+  "newTab": "New tab",
+  "untitled": "New tab",
+  "closeTab": "Close {{title}}",
+  "agentTab": "Agent's tab",
+  "back": "Back",
+  "forward": "Forward",
+  "reload": "Reload",
+  "address": "Address",
+  "addressPlaceholder": "localhost:5173 or example.com",
+  "frame": "Page in {{title}}",
+  "addressError": {
+    "notAddress": "Type an address, like localhost:5173 or example.com. The browser does not search.",
+    "scheme": "A tab opens web pages only: http and https addresses.",
+    "full": "Close a tab first. Up to 12 tabs can be open."
+  },
+  "viewport": {
+    "label": "Viewport: {{name}}",
+    "title": "Viewport",
+    "fill": "Fill the panel",
+    "phone": "Phone",
+    "tablet": "Tablet",
+    "desktop": "Desktop",
+    "size": "{{width}} × {{height}}"
+  },
+  "pick": {
+    "start": "Pick an element",
+    "picking": "Click an element in the page. Esc cancels.",
+    "cancel": "Cancel",
+    "added": "Added the element to the draft.",
+    "failed": "The element could not be picked. Reload the page and try again.",
+    "draft": {
+      "heading": "An element on {{url}}:",
+      "headingTitled": "An element on “{{title}}” ({{url}}):",
+      "element": "Element",
+      "name": "Name",
+      "text": "Text",
+      "box": "Box",
+      "viewport": "in a viewport of"
+    }
+  },
+  "annotate": {
+    "start": "Draw on a screenshot",
+    "failed": "The page could not be captured. Reload it and try again."
+  },
+  "agent": {
+    "using": "{{harness}} is using this tab.",
+    "usingUnnamed": "The agent is using this tab.",
+    "take": "Take control",
+    "yours": "You have control. {{harness}} waits until you give it back.",
+    "yoursUnnamed": "You have control. The agent waits until you give it back.",
+    "give": "Give back",
+    "lock": "{{harness}} is using this tab",
+    "lockUnnamed": "The agent is using this tab"
+  },
+  "empty": {
+    "title": "Open a page",
+    "body": "Type an address above. Here localhost means {{computer}}, the thread's computer, wherever you are.",
+    "bodyLocal": "Type an address above, like localhost:5173 or example.com.",
+    "servers": "This thread's servers"
+  },
+  "problem": {
+    "retry": "Try again",
+    "scheme": {
+      "title": "Not a web page",
+      "body": "A tab opens http and https pages only. Files and other kinds of links stay closed here."
+    },
+    "app_origin": {
+      "title": "That address belongs to rein",
+      "body": "A tab never opens rein's own pages, so a page can never reach the app."
+    },
+    "invalid": {
+      "title": "Not an address",
+      "body": "Check the address and try again."
+    },
+    "unreachable": {
+      "title": "localhost:{{port}} can't open here",
+      "notListed": "localhost:{{port}} is not one of this thread's servers on {{computer}}. From another device, a tab reaches only the servers the thread started. They are listed in the Preview tab.",
+      "noList": "{{computer}} did not list this thread's servers. It may need a newer rein, or it may be offline."
+    },
+    "failed": {
+      "title": "The page did not open"
+    }
+  },
+  "unsupported": {
+    "linuxTitle": "The browser needs macOS or Windows for now",
+    "linuxBody": "On Linux the desktop app cannot place a page inside the panel yet. A thread's dev servers still open in the Preview tab.",
+    "webTitle": "The browser is in the desktop app",
+    "webBody": "Tabs, the element picker and agent access need the rein desktop app on macOS or Windows. Here, the Preview tab lists a thread's dev servers, and the phone app opens them.",
+    "openPreview": "Open Preview"
+  },
+  "demo": {
+    "title": "A demo page",
+    "body": "Demo mode loads no real sites. In the desktop app this address opens for real."
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "tab": "ブラウザ",
+  "tabs": "ブラウザのタブ",
+  "newTab": "新しいタブ",
+  "untitled": "新しいタブ",
+  "closeTab": "{{title}} を閉じる",
+  "agentTab": "エージェントのタブ",
+  "back": "戻る",
+  "forward": "進む",
+  "reload": "再読み込み",
+  "address": "アドレス",
+  "addressPlaceholder": "localhost:5173 または example.com",
+  "frame": "{{title}} のページ",
+  "addressError": {
+    "notAddress": "localhost:5173 や example.com のようなアドレスを入力してください。ブラウザは検索しません。",
+    "scheme": "タブで開けるのはウェブページ（http と https のアドレス）だけです。",
+    "full": "先にタブを閉じてください。開けるタブは 12 個までです。"
+  },
+  "viewport": {
+    "label": "表示サイズ：{{name}}",
+    "title": "表示サイズ",
+    "fill": "パネルいっぱい",
+    "phone": "スマートフォン",
+    "tablet": "タブレット",
+    "desktop": "デスクトップ",
+    "size": "{{width}} × {{height}}"
+  },
+  "pick": {
+    "start": "要素を選ぶ",
+    "picking": "ページ内の要素をクリックしてください。Esc で取り消します。",
+    "cancel": "キャンセル",
+    "added": "要素を下書きに追加しました。",
+    "failed": "要素を選べませんでした。ページを再読み込みしてもう一度お試しください。",
+    "draft": {
+      "heading": "{{url}} の要素：",
+      "headingTitled": "「{{title}}」（{{url}}）の要素：",
+      "element": "要素",
+      "name": "名前",
+      "text": "テキスト",
+      "box": "位置とサイズ",
+      "viewport": "表示領域"
+    }
+  },
+  "annotate": {
+    "start": "スクリーンショットに描き込む",
+    "failed": "ページをキャプチャできませんでした。再読み込みしてもう一度お試しください。"
+  },
+  "agent": {
+    "using": "{{harness}} がこのタブを使っています。",
+    "usingUnnamed": "エージェントがこのタブを使っています。",
+    "take": "操作を引き取る",
+    "yours": "あなたが操作中です。{{harness}} は返されるまで待ちます。",
+    "yoursUnnamed": "あなたが操作中です。エージェントは返されるまで待ちます。",
+    "give": "返す",
+    "lock": "{{harness}} がこのタブを使っています",
+    "lockUnnamed": "エージェントがこのタブを使っています"
+  },
+  "empty": {
+    "title": "ページを開く",
+    "body": "上にアドレスを入力してください。ここでの localhost は、どこにいてもスレッドのコンピュータ {{computer}} を指します。",
+    "bodyLocal": "上にアドレスを入力してください（例：localhost:5173、example.com）。",
+    "servers": "このスレッドのサーバー"
+  },
+  "problem": {
+    "retry": "再試行",
+    "scheme": {
+      "title": "ウェブページではありません",
+      "body": "タブで開けるのは http と https のページだけです。ファイルやその他のリンクはここでは開きません。"
+    },
+    "app_origin": {
+      "title": "そのアドレスは rein のものです",
+      "body": "タブは rein 自身のページを開かないため、ページからアプリには届きません。"
+    },
+    "invalid": {
+      "title": "アドレスではありません",
+      "body": "アドレスを確認してもう一度お試しください。"
+    },
+    "unreachable": {
+      "title": "localhost:{{port}} はここでは開けません",
+      "notListed": "localhost:{{port}} は {{computer}} 上のこのスレッドのサーバーではありません。別のデバイスからは、スレッドが起動したサーバーにしかタブは届きません。サーバーは「プレビュー」タブに一覧されます。",
+      "noList": "{{computer}} がこのスレッドのサーバーを一覧しませんでした。新しい rein が必要か、オフラインの可能性があります。"
+    },
+    "failed": {
+      "title": "ページを開けませんでした"
+    }
+  },
+  "unsupported": {
+    "linuxTitle": "ブラウザは現在 macOS か Windows が必要です",
+    "linuxBody": "Linux ではデスクトップアプリがまだパネル内にページを配置できません。スレッドの開発サーバーは引き続き「プレビュー」タブで開けます。",
+    "webTitle": "ブラウザはデスクトップアプリにあります",
+    "webBody": "タブ、要素の選択、エージェントのアクセスには macOS か Windows の rein デスクトップアプリが必要です。ここでは「プレビュー」タブにスレッドの開発サーバーが一覧され、スマートフォンアプリで開けます。",
+    "openPreview": "プレビューを開く"
+  },
+  "demo": {
+    "title": "デモページ",
+    "body": "デモモードでは実際のサイトは読み込みません。デスクトップアプリでは、このアドレスが実際に開きます。"
+  }
+}

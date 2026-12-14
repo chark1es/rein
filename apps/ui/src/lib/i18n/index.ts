@@ -25,6 +25,7 @@ export type LocalePreference = "system" | Locale;
 
 /** Every namespace, one per UI area plus `common` for shared words. */
 export const NAMESPACES = [
+  "browser",
   "common",
   "commands",
   "composer",

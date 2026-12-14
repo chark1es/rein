@@ -12,10 +12,7 @@ export type Viewport = "fill" | "phone" | "tablet" | "desktop";
 
 export const VIEWPORTS: readonly Viewport[] = ["fill", "phone", "tablet", "desktop"];
 
-export const PRESET_SIZES: Record<
-  Exclude<Viewport, "fill">,
-  { width: number; height: number }
-> = {
+export const PRESET_SIZES: Record<Exclude<Viewport, "fill">, { width: number; height: number }> = {
   phone: { width: 390, height: 844 },
   tablet: { width: 820, height: 1180 },
   desktop: { width: 1440, height: 900 },

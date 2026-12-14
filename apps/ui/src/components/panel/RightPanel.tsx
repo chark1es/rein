@@ -1,6 +1,6 @@
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
-
+import { BrowserPane } from "@/components/shell/lazyPanes";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
@@ -80,6 +80,10 @@ export function RightPanel({
             >
               <span className="min-w-0 truncate">{t("panel.preview")}</span>
             </TabsTab>
+            {/* The built-in browser (ADR-148); it says itself where it cannot run. */}
+            <TabsTab value="browser" className="shrink" title={t("panel.browser")}>
+              <span className="min-w-0 truncate">{t("panel.browser")}</span>
+            </TabsTab>
             <TabsTab value="subagents" className="shrink" title={t("panel.subagents")}>
               <span className="min-w-0 truncate">{t("panel.subagents")}</span>
               {subagentTotal > 0 ? <TabsCount>{formatNumber(subagentTotal)}</TabsCount> : null}
@@ -148,6 +152,9 @@ export function RightPanel({
             path={previewPath}
             server={previewServer}
           />
+        </TabsPanel>
+        <TabsPanel value="browser">
+          <BrowserPane thread={thread} />
         </TabsPanel>
         <TabsPanel value="subagents">
           <SubagentsPanel thread={thread} />

@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: this function runs inside arbitrary pages; it is typed as the DOM it cannot import.
+// biome-ignore-all lint/performance/useDomNodeTextContent: an element's visible text is what the person and the agent see; textContent would include its scripts and hidden parts.
 // biome-ignore-all lint/complexity/useOptionalChain: kept to forms every page's engine runs as written.
 /**
  * The code the browser runs inside a page (ADR-148): the element picker, the
@@ -262,7 +263,12 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     };
     const body = frame ? root : doc.body || doc.documentElement;
     if (body) walk(body, 0);
-    return { url: pageUrl(), title: squash(pageTitle(), 200), text: lines.join("\n"), truncated: cut };
+    return {
+      url: pageUrl(),
+      title: squash(pageTitle(), 200),
+      text: lines.join("\n"),
+      truncated: cut,
+    };
   };
 
   const element = (ref: any): any => {
@@ -489,7 +495,14 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   return api;
 }
 
-export type PageMethod = "pickStart" | "pickPoll" | "pickCancel" | "snapshot" | "click" | "type" | "lock";
+export type PageMethod =
+  | "pickStart"
+  | "pickPoll"
+  | "pickCancel"
+  | "snapshot"
+  | "click"
+  | "type"
+  | "lock";
 
 /** One runtime's calls. */
 export type PageApi = Record<PageMethod, (args?: unknown) => unknown>;
