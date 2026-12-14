@@ -373,7 +373,7 @@
   display: flex;
   align-items: flex-start;
   gap: 16px;
-  margin: 0 0 16px;
+  margin: 0 0 28px;
 }
 .q-wf-run-head-text {
   flex: 1;
@@ -389,7 +389,7 @@
   gap: 8px;
 }
 .q-wf-detail {
-  margin: 0 0 24px;
+  margin: -12px 0 28px;
   max-width: 72ch;
   color: var(--fg-2);
   line-height: 20px;

@@ -80,6 +80,9 @@ export function WorkflowsPage({ path }: { path?: string }) {
   const on = supported === true && settings?.settings.enabled === true;
   useWorkflowsPageFeed(on);
   const runId = runIdFromPath(path);
+  const runTitle = useWorkflowsPage((state) =>
+    runId ? (state.details[runId]?.summary.title ?? null) : null,
+  );
 
   const title = t("title");
   let body: React.ReactNode;
@@ -105,7 +108,7 @@ export function WorkflowsPage({ path }: { path?: string }) {
     <main className="q-main" aria-label={title}>
       {isPhone ? (
         <PhoneLargeTitle
-          title={runId ? t("run.title") : title}
+          title={runId ? (runTitle ?? t("run.title")) : title}
           back={
             runId ? (
               <button type="button" className="navbtn" onClick={() => go(WORKFLOWS_PATH)}>
@@ -714,7 +717,8 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
       {back}
       <div className="q-wf-run-head">
         <div className="q-wf-run-head-text">
-          <h1>{summary.title}</h1>
+          {/* On a phone the nav bar's title already names the run. */}
+          {isPhone ? null : <h1>{summary.title}</h1>}
           <div className="q-wf-meta">
             <RunState status={summary.status} />
             <span>{t(`trigger.${summary.trigger}`)}</span>
@@ -749,7 +753,9 @@ function RunDetail({ runId, canRun }: { runId: string; canRun: boolean }) {
           </div>
         ) : null}
       </div>
-      {summary.detail && (summary.status === "failed" || summary.status === "stopped") ? (
+      {summary.detail &&
+      (summary.status === "stopped" ||
+        (summary.status === "failed" && !run.steps.some((step) => step.error))) ? (
         <p className={cn("q-wf-detail", summary.status === "failed" && "danger")}>
           {summary.detail}
         </p>
