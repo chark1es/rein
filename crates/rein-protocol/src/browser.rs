@@ -4,7 +4,8 @@
 //! the agent. A desktop app that shows the browser offers to host agents'
 //! tabs with [`BrowserRequest::Host`]; when an agent calls one of rein's
 //! `browser_*` tools, the daemon sends [`crate::ServerFrame::BrowserCall`] to
-//! the newest such connection and waits for its [`BrowserRequest::Reply`].
+//! the newest such connection (for a new tab) or the one that holds the tab,
+//! and waits for its [`BrowserRequest::Reply`].
 //!
 //! Only while the computer's **Labs → Agent browser access** is on (off by
 //! default) does the daemon list the tools at all. An agent acts only on tabs
@@ -180,6 +181,13 @@ pub enum BrowserRequest {
         /// The result.
         result: BrowserCallResult,
     },
+    /// An agent's tab this connection hosts was closed without the agent
+    /// (the person closed it, or its page failed to open), so the thread
+    /// may open another. Answered with [`crate::ResponseBody::Ack`].
+    TabClosed {
+        /// The tab's id.
+        tab: String,
+    },
 }
 
 impl BrowserRequest {
@@ -193,7 +201,7 @@ impl BrowserRequest {
         match self {
             Self::GetSettings => View,
             Self::SetAgentAccess { .. } => Admin,
-            Self::Host { .. } | Self::Reply { .. } => Terminal,
+            Self::Host { .. } | Self::Reply { .. } | Self::TabClosed { .. } => Terminal,
         }
     }
 }
@@ -215,6 +223,10 @@ mod tests {
         );
         assert_eq!(
             BrowserRequest::Host { enabled: true }.required_scope(),
+            PairScope::Terminal
+        );
+        assert_eq!(
+            BrowserRequest::TabClosed { tab: "t1".into() }.required_scope(),
             PairScope::Terminal
         );
     }

@@ -20,4 +20,8 @@ call_id: number,
 /**
  * The result.
  */
-result: BrowserCallResult, };
+result: BrowserCallResult, } | { "type": "tab_closed", 
+/**
+ * The tab's id.
+ */
+tab: string, };

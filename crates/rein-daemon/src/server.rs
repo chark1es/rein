@@ -1673,11 +1673,12 @@ where
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
-    // A host that went away fails the calls waiting on it (ADR-148).
+    // A host that went away fails the calls waiting on it, and its tabs
+    // are gone (ADR-148).
     connection
         .state
         .browser_agent
-        .unhost(connection.browser_connection);
+        .forget(connection.browser_connection);
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection

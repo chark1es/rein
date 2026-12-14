@@ -214,6 +214,13 @@ pub enum ServerFrame {
         /// What to do.
         op: crate::browser::BrowserOp,
     },
+    /// The computer's agent browser setting changed (ADR-148), sent to every
+    /// connection that read it or hosts tabs, so a desktop app offers or
+    /// stops hosting when another device turns it on or off.
+    BrowserAgentChanged {
+        /// The new setting.
+        settings: crate::browser::BrowserAgentSettings,
+    },
     /// A tunnel this connection opened closed (ADR-158). Its stream id is
     /// not reused on the connection.
     TunnelClosed {

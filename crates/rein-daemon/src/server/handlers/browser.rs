@@ -21,15 +21,19 @@ pub(super) async fn handle(
     };
     let service = &conn.state.browser_agent;
     match request {
-        BrowserRequest::GetSettings => Ok(ResponseBody::BrowserSettings {
-            settings: service.settings(),
-            editable: crate::remote::authorize_scope(
-                &conn.state.devices,
-                &conn.origin,
-                PairScope::Admin,
-            )
-            .is_ok(),
-        }),
+        BrowserRequest::GetSettings => {
+            // A connection that reads the setting hears when it changes.
+            service.watch(conn.browser_connection, conn.tx.clone());
+            Ok(ResponseBody::BrowserSettings {
+                settings: service.settings(),
+                editable: crate::remote::authorize_scope(
+                    &conn.state.devices,
+                    &conn.origin,
+                    PairScope::Admin,
+                )
+                .is_ok(),
+            })
+        }
         BrowserRequest::SetAgentAccess { enabled } => {
             let settings = service.set_enabled(enabled).map_err(|error| {
                 ProtoError::new(
@@ -68,6 +72,10 @@ pub(super) async fn handle(
             // A reply nobody waits for (it timed out, or another connection's
             // call) is dropped; the client has nothing to do about it.
             service.reply(conn.browser_connection, call_id, result);
+            Ok(ResponseBody::Ack)
+        }
+        BrowserRequest::TabClosed { tab } => {
+            service.tab_closed(conn.browser_connection, &tab);
             Ok(ResponseBody::Ack)
         }
     }

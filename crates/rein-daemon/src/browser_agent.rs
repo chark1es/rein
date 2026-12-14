@@ -2,8 +2,9 @@
 //!
 //! The pages live in a desktop app, not here: a desktop app that shows the
 //! browser offers to host agents' tabs (`browser` `host`), and an agent's
-//! `rein__browser_*` tool call becomes a [`ServerFrame::BrowserCall`] sent to
-//! the newest such connection. The daemon waits for that connection's reply
+//! `rein__browser_*` tool call becomes a [`ServerFrame::BrowserCall`]. A new
+//! tab goes to the newest host; every call on an existing tab goes to the
+//! connection that opened it. The daemon waits for that connection's reply
 //! and gives the agent the result.
 //!
 //! What keeps this narrow:
@@ -13,14 +14,16 @@
 //!   Off, the tools are not listed, a call is refused, hosts are dropped and
 //!   calls waiting for one fail.
 //! - A call acts for the thread of the session token that made it. Every tab
-//!   an agent opens is recorded against its thread, and every other call
-//!   must name one of those tabs; another thread's tab, or the person's own,
-//!   is "no such tab".
+//!   an agent opens is recorded against its thread and the hosting
+//!   connection, and every other call must name one of those tabs; another
+//!   thread's tab, or the person's own, is "no such tab". A tab leaves the
+//!   record when the agent closes it, the app says it closed (`tab_closed`),
+//!   or its host stops hosting or disconnects (a reload closes every tab).
 //! - A reply counts only from the connection the call was sent to.
 //! - The desktop app refuses typing and clicks while the person has taken
 //!   control of the tab, and agents' tabs keep no cookies or storage.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,8 +104,29 @@ struct State {
     /// Hosting connections, oldest first.
     hosts: Vec<Host>,
     pending: HashMap<u64, Pending>,
-    /// The tabs each thread's agents opened.
-    tabs: HashMap<ThreadId, HashSet<String>>,
+    /// The tabs each thread's agents opened, with the connection that holds each.
+    tabs: HashMap<ThreadId, HashMap<String, u64>>,
+    /// Connections that read the setting or host tabs: they hear when it changes.
+    watchers: HashMap<u64, mpsc::Sender<Outbound>>,
+}
+
+impl State {
+    /// Drops `connection`'s tabs.
+    fn drop_tabs_of(&mut self, connection: u64) {
+        self.tabs.retain(|_, tabs| {
+            tabs.retain(|_, holder| *holder != connection);
+            !tabs.is_empty()
+        });
+    }
+
+    fn drop_tab(&mut self, thread: &ThreadId, tab: &str) {
+        if let Some(tabs) = self.tabs.get_mut(thread) {
+            tabs.remove(tab);
+            if tabs.is_empty() {
+                self.tabs.remove(thread);
+            }
+        }
+    }
 }
 
 /// The agent browser's setting, hosts and calls.
@@ -178,16 +202,36 @@ impl BrowserAgentService {
     }
 
     /// Saves the setting. Off drops every host and fails every waiting call.
+    /// Every watching connection hears the new setting.
     pub fn set_enabled(&self, enabled: bool) -> std::io::Result<BrowserAgentSettings> {
         write_enabled(&self.data_dir, enabled)?;
         self.enabled.store(enabled, Ordering::SeqCst);
+        let settings = self.settings();
+        let mut state = self.lock();
         if !enabled {
-            let mut state = self.lock();
             state.hosts.clear();
             state.pending.clear();
             state.tabs.clear();
         }
-        Ok(self.settings())
+        if let Ok(text) = serde_json::to_string(&ServerFrame::BrowserAgentChanged { settings }) {
+            // A full queue or a closed connection misses it; it reads the
+            // setting again when it next connects.
+            state.watchers.retain(|_, tx| {
+                tx.try_send(Outbound::Text(text.clone())).is_ok() || !tx.is_closed()
+            });
+        }
+        Ok(settings)
+    }
+
+    /// `connection` hears when the setting changes, until it closes.
+    pub fn watch(&self, connection: u64, tx: mpsc::Sender<Outbound>) {
+        self.lock().watchers.insert(connection, tx);
+    }
+
+    /// `connection` closed: it hosts nothing and hears nothing any more.
+    pub fn forget(&self, connection: u64) {
+        self.unhost(connection);
+        self.lock().watchers.remove(&connection);
     }
 
     /// A new connection's id, for hosting and replies.
@@ -195,15 +239,17 @@ impl BrowserAgentService {
         self.next_connection.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// `connection` hosts agents' tabs from now on (the newest host is used).
+    /// `connection` hosts agents' tabs from now on (new tabs go to the
+    /// newest host).
     pub fn host(&self, connection: u64, tx: mpsc::Sender<Outbound>) {
         let mut state = self.lock();
         state.hosts.retain(|host| host.connection != connection);
+        state.watchers.insert(connection, tx.clone());
         state.hosts.push(Host { connection, tx });
     }
 
     /// `connection` stops hosting (it said so, or it closed). Calls waiting
-    /// on it fail.
+    /// on it fail, and the tabs it held are gone.
     pub fn unhost(&self, connection: u64) {
         let mut state = self.lock();
         state.hosts.retain(|host| host.connection != connection);
@@ -211,6 +257,19 @@ impl BrowserAgentService {
         state
             .pending
             .retain(|_, pending| pending.connection != connection);
+        state.drop_tabs_of(connection);
+    }
+
+    /// The app hosting on `connection` closed `tab` without the agent.
+    /// Another connection's tab is left alone.
+    pub fn tab_closed(&self, connection: u64, tab: &str) {
+        let mut state = self.lock();
+        let owner = state.tabs.iter().find_map(|(thread, tabs)| {
+            (tabs.get(tab) == Some(&connection)).then(|| thread.clone())
+        });
+        if let Some(thread) = owner {
+            state.drop_tab(&thread, tab);
+        }
     }
 
     /// Delivers a reply. Only the connection the call went to may answer it.
@@ -231,10 +290,11 @@ impl BrowserAgentService {
         self.lock()
             .tabs
             .get(thread)
-            .is_some_and(|tabs| tabs.contains(tab))
+            .is_some_and(|tabs| tabs.contains_key(tab))
     }
 
-    /// Sends `op` for `thread` to the newest host and waits for its reply.
+    /// Sends `op` for `thread` to the connection that holds its tab (the
+    /// newest host for a new tab) and waits for its reply.
     pub async fn call(
         &self,
         thread: &ThreadId,
@@ -243,26 +303,38 @@ impl BrowserAgentService {
         if !self.enabled() {
             return Err(CallError::Off);
         }
-        if let Some(tab) = op.tab()
-            && !self.owns(thread, tab)
-        {
-            return Err(CallError::NoTab);
-        }
-        if matches!(op, BrowserOp::Open { .. })
-            && self.lock().tabs.get(thread).map_or(0, HashSet::len) >= MAX_AGENT_TABS
-        {
-            return Err(CallError::TooManyTabs);
-        }
         let call_id = self.next_call.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
-        let tx = {
+        let (connection, tx) = {
             let mut state = self.lock();
-            let Some(host) = state.hosts.last() else {
-                return Err(CallError::NoHost);
+            let host = match op.tab() {
+                Some(tab) => {
+                    let Some(holder) = state.tabs.get(thread).and_then(|tabs| tabs.get(tab)) else {
+                        return Err(CallError::NoTab);
+                    };
+                    let holder = *holder;
+                    match state.hosts.iter().find(|host| host.connection == holder) {
+                        Some(host) => host,
+                        None => {
+                            // Its host is gone, and the tab with it.
+                            state.drop_tab(thread, tab);
+                            return Err(CallError::NoTab);
+                        }
+                    }
+                }
+                None => {
+                    if state.tabs.get(thread).map_or(0, HashMap::len) >= MAX_AGENT_TABS {
+                        return Err(CallError::TooManyTabs);
+                    }
+                    let Some(host) = state.hosts.last() else {
+                        return Err(CallError::NoHost);
+                    };
+                    host
+                }
             };
             let (connection, tx) = (host.connection, host.tx.clone());
             state.pending.insert(call_id, Pending { connection, reply });
-            tx
+            (connection, tx)
         };
         let frame = ServerFrame::BrowserCall {
             call_id,
@@ -285,20 +357,29 @@ impl BrowserAgentService {
                 return Err(CallError::TimedOut);
             }
         };
-        self.record(thread, &op, &result);
+        self.record(thread, connection, &op, &result);
         Ok(result)
     }
 
     /// Keeps the thread's tab list in step with what the app answered.
-    fn record(&self, thread: &ThreadId, op: &BrowserOp, result: &BrowserCallResult) {
+    fn record(
+        &self,
+        thread: &ThreadId,
+        connection: u64,
+        op: &BrowserOp,
+        result: &BrowserCallResult,
+    ) {
         let mut state = self.lock();
         let gone = match (op, result) {
             (BrowserOp::Open { .. }, BrowserCallResult::Ok { tab: Some(tab), .. }) => {
-                state
-                    .tabs
-                    .entry(thread.clone())
-                    .or_default()
-                    .insert(tab.clone());
+                // A host that left while the tab opened holds nothing.
+                if state.hosts.iter().any(|host| host.connection == connection) {
+                    state
+                        .tabs
+                        .entry(thread.clone())
+                        .or_default()
+                        .insert(tab.clone(), connection);
+                }
                 None
             }
             (BrowserOp::Close { tab }, _) => Some(tab.as_str()),
@@ -311,13 +392,8 @@ impl BrowserAgentService {
             ) => op.tab(),
             _ => None,
         };
-        if let Some(tab) = gone
-            && let Some(tabs) = state.tabs.get_mut(thread)
-        {
-            tabs.remove(tab);
-            if tabs.is_empty() {
-                state.tabs.remove(thread);
-            }
+        if let Some(tab) = gone {
+            state.drop_tab(thread, tab);
         }
     }
 }
@@ -800,6 +876,151 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, CallError::NoHost);
+    }
+
+    /// A host answering calls on its own queue, as `connection`; opens get
+    /// `prefix` plus a counter as their tab id. Returns every op it saw.
+    fn answering_host(
+        service: &Arc<BrowserAgentService>,
+        prefix: &'static str,
+    ) -> (u64, Arc<Mutex<Vec<BrowserOp>>>) {
+        let connection = service.connection_id();
+        let (tx, rx) = mpsc::channel(16);
+        service.host(connection, tx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let counter = AtomicU64::new(0);
+        answer_calls(Arc::clone(service), connection, rx, move |op| {
+            log.lock().unwrap().push(op.clone());
+            match op {
+                BrowserOp::Open { .. } => {
+                    let n = counter.fetch_add(1, Ordering::Relaxed);
+                    opened(&format!("{prefix}{n}"))
+                }
+                _ => BrowserCallResult::Ok {
+                    tab: op.tab().map(str::to_owned),
+                    url: None,
+                    title: None,
+                    text: None,
+                    image: None,
+                    image_type: None,
+                },
+            }
+        });
+        (connection, seen)
+    }
+
+    async fn open(service: &BrowserAgentService, thread_id: &str) -> Result<String, CallError> {
+        match service
+            .call(
+                &thread(thread_id),
+                BrowserOp::Open {
+                    url: "http://localhost:5173/".into(),
+                },
+            )
+            .await?
+        {
+            BrowserCallResult::Ok { tab: Some(tab), .. } => Ok(tab),
+            other => panic!("an open tab, not {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_s_calls_go_to_the_host_that_holds_it() {
+        let (_dir, service) = service(true);
+        let (_first, first_seen) = answering_host(&service, "a");
+        let tab_a = open(&service, "t1").await.unwrap();
+        // A second desktop starts hosting: new tabs go to it...
+        let (_second, second_seen) = answering_host(&service, "b");
+        let tab_b = open(&service, "t1").await.unwrap();
+        assert_eq!((tab_a.as_str(), tab_b.as_str()), ("a0", "b0"));
+        // ...but the first desktop's tab is still the first desktop's.
+        service
+            .call(&thread("t1"), BrowserOp::Snapshot { tab: tab_a.clone() })
+            .await
+            .unwrap();
+        let first = first_seen.lock().unwrap().clone();
+        let second = second_seen.lock().unwrap().clone();
+        assert_eq!(
+            first.last(),
+            Some(&BrowserOp::Snapshot { tab: tab_a.clone() })
+        );
+        assert!(
+            !second
+                .iter()
+                .any(|op| op == &BrowserOp::Snapshot { tab: tab_a.clone() })
+        );
+    }
+
+    #[tokio::test]
+    async fn tabs_the_person_closed_free_the_thread_s_room() {
+        let (_dir, service) = service(true);
+        let (host, _) = answering_host(&service, "t");
+        let mut tabs = Vec::new();
+        for _ in 0..MAX_AGENT_TABS {
+            tabs.push(open(&service, "t1").await.unwrap());
+        }
+        assert_eq!(open(&service, "t1").await, Err(CallError::TooManyTabs));
+        // Another connection cannot close this host's tabs.
+        let stranger = service.connection_id();
+        service.tab_closed(stranger, &tabs[0]);
+        assert!(service.owns(&thread("t1"), &tabs[0]));
+        // The person closes all four by hand.
+        for tab in &tabs {
+            service.tab_closed(host, tab);
+        }
+        assert!(!service.owns(&thread("t1"), &tabs[0]));
+        assert!(open(&service, "t1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reload_or_a_disconnect_drops_the_host_s_tabs() {
+        let (_dir, service) = service(true);
+        let (host, _) = answering_host(&service, "t");
+        let mut tabs = Vec::new();
+        for _ in 0..MAX_AGENT_TABS {
+            tabs.push(open(&service, "t1").await.unwrap());
+        }
+        // The app reloads: its connection closes and a new one hosts.
+        service.forget(host);
+        let (_again, _) = answering_host(&service, "n");
+        for tab in &tabs {
+            assert!(!service.owns(&thread("t1"), tab));
+        }
+        assert_eq!(open(&service, "t1").await.unwrap(), "n0");
+        // A tab whose host went without saying so is no tab.
+        let (_dir, service) = self::service(true);
+        let (host, _) = answering_host(&service, "x");
+        let tab = open(&service, "t1").await.unwrap();
+        service.lock().hosts.retain(|h| h.connection != host);
+        let error = service
+            .call(&thread("t1"), BrowserOp::Snapshot { tab: tab.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(error, CallError::NoTab);
+        assert!(!service.owns(&thread("t1"), &tab));
+    }
+
+    #[tokio::test]
+    async fn watchers_hear_when_the_setting_changes() {
+        let (_dir, service) = service(false);
+        let watcher = service.connection_id();
+        let (tx, mut rx) = mpsc::channel(8);
+        service.watch(watcher, tx);
+        service.set_enabled(true).unwrap();
+        let Some(Outbound::Text(text)) = rx.recv().await else {
+            panic!("a frame");
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::BrowserAgentChanged {
+                settings: BrowserAgentSettings { agent_access: true }
+            }
+        );
+        // Once its connection closes it hears nothing.
+        service.forget(watcher);
+        service.set_enabled(false).unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
