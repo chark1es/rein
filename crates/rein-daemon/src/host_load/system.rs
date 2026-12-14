@@ -81,7 +81,13 @@ pub(crate) fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
     let field = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(name))
-            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .map(|kib| kib * 1024)
     };
     (field("MemAvailable:"), field("MemTotal:"))
@@ -219,7 +225,12 @@ fn load_per_core() -> Option<f64> {
 #[cfg(target_os = "linux")]
 pub(crate) fn process_table() -> Option<Vec<Proc>> {
     // SAFETY: sysconf only reads configuration values.
-    let (page, ticks) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_CLK_TCK)) };
+    let (page, ticks) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PAGESIZE),
+            libc::sysconf(libc::_SC_CLK_TCK),
+        )
+    };
     let page = u64::try_from(page).ok().filter(|page| *page > 0)?;
     let tick_ms = 1000.0 / f64::from(u32::try_from(ticks).ok().filter(|ticks| *ticks > 0)?);
     let mut table = Vec::new();
@@ -383,7 +394,10 @@ mod tests {
             if !alive {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "the grandchild still runs");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the grandchild still runs"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }

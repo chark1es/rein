@@ -117,8 +117,7 @@ pub(crate) fn attribute(
             if member != index && root_pids.contains(&proc.pid) {
                 continue;
             }
-            if member != index && nested_under_other_root(&by_pid, table, proc, root, &root_pids)
-            {
+            if member != index && nested_under_other_root(&by_pid, table, proc, root, &root_pids) {
                 continue;
             }
             memory_bytes = memory_bytes.saturating_add(proc.rss_bytes);
@@ -440,8 +439,14 @@ mod tests {
         assert_eq!(proc.ppid, 1);
         assert_eq!(proc.rss_bytes, 200 * MIB);
         assert_eq!(proc.cpu_ms, ((86_400 + 7_384) * 1000) + 500);
-        assert_eq!(parse_ps_line("9 8 1 0:01.25").map(|p| p.cpu_ms), Some(1_250));
-        assert_eq!(parse_ps_line("9 8 1 12:00").map(|p| p.cpu_ms), Some(720_000));
+        assert_eq!(
+            parse_ps_line("9 8 1 0:01.25").map(|p| p.cpu_ms),
+            Some(1_250)
+        );
+        assert_eq!(
+            parse_ps_line("9 8 1 12:00").map(|p| p.cpu_ms),
+            Some(720_000)
+        );
         assert_eq!(parse_ps_line("not a process"), None);
     }
 }

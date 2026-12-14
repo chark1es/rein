@@ -423,7 +423,11 @@ mod tests {
         let mut changes = 0;
         // Around the 1.6 GiB entry: 1.55, 1.65, 1.55, ... GiB for a minute.
         for step in 0..24 {
-            let available = if step % 2 == 0 { 1587 * MIB } else { 1690 * MIB };
+            let available = if step % 2 == 0 {
+                1587 * MIB
+            } else {
+                1690 * MIB
+            };
             if grader.step(&memory(available, total), at(step * 5)) {
                 changes += 1;
             }
@@ -434,7 +438,11 @@ mod tests {
         grader.step(&memory(1500 * MIB, total), at(200));
         assert!(grader.step(&memory(1500 * MIB, total), at(205)));
         for step in 0..24 {
-            let available = if step % 2 == 0 { 1650 * MIB } else { 1900 * MIB };
+            let available = if step % 2 == 0 {
+                1650 * MIB
+            } else {
+                1900 * MIB
+            };
             assert!(!grader.step(&memory(available, total), at(210 + step * 5)));
         }
         assert_eq!(grader.level(LoadKind::Memory), LoadLevel::Elevated);

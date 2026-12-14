@@ -243,18 +243,13 @@ impl Sampler {
             }
             self.stuck = None;
         }
-        if self
-            .paths_at
-            .is_none_or(|at| at.elapsed() >= PATHS_REFRESH)
-        {
+        if self.paths_at.is_none_or(|at| at.elapsed() >= PATHS_REFRESH) {
             self.paths = self.volumes.paths().await;
             self.paths_at = Some(Instant::now());
         }
         let probe = Arc::clone(&self.probe);
         let paths = self.paths.clone();
-        let sample = self
-            .blocking(move || probe.sample(&paths))
-            .await?;
+        let sample = self.blocking(move || probe.sample(&paths)).await?;
         self.grader.step(&sample, chrono::Utc::now());
 
         let memory = self.grader.level(LoadKind::Memory);

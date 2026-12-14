@@ -44,7 +44,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             after_replay: false,
         },
         |load: rein_protocol::HostLoad, _last| {
-            Some(ForwardFrame::transient(ServerFrame::HostLoadChanged { load }))
+            Some(ForwardFrame::transient(ServerFrame::HostLoadChanged {
+                load,
+            }))
         },
     ))
 }

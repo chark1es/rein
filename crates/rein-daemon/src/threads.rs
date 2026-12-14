@@ -10433,8 +10433,7 @@ impl ThreadManager {
                 }
             }
             let deadline = tokio::time::Instant::now() + FORCE_STOP_GRACE;
-            while handle.lock().await.active.is_some() && tokio::time::Instant::now() < deadline
-            {
+            while handle.lock().await.active.is_some() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
