@@ -456,8 +456,8 @@ On a phone the nav bar's back button names the screen under the draft:
 the way down the free space with "on ‹machine› ›" under it (a monitor icon, as
 on T3's phone app). Local or New worktree sits over the composer at the
 bottom, as one tap that switches between them (its icon and the mode, no
-menu; New worktree is its pressed state, and it is locked while a start
-runs). The box asks "Ask anything" and attaches with a plus. Like T3's, the
+menu; it is named by the word it shows, and it and its chords are locked
+while a start runs). The box asks "Ask anything" and attaches with a plus. Like T3's, the
 draft measures the room the heading has between the nav bar and the dock (the
 keyboard, files and a long prompt all take from it): when the heading, its
 row and its padding would not fit, it goes compact (no heading; the project
@@ -468,7 +468,11 @@ machine when compact, where the agent works, attached files and reference
 chips) scrolls in one area that takes what the box and its controls row
 leave; those never shrink, so Start is never covered. When a start from
 origin is refused, its Retry and Start from local branch scroll into view.
-A long project name is ellipsized inside the heading's sentence.
+A long project name is shortened inside the heading's sentence, with the "…"
+right against the words after it (its full name in a tooltip). A refused
+start's actions scroll into view on the desktop too, without taking the
+cursor out of the box. The phone's model and permission row, when wider than
+the screen, fades at its trailing edge to show it scrolls sideways.
 
 On a phone the chooser and the draft are full screen, and the composer's
 controls are one row that scrolls sideways so Start stays in reach.
