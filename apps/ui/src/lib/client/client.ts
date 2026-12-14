@@ -4,6 +4,7 @@ import type {
   DeviceInfo,
   Event,
   HarnessUpdateEvent,
+  HostLoad,
   HostUpdateEvent,
   MachineAppearance,
   ProtoErrorCode,
@@ -843,6 +844,9 @@ export class ReinClient {
    * older hello then overrides. `undefined` while no push came.
    */
   private heldAvailable: { version: string | null } | undefined;
+  /** The machine's load warnings, newest first said (ADR-140). */
+  private hostLoadNow: HostLoad | null = null;
+  private readonly hostLoadListeners = new Set<(load: HostLoad) => void>();
   private holdingAvailable = false;
   private readonly appearanceListeners = new Set<(appearance: MachineAppearance) => void>();
   /** A colour push held for the ready, like `heldAvailable` (ADR-150). */
@@ -1159,6 +1163,15 @@ export class ReinClient {
   onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
     this.availableListeners.add(listener);
     return () => this.availableListeners.delete(listener);
+  }
+
+  /**
+   * This connection's machine's load warnings changed after its hello
+   * (ADR-140). An older daemon never sends it.
+   */
+  onHostLoad(listener: (load: HostLoad) => void): () => void {
+    this.hostLoadListeners.add(listener);
+    return () => this.hostLoadListeners.delete(listener);
   }
 
   /**
@@ -1548,6 +1561,7 @@ export class ReinClient {
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
       const reconnected = this.everReady;
@@ -1657,6 +1671,8 @@ export class ReinClient {
         computerName: hello.computer_name ?? null,
         serverVersion: hello.server_version,
         selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
+        // A push that came after the hello is newer than it.
+        hostLoad: this.hostLoadNow,
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1925,6 +1941,14 @@ export class ReinClient {
         return;
       }
       for (const listener of this.availableListeners) listener(frame.available_version);
+      return;
+    }
+
+    // The machine's load warnings changed (ADR-140); a reconnect's hello
+    // says them again, so nothing is replayed.
+    if (frame.kind === "host_load_changed") {
+      this.hostLoadNow = frame.load;
+      for (const listener of this.hostLoadListeners) listener(frame.load);
       return;
     }
 

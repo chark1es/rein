@@ -414,6 +414,7 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
@@ -670,6 +671,28 @@ async fn rejects_missing_and_wrong_tokens() {
     header_client.hello().await;
 
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hello_says_this_machines_load() {
+    // Every new daemon reports its load (ADR-140), so a client knows it can
+    // show the notice and offer Stop.
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    match client.hello().await {
+        ResponseBody::Hello { host_load, .. } => {
+            assert!(host_load.is_some(), "this daemon reports its load");
+        }
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    // A thread this daemon does not have is refused, not silently ignored.
+    let missing = client
+        .request(ClientRequest::ForceStopAgent {
+            thread_id: rein_protocol::ThreadId::new("thr_missing"),
+            agent_id: None,
+        })
+        .await;
+    assert!(missing.is_err(), "{missing:?}");
 }
 
 #[tokio::test]

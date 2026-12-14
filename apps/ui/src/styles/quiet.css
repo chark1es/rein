@@ -11308,6 +11308,12 @@ button.q-upd-notes {
   flex: none;
   color: var(--fg-3);
 }
+/* A row whose agent the load notice names (ADR-140). */
+.q-row-load {
+  display: inline-flex;
+  flex: none;
+  color: var(--warn);
+}
 /* Outside a project folder, line 2 leads with the project, so it can run
    long: the meta ellipsizes after the branch has given way, and the status
    word always keeps its room. */

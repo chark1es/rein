@@ -23,6 +23,7 @@ import {
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
+import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
   idleProjects,
@@ -297,6 +298,9 @@ export function PhoneInbox() {
         )}
         <div className="h-4" />
       </div>
+      {/* Below the list, not over it: the pill's height comes out of the
+          list's, so the last section stays readable and tappable (ADR-140). */}
+      {noComputer ? null : <PhoneLoadGate />}
     </>
   );
 }

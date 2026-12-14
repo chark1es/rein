@@ -351,12 +351,8 @@ impl Harness for ClaudeCodeHarness {
         }
         command.env("CLAUDE_CODE_ENTRYPOINT", "rein");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // New process group whose id is the child's pid.
-            command.process_group(0);
-        }
+        // Its own process group, and the agent OOM score (ADR-140).
+        crate::agent_process::as_agent(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -714,6 +710,10 @@ impl ClaudeCodeSession {
 
 #[async_trait]
 impl HarnessSession for ClaudeCodeSession {
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
     fn session_instructions_applied(&self) -> bool {
         self.instructions.is_some()
     }

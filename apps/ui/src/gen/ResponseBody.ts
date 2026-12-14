@@ -57,6 +57,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
+import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
@@ -334,6 +335,12 @@ thread_watch?: boolean,
  * reads the list again, as it always did.
  */
 daemon_boot_id?: string, 
+/**
+ * This machine's load warnings (ADR-140); later changes come as
+ * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+ * that predates them omits it, and answers no `ForceStopAgent`.
+ */
+host_load?: HostLoad, 
 /**
  * This machine's Thread groups switch (ADR-145), from a daemon that
  * answers `SetThreadGroup`, `RenameThreadGroup` and

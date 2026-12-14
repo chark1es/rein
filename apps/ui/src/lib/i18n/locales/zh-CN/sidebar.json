@@ -382,6 +382,52 @@
     "moveChatNote": "聊天的文件夹会保留在原处。如果想把它作为项目继续使用，请改选“转为项目”。",
     "move": "移动"
   },
+  "load": {
+    "label": "电脑负载",
+    "title": {
+      "memory": {
+        "elevated": "内存不足",
+        "severe": "内存即将耗尽"
+      },
+      "disk": {
+        "elevated": "磁盘空间不足",
+        "severe": "磁盘空间即将耗尽"
+      },
+      "cpu": {
+        "elevated": "负载过高",
+        "severe": "负载严重过高"
+      }
+    },
+    "memoryFree": "剩余内存 {{size}}",
+    "diskFree": "磁盘剩余 {{size}}",
+    "cpuWaiting": "有任务在等待 CPU",
+    "onComputers": "在 {{computers}} 上",
+    "heaviest": "占用最多",
+    "agentOf": "{{harness}} 智能体",
+    "cores_other": "{{cores}} 个核心",
+    "stop": "停止",
+    "stopping": "正在停止…",
+    "stopped": "已停止",
+    "stopLabel": "停止“{{title}}”的智能体",
+    "stopConfirmTitle": "要停止这个智能体吗？",
+    "stopConfirmBody": "{{computer}} 上“{{title}}”的智能体将停止：正在运行的回合会结束，它启动的所有进程都会关闭。会话会保留，你发送下一条消息时智能体会重新启动。",
+    "stopFailed": "无法停止“{{title}}”的智能体",
+    "showDetails": "显示占用最多的智能体",
+    "hideDetails": "隐藏智能体",
+    "hideMenu": "隐藏此提示",
+    "hide": "隐藏",
+    "hideUntilClear": "直到恢复正常",
+    "hideHour": "1 小时",
+    "hideTomorrow": "直到明天",
+    "hideUntilClearLong": "隐藏，直到恢复正常",
+    "hideHourLong": "隐藏 1 小时",
+    "hideTomorrowLong": "隐藏到明天",
+    "swipeHint": "将提示滑到一旁，可隐藏到恢复正常为止。",
+    "pillLabel": "{{title}}。{{details}}。显示详情",
+    "rowMemory": "内存不足时占用了 {{size}}",
+    "rowMemoryOverloaded": "电脑负载过高时占用了 {{size}} 内存",
+    "rowCpu_other": "电脑负载过高时占用了 {{cores}} 个核心"
+  },
   "settingsNav": {
     "back": "返回对话",
     "backTitle": "返回对话  Esc",

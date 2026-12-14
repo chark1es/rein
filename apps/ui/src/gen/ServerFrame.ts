@@ -4,6 +4,7 @@ import type { Event } from "./Event";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupEvent } from "./HarnessSetupEvent";
 import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
+import type { HostLoad } from "./HostLoad";
 import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
 import type { MachineAppearance } from "./MachineAppearance";
@@ -73,7 +74,11 @@ event: HostUpdateEvent, } | { "kind": "host_update_available",
 /**
  * The version, or `None` when there is none any more.
  */
-available_version: string | null, } | { "kind": "machine_appearance", 
+available_version: string | null, } | { "kind": "host_load_changed", 
+/**
+ * The whole state, as `Hello` would say it now.
+ */
+load: HostLoad, } | { "kind": "machine_appearance", 
 /**
  * What is saved now.
  */

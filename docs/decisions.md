@@ -10386,6 +10386,116 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
   not a route); on the desktop the computer chip's label is the machine's name without T3's
   "on" (the phone shows "on ‹machine›", as T3's phone app does).
 
+## ADR-140: Each computer warns when it runs short of memory, disk or CPU, and names the agents using the most
+
+**Status:** accepted · 2026-12-13
+
+### Context
+
+Agents run builds, test suites and language servers. On a laptop or a small server they can take
+most of the memory, fill the disk or keep every core busy; turns then crawl, fail with odd errors,
+or on Linux the OOM killer picks a process, which can be the daemon. Nothing told the person, and
+nothing said which thread was the cause. T3 Code shows a sidebar notice (a pill on mobile) for low
+memory, low disk and overload, names the heaviest agents with a force stop, flags their threads,
+and lets the notice be hidden until cleared, for an hour or until tomorrow.
+
+### Decision
+
+- **The daemon samples its own machine** every 5 s (`host_load`): available memory
+  (`MemAvailable` on Linux, the kernel's pressure level on macOS, `GlobalMemoryStatusEx` on
+  Windows), free space on each distinct volume under the data folder, the managed project root
+  and every project (`statvfs`, `GetDiskFreeSpaceExW`), and the one-minute load average per core,
+  gated by idle time from `/proc/stat` on Linux. Reads run on a blocking thread with a 10 s
+  deadline; a read that overruns skips samples until it returns, so a stuck network volume
+  never piles up threads.
+- **Levels are graded with hysteresis** (`levels.rs`, pure): none, elevated, severe per kind.
+  Thresholds are a share of the total capped in bytes (memory: 10 %/3 GiB and 5 %/1 GiB; disk:
+  10 %/10 GiB and 3 %/2 GiB) or load per core (1.5 and 3, counted only while under 10 % idle).
+  A level is left only 25 % past its threshold (load: below three quarters; idle: 25 %), a rise
+  must hold for 2 samples and a fall for 3. Each threshold counts its own run of samples ("at
+  least elevated", "at least severe", "at most elevated", "none"), so readings that alternate
+  between elevated and severe still raise elevated. Each kind's problem is dated when it leaves
+  none (`since`), and the date survives elevated ↔ severe. Disk quotes the free space of the
+  volume that earned its level (the worst graded, then the nearest its own warning line, by free
+  space over that line), never a healthier one. While a warning clears, every volume grades fine
+  and none earned it, so no figure is quoted: the nearest to its line could be another volume.
+- **Agents are attributed by process tree** (`agents.rs`, pure): the harness's pid is read once
+  as its session goes live (`HarnessSession::process_id`, kept on the live slot with the OS's
+  start time for it). While memory or CPU is elevated, and only then, the sampler reads the process
+  table (`/proc/<pid>/stat`, or `ps` on macOS) and sums resident memory and CPU-time deltas over
+  each harness's descendants by parent id. A harness nested in another's tree keeps its own
+  subtree; a reused pid (same pid, new start time) starts its rate from nothing. The three
+  heaviest by the resource that is short (memory on a tie, or before a CPU rate exists) are
+  sent, memory rounded up to within an eighth, with `agents_by` naming the measure used. Clients
+  show that figure in the list and on the row marks, so both always agree with the order.
+- **One state, sent on change.** `HostLoad` is in `Hello` and, on change, a transient
+  `HostLoadChanged` frame on the `hosts` topic. A level change goes at once; a change only in the
+  figures or agents waits 30 s after the last update. Each computer reports its own; the client
+  keeps one state per connected computer. It shows a computer's only while its connection is
+  online (a retrying socket hides the notice, the row marks and Stop, and they come back with the
+  connection) and forgets it when the connection goes offline. A focus change replays a kept
+  connection's hello for the front's features, but never its load: a newer push would be undone.
+  The sampler's task is aborted with the daemon's other background tasks at shutdown.
+- **Force stop is one state machine under one deadline.** `ForceStopAgent` (approve scope, like
+  `Interrupt`) first marks the live session's generation as retiring (`force_stopping`). While
+  the slot holds that generation nothing is delivered to it (`advance_queue`, `deliver` and
+  `claim_delivery` all check), so a message queued behind the stopped turn is promoted but held,
+  and runs once, on a fresh session. It then interrupts the running turn, the one it captured
+  (turn and dispatch) under that first lock: if that turn ended while the history was being
+  saved and the next one was promoted, no Stop goes out and the session is simply retired, so
+  the promoted turn is never stopped in its place. The Stop and the turn's
+  settlement share one 3 s deadline, so a wedged adapter holds the request for 3 s, not 6. If
+  the turn ended, the session is retired as an idle one is (ADR-123), the hold is lifted and the
+  held turn advances: the next start waits for the old process to be gone. If not, the harness's
+  process tree is ended (`killpg`, or `taskkill /T` through a held process handle on Windows),
+  but only when the OS still reports the start time recorded at go-live (`/proc/<pid>/stat` on
+  Linux, `proc_pidinfo` on macOS, `GetProcessTimes` on Windows). Pid 0 and 1 are refused, a
+  process never identified is refused and reported as an error, a pid that now names another
+  process (or none) is left alone, and a failed signal is an error, not an ack. After a kill the
+  hold lasts until the pump's exit handling detaches the dead session (30 s at most), then the
+  held turn moves to a fresh session. The OS calls sit behind an `AgentKiller` trait, so tests
+  drive the stuck-turn path with a fake.
+- **A force stop names one agent run.** Each `LoadAgent` carries an opaque `agent_id` (this
+  daemon run's random nonce plus the thread's session generation; generations restart with the
+  daemon, so the nonce keeps an old id from naming a later agent). The client sends it back in
+  `ForceStopAgent`, and under the record lock the daemon refuses with a conflict ("that agent
+  already ended") when another session is live on the thread; with none live it stays a no-op.
+  The UI keys "Stopping"/"Stopped" by that run, so the agent a queued message starts on the same
+  thread is never shown as stopped. Both fields are optional: an older client stops whatever
+  runs, and an older daemon's agents are told apart by thread.
+- **Retiring a session that cannot resume owes its history.** The idle reaper (ADR-123) never
+  ends a session whose harness cannot load or resume it; a force stop has to. So before it
+  retires such a session (a clean retirement) or ends its processes (a forced exit), it sets the
+  durable `handoff_pending` flag, as a harness switch does, and the next turn opens with the
+  bounded handoff of the journaled history. The flag is set under the same record lock that
+  starts the hold, and saved, before the Stop goes out: the Stop alone may end the agent (an ACP
+  adapter that exits on Cancel), and its exit handling then moves the queued turn to a fresh
+  session on its own. A kill that is refused takes it back, but only while the same session is
+  still live.
+- **OOM protection on Linux: only agents move.** Every harness is spawned with
+  `oom_score_adj` 300, written in the child between fork and exec (`agent_process::as_agent`,
+  next to `process_group(0)`), so the harness and everything it ever starts (MCP servers during
+  the handshake, builds, tools) carry it with no window. The daemon does **not** lower its own
+  score. A lowered score is inherited at fork by every other process it starts (terminals and
+  their shells, git, dev servers, previews), and resetting each of those spawn sites is fragile:
+  one missed or future site would shield a runaway build from the OOM killer at the expense of
+  the person's database. Raised agents already go first, and the daemon and its other children
+  keep the ordinary score they were started with. An administrator who sets `OOMScoreAdjust=`
+  on the unit still gets agents at least at 300.
+- **The client notice is lazy.** The startup bundle holds a small store and a gate that asks
+  whether any computer warns; the notice, its words' logic, hide rules and styles load on first
+  use. Hides are per device (`localStorage`), per computer and kind, and record the level and
+  the problem's date: a worse level, a new date or an elapsed time shows it again. The row mark
+  is not hidden with the notice.
+
+### Consequences
+
+- A calm machine costs a handful of small reads every 5 s and no process-table scan.
+- Windows reports memory and disk only, and names no agents; macOS reports memory as a level
+  without a figure. Both are said in docs/load-warnings.md.
+- An older daemon sends no `host_load`, so no notice shows for it and Stop is never offered.
+- The protocol gains one request, one frame and one optional `Hello` field, all additive.
+
 ## ADR-141: The daemon owns a computer's name; every device shows it, and rein-connect keeps a copy
 
 **Status:** Accepted (2026-12-14). Amends ADR-100 (a computer's daemon device takes its name from

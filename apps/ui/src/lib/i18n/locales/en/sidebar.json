@@ -392,6 +392,54 @@
     "moveChatNote": "The chat's folder stays where it is. To keep working in it as a project, choose Turn into project instead.",
     "move": "Move"
   },
+  "load": {
+    "label": "Computer load",
+    "title": {
+      "memory": {
+        "elevated": "Low on memory",
+        "severe": "Almost out of memory"
+      },
+      "disk": {
+        "elevated": "Low on disk space",
+        "severe": "Almost out of disk space"
+      },
+      "cpu": {
+        "elevated": "Overloaded",
+        "severe": "Badly overloaded"
+      }
+    },
+    "memoryFree": "{{size}} of memory left",
+    "diskFree": "{{size}} free on disk",
+    "cpuWaiting": "Work is waiting for the CPU",
+    "onComputers": "On {{computers}}",
+    "heaviest": "Using the most",
+    "agentOf": "{{harness}} agent",
+    "cores_one": "{{cores}} core",
+    "cores_other": "{{cores}} cores",
+    "stop": "Stop",
+    "stopping": "Stopping…",
+    "stopped": "Stopped",
+    "stopLabel": "Stop the agent of {{title}}",
+    "stopConfirmTitle": "Stop this agent?",
+    "stopConfirmBody": "The agent of “{{title}}” on {{computer}} stops: its running turn ends and every process it started is closed. The thread stays, and your next message starts the agent again.",
+    "stopFailed": "Couldn't stop the agent of “{{title}}”",
+    "showDetails": "Show the agents using the most",
+    "hideDetails": "Hide the agents",
+    "hideMenu": "Hide this notice",
+    "hide": "Hide",
+    "hideUntilClear": "Until it clears",
+    "hideHour": "For 1 hour",
+    "hideTomorrow": "Until tomorrow",
+    "hideUntilClearLong": "Hide until it clears",
+    "hideHourLong": "Hide for 1 hour",
+    "hideTomorrowLong": "Hide until tomorrow",
+    "swipeHint": "Swipe the notice aside to hide it until it clears.",
+    "pillLabel": "{{title}}. {{details}}. Show details",
+    "rowMemory": "Using {{size}} while memory is short",
+    "rowMemoryOverloaded": "Using {{size}} of memory while the computer is overloaded",
+    "rowCpu_one": "Using {{cores}} core while the computer is overloaded",
+    "rowCpu_other": "Using {{cores}} cores while the computer is overloaded"
+  },
   "settingsNav": {
     "back": "Back to threads",
     "backTitle": "Back to threads  Esc",
