@@ -322,6 +322,52 @@ describe("DraftHero", () => {
   });
 });
 
+describe("the project's name", () => {
+  /** The name's box: `scroll` wide inside `client`. */
+  function sized(scroll: number, client: number) {
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.matches("[data-draft-project-trigger] > span") ? scroll : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.matches("[data-draft-project-trigger] > span") ? client : 0;
+    });
+  }
+
+  async function focusTrigger(name: string) {
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    await act(async () => {
+      screen.getByRole("button", { name: `Change project (${name})` }).focus();
+    });
+  }
+
+  it("reads in its own direction", () => {
+    render(<DraftHero mode="project" projectName="مشروع" target={null} />);
+    const trigger = screen.getByRole("button", { name: "Change project (مشروع)" });
+    expect(trigger.querySelector("span")?.getAttribute("dir")).toBe("auto");
+  });
+
+  it("shows the full name in a tooltip when it is cut off", async () => {
+    sized(400, 120);
+    const name = "a-project-with-a-very-long-name-indeed";
+    render(<DraftHero mode="project" projectName={name} target={null} />);
+    await focusTrigger(name);
+    const tip = await screen.findByRole("tooltip");
+    expect(tip.textContent).toBe(name);
+  });
+
+  it("shows no tooltip when the whole name fits", async () => {
+    sized(40, 120);
+    render(<DraftHero mode="project" projectName="api" target={null} />);
+    await focusTrigger("api");
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 400)));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
+
 describe("DraftHeroProjectHeading", () => {
   it("is one inline sentence when it fits its box", () => {
     widths(800, { ".q-hero-measure-in": 420 });

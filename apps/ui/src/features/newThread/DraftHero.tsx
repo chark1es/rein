@@ -1,5 +1,12 @@
 import { ChevronRightIcon, FolderGit2Icon, FolderIcon, FolderPlusIcon } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactElement,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import {
   Command,
@@ -9,6 +16,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { shortPath } from "@/features/projects/store";
 import { openNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -173,20 +181,30 @@ export function DraftProjectPicker({
 }) {
   const { t } = useTranslation("dialogs");
   const [open, setOpen] = useState(false);
+  const nameRef = useRef<HTMLSpanElement | null>(null);
   const ariaLabel = t("newThread.changeProjectNamed", { name: label });
   // In whatever type it sits in: the heading's, or the 14 px line under it.
   const className = "q-hero-picker";
+  // The name reads in its own direction (an Arabic or Hebrew project in an
+  // English sentence), as T3's DraftProjectName does.
+  const name = (
+    <span ref={nameRef} dir="auto" className="truncate">
+      {label}
+    </span>
+  );
   if (phone) {
     return (
-      <button
-        type="button"
-        className={className}
-        aria-label={ariaLabel}
-        data-draft-project-trigger=""
-        onClick={() => openNewThread()}
-      >
-        <span className="truncate">{label}</span>
-      </button>
+      <NameTip name={label} nameRef={nameRef}>
+        <button
+          type="button"
+          className={className}
+          aria-label={ariaLabel}
+          data-draft-project-trigger=""
+          onClick={() => openNewThread()}
+        >
+          {name}
+        </button>
+      </NameTip>
     );
   }
   return (
@@ -196,14 +214,16 @@ export function DraftProjectPicker({
       onOpenChange={setOpen}
       container={typeof document === "undefined" ? null : document.body}
     >
-      <PopoverTrigger
-        className={className}
-        aria-label={ariaLabel}
-        data-draft-project-trigger=""
-        data-open={open ? "" : undefined}
-      >
-        <span className="truncate">{label}</span>
-      </PopoverTrigger>
+      <NameTip name={label} nameRef={nameRef} disabled={open}>
+        <PopoverTrigger
+          className={className}
+          aria-label={ariaLabel}
+          data-draft-project-trigger=""
+          data-open={open ? "" : undefined}
+        >
+          {name}
+        </PopoverTrigger>
+      </NameTip>
       <PopoverContent
         side="bottom"
         align="center"
@@ -217,6 +237,41 @@ export function DraftProjectPicker({
         ) : null}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * The project's full name over its picker, only while the name is cut off
+ * (T3 shows it on its trigger too).
+ */
+function NameTip({
+  name,
+  nameRef,
+  disabled = false,
+  children,
+}: {
+  name: string;
+  nameRef: { current: HTMLElement | null };
+  disabled?: boolean;
+  children: ReactElement;
+}) {
+  return (
+    // No type: the trigger keeps its own name ("Change project (…)"), and
+    // the full name describes it.
+    <Tooltip
+      disabled={disabled}
+      // On the page's body, so the heading's text stays the sentence alone.
+      container={typeof document === "undefined" ? null : document.body}
+      onOpenChange={(next, details) => {
+        const node = nameRef.current;
+        if (next && node && node.scrollWidth <= node.clientWidth) details.cancel();
+      }}
+    >
+      <TooltipTrigger render={children} />
+      <TooltipContent side="top">
+        <span dir="auto">{name}</span>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -272,7 +327,7 @@ function DraftProjectList({
               className={cn(row === selected && "bg-fill")}
               onSelect={() => choose(row)}
             >
-              {row.project.name}
+              <span dir="auto">{row.project.name}</span>
             </CommandItem>
           ) : row.kind === "add" ? (
             <CommandItem
@@ -306,7 +361,9 @@ export function PhoneProjectChip({ label }: { label: string }) {
       onClick={() => openNewThread()}
     >
       <FolderIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
-      <span className="truncate">{label}</span>
+      <span dir="auto" className="truncate">
+        {label}
+      </span>
       <ChevronRightIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
     </button>
   );
