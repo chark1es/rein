@@ -149,7 +149,7 @@ export const PANE_NAMESPACES = {
   welcome: ["welcome", "settings", "dialogs"],
   rightPanel: ["ide", "preview", "dialogs"],
   previewPanel: ["preview", "ide"],
-  browser: ["browser", "preview"],
+  browser: ["browser", "preview", "composer"],
   threadPane: [
     "composer",
     "dialogs",
