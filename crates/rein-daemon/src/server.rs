@@ -84,6 +84,8 @@ pub struct AppState {
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
     /// This computer's colour (ADR-150).
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    /// Secret cards and their delivered files (ADR-151).
+    pub secret_requests: Arc<crate::secret_requests::SecretRequests>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
     /// The computer's name on disk and on rein-connect (ADR-141).
@@ -1999,6 +2001,7 @@ impl Connection {
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
+                            secrets: true,
                         })
                     }
                 }

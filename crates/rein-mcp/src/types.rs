@@ -61,6 +61,10 @@ pub struct ToolDefinition {
     /// Safety hints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<ToolAnnotations>,
+    /// Vendor metadata (`_meta`), passed through untouched. MCP Apps
+    /// (ADR-149) read `_meta.ui` from it.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 fn empty_schema() -> Value {
@@ -76,6 +80,7 @@ impl ToolDefinition {
             input_schema,
             output_schema: None,
             annotations: None,
+            meta: None,
         }
     }
 
@@ -445,6 +450,7 @@ pub fn parse_tools(result: &Value) -> Result<(Vec<ToolDefinition>, Option<String
             input_schema,
             output_schema,
             annotations,
+            meta: tool.get("_meta").filter(|meta| meta.is_object()).cloned(),
         });
     }
     let cursor = result

@@ -271,6 +271,38 @@ pub fn limit_alert(auto_resume: bool) -> Option<AgentAlertState> {
     }
 }
 
+/// A secret card waits for the person like a question does (ADR-151), so it
+/// alerts as "needs input" and settles like an answered one. Only the state
+/// leaves the daemon, never the card's text.
+fn secret_card_as_hand(event: Event) -> Event {
+    match event {
+        Event::SecretRequested {
+            thread_id,
+            turn_id,
+            request,
+        } => Event::ApprovalRequested {
+            thread_id,
+            turn_id,
+            approval_id: request.request_id,
+            subagent_id: None,
+            kind: rein_protocol::ApprovalKind::Question,
+            prompt: String::new(),
+            options: Vec::new(),
+        },
+        Event::SecretRequestResolved {
+            thread_id,
+            request_id,
+            ..
+        } => Event::ApprovalResolved {
+            thread_id,
+            approval_id: request_id,
+            option_id: None,
+            by_device: None,
+        },
+        other => other,
+    }
+}
+
 /// Which alertable state an approval hand is.
 pub fn approval_state(kind: rein_protocol::ApprovalKind) -> AgentAlertState {
     if kind == rein_protocol::ApprovalKind::Question {
@@ -731,7 +763,7 @@ impl AgentAlertService {
         if !self.settings.get().await.enabled {
             return;
         }
-        match wire.event {
+        match secret_card_as_hand(wire.event) {
             Event::ThreadUpserted(summary) => {
                 self.release_deferred_finish(&summary).await;
                 if summary.lifecycle.working {
@@ -1567,6 +1599,71 @@ mod tests {
     /// A side chat's answer shows in its parent's panel: its progress never
     /// alerts. A hand it raises still reaches the phone, and answering it
     /// publishes nothing after (ADR-112).
+    /// ADR-151: a secret card alerts as needing input and settles when it
+    /// ends, like a question.
+    #[tokio::test]
+    async fn a_secret_card_alerts_as_needing_input() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let thread_id = ThreadId::new("th_test");
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(thread_id.clone(), summary(&thread_id, None));
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        let now = Utc::now();
+        observe(
+            &service,
+            Event::SecretRequested {
+                thread_id: thread_id.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_1".into(),
+                    label: "GitHub token".into(),
+                    reason: "To push".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                },
+            },
+        )
+        .await;
+        let states: Vec<_> = recorder
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|activity| activity.state)
+            .collect();
+        assert_eq!(states, vec![AgentAlertState::Input]);
+        observe(
+            &service,
+            Event::SecretRequestResolved {
+                thread_id: thread_id.clone(),
+                request_id: "sr_1".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+        )
+        .await;
+        let published = service.published.lock().await;
+        assert!(
+            published
+                .get(&thread_id)
+                .is_none_or(|alerts| alerts.open_hands.is_empty()),
+            "the card's hand stayed open"
+        );
+    }
+
     #[tokio::test]
     async fn a_side_chat_alerts_only_for_a_raised_hand() {
         use rein_protocol::AgentAlertState;

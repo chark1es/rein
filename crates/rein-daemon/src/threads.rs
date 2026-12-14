@@ -5404,6 +5404,34 @@ impl ThreadRecord {
     }
 }
 
+/// The ACP agent snapshot with its `op://` environment values read
+/// (ADR-151). Any other snapshot, or one without references, is unchanged.
+async fn resolve_agent_references(
+    snapshot: Option<rein_harness::InstanceSnapshot>,
+) -> Result<Option<rein_harness::InstanceSnapshot>, rein_mcp::references::ReferenceError> {
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    let Some(agent) = snapshot.payload::<rein_protocol::AcpAgentSpec>() else {
+        return Ok(Some(snapshot));
+    };
+    if !agent
+        .env
+        .values()
+        .any(|value| rein_mcp::references::is_reference(value))
+    {
+        return Ok(Some(snapshot));
+    }
+    let mut agent = agent.clone();
+    agent.env = rein_mcp::references::OnePassword::shared()
+        .resolve_map(&agent.env)
+        .await?;
+    Ok(Some(rein_harness::InstanceSnapshot::new(
+        snapshot.fingerprint().to_owned(),
+        agent,
+    )))
+}
+
 /// When one journaled record was shown, for the copied transcript's own times.
 fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Utc>> {
     match item {
@@ -5818,6 +5846,46 @@ impl ThreadManager {
     /// Names the authority every outside grant is re-checked against.
     pub fn set_grant_authority(&self, authority: Arc<dyn GrantAuthority>) {
         let _ = self.inner.grant_authority.set(authority);
+    }
+
+    /// Journals a secret card an agent opened (ADR-151), on the turn that is
+    /// running. The card holds what the agent wrote, never a value.
+    pub async fn record_secret_request(
+        &self,
+        thread_id: &ThreadId,
+        request: rein_protocol::SecretRequest,
+    ) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        let wire = vec![Event::SecretRequested {
+            thread_id: thread_id.clone(),
+            turn_id: record.turn_id_for_event(),
+            request,
+        }];
+        self.inner
+            .emit(&mut record, Vec::new(), wire)
+            .await
+            .map(drop)
+    }
+
+    /// Journals how a secret card ended (ADR-151).
+    pub async fn record_secret_resolution(
+        &self,
+        thread_id: &ThreadId,
+        request_id: &str,
+        status: rein_protocol::SecretRequestStatus,
+    ) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        let wire = vec![Event::SecretRequestResolved {
+            thread_id: thread_id.clone(),
+            request_id: request_id.to_owned(),
+            status,
+        }];
+        self.inner
+            .emit(&mut record, Vec::new(), wire)
+            .await
+            .map(drop)
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -13929,6 +13997,11 @@ impl Inner {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
     {
+        // A value an agent got from a secret card never reaches the journal
+        // or a client through the transcript (ADR-151).
+        if let Some(redactor) = self.redactor.get() {
+            redactor.redact_transcript(&mut wire);
+        }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
         for event in &domain {
@@ -15788,6 +15861,24 @@ impl Inner {
                 launch_revision,
                 session_memory_request,
             )
+        };
+
+        // `op://` values in an ACP agent's environment are read now, for this
+        // one start, after the command was fingerprinted: the stored
+        // fingerprint names the reference, never the value (ADR-151).
+        let snapshot = match resolve_agent_references(snapshot).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.fail_session(
+                    handle,
+                    Some(generation),
+                    turn,
+                    error.to_string(),
+                    Some("Check it in Settings → Secrets, then send the message again".into()),
+                )
+                .await;
+                return;
+            }
         };
 
         // CLIProxyAPI routing is applied only when the harness's toggle is on.

@@ -11,9 +11,14 @@
 //! whole-prefix rule matches. [`Redactor::title`] removes that tail as well, and
 //! [`Redactor::text_to`] redacts the whole value before it cuts anything.
 
-use std::sync::RwLock;
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use rein_protocol::{Event, Item, ToolCall};
+use serde_json::Value;
 
 use crate::auth::TokenStore;
+use crate::secret_requests::DeliveredValues;
 
 /// Prefixes of every credential rein itself mints. They keep their
 /// pre-rename values: outside clients and agents store these tokens (ADR-066).
@@ -33,6 +38,8 @@ const REIN_TOKEN_PREFIXES: [&str; 5] = [
 #[derive(Default)]
 pub struct Redactor {
     owner_token: RwLock<Option<TokenStore>>,
+    /// Values agents got from secret cards in the last day (ADR-151).
+    delivered: OnceLock<Arc<DeliveredValues>>,
 }
 
 impl Redactor {
@@ -52,9 +59,66 @@ impl Redactor {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokens.clone());
     }
 
+    /// Adds the values agents got from secret cards (ADR-151).
+    pub fn set_delivered(&self, delivered: Arc<DeliveredValues>) {
+        let _ = self.delivered.set(delivered);
+    }
+
+    /// `value` with every value an agent got from a secret card removed.
+    ///
+    /// Only those exact values: a transcript keeps everything else as the
+    /// agent wrote it.
+    pub fn redact_delivered<'a>(&self, value: &'a str) -> Cow<'a, str> {
+        match self.delivered.get() {
+            Some(delivered) => delivered.redact(value),
+            None => Cow::Borrowed(value),
+        }
+    }
+
+    /// Removes delivered secret values from the transcript events a turn
+    /// publishes: streamed text, finished messages and tool calls (their
+    /// summary, input and output), before they are journaled or sent.
+    ///
+    /// A value the agent streams back across two text chunks is not found in
+    /// either chunk; the finished message it ends in is redacted whole.
+    pub fn redact_transcript(&self, events: &mut [Event]) {
+        let Some(delivered) = self.delivered.get() else {
+            return;
+        };
+        if delivered.is_empty() {
+            return;
+        }
+        let text = |value: &mut String| {
+            if let Cow::Owned(redacted) = delivered.redact(value) {
+                *value = redacted;
+            }
+        };
+        let tool = |call: &mut ToolCall| {
+            text(&mut call.summary);
+            if let Some(output) = call.output.as_mut() {
+                text(output);
+            }
+            if let Some(input) = call.input.as_mut() {
+                redact_json(input, &text);
+            }
+        };
+        for event in events {
+            match event {
+                Event::MessageDelta { text: chunk, .. } => text(chunk),
+                Event::ItemCompleted { item, .. } => match item {
+                    Item::Message { text: body, .. } => text(body),
+                    Item::ToolCall { tool_call, .. } => tool(tool_call),
+                    Item::Delegated { .. } => {}
+                },
+                Event::ToolCall { tool_call, .. } => tool(tool_call),
+                _ => {}
+            }
+        }
+    }
+
     /// Removes every credential-shaped value from `value`.
     pub fn redact(&self, value: &str) -> String {
-        let mut output = value.to_owned();
+        let mut output = self.redact_delivered(value).into_owned();
         let owner = self.owner();
         if let Some(token) = owner.as_deref()
             && output.contains(token)
@@ -108,6 +172,16 @@ impl Redactor {
             Some(len) => format!("{}[redacted]", &value[..value.len() - len]),
             None => value.to_owned(),
         }
+    }
+}
+
+/// Applies `text` to every string inside a JSON value.
+fn redact_json(value: &mut Value, text: &impl Fn(&mut String)) {
+    match value {
+        Value::String(string) => text(string),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_json(item, text)),
+        Value::Object(map) => map.values_mut().for_each(|item| redact_json(item, text)),
+        _ => {}
     }
 }
 
@@ -237,6 +311,82 @@ fn trim_partial_token_tail(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-151: a value an agent got from a secret card is removed from
+    /// every transcript event that can echo it, and from outside reads.
+    #[test]
+    fn delivered_secrets_leave_the_transcript() {
+        let data = tempfile::tempdir().unwrap();
+        let service = crate::secret_requests::SecretRequests::open(data.path()).unwrap();
+        let thread = rein_protocol::ThreadId::new("th_1");
+        let secret = ["dlv", &"Q9w".repeat(9)].concat();
+        let _waiting = service.register(
+            &thread,
+            "sr_1",
+            &[rein_protocol::SecretRequestField {
+                name: "token".into(),
+                label: "Token".into(),
+                placeholder: None,
+                secret: true,
+            }],
+        );
+        service
+            .answer(
+                &thread,
+                "sr_1",
+                rein_protocol::SecretAnswer::Save {
+                    values: rein_protocol::SecretValues(
+                        [("token".to_owned(), secret.clone())].into(),
+                    ),
+                },
+            )
+            .unwrap();
+        let redactor = Redactor::new();
+        let turn = rein_protocol::TurnId::new("tu_1");
+        let call = ToolCall {
+            tool_call_id: "call_1".into(),
+            name: "Bash".into(),
+            status: rein_protocol::ToolCallStatus::Completed,
+            summary: format!("echo {secret}"),
+            input: Some(serde_json::json!({"command": format!("echo {secret}"), "n": 1})),
+            output: Some(format!("{secret}\n")),
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            stats: None,
+        };
+        let mut events = vec![
+            Event::MessageDelta {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                item_id: "m".into(),
+                text: format!("here: {secret}"),
+            },
+            Event::ToolCall {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                tool_call: call.clone(),
+            },
+            Event::ItemCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn,
+                item: Item::ToolCall {
+                    item_id: "i".into(),
+                    tool_call: call,
+                },
+                at: None,
+            },
+        ];
+        // Before the redactor knows the values, nothing changes.
+        let untouched = events.clone();
+        redactor.redact_transcript(&mut events);
+        assert_eq!(events, untouched);
+        redactor.set_delivered(service.delivered());
+        redactor.redact_transcript(&mut events);
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains(&secret), "{json}");
+        assert_eq!(json.matches("[redacted]").count(), 7, "{json}");
+        assert_eq!(redactor.redact(&format!("x {secret}")), "x [redacted]");
+    }
 
     #[test]
     fn a_token_at_the_cut_is_removed_with_its_fragment() {
