@@ -45,6 +45,15 @@ on another port. The case of a repository's name counts on a self-hosted server
 (`Team/API` and `team/api` are two projects) but not on GitHub, GitLab, Bitbucket or Codeberg,
 which ignore it. On Windows the home folder matches with either slash and in any case.
 
+**Acting on many threads at once.** A selection (`⌘`/`Ctrl`-click and `⇧`-click on the desktop,
+Select on the phone) and the range action (press Settle and drag) can take in threads from several
+computers (ADR-146). Each computer gets the requests for its own threads, one at a time in the
+list's order, and the computers are asked side by side, so a slow or unreachable computer never
+holds up another. Threads on a computer that refuses or cannot be reached keep their place, and one
+notice says how many did not change on which computer, and why; the rest still get their one Undo.
+rein sends one request per thread, the same ones a single thread's menu sends, so a computer
+running an older rein needs no update for this.
+
 Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
 while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
 still works on the computer in front's threads; another computer's threads can be pinned, but not

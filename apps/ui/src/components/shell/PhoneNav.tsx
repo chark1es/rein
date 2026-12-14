@@ -10,8 +10,10 @@ import {
 import type * as React from "react";
 import { useTranslation } from "react-i18next";
 
+import { PhoneSelectBar } from "@/components/inbox/BulkThreadActions";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemoryOn } from "@/features/memory/store";
+import { useSelectMode } from "@/features/threads/selection";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
 import { isSnoozed, needsAttention } from "@/lib/inbox";
@@ -80,6 +82,11 @@ function active(route: Route, key: string): boolean {
 }
 
 export function PhoneNav() {
+  // Select mode (ADR-146) puts its action bar in the tab bar's place.
+  return useSelectMode() ? <PhoneSelectBar /> : <PhoneTabs />;
+}
+
+function PhoneTabs() {
   const { t } = useTranslation("sidebar");
   const route = useApp((state) => state.ui.route);
   // Every connected computer's threads (ADR-115).

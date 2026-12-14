@@ -465,7 +465,22 @@ approval: McpShareApproval, } | { "type": "mcp_sync_changed",
 /**
  * The status now.
  */
-status: McpSyncStatus, } | { "type": "mcp_share_approval_resolved", 
+status: McpSyncStatus, } | { "type": "mcp_apps_changed", 
+/**
+ * Server name, as it is now.
+ */
+server: string, 
+/**
+ * The server's identity, as [`crate::McpAppRef::server_id`] records
+ * it. A rename keeps it, so an open app finds its server by this
+ * rather than by the name it was shown under. Absent from an older
+ * daemon.
+ */
+server_id?: string, 
+/**
+ * Whether its apps render now.
+ */
+enabled: boolean, } | { "type": "mcp_share_approval_resolved", 
 /**
  * Approval that is no longer pending.
  */

@@ -77,6 +77,8 @@
     "terminal": "ターミナル",
     "terminalMatches": "アプリのテーマに合わせる",
     "terminalToggle": "ターミナルをアプリのテーマに合わせる",
+    "math": "返信内の数式",
+    "mathHint": "この端末で、返信と Markdown プレビュー内の数式を組版します。オフにすると TeX をそのまま表示します。",
     "language": "言語",
     "interfaceLanguage": "表示言語",
     "languageSystem": "システム",

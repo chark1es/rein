@@ -4,6 +4,7 @@ import {
   ArrowDownIcon,
   ArrowDownUpIcon,
   ArrowUpIcon,
+  CircleCheckBigIcon,
   CircleCheckIcon,
   FolderInputIcon,
   FolderPlusIcon,
@@ -64,7 +65,7 @@ import {
   setThreadContinueAfterRestart,
   snoozeThread,
   threadArrangeSupported,
-  threadLifecycleSupported,
+  threadLifecycleFor,
   unsettleThread,
   useApp,
   wakeThread,
@@ -82,16 +83,24 @@ export function ThreadMenuItems({
   thread,
   label,
   shortcuts,
+  onSelectMode,
 }: {
   thread: ThreadSummary;
   /** The group heading, like "Claude Code on atlas". */
   label?: string;
   /** Show the shortcut beside each item (the selected or open thread). */
   shortcuts: boolean;
+  /**
+   * The phone's **Select** (ADR-146), on a list row's menu: picks this row
+   * and starts Select mode. The desktop picks rows with Cmd/Ctrl-click.
+   */
+  onSelectMode?: () => void;
 }) {
   const { t } = useTranslation("sidebar");
   const now = useNow();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
+  // The thread's own computer decides, as on its row: another computer's
+  // daemon may be older or newer than the one in front.
+  const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
   const arrange = useApp((state) => threadArrangeSupported(state));
   // A subagent's child is never continued on its own: its parent decides.
   const restarts = useApp((state) => restartContinueSupported(state)) && !thread.parent_thread_id;
@@ -162,6 +171,11 @@ export function ThreadMenuItems({
     <>
       <MenuGroup>
         {label ? <MenuGroupLabel>{label}</MenuGroupLabel> : null}
+        {inline && onSelectMode ? (
+          <MenuItem icon={<CircleCheckBigIcon />} onSelect={onSelectMode}>
+            {t("select.select")}
+          </MenuItem>
+        ) : null}
         {model.pin === "pin" ? (
           <MenuItem
             icon={<PinIcon />}

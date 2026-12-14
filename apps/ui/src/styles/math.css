@@ -1,0 +1,28 @@
+/* Math in replies (ADR-149). Loaded with KaTeX, only when a reply has math. */
+
+.rein-math .katex {
+  font-size: 1.08em;
+  /* KaTeX draws in the text colour, so it follows the theme. */
+  color: inherit;
+}
+
+/* Display math: its own line, scrolling sideways rather than widening the
+   thread on a phone. */
+.rein-math-display {
+  display: block;
+  max-width: 100%;
+  margin: 0.5em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.125em 0;
+}
+
+.rein-math-display .katex-display {
+  margin: 0;
+}
+
+/* The MathML copy is for screen readers and copying, not for eyes. */
+.rein-math .katex-mathml {
+  position: absolute;
+  clip: rect(1px, 1px, 1px, 1px);
+}

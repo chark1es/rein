@@ -1096,6 +1096,28 @@ pub enum ResponseBody {
         /// Flattened result.
         result: crate::mcp::McpTestCallResult,
     },
+    /// One part of an MCP App's document (ADR-149).
+    McpAppDocument {
+        /// The part and what the document declares.
+        document: crate::mcp::McpAppDocument,
+    },
+    /// What an app may do with one tool (ADR-149).
+    McpAppTool {
+        /// Callability and read-only hint.
+        info: crate::mcp::McpAppToolInfo,
+    },
+    /// An app's tool call result, as the MCP `CallToolResult` (ADR-149).
+    McpAppToolResult {
+        /// `CallToolResult` JSON.
+        #[ts(type = "unknown")]
+        result: serde_json::Value,
+    },
+    /// An app's resource read, as the MCP `resources/read` contents (ADR-149).
+    McpAppResource {
+        /// `contents` array.
+        #[ts(type = "unknown[]")]
+        contents: Vec<serde_json::Value>,
+    },
     /// Remote tool calls waiting for the owner's decision (ADR-037).
     McpApprovals {
         /// Pending requests, oldest first.
@@ -2108,6 +2130,23 @@ pub enum Event {
     McpSyncChanged {
         /// The status now.
         status: crate::mcp_sync::McpSyncStatus,
+    },
+    /// One server's MCP Apps were turned on or off on this computer
+    /// (ADR-149). Transient: open apps of that server on this computer stop
+    /// at once; a reconnecting client learns the switch from the app request
+    /// it makes next.
+    McpAppsChanged {
+        /// Server name, as it is now.
+        server: String,
+        /// The server's identity, as [`crate::McpAppRef::server_id`] records
+        /// it. A rename keeps it, so an open app finds its server by this
+        /// rather than by the name it was shown under. Absent from an older
+        /// daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        server_id: Option<String>,
+        /// Whether its apps render now.
+        enabled: bool,
     },
     /// A pending shared MCP tool call was answered or expired.
     ///

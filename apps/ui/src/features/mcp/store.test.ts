@@ -15,6 +15,7 @@ import {
   loadMcpServers,
   removeMcpServer,
   resetMcpStore,
+  setMcpAppsEnabled,
   setMcpEnabled,
   setMcpRequesterForTests,
 } from "./store";
@@ -41,6 +42,7 @@ function server(patch: Partial<McpServerView> = {}): McpServerView {
     shared_to: [],
     imported_from: "user",
     updated_at: "2026-11-13T10:00:00.000Z",
+    apps_enabled: true,
     ...patch,
   };
 }
@@ -222,6 +224,27 @@ describe("MCP store", () => {
     const toast = lastToast();
     expect(toast?.title).toBe("Couldn't turn off playwright.");
     expect(toast?.description).toContain("The switch is back where it was");
+  });
+
+  it("turns a server's apps off on this computer and back on a refusal (ADR-149)", async () => {
+    setMcpRequesterForTests(() => ok({ type: "mcp_servers", servers: [server()] }));
+    await loadMcpServers();
+    const sent: McpRequest[] = [];
+    setMcpRequesterForTests((request) => {
+      sent.push(request);
+      return ok({ type: "mcp_server", server: server({ apps_enabled: false }) });
+    });
+    expect(await setMcpAppsEnabled("playwright", false)).toBe(true);
+    expect(sent).toEqual([{ type: "set_apps_enabled", name: "playwright", enabled: false }]);
+    expect(getMcpState().servers[0]?.apps_enabled).toBe(false);
+
+    setMcpRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(protoError("internal", "The hub did not answer.", null))),
+    );
+    expect(await setMcpAppsEnabled("playwright", true)).toBe(false);
+    expect(getMcpState().servers[0]?.apps_enabled).toBe(false);
+    expect(lastToast()?.title).toBe("Couldn’t change playwright’s apps");
+    expect(getMcpState().pending["playwright:apps"]).toBeUndefined();
   });
 
   it("words a failure toast in the active language, the daemon's text as sent", async () => {

@@ -77,6 +77,8 @@
     "terminal": "Terminal",
     "terminalMatches": "Matches the app theme",
     "terminalToggle": "Terminal matches the app theme",
+    "math": "Math in replies",
+    "mathHint": "Typeset formulas in replies and Markdown previews on this device. Off shows the TeX as written.",
     "language": "Language",
     "interfaceLanguage": "Interface language",
     "languageSystem": "System",

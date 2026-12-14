@@ -1,0 +1,119 @@
+/* MCP Apps inline in a thread (ADR-149). Loaded with the app frame. */
+
+.q-mcp-app {
+  margin: 4px 0 14px;
+  max-width: 100%;
+}
+
+.q-mcp-app-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+}
+
+/* The app asked for a border (`prefersBorder`). */
+.q-mcp-app.bordered .q-mcp-app-frame {
+  border: 1px solid var(--line);
+}
+
+/* Loading, failure and stopped states: one quiet line where the app goes. */
+.q-mcp-app-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+
+.q-mcp-app-note .q-btn {
+  margin-left: auto;
+}
+
+.q-mcp-app-detail {
+  flex-basis: 100%;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+
+/* What the app asks the person: a tool that changes things, a link, a
+   message. The app controls its frame, so the answer lives out here, under
+   the frame (asking never moves the app), kept in view while the app is. */
+.q-mcp-app-ask {
+  position: sticky;
+  bottom: 8px;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 12px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-sunk);
+}
+
+.q-mcp-app-ask-t {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg);
+}
+
+/* The exact arguments or message: wrapped, scrolled past a few lines. */
+.q-mcp-app-ask-d {
+  max-height: 8.5rem;
+  margin: 0;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.q-mcp-app-ask-d.expanded {
+  max-height: 60vh;
+}
+
+.q-mcp-app-ask-more {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.q-mcp-app-ask-b {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.q-mcp-app-ask .q-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

@@ -295,7 +295,8 @@
   "unpinConfirm": {
     "title": "「{{title}}」のピン留めを外しますか？",
     "titleUntitled": "このスレッドのピン留めを外しますか？",
-    "body": "「ピン留め」から外れます。数秒間は元に戻せます。"
+    "body": "「ピン留め」から外れます。数秒間は元に戻せます。",
+    "titleMany_other": "{{count, number}} 件のスレッドのピン留めを外しますか？"
   },
   "customSnooze": {
     "title": "カスタムスヌーズ",
@@ -482,5 +483,15 @@
     "remote": "リモート",
     "stopped": "停止中",
     "waiting": "シークレット待ち"
+  },
+  "select": {
+    "select": "選択",
+    "count_other": "{{count, number}} 件選択中",
+    "menuLabel_other": "{{count, number}} 件のスレッドを選択中",
+    "withCount": "{{action}}（{{count, number}}）",
+    "clear": "選択を解除",
+    "hint": "スレッドをタップして選択",
+    "bar": "選択したスレッド",
+    "nothing": "これらのスレッドにできる操作はありません"
   }
 }

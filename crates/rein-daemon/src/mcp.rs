@@ -798,6 +798,13 @@ impl McpService {
             self.authorize_tunnel(server, machine, device_id.as_deref(), device)
                 .await?;
         }
+        // An MCP App's request names the upstream revision it was shown by
+        // (ADR-149). This computer runs the server, so it is the one that
+        // checks it: the other computer's copy of the grants may be behind.
+        let revision = params
+            .get(rein_mcp::apps::PEER_REVISION_PARAM)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         match method {
             "initialize" => Ok(json!({
                 "protocolVersion": rein_mcp::negotiate_protocol_version(
@@ -812,6 +819,18 @@ impl McpService {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => {
+                let running = || async {
+                    match &revision {
+                        Some(revision) => {
+                            self.hub.upstream_revision(server).await.as_deref()
+                                == Some(revision.as_str())
+                        }
+                        None => true,
+                    }
+                };
+                if !running().await {
+                    return Err(rein_mcp::apps::app_gone_error(server));
+                }
                 let tools = self
                     .hub
                     .resolved_tools(&scope)
@@ -821,6 +840,11 @@ impl McpService {
                     .filter(|tool| tool.server == server)
                     .map(|tool| serde_json::to_value(&tool.definition).unwrap_or(Value::Null))
                     .collect::<Vec<_>>();
+                // Revisions are never reused: the same one after the listing
+                // means the listing is that upstream's.
+                if !running().await {
+                    return Err(rein_mcp::apps::app_gone_error(server));
+                }
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => {
@@ -831,8 +855,10 @@ impl McpService {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                self.call_shared(server, machine, device_id, device, tool, arguments, &scope)
-                    .await
+                self.call_shared(
+                    server, machine, device_id, device, tool, arguments, revision, &scope,
+                )
+                .await
             }
             "resources/list" => {
                 let resources = self
@@ -859,10 +885,34 @@ impl McpService {
                 let qualified = rein_mcp::hub::encode_resource_uri(server, uri);
                 let contents = self
                     .hub
-                    .read_resource(&scope, &qualified)
+                    .read_resource_at(&scope, &qualified, revision.as_deref())
                     .await
                     .map_err(hub_error)?;
                 Ok(json!({ "contents": contents }))
+            }
+            // A shared app's document, a part at a time, so a large app
+            // crosses the 512 KiB tunnel frame (ADR-149).
+            rein_mcp::apps::PEER_DOCUMENT_METHOD => {
+                let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+                    RpcErrorObject::new(jsonrpc::INVALID_PARAMS, "the app document needs a uri")
+                })?;
+                let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                let digest = params.get("digest").and_then(Value::as_str);
+                let part = self
+                    .hub
+                    .read_shared_app_document(
+                        &scope,
+                        server,
+                        uri,
+                        offset,
+                        digest,
+                        revision.as_deref(),
+                    )
+                    .await
+                    .map_err(hub_error)?;
+                serde_json::to_value(part).map_err(|error| {
+                    RpcErrorObject::new(jsonrpc::INTERNAL_ERROR, error.to_string())
+                })
             }
             "prompts/list" => {
                 let prompts = self
@@ -917,6 +967,7 @@ impl McpService {
         device: [u8; KEY_LEN],
         tool: &str,
         arguments: Value,
+        revision: Option<String>,
         scope: &McpScope,
     ) -> Result<Value, RpcErrorObject> {
         let Some((record, _share)) = self
@@ -962,7 +1013,11 @@ impl McpService {
             return Err(RpcErrorObject::new(jsonrpc::INVALID_REQUEST, error));
         }
         let qualified = names::qualified(server, tool);
-        let context = ToolCallContext::new(scope.clone(), server, DEFAULT_TOOL_TIMEOUT);
+        let mut context = ToolCallContext::new(scope.clone(), server, DEFAULT_TOOL_TIMEOUT);
+        // An app's call runs only on the upstream revision it was shown by.
+        if let Some(revision) = revision {
+            context = context.for_app_revision(revision);
+        }
         let result = self
             .hub
             .call_tool(scope, &qualified, arguments, &context)
@@ -1007,6 +1062,15 @@ impl McpSessionProvider for McpService {
 
     fn revoke_thread(&self, thread_id: &ThreadId) -> usize {
         self.hub.revoke_thread(thread_id)
+    }
+
+    fn take_app_call(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        input: Option<&Value>,
+    ) -> Option<rein_protocol::McpAppRef> {
+        self.hub.take_app_call(thread_id, name, input)
     }
 }
 
@@ -1079,6 +1143,8 @@ pub(crate) fn verified_peer(
 fn hub_error(error: HubError) -> RpcErrorObject {
     match error {
         HubError::Upstream(UpstreamError::Rpc(error)) => error,
+        // The peer maps it back to its own typed refusal (ADR-149).
+        HubError::AppGone(server) => rein_mcp::apps::app_gone_error(&server),
         HubError::Tool(error) => RpcErrorObject::new(error.code, error.message),
         other => RpcErrorObject::new(jsonrpc::INTERNAL_ERROR, other.to_string()),
     }

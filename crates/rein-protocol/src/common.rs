@@ -1469,6 +1469,11 @@ pub struct ToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stats: Option<ToolStats>,
+    /// The MCP App this call rendered (ADR-149): the tool declared a `ui://`
+    /// view and the call went through the hub. `None` for every other tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mcp_app: Option<Box<crate::mcp::McpAppRef>>,
 }
 
 /// What a search counted.

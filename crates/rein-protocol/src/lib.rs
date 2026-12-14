@@ -148,12 +148,12 @@ pub use local_servers::{
     PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
 };
 pub use mcp::{
-    AgentToolSettings, McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle,
-    McpImportCandidate, McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest,
-    McpSecretInput, McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval,
-    McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput,
-    McpTransportView, OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn,
-    OutsideAgentView,
+    AgentToolSettings, McpAppCsp, McpAppDocument, McpAppPermissions, McpAppRef, McpAppToolInfo,
+    McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle, McpImportCandidate,
+    McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest, McpSecretInput,
+    McpServerInput, McpServerStatusKind, McpServerView, McpShareApproval, McpSharePolicy,
+    McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput, McpTransportView,
+    OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn, OutsideAgentView,
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,

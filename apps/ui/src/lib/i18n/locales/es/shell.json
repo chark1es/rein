@@ -688,5 +688,29 @@
       "attention": "Te necesita",
       "working": "Trabajando"
     }
+  },
+  "bulk": {
+    "notConnected": "Ese ordenador no está conectado.",
+    "failed_settle_one": "El hilo no se resolvió",
+    "failed_settle_many": "Se resolvieron {{done, number}} de {{count, number}} hilos",
+    "failed_settle_other": "Se resolvieron {{done, number}} de {{count, number}} hilos",
+    "failed_unsettle_one": "El hilo no se reabrió",
+    "failed_unsettle_many": "Se reabrieron {{done, number}} de {{count, number}} hilos",
+    "failed_unsettle_other": "Se reabrieron {{done, number}} de {{count, number}} hilos",
+    "failed_snooze_one": "El hilo no se pospuso",
+    "failed_snooze_many": "Se pospusieron {{done, number}} de {{count, number}} hilos",
+    "failed_snooze_other": "Se pospusieron {{done, number}} de {{count, number}} hilos",
+    "failed_wake_one": "El hilo no se reactivó",
+    "failed_wake_many": "Se reactivaron {{done, number}} de {{count, number}} hilos",
+    "failed_wake_other": "Se reactivaron {{done, number}} de {{count, number}} hilos",
+    "failed_pin_one": "El hilo no se fijó",
+    "failed_pin_many": "Se fijaron {{done, number}} de {{count, number}} hilos",
+    "failed_pin_other": "Se fijaron {{done, number}} de {{count, number}} hilos",
+    "failed_unpin_one": "El hilo no se desfijó",
+    "failed_unpin_many": "Se desfijaron {{done, number}} de {{count, number}} hilos",
+    "failed_unpin_other": "Se desfijaron {{done, number}} de {{count, number}} hilos",
+    "failedOn_one": "{{count, number}} hilo de {{computer}} no cambió.",
+    "failedOn_many": "{{count, number}} hilos de {{computer}} no cambiaron.",
+    "failedOn_other": "{{count, number}} hilos de {{computer}} no cambiaron."
   }
 }
