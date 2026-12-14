@@ -112,7 +112,10 @@ describe("the phone draft", () => {
     expect(rule(css, ".q-draft-ph-dock .q-draft-comp .q-comp-f")).toMatch(/flex: none/);
   });
 
-  it("keeps the composer at the bottom when the heading is left out", () => {
-    expect(rule(code(phone), ".q-draft-ph-dock.short")).toMatch(/margin-top: auto/);
+  it("gives the heading the room the dock leaves, without the heading sizing it", () => {
+    const css = code(phone);
+    expect(rule(css, ".q-draft-ph-room")).toMatch(/flex: 1 1 0/);
+    expect(rule(css, ".q-draft-ph-hero")).toMatch(/position: absolute/);
+    expect(rule(css, ".q-draft-ph-hero.measuring")).toMatch(/visibility: hidden/);
   });
 });

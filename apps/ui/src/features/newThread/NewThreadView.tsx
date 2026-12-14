@@ -207,6 +207,56 @@ function fitDraftBox(element: HTMLTextAreaElement, phone: boolean): void {
   element.style.height = `${Math.max(min, Math.min(element.scrollHeight, 208))}px`;
 }
 
+/** The phone heading's padding above and below (T3's hero scroll view). */
+const PHONE_HERO_PADDING = 24;
+/** The row under the phone heading (machine, a chat's "No project") and the gap above it. */
+const PHONE_HERO_ROW = 44 + 20;
+/** How much more room than it needs the heading wants before it comes back. */
+const PHONE_HERO_HYSTERESIS = 16;
+
+/**
+ * Whether the phone draft shows its heading (T3 Code's new-task screen) or
+ * goes compact, from the room the heading has: the height between the nav
+ * bar and the dock, measured, as T3 measures the room left after its header
+ * and keyboard. The heading needs its own lines, the row under them and its
+ * padding; with less, the draft goes compact and the project and machine
+ * row joins the dock. Coming back needs that room plus a margin, counting
+ * the row the dock gives up, so the two never alternate. `initial` is the
+ * first paint's guess, before anything is measured.
+ */
+function usePhoneHeroRoom(initial: boolean, active: boolean) {
+  const roomRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const contextRef = useRef<HTMLDivElement | null>(null);
+  const [compact, setCompact] = useState(initial);
+  useLayoutEffect(() => {
+    const room = roomRef.current;
+    const body = bodyRef.current;
+    if (!active || !room || !body) return;
+    const decide = () => {
+      const heading = body.querySelector("h1");
+      const available = room.clientHeight;
+      const lines = heading?.offsetHeight ?? 0;
+      // Nothing laid out yet (hidden, or no layout engine): keep the guess.
+      if (available === 0 && lines === 0) return;
+      const need = lines + PHONE_HERO_ROW + 2 * PHONE_HERO_PADDING;
+      setCompact((current) => {
+        if (!current) return available < need;
+        // The row over the composer (and its gap) comes back to the heading.
+        const freed = (contextRef.current?.offsetHeight ?? 44) + 6;
+        return available + freed < need + PHONE_HERO_HYSTERESIS;
+      });
+    };
+    decide();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(decide);
+    observer.observe(room);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [active]);
+  return { compact, roomRef, bodyRef, contextRef };
+}
+
 /** Something outside the draft that takes typing has the cursor. */
 function editableOutsideDraft(): boolean {
   const active = document.activeElement;
@@ -240,11 +290,12 @@ export function NewThreadView() {
   const localHostId = useApp((state) => state.localHostId);
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
-  // Too short for the heading: T3 Code goes compact when under 380 px is
-  // left for it, which here is a window of 440 px or less once rein's
-  // 44 px nav bar and the dock's edges are taken. The project and machine
-  // then sit over the composer instead.
-  const short = useMediaQuery("(max-height: 440px)");
+  // The phone's heading or T3 Code's compact draft, decided by the room the
+  // heading really has (see `usePhoneHeroRoom`); a window of 440 px or less
+  // (T3's 380 px plus rein's nav bar) is only the first paint's guess.
+  const shortWindow = useMediaQuery("(max-height: 440px)");
+  const heroRoom = usePhoneHeroRoom(shortWindow, open && isPhone);
+  const short = heroRoom.compact;
   // Where this draft was opened. A start that fails moves the route to the
   // start screen under the draft; one opened over a thread still closes.
   const [openedOnStart, setOpenedOnStart] = useState<boolean | null>(null);
@@ -1773,18 +1824,31 @@ export function NewThreadView() {
           <span className="ttl">{title}</span>
           <span className="q-ph-nav-actions" />
         </div>
-        {short ? null : (
-          <div className="q-draft-ph-hero">
-            <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
-              {chat ? <PhoneProjectChip label={targetName} /> : null}
-              {machine}
-            </PhoneDraftHero>
+        {/* The room between the nav bar and the dock. The heading is laid
+            out inside it without sizing it, so its height is the room the
+            heading has; compact keeps the heading there unseen, to measure. */}
+        <div ref={heroRoom.roomRef} className="q-draft-ph-room">
+          <div
+            className={cn("q-draft-ph-hero", short && "measuring")}
+            aria-hidden={short || undefined}
+            inert={short || undefined}
+          >
+            <div ref={heroRoom.bodyRef}>
+              <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
+                {short ? null : (
+                  <>
+                    {chat ? <PhoneProjectChip label={targetName} /> : null}
+                    {machine}
+                  </>
+                )}
+              </PhoneDraftHero>
+            </div>
           </div>
-        )}
-        <div className={cn("q-draft-ph-dock", short && "short")}>
+        </div>
+        <div className="q-draft-ph-dock">
           {notes}
           {short ? (
-            <div className="q-draft-strip" data-testid="draft-context">
+            <div ref={heroRoom.contextRef} className="q-draft-strip" data-testid="draft-context">
               <PhoneProjectChip label={targetName} />
               {machine}
             </div>

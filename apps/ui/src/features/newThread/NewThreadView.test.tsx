@@ -2434,6 +2434,71 @@ describe("NewThreadView drafts", () => {
     ).toBeTruthy();
   });
 
+  it("measures the heading's room, goes compact when it is short and comes back with a margin", async () => {
+    // The heading is 64 px of text: with its row (64) and padding (48) it
+    // needs 176 px of room.
+    let room = 300;
+    // Every observer the draft makes (the heading's room, the box's width).
+    const callbacks: Array<() => void> = [];
+    const notify = () => {
+      for (const callback of callbacks) callback();
+    };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const heights = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-draft-ph-room") ? room : 0;
+      });
+    const offsets = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === "H1") return 64;
+        return this.getAttribute("data-testid") === "draft-context" ? 44 : 0;
+      });
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const compact = () => screen.queryByTestId("draft-context") !== null;
+      expect(compact()).toBe(false);
+      expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+
+      // Files and a long prompt take the room: under 176 px, compact.
+      room = 150;
+      act(() => notify());
+      expect(compact()).toBe(true);
+      expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+
+      // Giving the row back would make 190 px: not the 192 it waits for.
+      room = 140;
+      act(() => notify());
+      expect(compact()).toBe(true);
+
+      // 150 + 50 = 200 px: the heading comes back, whole.
+      room = 150;
+      act(() => notify());
+      expect(compact()).toBe(false);
+      expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+    } finally {
+      heights.mockRestore();
+      offsets.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     [568, "a 320×568 phone"],
     [508, "a 390×508 phone with its keyboard up"],

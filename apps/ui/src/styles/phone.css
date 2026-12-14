@@ -264,9 +264,16 @@
      heading centred in the space between the nav bar and the composer
      (a third above, two thirds below), and the workspace row over the
      composer at the bottom. */
-  .q-draft-ph-hero {
-    flex: 1;
+  /* The room for the heading: whatever the dock leaves. Its content is laid
+     out inside it absolutely, so it never sizes the room it is measured by. */
+  .q-draft-ph-room {
+    position: relative;
+    flex: 1 1 0;
     min-height: 0;
+  }
+  .q-draft-ph-hero {
+    position: absolute;
+    inset: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -281,6 +288,10 @@
     content: "";
     flex-grow: 2;
   }
+  /* Compact: the heading stays, unseen, so its room can be measured. */
+  .q-draft-ph-hero.measuring {
+    visibility: hidden;
+  }
   /* The dock fits the room it has: what does not fit gives way inside the
      composer (the files scroll, then the box), so Start is always on screen. */
   .q-draft-ph-dock {
@@ -290,10 +301,6 @@
     flex-direction: column;
     gap: 6px;
     padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
-  }
-  /* No heading above it: the composer still waits at the bottom. */
-  .q-draft-ph-dock.short {
-    margin-top: auto;
   }
   .q-draft-ph-dock .q-draft-notes {
     position: static;
