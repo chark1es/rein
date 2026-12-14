@@ -387,8 +387,9 @@ describe("every computer at once (ADR-115)", () => {
     it("hides a computer's warning while its socket is down and shows it again when back", async () => {
       const loads = await import("@/features/hostLoad/hostLoadStore");
       const laptop = await laptopSays(warning);
-      expect(loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local")).not
-        .toBeNull();
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).not.toBeNull();
       // The socket dropped; the client retries.
       for (const listener of laptop.handlers.status) {
         listener({ ...online(), status: "degraded", attempt: 1 });
