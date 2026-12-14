@@ -113,12 +113,14 @@ jobs:
               # The website's image and the policy its /privacy/ page renders.
               - 'deploy/site.*'
               - 'PRIVACY.md'
-            # The desktop and mobile shells are their own Cargo workspaces with
-            # no path dependency on crates/*; tauri-desktop tests both.
+            # The desktop and mobile shells are their own Cargo workspaces; their
+            # one path dependency on crates/* is the preview forward (ADR-158).
+            # tauri-desktop tests both.
             desktop:
               - *ci
               - 'apps/desktop/**'
               - 'apps/mobile/**'
+              - 'crates/rein-port-forward/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'
@@ -133,6 +135,9 @@ jobs:
               - 'apps/mobile/**'
               - 'scripts/mobile-android.sh'
               - 'scripts/gradle-maven-mirror.sh'
+              # Native code the phone compiles from outside apps/mobile (ADR-158).
+              - 'apps/desktop/src-tauri/src/port_forward.rs'
+              - 'crates/rein-port-forward/**'
               - 'rust-toolchain.toml'
               - '.cargo/**'
             ios:
@@ -140,6 +145,9 @@ jobs:
               - *js
               - 'apps/mobile/**'
               - 'scripts/mobile-ios-notifications.sh'
+              # Native code the phone compiles from outside apps/mobile (ADR-158).
+              - 'apps/desktop/src-tauri/src/port_forward.rs'
+              - 'crates/rein-port-forward/**'
               - 'rust-toolchain.toml'
               - '.cargo/**'
             # Helm, the shell scripts it syntax-checks, and actionlint over every
@@ -353,7 +361,7 @@ jobs:
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
 
   wasm:
     name: Browser transport wasm is current
@@ -713,6 +721,10 @@ jobs:
           [[ "${first}" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256: ${first}" >&2; exit 1; }
           [[ "${first}" == "${second}" ]] || { echo "changed between runs: ${second}" >&2; exit 1; }
           node scripts/ota-fingerprint.mjs --env | grep -Eq '^REIN_OTA_EMBEDDED_ID=[0-9]+-[0-9a-f]{12}$'
+      # Native code the phone compiles from outside its folder (a `#[path]`
+      # module, a path dependency) must count toward that fingerprint.
+      - name: The phone's fingerprint covers every native source it compiles
+        run: node scripts/ota-fingerprint.mjs --self-test
       # The publish check and the phone refuse the same HTML (ADR-120); the
       # phone's side reads the same cases in its Rust tests.
       - name: The publish-side inline-script check agrees with the phone

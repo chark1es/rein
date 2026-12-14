@@ -95,6 +95,8 @@ vi.mock("@/lib/store/appStore", () => ({
   visitThread: mock.visitThread,
   rewindRefusal: () => null,
   filesRewindAvailable: () => false,
+  // The phone sheet asks the computer for the thread's dev servers (ADR-158).
+  onClientChange: () => () => undefined,
   restartContinueSupported: () => false,
   continueThread: vi.fn(async () => true),
   planRewind: vi.fn(async () => ({
@@ -107,9 +109,13 @@ vi.mock("@/lib/store/appStore", () => ({
   consumeComposerRestore: vi.fn(),
   editQueuedMessage: async () => true,
   setUi: () => undefined,
-  getClient: () => {
-    throw new Error("The test never reads the workspace.");
-  },
+  // The workspace is never read; the phone sheet only asks for the thread's
+  // dev servers (ADR-158), which this client never answers.
+  getClient: () => ({
+    localServers: false,
+    onReady: () => () => undefined,
+    request: () => new Promise(() => undefined),
+  }),
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({

@@ -26,6 +26,7 @@ pub(super) mod host_load;
 pub(super) mod host_update;
 pub(super) mod hosts;
 pub(super) mod import;
+pub(super) mod local_servers;
 pub(super) mod machine_appearance;
 pub(super) mod mcp;
 pub(super) mod memory;
@@ -121,6 +122,7 @@ declare_services! {
     ThreadLifecycle => thread_lifecycle,
     ThreadExtras => thread_extras,
     Hosts => hosts,
+    LocalServers => local_servers,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
     Workflows => workflows,

@@ -1569,6 +1569,14 @@
       "outsideOffHint": "Every grant is revoked and every waiting sign-in is dropped.",
       "outsideOnFailed": "Couldn't turn on outside agents.",
       "outsideOffFailed": "Couldn't turn off outside agents."
+    },
+    "previewTunnel": {
+      "title": "Preview tunnel",
+      "hint": "Lets your other devices open the dev servers this computer’s threads start, through the same encrypted connection. A device needs terminal access to use it.",
+      "label": "Preview tunnel",
+      "on": "On: other devices can open this computer’s dev servers.",
+      "off": "Off: dev servers open only on this computer.",
+      "adminOnly": "Only a device with admin access can change this."
     }
   },
   "hostUpdate": {

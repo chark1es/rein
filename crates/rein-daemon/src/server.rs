@@ -162,6 +162,8 @@ pub struct AppState {
     pub workflows: Arc<crate::workflows::WorkflowService>,
     /// Whether this machine is usually on (ADR-115).
     pub uptime: Arc<crate::uptime::UptimeTracker>,
+    /// Dev servers threads started, and the preview tunnel setting (ADR-158).
+    pub local_servers: Arc<crate::local_servers::LocalServerService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1235,6 +1237,9 @@ struct Connection {
     /// This connection as harness setup tells clients apart: a sign-in's
     /// prompt goes only to the connection that started it (ADR-116).
     setup_client: Arc<crate::harness_setup::SetupClient>,
+    /// The preview tunnels this connection opened and the thread whose
+    /// dev servers it follows (ADR-158).
+    local_servers: Arc<crate::local_servers::ConnectionServers>,
 }
 
 impl Connection {
@@ -1717,6 +1722,7 @@ where
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
         thread_watch: Arc::default(),
         setup_client,
+        local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1763,6 +1769,9 @@ where
     for handle in service_forwards {
         handle.abort();
     }
+    // Before the writer is awaited: a tunnel open still checking or dialling
+    // holds a sender of the writer's queue, so only this stops it (ADR-158).
+    connection.local_servers.close();
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection
@@ -1949,6 +1958,24 @@ impl Connection {
             return None;
         }
 
+        // A dev-server watch waits for a scan, and a tunnel for a dial
+        // (ADR-158); answer them from their own task.
+        if handlers::local_servers::defers_reply(&body) {
+            handlers::local_servers::spawn_deferred(
+                id,
+                body,
+                handlers::local_servers::Deferred {
+                    service: Arc::clone(&self.state.local_servers),
+                    devices: Arc::clone(&self.state.devices),
+                    origin: self.origin.clone(),
+                    servers: Arc::clone(&self.local_servers),
+                    tx: self.tx.clone(),
+                    frame_limit: self.frame_limit(),
+                },
+            );
+            return None;
+        }
+
         // Adding a skills.sh package runs the skills CLI, which downloads;
         // answer it from its own task so this socket keeps serving frames.
         if let Some(host) = handlers::skills::defers_reply(&body) {
@@ -2129,6 +2156,7 @@ impl Connection {
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
+                            local_servers: true,
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
@@ -3209,12 +3237,38 @@ impl Connection {
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error.into_proto()))),
                 }
             }
+            // Preview tunnel bytes and credit (ADR-158). Stream ids are this
+            // connection's own, so a frame can only reach a tunnel it opened;
+            // the scope is checked again because the device's grant can
+            // change while the tunnel is open.
+            BinaryKind::TunnelData | BinaryKind::TunnelAck => {
+                if let Err(error) = crate::remote::authorize_scope(
+                    &self.state.devices,
+                    &self.origin,
+                    PairScope::Terminal,
+                ) {
+                    self.local_servers.tunnels.close(frame.stream_id);
+                    return Some(Outbound::Text(binary_error_frame(seq, error)));
+                }
+                if frame.kind == BinaryKind::TunnelAck {
+                    self.local_servers.tunnels.ack(frame.stream_id, frame.seq);
+                    return None;
+                }
+                match self
+                    .local_servers
+                    .tunnels
+                    .data(frame.stream_id, frame.payload)
+                {
+                    Ok(()) => None,
+                    Err(error) => Some(Outbound::Text(binary_error_frame(seq, error))),
+                }
+            }
             other => Some(Outbound::Text(binary_error_frame(
                 seq,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input and blob_chunk; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data and tunnel_ack; output is daemon-to-client",
                 ),
             ))),
         }
@@ -4427,7 +4481,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
-            tx,
+            tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             chunks: HashMap::new(),
@@ -4436,8 +4490,125 @@ mod tests {
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
+            local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
         };
         (connection, rx)
+    }
+
+    /// A listener that accepts and holds every connection, for tunnels.
+    async fn holding_listener() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        address
+    }
+
+    /// The tunnel frame `kind` for `stream_id`, as a client sends it.
+    fn tunnel_frame(kind: BinaryKind, stream_id: u32) -> Vec<u8> {
+        let mut frame = BinaryFrame::new(kind, stream_id, 0);
+        if kind == BinaryKind::TunnelData {
+            frame.payload = b"GET / HTTP/1.1\r\n".to_vec();
+        }
+        frame.encode()
+    }
+
+    /// Asserts `reply` is the binary error a missing `terminal` scope gets,
+    /// and that the tunnel's close frame followed.
+    async fn assert_refused_and_closed(
+        reply: Option<Outbound>,
+        rx: &mut mpsc::Receiver<Outbound>,
+        stream_id: u32,
+    ) {
+        let Some(Outbound::Text(text)) = reply else {
+            panic!("expected an error frame, got {reply:?}");
+        };
+        match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+            ServerFrame::Event {
+                event: Event::Error { message, .. },
+                ..
+            } => assert!(message.contains("`terminal` permission"), "{message}"),
+            other => panic!("expected an error event, got {other:?}"),
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(Outbound::Text(text)) => {
+                        if let Ok(ServerFrame::TunnelClosed { stream_id: id, .. }) =
+                            serde_json::from_str::<ServerFrame>(&text)
+                        {
+                            return id;
+                        }
+                    }
+                    Some(Outbound::Binary(_)) => {}
+                    None => panic!("the connection closed"),
+                }
+            }
+        })
+        .await
+        .expect("a close frame");
+        assert_eq!(closed, stream_id);
+    }
+
+    #[tokio::test]
+    async fn tunnel_frames_from_a_device_without_terminal_are_refused_and_close_it() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let viewer = [21u8; 32];
+        state
+            .devices
+            .insert_scoped("dev_view", viewer, vec![PairScope::View])
+            .unwrap();
+        let address = holding_listener().await;
+        for kind in [BinaryKind::TunnelData, BinaryKind::TunnelAck] {
+            let (mut connection, mut rx) = replay_connection(&state, 64);
+            connection.origin = SessionOrigin::secure(viewer);
+            // A tunnel the connection holds, however it came to hold it.
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let tunnels = &connection.local_servers.tunnels;
+            let id = tunnels.start(stream, state.local_servers.tunnel_watch());
+            let reply = connection.handle_binary(&tunnel_frame(kind, id));
+            assert_refused_and_closed(reply, &mut rx, id).await;
+            assert_eq!(connection.local_servers.tunnels.open_count(), 0, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_closes_on_its_next_frame_once_terminal_is_taken_away() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let operator = [22u8; 32];
+        let grant = |scopes| {
+            state
+                .devices
+                .insert_scoped("dev_operator", operator, scopes)
+                .unwrap();
+        };
+        let address = holding_listener().await;
+        for kind in [BinaryKind::TunnelData, BinaryKind::TunnelAck] {
+            grant(vec![PairScope::View, PairScope::Terminal]);
+            let (mut connection, mut rx) = replay_connection(&state, 64);
+            connection.origin = SessionOrigin::secure(operator);
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let id = connection
+                .local_servers
+                .tunnels
+                .start(stream, state.local_servers.tunnel_watch());
+            // Allowed while the grant holds.
+            assert!(
+                connection
+                    .handle_binary(&tunnel_frame(BinaryKind::TunnelData, id))
+                    .is_none()
+            );
+            assert_eq!(connection.local_servers.tunnels.open_count(), 1);
+            // Paired again without `terminal`: the open tunnel goes with it.
+            grant(vec![PairScope::View]);
+            let reply = connection.handle_binary(&tunnel_frame(kind, id));
+            assert_refused_and_closed(reply, &mut rx, id).await;
+            assert_eq!(connection.local_servers.tunnels.open_count(), 0, "{kind:?}");
+        }
     }
 
     #[tokio::test]
