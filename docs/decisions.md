@@ -10442,7 +10442,11 @@ scopes it holds
 (an unpaired daemon holds `admin` on the account's machines by default) (else
 `machine_rename_forbidden`); and the name passes `normalize_computer_name` (else
 `invalid_machine_name`). The name rule applies once the target is known to be a computer: under
-Devices, a row that is not a live computer's daemon keeps the device rule (120 bytes). A refused
+Devices, a row that is not a live computer's daemon keeps the device rule (120 bytes). The app
+draws the same line: a daemon row is the computer only when the machine's `daemon_device_id` is
+that row, so an old install's row that still carries the machine id is renamed, checked and
+relabelled as an ordinary device, and a computer's new name relabels only its current daemon's
+row. A refused
 rename changes neither row and broadcasts nothing. A blank name
 names the machine after the first host its daemon reported. rein-connect then pushes
 `RelayServerEvent::MachineRenamed` to every device of the account, so machine lists change without
@@ -10451,8 +10455,8 @@ waiting for the next read. Older daemons log the unknown event and go on; older 
 **Signing in again never renames the computer.** A daemon signs in under its computer's name (or,
 with none, its host name, the Windows computer's inside WSL, as before: a distribution's name such
 as "Ubuntu" is the same on every PC). A sign-in finds its machine by its own daemon, or by name only
-when no live daemon holds that machine (none, revoked, or without a live session, as after a
-reinstall with a new key); otherwise it gets a machine of its own. Before, a name match moved a
+when no live daemon holds that machine (none, revoked, or without a live session, as after
+signing out, or after a reinstall once the old install's sign-in has lapsed (30 days)); otherwise it gets a machine of its own. Before, a name match moved a
 machine to the newcomer even while another daemon was signed in to it, so two PCs with the same
 name took over each other's machine. When the sign-in finds the machine already there,
 rein-connect leaves the machine's name alone: a device may have renamed it while the computer was

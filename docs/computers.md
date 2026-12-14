@@ -105,6 +105,9 @@ device no longer updates rein or its harnesses there either: Settings → Harnes
 column say it was removed here, and Update all leaves it out. **Add back** in the same row connects
 to it again. Signing out forgets the list.
 
+A computer wiped or reinstalled without `reind logout` first shows up as a new computer; remove
+the old one in **Settings → Devices**.
+
 ## New threads
 
 The new-thread chooser lists every connected computer's projects; while more than one is
