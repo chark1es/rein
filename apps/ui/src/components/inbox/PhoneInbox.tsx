@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { MachineMark } from "@/components/common/MachineMark";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
 import {
@@ -22,7 +23,7 @@ import {
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
-import { useGroupPlace } from "@/features/projects/SidebarProjects";
+import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
   idleProjects,
   isFolderClosed,
@@ -318,6 +319,7 @@ function PhoneFolder({
 }) {
   const { t } = useTranslation("sidebar");
   const place = useGroupPlace(group, hosts);
+  const colors = useGroupColors(group);
   // A closed folder still shows the open thread, as T3 keeps it.
   const shown = shelfRows(group.threads, !closed, revealId);
   const you = group.threads.some((thread) => needsAttention(thread, now));
@@ -337,6 +339,13 @@ function PhoneFolder({
           )}
         </span>
         <span className="nm">{group.name}</span>
+        {colors.length > 0 ? (
+          <span className="q-pg-mcs">
+            {colors.map((color) => (
+              <MachineMark key={color} color={color} />
+            ))}
+          </span>
+        ) : null}
         <span className="hn">{place}</span>
         <span className="grow" />
         {closed ? (

@@ -2671,6 +2671,15 @@ pub enum ClientRequest {
         /// Host to ask.
         host: HostId,
     },
+    /// Sets this computer's colour (ADR-150), or clears it with `None`.
+    ///
+    /// Answered with [`crate::ResponseBody::MachineAppearance`]; every
+    /// connected client also hears [`crate::ServerFrame::MachineAppearance`].
+    /// Only a daemon whose hello says `machine_appearance` understands it.
+    SetMachineAppearance {
+        /// The new look.
+        appearance: crate::MachineAppearance,
+    },
 }
 
 impl ClientRequest {
@@ -2928,7 +2937,8 @@ impl ClientRequest {
             | Self::SetScheduleEnabled { .. }
             | Self::RunScheduleNow { .. }
             | Self::RotateScheduleWebhook { .. }
-            | Self::GetScheduleWebhookUrl { .. } => Admin,
+            | Self::GetScheduleWebhookUrl { .. }
+            | Self::SetMachineAppearance { .. } => Admin,
             Self::Mcp { request } => match request {
                 crate::mcp::McpRequest::ListServers
                 | crate::mcp::McpRequest::ListTools { .. }
@@ -3136,6 +3146,13 @@ mod tests {
             // Reading what each agent needs is a view; installing software
             // and signing an agent in to an account are the owner's (ADR-116).
             (ClientRequest::GetHarnessSetup, View),
+            // A computer's colour shows on every device, so it is the owner's.
+            (
+                ClientRequest::SetMachineAppearance {
+                    appearance: crate::MachineAppearance::default(),
+                },
+                Admin,
+            ),
             (
                 ClientRequest::InstallHarness {
                     harness: HarnessKind::Codex,

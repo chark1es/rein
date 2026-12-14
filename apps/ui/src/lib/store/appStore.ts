@@ -21,6 +21,7 @@ import type {
   HostId,
   HostSummary,
   LimitStatus,
+  MachineColor,
   ProtoError,
   QueueAction,
   QueuedMessage,
@@ -59,6 +60,7 @@ import { topOfRunOrderKey } from "@/lib/orderKey";
 import { needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
+import { applyAppearance, themeColorFor } from "@/lib/theme/appearance";
 import {
   applyDrop,
   type DropPlan,
@@ -104,10 +106,12 @@ import {
   machineIdOf,
   machineKeyFor,
   readAlwaysOn,
+  readMachineColors,
   scopedThreadId,
   splitThreadId,
   writeAlwaysOn,
   writeLastNewThreadMachine,
+  writeMachineColor,
 } from "./machines";
 import {
   createThreadLog,
@@ -622,9 +626,10 @@ export function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = resolved;
   // Every theme-color meta follows the app's theme, including the hosted
   // build's light/dark pair, so a theme that differs from the system's
-  // still colours the status bar to match the page.
+  // still colours the status bar to match the page. A theme other than
+  // Quiet brings its own page colour (ADR-150).
   for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
-    meta.content = THEME_COLOR[resolved];
+    meta.content = themeColorFor(resolved);
   }
 }
 
@@ -1871,6 +1876,7 @@ export function startConnection(): void {
   }
 
   applyTheme(getState().ui.theme);
+  applyAppearance();
   applyTerminalTheme();
   installCacheSaving();
   // Saved threads render while the socket opens; their cursor lets the first
@@ -2067,11 +2073,17 @@ function withMachineInfo(
       patch.alwaysOn !== undefined
         ? patch.alwaysOn
         : (known?.alwaysOn ?? readAlwaysOn()[key] ?? null),
+    color:
+      patch.color !== undefined ? patch.color : (known?.color ?? readMachineColors()[key] ?? null),
   };
+  const colorSupported = patch.colorSupported ?? known?.colorSupported;
+  if (colorSupported !== undefined) next.colorSupported = colorSupported;
   if (
     known &&
     known.name === next.name &&
     known.alwaysOn === next.alwaysOn &&
+    known.color === next.color &&
+    known.colorSupported === next.colorSupported &&
     known.kind === next.kind
   ) {
     return machines;
@@ -2136,6 +2148,8 @@ function wireClient(app: ReinClient): void {
       setState({ ...state, threadGroups: enabled });
     }
   });
+  // Another device changed this computer's colour (ADR-150).
+  app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
   app.onEvent((envelope) => {
     enqueueEvent(envelope, app);
@@ -2257,11 +2271,50 @@ function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
   const ownHost = local
     ? info.hosts.find((host) => host.host_id === info.localHostId)?.name
     : undefined;
+  // An older daemon keeps no colour: what this device remembers stands.
+  const colorSupported = info.machineAppearance ?? false;
+  const color = colorSupported ? (info.appearance?.color ?? null) : undefined;
+  if (color !== undefined) writeMachineColor(key, color);
   const machines = withMachineInfo(state.machines, key, {
     ...(alwaysOn !== null ? { alwaysOn } : {}),
     ...(ownHost ? { name: ownHost } : {}),
+    ...(color !== undefined ? { color } : {}),
+    colorSupported,
   });
   if (machines !== state.machines) setState({ ...state, machines });
+}
+
+/** Shows and remembers the colour a computer now wears. */
+function noteMachineColor(app: ReinClient, color: MachineColor | null): void {
+  const key = clientKeys.get(app);
+  if (key === undefined) return;
+  writeMachineColor(key, color);
+  const state = getState();
+  const machines = withMachineInfo(state.machines, key, { color });
+  if (machines !== state.machines) setState({ ...state, machines });
+}
+
+/**
+ * Gives a connected computer a colour, or takes it away (ADR-150). The
+ * colour is saved on its daemon, so every device shows it.
+ */
+export async function setMachineColor(
+  key: MachineKey,
+  color: MachineColor | null,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const app = clientFor(key);
+  if (!app) return { ok: false, error: i18n.t("settings:appearance.machineColors.offline") };
+  try {
+    const response = await app.request({
+      type: "set_machine_appearance",
+      appearance: { color },
+    });
+    noteMachineColor(app, response.appearance.color);
+    return { ok: true };
+  } catch (error) {
+    const proto = toProtoError(error);
+    return { ok: false, error: proto.hint ?? proto.message };
+  }
 }
 
 /**

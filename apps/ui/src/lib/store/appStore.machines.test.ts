@@ -9,6 +9,7 @@ type Handlers = {
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
   groups: Array<(enabled: boolean) => void>;
+  appearance: Array<(appearance: { color: string | null }) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -26,7 +27,14 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [], groups: [] };
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      groups: [],
+      appearance: [],
+    };
     const requests: Body[] = [];
     const client = {
       name,
@@ -57,6 +65,10 @@ const fake = vi.hoisted(() => {
       },
       onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
         handlers.groups.push(listener);
+        return () => undefined;
+      },
+      onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
+        handlers.appearance.push(listener);
         return () => undefined;
       },
       start() {
@@ -93,6 +105,9 @@ const fake = vi.hoisted(() => {
     (name: string): Answer =>
     (body) => {
       if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "set_machine_appearance") {
+        return { type: "machine_appearance", appearance: body.appearance };
+      }
       if (body.type === "list_projects") {
         const next = projectAnswers[name]?.shift();
         if (next) return next();
@@ -332,6 +347,49 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.getState().elsewhere[LAPTOP]?.threadGroups).toBe(true);
     for (const listener of local.handlers.groups) listener(true);
     expect(store.getState().threadGroups).toBe(true);
+  });
+
+  it("shows each computer's colour from its daemon and follows changes from any device (ADR-150)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.ready) {
+      listener({
+        ...ready("host_laptop", "m_laptop", false),
+        machineAppearance: true,
+        appearance: { color: "violet" },
+      });
+    }
+    await settle();
+    expect(store.getState().machines[LAPTOP]).toMatchObject({
+      color: "violet",
+      colorSupported: true,
+    });
+    // Another device picked a new colour: the daemon's push lands on the
+    // laptop only.
+    for (const listener of laptop.handlers.appearance) listener({ color: "rose" });
+    expect(store.getState().machines[LAPTOP]?.color).toBe("rose");
+    expect(store.getState().machines.local?.color ?? null).toBeNull();
+    // Picking one here asks that computer's own daemon, and shows its answer.
+    const result = await store.setMachineColor(LAPTOP, "teal");
+    expect(result).toEqual({ ok: true });
+    expect(laptop.requests.at(-1)).toEqual({
+      type: "set_machine_appearance",
+      appearance: { color: "teal" },
+    });
+    expect(local.requests.some((body) => body.type === "set_machine_appearance")).toBe(false);
+    expect(store.getState().machines[LAPTOP]?.color).toBe("teal");
+    // Remembered on this device for when the laptop cannot be reached.
+    expect(JSON.parse(window.localStorage.getItem("rein.machines.colors") ?? "{}")).toMatchObject({
+      [LAPTOP]: "teal",
+    });
+  });
+
+  it("keeps a remembered colour for an older daemon and marks it as unable to store one", async () => {
+    window.localStorage.setItem("rein.machines.colors", JSON.stringify({ local: "moss" }));
+    const local = clientNamed("local");
+    for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
+    await settle();
+    expect(store.getState().machines.local).toMatchObject({ colorSupported: false });
   });
 
   it("lists both computers' threads once each, even with the same id", () => {

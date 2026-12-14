@@ -15,6 +15,7 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef 
 import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { MachineMark } from "@/components/common/MachineMark";
 import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
@@ -385,6 +386,7 @@ export function ThreadRow({
                     size={12}
                   />
                   <span className="q-row-machine-name">{machine.name}</span>
+                  <MachineMark color={machine.color} />
                 </span>
               ) : null}
               {meta ? (

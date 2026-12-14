@@ -84,6 +84,9 @@
     "focus": {
       "next": "Enfocar el área siguiente",
       "previous": "Enfocar el área anterior"
+    },
+    "appearance": {
+      "reset": "Restablecer tema y CSS personalizado"
     }
   },
   "palette": {
