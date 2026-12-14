@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from "react";
-import type { ThreadSummary } from "@/gen";
+import type { MachineColor, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import type { InboxInput } from "@/lib/inbox";
 import { useApp } from "@/lib/store/appStore";
@@ -42,6 +42,8 @@ export type RowMachine = {
   seed: string;
   /** Its daemon's own host name, which a renamed computer no longer shows (ADR-141). */
   hostName?: string | null;
+  /** Its colour (ADR-150), when it has one. */
+  color?: MachineColor | null;
 };
 
 /**
@@ -69,6 +71,7 @@ export function useRowMachine(): (thread: ThreadSummary) => RowMachine | null {
         name: machineName(key, machines[key]?.name),
         seed,
         hostName: machines[key]?.hostName ?? null,
+        color: machines[key]?.color ?? null,
       };
     },
     [count, focus, machines, own],

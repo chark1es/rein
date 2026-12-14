@@ -390,6 +390,10 @@
     "threadExtrasUnsupported": {
       "message": "This daemon can't do that with threads yet.",
       "hint": "Update rein on that machine to regenerate titles, move threads and start side chats."
+    },
+    "machineAppearanceUnsupported": {
+      "message": "This computer can't keep a color yet.",
+      "hint": "Update rein on that computer, then pick its color again."
     }
   },
   "notifications": {

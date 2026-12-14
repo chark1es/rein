@@ -17,7 +17,7 @@
  * This module is pure: types, keys and the merge. The store owns the clients.
  */
 
-import type { HostSummary, ThreadSummary } from "@/gen";
+import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
 
 /** `local` for this device's own way in, `machine:<id>` for a computer on the account. */
 export type MachineKey = string;
@@ -57,6 +57,16 @@ export type MachineInfo = {
   hostName?: string | null;
   /** Whether its daemon renames the computer itself (`set_computer_name`). */
   renameable?: boolean;
+  /**
+   * Its colour (ADR-150), from its daemon's `hello` and pushes, remembered
+   * on this device for when it cannot be reached. `null`: none picked.
+   */
+  color?: MachineColor | null;
+  /**
+   * Whether its daemon can store a colour: `false` for an older one, which
+   * must be updated first; absent until it answered once.
+   */
+  colorSupported?: boolean;
 };
 
 /**
@@ -369,6 +379,37 @@ export function writeAlwaysOn(key: MachineKey, alwaysOn: boolean | null): void {
     storage()?.setItem(ALWAYS_ON_KEY, JSON.stringify(record));
   } catch {
     // The answer is asked again at the next hello.
+  }
+}
+
+const MACHINE_COLORS_KEY = "rein.machines.colors";
+const COLOR_NAMES: ReadonlySet<string> = new Set<MachineColor>([
+  "graphite",
+  "teal",
+  "moss",
+  "violet",
+  "rose",
+  "copper",
+]);
+
+/** The colour each computer last said it wears (ADR-150). */
+export function readMachineColors(): Record<MachineKey, MachineColor> {
+  const out: Record<MachineKey, MachineColor> = {};
+  for (const [key, value] of Object.entries(readRecord(MACHINE_COLORS_KEY))) {
+    if (typeof value === "string" && COLOR_NAMES.has(value)) out[key] = value as MachineColor;
+  }
+  return out;
+}
+
+/** Remembers a computer's colour; `null` forgets it. */
+export function writeMachineColor(key: MachineKey, color: MachineColor | null): void {
+  const record = readMachineColors();
+  if (color === null) delete record[key];
+  else record[key] = color;
+  try {
+    storage()?.setItem(MACHINE_COLORS_KEY, JSON.stringify(record));
+  } catch {
+    // The colour is said again at the next hello.
   }
 }
 

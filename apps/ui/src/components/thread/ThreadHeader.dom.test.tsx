@@ -15,6 +15,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 import { rememberProject } from "@/features/projects/store";
 import { forkThread, getState, store } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
+import { setTitlebarTint } from "@/lib/theme/appearance";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader, ViewCluster } from "./ThreadHeader";
 
@@ -239,5 +240,64 @@ describe("ViewCluster", () => {
     unmount();
     render(<ViewCluster />);
     expect(document.activeElement).toBe(screen.getByRole("tab", { name: "IDE" }));
+  });
+});
+
+describe("the title bar tint (ADR-150)", () => {
+  afterEach(() => {
+    cleanup();
+    setTitlebarTint(false);
+    stubPhoneLayout(false);
+  });
+
+  function withColor() {
+    store.setState({
+      ...getState(),
+      focus: LOCAL_MACHINE,
+      machines: {
+        [LOCAL_MACHINE]: {
+          key: LOCAL_MACHINE,
+          name: "Mac",
+          kind: "local",
+          machineId: null,
+          alwaysOn: null,
+          color: "teal",
+          colorSupported: true,
+        },
+      },
+    });
+  }
+
+  it("takes the open thread's computer colour when turned on, on the desktop and the phone", () => {
+    withColor();
+    renderHeader([turn()]);
+    expect(document.querySelector(".q-th-head")?.classList.contains("q-tinted")).toBe(false);
+    cleanup();
+
+    setTitlebarTint(true);
+    withColor();
+    renderHeader([turn()]);
+    const head = document.querySelector<HTMLElement>(".q-th-head");
+    expect(head?.classList.contains("q-tinted")).toBe(true);
+    expect(head?.style.getPropertyValue("--mc")).not.toBe("");
+    cleanup();
+
+    stubPhoneLayout(true);
+    withColor();
+    renderHeader([turn()]);
+    expect(document.querySelector(".q-ph-nav")?.classList.contains("q-tinted")).toBe(true);
+  });
+
+  it("stays plain for a computer with no colour", () => {
+    setTitlebarTint(true);
+    withColor();
+    store.setState({
+      ...getState(),
+      machines: {
+        [LOCAL_MACHINE]: { ...getState().machines[LOCAL_MACHINE], color: null } as never,
+      },
+    });
+    renderHeader([turn()]);
+    expect(document.querySelector(".q-th-head")?.classList.contains("q-tinted")).toBe(false);
   });
 });

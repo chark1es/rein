@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This computer's colour changed after the client's `Hello` (ADR-150),
+    /// on the `hosts` topic. Not replayed; a reconnecting client reads it
+    /// from its new `Hello`. A client that does not know this frame ignores
+    /// it.
+    MachineAppearance {
+        /// What is saved now.
+        appearance: crate::MachineAppearance,
+    },
     /// One harness's model list changed, outside the durable log.
     ///
     /// A reconnecting client re-reads every list with
@@ -375,6 +383,16 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         computer_name: Option<String>,
+        /// Whether this daemon stores a computer colour and answers
+        /// [`crate::ClientRequest::SetMachineAppearance`] (ADR-150). An older
+        /// daemon omits it, and clients say to update it to pick a colour.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        machine_appearance: bool,
+        /// This computer's look (ADR-150); default from an older daemon.
+        #[serde(default)]
+        #[ts(as = "Option<crate::MachineAppearance>", optional)]
+        appearance: crate::MachineAppearance,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -525,6 +543,11 @@ pub enum ResponseBody {
     RewindPlan {
         /// The planned method and whether file restore is available.
         plan: crate::RewindPlan,
+    },
+    /// This computer's look after a `SetMachineAppearance` (ADR-150).
+    MachineAppearance {
+        /// What is saved now.
+        appearance: crate::MachineAppearance,
     },
     /// This machine's Labs switch for git actions.
     GitSettings {
@@ -2078,9 +2101,14 @@ mod tests {
                 connect_sign_in,
                 thread_search,
                 always_on,
+                machine_appearance,
+                appearance,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and keeps no computer colour (ADR-150).
+                assert!(!machine_appearance);
+                assert_eq!(appearance, crate::MachineAppearance::default());
                 // ... and keeps no uptime record: whether it is usually on is unknown.
                 assert_eq!(always_on, None);
                 // ... and cannot search message text (ADR-110).
