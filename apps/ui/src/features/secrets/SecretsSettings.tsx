@@ -122,9 +122,18 @@ export function SecretsSettings() {
   );
 }
 
-function StatusValue({ ok, children }: { ok: boolean; children: string }) {
+function StatusValue({
+  ok,
+  start = false,
+  children,
+}: {
+  ok: boolean;
+  /** Left-aligned, for a result under a field rather than a row's value. */
+  start?: boolean;
+  children: string;
+}) {
   return (
-    <span className={`q-secret-status ${ok ? "ok" : "bad"}`}>
+    <span className={`q-secret-status ${ok ? "ok" : "bad"}${start ? " start" : ""}`}>
       {ok ? <CheckGlyph /> : <AlertGlyph />}
       <span>{children}</span>
     </span>
@@ -253,7 +262,7 @@ function ReferenceTest({ disabled }: { disabled: boolean }) {
       </div>
       {result ? (
         <div role="status" style={{ flexBasis: "100%", marginTop: 8 }}>
-          <StatusValue ok={result.ok}>
+          <StatusValue ok={result.ok} start>
             {result.ok ? t("settings.testOk") : (result.problem ?? "")}
           </StatusValue>
         </div>

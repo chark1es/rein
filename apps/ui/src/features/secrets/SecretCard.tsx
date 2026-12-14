@@ -104,7 +104,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
 
   return (
     <form
-      className="q-secret"
+      className="q-scard"
       aria-label={request.label}
       onSubmit={submit}
       autoComplete="off"
