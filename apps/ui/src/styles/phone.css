@@ -379,7 +379,15 @@
     max-height: min(208px, 28dvh);
   }
   .q-draft-comp .q-comp-f {
+    flex-wrap: nowrap;
     padding: 0 8px 8px;
+  }
+  /* On a phone the model's row scrolls sideways inside the group instead. */
+  .q-draft-comp .q-comp-r {
+    flex: 1;
+  }
+  .q-draft-comp .q-comp-r > .q-tctrls {
+    min-width: 0;
   }
   .q-draft-comp .q-send {
     width: 36px;

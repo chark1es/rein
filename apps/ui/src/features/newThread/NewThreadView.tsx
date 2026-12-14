@@ -1619,63 +1619,69 @@ export function NewThreadView() {
             updatePrompt(value);
           }}
         />
-        {isPhone ? null : <span className="grow" />}
-        {/* Brings back the newest, like the chord in an empty draft. */}
-        {stashes.length > 0 ? (
+        {/* The trailing group keeps Start and the mic whole: when the box is
+            too narrow for one row, the group moves to a second row on the
+            right instead of squeezing them. */}
+        <div className="q-comp-r">
+          {/* Brings back the newest, like the chord in an empty draft. */}
+          {stashes.length > 0 ? (
+            <button
+              type="button"
+              className="q-stash"
+              onClick={toggleStash}
+              disabled={
+                prompt.trim().length > 0 ||
+                attachments.attachments.length > 0 ||
+                references.length > 0
+              }
+              title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
+              aria-label={t("composer:stash.restoreTitle")}
+            >
+              <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              {isPhone ? null : (
+                <span className="q-stash-label">
+                  {stashes.length > 1
+                    ? t("composer:stash.stashedCount", { count: stashes.length })
+                    : t("composer:stash.stashed")}
+                </span>
+              )}
+            </button>
+          ) : null}
+          {controls}
+          <DictationButton
+            // The box follows the host and folder slot; a recording started
+            // for one slot never lands in another.
+            scope={open ? `${boundHost}/${workspace}` : ""}
+            target={textareaRef}
+            onChange={updatePrompt}
+            disabled={offline || !boundHost}
+            active={open}
+          />
           <button
             type="button"
-            className="q-stash"
-            onClick={toggleStash}
-            disabled={
-              prompt.trim().length > 0 ||
-              attachments.attachments.length > 0 ||
-              references.length > 0
+            className={cn("q-send", canStart && "ready")}
+            disabled={!canStart}
+            onClick={() => void submit()}
+            title={disabledReason ?? undefined}
+            aria-label={
+              starting
+                ? t("newThread.starting")
+                : savedStart
+                  ? t("newThread.checkStart")
+                  : t("newThread.start")
             }
-            title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
-            aria-label={t("composer:stash.restoreTitle")}
           >
-            <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {isPhone
-              ? null
-              : stashes.length > 1
-                ? t("composer:stash.stashedCount", { count: stashes.length })
-                : t("composer:stash.stashed")}
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path
+                d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
-        ) : null}
-        {controls}
-        <DictationButton
-          // The box follows the host and folder slot; a recording started
-          // for one slot never lands in another.
-          scope={open ? `${boundHost}/${workspace}` : ""}
-          target={textareaRef}
-          onChange={updatePrompt}
-          disabled={offline || !boundHost}
-          active={open}
-        />
-        <button
-          type="button"
-          className={cn("q-send", canStart && "ready")}
-          disabled={!canStart}
-          onClick={() => void submit()}
-          title={disabledReason ?? undefined}
-          aria-label={
-            starting
-              ? t("newThread.starting")
-              : savedStart
-                ? t("newThread.checkStart")
-                : t("newThread.start")
-          }
-        >
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <path
-              d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
+        </div>
       </div>
       {editor.phoneMenu}
     </fieldset>

@@ -2288,6 +2288,20 @@ describe("NewThreadView drafts", () => {
     expect(chip.querySelector(".lucide-chevron-right")).toBeTruthy();
   });
 
+  it("keeps the stash, the model, the mic and Start in one trailing group", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const start = screen.getByRole("button", { name: "Start" });
+    const group = start.closest(".q-comp-r");
+    expect(group).toBeTruthy();
+    expect(group?.contains(modelTrigger())).toBe(true);
+    // The leading tools are outside it, so the group can wrap on its own.
+    expect(group?.contains(screen.getByRole("button", { name: "Attach files" }))).toBe(false);
+  });
+
   it("names the computer plainly in the desktop row under the composer", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
