@@ -24,6 +24,7 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
+import { NativeTranscript } from "@/features/subagents/NativeTranscript";
 import {
   elapsedLabel,
   type SubagentRow as Row,
@@ -189,11 +190,13 @@ function PhoneNativeSubagent({
   thread,
   now,
   onReview,
+  onTranscript,
 }: {
   row: Row;
   thread: ThreadSummary;
   now: number;
   onReview: () => void;
+  onTranscript: () => void;
 }) {
   const { t } = useTranslation("thread");
   const waiting = row.status === "waiting";
@@ -221,20 +224,28 @@ function PhoneNativeSubagent({
       title={row.title}
       byline={
         <>
-          {harnessLabel(thread.harness)}
+          {harnessLabel(native?.harness ?? thread.harness)}
           {row.model ? ` · ${row.model}` : ""} · {elapsedLabel(row, now)}
         </>
       }
       status={`${rowStatusLabel(row)}${detail}`}
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
-      {waiting ? (
-        <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+        <button
+          type="button"
+          className="q-btn secondary sm"
+          style={{ flex: 1 }}
+          onClick={onTranscript}
+        >
+          {t("subagents.transcript.open")}
+        </button>
+        {waiting ? (
           <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
             {t("approval.phone.review")}
           </button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </SubagentRow>
   );
 }
@@ -263,8 +274,11 @@ export function PhonePanelSheet({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const activeFile = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
   const subagents = useSubagentCount(thread.thread_id);
-  const { active, finished, total } = useSubagentRows(thread.thread_id);
+  const { active, finished, total, rows } = useSubagentRows(thread.thread_id);
   const [showFinished, setShowFinished] = useState(false);
+  // A harness subagent's transcript, shown in place of the list (ADR-156).
+  const [reading, setReading] = useState<string | null>(null);
+  const readingRow = reading ? rows.find((row) => row.key === reading) : undefined;
   const now = useNow(tab === "subagents" && active.length > 0);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
@@ -291,7 +305,14 @@ export function PhonePanelSheet({
         onReview={review}
       />
     ) : (
-      <PhoneNativeSubagent key={row.key} row={row} thread={thread} now={now} onReview={review} />
+      <PhoneNativeSubagent
+        key={row.key}
+        row={row}
+        thread={thread}
+        now={now}
+        onReview={review}
+        onTranscript={() => setReading(row.key)}
+      />
     );
 
   const currentTurn = changes.turns.find((turn) => turn.id === changes.turnId);
@@ -353,6 +374,15 @@ export function PhonePanelSheet({
               path={previewPath}
               variant="phone"
             />
+          ) : tabState === "subagents" && readingRow?.source.kind === "native" ? (
+            <div className="q-ph-body">
+              <NativeTranscript
+                thread={thread}
+                subagent={readingRow.source.subagent}
+                row={readingRow}
+                onBack={() => setReading(null)}
+              />
+            </div>
           ) : tabState === "subagents" ? (
             <div className="q-ph-body">
               <div className="q-ph-gh" style={{ display: "flex", alignItems: "center", gap: 8 }}>

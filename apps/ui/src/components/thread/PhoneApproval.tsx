@@ -1,4 +1,5 @@
 import { BotIcon, ShieldCheckIcon } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { buttonVariants } from "@/components/ui/button";
@@ -19,6 +20,8 @@ import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
+
+import { PlanBody, PlanFeedback, QuestionFields, useQuestionDraft } from "./ApprovalAnswer";
 
 function shortPath(path: string): string {
   return path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
@@ -66,7 +69,11 @@ export function PhoneApprovalSummary({
         </span>
       </div>
       {asker !== undefined ? <AskerLine asker={asker} /> : null}
-      <div className="q-ph-ask-cmd">{approvalPromptText(approval)}</div>
+      <div className="q-ph-ask-cmd">
+        {approval.approvalKind === "question" && (approval.questions?.length ?? 0) > 0
+          ? approval.questions?.map((question) => question.question).join("\n")
+          : approvalPromptText(approval)}
+      </div>
       <div className="q-ph-ask-f">
         <button type="button" className="q-btn secondary sm" onClick={onReview}>
           {t("approval.phone.details")}
@@ -94,11 +101,25 @@ export function PhoneApprovalSheet({
   const { t } = useTranslation("thread");
   const harness = harnessLabel(thread.harness);
   const asker = useApprovalAsker(thread.thread_id, approval);
+  const draft = useQuestionDraft(approval);
+  const [feedback, setFeedback] = useState("");
+  const [open, setOpen] = useState(true);
   const respond = (decision: "approve" | "deny") => () => {
     void respondApproval(thread.thread_id, approval.approvalId, decision);
   };
+  // A question or a plan is answered in the sheet, then the sheet closes.
+  const answer = (decision: "approve" | "deny", optionId?: string) => {
+    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    setOpen(false);
+  };
+  const isQuestion = approval.approvalKind === "question";
+  const isPlan = approval.approvalKind === "plan";
   return (
-    <Sheet defaultOpen onOpenChangeComplete={(open) => (open ? undefined : onClose())}>
+    <Sheet
+      open={open}
+      onOpenChange={setOpen}
+      onOpenChangeComplete={(next) => (next ? undefined : onClose())}
+    >
       <SheetContent>
         <SheetHeader className="items-center gap-2.5">
           <EntityAvatar
@@ -120,7 +141,25 @@ export function PhoneApprovalSheet({
         </SheetHeader>
         <SheetBody className="gap-4 px-0 pt-1">
           {asker !== undefined ? <AskerLine asker={asker} sheet /> : null}
-          <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
+          {isQuestion ? (
+            <QuestionFields
+              draft={draft}
+              disabled={false}
+              onSend={(optionId) => answer("approve", optionId)}
+            />
+          ) : isPlan ? (
+            <>
+              <PlanBody approval={approval} />
+              <PlanFeedback
+                value={feedback}
+                onChange={setFeedback}
+                disabled={false}
+                onKeepPlanning={() => answer("deny", feedback.trim() || undefined)}
+              />
+            </>
+          ) : (
+            <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
+          )}
           <div className="q-ph-group">
             <div className="q-ph-li">
               <span className="grow q-muted">{t("approval.phone.folder")}</span>
@@ -132,22 +171,65 @@ export function PhoneApprovalSheet({
               <span className="grow q-muted">{t("approval.phone.asked")}</span>
               <span>{t("approval.now")}</span>
             </div>
-            <div className="q-ph-li">
-              <span className="grow">{t("approval.phone.alwaysAllow")}</span>
-              <Tip label={t("approval.notAvailable")}>
-                <Switch checked={false} disabled aria-label={t("approval.phone.alwaysAllow")} />
-              </Tip>
-            </div>
+            {isQuestion || isPlan ? null : (
+              <div className="q-ph-li">
+                <span className="grow">{t("approval.phone.alwaysAllow")}</span>
+                <Tip label={t("approval.notAvailable")}>
+                  <Switch checked={false} disabled aria-label={t("approval.phone.alwaysAllow")} />
+                </Tip>
+              </div>
+            )}
           </div>
         </SheetBody>
-        <SheetFooter>
-          <SheetClose className={buttonVariants({ variant: "secondary" })} action={respond("deny")}>
-            {t("approval.deny")}
-          </SheetClose>
-          <SheetClose className={buttonVariants()} action={respond("approve")}>
-            {t("approval.approve")}
-          </SheetClose>
-        </SheetFooter>
+        {isQuestion ? (
+          <SheetFooter>
+            <button
+              type="button"
+              className={buttonVariants({ variant: "secondary" })}
+              onClick={() => answer("deny")}
+            >
+              {t("approval.skip")}
+            </button>
+            {draft.oneTap ? null : (
+              <button
+                type="button"
+                className={buttonVariants()}
+                disabled={!draft.complete}
+                onClick={() => {
+                  const optionId = draft.optionId();
+                  if (optionId !== null) answer("approve", optionId);
+                }}
+              >
+                {t("approval.sendAnswer")}
+              </button>
+            )}
+          </SheetFooter>
+        ) : isPlan ? (
+          <SheetFooter>
+            <button
+              type="button"
+              className={buttonVariants({ variant: "secondary" })}
+              onClick={() => answer("deny", feedback.trim() || undefined)}
+            >
+              {t("approval.keepPlanning")}
+            </button>
+            <button type="button" className={buttonVariants()} onClick={() => answer("approve")}>
+              {t("approval.approvePlan")}
+            </button>
+          </SheetFooter>
+        ) : (
+          <SheetFooter>
+            <SheetClose
+              className={buttonVariants({ variant: "secondary" })}
+              action={respond("deny")}
+            >
+              {t("approval.deny")}
+            </SheetClose>
+            <SheetClose className={buttonVariants()} action={respond("approve")}>
+              {t("approval.approve")}
+            </SheetClose>
+          </SheetFooter>
+        )}
       </SheetContent>
     </Sheet>
   );

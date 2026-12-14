@@ -190,6 +190,10 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                             ResponseBody,
                                                                             | { type: "subagents" }
                                                                             | { type: "subagent" }
+                                                                            | {
+                                                                                type: "native_subagent_transcript";
+                                                                              }
+                                                                            | { type: "ack" }
                                                                           >
                                                                         : T extends "mcp"
                                                                           ? ResponseBody

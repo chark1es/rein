@@ -2,6 +2,7 @@ import { CheckIcon, CircleSlashIcon, CircleXIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { SubagentHoverCard } from "@/features/subagents/SubagentHoverCard";
 import {
   elapsedLabel,
   rowFromNative,
@@ -9,7 +10,7 @@ import {
   type SubagentRow,
 } from "@/features/subagents/subagentRows";
 import { focusSubagent, useNow } from "@/features/subagents/subagentStore";
-import type { AgentState } from "@/gen";
+import type { AgentState, HarnessKind } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
 import { useApp } from "@/lib/store/appStore";
@@ -32,8 +33,10 @@ function lineGlyph(status: SubagentRow["status"], agentState: AgentState) {
 /**
  * One subagent in the conversation, where it was launched (ADR-155): what it
  * was asked to do, how it is doing and for how long. Opening it shows the
- * subagent's row in the Subagents tab. A harness subagent's line stands in
- * for the `Agent` tool call that launched it.
+ * subagent's row in the Subagents tab, or straight on its transcript for a
+ * harness subagent (ADR-156), as T3 Code opens the child thread. A harness
+ * subagent's line stands in for the `Agent` tool call that launched it, and
+ * hovering it shows its details card.
  */
 function Line({
   rowKey,
@@ -44,6 +47,8 @@ function Line({
   meta,
   elapsed,
   hint,
+  hover,
+  transcript = false,
 }: {
   rowKey: string;
   title: string;
@@ -53,17 +58,31 @@ function Line({
   meta: string;
   elapsed: string;
   hint: string | null;
+  /** The row and harness its hover card describes. */
+  hover?: { row: SubagentRow; harness: HarnessKind } | undefined;
+  /** Open on the transcript rather than the row. */
+  transcript?: boolean;
 }) {
   const { t } = useTranslation("thread");
+  const label = (
+    <span className="t">
+      <span className="q-faint">{t("turn.delegated")}</span> {title}
+    </span>
+  );
   return (
     <div
       className={cn("q-sub-row", status === "waiting" && "q-sub-row-wait")}
-      title={hint ?? undefined}
+      title={hover ? undefined : (hint ?? undefined)}
+      data-subagent-line={rowKey}
     >
       {lineGlyph(status, agentState)}
-      <span className="t">
-        <span className="q-faint">{t("turn.delegated")}</span> {title}
-      </span>
+      {hover ? (
+        <SubagentHoverCard row={hover.row} harness={hover.harness}>
+          {label}
+        </SubagentHoverCard>
+      ) : (
+        label
+      )}
       <span
         className={cn("q-num", status === "waiting" ? "q-accent" : "q-faint")}
         style={{ fontSize: 12, whiteSpace: "nowrap" }}
@@ -74,7 +93,7 @@ function Line({
         type="button"
         className="q-btn ghost"
         style={{ height: 24 }}
-        onClick={() => focusSubagent(rowKey)}
+        onClick={() => focusSubagent(rowKey, transcript)}
       >
         {t("turn.open")}
       </button>
@@ -104,6 +123,8 @@ export function NativeSubagentLine({
       meta={subagent.model ?? (thread ? harnessLabel(thread.harness) : "")}
       elapsed={elapsedLabel(row, now)}
       hint={(row.active ? subagent.activity : subagent.summary) ?? subagent.prompt}
+      hover={{ row, harness: subagent.harness ?? thread?.harness ?? "claude_code" }}
+      transcript
     />
   );
 }

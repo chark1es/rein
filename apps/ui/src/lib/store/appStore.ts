@@ -13,6 +13,7 @@ import { getThreadSettings } from "@/features/threads/settings";
 import type {
   ActivePlacement,
   ApprovalDecision,
+  ApprovalKind,
   Attachment,
   ClientRequest,
   DroppedSetting,
@@ -4761,6 +4762,19 @@ export function pendingApprovalIn(log: ThreadLog | undefined): string | null {
       if (item.kind !== "approval") continue;
       const status = log.approvals[item.approvalId]?.status ?? "pending";
       if (status === "pending" || status === "error") return item.approvalId;
+    }
+  }
+  return null;
+}
+
+/** The kind of the approval `approvalId` in `log`, when it is there. */
+export function pendingApprovalKind(
+  log: ThreadLog | undefined,
+  approvalId: string,
+): ApprovalKind | null {
+  for (const turn of log?.turns ?? []) {
+    for (const item of turn.items) {
+      if (item.kind === "approval" && item.approvalId === approvalId) return item.approvalKind;
     }
   }
   return null;

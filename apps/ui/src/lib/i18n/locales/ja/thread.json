@@ -158,8 +158,8 @@
       "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
       "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
       "permission": "{{host}} の {{harness}} が権限の使用を求めています",
-      "plan": "{{host}} の {{harness}} がプランの確認を求めています",
-      "question": "{{host}} の {{harness}} が質問への回答を求めています",
+      "plan": "{{host}} の {{harness}} がプランを書き終えました。確認してください",
+      "question": "{{host}} の {{harness}} から質問があります",
       "commandShort": "{{host}} の {{harness}} が実行を求めています"
     },
     "more_other": "他 {{count, number}} 件",
@@ -170,6 +170,14 @@
     "deny": "拒否",
     "approve": "承認",
     "approving": "承認中…",
+    "ownAnswer": "または自分の言葉で回答",
+    "typeAnswer": "回答を入力",
+    "answerTo": "回答: {{question}}",
+    "planFeedback": "変更してほしい点(任意)",
+    "skip": "スキップ",
+    "keepPlanning": "計画を続ける",
+    "sendAnswer": "回答を送信",
+    "approvePlan": "プランを承認",
     "phone": {
       "details": "詳細",
       "review": "確認",
@@ -408,6 +416,24 @@
       "cancelFailed": "キャンセルできませんでした。",
       "stopped": "サブエージェントを停止しました。",
       "stopFailed": "サブエージェントを停止できませんでした。"
+    },
+    "stopRow": "{{name}} を停止",
+    "liveLabel": "作業中のサブエージェント",
+    "finishedLabel": "完了したサブエージェント",
+    "hover": {
+      "now": "現在"
+    },
+    "transcript": {
+      "open": "記録を開く",
+      "label": "{{name}} の記録",
+      "back": "サブエージェント",
+      "loading": "記録を読み込み中",
+      "failed": "記録を読み込めませんでした",
+      "starting": "サブエージェントはまだ何も書いていません。",
+      "missing": "ハーネスにこのサブエージェントの記録が残っていません。",
+      "truncated": "古いステップは省略しています。",
+      "empty": "まだありません。",
+      "unsupported": "OpenCode はまだサブエージェントの記録を rein と共有していません。行にはタスク、進捗、報告が残ります。"
     }
   },
   "terminal": {

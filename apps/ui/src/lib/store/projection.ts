@@ -3,6 +3,7 @@ import type {
   ApprovalDecision,
   ApprovalKind,
   ApprovalOption,
+  ApprovalQuestion,
   Attachment,
   Event,
   FsTurnChanges,
@@ -44,6 +45,8 @@ export type ApprovalItem = {
   approvalKind: ApprovalKind;
   prompt: string;
   options: ApprovalOption[];
+  /** The questions themselves, when the agent asked structured ones (ADR-156). */
+  questions?: ApprovalQuestion[];
   /** The rein subagent that asks, when one does (its hand is mirrored here). */
   subagentId?: SubagentId | null;
   /** The harness's own subagent that asks, by its task id (ADR-155). */
@@ -778,6 +781,7 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           approvalKind: event.kind,
           prompt: event.prompt,
           options: event.options,
+          questions: event.questions ?? [],
           subagentId: event.subagent_id ?? null,
           nativeSubagent: event.native_subagent ?? null,
         });

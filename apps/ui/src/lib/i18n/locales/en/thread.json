@@ -161,8 +161,8 @@
       "command": "{{harness}} on {{host}} wants to run a command",
       "file_change": "{{harness}} on {{host}} wants to change a file",
       "permission": "{{harness}} on {{host}} wants to use a permission",
-      "plan": "{{harness}} on {{host}} wants to review a plan",
-      "question": "{{harness}} on {{host}} wants to answer a question",
+      "plan": "{{harness}} on {{host}} finished a plan for you to review",
+      "question": "{{harness}} on {{host}} has a question for you",
       "commandShort": "{{harness}} on {{host}} wants to run"
     },
     "more_one": "+{{count, number}} more",
@@ -174,6 +174,14 @@
     "deny": "Deny",
     "approve": "Approve",
     "approving": "Approving…",
+    "ownAnswer": "Or answer in your own words",
+    "typeAnswer": "Type your answer",
+    "answerTo": "Answer to: {{question}}",
+    "planFeedback": "What should change? (optional)",
+    "skip": "Skip",
+    "keepPlanning": "Keep planning",
+    "sendAnswer": "Send answer",
+    "approvePlan": "Approve plan",
     "phone": {
       "details": "Details",
       "review": "Review",
@@ -425,6 +433,24 @@
       "cancelFailed": "Could not cancel.",
       "stopped": "Subagent stopped.",
       "stopFailed": "Could not stop the subagent."
+    },
+    "stopRow": "Stop {{name}}",
+    "liveLabel": "Working subagents",
+    "finishedLabel": "Finished subagents",
+    "hover": {
+      "now": "Now"
+    },
+    "transcript": {
+      "open": "Open transcript",
+      "label": "Transcript of {{name}}",
+      "back": "Subagents",
+      "loading": "Loading the transcript",
+      "failed": "Couldn’t read the transcript",
+      "starting": "The subagent has not written anything yet.",
+      "missing": "The harness no longer has this subagent’s transcript.",
+      "truncated": "Older steps are left out.",
+      "empty": "Nothing yet.",
+      "unsupported": "OpenCode does not share its subagents’ transcripts with rein yet. The row keeps its task, progress and report."
     }
   },
   "terminal": {

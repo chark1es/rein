@@ -13,6 +13,8 @@ import type {
   Event,
   HarnessKind,
   HostId,
+  NativeSubagent,
+  NativeSubagentTranscript,
   SpawnSubagentRequest,
   SubagentId,
   SubagentIsolation,
@@ -21,7 +23,7 @@ import type {
 } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, onAppEvent, pushToast, useApp } from "@/lib/store/appStore";
+import { getClient, onAppEvent, pushToast, threadTarget, useApp } from "@/lib/store/appStore";
 
 import {
   groupSubagents,
@@ -48,6 +50,8 @@ export type SubagentStoreState = {
   error: string | null;
   /** A row the timeline asked the panel to show (`sa:…` or `native:…`). */
   focus: string | null;
+  /** Whether the focused row opens on its transcript (ADR-156). */
+  focusTranscript: boolean;
 };
 
 function emptyEntry(): SubagentEntry {
@@ -84,6 +88,7 @@ export const subagentStore = createStore({
   delegateOpen: false,
   error: null,
   focus: null,
+  focusTranscript: false,
 });
 
 export function useSubagentStore<T>(selector: (state: SubagentStoreState) => T): T {
@@ -228,14 +233,86 @@ export function selectSubagent(id: SubagentId | null): void {
  * Opens the Subagents tab on one row (`sa:<id>` or `native:<task id>`), the
  * way a subagent line in the timeline does.
  */
-export function focusSubagent(key: string): void {
-  patch({ focus: key });
+export function focusSubagent(key: string, transcript = false): void {
+  patch({ focus: key, focusTranscript: transcript });
   window.dispatchEvent(new CustomEvent("rein:subagents"));
 }
 
 /** The panel took the focused row. */
 export function clearSubagentFocus(): void {
-  patch({ focus: null });
+  patch({ focus: null, focusTranscript: false });
+}
+
+/** How often an open transcript is read again while its subagent works. */
+const TRANSCRIPT_POLL_MS = 1_500;
+
+export type TranscriptState = {
+  transcript: NativeSubagentTranscript | null;
+  loading: boolean;
+  error: string | null;
+};
+
+/**
+ * Reads what one of the harness's own subagents did, from the harness's own
+ * record of it on the thread's computer (ADR-156). Read again every
+ * {@link TRANSCRIPT_POLL_MS} while the subagent is live, and once more when
+ * it finishes, so the view follows it as T3 Code's child thread does.
+ */
+export function useNativeTranscript(
+  threadId: ThreadId,
+  subagent: NativeSubagent,
+  live: boolean,
+): TranscriptState & { reload: () => void } {
+  const [state, setState] = useState<TranscriptState>({
+    transcript: null,
+    loading: true,
+    error: null,
+  });
+  const [round, setRound] = useState(0);
+  const { task_id: taskId, harness, session_id: sessionId, started_at: startedAt } = subagent;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `round` is the reload trigger, and a live change reads once more as it finishes.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    const read = async () => {
+      const { threadId: own, client } = threadTarget(threadId);
+      if (!client) {
+        setState((current) => ({ ...current, loading: false, error: null }));
+        return;
+      }
+      try {
+        const response = await client.request({
+          type: "subagent",
+          request: {
+            type: "get_native_subagent_transcript",
+            thread_id: own,
+            task_id: taskId,
+            harness: harness ?? null,
+            session_id: sessionId ?? null,
+            started_at: startedAt,
+          },
+        });
+        if (cancelled) return;
+        if (response.type === "native_subagent_transcript") {
+          setState({ transcript: response.transcript, loading: false, error: null });
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setState((current) => ({
+          ...current,
+          loading: false,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+      }
+      if (live && !cancelled) timer = window.setTimeout(read, TRANSCRIPT_POLL_MS);
+    };
+    void read();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [threadId, taskId, harness, sessionId, startedAt, live, round]);
+  return { ...state, reload: () => setRound((value) => value + 1) };
 }
 
 export function openDelegate(): void {
@@ -394,9 +471,10 @@ export async function cancelSubagent(view: SubagentView): Promise<void> {
 export async function stopNativeSubagent(threadId: ThreadId, taskId: string): Promise<boolean> {
   patch({ cancelling: `native:${taskId}` as SubagentId, error: null });
   try {
-    await getClient().request({
+    const { threadId: own, client } = threadTarget(threadId);
+    await (client ?? getClient()).request({
       type: "subagent",
-      request: { type: "stop_native_subagent", thread_id: threadId, task_id: taskId },
+      request: { type: "stop_native_subagent", thread_id: own, task_id: taskId },
     });
     pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.stopped") });
     return true;

@@ -3,6 +3,7 @@ import type { AgentState } from "./AgentState";
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalKind } from "./ApprovalKind";
 import type { ApprovalOption } from "./ApprovalOption";
+import type { ApprovalQuestion } from "./ApprovalQuestion";
 import type { DeviceId } from "./DeviceId";
 import type { ForgeChecks } from "./ForgeChecks";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
@@ -181,7 +182,12 @@ prompt: string,
 /**
  * Selectable answers, when the hand is a question.
  */
-options: Array<ApprovalOption>, } | { "type": "approval_resolved", 
+options: Array<ApprovalOption>, 
+/**
+ * The questions themselves, when the agent asked structured ones
+ * (ADR-156). Empty for every other hand.
+ */
+questions?: Array<ApprovalQuestion>, } | { "type": "approval_resolved", 
 /**
  * Thread.
  */

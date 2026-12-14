@@ -158,8 +158,8 @@
       "command": "{{host}} 上的 {{harness}} 想要运行命令",
       "file_change": "{{host}} 上的 {{harness}} 想要修改文件",
       "permission": "{{host}} 上的 {{harness}} 想要使用一项权限",
-      "plan": "{{host}} 上的 {{harness}} 想要审阅计划",
-      "question": "{{host}} 上的 {{harness}} 想要回答一个问题",
+      "plan": "{{host}} 上的 {{harness}} 已完成计划,请审阅",
+      "question": "{{host}} 上的 {{harness}} 有一个问题要问你",
       "commandShort": "{{host}} 上的 {{harness}} 想要运行"
     },
     "more_other": "另有 {{count, number}} 个",
@@ -170,6 +170,14 @@
     "deny": "拒绝",
     "approve": "批准",
     "approving": "正在批准…",
+    "ownAnswer": "或用你自己的话回答",
+    "typeAnswer": "输入你的回答",
+    "answerTo": "回答:{{question}}",
+    "planFeedback": "需要修改什么?(可选)",
+    "skip": "跳过",
+    "keepPlanning": "继续规划",
+    "sendAnswer": "发送回答",
+    "approvePlan": "批准计划",
     "phone": {
       "details": "详情",
       "review": "查看",
@@ -408,6 +416,24 @@
       "cancelFailed": "无法取消。",
       "stopped": "子智能体已停止。",
       "stopFailed": "无法停止子智能体。"
+    },
+    "stopRow": "停止 {{name}}",
+    "liveLabel": "工作中的子代理",
+    "finishedLabel": "已完成的子代理",
+    "hover": {
+      "now": "当前"
+    },
+    "transcript": {
+      "open": "打开记录",
+      "label": "{{name}} 的记录",
+      "back": "子代理",
+      "loading": "正在加载记录",
+      "failed": "无法读取记录",
+      "starting": "子代理还没有写出任何内容。",
+      "missing": "该工具已不再保留这个子代理的记录。",
+      "truncated": "较早的步骤已省略。",
+      "empty": "暂无内容。",
+      "unsupported": "OpenCode 尚未与 rein 共享其子代理的记录。该行仍保留其任务、进度和报告。"
     }
   },
   "terminal": {

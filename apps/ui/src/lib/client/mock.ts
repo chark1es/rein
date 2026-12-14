@@ -49,6 +49,8 @@ import type {
   McpTransportView,
   ModelPriceOverride,
   NativeSubagent,
+  NativeSubagentTranscript,
+  NativeTranscriptEntry,
   PairScope,
   Project,
   ProjectClone,
@@ -230,6 +232,50 @@ function nativeSubagent(
     summary: null,
     ...overrides,
   };
+}
+
+/**
+ * What a mock harness subagent did, the shape the daemon reads from the
+ * harness's own record (ADR-156). Dev and tests only.
+ */
+function mockNativeTranscript(subagent: NativeSubagent): NativeSubagentTranscript {
+  const entries: NativeTranscriptEntry[] = [
+    {
+      item: {
+        kind: "message",
+        item_id: `${subagent.task_id}-ask`,
+        role: "user",
+        text: subagent.prompt ?? subagent.title,
+        attachments: [],
+      },
+      at: subagent.started_at,
+    },
+    {
+      item: {
+        kind: "tool_call",
+        item_id: `${subagent.task_id}-read`,
+        tool_call: toolCall({
+          tool_call_id: `${subagent.task_id}-read`,
+          name: "Read",
+          summary: "apps/ui/src/features/subagents/SubagentsPanel.tsx",
+        }),
+      },
+      at: subagent.started_at,
+    },
+  ];
+  if (subagent.summary) {
+    entries.push({
+      item: {
+        kind: "message",
+        item_id: `${subagent.task_id}-reply`,
+        role: "assistant",
+        text: subagent.summary,
+        attachments: [],
+      },
+      at: subagent.finished_at,
+    });
+  }
+  return { task_id: subagent.task_id, entries, found: true, truncated: false };
 }
 
 function toolCall(
@@ -3665,6 +3711,28 @@ class MockDaemon {
               subagent: { ...last.subagent, status: "stopped", finished_at: iso() },
             });
           }
+          return;
+        }
+        if (request.type === "get_native_subagent_transcript") {
+          const entry = this.threads.get(request.thread_id);
+          const last = [...(entry?.events ?? [])]
+            .reverse()
+            .find(
+              (event) =>
+                event.type === "native_subagent_updated" &&
+                event.subagent.task_id === request.task_id,
+            );
+          if (last?.type !== "native_subagent_updated") {
+            this.ok(frame.id, {
+              type: "native_subagent_transcript",
+              transcript: { task_id: request.task_id, entries: [], found: false, truncated: false },
+            });
+            return;
+          }
+          this.ok(frame.id, {
+            type: "native_subagent_transcript",
+            transcript: mockNativeTranscript(last.subagent),
+          });
           return;
         }
         const parent = this.threads.get(request.request.parent_thread);
