@@ -107,9 +107,16 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Initializes `tracing` with the configured filter.
-pub fn init_tracing(log_level: &str) {
-    let filter =
+/// Crates whose own TRACE and DEBUG output prints whole WebSocket frames.
+///
+/// A frame can carry anything a client sends, such as the values a person
+/// types into a secret card (ADR-151), so these stay at `info` whatever level
+/// the daemon runs at.
+const FRAME_LOGGERS: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
+
+/// The daemon's log filter for `log_level`.
+pub fn log_filter(log_level: &str) -> tracing_subscriber::EnvFilter {
+    let mut filter =
         tracing_subscriber::EnvFilter::try_new(rein_protocol::legacy::log_directive(log_level))
             .or_else(|_| {
                 let from_env = std::env::var("RUST_LOG").unwrap_or_default();
@@ -118,7 +125,19 @@ pub fn init_tracing(log_level: &str) {
                 ))
             })
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("rein_daemon=info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    for target in FRAME_LOGGERS {
+        if let Ok(directive) = format!("{target}=info").parse() {
+            filter = filter.add_directive(directive);
+        }
+    }
+    filter
+}
+
+/// Initializes `tracing` with the configured filter.
+pub fn init_tracing(log_level: &str) {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(log_filter(log_level))
+        .try_init();
 }
 
 /// Runs one CLI command.
