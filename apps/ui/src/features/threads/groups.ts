@@ -315,13 +315,45 @@ export async function pinThreadGroup(
   const wait = (id: string, write: PinWrite, entry: string) => {
     if (!pin) waiting.push(pendingUnpinUndo(id, write, entry));
   };
-  for (const row of rows) {
-    if (row.pinned === pin) continue;
+  // A member whose queued write would leave it the other way counts too,
+  // wherever its row lists now.
+  const targets = [...rows];
+  for (const member of group.members) {
+    if (
+      intendedPin(member, state) !== pin &&
+      !targets.some((row) => row.thread_id === member.thread_id)
+    ) {
+      targets.push(member);
+    }
+  }
+  for (const row of targets) {
     const { key, threadId } = threadTarget(row.thread_id, state);
     if (key === null) continue;
     const id = scopedThreadId(key, threadId);
     const write: PinWrite = { kind: "pin", machine: key, groupId: group.id, threadId, pin };
-    if (reachable(key, state)) now.push({ id, write });
+    const place = slot(write);
+    const flying = busy.get(place);
+    const latest = pending.get(place);
+    const queued = latest?.kind === "pin" && latest.id !== flying?.id ? latest : null;
+    if (queued) {
+      // What the computer is left with if the unsent write never goes: the
+      // write on its way there, or the row as listed.
+      const base = flying?.kind === "pin" ? flying.pin : row.pinned;
+      if (base === pin) {
+        // The new write cancels the unsent one; that computer receives nothing.
+        acknowledge(queued.id);
+        if (!pin) waiting.push(restoreUndo(id, queued));
+        continue;
+      }
+    } else if (flying) {
+      if ((flying.kind === "pin" ? flying.pin : row.pinned) === pin) continue;
+      // A reversal of a write on its way waits for its answer, then goes.
+      wait(id, write, remember(write));
+      continue;
+    } else if (row.pinned === pin) {
+      continue;
+    }
+    if (reachable(key, state) && !busy.has(place)) now.push({ id, write });
     else wait(id, write, remember(write));
   }
   let done: Set<string>;
@@ -358,7 +390,7 @@ function pendingUnpinUndo(id: string, write: PinWrite, entry: string): UndoEntry
     action: "unpinned",
     claim: claimThreadUndo("pin", id),
     undo: async () => {
-      if (!inFlight.has(`pending:${entry}`) && acknowledge(entry)) return true;
+      if (busy.get(slot(write))?.id !== entry && acknowledge(entry)) return true;
       remember({ ...write, pin: true });
       syncThreadGroups();
       return true;
@@ -366,9 +398,40 @@ function pendingUnpinUndo(id: string, write: PinWrite, entry: string): UndoEntry
   };
 }
 
-/** The members **Unpin group** unpins: every pinned one, snoozed ones too, as in T3. */
-export function pinnedMembers(group: MergedGroup): ThreadSummary[] {
-  return group.members.filter((member) => member.pinned);
+/**
+ * The Undo for an unsent pin that an unpin cancelled before its computer
+ * received it: the pin is queued again.
+ */
+function restoreUndo(id: string, entry: Stored): UndoEntry {
+  const { id: _id, at: _at, behind: _behind, ...write } = entry;
+  return {
+    action: "unpinned",
+    claim: claimThreadUndo("pin", id),
+    undo: async () => {
+      remember(write as PendingWrite);
+      syncThreadGroups();
+      return true;
+    },
+  };
+}
+
+/**
+ * Whether a member ends up pinned: its newest queued pin or unpin (sent or
+ * not) when there is one, its row otherwise.
+ */
+function intendedPin(row: ThreadSummary, state: AppState): boolean {
+  const { key, threadId } = threadTarget(row.thread_id, state);
+  if (key === null) return row.pinned;
+  const entry = pending.get(`pin:${key}:${threadId}`);
+  return entry?.kind === "pin" ? entry.pin : row.pinned;
+}
+
+/**
+ * The members **Unpin group** unpins: every pinned one, snoozed ones too, as
+ * in T3, and every one a queued pin would still pin on its computer.
+ */
+export function pinnedMembers(group: MergedGroup, state: AppState = getState()): ThreadSummary[] {
+  return group.members.filter((member) => intendedPin(member, state));
 }
 
 /** **Unpin group**, once confirmed or with no confirmation asked. */
@@ -458,9 +521,15 @@ export type PendingWrite =
   | { kind: "ungroup"; machine: MachineKey; groupId: string; joinedBefore: string }
   | { kind: "pin"; machine: MachineKey; groupId: string; threadId: ThreadId; pin: boolean };
 
-type Stored = PendingWrite & { id: string; at: number };
+/**
+ * `behind`: queued while an earlier write in its slot was on its way, so it
+ * goes after that one's answer, whatever the row still lists.
+ */
+type Stored = PendingWrite & { id: string; at: number; behind?: boolean };
 
 const inFlight = new Set<string>();
+/** The queued write on its way to its computer, by slot; one at a time per slot. */
+const busy = new Map<string, Stored>();
 /** A request that failed waits this long before the next try, so a refusal never loops. */
 const RETRY_MS = 15_000;
 /** When each paused request may go again, by its send key. */
@@ -654,6 +723,7 @@ function remember(write: PendingWrite): string {
     ...write,
     id: `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.${pendingSerial}`,
     at: Date.now(),
+    ...(busy.has(key) ? { behind: true } : {}),
   };
   const previous = pending.get(key);
   if (previous) {
@@ -763,9 +833,18 @@ export function syncThreadGroups(state: AppState = getState()): void {
   }
   for (const entry of livePending()) {
     if (!machines.includes(entry.machine)) continue;
+    const place = slot(entry);
+    // A write queued behind one on its way waits for that one's answer.
+    const ahead = busy.get(place);
+    if (ahead && ahead.id !== entry.id) continue;
     const request = replay(entry, sliceIn(entry.machine, state)?.threads ?? {});
     if (request === "drop") acknowledge(entry.id);
-    else send(`pending:${entry.id}`, entry.machine, request, () => acknowledge(entry.id));
+    else {
+      send(`pending:${entry.id}`, entry.machine, request, () => acknowledge(entry.id), {
+        place,
+        entry,
+      });
+    }
   }
 }
 
@@ -788,7 +867,10 @@ function replay(entry: Stored, threads: Record<string, ThreadSummary>): GroupReq
       };
     case "pin": {
       const row = threads[entry.threadId];
-      if (!row || row.group?.id !== entry.groupId || row.pinned === entry.pin) return "drop";
+      // A write queued behind another goes even while the row still lists
+      // the state from before that one's answer.
+      if (!row || row.group?.id !== entry.groupId) return "drop";
+      if (!entry.behind && row.pinned === entry.pin) return "drop";
       return {
         type: "pin_group_member",
         thread_id: entry.threadId,
@@ -809,6 +891,7 @@ function send(
   machine: MachineKey,
   request: GroupRequest,
   answered?: () => void,
+  queued?: { place: string; entry: Stored },
 ): void {
   if (inFlight.has(key)) return;
   const due = retryAt.get(key) ?? 0;
@@ -819,6 +902,7 @@ function send(
   const client = clientFor(machine);
   if (!client) return;
   inFlight.add(key);
+  if (queued) busy.set(queued.place, queued.entry);
   void client
     .request(request)
     .then(() => {
@@ -832,7 +916,14 @@ function send(
       retryAt.set(key, at);
       armRetry(at);
     })
-    .finally(() => inFlight.delete(key));
+    .finally(() => {
+      inFlight.delete(key);
+      if (!queued || busy.get(queued.place)?.id !== queued.entry.id) return;
+      busy.delete(queued.place);
+      // A write queued behind this one goes now.
+      const next = pending.get(queued.place);
+      if (next && next.id !== queued.entry.id) syncThreadGroups();
+    });
 }
 
 let syncing: (() => void) | null = null;

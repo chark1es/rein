@@ -886,6 +886,90 @@ describe("thread group writes across computers (ADR-145)", () => {
       });
     });
 
+    it("cancels an unsent pin when the group is unpinned before the laptop is back", async () => {
+      runSync();
+      setStatus("laptop", "offline");
+      await groups.pinThreadGroup(group(), group().members, true);
+      expect(groups.pendingGroupWrites()).toEqual([
+        expect.objectContaining({ kind: "pin", machine: LAPTOP, threadId: "t_lap", pin: true }),
+      ]);
+      // The desktop took its pin; the laptop's row still lists unpinned.
+      store.upsertThreadOn(
+        store.getState().focus,
+        thread("t_desk", "host_desk", { ...member(T2), pinned: true, section: "pinned" }),
+      );
+      expect(groups.pinnedMembers(group()).map((row) => row.title)).toEqual(["t_lap", "t_desk"]);
+      await groups.unpinThreadGroup(group());
+      expect(sent("local", "unpin_thread").map((body) => body.thread_id)).toEqual(["t_desk"]);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([]);
+    });
+
+    it("pins the laptop's member back when Undo comes while its replayed unpin awaits a reply", async () => {
+      runSync();
+      const { undo } = await noticeRecorder();
+      pinBoth();
+      setStatus("laptop", "offline");
+      await groups.unpinThreadGroup(group());
+      let answer: (value: unknown) => void = () => undefined;
+      fake.overrides.laptop = (body) =>
+        body.type === "pin_group_member" && body.pinned === false
+          ? new Promise((resolve) => {
+              answer = resolve;
+            })
+          : undefined;
+      // The laptop comes back still listing its member pinned; the unpin goes and waits.
+      fake.lists.laptop = [thread("t_lap", "host_laptop", { ...member(T1), pinned: true })];
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([
+        { type: "pin_group_member", thread_id: "t_lap", group_id: "g1", pinned: false },
+      ]);
+
+      expect(undo.undoLatestThreadAction()).toBe(true);
+      await settle();
+      // Nothing goes beside the unpin on its way.
+      expect(pinsTo("laptop")).toHaveLength(1);
+
+      // The reply comes before the row does: the row still lists pinned.
+      await act(async () => {
+        answer({ type: "ok" });
+      });
+      await settle();
+      await settle();
+      expect(pinsTo("laptop").at(-1)).toEqual({
+        type: "pin_group_member",
+        thread_id: "t_lap",
+        group_id: "g1",
+        pinned: true,
+      });
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("cancels an unsent unpin when the group is pinned again from the other section", async () => {
+      runSync();
+      pinBoth();
+      setStatus("laptop", "offline");
+      await groups.unpinThreadGroup(group());
+      store.upsertThreadOn(
+        store.getState().focus,
+        thread("t_desk", "host_desk", { ...member(T2), pinned: false }),
+      );
+      // Pin group from the desktop's block, which shows only the desktop's row.
+      const desk = group().members.filter((row) => row.title === "t_desk");
+      await groups.pinThreadGroup(group(), desk, true);
+      expect(groups.pendingGroupWrites()).toEqual([]);
+      later();
+      await laptopBack();
+      await settle();
+      expect(pinsTo("laptop")).toEqual([]);
+    });
+
     it("stops counting a member in the Undo once it is pinned again from its own row", async () => {
       const { undo } = await noticeRecorder();
       pinBoth();
