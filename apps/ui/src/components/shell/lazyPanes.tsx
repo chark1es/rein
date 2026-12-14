@@ -392,7 +392,7 @@ function ExtrasDialogFrame({
   kind,
   children,
 }: {
-  kind: "move" | "ask" | "assign" | "rename";
+  kind: "move" | "ask" | "assign" | "rename" | "unpin";
   children: ReactNode;
 }) {
   const { t } = useTranslation(["sidebar", "thread"]);
@@ -403,7 +403,9 @@ function ExtrasDialogFrame({
         ? t("thread:sideChat.askTitle")
         : kind === "rename"
           ? t("sidebar:groups.renameDialog.title")
-          : t("sidebar:groups.dialog.addTitle");
+          : kind === "unpin"
+            ? t("sidebar:groups.unpin")
+            : t("sidebar:groups.dialog.addTitle");
   return (
     <Dialog
       open

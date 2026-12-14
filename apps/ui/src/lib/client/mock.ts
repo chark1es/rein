@@ -3047,6 +3047,16 @@ class MockDaemon {
         }
         return;
       }
+      case "set_thread_groups_enabled": {
+        // The Labs switch alone (ADR-145): every other setting stays.
+        const groupsBefore = this.lifecycleSettings.thread_groups === true;
+        this.lifecycleSettings = { ...this.lifecycleSettings, thread_groups: body.enabled };
+        this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
+        if (body.enabled !== groupsBefore) {
+          this.handlers.onMessage(wire({ kind: "thread_groups_changed", enabled: body.enabled }));
+        }
+        return;
+      }
       case "set_thread_group": {
         if (this.lifecycleSettings.thread_groups !== true) {
           this.err(
@@ -3108,6 +3118,13 @@ class MockDaemon {
               group: { ...current, name: body.group.name, named_at: body.group.named_at },
             };
           } else {
+            // A late ungroup leaves threads that joined after its cutoff.
+            if (
+              body.joined_before &&
+              Date.parse(current.joined_at) > Date.parse(body.joined_before)
+            ) {
+              continue;
+            }
             const { group: _left, ...rest } = entry.summary;
             entry.summary = rest;
           }

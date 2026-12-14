@@ -531,6 +531,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                           : T extends
                                 | "get_thread_lifecycle_settings"
                                 | "set_thread_lifecycle_settings"
+                                | "set_thread_groups_enabled"
                             ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
                             : T extends "terminal_shells"
                               ? Extract<ResponseBody, { type: "terminal_shells" }>
