@@ -68,6 +68,11 @@ export function copiedText(root: Node): string {
     if (trailing < want.length) out += want.slice(trailing);
   };
   const walk = (node: Node, inPre: boolean) => {
+    // A formula's source, exactly as its author wrote it (spaces included).
+    if (node instanceof HTMLElement && node.dataset.copyVerbatim !== undefined) {
+      out += node.textContent ?? "";
+      return;
+    }
     if (node.nodeType === Node.TEXT_NODE) {
       const value = node.nodeValue ?? "";
       if (inPre) {
@@ -129,9 +134,14 @@ export function copyKeepingTex(event: ClipboardEvent<HTMLElement>): void {
   for (const formula of formulas) {
     const source = formula.dataset.texSource ?? "";
     // A display formula is its own block; its source keeps its own lines.
-    const replacement = formula.classList.contains("rein-math-display")
-      ? Object.assign(document.createElement("pre"), { textContent: source })
-      : document.createTextNode(source);
+    // An inline one is copied exactly as written, inside the prose around it.
+    let replacement: HTMLElement;
+    if (formula.classList.contains("rein-math-display")) {
+      replacement = Object.assign(document.createElement("pre"), { textContent: source });
+    } else {
+      replacement = Object.assign(document.createElement("span"), { textContent: source });
+      replacement.dataset.copyVerbatim = "";
+    }
     formula.replaceWith(replacement);
   }
   event.clipboardData.setData("text/plain", copiedText(fragment));

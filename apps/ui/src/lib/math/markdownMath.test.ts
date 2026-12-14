@@ -43,6 +43,48 @@ describe("extractMath", () => {
     expect(formulas("[$a$](https://e.com/$b$)")).toEqual([["a", false]]);
   });
 
+  it("protects links before matching any delimiter, so an earlier dollar never eats one", () => {
+    const keep = (text: string) => {
+      const extracted = extractMath(text);
+      expect(extracted.text).toBe(text);
+      expect(extracted.formulas).toEqual([]);
+    };
+    keep("Set $TOKEN, then [edit](/items/$id$/edit)");
+    keep("https://example.com/items/$id$/edit");
+    keep("see www.example.com/$a$/x.");
+    keep("Use $X and [edit][items$id$]\n\n[items$id$]: /x");
+    keep("Set $a [b](/x/$c$)");
+    keep("Set \\(a [b](/x/\\) y)");
+    // Math beside them still counts.
+    expect(formulas("https://e.com/$a$ and $b$")).toEqual([["b", false]]);
+    expect(formulas("[$a$](/x/$b$) then $c$")).toEqual([
+      ["a", false],
+      ["c", false],
+    ]);
+    // A dollar after a word is not a URL's.
+    expect(formulas("cost:https $x$")).toEqual([["x", false]]);
+  });
+
+  it("reads a math fence inside a list item or a quote, and never math inside code there", () => {
+    const listed = extractMath("- first\n- ```math\n  x^2 +  1\n  ```\n- last");
+    expect(listed.formulas).toEqual([
+      { tex: "x^2 +  1", source: "```math\nx^2 +  1\n```", display: true },
+    ]);
+    expect(listed.text.split("\n")).toHaveLength(3);
+    expect(listed.text.startsWith("- first\n- \u{E000}0")).toBe(true);
+    expect(listed.text.endsWith("\n- last")).toBe(true);
+    const numbered = extractMath("1. ~~~math\n   a\n   ~~~");
+    expect(numbered.formulas[0]?.source).toBe("~~~math\na\n~~~");
+    const quoted = extractMath("> ```math\n> \\frac{a}{b}\n> ```");
+    expect(quoted.formulas).toEqual([
+      { tex: "\\frac{a}{b}", source: "```math\n\\frac{a}{b}\n```", display: true },
+    ]);
+    expect(quoted.text.startsWith("> \u{E000}")).toBe(true);
+    // Code in a list item keeps its dollars.
+    expect(formulas("- ```sh\n  echo $HOME $x$\n  ```\n- $y$")).toEqual([["y", false]]);
+    expect(extractMath("- ```math\n  x", { fences: true }).formulas).toEqual([]);
+  });
+
   it("reads a top-level math fence as display math with its own source", () => {
     const fence = "```math\nx^2\n```";
     const extracted = extractMath(`${fence}`);

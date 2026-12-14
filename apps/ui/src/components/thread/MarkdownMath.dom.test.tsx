@@ -22,12 +22,12 @@ import { Markdown } from "./Markdown";
 
 let roots: Root[] = [];
 
-async function render(text: string, math = true): Promise<HTMLElement> {
+async function render(text: string, math = true, thread = true): Promise<HTMLElement> {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
-    root.render(<Markdown text={text} interceptHtmlLinks math={math} />);
+    root.render(<Markdown text={text} interceptHtmlLinks={thread} math={math} />);
   });
   roots.push(root);
   return container;
@@ -113,6 +113,51 @@ describe("math in replies", () => {
     expect(container.textContent).toContain("says [1] and [2, 3].");
     const formulas = container.querySelectorAll<HTMLElement>("[data-tex-source]");
     expect([...formulas].map((formula) => formula.dataset.texSource)).toEqual(["$y$"]);
+  });
+
+  for (const math of [true, false]) {
+    it(`keeps links whole after an earlier dollar and bare URLs with math ${math ? "on" : "off"}`, async () => {
+      setMathRendering(math);
+      // Outside a thread, so a site-relative link is a plain link (a thread
+      // makes it a file reference); the formulas are found the same way.
+      const container = await render(
+        "Set $TOKEN, then [edit](/items/$id$/edit)\n\n" +
+          "Open https://example.com/items/$id$/edit now, then $y$.",
+        true,
+        false,
+      );
+      if (math) await typeset(container);
+      else {
+        for (let tries = 0; tries < 50 && !container.textContent?.includes("$y$"); tries += 1) {
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          });
+        }
+      }
+      const links = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+      expect(links).toEqual(["/items/$id$/edit", "https://example.com/items/$id$/edit"]);
+      expect(container.textContent).toContain("Set $TOKEN, then edit");
+      expect(container.innerHTML).not.toMatch(/%EE%80|\u{E000}/u);
+      const sources = [...container.querySelectorAll<HTMLElement>("[data-tex-source]")].map(
+        (formula) => formula.dataset.texSource,
+      );
+      expect(sources).toEqual(math ? ["$y$"] : []);
+      if (!math) expect(container.textContent).toContain("then $y$.");
+    });
+  }
+
+  it("copies prose around inline TeX with the TeX exactly as written", async () => {
+    const container = await render("Sum   is $a  +  b$ here,\nand \\(c\\;\\;d\\) too.");
+    await typeset(container);
+    expect(copyAll(container)).toBe("Sum is $a  +  b$ here, and \\(c\\;\\;d\\) too.");
+  });
+
+  it("copies a fenced formula in a list item as the fence its author wrote", async () => {
+    const container = await render("- one\n- ```math\n  x^2\n  ```\n- three");
+    await typeset(container);
+    const formula = container.querySelector<HTMLElement>("[data-tex-source]");
+    expect(formula?.dataset.texSource).toBe("```math\nx^2\n```");
+    expect(copyAll(container)).toContain("one\n\n```math\nx^2\n```\n\nthree");
   });
 
   it("does not typeset a message that did not ask for math", async () => {
