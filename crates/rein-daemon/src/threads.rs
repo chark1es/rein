@@ -26202,6 +26202,61 @@ mod tests {
         assert_ne!(started[0], started[1], "B and C are different turns");
     }
 
+    /// A force stop ends the thread's agent: its live session is retired and
+    /// the next message starts a fresh one (ADR-140). With no agent left it
+    /// is a no-op, and an unknown thread is refused.
+    #[tokio::test]
+    async fn force_stop_retires_the_agent_and_the_next_message_starts_a_fresh_one() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, sessions) = FakeHarness::new().with_session_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        let (_, status) = next_turn_completion(&mut events).await;
+        assert_eq!(status, TurnStatus::Completed);
+        assert_eq!(sessions.get(), 1);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        assert!(handle.lock().await.session.live().is_some());
+
+        manager
+            .force_stop_agent(&created.thread_id)
+            .await
+            .expect("force stop");
+        assert!(
+            matches!(handle.lock().await.session, SessionSlot::None),
+            "the agent's session is gone"
+        );
+        // Nothing left to stop: not an error.
+        manager
+            .force_stop_agent(&created.thread_id)
+            .await
+            .expect("a second stop is a no-op");
+
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        let (_, status) = next_turn_completion(&mut events).await;
+        assert_eq!(status, TurnStatus::Completed);
+        assert_eq!(sessions.get(), 2, "the next message started a fresh agent");
+
+        let missing = manager
+            .force_stop_agent(&ThreadId::new("thr_missing"))
+            .await;
+        assert!(
+            matches!(missing, Err(ManagerError::NotFound(_))),
+            "{missing:?}"
+        );
+    }
+
     /// A restart while a Send is in flight never leaves its turn Working with
     /// no session to run it.
     #[tokio::test]
