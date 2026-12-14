@@ -9,6 +9,7 @@ import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { SettledOverride } from "./SettledOverride";
 import type { SuggestedPrompt } from "./SuggestedPrompt";
+import type { ThreadGroupRef } from "./ThreadGroupRef";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadPullRequestBrief } from "./ThreadPullRequestBrief";
 import type { ThreadSection } from "./ThreadSection";
@@ -347,6 +348,16 @@ restart_interrupted?: RestartInterruption,
  * machine's setting allows it (ADR-117). An older daemon omits it.
  */
 continue_after_restart?: boolean, 
+/**
+ * The thread group this thread is in (ADR-145). The daemon keeps it
+ * whether or not the machine's Thread groups switch is on; a client
+ * lists the thread in its group only while it is on. An older daemon
+ * omits it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
+ */
+group?: ThreadGroupRef, 
 /**
  * The harness's prediction of the person's next message (ADR-143).
  *

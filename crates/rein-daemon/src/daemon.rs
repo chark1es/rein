@@ -1433,6 +1433,16 @@ impl Daemon {
         );
         self.alerts.start().await;
         let uptime = Arc::new(crate::uptime::UptimeTracker::open(&config.data_dir));
+        // This machine's load warnings (ADR-140): sampled until the daemon
+        // stops, which aborts the sampler with the other background tasks.
+        let host_load = Arc::new(crate::host_load::HostLoadService::new());
+        let host_load_task = host_load.start(
+            Arc::new(ManagerAgents(Arc::clone(&self.manager))),
+            Arc::new(crate::host_load::ProjectVolumes {
+                data_dir: config.data_dir.clone(),
+                projects: Arc::clone(&self.projects),
+            }),
+        );
         // The name every device shows for this computer (ADR-141).
         let computer_names =
             crate::computer_name::ComputerNames::load(&config.data_dir, Arc::clone(&hosts));
@@ -1477,6 +1487,7 @@ impl Daemon {
             harness_commands: Arc::clone(&self.harness_commands),
             account_limits: Arc::clone(&self.account_limits),
             host_updates: Arc::clone(&self.host_updates),
+            host_load,
             acp_agents: Arc::clone(&self.acp_agents),
             projects: Arc::clone(&self.projects),
             import: Arc::clone(&self.import),
@@ -1520,7 +1531,7 @@ impl Daemon {
             self.guest.set_local_base(base);
         }
 
-        let mut remote_tasks = Vec::new();
+        let mut remote_tasks = vec![host_load_task];
         // Follows `reind name` and gives rein-connect each rename made here,
         // whenever this computer is signed in (ADR-141).
         remote_tasks.push(tokio::spawn(
@@ -2276,6 +2287,16 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The thread manager as the load sampler's list of agents (ADR-140).
+struct ManagerAgents(Arc<ThreadManager>);
+
+#[async_trait::async_trait]
+impl crate::host_load::AgentSource for ManagerAgents {
+    async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
+        self.0.live_agents().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2310,6 +2331,57 @@ mod tests {
 
         // A concrete LAN bind with no loopback socket has nowhere to serve.
         assert_eq!(mcp_serving_socket(&[bound("192.168.1.5:47800")]), None);
+    }
+
+    /// The load sampler stops with the daemon (ADR-140): a daemon shut down
+    /// on a runtime that keeps running leaves no sampling loop behind.
+    #[tokio::test]
+    async fn the_load_sampler_stops_when_the_daemon_does() {
+        let data = tempfile::tempdir().expect("data");
+        let config = Config {
+            data_dir: data.path().to_path_buf(),
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            extra_bind: None,
+            log_level: "off".to_owned(),
+            tailscale: TailscaleMode::Auto,
+            network_access: None,
+            network_port: 0,
+        };
+        let daemon = DaemonBuilder::new(config)
+            .without_title_agents()
+            .with_catalog(Arc::new(StaticHarnessCatalog::with(Arc::new(
+                rein_harness::FakeHarness::new(),
+            ))))
+            .build()
+            .await
+            .expect("daemon");
+        let bound = daemon.bind().await.expect("bind");
+        let load = Arc::clone(&bound.state.host_load);
+        let (shutdown, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            bound
+                .serve(async move {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        let wait_for = |sampling: bool| {
+            let load = Arc::clone(&load);
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while load.is_sampling() != sampling {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "sampling never became {sampling}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        wait_for(true).await;
+        let _ = shutdown.send(());
+        task.await.expect("serve task").expect("serve");
+        wait_for(false).await;
     }
 
     /// Stopping the daemon waits for a worktree rollback that has already

@@ -15,6 +15,7 @@ import {
   GitPullRequestIcon,
   HistoryIcon,
   KeyboardIcon,
+  Layers2Icon,
   LibraryIcon,
   LinkIcon,
   MessageCircleQuestionIcon,
@@ -35,6 +36,7 @@ import {
   SunMoonIcon,
   TerminalIcon,
   TimerIcon,
+  UngroupIcon,
   WorkflowIcon,
   XIcon,
 } from "lucide-react";
@@ -74,6 +76,14 @@ import {
   useThreadExtras,
 } from "@/features/threads/extras";
 import { toggleSettleAndAdvance } from "@/features/threads/flow";
+import { openGroupAssign, openGroupRename } from "@/features/threads/groupDialogs";
+import {
+  groupById,
+  setThreadsGroup,
+  startThreadInGroup,
+  ungroupThreadGroup,
+  useGroupsFor,
+} from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
 import { useMessageSearch } from "@/hooks/use-message-search";
@@ -285,6 +295,13 @@ export function CommandPalette() {
   );
   const forkTurn = latestForkableTurn(currentTurns);
   const threadExtras = useThreadExtras();
+  // Thread groups (ADR-145), while the thread's computer lists them.
+  const groupsHere =
+    useGroupsFor(currentId) &&
+    current !== undefined &&
+    current.side_chat_of == null &&
+    current.parent_thread_id == null;
+  const currentGroup = groupsHere ? (current?.group ?? null) : null;
   const lifecycle = useWhileOpen((state) => threadLifecycleSupported(state));
   const now = Date.now();
   const currentMenu = current ? threadMenuModel(current, { now, lifecycle }) : null;
@@ -517,6 +534,59 @@ export function CommandPalette() {
                     }),
                   ]
                 : []),
+            ]
+          : []),
+        ...(groupsHere
+          ? [
+              paletteRow({
+                key: "addToGroup",
+                row: currentGroup ? item("moveToGroup") : item("addToGroup"),
+                synonyms: "group add move join organize",
+                opensDialog: true,
+                icon: <Layers2Icon aria-hidden />,
+                onSelect: () => close(() => openGroupAssign([current.thread_id])),
+              }),
+            ]
+          : []),
+        ...(currentGroup
+          ? [
+              paletteRow({
+                key: "removeFromGroup",
+                row: item("removeFromGroup"),
+                synonyms: "group remove leave take out",
+                icon: <UngroupIcon aria-hidden />,
+                onSelect: () => close(() => void setThreadsGroup([current.thread_id], null)),
+              }),
+              paletteRow({
+                key: "newThreadInGroup",
+                row: item("newThreadInGroup"),
+                synonyms: "group new thread start",
+                icon: <Layers2Icon aria-hidden />,
+                onSelect: () =>
+                  close(() => {
+                    const group = groupById(currentGroup.id);
+                    if (group) startThreadInGroup(group);
+                  }),
+              }),
+              paletteRow({
+                key: "renameGroup",
+                row: item("renameGroup"),
+                synonyms: "group rename name",
+                opensDialog: true,
+                icon: <Layers2Icon aria-hidden />,
+                onSelect: () => close(() => openGroupRename(currentGroup.id)),
+              }),
+              paletteRow({
+                key: "ungroup",
+                row: item("ungroup"),
+                synonyms: "group ungroup dissolve",
+                icon: <UngroupIcon aria-hidden />,
+                onSelect: () =>
+                  close(() => {
+                    const group = groupById(currentGroup.id);
+                    if (group) void ungroupThreadGroup(group);
+                  }),
+              }),
             ]
           : []),
         ...(currentMenu?.share

@@ -2656,6 +2656,7 @@ fn idle_thread_meta(
         previous_harnesses: Vec::new(),
         side_chat_of: None,
         restart: Default::default(),
+        group: None,
     }
 }
 

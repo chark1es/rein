@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostSummary, ThreadSummary } from "@/gen";
+import type { HostLoad, HostSummary, ThreadSummary } from "@/gen";
 import type { EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 type Handlers = {
@@ -8,7 +8,9 @@ type Handlers = {
   event: Array<(envelope: EventEnvelope) => void>;
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
+  groups: Array<(enabled: boolean) => void>;
   appearance: Array<(appearance: { color: string | null }) => void>;
+  hostLoad: Array<(load: HostLoad) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -26,7 +28,15 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [], appearance: [] };
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      groups: [],
+      appearance: [],
+      hostLoad: [],
+    };
     const requests: Body[] = [];
     const client = {
       name,
@@ -53,6 +63,14 @@ const fake = vi.hoisted(() => {
       },
       onHostUpdateAvailable: (listener: (version: string | null) => void) => {
         handlers.available.push(listener);
+        return () => undefined;
+      },
+      onHostLoad: (listener: (load: HostLoad) => void) => {
+        handlers.hostLoad.push(listener);
+        return () => undefined;
+      },
+      onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
+        handlers.groups.push(listener);
         return () => undefined;
       },
       onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
@@ -317,6 +335,101 @@ describe("every computer at once (ADR-115)", () => {
     // The release was pulled: the front stops offering it.
     for (const listener of local.handlers.available) listener(null);
     expect(store.getState().selfUpdate?.available_version).toBeUndefined();
+  });
+
+  describe("load warnings (ADR-140)", () => {
+    const warning: HostLoad = {
+      memory: "severe",
+      disk: "none",
+      cpu: "none",
+      since: { memory: "2026-12-14T15:00:00Z" },
+      agents: [{ thread_id: "t_1", harness: "claude_code", memory_bytes: 4 * 1024 ** 3 }],
+      agents_by: "memory",
+    };
+    const calm: HostLoad = {
+      memory: "none",
+      disk: "none",
+      cpu: "none",
+      since: {},
+      agents: [],
+      agents_by: "memory",
+    };
+
+    async function laptopSays(hello: HostLoad) {
+      const laptop = clientNamed("laptop");
+      for (const listener of laptop.handlers.ready) {
+        listener({ ...ready("host_laptop", "m_laptop", false), hostLoad: hello });
+      }
+      await settle();
+      return laptop;
+    }
+
+    it("keeps a clear pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      for (const listener of laptop.handlers.hostLoad) listener(calm);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      // The focus replays the laptop's hello; its old warning must not return.
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      expect(loads.getHostLoads()[LAPTOP]?.agents).toEqual([]);
+    });
+
+    it("keeps a warning pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(calm);
+      for (const listener of laptop.handlers.hostLoad) listener(warning);
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // And back again: the laptop's word stays its own.
+      store.focusMachine("local");
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+    });
+
+    it("hides a computer's warning while its socket is down and shows it again when back", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).not.toBeNull();
+      // The socket dropped; the client retries.
+      for (const listener of laptop.handlers.status) {
+        listener({ ...online(), status: "degraded", attempt: 1 });
+      }
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).toBeNull();
+      // Back: what it said shows again until its next hello says more.
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // Gone for good: forgotten.
+      for (const listener of laptop.handlers.status) listener({ ...online(), status: "offline" });
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+    });
+  });
+
+  it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_desk"), threadGroups: false });
+    }
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), threadGroups: false });
+    }
+    await settle();
+    // Another device turned it on for the laptop only.
+    for (const listener of laptop.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(false);
+    expect(store.getState().elsewhere[LAPTOP]?.threadGroups).toBe(true);
+    for (const listener of local.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(true);
   });
 
   it("shows each computer's colour from its daemon and follows changes from any device (ADR-150)", async () => {
@@ -913,9 +1026,10 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project into a draft on the computer it added on, after a switch (ADR-134)", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
     // A desktop thread is open; New thread → Add project… → the laptop.
     store.openThread("t_1");
-    beginAddThenThread();
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
     markAdded(
@@ -945,7 +1059,8 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project on its computer even with another in front by then", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     // Added on the laptop (a clone it finished, say) while the desktop is in front.
     markAdded(
@@ -969,7 +1084,8 @@ describe("every computer at once (ADR-115)", () => {
     const { beginAddThenThread, pendingAdd } = await import(
       "@/features/newThread/continueAfterAdd"
     );
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     store.closeAddProject();
     expect(store.getState().ui.newThreadOpen).toBe(false);

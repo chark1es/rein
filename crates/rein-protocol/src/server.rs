@@ -130,6 +130,14 @@ pub enum ServerFrame {
         /// The version, or `None` when there is none any more.
         available_version: Option<String>,
     },
+    /// This machine's load warnings changed after the client's `Hello`
+    /// (ADR-140), on the `hosts` topic: a level moved, or which agents are
+    /// the heaviest. Not replayed; a reconnecting client reads the state from
+    /// its new `Hello`. A client that does not know this frame ignores it.
+    HostLoadChanged {
+        /// The whole state, as `Hello` would say it now.
+        load: crate::HostLoad,
+    },
     /// This computer's colour changed after the client's `Hello` (ADR-150),
     /// on the `hosts` topic. Not replayed; a reconnecting client reads it
     /// from its new `Hello`. A client that does not know this frame ignores
@@ -161,6 +169,14 @@ pub enum ServerFrame {
     ImportEvent {
         /// The latest state of the run.
         event: crate::import::ImportEvent,
+    },
+    /// This machine's Thread groups switch changed (ADR-145), on the
+    /// `threads` topic, so every device lists its threads in or out of their
+    /// groups at once. Not replayed; a reconnecting client reads it from its
+    /// new `Hello`. A client that does not know this frame ignores it.
+    ThreadGroupsChanged {
+        /// Whether Thread groups is on now.
+        enabled: bool,
     },
     /// An ephemeral clone progress frame, outside the durable log.
     ///
@@ -376,6 +392,19 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// This machine's load warnings (ADR-140); later changes come as
+        /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+        /// that predates them omits it, and answers no `ForceStopAgent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_load: Option<crate::HostLoad>,
+        /// This machine's Thread groups switch (ADR-145), from a daemon that
+        /// answers `SetThreadGroup`, `RenameThreadGroup` and
+        /// `UngroupThreads`. An older daemon omits it: its threads have no
+        /// groups and cannot join one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_groups: Option<bool>,
         /// The name this computer goes by on every device (ADR-141): the one a
         /// person gave it, or else its host name. Present from a daemon that
         /// answers `SetComputerName`; an older daemon omits it, and a client
@@ -1397,6 +1426,11 @@ pub enum ResponseBody {
         /// The path to post to, absent when the task has no webhook URL.
         path: Option<String>,
     },
+    /// Answer to `RenameThreadGroup` and `UngroupThreads` (ADR-145).
+    ThreadGroupChanged {
+        /// How many of this computer's threads changed.
+        threads: u32,
+    },
     /// A thread row after the owner renamed it.
     ThreadRenamed {
         /// The thread with its new title.
@@ -1567,6 +1601,11 @@ pub enum ProtoErrorCode {
 /// client without a protocol break (ADR-003).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ThreadUpserted` is the most common event, so boxing it would add an allocation \
+              to nearly every event; its rarely-set parts are already boxed"
+)]
 pub enum Event {
     /// The thread projection changed; upsert the row.
     ThreadUpserted(ThreadSummary),
