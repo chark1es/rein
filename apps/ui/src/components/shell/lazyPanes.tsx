@@ -145,7 +145,7 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 }
 
 /** What a screen shows when its code did not load. */
-function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
+export function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
   const { t } = useTranslation("common");
   return (
     <div className="q-center-empty">
@@ -213,7 +213,7 @@ function EditorArriving() {
 }
 
 /** A settings page arriving: its title and a few rows. */
-function FormArriving() {
+export function FormArriving() {
   const { t } = useTranslation("common");
   return (
     <LoadingState label={t("loading")} className="q-form" bodyClassName="flex flex-col gap-4">

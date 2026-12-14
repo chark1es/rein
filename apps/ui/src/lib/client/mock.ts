@@ -105,6 +105,7 @@ import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind 
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
+import { MockWorkflows } from "./mockWorkflows";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -2363,6 +2364,7 @@ class MockDaemon {
   private syncEmitted = false;
   private readonly forge = new MockForge();
   private readonly memory = new MockMemory();
+  private readonly workflows = new MockWorkflows();
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -2737,6 +2739,7 @@ class MockDaemon {
           usage_hidden_models: true,
           prompt_enhancement: true,
           memory: true,
+          workflows: true,
           usage_model_merges: true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
@@ -3591,6 +3594,13 @@ class MockDaemon {
           err: (code, message, hint) => this.err(frame.id, code, message, hint),
           transient: (event) => this.sendTransient(event),
           threadTitle: (threadId) => this.threads.get(threadId)?.summary.title ?? null,
+        });
+        return;
+      case "workflow":
+        this.workflows.handle(body.request, {
+          ok: (response) => this.ok(frame.id, response),
+          err: (code, message, hint) => this.err(frame.id, code, message, hint),
+          transient: (event) => this.sendTransient(event),
         });
         return;
       case "subagent": {

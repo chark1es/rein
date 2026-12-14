@@ -64,6 +64,8 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
 
 /** Requests only a daemon that reports `hello.memory` understands (ADR-085). */
 const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
+/** Requests only a daemon that reports `hello.workflows` understands (ADR-152). */
+const WORKFLOW_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["workflow"]);
 /** Requests only a daemon that reports `hello.thread_search` understands (ADR-110). */
 const THREAD_SEARCH_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["search_threads"]);
 /** Requests only a daemon that reports `hello.usage_model_merges` understands. */
@@ -972,6 +974,8 @@ export class ReinClient {
   private usageHiddenModelsSupported = false;
   /** Whether the daemon speaks the memory protocol (`hello.memory`). */
   private memorySupported = false;
+  /** Whether the daemon runs workflows (`hello.workflows`, ADR-152). */
+  private workflowsSupported = false;
   /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
   private usageModelMergesSupported = false;
   /** Whether the daemon searches message text (`hello.thread_search`, ADR-110). */
@@ -1295,6 +1299,9 @@ export class ReinClient {
     if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
       throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
     }
+    if (WORKFLOW_REQUESTS.has(body.type) && !this.workflowsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "workflowsUnsupported"));
+    }
     if (THREAD_SEARCH_REQUESTS.has(body.type) && !this.threadSearchSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadSearchUnsupported"));
     }
@@ -1530,6 +1537,7 @@ export class ReinClient {
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
       this.memorySupported = hello.memory ?? false;
+      this.workflowsSupported = hello.workflows ?? false;
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
       this.threadSearchSupported = hello.thread_search ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;

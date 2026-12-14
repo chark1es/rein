@@ -43,7 +43,8 @@
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",
-    "skills": "Skills"
+    "skills": "Skills",
+    "workflows": "Workflows"
   },
   "errors": {
     "didNotStick": "The change did not stick."
@@ -1602,7 +1603,12 @@
     "forkPrs": "Open fork pull requests in the main project",
     "forkPrsHint": "When a branch is pushed to your fork, the git button opens its pull request on the project the fork was made from, once the forge confirms which project that is. Off by default while it is still being hardened.",
     "forkPrsOffNote": "While this is off, every pull request opens on the repository the branch is pushed to, as before, and rein never asks the forge about a fork.",
-    "forkPrsFailed": "The fork pull request switch could not be changed"
+    "forkPrsFailed": "The fork pull request switch could not be changed",
+    "automation": "Automation",
+    "workflows": "Workflows",
+    "workflowsHint": "Run multi-step TOML workflows from this computer's data folder: agents, shell commands and questions for you, resumed after a restart.",
+    "workflowsOpen": "Open",
+    "workflowsOffNote": "Applies to this computer only. While off, no run starts or moves on, schedules do not fire and webhook paths answer 404; runs in progress continue when you turn it back on."
   },
   "access": {
     "title": "Sharing & access",

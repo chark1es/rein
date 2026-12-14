@@ -28,6 +28,7 @@ import {
   SettingsIcon,
   SquarePenIcon,
   WifiOffIcon,
+  WorkflowIcon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -96,6 +97,7 @@ import {
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
+import { useWorkflows, useWorkflowsOn } from "@/features/workflows/store";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
@@ -1007,6 +1009,11 @@ function SettingsSidebar() {
   // The route decides which half of Tools is open; selection only picks a server.
   const skillsActive =
     route.kind === "placeholder" && route.path.replace(/\/+$/, "").endsWith("/skills");
+  // Workflows sit under Tools while Labs → Workflows is on (ADR-152).
+  const workflowsActive =
+    route.kind === "placeholder" && route.path.startsWith("/library/workflows");
+  const workflowsOn = useWorkflowsOn();
+  const workflowAsks = useWorkflows((state) => state.asks.length);
   const section = route.kind === "placeholder" ? (route.path.split("/")[2] ?? "hosts") : "hosts";
   const destination: Destination = "settings";
   const anyOnline = rows.some((row) => row.online);
@@ -1056,10 +1063,16 @@ function SettingsSidebar() {
     t("nav.skills").toLowerCase().includes(needle) ||
     "skills".includes(needle) ||
     skills.some((skill) => skill.name.toLowerCase().includes(needle));
-  const showTools = showMcp || showSkills;
+  const showWorkflows =
+    workflowsOn &&
+    (!needle ||
+      toolsGroupMatch ||
+      t("nav.workflows").toLowerCase().includes(needle) ||
+      "workflows".includes(needle));
+  const showTools = showMcp || showSkills || showWorkflows;
   const showMcpSubrows =
     matchingMcpServers.length > 0 &&
-    ((library && !skillsActive) || (needle !== "" && !mcpLabelMatch));
+    ((library && !skillsActive && !workflowsActive) || (needle !== "" && !mcpLabelMatch));
   const emptySearch = needle !== "" && visibleSections.length === 0 && !showTools;
 
   const openFirstMatch = () => {
@@ -1204,8 +1217,8 @@ function SettingsSidebar() {
               <>
                 <button
                   type="button"
-                  className={cn("q-nav", library && !skillsActive && "parent")}
-                  aria-current={library && !skillsActive ? "page" : undefined}
+                  className={cn("q-nav", library && !skillsActive && !workflowsActive && "parent")}
+                  aria-current={library && !skillsActive && !workflowsActive ? "page" : undefined}
                   onClick={() => {
                     setLibrarySelected(mcpServers[0]?.name ?? "");
                     goLibrary("/library");
@@ -1250,6 +1263,23 @@ function SettingsSidebar() {
                 <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                 <span className="lbl">{t("nav.skills")}</span>
                 <span className="ct q-num">{skills.length}</span>
+              </button>
+            ) : null}
+            {showWorkflows ? (
+              <button
+                type="button"
+                className="q-nav"
+                aria-current={workflowsActive ? "page" : undefined}
+                onClick={() => goLibrary("/library/workflows")}
+              >
+                <WorkflowIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                <span className="lbl">{t("nav.workflows")}</span>
+                {/* Questions waiting are the person's: the count is the accent. */}
+                {workflowAsks > 0 ? (
+                  <span className="ct q-num" style={{ color: "var(--accent-tx)" }}>
+                    {workflowAsks}
+                  </span>
+                ) : null}
               </button>
             ) : null}
           </>

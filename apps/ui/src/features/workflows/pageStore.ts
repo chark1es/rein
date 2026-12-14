@@ -1,0 +1,185 @@
+/**
+ * The Workflows page's data: definitions, runs and the open run. It loads
+ * with the page and follows `workflow_changed` events only while the page is
+ * mounted; the startup store (`store.ts`) keeps the settings and questions.
+ */
+import { useEffect, useSyncExternalStore } from "react";
+import type { ProtoError, WorkflowDefinition, WorkflowRunDetail, WorkflowRunSummary } from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
+import { expectBody, loadAsks, onWorkflowChanged, sendWorkflow } from "./store";
+
+export type WorkflowsPageState = {
+  definitions: WorkflowDefinition[] | null;
+  definitionsError: ProtoError | null;
+  runs: WorkflowRunSummary[] | null;
+  runsError: ProtoError | null;
+  /** Runs read one by one, by id. */
+  details: Record<string, WorkflowRunDetail>;
+  detailErrors: Record<string, ProtoError>;
+  /** In-flight actions, by `kind:id`. */
+  pending: Record<string, boolean>;
+};
+
+const initialState: WorkflowsPageState = {
+  definitions: null,
+  definitionsError: null,
+  runs: null,
+  runsError: null,
+  details: {},
+  detailErrors: {},
+  pending: {},
+};
+
+let state = initialState;
+const listeners = new Set<() => void>();
+
+function set(patch: Partial<WorkflowsPageState>): void {
+  state = { ...state, ...patch };
+  for (const listener of listeners) listener();
+}
+
+export function useWorkflowsPage<T>(selector: (state: WorkflowsPageState) => T): T {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => selector(state),
+    () => selector(initialState),
+  );
+}
+
+export function resetWorkflowsPageForTests(): void {
+  state = initialState;
+  for (const listener of listeners) listener();
+}
+
+function setPending(key: string, value: boolean): void {
+  const pending = { ...state.pending };
+  if (value) pending[key] = true;
+  else delete pending[key];
+  set({ pending });
+}
+
+export async function loadDefinitions(): Promise<void> {
+  try {
+    const body = expectBody(await sendWorkflow({ type: "list" }), "workflow_definitions");
+    set({ definitions: body.definitions, definitionsError: null });
+  } catch (error) {
+    set({ definitionsError: toProtoError(error) });
+  }
+}
+
+export async function loadRuns(): Promise<void> {
+  try {
+    const body = expectBody(
+      await sendWorkflow({ type: "runs", workflow: null, limit: 50 }),
+      "workflow_runs",
+    );
+    set({ runs: body.runs, runsError: null });
+  } catch (error) {
+    set({ runsError: toProtoError(error) });
+  }
+}
+
+export async function loadRun(runId: string): Promise<void> {
+  try {
+    const body = expectBody(await sendWorkflow({ type: "run", run_id: runId }), "workflow_run");
+    remember(body.run);
+  } catch (error) {
+    set({ detailErrors: { ...state.detailErrors, [runId]: toProtoError(error) } });
+  }
+}
+
+function remember(run: WorkflowRunDetail): void {
+  const detailErrors = { ...state.detailErrors };
+  delete detailErrors[run.summary.run_id];
+  set({ details: { ...state.details, [run.summary.run_id]: run }, detailErrors });
+}
+
+/** Starts a run; resolves to its id, or throws the error to show. */
+export async function startRun(workflow: string, payload: Record<string, string>): Promise<string> {
+  setPending(`start:${workflow}`, true);
+  try {
+    const body = expectBody(
+      await sendWorkflow({ type: "start", workflow, payload }),
+      "workflow_runs",
+    );
+    void loadRuns();
+    void loadDefinitions();
+    const run = body.runs[0];
+    if (!run) {
+      // i18n-ignore-next-line: an internal check that can only fail on a bug
+      throw new Error("the computer started no run");
+    }
+    return run.run_id;
+  } catch (error) {
+    throw toProtoError(error);
+  } finally {
+    setPending(`start:${workflow}`, false);
+  }
+}
+
+async function runAction(kind: "cancel" | "retry", runId: string): Promise<ProtoError | null> {
+  setPending(`${kind}:${runId}`, true);
+  try {
+    const body = expectBody(
+      await sendWorkflow(
+        kind === "cancel" ? { type: "cancel", run_id: runId } : { type: "retry", run_id: runId },
+      ),
+      "workflow_run",
+    );
+    remember(body.run);
+    void loadRuns();
+    return null;
+  } catch (error) {
+    return toProtoError(error);
+  } finally {
+    setPending(`${kind}:${runId}`, false);
+  }
+}
+
+export const cancelRun = (runId: string) => runAction("cancel", runId);
+export const retryRun = (runId: string) => runAction("retry", runId);
+
+/** Reveals a workflow's webhook path (admin only). */
+export async function webhookPath(workflow: string, rotate = false): Promise<string> {
+  const body = expectBody(
+    await sendWorkflow(
+      rotate ? { type: "rotate_webhook", workflow } : { type: "webhook_url", workflow },
+    ),
+    "workflow_webhook_url",
+  );
+  return body.path;
+}
+
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Loads the lists and keeps them, and every open run, current while the page
+ * is mounted. Several changes in a row re-read once.
+ */
+export function useWorkflowsPageFeed(enabled: boolean): void {
+  useEffect(() => {
+    if (!enabled) return;
+    void loadDefinitions();
+    void loadRuns();
+    void loadAsks();
+    const changedRuns = new Set<string>();
+    const stop = onWorkflowChanged((event) => {
+      if (event.run_id) changedRuns.add(event.run_id);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void loadRuns();
+        void loadDefinitions();
+        for (const runId of changedRuns) if (state.details[runId]) void loadRun(runId);
+        changedRuns.clear();
+      }, 120);
+    });
+    return () => {
+      stop();
+      if (refreshTimer) clearTimeout(refreshTimer);
+    };
+  }, [enabled]);
+}

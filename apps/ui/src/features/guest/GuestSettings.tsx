@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
 import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
+import { WorkflowsLabsGroup } from "@/features/workflows/WorkflowsLabs";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
@@ -88,6 +89,7 @@ export function GuestSettingsForm() {
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
       </div>
       <MemoryLabsGroup />
+      <WorkflowsLabsGroup />
       <div className="q-group">
         <h2>{t("labs.git")}</h2>
         <div className="q-field">

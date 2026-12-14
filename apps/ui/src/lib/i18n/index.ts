@@ -54,6 +54,7 @@ export const NAMESPACES = [
   "thread",
   "usage",
   "welcome",
+  "workflows",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 
@@ -99,6 +100,27 @@ const catalogueLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>
   "./locales/*/*.json",
   "!./locales/en/*.json",
 ]);
+
+/**
+ * English catalogues that stay out of the startup bundle: they load with the
+ * screen that uses them, through `ensureNamespace` (Workflows, ADR-152).
+ * Other languages load these namespaces like every other one.
+ */
+const lazyEnglishLoaders = import.meta.glob<{ default: ResourceLanguage[string] }>([
+  "./locales/en/workflows.json",
+]);
+
+/**
+ * Loads a namespace whose English catalogue is not bundled, before the screen
+ * that reads it renders. Resolves at once when it is already there.
+ */
+export async function ensureNamespace(namespace: Namespace): Promise<void> {
+  if (i18n.hasResourceBundle(DEFAULT_LOCALE, namespace)) return;
+  const load = lazyEnglishLoaders[`./locales/en/${namespace}.json`];
+  if (!load) return;
+  const module = await load();
+  i18n.addResourceBundle(DEFAULT_LOCALE, namespace, module.default, true, true);
+}
 
 /**
  * The supported language for a BCP 47 tag, or null when rein has none.

@@ -41,7 +41,8 @@
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",
-    "skills": "技能"
+    "skills": "技能",
+    "workflows": "工作流"
   },
   "errors": {
     "didNotStick": "更改未能生效。"
@@ -1579,7 +1580,12 @@
     "forkPrs": "在主项目中打开复刻的拉取请求",
     "forkPrsHint": "当分支推送到你的复刻时，git 按钮会在复刻来源的项目上打开拉取请求，前提是代码托管平台确认了该项目。仍在完善中，默认关闭。",
     "forkPrsOffNote": "关闭时，每个拉取请求都会像以前一样在分支推送到的仓库中打开，rein 也不会向代码托管平台查询复刻信息。",
-    "forkPrsFailed": "无法更改复刻拉取请求开关"
+    "forkPrsFailed": "无法更改复刻拉取请求开关",
+    "automation": "自动化",
+    "workflows": "工作流",
+    "workflowsHint": "从这台电脑的数据文件夹运行多步骤 TOML 工作流：代理、shell 命令以及需要你回答的问题，重启后会接着运行。",
+    "workflowsOpen": "打开",
+    "workflowsOffNote": "只作用于这台电脑。关闭期间不会启动或推进任何运行，计划不会触发，Webhook 路径返回 404；进行中的运行会在重新开启后继续。"
   },
   "access": {
     "title": "共享与访问",

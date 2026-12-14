@@ -45,7 +45,8 @@
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
-    "skills": "Skills"
+    "skills": "Skills",
+    "workflows": "Flujos de trabajo"
   },
   "errors": {
     "didNotStick": "El cambio no se aplicó."
@@ -1625,7 +1626,12 @@
     "forkPrs": "Abrir los pull requests de un fork en el proyecto principal",
     "forkPrsHint": "Cuando una rama se envía a tu fork, el botón de git abre su pull request en el proyecto del que se hizo el fork, una vez que la forja confirma cuál es. Desactivado por defecto mientras se termina de pulir.",
     "forkPrsOffNote": "Mientras esté desactivado, cada pull request se abre en el repositorio al que se envía la rama, como antes, y rein nunca consulta a la forja sobre un fork.",
-    "forkPrsFailed": "No se pudo cambiar el interruptor de pull requests de forks"
+    "forkPrsFailed": "No se pudo cambiar el interruptor de pull requests de forks",
+    "automation": "Automatización",
+    "workflows": "Flujos de trabajo",
+    "workflowsHint": "Ejecuta flujos de trabajo TOML de varios pasos desde la carpeta de datos de este ordenador: agentes, comandos de shell y preguntas para ti, retomados tras un reinicio.",
+    "workflowsOpen": "Abrir",
+    "workflowsOffNote": "Solo afecta a este ordenador. Mientras está desactivado, no empieza ni avanza ninguna ejecución, las programaciones no se disparan y las rutas de webhook responden 404; las ejecuciones en curso continúan cuando lo vuelves a activar."
   },
   "access": {
     "title": "Compartir y acceso",

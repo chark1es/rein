@@ -378,6 +378,10 @@
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
     },
+    "workflowsUnsupported": {
+      "message": "Este ordenador no puede ejecutar flujos de trabajo.",
+      "hint": "Actualiza rein en ese ordenador para usar flujos de trabajo."
+    },
     "threadSearchUnsupported": {
       "message": "Este daemon no puede buscar en los mensajes.",
       "hint": "Actualiza rein en esa máquina para buscar en el texto de los mensajes y en las pull requests vinculadas."
@@ -398,6 +402,9 @@
       "message": "Este ordenador todavía no puede guardar un color.",
       "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."
     }
+  },
+  "workflowAsk": {
+    "title": "{{workflow}} te necesita"
   },
   "notifications": {
     "untitledThread": "Un hilo",

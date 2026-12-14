@@ -375,6 +375,10 @@
       "message": "This daemon has no memory.",
       "hint": "Update rein on that machine to use cross-harness memory."
     },
+    "workflowsUnsupported": {
+      "message": "This computer can't run workflows.",
+      "hint": "Update rein on that computer to use workflows."
+    },
     "threadSearchUnsupported": {
       "message": "This daemon can't search messages.",
       "hint": "Update rein on that machine to search message text and linked pull requests."
@@ -395,6 +399,9 @@
       "message": "This computer can't keep a color yet.",
       "hint": "Update rein on that computer, then pick its color again."
     }
+  },
+  "workflowAsk": {
+    "title": "{{workflow}} needs you"
   },
   "notifications": {
     "untitledThread": "A thread",

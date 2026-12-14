@@ -372,6 +372,10 @@
       "message": "此守护进程没有记忆功能。",
       "hint": "请更新该机器上的 rein，以使用跨代理共享的记忆。"
     },
+    "workflowsUnsupported": {
+      "message": "这台电脑无法运行工作流。",
+      "hint": "请在那台电脑上更新 rein 以使用工作流。"
+    },
     "threadSearchUnsupported": {
       "message": "此守护进程无法搜索消息。",
       "hint": "请更新该机器上的 rein，以搜索消息文本和关联的拉取请求。"
@@ -392,6 +396,9 @@
       "message": "这台电脑还不能保存颜色。",
       "hint": "请在那台电脑上更新 rein，然后重新选择它的颜色。"
     }
+  },
+  "workflowAsk": {
+    "title": "{{workflow}} 需要你处理"
   },
   "notifications": {
     "untitledThread": "对话",
