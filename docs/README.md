@@ -55,6 +55,8 @@ in the [root README](../README.md).
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
 - [dev-servers.md](dev-servers.md): the Servers list in the Preview tab, opening a thread's dev
   server on any device through the preview tunnel, and the setting that turns it off.
+- [devices.md](devices.md): the Device tab (Labs): watch and drive a computer's Android emulators,
+  phones and iOS Simulators beside a thread, what to install, and the agents' device tools.
 - [thread-media.md](thread-media.md): images an agent shows in a thread, the image viewer, and
   file references that open in rein.
 - [notifications.md](notifications.md): desktop and browser notifications, and when they stay

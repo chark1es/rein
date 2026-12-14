@@ -10968,6 +10968,99 @@ make the app change colour as the person moves between threads.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
 
+## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
+
+**Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
+
+**Problem.** An agent building a mobile app can run it, but nobody can see it: the emulator or
+Simulator runs on the computer, and from the desk's other screen, the phone or the hosted web app
+there was no way to look at it, tap through it, or let the agent check its own work. T3 Code
+streams iOS Simulators, Android Emulators and physical Android devices in a right-panel **Device**
+tab and gives agents `device_*` tools. rein needed the same in its own terms: the Rust daemon owns
+the tools, one typed protocol carries everything over the existing (possibly relayed) encrypted
+connection, and the clients are views.
+
+### Decision
+
+**The daemon owns a device hub** (`crates/rein-daemon/src/devices`). It finds `adb` (on `PATH`
+first, then `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the usual SDK folder), the Android Emulator (the
+SDK's `emulator/` first, since an `emulator` on `PATH` is often the old stub) and, on macOS,
+`xcrun`, again on every listing, so a tool installed while the daemon runs is found without a
+restart. It lists Android devices with `adb devices -l` (plus `getprop` for the model, OS version
+and whether an emulator finished booting, and `emu avd name` to match a running emulator to its
+AVD), AVDs that can start with `emulator -list-avds`, and iOS Simulators with
+`xcrun simctl list -j devices`. Each parser is pure and tested with fixtures. The view reports each
+tool as found, missing or not on this OS, and the tools' own words when a listing fails.
+
+**Every command is an argument vector, never a shell string.** `adb shell` is the one place a shell
+runs: `adb` joins the words after `shell` and the device's `sh` parses them, so each word is quoted
+for that shell (`android_shell_word`, the rule T3 uses). Text for `input text` must be printable
+ASCII (that is all `input text` types), spaces become `%s`, and a new line is a separate
+`KEYCODE_ENTER`. A device id must look like an `adb` serial or a UDID (no leading dash, no spaces)
+and must be named by a listing before any input, watch or stop reaches it; an AVD must be one the
+emulator itself lists. Tests drive the hub against a fake `adb` and `emulator` on `PATH` and check
+the exact argv each call received.
+
+**The screen is JPEG stills, not video.** T3 runs `scrcpy-server` plus `ffmpeg` for Android and a
+native helper (`serve-sim`) for iOS. rein streams stills instead: Android's `adb exec-out
+screencap` raw framebuffer (much faster for the phone than a PNG, with `-p` as the fallback for a
+pixel format the reader does not know) and `xcrun simctl io <udid> screenshot --type=jpeg`, scaled
+to at most 1280 px on the long side and encoded as a JPEG under 400 KB. One capture loop runs per
+watched device, shared by every connection that watches it, at most four stills a second; it sends
+nothing for an unchanged screen (a fingerprint of the pixels), takes the next still at once after an
+input, and stops as soon as its last watcher leaves. Stills travel as a new binary kind,
+`device_frame` (9), on the stream id `DevicesRequest::Watch` returned. **The client says when it has
+drawn a still** by sending an empty `device_frame` with that seq; the daemon keeps at most two
+stills in flight per watch and then sends only the newest, so a slow link or a hidden window drops
+stills rather than queueing them. A stream that ends (Labs turned off, the device gone, captures
+failing three times) sends `device_stream_ended` with the reason. Video (H.264 through
+`screenrecord` or scrcpy, decoded with WebCodecs) can replace the stills later behind the same
+request; stills need no new dependency on the computer and decode everywhere the app runs.
+
+**Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
+Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
+through `adb shell input` and `settings`. Positions are fractions of the screen as drawn, mapped to
+device pixels with the newest still's size, so a client never needs the device's resolution. iOS
+input needs an XCTest runner build on the Mac (what T3's `agent-device` does), so iOS Simulators are
+view-only here and the view says so.
+
+**It is Labs, per computer, off by default.** `devices.json` in the data folder holds
+**Devices** and **Agents can use devices**. While Devices is off nothing is listed and no tool runs;
+turning it off ends every stream. `hello.devices` reports the switch (absent from an older daemon,
+whose clients show no Device tab and refuse a `devices` request with "update this computer"), and
+`devices_enabled` pushes a change on the `hosts` topic. Listing and watching need the `view` scope;
+start, stop and input need `terminal`, like a shell; the switches need `admin`. Start, stop and the
+switches are written to the remote audit trail.
+
+**The Device tab is a lazy pane.** `DevicePanel` and its `devices` namespace load through
+`lazyPane` and `PANE_NAMESPACES.devicePanel` when the tab first opens; the right panel shows the
+tab while the computer's switch is on (with tighter tab gaps, so five labels fit the default
+400 px panel), and the phone's panel sheet gets a Device segment on the same terms. The tab lists
+again every four seconds while open and visible, and never while closed. Click taps, drag swipes,
+and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
+
+**Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its
+size), `device_tap`, `device_swipe` and `device_type`. Positions are pixels of the agent's newest
+screenshot of that device. They are listed only while both switches are on, the harness's
+rein-tools switch is on, and the session belongs to a thread on this computer, so an agent reaches
+the devices beside its own thread and never another computer's.
+
+### Not done
+
+- SSH device hosts, Simlock pools, Expo cloud simulators, the 3D view and the tools drawer (dark
+  mode, text size, location, permissions, push notifications).
+- iOS input, video streaming, and pairing an Android phone over Wi-Fi from the UI (`adb pair`
+  still works from a terminal).
+
+### Consequences
+
+- A computer with `adb` shows its emulators and phones, and with Xcode its Simulators, beside any
+  of its threads, on every device, including the hosted web app.
+- A still costs the computer a screenshot and a JPEG encode a few times a second per watched
+  device, and the link at most about 1.6 MB/s while the screen changes, less on a slow link.
+- Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
+  are listed in the pull request; this box has no Android SDK.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

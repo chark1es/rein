@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Watch and drive a computer's emulators, phones and Simulators beside a thread (Labs).** Turn on
+  **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
+  Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
+  screen live. Click to tap, drag to swipe and type while the screen has focus, with Back, Home,
+  Recent apps and Rotate in the tool bar; on the phone it is view and tap. iOS Simulators are
+  view-only for now. The tab says which tools the computer is missing (adb, the Android Emulator,
+  Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
+  tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
+  tab is open. See [docs/devices.md](docs/devices.md).
 - **See a dev server running on another computer, from any device.** When the agent or a terminal
   in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
   `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and
