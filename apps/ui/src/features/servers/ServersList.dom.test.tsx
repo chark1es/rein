@@ -3,10 +3,12 @@
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { LocalServersView, ThreadSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { emitLocalServersFrame } from "@/lib/client/frames";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
 import {
@@ -20,6 +22,10 @@ import {
 import { SERVER_FRAME_SANDBOX } from "./ServerPage";
 import { ServersList } from "./ServersList";
 import { resetServersStore, type ServersState } from "./serversStore";
+
+// The list renders inside the lazily loaded preview pane, which awaits these
+// namespaces with its code (docs/performance.md).
+await ensureNamespaces(PANE_NAMESPACES.previewPanel);
 
 const client = vi.hoisted(() => {
   const state = {
