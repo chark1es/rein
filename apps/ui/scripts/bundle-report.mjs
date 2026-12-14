@@ -141,7 +141,7 @@ const forbidden = Array.isArray(budget.forbiddenInStartup) ? budget.forbiddenInS
 const leaks = [];
 for (const rule of forbidden) {
   for (const row of rows) {
-    if (row.text && row.text.includes(rule.pattern)) {
+    if (row.text?.includes(rule.pattern)) {
       leaks.push(`${rule.id} found in ${row.path} (${rule.reason})`);
     }
   }
