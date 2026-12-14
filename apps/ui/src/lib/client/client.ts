@@ -2,6 +2,7 @@ import type {
   ClientFrame,
   ClientRequest,
   DeviceInfo,
+  DeviceStreamEnd,
   Event,
   HarnessUpdateEvent,
   HostLoad,
@@ -81,6 +82,8 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** Requests only a daemon that reports `hello.devices` understands (ADR-153). */
+const DEVICE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["devices"]);
 /** Requests only a daemon that reports `hello.local_servers` understands (ADR-158). */
 const LOCAL_SERVER_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["local_servers"]);
 /** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
@@ -841,6 +844,12 @@ export class ReinClient {
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
+  /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
+  private devicesNow: boolean | null = null;
+  private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
+  private readonly deviceStreamEndListeners = new Set<
+    (ended: { streamId: number; reason: DeviceStreamEnd }) => void
+  >();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -1193,6 +1202,36 @@ export class ReinClient {
    * This machine's Thread groups switch changed after its hello (ADR-145),
    * from this device or another. An older daemon never sends it.
    */
+  /**
+   * This computer's Labs → Devices switch (ADR-153): `true` or `false` from a
+   * daemon with the device hub, `null` before the first hello and from an
+   * older daemon.
+   */
+  get devices(): boolean | null {
+    return this.devicesNow;
+  }
+
+  /** The Devices switch changed, by a push or a new hello. */
+  onDevicesChanged(listener: (enabled: boolean | null) => void): () => void {
+    this.devicesListeners.add(listener);
+    return () => this.devicesListeners.delete(listener);
+  }
+
+  /** Records the Devices switch this client set or heard, and tells listeners. */
+  noteDevicesEnabled(enabled: boolean | null): void {
+    if (this.devicesNow === enabled) return;
+    this.devicesNow = enabled;
+    for (const listener of [...this.devicesListeners]) listener(enabled);
+  }
+
+  /** A device screen this client watched stopped coming (ADR-153). */
+  onDeviceStreamEnded(
+    listener: (ended: { streamId: number; reason: DeviceStreamEnd }) => void,
+  ): () => void {
+    this.deviceStreamEndListeners.add(listener);
+    return () => this.deviceStreamEndListeners.delete(listener);
+  }
+
   onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
     this.threadGroupsListeners.add(listener);
     return () => this.threadGroupsListeners.delete(listener);
@@ -1401,6 +1440,9 @@ export class ReinClient {
     }
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
+    }
+    if (DEVICE_REQUESTS.has(body.type) && this.devicesNow === null) {
+      throw new ReinRequestError(clientProto("unsupported", "devicesUnsupported"));
     }
     if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
       throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
@@ -1635,6 +1677,7 @@ export class ReinClient {
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
       this.localServersSupported = hello.local_servers ?? false;
+      this.noteDevicesEnabled(hello.devices ?? null);
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
@@ -2024,6 +2067,19 @@ export class ReinClient {
     if (frame.kind === "host_load_changed") {
       this.hostLoadNow = frame.load;
       for (const listener of this.hostLoadListeners) listener(frame.load);
+      return;
+    }
+
+    // Labs → Devices was turned on or off on this computer, and a device
+    // screen this client watched ended (ADR-153); neither is replayed.
+    if (frame.kind === "devices_enabled") {
+      this.noteDevicesEnabled(frame.enabled);
+      return;
+    }
+    if (frame.kind === "device_stream_ended") {
+      for (const listener of [...this.deviceStreamEndListeners]) {
+        listener({ streamId: frame.stream_id, reason: frame.reason });
+      }
       return;
     }
 

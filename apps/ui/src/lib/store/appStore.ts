@@ -134,7 +134,7 @@ import { forgetStreamPlaces } from "./streamPlaces";
 export type Theme = "light" | "dark" | "system";
 
 export type UiView = "thread" | "ide";
-export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat";
+export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat" | "device";
 
 /** A dev server's page in the Preview tab (ADR-158). */
 export type ServerPreview = {
@@ -250,7 +250,7 @@ function readLayout(): LayoutState {
     // A preview is scoped to a file and a live thread; after a reload there is
     // nothing to show, so return to the file tree instead.
     const panelTab: PanelTab =
-      stored === "files" || stored === "subagents"
+      stored === "files" || stored === "subagents" || stored === "device"
         ? stored
         : stored === "preview"
           ? "files"

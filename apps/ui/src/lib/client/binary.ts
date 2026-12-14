@@ -29,6 +29,11 @@ export const BinaryKind = {
   TunnelData: 7,
   /** Preview tunnel credit: `seq` is the running total consumed (ADR-158). */
   TunnelAck: 8,
+  /**
+   * A JPEG still of a watched device's screen, daemon to client; the client
+   * answers with an empty one carrying the `seq` it drew (ADR-153).
+   */
+  DeviceFrame: 9,
 } as const;
 
 export type BinaryKindValue = (typeof BinaryKind)[keyof typeof BinaryKind];
@@ -123,7 +128,7 @@ export function decodeBinaryFrame(input: ArrayBuffer | Uint8Array): BinaryFrame 
   if (bytes[0] !== BINARY_MAGIC[0] || bytes[1] !== BINARY_MAGIC[1]) return null;
   if (bytes[2] !== 1) return null;
   const kind = bytes[3];
-  if (kind === undefined || kind < 1 || kind > 8) return null;
+  if (kind === undefined || kind < 1 || kind > 9) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const streamId = view.getUint32(4, true);
   const low = view.getUint32(8, true);

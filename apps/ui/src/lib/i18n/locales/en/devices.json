@@ -1,0 +1,95 @@
+{
+  "loading": "Looking for devices…",
+  "picker": {
+    "label": "Choose a device"
+  },
+  "kind": {
+    "emulator": "Emulator",
+    "simulator": "Simulator",
+    "physical": "Phone"
+  },
+  "state": {
+    "running": "Running",
+    "booting": "Starting",
+    "off": "Off",
+    "unauthorized": "Waiting for approval",
+    "offline": "Offline"
+  },
+  "platform": {
+    "android": "Android",
+    "ios": "iOS",
+    "androidVersion": "Android {{version}}"
+  },
+  "keys": {
+    "back": "Back",
+    "home": "Home",
+    "recents": "Recent apps",
+    "rotate": "Rotate"
+  },
+  "actions": {
+    "start": "Start",
+    "stop": "Stop"
+  },
+  "stream": {
+    "connecting": "Connecting to the screen…",
+    "failed": "The screen stopped coming.",
+    "turnedOff": "Devices was turned off on this computer.",
+    "gone": "The device stopped or was unplugged.",
+    "again": "Watch again"
+  },
+  "screen": {
+    "role": "device screen",
+    "label": "{{name}} screen. {{hint}}",
+    "hint": "Click to tap, drag to swipe, and type while the screen has focus.",
+    "hintPhone": "Tap to tap, drag to swipe.",
+    "viewOnly": "View only. Use the Simulator app on that Mac to tap and type."
+  },
+  "tools": {
+    "label": "Tools on this computer",
+    "state": {
+      "found": "Found",
+      "missing": "Not found",
+      "unsupported": "Not on this system"
+    },
+    "adb": {
+      "name": "Android SDK Platform-Tools (adb)",
+      "install": "Install Platform-Tools, then add adb to PATH or set ANDROID_HOME. Needed for emulators and phones.",
+      "unsupported": "Not available on this computer."
+    },
+    "emulator": {
+      "name": "Android Emulator",
+      "install": "Install it from Android Studio's SDK Manager and create a virtual device to start emulators here.",
+      "unsupported": "Not available on this computer."
+    },
+    "simctl": {
+      "name": "Xcode Simulator (simctl)",
+      "install": "Install Xcode to use iOS Simulators.",
+      "unsupported": "iOS Simulators need a Mac."
+    }
+  },
+  "setup": {
+    "title": "Set up devices",
+    "body": "{{computer}} has none of the tools rein uses to reach devices. Install one, then check again.",
+    "checkAgain": "Check again"
+  },
+  "empty": {
+    "title": "No devices yet",
+    "body": "Create a virtual device in Android Studio, plug in a phone with USB debugging on, or add an iOS Simulator in Xcode on {{computer}}."
+  },
+  "unsupported": {
+    "title": "Update this computer",
+    "body": "rein on {{computer}} is too old to show devices. Update it, then reconnect."
+  },
+  "off": {
+    "title": "Devices is off",
+    "body": "Turn on Labs → Devices on {{computer}} to see its simulators, emulators and Android phones here.",
+    "open": "Open Labs",
+    "device": "{{name}} is off."
+  },
+  "booting": "{{name}} is starting. This can take a minute.",
+  "unauthorized": "Allow USB debugging on the phone, then it shows here.",
+  "offline": "adb can see this device but can't talk to it. Reconnect it, then check again.",
+  "noControl": "This device can watch but not drive",
+  "problems_one": "{{count, number}} problem while looking for devices",
+  "problems_other": "{{count, number}} problems while looking for devices"
+}

@@ -1,0 +1,94 @@
+{
+  "loading": "デバイスを探しています…",
+  "picker": {
+    "label": "デバイスを選択"
+  },
+  "kind": {
+    "emulator": "エミュレータ",
+    "simulator": "シミュレータ",
+    "physical": "スマートフォン"
+  },
+  "state": {
+    "running": "実行中",
+    "booting": "起動中",
+    "off": "オフ",
+    "unauthorized": "許可待ち",
+    "offline": "オフライン"
+  },
+  "platform": {
+    "android": "Android",
+    "ios": "iOS",
+    "androidVersion": "Android {{version}}"
+  },
+  "keys": {
+    "back": "戻る",
+    "home": "ホーム",
+    "recents": "最近のアプリ",
+    "rotate": "回転"
+  },
+  "actions": {
+    "start": "起動",
+    "stop": "停止"
+  },
+  "stream": {
+    "connecting": "画面に接続しています…",
+    "failed": "画面が届かなくなりました。",
+    "turnedOff": "このコンピュータで「デバイス」がオフになりました。",
+    "gone": "デバイスが停止したか、取り外されました。",
+    "again": "もう一度表示"
+  },
+  "screen": {
+    "role": "デバイス画面",
+    "label": "{{name}} の画面。{{hint}}",
+    "hint": "クリックでタップ、ドラッグでスワイプ。画面にフォーカスがあるときは入力できます。",
+    "hintPhone": "タップでタップ、ドラッグでスワイプ。",
+    "viewOnly": "表示のみ。タップや入力はその Mac の Simulator アプリで行ってください。"
+  },
+  "tools": {
+    "label": "このコンピュータのツール",
+    "state": {
+      "found": "あり",
+      "missing": "見つかりません",
+      "unsupported": "このシステムにはありません"
+    },
+    "adb": {
+      "name": "Android SDK Platform-Tools (adb)",
+      "install": "Platform-Tools をインストールし、adb を PATH に追加するか ANDROID_HOME を設定してください。エミュレータとスマートフォンに必要です。",
+      "unsupported": "このコンピュータでは使えません。"
+    },
+    "emulator": {
+      "name": "Android Emulator",
+      "install": "Android Studio の SDK Manager からインストールし、仮想デバイスを作成すると、ここでエミュレータを起動できます。",
+      "unsupported": "このコンピュータでは使えません。"
+    },
+    "simctl": {
+      "name": "Xcode Simulator (simctl)",
+      "install": "iOS シミュレータを使うには Xcode をインストールしてください。",
+      "unsupported": "iOS シミュレータには Mac が必要です。"
+    }
+  },
+  "setup": {
+    "title": "デバイスを設定",
+    "body": "{{computer}} には、rein がデバイスに接続するためのツールがありません。いずれかをインストールしてから、もう一度確認してください。",
+    "checkAgain": "もう一度確認"
+  },
+  "empty": {
+    "title": "デバイスはまだありません",
+    "body": "{{computer}} で Android Studio の仮想デバイスを作成するか、USB デバッグをオンにしたスマートフォンを接続するか、Xcode で iOS シミュレータを追加してください。"
+  },
+  "unsupported": {
+    "title": "このコンピュータをアップデート",
+    "body": "{{computer}} の rein は古いため、デバイスを表示できません。アップデートしてから再接続してください。"
+  },
+  "off": {
+    "title": "「デバイス」はオフです",
+    "body": "{{computer}} で「Labs → デバイス」をオンにすると、シミュレータ、エミュレータ、Android スマートフォンをここで表示できます。",
+    "open": "Labs を開く",
+    "device": "{{name}} はオフです。"
+  },
+  "booting": "{{name}} を起動しています。1 分ほどかかることがあります。",
+  "unauthorized": "スマートフォンで USB デバッグを許可すると、ここに表示されます。",
+  "offline": "adb はこのデバイスを認識していますが、通信できません。再接続してから、もう一度確認してください。",
+  "noControl": "このデバイスは表示のみで、操作はできません",
+  "problems_other": "デバイスを探す際に {{count, number}} 件の問題がありました"
+}
