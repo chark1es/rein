@@ -1733,9 +1733,14 @@ export function NewThreadView() {
             </button>
           </p>
         ) : skippedGroup ? (
-          <p className="q-nt-group">
-            <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
-            <span className="min-w-0 truncate">
+          // Two sentences: it wraps rather than cutting off the reason.
+          <p className="q-nt-group items-start">
+            <Layers2Icon
+              className="q-icon s14 q-tg-ic mt-px shrink-0"
+              strokeWidth={1.5}
+              aria-hidden
+            />
+            <span className="min-w-0">
               {t("sidebar:groups.draftSkipped", { name: skippedGroup.name })}
             </span>
           </p>
