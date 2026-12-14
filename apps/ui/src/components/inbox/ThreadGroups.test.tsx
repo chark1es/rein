@@ -388,7 +388,9 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     const heading = measured.findIndex(
       (element) => element.getAttribute("data-drag-marker") === "settled-header",
     );
-    const grabbed = measured.findIndex((element) => element.getAttribute("data-drag-item") === "r1");
+    const grabbed = measured.findIndex(
+      (element) => element.getAttribute("data-drag-item") === "r1",
+    );
     expect(heading).toBeGreaterThan(grabbed);
     // Grabbed 5 px above the row's bottom edge.
     press(row("r1") as HTMLElement, grabbed * ROW + ROW - 5);

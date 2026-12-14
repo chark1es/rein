@@ -3464,7 +3464,11 @@ class MockDaemon {
       case "pin_group_member": {
         // ADR-145: a queued group pin, only while the thread is still in the group.
         const entry = this.threads.get(body.thread_id);
-        if (!entry || entry.summary.group?.id !== body.group_id || entry.summary.pinned === body.pinned) {
+        if (
+          !entry ||
+          entry.summary.group?.id !== body.group_id ||
+          entry.summary.pinned === body.pinned
+        ) {
           this.ok(frame.id, { type: "ack" });
           return;
         }

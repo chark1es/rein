@@ -520,7 +520,19 @@ group_id: string,
  * join time it saw, so a thread that joined since stays. Absent:
  * every thread here leaves.
  */
-joined_before?: string, } | { "type": "set_thread_groups_enabled", 
+joined_before?: string, } | { "type": "pin_group_member", 
+/**
+ * Thread to pin or unpin.
+ */
+thread_id: ThreadId, 
+/**
+ * The group the thread must still be in.
+ */
+group_id: string, 
+/**
+ * `true` to pin, `false` to unpin.
+ */
+pinned: boolean, } | { "type": "set_thread_groups_enabled", 
 /**
  * New value.
  */

@@ -343,7 +343,8 @@ export function useThreadDrag(input: {
     const joins = under !== null && under !== own ? under : null;
     // Where the row lands when the list reorders: read from the row's
     // centre, as T3 sorts.
-    const target = arrange && joins === null && inList ? resolveDropTarget(items, current.key, slot) : null;
+    const target =
+      arrange && joins === null && inList ? resolveDropTarget(items, current.key, slot) : null;
     // Which section the pointer is over, whether or not this list reorders
     // (with rows of several computers it does not): joining or leaving a
     // group follows the pointer, so a row grabbed off-centre and released

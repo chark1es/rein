@@ -563,7 +563,7 @@ const retryAt = new Map<string, number>();
  */
 function listedNow(key: MachineKey, state: AppState): boolean {
   const slice = sliceIn(key, state);
-  if (!slice || slice.connection.status !== "online") return false;
+  if (slice?.connection.status !== "online") return false;
   if (slice.loadingThreads || slice.savedData !== null) return false;
   const since = slice.connection.lastConnectedAt;
   return since !== null && slice.lastSyncAt !== null && slice.lastSyncAt >= since;

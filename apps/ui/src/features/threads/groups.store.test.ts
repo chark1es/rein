@@ -19,6 +19,7 @@ type FakeClient = {
   handlers: {
     status: Array<(snapshot: unknown) => void>;
     ready: Array<(info: ReadyInfo) => void>;
+    groups: Array<(enabled: boolean) => void>;
   };
   requests: Body[];
   [key: string]: unknown;
@@ -486,9 +487,12 @@ describe("thread group writes across computers (ADR-145)", () => {
     for (const pin of [true, false]) {
       it(`waits for the reconnected laptop's own list before a pending ${pin ? "pin" : "unpin"}`, async () => {
         runSync();
+        // The laptop lists its member in the group, pinned for an unpin.
+        fake.lists.laptop = [thread("t_lap", "host_laptop", { ...member(T1), pinned: !pin })];
+        later();
+        await laptopBack();
         setStatus("laptop", "offline");
-        const rows = group().members.map((row) => ({ ...row, pinned: !pin }));
-        await groups.pinThreadGroup(group(), rows, pin);
+        await groups.pinThreadGroup(group(), group().members, pin);
         expect(groups.pendingGroupWrites()).toEqual([
           { kind: "pin", machine: LAPTOP, groupId: "g1", threadId: "t_lap", pin },
         ]);
@@ -597,7 +601,8 @@ describe("thread group writes across computers (ADR-145)", () => {
         expect.objectContaining({ kind: "rename", machine: LAPTOP }),
       ]);
       const warned = fake.toasts.filter(
-        (toast) => toast.title === "Group changes for offline computers can’t be saved on this device",
+        (toast) =>
+          toast.title === "Group changes for offline computers can’t be saved on this device",
       );
       expect(warned).toHaveLength(1);
 
@@ -614,12 +619,15 @@ describe("thread group writes across computers (ADR-145)", () => {
 
   it("pins each row on its own computer when the computer in front changes mid-way", async () => {
     let answer: (value: unknown) => void = () => undefined;
-    fake.overrides.laptop = (body) =>
-      body.type === "pin_thread"
-        ? new Promise((resolve) => {
-            answer = resolve;
-          })
-        : undefined;
+    let held = false;
+    // The laptop's first pin waits; any later one answers at once.
+    fake.overrides.laptop = (body) => {
+      if (body.type !== "pin_thread" || held) return undefined;
+      held = true;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    };
     // The laptop's member is first; the desktop's id is a plain one while it is in front.
     expect(group().members.map((row) => row.thread_id)).toEqual([
       expect.stringContaining("t_lap@@"),
