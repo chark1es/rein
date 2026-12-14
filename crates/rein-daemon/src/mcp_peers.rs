@@ -864,58 +864,183 @@ mod tests {
         )
     }
 
-    fn grant(server: &str, generation: &str) -> WireGrant {
+    fn grant(server: &str, revision: &str) -> WireGrant {
         WireGrant {
             server: server.into(),
             policy: McpSharePolicy::default(),
-            generation: generation.into(),
+            revision: revision.into(),
+        }
+    }
+
+    /// Runs [`reconcile`] for one owner against `hub`.
+    struct Follower {
+        hub: Arc<McpHub>,
+        owner: Peer,
+        identity: DeviceIdentity,
+        registered: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl Follower {
+        fn new(hub: &Arc<McpHub>) -> Self {
+            Self {
+                hub: Arc::clone(hub),
+                owner: peer("host_a", 9),
+                identity: DeviceIdentity::generate().unwrap(),
+                registered: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+
+        async fn sync(&self, grants: Vec<WireGrant>) {
+            reconcile(
+                &self.owner,
+                &self.hub,
+                &self.identity,
+                &HostId::new("host_b"),
+                &self.registered,
+                &[],
+                &grants,
+            )
+            .await;
+        }
+
+        async fn alias(&self, server: &str) -> Option<String> {
+            self.registered.lock().await.get(server).cloned()
         }
     }
 
     #[tokio::test]
     async fn an_owner_replacing_a_shared_server_rebinds_it_so_old_apps_stop() {
-        // ADR-149: the owner's generation crosses the peer link, and a new
-        // one under the same name binds the server again under its alias.
+        // ADR-149: the owner's revision crosses the peer link, and a new one
+        // under the same name binds the server again under its alias.
         let hub = memory_hub().await;
-        let owner = peer("host_a", 9);
-        let identity = DeviceIdentity::generate().unwrap();
-        let registered = Arc::new(Mutex::new(HashMap::new()));
-        let local = HostId::new("host_b");
-        let sync = |grants: Vec<WireGrant>| {
-            let (hub, owner, identity, registered, local) = (
-                Arc::clone(&hub),
-                owner.clone(),
-                identity.clone(),
-                Arc::clone(&registered),
-                local.clone(),
-            );
-            async move {
-                reconcile(&owner, &hub, &identity, &local, &registered, &[], &grants).await;
-                hub.server_identity("charts").await
-            }
-        };
-        let first = sync(vec![grant("charts", "g1")]).await.unwrap();
-        assert_eq!(first, "remote:host_a/charts#g1");
+        let follower = Follower::new(&hub);
+        follower.sync(vec![grant("charts", "r1")]).await;
+        let first = hub.server_identity("charts").await.unwrap();
+        assert_eq!(first, "remote:host_a/charts#r1");
+        assert_eq!(hub.upstream_revision("charts").await.as_deref(), Some("r1"));
         // The same snapshot again (a policy change, a reconnect) keeps it.
-        assert_eq!(sync(vec![grant("charts", "g1")]).await.unwrap(), first);
+        follower.sync(vec![grant("charts", "r1")]).await;
+        assert_eq!(hub.server_identity("charts").await.unwrap(), first);
         // Another server under the same name is another identity.
-        let second = sync(vec![grant("charts", "g2")]).await.unwrap();
-        assert_eq!(second, "remote:host_a/charts#g2");
-        assert_eq!(
-            registered.lock().await.get("charts").map(String::as_str),
-            Some("charts")
-        );
+        follower.sync(vec![grant("charts", "r2")]).await;
+        let second = hub.server_identity("charts").await.unwrap();
+        assert_eq!(second, "remote:host_a/charts#r2");
+        assert_eq!(hub.upstream_revision("charts").await.as_deref(), Some("r2"));
+        assert_eq!(follower.alias("charts").await.as_deref(), Some("charts"));
 
-        // An older owner sends none: the binding keeps a generation of its own.
+        // An older owner sends none: the binding keeps a revision of its own.
         let old = serde_json::from_value::<WireGrant>(json!({"server": "charts"})).unwrap();
-        assert!(old.generation.is_empty());
-        assert_eq!(sync(vec![old]).await.unwrap(), second);
+        assert!(old.revision.is_empty());
+        follower.sync(vec![old]).await;
+        assert_eq!(hub.server_identity("charts").await.unwrap(), second);
         assert!(
             !serde_json::to_string(&grant("x", ""))
                 .unwrap()
-                .contains("generation"),
+                .contains("revision"),
             "an older peer never sees the field empty"
         );
+    }
+
+    struct Offline;
+
+    #[async_trait::async_trait]
+    impl McpTunnel for Offline {
+        async fn open(
+            &self,
+            _server: &str,
+        ) -> Result<Arc<dyn rein_mcp::sharing::TunnelSession>, rein_mcp::upstream::UpstreamError>
+        {
+            Err(rein_mcp::upstream::UpstreamError::Unavailable(
+                "offline".into(),
+            ))
+        }
+    }
+
+    fn local_charts() -> rein_protocol::McpServerInput {
+        rein_protocol::McpServerInput {
+            name: "charts".into(),
+            transport: rein_protocol::McpTransportInput::Http {
+                url: "http://127.0.0.1:9/mcp".into(),
+                headers: Vec::new(),
+            },
+            tags: Vec::new(),
+            enabled: rein_protocol::McpEnabledMatrix::default(),
+        }
+    }
+
+    async fn local_config(hub: &McpHub) -> Option<String> {
+        hub.upstreams()
+            .config("charts")
+            .await
+            .map(|config| config.kind().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_server_added_here_keeps_its_name_when_a_share_is_bound_again() {
+        // GPT review round 3: a peer shares `charts`, a server is then added
+        // here as `charts`, and the peer changes its endpoint. Binding the
+        // share again never overwrites the server here: it moves to a free
+        // alias, and replacing or withdrawing it leaves the server here, its
+        // upstream and its identity alone.
+        let hub = memory_hub().await;
+        let follower = Follower::new(&hub);
+        follower.sync(vec![grant("charts", "r1")]).await;
+        assert_eq!(follower.alias("charts").await.as_deref(), Some("charts"));
+
+        hub.upsert(local_charts()).await.unwrap();
+        let local = hub.server_identity("charts").await.unwrap();
+        assert!(local.starts_with("srv_"), "{local}");
+        assert_eq!(local_config(&hub).await.as_deref(), Some("http"));
+
+        // The owner gives the share another endpoint.
+        follower.sync(vec![grant("charts", "r2")]).await;
+        let alias = follower.alias("charts").await.unwrap();
+        assert_ne!(alias, "charts");
+        assert_eq!(
+            hub.remote_owner(&alias),
+            Some((HostId::new("host_a"), "charts".to_owned()))
+        );
+        assert_eq!(hub.upstream_revision(&alias).await.as_deref(), Some("r2"));
+        assert_eq!(hub.server_identity("charts").await.unwrap(), local);
+        assert_eq!(local_config(&hub).await.as_deref(), Some("http"));
+        assert!(!hub.is_remote("charts"), "the old binding went");
+
+        // Replaced again: it stays on its alias.
+        follower.sync(vec![grant("charts", "r3")]).await;
+        assert_eq!(follower.alias("charts").await, Some(alias.clone()));
+        assert_eq!(hub.server_identity("charts").await.unwrap(), local);
+
+        // Withdrawn: only the binding goes.
+        follower.sync(Vec::new()).await;
+        assert!(!hub.is_remote(&alias));
+        assert_eq!(hub.server_identity("charts").await.unwrap(), local);
+        assert_eq!(local_config(&hub).await.as_deref(), Some("http"));
+    }
+
+    #[tokio::test]
+    async fn withdrawing_a_share_a_server_here_took_the_name_of_keeps_the_server() {
+        let hub = memory_hub().await;
+        let follower = Follower::new(&hub);
+        follower.sync(vec![grant("charts", "r1")]).await;
+        hub.upsert(local_charts()).await.unwrap();
+        let local = hub.server_identity("charts").await.unwrap();
+        // Withdrawn before any rebind: the server here keeps running.
+        follower.sync(Vec::new()).await;
+        assert_eq!(hub.server_identity("charts").await.unwrap(), local);
+        assert_eq!(local_config(&hub).await.as_deref(), Some("http"));
+        assert!(!hub.is_remote("charts"));
+        // And a share never binds over it.
+        assert!(
+            !hub.register_shared(
+                "charts",
+                HostId::new("host_a"),
+                "charts",
+                Some("r9".into()),
+                Arc::new(Offline),
+            )
+            .await
+        );
+        assert_eq!(local_config(&hub).await.as_deref(), Some("http"));
     }
 
     fn peer(host: &str, key: u8) -> Peer {

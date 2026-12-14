@@ -461,9 +461,9 @@ async fn an_app_calls_only_its_own_servers_app_visible_tools() {
 #[tokio::test]
 async fn another_endpoint_is_another_server_for_the_apps_it_showed() {
     // ADR-149: an edit (or an import that replaces the server) keeps the
-    // registry id; the endpoint's generation still changes, so an app shown
-    // by the old upstream never reaches the new one, while an edit that
-    // leaves the endpoint alone keeps it.
+    // registry id; the upstream revision still changes, so an app shown by
+    // the old upstream never reaches the new one, while an edit that leaves
+    // the endpoint alone keeps it.
     let hub = hub().await;
     let scope = thread_scope("thr_edit");
     let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
@@ -475,10 +475,10 @@ async fn another_endpoint_is_another_server_for_the_apps_it_showed() {
     hub.share("fixture", HostId::new("host_b"), Default::default())
         .await
         .unwrap();
-    let generation = |grants: Vec<(String, rein_protocol::McpSharePolicy, String)>| {
+    let revision = |grants: Vec<(String, rein_protocol::McpSharePolicy, String)>| {
         grants.into_iter().next().unwrap().2
     };
-    let shared = generation(hub.grants_for(&HostId::new("host_b")).await.unwrap());
+    let shared = revision(hub.grants_for(&HostId::new("host_b")).await.unwrap());
     assert!(chart.server_id.as_deref().unwrap().ends_with(&shared));
 
     // Tags only: the same upstream.
@@ -494,9 +494,9 @@ async fn another_endpoint_is_another_server_for_the_apps_it_showed() {
     hub.upsert(fixture_input(Some(cwd))).await.unwrap();
     assert!(
         grants.has_changed().unwrap(),
-        "peers hear the new generation"
+        "peers hear the new revision"
     );
-    let moved = generation(hub.grants_for(&HostId::new("host_b")).await.unwrap());
+    let moved = revision(hub.grants_for(&HostId::new("host_b")).await.unwrap());
     assert_ne!(moved, shared);
     assert!(is_gone(
         hub.read_app_document(&scope, &chart, 0, None).await
@@ -536,8 +536,14 @@ async fn an_owner_sharing_another_server_under_the_name_stops_the_old_apps() {
     let hub = hub().await;
     let scope = thread_scope("thr_reshare");
     let owner = HostId::new("host_owner");
-    hub.register_shared("maps", owner.clone(), Some("g1".into()), Arc::new(NoTunnel))
-        .await;
+    hub.register_shared(
+        "maps",
+        owner.clone(),
+        "maps",
+        Some("g1".into()),
+        Arc::new(NoTunnel),
+    )
+    .await;
     let identity = hub.server_identity("maps").await;
     assert_eq!(identity.as_deref(), Some("remote:host_owner/maps#g1"));
     let old = McpAppRef {
@@ -551,8 +557,14 @@ async fn an_owner_sharing_another_server_under_the_name_stops_the_old_apps() {
     assert!(!is_gone(hub.read_app_document(&scope, &old, 0, None).await));
 
     // The owner removed it and shared another server under the same name.
-    hub.register_shared("maps", owner.clone(), Some("g2".into()), Arc::new(NoTunnel))
-        .await;
+    hub.register_shared(
+        "maps",
+        owner.clone(),
+        "maps",
+        Some("g2".into()),
+        Arc::new(NoTunnel),
+    )
+    .await;
     assert!(is_gone(hub.read_app_document(&scope, &old, 0, None).await));
     assert!(is_gone(
         hub.call_app_tool(&scope, &old, "map", json!({})).await
@@ -562,7 +574,7 @@ async fn an_owner_sharing_another_server_under_the_name_stops_the_old_apps() {
         hub.read_app_resource(&scope, &old, "ui://maps/map.html")
             .await
     ));
-    // An owner too old to say gets a generation per binding.
+    // An owner too old to say gets a revision per binding.
     hub.register_remote("maps", owner, Arc::new(NoTunnel)).await;
     let fresh = hub.server_identity("maps").await.unwrap();
     assert!(fresh.starts_with("remote:host_owner/maps#") && !fresh.ends_with("#g2"));
@@ -668,4 +680,181 @@ async fn turning_apps_off_stops_the_view_but_not_the_tool() {
             .apps_enabled
     );
     assert!(hub.set_apps_enabled("nobody", true).await.is_err());
+}
+
+fn fixture_with_token(value: Option<&str>) -> McpServerInput {
+    let mut input = fixture_input(None);
+    if let McpTransportInput::Stdio { env, .. } = &mut input.transport {
+        env.push(rein_protocol::mcp::McpSecretInput {
+            name: "UPSTREAM_URL".into(),
+            value: value.map(str::to_owned),
+        });
+    }
+    input
+}
+
+#[tokio::test]
+async fn another_value_for_a_variable_is_another_upstream_for_its_apps() {
+    // GPT review round 3: a stdio server can be pointed somewhere else by a
+    // variable's value alone. The revision changes with the value (compared
+    // here, never hashed or sent), and stays when the value does.
+    let (hub, registry) = hub_with_registry().await;
+    let scope = thread_scope("thr_value");
+    hub.upsert(fixture_with_token(Some("https://one.example")))
+        .await
+        .unwrap();
+    let chart = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert!(hub.read_app_document(&scope, &chart, 0, None).await.is_ok());
+
+    // The same value again, or none given (the stored one is kept).
+    hub.upsert(fixture_with_token(Some("https://one.example")))
+        .await
+        .unwrap();
+    assert_eq!(hub.server_identity("fixture").await, chart.server_id);
+    hub.upsert(fixture_with_token(None)).await.unwrap();
+    assert_eq!(hub.server_identity("fixture").await, chart.server_id);
+
+    // Another value: another upstream.
+    hub.upsert(fixture_with_token(Some("https://two.example")))
+        .await
+        .unwrap();
+    assert_ne!(hub.server_identity("fixture").await, chart.server_id);
+    assert!(is_gone(
+        hub.read_app_document(&scope, &chart, 0, None).await
+    ));
+    assert!(is_gone(
+        hub.call_app_tool(&scope, &chart, "refresh", json!({}))
+            .await
+    ));
+    assert!(is_gone(hub.app_tool_info(&scope, &chart, "refresh").await));
+    assert!(is_gone(
+        hub.read_app_resource(&scope, &chart, "ui://fixture/chart.html")
+            .await
+    ));
+    // Neither the identity nor the stored row carries the value.
+    use rein_mcp::registry::RegistryStore;
+    let record = registry.get("fixture").await.unwrap().unwrap();
+    let stored = serde_json::to_string(&record).unwrap();
+    assert!(!stored.contains("two.example") && !stored.contains("one.example"));
+    let fresh = app(&hub, "chart", "ui://fixture/chart.html").await;
+    assert!(hub.read_app_document(&scope, &fresh, 0, None).await.is_ok());
+}
+
+/// A registry whose writes take a while, so anything that runs while one is
+/// on its way sees the state before it.
+struct SlowRegistry(MemoryRegistry);
+
+#[async_trait::async_trait]
+impl rein_mcp::registry::RegistryStore for SlowRegistry {
+    async fn list(
+        &self,
+    ) -> Result<Vec<rein_mcp::registry::ServerRecord>, rein_mcp::registry::RegistryError> {
+        self.0.list().await
+    }
+    async fn get(
+        &self,
+        name: &str,
+    ) -> Result<Option<rein_mcp::registry::ServerRecord>, rein_mcp::registry::RegistryError> {
+        self.0.get(name).await
+    }
+    async fn put(
+        &self,
+        record: &rein_mcp::registry::ServerRecord,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        self.0.put(record).await
+    }
+    async fn remove(&self, id: &str) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.remove(id).await
+    }
+    async fn replace(
+        &self,
+        old_id: &str,
+        record: &rein_mcp::registry::ServerRecord,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.replace(old_id, record).await
+    }
+    async fn list_shares(
+        &self,
+    ) -> Result<Vec<rein_mcp::registry::ShareRecord>, rein_mcp::registry::RegistryError> {
+        self.0.list_shares().await
+    }
+    async fn put_share(
+        &self,
+        share: &rein_mcp::registry::ShareRecord,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.put_share(share).await
+    }
+    async fn remove_share(
+        &self,
+        server_id: &str,
+        machine: &HostId,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.remove_share(server_id, machine).await
+    }
+    async fn remove_shares_for(
+        &self,
+        server_id: &str,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.remove_shares_for(server_id).await
+    }
+    async fn apps_disabled(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, rein_mcp::registry::RegistryError> {
+        self.0.apps_disabled().await
+    }
+    async fn set_apps_disabled(
+        &self,
+        name: &str,
+        disabled: bool,
+    ) -> Result<(), rein_mcp::registry::RegistryError> {
+        self.0.set_apps_disabled(name, disabled).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_reads_the_moment_it_hears_reads_the_new_upstream() {
+    // GPT review round 3: the computers a server is shared with are told of
+    // a new endpoint only once it is committed and running here, so one that
+    // reads its grants the moment it hears never reads the old revision as
+    // the news (and never waits for another change to hear the new one).
+    let registry = Arc::new(SlowRegistry(MemoryRegistry::new()));
+    let hub = Arc::new(
+        McpHub::open(
+            HostId::new("host_a"),
+            Arc::clone(&registry) as Arc<dyn rein_mcp::registry::RegistryStore>,
+            Arc::new(MemorySecretStore::new()),
+            UpstreamLimits::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    hub.upsert(fixture_input(None)).await.unwrap();
+    let peer = HostId::new("host_b");
+    hub.share("fixture", peer.clone(), Default::default())
+        .await
+        .unwrap();
+    let mut grants = hub.subscribe_grants();
+    grants.borrow_and_update();
+    let reader = {
+        let hub = Arc::clone(&hub);
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            grants.changed().await.unwrap();
+            grants.borrow_and_update();
+            let granted = hub.grants_for(&peer).await.unwrap().remove(0).2;
+            let running = hub.upstream_revision("fixture").await;
+            (granted, running)
+        })
+    };
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    hub.upsert(fixture_input(Some(cwd))).await.unwrap();
+    let (granted, running) = tokio::time::timeout(std::time::Duration::from_secs(10), reader)
+        .await
+        .expect("the peer heard")
+        .unwrap();
+    use rein_mcp::registry::RegistryStore;
+    let committed = registry.get("fixture").await.unwrap().unwrap().revision;
+    assert_eq!(granted, committed, "the grant it read is the new one");
+    assert_eq!(running.as_deref(), Some(committed.as_str()), "and it runs");
 }

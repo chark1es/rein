@@ -734,12 +734,12 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
     let a = boot_with_devices(Some(Arc::clone(&a_secure)), Some(a_devices)).await;
     let a_host = a.mcp.hub().local_host().clone();
 
-    let upstream = start_http_upstream("apps").await;
+    let upstream_url = start_http_upstream("apps").await;
     let mut a_client = Client::connect(&a).await;
     a_client.hello().await;
     a_client
         .mcp(McpRequest::Upsert {
-            input: http_server(upstream),
+            input: http_server(upstream_url.clone()),
         })
         .await
         .expect("upsert on A");
@@ -761,8 +761,8 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
         machine: b_host.clone(),
         device_id: Some("dev_b".into()),
     });
-    // The owner's generation for the share, as its grants carry it.
-    let (_, _, generation) = a
+    // The owner's revision for the share, as its grants carry it.
+    let (_, _, revision) = a
         .mcp
         .hub()
         .grants_for(&b_host)
@@ -772,19 +772,19 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
         .next()
         .expect("one grant");
     let hub = b.mcp.hub();
-    hub.register_shared(
-        "local",
-        a_host.clone(),
-        Some(generation.clone()),
-        Arc::new(tunnel),
-    )
-    .await;
+    assert!(
+        hub.register_shared(
+            "local",
+            a_host.clone(),
+            "local",
+            Some(revision.clone()),
+            Arc::new(tunnel),
+        )
+        .await
+    );
 
     let identity = hub.server_identity("local").await;
-    assert_eq!(
-        identity,
-        Some(format!("remote:{a_host}/local#{generation}"))
-    );
+    assert_eq!(identity, Some(format!("remote:{a_host}/local#{revision}")));
     let app = rein_protocol::McpAppRef {
         server: "local".into(),
         server_id: identity,
@@ -818,12 +818,78 @@ async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
 
     // A share from another computer under the same name is another server.
     let mut elsewhere = app.clone();
-    elsewhere.server_id = Some(format!("remote:host_other/local#{generation}"));
+    elsewhere.server_id = Some(format!("remote:host_other/local#{revision}"));
     assert!(
         hub.read_app_document(&scope, &elsewhere, 0, None)
             .await
             .is_err()
     );
+
+    // The owner checks the revision, not B's copy of the grants (ADR-149).
+    // B is kept from hearing of the changes below (its binding stays as it
+    // was), and the owner still refuses every request of the old app.
+    let gone = |result: Result<(), rein_mcp::hub::HubError>| {
+        matches!(result, Err(rein_mcp::hub::HubError::AppGone(_)))
+    };
+    let refused = |hub: Arc<rein_mcp::hub::McpHub>, app: rein_protocol::McpAppRef| {
+        let scope = scope.clone();
+        async move {
+            assert!(gone(
+                hub.read_app_document(&scope, &app, 0, None)
+                    .await
+                    .map(|_| ())
+            ));
+            assert!(gone(
+                hub.call_app_tool(&scope, &app, "chart", json!({}))
+                    .await
+                    .map(|_| ())
+            ));
+            assert!(gone(
+                hub.app_tool_info(&scope, &app, "chart").await.map(|_| ())
+            ));
+            assert!(gone(
+                hub.read_app_resource(&scope, &app, "ui://apps/chart.html")
+                    .await
+                    .map(|_| ())
+            ));
+        }
+    };
+    // 1. Another endpoint for the same server.
+    let mut moved = http_server(upstream_url.clone());
+    if let McpTransportInput::Http { headers, .. } = &mut moved.transport {
+        headers.push(rein_protocol::McpSecretInput {
+            name: "X-Tenant".into(),
+            value: Some("two".into()),
+        });
+    }
+    a_client
+        .mcp(McpRequest::Upsert { input: moved })
+        .await
+        .expect("edit on A");
+    assert_eq!(hub.remote_revision("local"), Some(revision.clone()));
+    refused(Arc::clone(&hub), app.clone()).await;
+    // 2. Another server shared under the same name.
+    a_client
+        .mcp(McpRequest::Remove {
+            name: "local".into(),
+        })
+        .await
+        .expect("remove on A");
+    a_client
+        .mcp(McpRequest::Upsert {
+            input: http_server(upstream_url),
+        })
+        .await
+        .expect("add again on A");
+    a_client
+        .mcp(McpRequest::Share {
+            name: "local".into(),
+            to_machine: b_host.clone(),
+            policy: McpSharePolicy::default(),
+        })
+        .await
+        .expect("share again");
+    refused(Arc::clone(&hub), app.clone()).await;
 
     b.stop().await;
     a.stop().await;

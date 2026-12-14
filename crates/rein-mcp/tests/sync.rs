@@ -3492,3 +3492,106 @@ async fn a_definition_too_large_for_a_request_is_held_back_alone() {
     assert_eq!(sync.held_reason, Some(McpSyncHold::DefinitionTooLarge));
     assert!(!a.sync.has_unsent().await, "it wakes nothing");
 }
+
+fn http_server(name: &str, url: &str, value: &str) -> McpServerInput {
+    McpServerInput {
+        name: name.into(),
+        transport: McpTransportInput::Http {
+            url: url.into(),
+            headers: vec![McpSecretInput {
+                name: "Authorization".into(),
+                value: Some(value.into()),
+            }],
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_sync_rename_keeps_the_upstream_revision_its_apps_are_bound_to() {
+    // GPT review round 3: sync writes a server's values under new storage
+    // keys every time, a rename included. The upstream revision (ADR-149)
+    // is not derived from those keys, so a renamed server keeps the apps it
+    // showed, and the switch under its new name still names it.
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(http_server("charts", "http://127.0.0.1:9/a", &token("a")))
+        .await
+        .unwrap();
+    b.hub
+        .upsert(http_server("charts", "http://127.0.0.1:9/b", &token("b")))
+        .await
+        .unwrap();
+    let before = b.hub.registry().get("charts").await.unwrap().unwrap();
+    let identity = b.hub.server_identity("charts").await.unwrap();
+    assert!(identity.ends_with(&format!("#{}", before.revision)));
+
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    // Keep both: B's own is renamed, its header written under new keys.
+    b.hub
+        .handle_request(rein_protocol::McpRequest::ResolveSync {
+            conflict_id: status.conflicts[0].id.clone(),
+            resolution: McpSyncResolution::KeepBoth {
+                name: "charts-b".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let after = b.hub.registry().get("charts-b").await.unwrap().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_ne!(
+        after.transport.secrets()[0].secret_id,
+        before.transport.secrets()[0].secret_id,
+        "sync stored the header under new keys"
+    );
+    assert_eq!(value_of(&b, "charts-b").await, Some(token("b")));
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(b.hub.server_identity("charts-b").await, Some(identity.clone()));
+    assert_eq!(
+        b.hub.upstream_revision("charts-b").await,
+        Some(before.revision.clone()),
+        "the renamed server runs the same revision, so its apps still replay"
+    );
+
+    // The switch under the new name names the same server.
+    let mut events = b.hub.subscribe();
+    b.hub.set_apps_enabled("charts-b", false).await.unwrap();
+    let heard = loop {
+        if let rein_mcp::hub::HubEvent::AppsChanged { server_id, .. } = events.recv().await.unwrap()
+        {
+            break server_id;
+        }
+    };
+    assert_eq!(heard, Some(identity));
+
+    // A value changed on another computer is another upstream here too;
+    // a sync that changes nothing keeps it.
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let on_a = a.hub.registry().get("charts").await.unwrap().unwrap();
+    assert!(b.hub.registry().get("charts").await.unwrap().is_some());
+    b.hub
+        .upsert(http_server("charts", "http://127.0.0.1:9/a", &token("c")))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "charts").await, Some(token("c")));
+    let changed = a.hub.registry().get("charts").await.unwrap().unwrap();
+    assert_eq!(changed.id, on_a.id);
+    assert_ne!(changed.revision, on_a.revision);
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(
+        a.hub.registry().get("charts").await.unwrap().unwrap().revision,
+        changed.revision
+    );
+}
