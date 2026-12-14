@@ -2097,6 +2097,61 @@ describe("NewThreadView drafts", () => {
     });
   });
 
+  it("docks the composer while a start runs and brings the heading back when it is refused", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.createThread.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const stage = () => document.querySelector(".q-draft-stage");
+    expect(stage()?.hasAttribute("data-docked")).toBe(false);
+    await chooseWorktree();
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    // While the start runs, the composer sits at the bottom, as the thread's will.
+    await waitFor(() => expect(stage()?.hasAttribute("data-docked")).toBe(true));
+
+    await act(async () => answer(false));
+    await screen.findByRole("alert");
+    expect(stage()?.hasAttribute("data-docked")).toBe(false);
+    expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
+  });
+
+  it("grows the box with its text, between two lines and about nine", async () => {
+    let scroll = 20;
+    const spy = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => scroll);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(textarea().style.height).toBe("52px");
+      scroll = 120;
+      fireEvent.change(textarea(), { target: { value: "a\nb\nc\nd\ne" } });
+      expect(textarea().style.height).toBe("120px");
+      scroll = 900;
+      fireEvent.change(textarea(), { target: { value: "a long one" } });
+      expect(textarea().style.height).toBe("208px");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("offers the local branch when the remote cannot be reached", async () => {
     mock.createThread.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mock.startError = {

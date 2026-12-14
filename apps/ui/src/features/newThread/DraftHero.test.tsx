@@ -93,7 +93,7 @@ vi.mock("@/features/projects/store", async (importOriginal) => {
   };
 });
 
-import { DraftHero, DraftHeroProjectHeading, PhoneDraftHero } from "./DraftHero";
+import { DraftHero, DraftHeroProjectHeading, PhoneDraftHero, useDockTransition } from "./DraftHero";
 
 function host(hostId: string, name: string): HostSummary {
   return {
@@ -355,5 +355,64 @@ describe("PhoneDraftHero", () => {
     expect(heading.querySelector(".q-ph-hero-line")?.textContent).toBe("in api?");
     fireEvent.click(within(heading).getByRole("button", { name: "Change project (api)" }));
     expect(mock.openNewThread).toHaveBeenCalledWith();
+  });
+});
+
+/** A composer that sits at 400 px, or at 800 px once docked (as its committed DOM says). */
+function Composer({ docked }: { docked: boolean }) {
+  const ref = useDockTransition(docked);
+  return <div ref={ref} data-docked={docked ? "" : undefined} />;
+}
+
+describe("useDockTransition", () => {
+  let animate: ReturnType<typeof vi.fn>;
+  let cancel: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    cancel = vi.fn();
+    animate = vi.fn(() => ({ cancel }));
+    Object.defineProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      value: animate,
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const top = this.hasAttribute("data-docked") ? 800 : 400;
+      return { top, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 } as DOMRect;
+    });
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, "animate");
+    Reflect.deleteProperty(window, "matchMedia");
+  });
+
+  it("slides the composer from where it was to the bottom", () => {
+    const view = render(<Composer docked={false} />);
+    view.rerender(<Composer docked />);
+    expect(animate).toHaveBeenCalledOnce();
+    expect(animate.mock.calls[0]?.[0]).toEqual([
+      { transform: "translateY(-400px)" },
+      { transform: "none" },
+    ]);
+  });
+
+  it("stops a slide that is still running when the dock changes again", () => {
+    const view = render(<Composer docked={false} />);
+    view.rerender(<Composer docked />);
+    view.rerender(<Composer docked={false} />);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(animate).toHaveBeenCalledTimes(2);
+  });
+
+  it("moves without a slide under reduced motion", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({ matches: query.includes("reduce") }),
+    });
+    const view = render(<Composer docked={false} />);
+    view.rerender(<Composer docked />);
+    expect(animate).not.toHaveBeenCalled();
   });
 });
