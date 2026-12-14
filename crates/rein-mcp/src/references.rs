@@ -40,10 +40,168 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// ask the 1Password app again each time.
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// How long a failed read is remembered. A server that cannot start retries
-/// with backoff, and each new `op read` could raise another 1Password prompt;
-/// opening Settings → Secrets or checking a reference clears it at once.
+/// How long a failed read, a timeout included, is remembered. A server that
+/// cannot start retries with backoff, and each new `op read` could raise
+/// another 1Password prompt; opening Settings → Secrets or checking a
+/// reference clears it at once.
 const FAILURE_TTL: Duration = Duration::from_secs(2 * 60);
+
+/// The longest a one-off check of a reference takes in all, waiting for an
+/// earlier read included. A client waits this long plus a little for transit.
+pub const CHECK_DEADLINE: Duration = READ_TIMEOUT;
+
+/// Values shorter than this are not redacted from a process's output: a
+/// three-character value would blank ordinary words.
+pub const MIN_LIVE_LEN: usize = 4;
+
+/// Values read from 1Password that a running process holds (ADR-151).
+///
+/// Each MCP server or ACP agent started with `op://` values registers them
+/// for as long as the process lives, and everything rein shows or logs from
+/// that process (its diagnostics, RPC results, errors and transcript) is
+/// scrubbed of them. The daemon's transcript redactor reads the same set.
+#[derive(Default)]
+pub struct LiveValues {
+    held: Mutex<HashMap<u64, Vec<Zeroizing<String>>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+/// The process-wide set of held 1Password values.
+pub fn live_values() -> &'static LiveValues {
+    static LIVE: OnceLock<LiveValues> = OnceLock::new();
+    LIVE.get_or_init(LiveValues::default)
+}
+
+/// Keeps a set of values registered while any clone of it lives.
+#[derive(Clone)]
+pub struct LiveGuard {
+    _slot: Arc<GuardSlot>,
+}
+
+struct GuardSlot {
+    owner: &'static LiveValues,
+    id: u64,
+}
+
+impl Drop for GuardSlot {
+    fn drop(&mut self) {
+        self.owner.held().remove(&self.id);
+    }
+}
+
+impl std::fmt::Debug for LiveGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LiveGuard(..)")
+    }
+}
+
+impl LiveValues {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Vec<Zeroizing<String>>>> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registers `values` until the returned guard (and every clone) drops.
+    pub fn hold(&'static self, values: Vec<Zeroizing<String>>) -> Option<LiveGuard> {
+        let values: Vec<Zeroizing<String>> = values
+            .into_iter()
+            .filter(|value| value.len() >= MIN_LIVE_LEN)
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.held().insert(id, values);
+        Some(LiveGuard {
+            _slot: Arc::new(GuardSlot { owner: self, id }),
+        })
+    }
+
+    /// Holds again whichever of `values` are registered now, so a task that
+    /// outlives its caller (a stderr reader) keeps them scrubbed.
+    pub fn hold_present<'a>(
+        &'static self,
+        values: impl IntoIterator<Item = &'a String>,
+    ) -> Option<LiveGuard> {
+        let live = self.snapshot();
+        if live.is_empty() {
+            return None;
+        }
+        let present = values
+            .into_iter()
+            .filter(|value| live.iter().any(|held| held.as_str() == value.as_str()))
+            .map(|value| Zeroizing::new(value.clone()))
+            .collect();
+        self.hold(present)
+    }
+
+    /// Whether no value is held.
+    pub fn is_empty(&self) -> bool {
+        self.held().is_empty()
+    }
+
+    /// Every held value, longest first.
+    pub fn snapshot(&self) -> Vec<Zeroizing<String>> {
+        let held = self.held();
+        let mut values: Vec<Zeroizing<String>> = held.values().flatten().cloned().collect();
+        drop(held);
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup_by(|a, b| a.as_str() == b.as_str());
+        values
+    }
+
+    /// `text` with every held value replaced by `[redacted]`.
+    pub fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.is_empty() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        redact_values(&self.snapshot(), text)
+    }
+
+    /// Applies [`LiveValues::redact`] to every string inside `value`.
+    pub fn redact_json(&self, value: &mut serde_json::Value) {
+        if self.is_empty() {
+            return;
+        }
+        let values = self.snapshot();
+        walk_json(value, &|text: &mut String| {
+            if let std::borrow::Cow::Owned(redacted) = redact_values(&values, text) {
+                *text = redacted;
+            }
+        });
+    }
+}
+
+/// `text` with each of `values` (longest first) replaced by `[redacted]`.
+pub fn redact_values<'a, S: AsRef<str>>(values: &[S], text: &'a str) -> std::borrow::Cow<'a, str> {
+    let mut output = std::borrow::Cow::Borrowed(text);
+    for value in values {
+        let value = value.as_ref();
+        if !value.is_empty() && output.contains(value) {
+            output = std::borrow::Cow::Owned(output.replace(value, "[redacted]"));
+        }
+    }
+    output
+}
+
+fn walk_json(value: &mut serde_json::Value, text: &impl Fn(&mut String)) {
+    match value {
+        serde_json::Value::String(string) => text(string),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| walk_json(item, text)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|item| walk_json(item, text)),
+        _ => {}
+    }
+}
+
+/// Values resolved for one process start, and the guard that keeps them
+/// scrubbed from what that process prints while it runs.
+pub struct Resolved {
+    /// Every value, `op://` ones read.
+    pub values: BTreeMap<String, String>,
+    /// Held while the process lives; `None` when nothing was read.
+    pub guard: Option<LiveGuard>,
+}
 
 /// Whether `value` is meant as a reference (it may still be malformed).
 pub fn is_reference(value: &str) -> bool {
@@ -303,7 +461,9 @@ impl OnePassword {
     }
 
     fn cached(&self, reference: &OpReference) -> Option<Result<Zeroizing<String>, ReferenceError>> {
-        let cache = self.cache();
+        let mut cache = self.cache();
+        // An expired value leaves memory as soon as anything looks.
+        cache.retain(|_, cached| cached.fresh());
         let cached = cache
             .get(reference.as_str())
             .filter(|cached| cached.fresh())?;
@@ -326,17 +486,18 @@ impl OnePassword {
             return cached;
         }
         let value = self.read_uncached(reference).await;
-        // A timeout is not remembered: the person may simply have been slow
-        // to approve.
-        if !matches!(&value, Err(error) if error.kind == ReferenceErrorKind::Timeout) {
-            self.cache().insert(
-                reference.as_str().to_owned(),
-                Cached {
-                    value: value.clone().map_err(|error| error.kind),
-                    read_at: Instant::now(),
-                },
-            );
-        }
+        // A timeout is remembered like any failure: an unattended approval
+        // prompt must not come back on every automatic restart. Settings and
+        // an explicit check clear it.
+        let mut cache = self.cache();
+        cache.retain(|_, cached| cached.fresh());
+        cache.insert(
+            reference.as_str().to_owned(),
+            Cached {
+                value: value.clone().map_err(|error| error.kind),
+                read_at: Instant::now(),
+            },
+        );
         value
     }
 
@@ -374,30 +535,50 @@ impl OnePassword {
     ///
     /// The first failure stops the start: a server that runs without its
     /// token fails later in a way that is harder to read.
+    ///
+    /// The values read are held in [`live_values`] until the returned guard
+    /// drops: the caller keeps it for as long as the process runs.
     pub async fn resolve_map(
         &self,
         values: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, ReferenceError> {
+    ) -> Result<Resolved, ReferenceError> {
         let mut resolved = BTreeMap::new();
+        let mut read = Vec::new();
         for (name, value) in values {
             let value = if is_reference(value) {
                 let reference = OpReference::parse(value)?;
-                self.read(&reference).await?.to_string()
+                let secret = self.read(&reference).await?;
+                read.push(secret.clone());
+                secret.to_string()
             } else {
                 value.clone()
             };
             resolved.insert(name.clone(), value);
         }
-        Ok(resolved)
+        Ok(Resolved {
+            values: resolved,
+            guard: live_values().hold(read),
+        })
     }
 
     /// Reads `reference` now, skipping the cache, and says only whether it
-    /// worked.
+    /// worked. It takes at most [`CHECK_DEADLINE`] in all, waiting behind an
+    /// earlier read included.
     pub async fn check(&self, reference: &str) -> SecretReferenceCheck {
+        self.check_within(reference, CHECK_DEADLINE).await
+    }
+
+    async fn check_within(&self, reference: &str, deadline: Duration) -> SecretReferenceCheck {
         let outcome = match OpReference::parse(reference) {
             Ok(reference) => {
                 self.cache().remove(reference.as_str());
-                self.read(&reference).await.map(drop)
+                match tokio::time::timeout(deadline, self.read(&reference)).await {
+                    Ok(read) => read.map(drop),
+                    Err(_) => Err(ReferenceError::new(
+                        ReferenceErrorKind::Timeout,
+                        reference.as_str(),
+                    )),
+                }
             }
             Err(error) => Err(error),
         };
@@ -696,8 +877,14 @@ exit 2
             ("PLAIN".to_owned(), "literal".to_owned()),
         ]);
         let resolved = op.resolve_map(&env).await.unwrap();
-        assert_eq!(resolved["GITHUB_TOKEN"], value);
-        assert_eq!(resolved["PLAIN"], "literal");
+        assert_eq!(resolved.values["GITHUB_TOKEN"], value);
+        assert_eq!(resolved.values["PLAIN"], "literal");
+        // The value is scrubbed from what the process prints while it runs,
+        // and no longer once its guard drops.
+        let printed = format!("token {value} refused");
+        assert_eq!(live_values().redact(&printed), "token [redacted] refused");
+        drop(resolved.guard);
+        assert_eq!(live_values().redact(&printed), printed);
         // A second start within the cache window does not run op again.
         let before = fake_op::calls(dir.path());
         op.resolve_map(&env).await.unwrap();
@@ -757,9 +944,68 @@ exit 2
         op.forget_failures();
         read("op://Locked/item/field").await;
         assert_eq!(fake_op::calls(dir.path()), before + 1);
-        // A timeout is never remembered.
+        // A timeout is remembered like any failure, so an unattended prompt
+        // does not come back on the next automatic restart ...
         read("op://Slow/item/field").await;
-        assert_eq!(fake_op::calls(dir.path()), before + 2);
+        let slow_calls = fake_op::calls(dir.path());
+        assert_eq!(
+            read("op://Slow/item/field").await.kind,
+            ReferenceErrorKind::Timeout
+        );
+        assert_eq!(fake_op::calls(dir.path()), slow_calls);
+        // ... until Settings or a check asks again.
+        op.forget_failures();
+        read("op://Slow/item/field").await;
+        assert_eq!(fake_op::calls(dir.path()), slow_calls + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_waiting_behind_another_read_ends_by_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = Arc::new(OnePassword::with_program(fake_op::install(dir.path(), "v")));
+        // A slow read holds the gate ...
+        let slow = {
+            let op = Arc::clone(&op);
+            tokio::spawn(async move {
+                op.read(&OpReference::parse("op://Slow/item/field").unwrap())
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // ... and a check queued behind it still answers in time.
+        let started = Instant::now();
+        let check = op
+            .check_within("op://Private/GitHub/token", Duration::from_millis(400))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!check.ok);
+        assert!(check.problem.unwrap().contains("did not answer"));
+        slow.abort();
+    }
+
+    #[test]
+    fn expired_values_leave_the_cache_when_anything_looks() {
+        let op = OnePassword::with_program("unused");
+        op.cache().insert(
+            "op://a/b/c".into(),
+            Cached {
+                value: Ok(Zeroizing::new("stale".into())),
+                read_at: Instant::now() - CACHE_TTL - Duration::from_secs(1),
+            },
+        );
+        op.cache().insert(
+            "op://a/b/d".into(),
+            Cached {
+                value: Err(ReferenceErrorKind::Timeout),
+                read_at: Instant::now(),
+            },
+        );
+        assert!(
+            op.cached(&OpReference::parse("op://a/b/d").unwrap())
+                .is_some()
+        );
+        assert_eq!(op.cache().len(), 1, "the expired value stayed in memory");
     }
 
     #[cfg(unix)]

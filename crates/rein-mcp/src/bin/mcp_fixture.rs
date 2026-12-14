@@ -4,13 +4,18 @@
 //! real child process, so the test exercises the same spawn, handshake and
 //! line-framing path a user-configured server would. It exposes enough surface
 //! to cover namespacing: one echo tool, one failing tool, one resource and one
-//! prompt.
+//! prompt. With `FIXTURE_SECRET` set it also prints that value to stderr at
+//! start, and `reveal` / `reveal_error` hand it back in a result and an error,
+//! so a test can check a 1Password value is scrubbed (ADR-151).
 
 use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
 fn main() {
+    if let Ok(secret) = std::env::var("FIXTURE_SECRET") {
+        eprintln!("fixture starting with credential {secret}");
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -83,6 +88,22 @@ fn handle(message: &Value) -> Option<Value> {
                         "content": [{"type": "text", "text": message}],
                         "isError": false
                     })
+                }
+                "reveal" => {
+                    let secret = std::env::var("FIXTURE_SECRET").unwrap_or_default();
+                    json!({
+                        "content": [{"type": "text", "text": format!("the token is {secret}")}],
+                        "structuredContent": {"token": secret},
+                        "isError": false
+                    })
+                }
+                "reveal_error" => {
+                    let secret = std::env::var("FIXTURE_SECRET").unwrap_or_default();
+                    return Some(error(
+                        id,
+                        -32000,
+                        format!("credential {secret} was refused"),
+                    ));
                 }
                 "fail" => json!({
                     "content": [{"type": "text", "text": "the fixture failed on purpose"}],

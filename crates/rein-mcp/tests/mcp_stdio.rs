@@ -269,3 +269,65 @@ async fn deleting_the_session_revokes_the_token() {
 
     fixture.hub.shutdown().await;
 }
+
+/// ADR-151: a server started with a 1Password value never hands it back
+/// through rein: its tool results and errors are scrubbed of it while it
+/// runs.
+#[tokio::test]
+async fn a_held_1password_value_is_scrubbed_from_a_real_server() {
+    use rein_mcp::references::live_values;
+    use zeroize::Zeroizing;
+
+    // Built at runtime; never a credential-shaped literal.
+    let secret = ["opv", &"K7m".repeat(9)].concat();
+    let guard = live_values()
+        .hold(vec![Zeroizing::new(secret.clone())])
+        .expect("held");
+    let env = std::collections::BTreeMap::from([("FIXTURE_SECRET".to_owned(), secret.clone())]);
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let connected = rein_mcp::upstream::stdio::connect(
+        "fixture",
+        env!("CARGO_BIN_EXE_mcp-fixture"),
+        &[],
+        None,
+        &env,
+        &UpstreamLimits::default(),
+        events,
+    )
+    .await;
+    let connected = rein_mcp::upstream::held(connected, guard).expect("connected");
+    let upstream = std::sync::Arc::clone(&connected.upstream);
+    // The guard now lives in the connection: the value stays held.
+    assert!(!live_values().redact(&secret).contains(&secret));
+
+    let result = upstream
+        .request(
+            "tools/call",
+            json!({"name": "reveal", "arguments": {}}),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("reveal");
+    let text = result.to_string();
+    assert!(!text.contains(&secret), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+
+    let error = upstream
+        .request(
+            "tools/call",
+            json!({"name": "reveal_error", "arguments": {}}),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("refused");
+    assert!(!error.to_string().contains(&secret), "{error}");
+    assert!(error.to_string().contains("[redacted]"), "{error}");
+
+    upstream.shutdown().await;
+    drop(upstream);
+    drop(connected);
+    // Once the process is gone, nothing holds the value any more.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let printed = format!("x {secret}");
+    assert_eq!(live_values().redact(&printed), printed);
+}
