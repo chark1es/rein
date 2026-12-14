@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/chark1es/rein/blob/main/docs/rein.schema.json",
+  "$id": "https://raw.githubusercontent.com/chark1es/rein/main/docs/rein.schema.json",
   "title": "rein.json",
   "description": "Project actions, worktree defaults and an icon, checked into a repository's root (docs/project-config.md, ADR-147). rein ignores, with a warning, any field this schema does not list.",
   "type": "object",

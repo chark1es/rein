@@ -86,12 +86,25 @@ impl RunBook {
     }
 
     /// Records that `thread_id` settled and returns the terminals of its
-    /// running actions that stop on settle. One step under the book's lock,
-    /// so a setup step registered after it sees the settle and one registered
-    /// before it is in the list.
+    /// running actions that stop on settle, each marked
+    /// [`ProjectActionSkip::Stopped`] before anything ends it, so the exit
+    /// the stop causes is never read as a failure. One step under the book's
+    /// lock, so a setup step registered after it sees the settle and one
+    /// registered before it is in the list.
     fn settle(&mut self, thread_id: &ThreadId) -> Vec<TerminalId> {
         *self.settles.entry(thread_id.clone()).or_default() += 1;
-        self.stop_on_settle(thread_id)
+        let stop = self.stop_on_settle(thread_id);
+        for entry in &mut self.active {
+            if entry
+                .run
+                .terminal_id
+                .as_ref()
+                .is_some_and(|terminal| stop.contains(terminal))
+            {
+                entry.run.skipped.get_or_insert(ProjectActionSkip::Stopped);
+            }
+        }
+        stop
     }
 
     /// Adds a started run unless `guard`'s thread settled since its batch
@@ -139,7 +152,9 @@ impl RunBook {
             if run.exit.is_none() {
                 run.exit = exit.clone();
             }
-            if skipped.is_some() {
+            // The first reason stands: a run marked stopped or timed out
+            // before rein ended it keeps that reason.
+            if run.skipped.is_none() {
                 run.skipped = skipped;
             }
         };
@@ -168,6 +183,17 @@ impl RunBook {
             .filter(|entry| entry.stop_on_settle && entry.run.thread_id.as_ref() == Some(thread_id))
             .filter_map(|entry| entry.run.terminal_id.clone())
             .collect()
+    }
+
+    /// Forgets the terminal of `run_id`, which is no longer open.
+    fn forget_terminal(&mut self, run_id: &str) {
+        let runs = self
+            .done
+            .iter_mut()
+            .chain(self.active.iter_mut().map(|entry| &mut entry.run));
+        for run in runs.filter(|run| run.run_id == run_id) {
+            run.terminal_id = None;
+        }
     }
 
     /// Every run, oldest first, optionally only one thread's.
@@ -284,9 +310,7 @@ fn write_script(launch: Launch) -> std::io::Result<(Launch, Option<tempfile::Tem
 ///
 /// `cmd.exe` also ends a command at the first line break, so a command of
 /// several lines would run only its first. Those go in a temporary batch
-/// file instead (`@echo off`, then each line), which runs every line the
-/// way the review showed them; inside a batch file `%NAME%` expands and a
-/// literal `%` is written `%%`.
+/// file instead; see [`batch_script`] for how each line runs there.
 pub fn launch(shell: &str, command: &str) -> Launch {
     // Either separator, so a Windows path reads the same on every host.
     let name = shell
@@ -329,14 +353,52 @@ pub fn launch(shell: &str, command: &str) -> Launch {
     }
 }
 
+/// Words that start a batch line `call` must not wrap: `call` cannot run
+/// `if`, `for` or `rem`, and would scope `goto`, `exit /b`, `setlocal` and
+/// `endlocal` to itself instead of the batch file.
+const UNCALLED: &[&str] = &[
+    "if", "for", "rem", "goto", "exit", "setlocal", "endlocal", "call",
+];
+
 /// A batch file that runs `command`'s lines in order, without echoing them.
+///
+/// - It is UTF-8 and switches the console to code page 65001 before the
+///   first line, so a path or argument outside ASCII reaches the program as
+///   typed (`cmd.exe` decodes each batch line in the console's code page).
+/// - Each line starts with `call`: a batch file runs another batch file
+///   without it and never comes back, and `npm`, `npx`, `yarn` and `pnpm`
+///   are `.cmd` files on Windows. Lines `call` cannot run (blank lines,
+///   comments, labels, blocks and [`UNCALLED`] words) stay as written.
+/// - As in any batch file, `%NAME%` expands; `call` expands the line once
+///   more, so a literal `%` is written `%%%%`.
 fn batch_script(command: &str) -> String {
-    let mut script = String::from("@echo off\r\n");
+    let mut script = String::from("@echo off\r\nchcp 65001 >nul\r\n");
     for line in command.lines() {
-        script.push_str(line.trim_end_matches('\r'));
+        script.push_str(&batch_line(line.trim_end_matches('\r')));
         script.push_str("\r\n");
     }
     script
+}
+
+/// One line of [`batch_script`], with `call` in front where it can go.
+fn batch_line(line: &str) -> String {
+    let body = line.trim_start();
+    let (at, body) = match body.strip_prefix('@') {
+        Some(rest) => ("@", rest.trim_start()),
+        None => ("", body),
+    };
+    let word = body
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '/' | '&' | '|' | '<' | '>'))
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let as_written =
+        body.is_empty() || body.starts_with([':', '(', ')']) || UNCALLED.contains(&word.as_str());
+    if as_written {
+        line.to_owned()
+    } else {
+        format!("{at}call {body}")
+    }
 }
 
 fn refusal_error(refusal: RunRefusal) -> ProtoError {
@@ -418,9 +480,21 @@ impl ProjectActions {
         self.events.subscribe()
     }
 
-    /// Recent runs, oldest first, optionally only one thread's.
+    /// Recent runs, oldest first, optionally only one thread's. A run whose
+    /// terminal was closed or reaped since names none, so a client offers its
+    /// output only when it can attach.
     pub fn runs(&self, thread_id: Option<&ThreadId>) -> Vec<ProjectActionRun> {
-        lock(&self.runs).list(thread_id)
+        let mut runs = lock(&self.runs).list(thread_id);
+        for run in &mut runs {
+            if run
+                .terminal_id
+                .as_ref()
+                .is_some_and(|terminal| !self.terminals.contains(terminal))
+            {
+                run.terminal_id = None;
+            }
+        }
+        runs
     }
 
     /// Reads `folder`'s `rein.json` off the runtime.
@@ -462,17 +536,35 @@ impl ProjectActions {
         self.publish(&run);
     }
 
+    /// Records a run's exit or skip reason and publishes its new state.
     fn finish(&self, run_id: &str, exit: Option<TerminalExit>, skipped: Option<ProjectActionSkip>) {
         let updated = lock(&self.runs).update(run_id, exit, skipped);
-        if let Some(run) = updated {
-            if run.failed()
-                && let Some(terminal) = &run.terminal_id
-            {
-                // A failure's output must stay reachable after the exit.
-                self.terminals.keep_after_exit(terminal);
+        let Some(mut run) = updated else {
+            return;
+        };
+        if let Some(terminal) = run.terminal_id.clone() {
+            // A failure's output must stay reachable after the exit; a
+            // terminal already closed names nothing a client can attach to.
+            let open = if run.failed() {
+                self.terminals.keep_after_exit(&terminal)
+            } else {
+                self.terminals.contains(&terminal)
+            };
+            if !open {
+                lock(&self.runs).forget_terminal(run_id);
+                run.terminal_id = None;
             }
-            self.publish(&run);
         }
+        self.publish(&run);
+    }
+
+    /// The command of `run_id` exited. A terminal that was closed before its
+    /// command ended (a person closed it, or nobody viewed it for its grace
+    /// period) means rein ended the command on purpose: the terminal is
+    /// removed before its shell is signalled, so that order is reliable.
+    fn exited(&self, run_id: &str, terminal: &TerminalId, exit: Option<TerminalExit>) {
+        let closed = exit.is_some() && !self.terminals.contains(terminal);
+        self.finish(run_id, exit, closed.then_some(ProjectActionSkip::Stopped));
     }
 
     fn new_run(
@@ -603,6 +695,7 @@ impl ProjectActions {
         self.publish(&run);
         let this = Arc::clone(self);
         let run_id = run.run_id.clone();
+        let terminal_id = terminal.terminal_id.clone();
         let waiter = tokio::spawn(async move {
             // The batch file stays until the command ends.
             let _script = script;
@@ -614,7 +707,7 @@ impl ProjectActions {
                     .and_then(|exit| exit.clone()),
                 None => None,
             };
-            this.finish(&run_id, exit.clone(), None);
+            this.exited(&run_id, &terminal_id, exit.clone());
             exit
         });
         Ok((run, waiter))
@@ -832,6 +925,7 @@ impl ProjectActions {
     async fn thread_settled(self: &Arc<Self>, thread_id: ThreadId) {
         #[cfg(test)]
         self.wait_for_settle_hold().await;
+        // Marked stopped under the lock before any of them ends.
         let stop = lock(&self.runs).settle(&thread_id);
         for terminal in stop {
             let _ = self.terminals.close(&terminal).await;
@@ -1033,16 +1127,11 @@ mod tests {
         let command = "bun install\nbun run build\r\n";
         let plain = launch("C:\\Windows\\System32\\cmd.exe", command);
         assert_eq!(plain.args, ["/d", "/v:off", "/s", "/c", "%REIN_ACTION%"]);
-        assert_eq!(
-            plain.script.as_deref(),
-            Some("@echo off\r\nbun install\r\nbun run build\r\n")
-        );
+        let script = "@echo off\r\nchcp 65001 >nul\r\ncall bun install\r\ncall bun run build\r\n";
+        assert_eq!(plain.script.as_deref(), Some(script));
         let (written, path) = write_script(plain).expect("batch file");
         let path = path.expect("a batch file was written");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "@echo off\r\nbun install\r\nbun run build\r\n"
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), script);
         assert_eq!(
             written.env,
             [(ACTION_ENV.to_owned(), format!("\"{}\"", path.display()))]
@@ -1054,6 +1143,35 @@ mod tests {
         assert_eq!(launch("/bin/bash", command).script, None);
         assert_eq!(launch("pwsh", command).script, None);
         assert_eq!(launch("cmd.exe", "bun install").script, None);
+    }
+
+    /// `npm`, `npx`, `yarn` and `pnpm` are `.cmd` files on Windows: a batch
+    /// line runs them with `call`, or the rest of the file never runs. Lines
+    /// `call` cannot run stay as written.
+    #[test]
+    fn each_batch_line_calls_its_program() {
+        let lines = [
+            ("npm ci", "call npm ci"),
+            ("  @npm run build", "@call npm run build"),
+            ("\"C:\\a b\\tool.cmd\" x", "call \"C:\\a b\\tool.cmd\" x"),
+            ("", ""),
+            ("rem a note", "rem a note"),
+            (":: a note", ":: a note"),
+            (":done", ":done"),
+            ("if exist x (", "if exist x ("),
+            ("IF ERRORLEVEL 1 exit /b 1", "IF ERRORLEVEL 1 exit /b 1"),
+            ("  npm test", "call npm test"),
+            (")", ")"),
+            ("for %%f in (*) do echo %%f", "for %%f in (*) do echo %%f"),
+            ("exit /b 0", "exit /b 0"),
+            ("goto :done", "goto :done"),
+            ("setlocal", "setlocal"),
+            ("call x.cmd", "call x.cmd"),
+            ("echo é日本", "call echo é日本"),
+        ];
+        for (line, expected) in lines {
+            assert_eq!(batch_line(line), expected, "{line:?}");
+        }
     }
 
     #[test]
@@ -1148,15 +1266,25 @@ mod tests {
         assert_eq!(echoed.trim_end(), r#""a b""#);
     }
 
-    /// Every line of a multi-line command runs under a real `cmd.exe`.
+    /// Every line of a multi-line command runs under a real `cmd.exe`: one
+    /// that starts with a `.cmd` file (as `npm` is) hands control back to the
+    /// next line, and a name outside ASCII arrives as typed.
     #[cfg(windows)]
     #[tokio::test]
     async fn cmd_runs_every_line_of_a_multi_line_command() {
         use crate::terminal::TracingAudit;
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("helper.cmd"),
+            "@echo off\r\necho helper>\"%~dp0helper.txt\"\r\n",
+        )
+        .unwrap();
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
-        let (launch, _script) =
-            write_script(launch(&shell, "echo one>one.txt\necho two>two.txt")).unwrap();
+        let (launch, _script) = write_script(launch(
+            &shell,
+            "helper.cmd\necho one>one.txt\necho two>\"två-日本.txt\"",
+        ))
+        .unwrap();
         let host = HostId::new("h");
         let terminals = TerminalManager::new(host.clone(), Arc::new(TracingAudit));
         let opened = terminals
@@ -1182,8 +1310,19 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(exit.map(|exit| exit.status), Some(0));
-        assert!(dir.path().join("one.txt").exists());
-        assert!(dir.path().join("two.txt").exists());
+        assert!(dir.path().join("helper.txt").exists());
+        assert!(
+            dir.path().join("one.txt").exists(),
+            "the line after the .cmd ran"
+        );
+        assert!(
+            dir.path().join("två-日本.txt").exists(),
+            "{:?}",
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// Worktree setup runs its steps one after the other with no viewer
@@ -1587,6 +1726,99 @@ mod tests {
             let runs = fixture.actions.runs(Some(&thread));
             assert!(named(&runs, "Dev").is_none(), "{runs:?}");
             assert!(!dir.join("dev-ran").exists());
+        }
+
+        /// A dev server already running when its thread settles is stopped
+        /// on purpose: every frame says so, none calls it a failure, and none
+        /// names the terminal the settle closed.
+        #[tokio::test]
+        async fn settling_stops_a_running_dev_server_without_calling_it_a_failure() {
+            let fixture = fixture_with(
+                |_| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Dev", "command": "echo serving; sleep 30", "runOnWorktreeCreate": true, "stopOnSettle": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let mut events = fixture.actions.subscribe();
+            let (thread, _) = fixture.thread(true).await;
+            let runs = fixture
+                .until("the dev server runs", |runs| {
+                    named(runs, "Dev").is_some_and(|run| run.terminal_id.is_some())
+                })
+                .await;
+            let terminal = named(&runs, "Dev")
+                .and_then(|run| run.terminal_id.clone())
+                .expect("a terminal");
+            fixture
+                .manager
+                .settle_thread(&thread)
+                .await
+                .expect("settle");
+            let runs = fixture
+                .until("the dev server stops", |runs| {
+                    named(runs, "Dev").is_some_and(|run| run.exit.is_some())
+                })
+                .await;
+            let dev = named(&runs, "Dev").expect("the run");
+            assert_eq!(dev.skipped, Some(ProjectActionSkip::Stopped), "{dev:?}");
+            assert!(!dev.failed());
+            assert_eq!(dev.terminal_id, None);
+            assert!(!fixture.actions.terminals.contains(&terminal));
+            let mut ended = 0;
+            while let Ok(event) = events.try_recv() {
+                if event.run.exit.is_some() {
+                    ended += 1;
+                    assert!(!event.run.failed(), "{:?}", event.run);
+                    assert_eq!(event.run.terminal_id, None, "{:?}", event.run);
+                }
+            }
+            assert_eq!(ended, 1);
+        }
+
+        /// Terminals nobody viewed are reaped: a running action ended that
+        /// way was stopped, not failed, and a failure's kept terminal is no
+        /// longer offered once it is gone.
+        #[tokio::test]
+        async fn a_reaped_terminal_is_no_longer_offered() {
+            let fixture = fixture_with(
+                |_| {
+                    serde_json::json!({"scripts": [
+                        {"name": "Fail", "command": "echo oops; exit 3", "runOnWorktreeCreate": true},
+                        {"name": "Dev", "command": "sleep 30", "runOnWorktreeCreate": true}
+                    ]})
+                },
+                SETTLE_ACTION_TIMEOUT,
+            )
+            .await;
+            fixture.approve();
+            let (thread, _) = fixture.thread(true).await;
+            let runs = fixture
+                .until("the dev server runs after the failure", |runs| {
+                    named(runs, "Fail").is_some_and(|run| run.exit.is_some())
+                        && named(runs, "Dev").is_some_and(|run| run.terminal_id.is_some())
+                })
+                .await;
+            let fail = named(&runs, "Fail").expect("the failure");
+            assert!(fail.failed());
+            assert!(fail.terminal_id.is_some(), "a failure keeps its output");
+
+            let later = std::time::Instant::now() + 3 * crate::terminal::UNVIEWED_TERMINAL_GRACE;
+            assert_eq!(fixture.actions.terminals.reap_unviewed(later).await, 2);
+            let runs = fixture
+                .until("the dev server ends", |runs| {
+                    named(runs, "Dev").is_some_and(|run| run.exit.is_some())
+                })
+                .await;
+            let dev = named(&runs, "Dev").expect("the run");
+            assert_eq!(dev.skipped, Some(ProjectActionSkip::Stopped), "{dev:?}");
+            assert!(!dev.failed());
+            for run in fixture.actions.runs(Some(&thread)) {
+                assert_eq!(run.terminal_id, None, "{run:?}");
+            }
         }
 
         /// One settle's cleanup blocks the daemon-wide queue; the next

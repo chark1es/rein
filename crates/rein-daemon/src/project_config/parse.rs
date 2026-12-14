@@ -530,4 +530,29 @@ mod tests {
             .collect();
         assert_eq!(got, expected);
     }
+
+    /// The documented example reads with no warning, and its `$schema` is the
+    /// schema's own `$id`: a raw JSON URL an editor can load, not GitHub's
+    /// HTML file viewer.
+    #[test]
+    fn the_documented_example_points_at_the_loadable_schema() {
+        let docs = include_str!("../../../../docs/project-config.md");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/rein.schema.json"))
+                .expect("the schema is JSON");
+        let example = docs
+            .split("```json\n")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("the docs have a JSON example");
+        let parsed = parse(example.as_bytes()).expect("the example parses");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let value: serde_json::Value = serde_json::from_str(example).expect("JSON");
+        let id = schema["$id"].as_str().expect("$id");
+        assert_eq!(value["$schema"].as_str(), Some(id));
+        assert!(
+            id.starts_with("https://raw.githubusercontent.com/") && id.ends_with(".json"),
+            "{id}"
+        );
+    }
 }

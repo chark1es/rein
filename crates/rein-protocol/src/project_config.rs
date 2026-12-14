@@ -274,6 +274,9 @@ pub enum ProjectActionSkip {
     SpawnFailed,
     /// It ran longer than rein waits for a settle action and was stopped.
     TimedOut,
+    /// rein ended it on purpose before it finished: its thread settled
+    /// (`stopOnSettle`), or its terminal was closed. Not a failure.
+    Stopped,
 }
 
 /// One run of a project action, in its own terminal.
@@ -325,10 +328,15 @@ pub struct ProjectActionRun {
 }
 
 impl ProjectActionRun {
-    /// Whether the run failed: it could not start, was stopped, or exited
-    /// with a non-zero status.
+    /// Whether the run failed: it could not start, ran too long, or exited
+    /// with a non-zero status. A run rein stopped on purpose
+    /// ([`ProjectActionSkip::Stopped`]) did not fail, whatever its exit.
     pub fn failed(&self) -> bool {
-        self.skipped.is_some() || self.exit.as_ref().is_some_and(|exit| exit.status != 0)
+        match self.skipped {
+            Some(ProjectActionSkip::Stopped) => false,
+            Some(_) => true,
+            None => self.exit.as_ref().is_some_and(|exit| exit.status != 0),
+        }
     }
 }
 
@@ -393,5 +401,13 @@ mod tests {
         run.exit = None;
         run.skipped = Some(ProjectActionSkip::Untrusted);
         assert!(run.failed());
+        // Stopped on purpose (its thread settled): killed, but not a failure.
+        run.exit = Some(TerminalExit {
+            status: -1,
+            signal: Some("SIGHUP".into()),
+            at: Utc::now(),
+        });
+        run.skipped = Some(ProjectActionSkip::Stopped);
+        assert!(!run.failed());
     }
 }

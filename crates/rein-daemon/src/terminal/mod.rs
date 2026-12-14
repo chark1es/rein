@@ -421,6 +421,13 @@ impl TerminalManager {
             .map(|session| session.exit_watch())
     }
 
+    /// Whether `terminal_id` is still open, so a client can attach to it. A
+    /// closed or reaped terminal is gone from the moment it is removed,
+    /// before its shell is ended.
+    pub fn contains(&self, terminal_id: &TerminalId) -> bool {
+        lock(&self.sessions).contains_key(terminal_id)
+    }
+
     /// Keeps `terminal_id` after it exits as long as a running terminal, so
     /// a failed action's output stays reachable. Returns whether it exists.
     pub fn keep_after_exit(&self, terminal_id: &TerminalId) -> bool {

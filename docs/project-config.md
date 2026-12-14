@@ -9,7 +9,7 @@ in rein, like T3 Code's `t3.json`. The design is recorded in
 
 ```json
 {
-  "$schema": "https://github.com/chark1es/rein/blob/main/docs/rein.schema.json",
+  "$schema": "https://raw.githubusercontent.com/chark1es/rein/main/docs/rein.schema.json",
   "icon": "assets/logo.svg",
   "worktree": {
     "baseBranch": "develop",
@@ -43,7 +43,7 @@ Each action:
 | Field | What it does |
 |---|---|
 | `name` | Shown in the actions menu. Names must differ, ignoring case. |
-| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd.exe` or PowerShell `-Command` on Windows. `cmd.exe` gets the command exactly as written, quotes included, through the `REIN_ACTION` variable; it expands variables only once, so a `%NAME%` inside the command stays as written (use PowerShell, or a script, for that). `cmd.exe` stops at a line break, so a command of several lines runs from a temporary batch file instead, every line in order; there `%NAME%` does expand, and a literal `%` is written `%%`. A command with invisible or text-reordering characters (control characters other than tab and line breaks, zero-width or bidi characters) is skipped with a warning, so the command you approve reads as it runs. |
+| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd.exe` or PowerShell `-Command` on Windows. `cmd.exe` gets the command exactly as written, quotes included, through the `REIN_ACTION` variable; it expands variables only once, so a `%NAME%` inside the command stays as written (use PowerShell, or a script, for that). `cmd.exe` stops at a line break, so a command of several lines runs from a temporary UTF-8 batch file instead (code page 65001, so paths and arguments outside ASCII arrive as typed). Each line runs in order with `call` in front, so a line that starts with a `.cmd` tool such as `npm`, `npx`, `yarn` or `pnpm` comes back and the next line runs; a second `.cmd` tool later on the same line (after `&` or `&&`) needs its own `call`. Blank lines, comments, labels, `(`/`)` blocks and lines starting with `if`, `for`, `goto`, `exit`, `setlocal`, `endlocal` or `call` run as written. There `%NAME%` does expand; because of `call`, a literal `%` is written `%%%%`. A command with invisible or text-reordering characters (control characters other than tab and line breaks, zero-width or bidi characters) is skipped with a warning, so the command you approve reads as it runs. |
 | `icon` | `play` (default), `test`, `lint`, `configure`, `build` or `debug`. |
 | `runOnWorktreeCreate` | Runs when rein creates a worktree for a thread you started, in that worktree. Several run in file order, each after the previous one ends. The thread's first turn does not wait for them. If the thread settles first, the ones still waiting their turn never start. |
 | `runOnSettle` | Runs in the thread's worktree each time the thread settles, by you or by auto-settle, for the same threads as setup: a thread you started, in a worktree rein made for it. Never in a main checkout, and never for a subagent (which shares or discards its parent's checkout) or an outside agent's thread. Settle actions run one at a time on each computer, and one still running after 10 minutes is stopped; its output stays readable. A settle never waits for them or fails because of them. |
@@ -97,7 +97,9 @@ panel. Automatic runs appear under **Recent runs** in the menu. A failure (non-z
 start, stopped after 10 minutes) shows a notice with **Show output**, which opens the thread and its
 terminal panel from wherever you are (Settings included), and its terminal is kept for an hour, as a
 running one is. A run that succeeds closes like any finished terminal after a minute
-with no one viewing it.
+with no one viewing it. A run rein ends on purpose (`stopOnSettle` when its thread settles, its tab
+closed, or an hour with nobody viewing it) shows as **Stopped**, with no failure notice. Once a
+run's terminal is gone, **Recent runs** no longer offers its output.
 
 Closing an action's tab closes its terminal and stops the command. Switching to another thread
 only stops viewing it: the command keeps running, and the terminal closes like any other once

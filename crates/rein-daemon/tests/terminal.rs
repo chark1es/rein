@@ -213,6 +213,21 @@ impl Client {
         }
     }
 
+    /// Output, across as many frames as it takes, until it holds every one
+    /// of `needles` (however the PTY splits or joins its reads).
+    async fn output_until_all(&mut self, needles: &[&str]) -> String {
+        let mut output = String::new();
+        loop {
+            let frame = self.next_binary().await;
+            if matches!(frame.kind, BinaryKind::PtyOutput | BinaryKind::PtySnapshot) {
+                output.push_str(&String::from_utf8_lossy(&frame.payload));
+                if needles.iter().all(|needle| output.contains(needle)) {
+                    return output;
+                }
+            }
+        }
+    }
+
     async fn output_until(&mut self, needle: &str) -> String {
         let mut output = String::new();
         loop {
@@ -670,12 +685,18 @@ async fn detaching_one_viewer_leaves_the_process_and_the_other_viewer() {
         }
         other => panic!("unexpected list response: {other:?}"),
     }
+    // The quotes keep the marker out of the echoed input, and both answers
+    // are read into one buffer, so it holds however the PTY's reads fall.
     second
-        .send_input(terminal.stream_id, b"stty size; echo after-detach\n")
+        .send_input(terminal.stream_id, b"stty size; echo after\"\"-detach\n")
         .await;
-    let output = second.output_until("30 100").await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        second.output_until_all(&["30 100", "after-detach"]),
+    )
+    .await
+    .expect("the remaining viewer gets the size and the marker");
     assert!(output.contains("30 100"), "stty size output was {output:?}");
-    second.output_until("after-detach").await;
 
     // The detached connection gets no more frames for it.
     let heard = tokio::time::timeout(

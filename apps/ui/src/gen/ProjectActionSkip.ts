@@ -3,4 +3,4 @@
 /**
  * Why an automatic action did not run.
  */
-export type ProjectActionSkip = "untrusted" | "spawn_failed" | "timed_out";
+export type ProjectActionSkip = "untrusted" | "spawn_failed" | "timed_out" | "stopped";
