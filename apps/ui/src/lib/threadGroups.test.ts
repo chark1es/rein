@@ -129,11 +129,11 @@ describe("sectionUnits", () => {
     ];
     const groups = mergeGroups(rows, on);
     const units = sectionUnits(rows, "active", groups, on);
-    expect(units.map((unit) => (unit.kind === "group" ? `group:${unit.group.id}` : unit.thread.thread_id))).toEqual([
-      "group:g2",
-      "group:g1",
-      "loose",
-    ]);
+    expect(
+      units.map((unit) =>
+        unit.kind === "group" ? `group:${unit.group.id}` : unit.thread.thread_id,
+      ),
+    ).toEqual(["group:g2", "group:g1", "loose"]);
     const relayUnit = units[1];
     // A group's rows are in the order they joined: the first one first.
     expect(relayUnit?.kind === "group" && relayUnit.rows.map((row) => row.thread_id)).toEqual([
