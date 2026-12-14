@@ -1785,6 +1785,13 @@ export function onConnectionReady(listener: (ready: ConnectionReady) => void): (
   return () => readyListeners.delete(listener);
 }
 
+/** The current client's completed handshake, if it has already finished one. */
+export function currentConnectionReady(): ConnectionReady | null {
+  if (!frontReady) return null;
+  const reached = client ? machineIdOf(clientKeys.get(client) ?? null) : null;
+  return { machineId: reached, daemonMachineId: frontReady.daemonMachineId };
+}
+
 const machineReadyListeners = new Set<(key: MachineKey) => void>();
 
 /**
@@ -2342,7 +2349,7 @@ export async function setMachineColor(
   color: MachineColor | null,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const app = clientFor(key);
-  if (!app) return { ok: false, error: i18n.t("settings:appearance.machineColors.offline") };
+  if (!app) return { ok: false, error: i18n.t("shell:machineColors.offline") };
   try {
     const response = await app.request({
       type: "set_machine_appearance",
@@ -5484,11 +5491,11 @@ function refusalToast(
   pushToast({
     variant: "error",
     title: host
-      ? i18n.t("composer:toasts.sendFailed.title", { host })
-      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+      ? i18n.t("shell:composerToasts.sendFailed.title", { host })
+      : i18n.t("shell:composerToasts.sendFailed.titleAnyHost"),
     description: draftInComposer
-      ? i18n.t("composer:toasts.sendFailed.description", { message: proto.message })
-      : i18n.t("composer:toasts.sendFailed.kept", { message: proto.message }),
+      ? i18n.t("shell:composerToasts.sendFailed.description", { message: proto.message })
+      : i18n.t("shell:composerToasts.sendFailed.kept", { message: proto.message }),
   });
 }
 
@@ -5527,10 +5534,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
         if (!report(entry, "queued")) {
           pushToast({
             variant: "error",
-            title: i18n.t("composer:toasts.notSent.title"),
+            title: i18n.t("shell:composerToasts.notSent.title"),
             description: host
-              ? i18n.t("composer:toasts.notSent.description", { host })
-              : i18n.t("composer:toasts.notSent.descriptionAnyHost"),
+              ? i18n.t("shell:composerToasts.notSent.description", { host })
+              : i18n.t("shell:composerToasts.notSent.descriptionAnyHost"),
           });
         }
         keepUnsent(entry, uncertain ? "uncertain" : "gaveUp");
@@ -5575,10 +5582,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
             const host = hostLabel(machine, threadId);
             pushToast({
               variant: "info",
-              title: i18n.t("composer:toasts.unrecorded.title"),
+              title: i18n.t("shell:composerToasts.unrecorded.title"),
               description: host
-                ? i18n.t("composer:toasts.unrecorded.description", { host })
-                : i18n.t("composer:toasts.unrecorded.descriptionAnyHost"),
+                ? i18n.t("shell:composerToasts.unrecorded.description", { host })
+                : i18n.t("shell:composerToasts.unrecorded.descriptionAnyHost"),
             });
           }
           // A queued message has no transcript item yet: the durable queue row
@@ -5603,10 +5610,10 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
           const composer = report(entry, "unclear");
           pushToast({
             variant: "info",
-            title: i18n.t("composer:toasts.unclear.title"),
+            title: i18n.t("shell:composerToasts.unclear.title"),
             description: composer
-              ? i18n.t("composer:toasts.unclear.draft", { message: attempt.proto.message })
-              : i18n.t("composer:toasts.unclear.queue", { message: attempt.proto.message }),
+              ? i18n.t("shell:composerToasts.unclear.draft", { message: attempt.proto.message })
+              : i18n.t("shell:composerToasts.unclear.queue", { message: attempt.proto.message }),
           });
           break;
         }
@@ -5662,11 +5669,11 @@ function outboxFullToast(
   pushToast({
     variant: "error",
     title: host
-      ? i18n.t("composer:toasts.sendFailed.title", { host })
-      : i18n.t("composer:toasts.sendFailed.titleAnyHost"),
+      ? i18n.t("shell:composerToasts.sendFailed.title", { host })
+      : i18n.t("shell:composerToasts.sendFailed.titleAnyHost"),
     description: draftInComposer
-      ? i18n.t("composer:toasts.outboxFull")
-      : i18n.t("composer:toasts.outboxFullRetry"),
+      ? i18n.t("shell:composerToasts.outboxFull")
+      : i18n.t("shell:composerToasts.outboxFullRetry"),
   });
 }
 
@@ -6005,12 +6012,12 @@ async function runQueueAction(
       unclear
         ? {
             variant: "info",
-            title: i18n.t("composer:toasts.unclear.title"),
-            description: i18n.t("composer:toasts.unclear.queue", { message: proto.message }),
+            title: i18n.t("shell:composerToasts.unclear.title"),
+            description: i18n.t("shell:composerToasts.unclear.queue", { message: proto.message }),
           }
         : {
             variant: "error",
-            title: i18n.t(`composer:toasts.queueFailed.${verb}`),
+            title: i18n.t(`shell:composerToasts.queueFailed.${verb}`),
             description: proto.message,
           },
     );

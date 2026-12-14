@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { rebind, resetBinding } from "@/lib/keybindings";
+import { ensureNamespaces } from "@/lib/i18n";
+import { rebind } from "@/lib/keybindingLabels";
+import { resetBinding } from "@/lib/keybindings";
 import { isQuitShortcut } from "./desktopShell";
+
+await ensureNamespaces(["commands", "settings"]);
 
 const ctrlQ = {
   key: "q",

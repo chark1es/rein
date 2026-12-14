@@ -3,8 +3,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { PreviewFailure, PreviewPanel } from "@/features/preview/PreviewPanel";
 import type { FileEntry, ThreadSummary, Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview } from "@/lib/store/appStore";
 import { WorkspaceFileRow } from "./WorkspaceFiles";
+
+await ensureNamespaces(["ide", "preview"]);
 
 const usage: Usage = {
   input_tokens: 0,

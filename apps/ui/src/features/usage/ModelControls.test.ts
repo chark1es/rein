@@ -1,4 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
+
+beforeAll(async () => {
+  await ensureNamespaces(["usage"]);
+});
 
 /** Two machines' clients; switching machines replaces the one in use. */
 const clients = vi.hoisted(() => {

@@ -381,5 +381,60 @@
     "rowMemoryOverloaded": "Using {{size}} of memory while the computer is overloaded",
     "rowCpu_one": "Using {{cores}} core while the computer is overloaded",
     "rowCpu_other": "Using {{cores}} cores while the computer is overloaded"
+  },
+  "settingsNav": {
+    "back": "Back to threads",
+    "backTitle": "Back to threads  Esc",
+    "backToSettings": "Back to Settings",
+    "search": "Search settings",
+    "clearSearch": "Clear search",
+    "searchEmpty": "No matching settings",
+    "tools": "Tools",
+    "harnessUpdates": "Harness updates available",
+    "hostsCount": "{{hosts}}, {{devices}}",
+    "hostCount_one": "{{count, number}} host",
+    "hostCount_other": "{{count, number}} hosts",
+    "deviceCount_one": "{{count, number}} device",
+    "deviceCount_other": "{{count, number}} devices",
+    "groups": {
+      "Machines": "Machines",
+      "Account": "Account"
+    },
+    "sections": {
+      "general": "General",
+      "appearance": "Appearance",
+      "notifications": "Notifications",
+      "chat": "Chat",
+      "shortcuts": "Shortcuts",
+      "threads": "Threads",
+      "schedules": "Scheduled tasks",
+      "source-control": "Source control",
+      "hosts": "Hosts & devices",
+      "harnesses": "Harnesses",
+      "worktrees": "Worktrees",
+      "providers": "Providers",
+      "resume": "Auto-resume",
+      "forges": "Forges",
+      "labs": "Labs",
+      "account": "Account & relay",
+      "access": "Sharing & access",
+      "memory": "Memory",
+      "voice": "Voice"
+    },
+    "addMcp": "Add MCP server",
+    "mcpServers": "MCP servers",
+    "skills": "Skills"
+  },
+  "mcpStatus": {
+    "unreachable": "Unreachable",
+    "sharedFrom": "Shared from {{host}}",
+    "needsCredential": "Needs credential",
+    "ready": "Healthy",
+    "starting": "Starting",
+    "error": "Error",
+    "disabled": "Off",
+    "remote": "Remote",
+    "stopped": "Stopped",
+    "waiting": "Waiting for secrets"
   }
 }

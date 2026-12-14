@@ -2,8 +2,8 @@
 
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadSummary, Usage } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 
 const scrollToIndex = vi.hoisted(() => vi.fn());
@@ -38,6 +38,8 @@ vi.mock("@tanstack/react-virtual", () => ({
 }));
 
 import { ThreadStream } from "./ThreadStream";
+
+await ensureNamespaces(["composer", "ide"]);
 
 const usage: Usage = {
   input_tokens: 0,

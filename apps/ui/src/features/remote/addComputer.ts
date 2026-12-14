@@ -141,7 +141,7 @@ export function watchDirectPairLinks(): () => void {
     void adoptDirectPairing(raw).catch((error: unknown) => {
       pushToast({
         variant: "error",
-        title: i18n.t("pairing:add.errors.linkFailed"),
+        title: i18n.t("shell:pairingLinkErrors.linkFailed"),
         description: error instanceof Error ? error.message : String(error),
       });
     });

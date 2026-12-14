@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, Project, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 type Slice = {
   hosts: Record<string, HostSummary>;
@@ -100,6 +101,8 @@ import {
   PhoneDraftHero,
   useDockTransition,
 } from "./DraftHero";
+
+await ensureNamespaces(["commands", "dialogs"]);
 
 function host(hostId: string, name: string): HostSummary {
   return {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { TextGeneratorDraft } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
@@ -18,6 +18,8 @@ import {
   titleModelSummary,
   validateGeneratorDraft,
 } from "./textGenerationStore";
+
+await ensureNamespaces(["settings"]);
 
 function draft(overrides: Partial<TextGeneratorDraft> = {}): TextGeneratorDraft {
   return {

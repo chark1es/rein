@@ -1,10 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { getState, store } from "@/lib/store/appStore";
 import { McpApprovalCard } from "./McpApprovalCard";
 import { applyMcpEvent, getMcpState, resetMcpStore } from "./store";
+
+await ensureNamespaces(["library"]);
 
 const approval = {
   approval_id: "mcp-1",

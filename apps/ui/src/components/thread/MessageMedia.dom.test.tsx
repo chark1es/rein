@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { AttachmentId, BlobInfo } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, navigate, takePendingIdePath } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 
@@ -41,6 +42,8 @@ vi.mock("@/features/attachments/use-blob", () => ({
 
 import { Markdown } from "./Markdown";
 import { MessageThreadContext } from "./MessageMedia";
+
+await ensureNamespaces(["ide"]);
 
 beforeAll(installPopupStubs);
 
@@ -133,7 +136,8 @@ describe("images an agent shows by path (ADR-128)", () => {
     resolved.answers.set("/tmp/b.png", { state: "ready", blob: blob("b_b", "b.png") });
     await show("![first](/tmp/a.png)\n\n![second](/tmp/b.png)");
     fireEvent.click(screen.getByRole("button", { name: /second/ }));
-    const dialog = await screen.findByRole("dialog");
+    await screen.findByRole("heading", { name: "b.png" });
+    const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("b.png");
     expect(dialog.textContent).toMatch(/2 of 2/);
     fireEvent.keyDown(dialog, { key: "ArrowLeft" });
@@ -192,7 +196,8 @@ describe("file references (ADR-128)", () => {
     resolved.answers.set("/tmp/shot.png", { state: "ready", blob: blob("b_shot", "shot.png") });
     const { container } = await show("Saved to [shot.png](/tmp/shot.png).");
     fireEvent.click(container.querySelector(".md-file-ref") as HTMLElement);
-    expect((await screen.findByRole("dialog")).textContent).toContain("shot.png");
+    await screen.findByRole("heading", { name: "shot.png" });
+    expect(screen.getByRole("dialog").textContent).toContain("shot.png");
   });
 
   it("keeps web links as links", async () => {

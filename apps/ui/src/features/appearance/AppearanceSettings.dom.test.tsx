@@ -2,13 +2,15 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineInfo } from "@/lib/store/machines";
 import { loadPalette, reloadAppearance, setCustomTheme } from "@/lib/theme/appearance";
 import { type DerivedTheme, deriveTheme, startingCustomTheme } from "@/lib/theme/palette";
 import { installPopupStubs } from "@/test/popups";
 import { CustomThemeEditor, MachineColorsSection, unreadableWarning } from "./AppearanceSettings";
+
+await ensureNamespaces(["settings"]);
 
 beforeAll(async () => {
   installPopupStubs();

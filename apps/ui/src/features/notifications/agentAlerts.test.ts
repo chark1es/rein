@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { agentAlertsAvailabilityText, agentAlertsSwitchEnabled } from "./agentAlerts";
+
+await ensureNamespaces(["settings"]);
 
 describe("the machine's phone-alert switch", () => {
   it("can always be turned off, even without a Connect sign-in here", () => {

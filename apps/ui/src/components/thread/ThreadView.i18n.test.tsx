@@ -2,11 +2,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ThreadSummary, ToolCall } from "@/gen";
 import { glyphForThread } from "@/lib/agent";
 import { formatCost, formatTokens, toolStatsLabel } from "@/lib/format";
-import { i18n, setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, i18n, setLocalePreference } from "@/lib/i18n";
 import { getState, rewindRefusal, store } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn } from "@/lib/store/projection";
 import { stoppedNotice } from "@/lib/turn";
@@ -14,6 +14,9 @@ import { ThreadHeader } from "./ThreadHeader";
 import { ThreadReceipt } from "./ThreadStream";
 import { ToolCard } from "./ToolCard";
 import { TurnBlock } from "./TurnBlock";
+
+// The screen's own production preload list, not a hand-written superset.
+await ensureNamespaces(PANE_NAMESPACES.threadPane);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

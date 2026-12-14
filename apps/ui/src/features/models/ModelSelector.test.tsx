@@ -2,11 +2,14 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import { installPopupStubs } from "@/test/popups";
 
 import { resetFavoritesForTest } from "./favorites";
 import { type ModelProvider, ModelSelector } from "./ModelSelector";
+
+await ensureNamespaces(["composer"]);
 
 beforeAll(installPopupStubs);
 beforeEach(() => {

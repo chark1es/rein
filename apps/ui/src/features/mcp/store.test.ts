@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { McpRequest, McpServerView, ResponseBody } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import { CONFLICT_CHOICES, conflictResolution } from "./labels";
@@ -18,6 +18,8 @@ import {
   setMcpEnabled,
   setMcpRequesterForTests,
 } from "./store";
+
+await ensureNamespaces(["library"]);
 
 function server(patch: Partial<McpServerView> = {}): McpServerView {
   return {

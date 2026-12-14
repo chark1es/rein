@@ -6,18 +6,19 @@ import type { ConnectClient } from "@/features/remote/connect";
 import { remoteStore } from "@/features/remote/remoteStore";
 import { setConnectClient } from "@/features/remote/session";
 
+import { ensureNamespaces } from "@/lib/i18n";
 import {
   type DeviceAlertsState,
   deregisterDeviceAlertsOnSignOut,
-  deviceAvailabilityNote,
-  deviceStatusLine,
-  deviceToggleUsable,
   disableDeviceAlerts,
   enableDeviceAlerts,
   readDeviceAlerts,
   reconcileDeviceDeregistration,
   registerDeviceAlerts,
 } from "./devicePush";
+import { deviceAvailabilityNote, deviceStatusLine, deviceToggleUsable } from "./devicePushLabels";
+
+await ensureNamespaces(["settings"]);
 
 function state(patch: Partial<DeviceAlertsState> = {}): DeviceAlertsState {
   return {

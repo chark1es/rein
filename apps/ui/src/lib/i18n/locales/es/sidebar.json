@@ -392,5 +392,62 @@
     "rowCpu_one": "Usa {{cores}} núcleo con el ordenador sobrecargado",
     "rowCpu_other": "Usa {{cores}} núcleos con el ordenador sobrecargado",
     "rowCpu_many": "Usa {{cores}} núcleos con el ordenador sobrecargado"
+  },
+  "settingsNav": {
+    "back": "Volver a los hilos",
+    "backTitle": "Volver a los hilos  Esc",
+    "backToSettings": "Volver a Ajustes",
+    "search": "Buscar en ajustes",
+    "clearSearch": "Borrar búsqueda",
+    "searchEmpty": "No hay ajustes que coincidan",
+    "tools": "Herramientas",
+    "harnessUpdates": "Hay actualizaciones de harness",
+    "hostsCount": "{{hosts}}, {{devices}}",
+    "hostCount_one": "{{count, number}} host",
+    "hostCount_many": "{{count, number}} hosts",
+    "hostCount_other": "{{count, number}} hosts",
+    "deviceCount_one": "{{count, number}} dispositivo",
+    "deviceCount_many": "{{count, number}} dispositivos",
+    "deviceCount_other": "{{count, number}} dispositivos",
+    "groups": {
+      "Machines": "Máquinas",
+      "Account": "Cuenta"
+    },
+    "sections": {
+      "general": "General",
+      "appearance": "Apariencia",
+      "notifications": "Notificaciones",
+      "chat": "Chat",
+      "shortcuts": "Atajos",
+      "threads": "Hilos",
+      "schedules": "Tareas programadas",
+      "source-control": "Control de versiones",
+      "hosts": "Hosts y dispositivos",
+      "harnesses": "Harnesses",
+      "worktrees": "Worktrees",
+      "providers": "Proveedores",
+      "resume": "Reanudación automática",
+      "forges": "Forjas",
+      "labs": "Labs",
+      "account": "Cuenta y relay",
+      "access": "Compartir y acceso",
+      "memory": "Memoria",
+      "voice": "Voz"
+    },
+    "addMcp": "Añadir servidor MCP",
+    "mcpServers": "Servidores MCP",
+    "skills": "Skills"
+  },
+  "mcpStatus": {
+    "unreachable": "Inaccesible",
+    "sharedFrom": "Compartido desde {{host}}",
+    "needsCredential": "Revisar credencial",
+    "ready": "Correcto",
+    "starting": "Iniciando",
+    "error": "Error",
+    "disabled": "Desactivado",
+    "remote": "Remoto",
+    "stopped": "Detenido",
+    "waiting": "Esperando los secretos"
   }
 }
