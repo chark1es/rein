@@ -84,20 +84,21 @@ Chips are kept with the draft on this device like its text and files, so a reloa
 After a Claude Code or Codex turn completes, the empty composer shows the message you are likely to send next, where its placeholder would be (T3 Code's **Suggested next prompt**, ADR-143). It is as tall as its words, like the same text typed.
 
 - **Tab** or **→** takes it into the box, with the caret at the end, ready to edit or send. **Esc** dismisses it. These keys act only while the box is empty, focused and showing a suggestion; anything typed, or a modifier held (Shift+Tab still moves focus back), leaves them as they always are. The shortcuts dialog lists them under **While typing**.
-- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, **Use suggestion** sits where the send button is until there is something to send.
-- A screen reader hears each suggestion once, politely, after whatever it is reading.
+- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, a small **Use suggestion** pill sits on its own line above the box, and the suggestion in the box stops at two lines with an ellipsis (the pill fills in all of it).
+- A screen reader hears each suggestion once, politely, after whatever it is reading. On a phone it is told to tap **Use suggestion**, not to press Tab.
 - Nothing is sent: a suggestion only fills the box.
 - A dismissal is this device's and lasts until rein reloads; the next turn's suggestion shows again.
-- It is offered only while no turn runs, nothing waits in the queue, no queued message is open for editing and the computer is reachable. The next turn (your send, a queued message, a turn the harness starts itself), a rewind and a harness switch take it down.
+- It is offered only while no turn runs, nothing waits in the queue, no queued message is open for editing and the computer is reachable. The next turn (your send, a queued message, a turn the harness starts itself), a rewind and a harness switch take it down. A suggestion that only repeats a message you sent with attachments is not offered: taking it would send the words without the files.
+- A suggestion lives in the computer's memory only. It is never written to disk, and a restart drops it.
 
 Each computer decides for its own threads: **Settings → Threads → Suggestions → Suggest next prompt** (on by default). Turning it off takes every offered suggestion down. Each suggestion is one cached request against your plan, made by the harness the way it makes its own:
 
-- **Claude Code** is started with `--prompt-suggestions` and predicts after each turn itself; it skips the first turn and accounts near their limit on its own. The switch applies to a Claude Code thread when its next session starts.
-- **Codex** is asked with `thread/sample` (a low-effort, cached fork of the conversation) right after a turn completes; a turn you stopped is not asked about. The switch applies at once.
-- rein also skips the request when the Usage page's last read shows the account at 90% of a limit window or cooling down (every account the harness can use, for a proxy), and while the thread is held by a limit.
+- **Claude Code** is started with `--prompt-suggestions` and predicts after each turn itself; it skips the first turn and accounts near their limit on its own. The switch, and the limit check below, apply to a Claude Code thread when its next session starts; a session already running relies on Claude Code's own limit check, and rein drops what it predicts once the switch is off or the account is near its limit.
+- **Codex** is asked with `thread/sample` (a low-effort, cached fork of the conversation) right after a turn completes; a turn you stopped is not asked about, and neither is one with a message waiting in the queue. The switch applies at once. A reply that arrives after a newer turn has finished is dropped.
+- rein also skips the request when the Usage page's last read shows the account the harness runs on now at 90% of a limit window that has not reset yet, or cooling down (every account of the proxy that routes it, when one does), and while the thread is held by a limit.
 - Other harnesses don't suggest. Claude Code older than 2.1.341 and Codex older than 0.165 start as before, without suggestions. Subagent threads never suggest: nobody types in them.
 
-A daemon that predates suggestions sends none, and Settings says to update rein on that computer.
+A daemon that predates suggestions sends none, and Settings says to update rein on that computer. A device that predates the switch never turns it back on when it saves other thread settings.
 
 ## Prompt stash
 

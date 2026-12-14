@@ -26,7 +26,8 @@ All notable changes to rein are recorded here. The format follows
   is sent until you send it. Each suggestion is one cached request against your plan, made the
   way the harness itself makes it, and skipped near your account's limits. Turn it off per
   computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
-  0.165 or newer; older versions don't suggest.
+  0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
+  are never saved to disk.
 
 ### Changed
 
