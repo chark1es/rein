@@ -377,7 +377,7 @@ impl ProjectActions {
     fn new_run(
         &self,
         action: &ProjectAction,
-        cwd: &str,
+        folder: &FolderConfig,
         thread_id: Option<ThreadId>,
         trigger: ProjectActionTrigger,
     ) -> ProjectActionRun {
@@ -388,12 +388,14 @@ impl ProjectActions {
             action: action.name.clone(),
             command: action.command.clone(),
             trigger,
-            cwd: cwd.to_owned(),
+            cwd: folder.display_folder(),
             terminal_id: None,
             started_at: Utc::now(),
             exit: None,
             skipped: None,
             preview_url: action.preview_url.clone(),
+            project_path: Some(super::store::display(&folder.project)),
+            config_hash: folder.hash.clone(),
         }
     }
 
@@ -406,7 +408,7 @@ impl ProjectActions {
         trigger: ProjectActionTrigger,
         reason: ProjectActionSkip,
     ) {
-        let mut run = self.new_run(action, &folder.display_folder(), thread_id, trigger);
+        let mut run = self.new_run(action, folder, thread_id, trigger);
         run.skipped = Some(reason);
         self.record(run, false);
     }
@@ -439,6 +441,7 @@ impl ProjectActions {
     /// records the run. The returned task resolves with the exit once the
     /// command ends. A refusal records nothing: the caller decides how to say
     /// it.
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         self: &Arc<Self>,
         folder: &Path,
@@ -453,12 +456,7 @@ impl ProjectActions {
             .launch_approved(folder, approval, action)
             .await
             .map_err(NotStarted::Refused)?;
-        let mut run = self.new_run(
-            &action,
-            &config.display_folder(),
-            thread_id.clone(),
-            trigger,
-        );
+        let mut run = self.new_run(&action, &config, thread_id.clone(), trigger);
         let shell = crate::terminal::default_shell();
         let launch = launch(&shell, &action.command);
         let spec = OpenSpec {
@@ -813,6 +811,8 @@ mod tests {
             exit: None,
             skipped: None,
             preview_url: None,
+            project_path: None,
+            config_hash: None,
         }
     }
 
@@ -832,6 +832,7 @@ mod tests {
                 Some(TerminalExit {
                     status: 0,
                     signal: None,
+                    at: Utc::now(),
                 }),
                 None,
             );
@@ -850,6 +851,7 @@ mod tests {
                 Some(TerminalExit {
                     status: 130,
                     signal: None,
+                    at: Utc::now(),
                 }),
                 None,
             )

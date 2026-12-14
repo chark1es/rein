@@ -2564,6 +2564,12 @@ impl Connection {
                     .await
                     .map(|()| ResponseBody::Ack)
                     .map_err(crate::terminal::TerminalError::into_proto),
+                ClientRequest::TerminalDetach { terminal_id } => self
+                    .state
+                    .terminals
+                    .detach(&terminal_id, self.viewer_id)
+                    .map(|()| ResponseBody::Ack)
+                    .map_err(crate::terminal::TerminalError::into_proto),
                 // ------------------------------------------------------------------
                 // IDE mode: workspace-scoped filesystem, search, watch and git.
                 // Every path is resolved daemon-side; the client never sends an

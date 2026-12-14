@@ -3474,7 +3474,8 @@ class MockDaemon {
         this.ok(frame.id, { type: "ack" });
         return;
       }
-      case "terminal_ack": {
+      case "terminal_ack":
+      case "terminal_detach": {
         this.ok(frame.id, { type: "ack" });
         return;
       }

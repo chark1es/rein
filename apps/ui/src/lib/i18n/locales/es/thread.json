@@ -547,7 +547,13 @@
       "setupSkipped": "{{name}} no se ejecutó para el nuevo worktree: rein.json no está aprobado",
       "timedOut": "{{name}} se detuvo tras 10 minutos",
       "notStarted": "{{name}} no pudo iniciarse",
-      "failed": "{{name}} falló con el estado de salida {{status}}"
+      "failed": "{{name}} falló con el estado de salida {{status}}",
+      "skippedMany_one": "{{count, number}} comando de rein.json no se ejecutó: no está aprobado",
+      "skippedMany_many": "{{count, number}} comandos de rein.json no se ejecutaron: no está aprobado",
+      "skippedMany_other": "{{count, number}} comandos de rein.json no se ejecutaron: no está aprobado",
+      "inThreads_one": "En {{count, number}} hilo",
+      "inThreads_many": "En {{count, number}} hilos",
+      "inThreads_other": "En {{count, number}} hilos"
     },
     "reviewDialog": {
       "title": "Revisar rein.json",

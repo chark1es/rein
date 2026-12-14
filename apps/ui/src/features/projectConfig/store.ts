@@ -26,7 +26,7 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { onProjectActionFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
 import { getClient, getState, openThread, useApp } from "@/lib/store/appStore";
-import { pushToast } from "@/lib/toast";
+import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import { showTerminal } from "../terminal/attachQueue";
 
 export type ConfigEntry = {
@@ -79,12 +79,24 @@ export function projectConfigSupported(client: ReinClient = getClient()): boolea
   return client.projectConfig;
 }
 
+/** Bumped on every write to a key, so a read that a newer answer overtook is dropped. */
+const written = new Map<string, number>();
+
+function bump(key: string): number {
+  const next = (written.get(key) ?? 0) + 1;
+  written.set(key, next);
+  return next;
+}
+
 function putEntry(host: string, path: string, entry: ConfigEntry): void {
+  bump(configKey(host, path));
   set((current) => ({ entries: { ...current.entries, [configKey(host, path)]: entry } }));
 }
 
 function putView(view: ProjectConfigView, client: ReinClient, asked?: string): void {
   const entry = { view, loading: false, error: null, client };
+  bump(configKey(view.host, view.path));
+  if (asked) bump(configKey(view.host, asked));
   set((current) => {
     const entries = { ...current.entries, [configKey(view.host, view.path)]: entry };
     // The daemon answers with the canonical folder; keep the asked one too.
@@ -93,30 +105,59 @@ function putView(view: ProjectConfigView, client: ReinClient, asked?: string): v
   });
 }
 
-/** Reads `path`'s `rein.json` from the computer in front. */
-export async function loadProjectConfig(host: string, path: string): Promise<void> {
+/** Reads in flight, per client and folder, so views asking together share one. */
+const reading = new WeakMap<ReinClient, Map<string, Promise<void>>>();
+
+/**
+ * Reads `path`'s `rein.json` from the computer in front. What it showed
+ * before stays while the read runs, so a menu does not flicker.
+ */
+export function loadProjectConfig(host: string, path: string): Promise<void> {
   const client = getClient();
-  if (!client.projectConfig) return;
-  const previous = state.entries[configKey(host, path)];
-  putEntry(host, path, {
-    view: previous?.client === client ? previous.view : null,
-    loading: true,
-    error: null,
-    client,
-  });
-  try {
-    const reply = await client.request({ type: "get_project_config", host, path });
-    putView(reply.view, client, path);
-  } catch (error) {
-    putEntry(host, path, { view: null, loading: false, error: toProtoError(error), client });
+  if (!client.projectConfig) return Promise.resolve();
+  const key = configKey(host, path);
+  let inFlight = reading.get(client);
+  if (!inFlight) {
+    inFlight = new Map();
+    reading.set(client, inFlight);
   }
+  const running = inFlight.get(key);
+  if (running) return running;
+  const flights = inFlight;
+  const previous = state.entries[key];
+  const kept = previous?.client === client ? previous.view : null;
+  putEntry(host, path, { view: kept, loading: true, error: null, client });
+  const mine = written.get(key);
+  const read = (async () => {
+    try {
+      const reply = await client.request({ type: "get_project_config", host, path });
+      // An approval or an override saved meanwhile answered with newer state.
+      if (written.get(key) === mine) putView(reply.view, client, path);
+    } catch (error) {
+      if (written.get(key) === mine) {
+        putEntry(host, path, { view: kept, loading: false, error: toProtoError(error), client });
+      }
+    } finally {
+      flights.delete(key);
+    }
+  })();
+  flights.set(key, read);
+  return read;
 }
 
 /**
- * `path`'s entry when it was read from the computer in front, loading it
- * the first time. `null` while the daemon cannot say (older, or offline).
+ * `path`'s entry when it was read from the computer in front. `null` while
+ * the daemon cannot say (older, or offline).
+ *
+ * The file can appear, change or go at any time, so the entry is read again
+ * whenever it may be stale: on first use, whenever `refreshKey` changes (the
+ * thread showing it becomes active), and on every reconnect.
  */
-export function useProjectConfig(host: string | null, path: string | null): ConfigEntry | null {
+export function useProjectConfig(
+  host: string | null,
+  path: string | null,
+  refreshKey: string | null = null,
+): ConfigEntry | null {
   const online = useApp((app) => app.connection.status === "online");
   const client = getClient();
   const supported = online && client.projectConfig;
@@ -124,10 +165,10 @@ export function useProjectConfig(host: string | null, path: string | null): Conf
     host && path ? current.entries[configKey(host, path)] : undefined,
   );
   const current = entry && entry.client === client ? entry : null;
-  const missing = current === null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `client` and `refreshKey` are triggers
   useEffect(() => {
-    if (supported && host && path && missing) void loadProjectConfig(host, path);
-  }, [supported, host, path, missing]);
+    if (supported && host && path) void loadProjectConfig(host, path);
+  }, [supported, client, host, path, refreshKey]);
   return current;
 }
 
@@ -234,12 +275,12 @@ export async function saveProjectConfigDefaults(
   try {
     const reply = await client.request({ type: "set_project_config_defaults", host, defaults });
     set({ defaults: { value: reply.defaults, client } });
-    // Every resolved setting may have moved.
-    set((current) => ({
-      entries: Object.fromEntries(
-        Object.entries(current.entries).filter(([, entry]) => entry.client !== client),
-      ),
-    }));
+    // Every resolved setting may have moved: read each folder again.
+    for (const [key, entry] of Object.entries(state.entries)) {
+      if (entry.client !== client) continue;
+      const [entryHost, path] = key.split("\u0000");
+      if (entryHost && path) void loadProjectConfig(entryHost, path);
+    }
   } catch (error) {
     failure(error);
   }
@@ -343,29 +384,72 @@ export function runFailed(run: ProjectActionRun): boolean {
   return run.skipped != null || (run.exit != null && run.exit.status !== 0);
 }
 
+/** How long skips of one file's commands keep adding to one toast. */
+const SKIP_GROUP_MS = 60_000;
+
+type SkipGroup = {
+  runs: Set<string>;
+  threads: Set<string>;
+  toast: ToastId | null;
+  at: number;
+};
+
+/**
+ * Untrusted skips lately said, per computer, project and file content: the
+ * auto-settle sweep can settle many threads of one unapproved project at
+ * once, and that is one thing to say, not one per thread and action.
+ */
+const skipGroups = new Map<string, SkipGroup>();
+
+function noticeSkip(run: ProjectActionRun): void {
+  const key = [run.host, run.project_path ?? run.cwd, run.config_hash ?? ""].join("\u0000");
+  const now = Date.now();
+  let group = skipGroups.get(key);
+  if (!group || now - group.at > SKIP_GROUP_MS) {
+    group = { runs: new Set(), threads: new Set(), toast: null, at: now };
+    skipGroups.set(key, group);
+  }
+  group.at = now;
+  group.runs.add(run.run_id);
+  if (run.thread_id) group.threads.add(run.thread_id);
+  const many = group.runs.size > 1;
+  const onlyThread = group.threads.size === 1 ? [...group.threads][0] : undefined;
+  const threadTitle = onlyThread ? getState().threads[onlyThread]?.title : undefined;
+  const description =
+    group.threads.size > 1
+      ? i18n.t("thread:projectActions.toast.inThreads", { count: group.threads.size })
+      : threadTitle;
+  // The words change as the group grows, so the old toast gives way.
+  if (group.toast !== null) dismissToast(group.toast);
+  group.toast = pushToast({
+    variant: "error",
+    title: many
+      ? i18n.t("thread:projectActions.toast.skippedMany", { count: group.runs.size })
+      : failureTitle(run),
+    ...(description ? { description } : {}),
+    action: {
+      label: i18n.t("thread:projectActions.review"),
+      onClick: () => openReview({ host: run.host, path: run.cwd }, run.thread_id ?? null),
+    },
+  });
+}
+
 /**
  * An automatic run that failed or was skipped gets one toast, with the way
- * to its output or to the review. A manual run's terminal is already open.
+ * to its output or to the review; skips of one unapproved file share one.
+ * A manual run's terminal is already open.
  */
 function noticeFrame(run: ProjectActionRun, client: ReinClient): void {
   const before = state.runs[run.run_id];
   putRun(run, client);
   if (run.trigger === "manual" || !runFailed(run)) return;
   if (before && runFailed(before)) return;
-  const thread = run.thread_id ? getState().threads[run.thread_id] : undefined;
-  const description = thread?.title;
   if (run.skipped === "untrusted") {
-    pushToast({
-      variant: "error",
-      title: failureTitle(run),
-      ...(description ? { description } : {}),
-      action: {
-        label: i18n.t("thread:projectActions.review"),
-        onClick: () => openReview({ host: run.host, path: run.cwd }, run.thread_id ?? null),
-      },
-    });
+    noticeSkip(run);
     return;
   }
+  const thread = run.thread_id ? getState().threads[run.thread_id] : undefined;
+  const description = thread?.title;
   pushToast({
     variant: "error",
     title: failureTitle(run),
@@ -387,5 +471,7 @@ onProjectActionFrame((event, source) => {
 
 export function resetProjectConfigForTests(): void {
   state = { entries: {}, runs: {}, defaults: null, reviewing: null };
+  written.clear();
+  skipGroups.clear();
   for (const listener of [...listeners]) listener();
 }

@@ -56,9 +56,17 @@ const ICONS: Record<ProjectActionIcon, LucideIcon> = {
 /** Runs shown under the actions, newest first. */
 const RECENT_RUNS = 3;
 
-/** The thread's `rein.json`, when its folder has one worth a menu. */
+/**
+ * The thread's `rein.json`, when its folder has one worth a menu. Read again
+ * each time the thread becomes the one shown, so a file added or changed
+ * since appears without a restart.
+ */
 export function useThreadProjectConfig(summary: ThreadSummary): ProjectConfigView | null {
-  const entry = useProjectConfig(summary.chat ? null : summary.host, summary.workspace_path);
+  const entry = useProjectConfig(
+    summary.chat ? null : summary.host,
+    summary.workspace_path,
+    summary.thread_id,
+  );
   const view = entry?.view ?? null;
   return view?.present ? view : null;
 }
@@ -195,10 +203,17 @@ export function ProjectActionsMenu({ summary }: { summary: ThreadSummary }) {
   );
 }
 
-/** The top of the phone's thread menu: the same rows, under a label, inline. */
+/**
+ * The top of the phone's thread menu: the same rows, under a label, inline.
+ * It mounts each time the menu opens, so opening the menu reads the file and
+ * the runs again (a file added since shows its actions).
+ */
 export function ProjectActionsSection({ summary }: { summary: ThreadSummary }) {
   const view = useThreadProjectConfig(summary);
   const present = view !== null;
+  useEffect(() => {
+    if (!summary.chat) void loadProjectConfig(summary.host, summary.workspace_path);
+  }, [summary.chat, summary.host, summary.workspace_path]);
   useEffect(() => {
     if (present) void loadThreadRuns(summary.host, summary.thread_id);
   }, [present, summary.host, summary.thread_id]);

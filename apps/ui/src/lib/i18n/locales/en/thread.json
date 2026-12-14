@@ -531,7 +531,11 @@
       "setupSkipped": "{{name}} didn't run for the new worktree: rein.json isn't approved",
       "timedOut": "{{name}} was stopped after 10 minutes",
       "notStarted": "{{name}} couldn't start",
-      "failed": "{{name}} failed with exit status {{status}}"
+      "failed": "{{name}} failed with exit status {{status}}",
+      "skippedMany_one": "{{count, number}} command from rein.json didn't run: it isn't approved",
+      "skippedMany_other": "{{count, number}} commands from rein.json didn't run: it isn't approved",
+      "inThreads_one": "In {{count, number}} thread",
+      "inThreads_other": "In {{count, number}} threads"
     },
     "reviewDialog": {
       "title": "Review rein.json",

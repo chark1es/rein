@@ -515,7 +515,9 @@
       "setupSkipped": "{{name}} は新しいワークツリーで実行されませんでした: rein.json が未承認です",
       "timedOut": "{{name}} は 10 分後に停止されました",
       "notStarted": "{{name}} を開始できませんでした",
-      "failed": "{{name}} は終了ステータス {{status}} で失敗しました"
+      "failed": "{{name}} は終了ステータス {{status}} で失敗しました",
+      "skippedMany_other": "rein.json の {{count, number}} 件のコマンドは実行されませんでした: 未承認です",
+      "inThreads_other": "{{count, number}} 件のスレッド"
     },
     "reviewDialog": {
       "title": "rein.json を確認",

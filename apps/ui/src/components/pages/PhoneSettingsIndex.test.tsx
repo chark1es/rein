@@ -41,6 +41,7 @@ describe("Phone Settings list", () => {
       "Source control",
       "Harnesses",
       "Worktrees",
+      "Projects",
       "Providers",
       "Auto-resume",
       "Forges",
@@ -63,9 +64,11 @@ describe("Phone Settings list", () => {
   it("opens the page a row names", () => {
     render(<PhoneSettingsIndex />);
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    fireEvent.click(screen.getByRole("button", { name: "Projects" }));
     fireEvent.click(screen.getByRole("button", { name: "Skills" }));
     expect(vi.mocked(navigate).mock.calls.map(([route]) => route)).toEqual([
       { kind: "placeholder", surface: "settings", path: "/settings/appearance" },
+      { kind: "placeholder", surface: "settings", path: "/settings/projects" },
       { kind: "placeholder", surface: "library", path: "/library/skills" },
     ]);
   });

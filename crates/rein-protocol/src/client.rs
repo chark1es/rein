@@ -762,6 +762,15 @@ pub enum ClientRequest {
         /// Terminal to close.
         terminal_id: TerminalId,
     },
+    /// Stop viewing a terminal and leave it running: this connection's viewer
+    /// goes, so the terminal can be closed once nobody views it, and its size
+    /// no longer counts. For a terminal the client did not open itself (a
+    /// project action's, ADR-147). A daemon without it answers with an error
+    /// the client can ignore; the viewer then goes when the socket closes.
+    TerminalDetach {
+        /// Terminal to stop viewing.
+        terminal_id: TerminalId,
+    },
     /// List one directory lazily, respecting `.gitignore`.
     ///
     /// `workspace` is a canonical workspace root the daemon has authorised;
@@ -2852,6 +2861,7 @@ impl ClientRequest {
             | Self::TerminalResize { .. }
             | Self::TerminalAck { .. }
             | Self::TerminalClose { .. }
+            | Self::TerminalDetach { .. }
             | Self::RunProjectAction { .. } => Terminal,
             Self::FsList { .. }
             | Self::FsRead { .. }

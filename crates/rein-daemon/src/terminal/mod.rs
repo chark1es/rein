@@ -536,6 +536,19 @@ impl TerminalManager {
         })
     }
 
+    /// Removes one connection's viewer from one terminal and leaves the
+    /// terminal running (a client stopped showing a project action's
+    /// terminal, ADR-147). Once nobody views it, it is closed after its grace
+    /// period like any other.
+    pub fn detach(
+        &self,
+        terminal_id: &TerminalId,
+        viewer_id: ViewerId,
+    ) -> Result<(), TerminalError> {
+        self.session(terminal_id)?.remove_viewer(viewer_id);
+        Ok(())
+    }
+
     /// Removes every viewer belonging to one connection (socket closed).
     pub fn detach_viewer(&self, viewer_id: ViewerId) {
         let sessions: Vec<Arc<Session>> = lock(&self.sessions).values().cloned().collect();

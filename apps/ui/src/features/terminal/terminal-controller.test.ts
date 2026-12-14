@@ -170,12 +170,14 @@ async function startController(
     onShell?: (shell: string) => void;
     inputDescribedBy?: string;
     attachTo?: string;
+    /** Another view on the same connection. */
+    client?: ReinClient;
   } = {},
 ) {
   const controller = new TerminalController();
   const binary: BinarySink = { handler: null };
   await controller.start({
-    client: fakeClient(sent, binary, startSeq, extra.requests),
+    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests),
     threadId: null,
     host: "host_test",
     cwd: "/tmp",
@@ -264,6 +266,40 @@ describe("terminal controller query replies", () => {
     controller.dispose();
     await Promise.resolve();
     expect(requests.map((request) => request.type)).not.toContain("terminal_close");
+  });
+
+  it("stops viewing a borrowed terminal when its view goes, and can view it again", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const client = fakeClient([], { handler: null }, 0, requests);
+    const types = () => requests.map((request) => request.type);
+    const first = await startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+    // The person switches to another thread: the view goes, the process stays.
+    first.controller.dispose();
+    await Promise.resolve();
+    expect(types()).toEqual(["terminal_attach", "terminal_detach"]);
+    expect(requests[1]?.terminal_id).toBe(TERMINAL_INFO.terminal_id);
+
+    // Back to the thread: the same terminal is viewed again.
+    const again = await startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+    expect(types()).toEqual(["terminal_attach", "terminal_detach", "terminal_attach"]);
+    again.controller.dispose();
+    await Promise.resolve();
+    expect(types().at(-1)).toBe("terminal_detach");
+    expect(types()).not.toContain("terminal_close");
+  });
+
+  it("keeps viewing a borrowed terminal while another view on the connection shows it", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const client = fakeClient([], { handler: null }, 0, requests);
+    const types = () => requests.map((request) => request.type);
+    const one = await startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+    const two = await startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+    one.controller.dispose();
+    await Promise.resolve();
+    expect(types()).not.toContain("terminal_detach");
+    two.controller.dispose();
+    await Promise.resolve();
+    expect(types().filter((type) => type === "terminal_detach")).toHaveLength(1);
   });
 
   it("closes a terminal it opened itself when the view goes", async () => {

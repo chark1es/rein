@@ -515,7 +515,9 @@
       "setupSkipped": "{{name}} 未为新工作树运行：rein.json 未获批准",
       "timedOut": "{{name}} 在 10 分钟后被停止",
       "notStarted": "{{name}} 无法启动",
-      "failed": "{{name}} 失败，退出状态 {{status}}"
+      "failed": "{{name}} 失败，退出状态 {{status}}",
+      "skippedMany_other": "rein.json 中的 {{count, number}} 条命令未运行：文件未获批准",
+      "inThreads_other": "涉及 {{count, number}} 个线程"
     },
     "reviewDialog": {
       "title": "检查 rein.json",

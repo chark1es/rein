@@ -306,6 +306,15 @@ pub struct ProjectActionRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preview_url: Option<String>,
+    /// The project whose approval the run needed (its main checkout), so a
+    /// client can say once for many threads that one file is not approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_path: Option<String>,
+    /// The SHA-256 of the `rein.json` content the run came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub config_hash: Option<String>,
 }
 
 impl ProjectActionRun {
@@ -364,6 +373,8 @@ mod tests {
             exit: None,
             skipped: None,
             preview_url: None,
+            project_path: None,
+            config_hash: None,
         };
         assert!(!run.failed());
         run.exit = Some(TerminalExit {
