@@ -1,5 +1,15 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { createContext, memo, useContext, useEffect, useMemo, useState } from "react";
+import {
+  type ClipboardEvent,
+  createContext,
+  lazy,
+  memo,
+  Suspense,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
@@ -9,6 +19,7 @@ import remarkGfm from "remark-gfm";
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/htmlPreview";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
+import { mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
@@ -234,22 +245,32 @@ const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkKeepWindowsPaths as never,
 ];
 
+/**
+ * KaTeX and the formula scanner (ADR-149). Their chunk loads the first time a
+ * block could hold math, never at startup.
+ */
+const MathMarkdownBlock = lazy(() => import("./MathMarkdownBlock"));
+
 /** One block of a message; a finished block is parsed once and kept. */
 const MarkdownBlock = memo(function MarkdownBlock({
   text,
   components,
   rehypePlugins,
   thread,
+  math,
 }: {
   text: string;
   components: Components;
   rehypePlugins: Options["rehypePlugins"];
   /** A thread message: local paths stay paths instead of being emptied. */
   thread: boolean;
+  /** Typeset math in this block, when it has any. */
+  math: boolean;
 }) {
-  return (
+  const remarkPlugins = thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS;
+  const plain = (
     <ReactMarkdown
-      remarkPlugins={thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS}
+      remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
       {...(thread ? { urlTransform: keepLocalUrls } : {})}
@@ -257,7 +278,51 @@ const MarkdownBlock = memo(function MarkdownBlock({
       {text}
     </ReactMarkdown>
   );
+  if (!math || !mayContainMath(text)) return plain;
+  // Until the chunk arrives the block reads as it did before math existed.
+  return (
+    <Suspense fallback={plain}>
+      <MathMarkdownBlock
+        text={text}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={components}
+        {...(thread ? { urlTransform: keepLocalUrls } : {})}
+      />
+    </Suspense>
+  );
 });
+
+/**
+ * Copying across typeset math gives back what the author wrote: each formula
+ * in the selection becomes its TeX source (`$x^2$`), and a selection inside
+ * one formula copies that whole formula's source.
+ */
+export function copyKeepingTex(event: ClipboardEvent<HTMLElement>): void {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  const start =
+    range.commonAncestorContainer instanceof Element
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+  const inside = start?.closest<HTMLElement>("[data-tex-source]");
+  if (inside) {
+    event.clipboardData.setData("text/plain", inside.dataset.texSource ?? "");
+    event.preventDefault();
+    return;
+  }
+  const fragment = range.cloneContents();
+  const formulas = fragment.querySelectorAll<HTMLElement>("[data-tex-source]");
+  if (formulas.length === 0) return;
+  for (const formula of formulas) {
+    formula.replaceWith(document.createTextNode(formula.dataset.texSource ?? ""));
+  }
+  const holder = document.createElement("div");
+  holder.append(fragment);
+  event.clipboardData.setData("text/plain", holder.innerText || holder.textContent || "");
+  event.preventDefault();
+}
 
 /** Markdown for one message. Highlighting loads only when code appears. */
 export function Markdown({
@@ -266,6 +331,7 @@ export function Markdown({
   interceptHtmlLinks = false,
   forgeHtml = false,
   streaming = false,
+  math = false,
 }: {
   text: string;
   className?: string;
@@ -279,7 +345,13 @@ export function Markdown({
   forgeHtml?: boolean;
   /** The text is still arriving: its last block's code is left plain. */
   streaming?: boolean;
+  /**
+   * Typeset `$…$`, `$$…$$`, `\(…\)` and `\[…\]` (agent replies and Markdown
+   * previews), unless math is off on this device (ADR-149).
+   */
+  math?: boolean;
 }) {
+  const mathOn = useMathRendering() && math;
   const components = useMemo(() => {
     const base = markdownComponents(interceptHtmlLinks);
     return forgeHtml ? forgeComponents(base) : base;
@@ -290,7 +362,10 @@ export function Markdown({
   const blocks = useMemo(() => (forgeHtml ? null : splitMarkdownBlocks(text)), [text, forgeHtml]);
   const parts = blocks ?? [text];
   const body = (
-    <div className={cn("stream-prose", forgeHtml && "md-forge", className)}>
+    <div
+      className={cn("stream-prose", forgeHtml && "md-forge", className)}
+      onCopy={mathOn ? copyKeepingTex : undefined}
+    >
       {parts.map((part, index) => (
         <StreamingBlock.Provider
           // Blocks only grow at the end, so a position names the same block.
@@ -303,6 +378,7 @@ export function Markdown({
             components={components}
             rehypePlugins={rehypePlugins}
             thread={interceptHtmlLinks}
+            math={mathOn}
           />
         </StreamingBlock.Provider>
       ))}

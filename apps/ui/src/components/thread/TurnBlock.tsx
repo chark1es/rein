@@ -73,7 +73,7 @@ function AssistantMessage({
   return (
     <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
       <MessageThreadContext.Provider value={thread}>
-        <Markdown text={text} interceptHtmlLinks streaming={streaming} />
+        <Markdown text={text} interceptHtmlLinks streaming={streaming} math />
       </MessageThreadContext.Provider>
       {streaming ? null : (
         <div className="q-msg-foot">
