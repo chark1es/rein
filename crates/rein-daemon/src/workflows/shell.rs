@@ -124,6 +124,9 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
             job.dir.display()
         ));
     }
+    if cancel.load(Ordering::Relaxed) {
+        return ShellEnd::Cancelled;
+    }
     let mut command = program(job.shell, &job.command);
     command
         .current_dir(&job.dir)
@@ -204,18 +207,17 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
             }
         }
     };
-    if let Some(writer) = writer {
-        let _ = writer.join();
-    }
-    // A background process the command left behind can hold the pipes open.
-    // Give the readers a moment, then report what arrived.
+    // A background process the command left behind can hold the pipes open:
+    // it can keep stdin open without reading it, or keep writing output. Give
+    // the writer and the readers a moment, then report what arrived; a thread
+    // still blocked is left to end when that process does.
     let drain_until = Instant::now() + DRAIN;
-    for reader in readers {
-        while !reader.is_finished() && Instant::now() < drain_until {
+    for helper in writer.into_iter().chain(readers) {
+        while !helper.is_finished() && Instant::now() < drain_until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if reader.is_finished() {
-            let _ = reader.join();
+        if helper.is_finished() {
+            let _ = helper.join();
         }
     }
     let output = tail
@@ -317,6 +319,36 @@ mod tests {
     }
 
     #[test]
+    fn a_background_child_holding_stdin_does_not_hang_the_step() {
+        // The shell exits at once; the sleeper inherits stdin and never reads
+        // it, so writing more than a pipe holds would block forever.
+        let mut job = job("sleep 8 >/dev/null 2>&1 & exit 0");
+        job.stdin = Some("x".repeat(4 * 1024 * 1024));
+        let started = Instant::now();
+        assert!(matches!(
+            run_blocking(&job, &AtomicBool::new(false)),
+            ShellEnd::Exited { code: 0, .. }
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_cancel_before_the_start_runs_nothing() {
+        let marker = tempfile::tempdir().expect("dir");
+        let ran = marker.path().join("ran");
+        let job = job(&format!("touch '{}'", ran.display()));
+        assert_eq!(
+            run_blocking(&job, &AtomicBool::new(true)),
+            ShellEnd::Cancelled
+        );
+        assert!(!ran.exists());
+    }
+
+    #[test]
     fn a_missing_folder_is_reported() {
         let mut job = job("true");
         job.dir = PathBuf::from("/definitely/not/here");
@@ -324,5 +356,41 @@ mod tests {
             run_blocking(&job, &AtomicBool::new(false)),
             ShellEnd::Failed(message) if message.contains("does not exist")
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The Windows default shell reads values as data too: `$env:VALUE`
+    /// holding PowerShell syntax is printed, not run, and the exit code comes
+    /// back.
+    #[test]
+    fn powershell_reads_a_hostile_value_as_data() {
+        let marker = tempfile::tempdir().expect("dir");
+        let pwned = marker.path().join("pwned");
+        let hostile = format!(
+            "x'; New-Item -ItemType File -Path '{}'; $(Remove-Item nothing) `\"",
+            pwned.display()
+        );
+        let mut env = BTreeMap::new();
+        env.insert("VALUE".to_owned(), hostile.clone());
+        let job = ShellJob {
+            shell: ShellKind::platform_default(),
+            command: "[Console]::Out.Write($env:VALUE); exit 3".into(),
+            dir: std::env::temp_dir(),
+            env,
+            stdin: None,
+            timeout: Duration::from_secs(60),
+        };
+        assert_eq!(
+            run_blocking(&job, &AtomicBool::new(false)),
+            ShellEnd::Exited {
+                code: 3,
+                output: hostile
+            }
+        );
+        assert!(!pwned.exists(), "the value ran as a command");
     }
 }

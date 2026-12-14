@@ -367,6 +367,53 @@ fn valid_env_name(name: &str) -> bool {
     valid_field_name(name) && !name.to_ascii_uppercase().starts_with("REIN_")
 }
 
+/// Variables that change what runs, or how a shell or interpreter starts,
+/// before the fixed command reads its data. A file may set them to a fixed
+/// value; a `{{…}}` value (a payload or a step's output) is refused.
+const STARTUP_ENV: &[&str] = &[
+    "BASH_ENV",
+    "BASHOPTS",
+    "CDPATH",
+    "COMSPEC",
+    "ENV",
+    "GLOBIGNORE",
+    "HOME",
+    "IFS",
+    "JAVA_TOOL_OPTIONS",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PATH",
+    "PATHEXT",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERLLIB",
+    "PROMPT_COMMAND",
+    "PS4",
+    "PSMODULEPATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "RUBYLIB",
+    "RUBYOPT",
+    "SHELLOPTS",
+    "ZDOTDIR",
+    "_JAVA_OPTIONS",
+];
+
+/// Prefixes of the same kind: the dynamic loaders, exported bash functions
+/// and git's command hooks (`GIT_SSH_COMMAND`, `GIT_CONFIG_*`).
+const STARTUP_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_"];
+
+/// Whether `name` controls program lookup or interpreter startup. Compared
+/// without case, since Windows treats `Path` and `PATH` as one variable.
+fn startup_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    STARTUP_ENV.contains(&upper.as_str())
+        || STARTUP_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
 /// Parses `30s`, `10m`, `6h` or `2d`.
 pub fn parse_duration(value: &str) -> Option<Duration> {
     let value = value.trim();
@@ -573,12 +620,27 @@ fn parse_trigger(raw: Option<RawTrigger>) -> Result<Trigger, String> {
     } else {
         None
     };
-    if let Some(zone) = &raw.timezone {
-        if schedule.is_none() {
-            return Err("`[trigger] timezone` only applies with a schedule.".into());
+    let zone = match &raw.timezone {
+        Some(zone) => {
+            if schedule.is_none() {
+                return Err("`[trigger] timezone` only applies with a schedule.".into());
+            }
+            crate::schedules::parse_timezone(zone)
+                .map_err(|error| format!("`[trigger] timezone`: {error}"))?
         }
-        crate::schedules::parse_timezone(zone)
-            .map_err(|error| format!("`[trigger] timezone`: {error}"))?;
+        None => crate::schedules::daemon_timezone().0,
+    };
+    if let Some(spec) = &schedule {
+        // A schedule that parses can still never come round (`0 0 31 2 *`).
+        // Find its next slot in the zone it runs in, as the runner will.
+        let now = chrono::Utc::now();
+        match crate::schedules::next_after(spec, zone, now, now) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err("`[trigger]`: this schedule never comes round again.".into());
+            }
+            Err(error) => return Err(format!("`[trigger]`: {error}")),
+        }
     }
     Ok(Trigger {
         schedule,
@@ -775,6 +837,11 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                         "`env.{key}`: a variable name uses letters, digits and _, and cannot start with REIN_."
                     ));
                 }
+                if value.contains("{{") && startup_env(key) {
+                    return Err(format!(
+                        "`env.{key}` changes how the shell or a program starts, so it cannot take a {{{{…}}}} value. Use another name, such as `env = {{ VALUE = \"…\" }}`, and read it in the command."
+                    ));
+                }
                 check_template(value, &format!("env.{key}"), scope, earlier)?;
             }
             if let Some(stdin) = &raw.stdin {
@@ -909,6 +976,17 @@ fn step_timeout(raw: Option<String>, default: Duration, max: Duration) -> Result
 mod tests {
     use super::*;
 
+    /// An absolute folder on every platform (`C:/…` is absolute on Windows,
+    /// `/…` everywhere else).
+    #[cfg(windows)]
+    const PROJECT: &str = "C:/work/app";
+    #[cfg(not(windows))]
+    const PROJECT: &str = "/work/app";
+
+    fn example() -> String {
+        EXAMPLE.replace("@PROJECT@", PROJECT)
+    }
+
     const EXAMPLE: &str = r#"
 version = 2
 title = "Release"
@@ -929,7 +1007,7 @@ webhook = true
 [[steps]]
 id = "tests"
 kind = "shell"
-project = "/srv/app"
+project = "@PROJECT@"
 command = 'bun test && echo "$TAG"'
 env = { TAG = "{{payload.tag}}" }
 timeout = "20m"
@@ -956,7 +1034,7 @@ reason = "Held back"
 
     #[test]
     fn a_full_definition_parses() {
-        let definition = parse("release", EXAMPLE).expect("parses");
+        let definition = parse("release", &example()).expect("parses");
         assert_eq!(definition.version, 2);
         assert_eq!(definition.title, "Release");
         assert_eq!(definition.concurrency, 2);
@@ -992,10 +1070,11 @@ version = 1
 name = "url"
 [[steps]]
 kind = "shell"
-project = "/srv"
+project = "@PROJECT@"
 command = "curl {{payload.url}}"
-"#;
-        let error = parse("w", source).unwrap_err();
+"#
+        .replace("@PROJECT@", PROJECT);
+        let error = parse("w", &source).unwrap_err();
         assert!(error.contains("cannot contain"), "{error}");
         assert!(error.contains("env"), "{error}");
     }
@@ -1079,6 +1158,19 @@ kind = "stop"
             )
             .is_err()
         );
+        // A cron that parses but names a day that never comes is refused, in
+        // the zone it runs in.
+        let never = parse(
+            "w",
+            "version = 1\n[trigger]\ncron = \"0 0 31 2 *\"\ntimezone = \"Asia/Tokyo\"\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .unwrap_err();
+        assert!(never.starts_with("`[trigger]`"), "{never}");
+        parse(
+            "w",
+            "version = 1\n[trigger]\ncron = \"0 0 29 2 *\"\ntimezone = \"Asia/Tokyo\"\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .expect("a leap day comes round");
         let every = parse(
             "w",
             "version = 1\n[trigger]\nevery = \"90m\"\n[[steps]]\nkind = \"stop\"\n",
@@ -1110,10 +1202,45 @@ kind = "stop"
     fn env_names_cannot_shadow_rein_variables() {
         let error = parse(
             "w",
-            "version = 1\n[[steps]]\nkind = \"shell\"\nproject = \"/srv\"\ncommand = \"ls\"\nenv = { REIN_RUN_ID = \"x\" }\n",
+            &format!(
+                "version = 1\n[[steps]]\nkind = \"shell\"\nproject = \"{PROJECT}\"\ncommand = \"ls\"\nenv = {{ REIN_RUN_ID = \"x\" }}\n"
+            ),
         )
         .unwrap_err();
         assert!(error.contains("REIN_"), "{error}");
+    }
+
+    #[test]
+    fn a_dynamic_value_cannot_steer_how_a_command_starts() {
+        let source = |name: &str, value: &str| {
+            format!(
+                "version = 1\n[[payload]]\nname = \"x\"\n[[steps]]\nkind = \"shell\"\nproject = \"{PROJECT}\"\ncommand = \"ls\"\nenv = {{ {name} = \"{value}\" }}\n"
+            )
+        };
+        for name in [
+            "BASH_ENV",
+            "ENV",
+            "PATH",
+            "Path",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONPATH",
+            "NODE_OPTIONS",
+            "PSModulePath",
+            "BASH_FUNC_ls",
+            "GIT_SSH_COMMAND",
+            "PERL5OPT",
+        ] {
+            let error = parse("w", &source(name, "{{payload.x}}")).unwrap_err();
+            assert!(error.contains("cannot take"), "{name}: {error}");
+        }
+        // The same names with a fixed value are the author's choice.
+        parse("w", &source("PATH", "/usr/bin")).expect("a fixed PATH");
+        parse("w", &source("NODE_OPTIONS", "--max-old-space-size=4096")).expect("fixed");
+        // Ordinary names take payload values.
+        parse("w", &source("TITLE", "{{payload.x}}")).expect("an ordinary name");
+        parse("w", &source("PATH_TO_FILE", "{{payload.x}}")).expect("not PATH");
     }
 
     #[test]

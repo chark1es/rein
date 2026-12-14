@@ -1,15 +1,19 @@
 //! Service-level tests: durable runs, resume after a restart, concurrency,
 //! questions, cancel and retry, triggers and the trust boundary.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(unix)]
+use rein_protocol::WorkflowChangeReason;
 use rein_protocol::{
-    ThreadId, WorkflowChangeReason, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
-    WorkflowSettings, WorkflowStepStatus, WorkflowTrigger,
+    ThreadId, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus, WorkflowSettings,
+    WorkflowStepStatus, WorkflowTrigger,
 };
 use tokio::sync::{Notify, watch};
 
@@ -20,7 +24,9 @@ use super::{WebhookStart, WorkflowError, WorkflowService};
 use crate::threads::SystemClock;
 
 /// Agent steps without a harness: each thread replies with its prompt, or
-/// holds until released.
+/// holds until released. A prompt containing `FAIL` fails the turn, and a
+/// cancel can take `stop_delay` to be acknowledged, like a turn that takes a
+/// moment to stop.
 #[derive(Default)]
 struct FakeAgents {
     threads: Mutex<HashSet<ThreadId>>,
@@ -28,6 +34,7 @@ struct FakeAgents {
     hold: std::sync::atomic::AtomicBool,
     release: Notify,
     stopped: Mutex<Vec<ThreadId>>,
+    stop_delay: Mutex<Duration>,
 }
 
 #[async_trait]
@@ -67,6 +74,8 @@ impl AgentHost for FakeAgents {
                     if changed.is_err() {
                         return AgentEnd::Detached;
                     }
+                    let delay = *self.stop_delay.lock().unwrap();
+                    tokio::time::sleep(delay).await;
                     self.stop(thread_id).await;
                     return AgentEnd::Cancelled;
                 }
@@ -80,6 +89,9 @@ impl AgentHost for FakeAgents {
             .find(|(id, _)| id == thread_id)
             .map(|(_, prompt)| prompt.clone())
             .unwrap_or_default();
+        if prompt.contains("FAIL") {
+            return AgentEnd::Failed("the turn failed".into());
+        }
         AgentEnd::Replied(format!("reply: {}", prompt.lines().last().unwrap_or("")))
     }
 }
@@ -111,6 +123,7 @@ impl Harness {
         }
     }
 
+    #[cfg(unix)]
     fn work(&self) -> String {
         let work = self.dir.path().join("work");
         std::fs::create_dir_all(&work).expect("work dir");
@@ -172,6 +185,24 @@ async fn wait_for(
 
 fn status(status: WorkflowRunStatus) -> impl Fn(&WorkflowRunDetail) -> bool {
     move |detail| detail.summary.status == status
+}
+
+/// A folder every platform accepts as absolute.
+fn project(h: &Harness) -> String {
+    let work = h.dir.path().join("work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    // TOML basic strings treat `\` as an escape; forward slashes work on
+    // Windows too.
+    work.display().to_string().replace('\\', "/")
+}
+
+/// A one-step agent workflow with the given concurrency and a `mode`
+/// payload field that becomes the prompt.
+fn agent_workflow(h: &Harness, concurrency: u32) -> String {
+    format!(
+        "version = 1\nconcurrency = {concurrency}\n[[payload]]\nname = \"mode\"\ndefault = \"go\"\n[[steps]]\nid = \"a\"\nkind = \"agent\"\nharness = \"codex\"\nproject = \"{}\"\nprompt = \"{{{{payload.mode}}}}\"\n",
+        project(h)
+    )
 }
 
 #[cfg(unix)]
@@ -881,4 +912,354 @@ async fn a_workflow_without_a_webhook_has_no_path() {
         h.service.webhook_path("w").await,
         Err(WorkflowError::Invalid(message)) if message.contains("webhook = true")
     ));
+}
+
+#[tokio::test]
+async fn a_cancelled_run_keeps_its_slot_until_its_turn_has_stopped() {
+    let h = Harness::new().await;
+    h.write("gate", &agent_workflow(&h, 1)).await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *h.agents.stop_delay.lock().unwrap() = Duration::from_millis(800);
+    let first = h.start("gate", &[]).await;
+    h.until(&first, "the first turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    let second = h.start("gate", &[]).await;
+    assert_eq!(
+        h.service.run(&second).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued
+    );
+    h.service.cancel(&first).await.unwrap();
+    assert_eq!(
+        h.service.run(&first).await.unwrap().summary.status,
+        WorkflowRunStatus::Cancelled,
+        "the run is cancelled at once"
+    );
+    // The first turn is still stopping: the second run waits for it.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        h.service.run(&second).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued,
+        "the slot was handed on before the first turn stopped"
+    );
+    h.until(&second, "the second run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert_eq!(h.agents.stopped.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_at_the_queue_cap_is_refused_and_keeps_the_run() {
+    let h = Harness::new().await;
+    h.write("w", &agent_workflow(&h, 1)).await;
+    let failed = h.start("w", &[("mode", "FAIL")]).await;
+    h.until(&failed, "the failure", status(WorkflowRunStatus::Failed))
+        .await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let holding = h.start("w", &[]).await;
+    h.until(&holding, "the running turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    for _ in 0..super::MAX_QUEUED_RUNS {
+        h.start("w", &[]).await;
+    }
+    assert!(matches!(
+        h.service.start_run("w", BTreeMap::new()).await,
+        Err(WorkflowError::Conflict(_))
+    ));
+    assert!(matches!(
+        h.service.retry(&failed).await,
+        Err(WorkflowError::Conflict(message)) if message.contains("waiting")
+    ));
+    let kept = h.service.run(&failed).await.unwrap();
+    assert_eq!(kept.summary.status, WorkflowRunStatus::Failed);
+    assert_eq!(kept.steps[0].status, WorkflowStepStatus::Failed);
+    let listed = h.service.list().await.unwrap();
+    assert_eq!(listed[0].queued_runs, super::MAX_QUEUED_RUNS);
+}
+
+#[tokio::test]
+async fn raising_the_limit_admits_waiting_runs_first_while_an_ask_holds_a_slot() {
+    let h = Harness::new().await;
+    let gate = |concurrency: u32| {
+        format!(
+            "version = 1\nconcurrency = {concurrency}\n[[steps]]\nid = \"ok\"\nkind = \"ask\"\ntitle = \"OK?\"\nchoices = [\"Yes\", \"No\"]\n"
+        )
+    };
+    h.write("gate", &gate(1)).await;
+    let first = h.start("gate", &[]).await;
+    h.until(&first, "the question", status(WorkflowRunStatus::Waiting))
+        .await;
+    let second = h.start("gate", &[]).await;
+    let third = h.start("gate", &[]).await;
+    // A second slot opens while the first run still waits for its answer.
+    h.write("gate", &gate(2)).await;
+    h.until(
+        &second,
+        "the oldest queued run",
+        status(WorkflowRunStatus::Waiting),
+    )
+    .await;
+    assert_eq!(
+        h.service.run(&third).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued
+    );
+    // A new start waits behind the run already in line.
+    let fourth = h.start("gate", &[]).await;
+    assert_eq!(
+        h.service.run(&fourth).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued
+    );
+    h.service.answer(&first, "ok", "Yes").await.unwrap();
+    h.until(
+        &third,
+        "the next in line",
+        status(WorkflowRunStatus::Waiting),
+    )
+    .await;
+    assert_eq!(
+        h.service.run(&fourth).await.unwrap().summary.status,
+        WorkflowRunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_fails_for_a_moment_is_saved_on_a_retry() {
+    let h = Harness::new().await;
+    h.write("w", &agent_workflow(&h, 1)).await;
+    h.service.store_for_tests().fail_next_checkpoints(2);
+    let run = h.start("w", &[]).await;
+    let done = h
+        .until(&run, "the run", status(WorkflowRunStatus::Succeeded))
+        .await;
+    assert_eq!(done.steps[0].output.as_deref(), Some("reply: go"));
+}
+
+#[tokio::test]
+async fn progress_that_cannot_be_saved_is_left_for_the_next_start_not_failed() {
+    let h = Harness::new().await;
+    h.write("w", &agent_workflow(&h, 1)).await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let run = h.start("w", &[]).await;
+    let started = h
+        .until(&run, "the turn", |detail| {
+            detail.steps[0].thread_id.is_some()
+        })
+        .await;
+    // Every attempt to save the step's result fails.
+    h.service.store_for_tests().fail_next_checkpoints(100);
+    h.agents
+        .hold
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    h.agents.release.notify_waiters();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.service.store_for_tests().fail_next_checkpoints(0);
+    // Nothing reads the unsaved step back as an interruption or a failure:
+    // the run still holds its slot as it was stored.
+    let stranded = h.service.run(&run).await.unwrap();
+    assert_eq!(stranded.summary.status, WorkflowRunStatus::Running);
+    assert_eq!(stranded.steps[0].status, WorkflowStepStatus::Running);
+    // The next start resumes it and waits for the same thread.
+    let restarted = h.service.restarted_for_tests(h.dir.path()).await;
+    restarted.start();
+    let done = wait_for(
+        &restarted,
+        &run,
+        "the resumed run",
+        status(WorkflowRunStatus::Succeeded),
+    )
+    .await;
+    assert_eq!(done.steps[0].thread_id, started.steps[0].thread_id);
+    assert_eq!(h.agents.prompts.lock().unwrap().len(), 1, "one thread only");
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_paused_delivery_is_checked_again_against_an_edit_and_a_rotation() {
+    let h = Harness::new().await;
+    let hook = |webhook: bool| {
+        format!("version = 1\n[trigger]\nwebhook = {webhook}\n[[steps]]\nkind = \"stop\"\n")
+    };
+    h.write("hook", &hook(true)).await;
+    let path = h.service.webhook_path("hook").await.expect("path");
+    let secret = path.strip_prefix(super::WEBHOOK_PREFIX).unwrap().to_owned();
+    let delivery = |secret: &str| crate::schedules::WebhookRequest {
+        method: "POST".into(),
+        path: format!("{}{secret}", super::WEBHOOK_PREFIX),
+        query: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        body: "{}".into(),
+        secret: Some(secret.to_owned()),
+    };
+
+    // Checked, then the body takes a while; meanwhile the file drops its
+    // webhook.
+    assert_eq!(
+        h.service.begin_webhook(&secret).await,
+        WebhookStart::Start("hook".into())
+    );
+    h.write("hook", &hook(false)).await;
+    assert!(matches!(
+        h.service.deliver_webhook("hook", &delivery(&secret)).await,
+        Err(WorkflowError::NotFound(_))
+    ));
+
+    // Checked, then the path is rotated before the body arrives.
+    h.write("hook", &hook(true)).await;
+    assert_eq!(
+        h.service.begin_webhook(&secret).await,
+        WebhookStart::Start("hook".into())
+    );
+    let rotated = h.service.rotate_webhook("hook").await.unwrap();
+    assert!(matches!(
+        h.service.deliver_webhook("hook", &delivery(&secret)).await,
+        Err(WorkflowError::NotFound(_))
+    ));
+    assert!(h.service.runs(None, None).await.unwrap().is_empty());
+
+    // The current path still starts a run.
+    let fresh = rotated.strip_prefix(super::WEBHOOK_PREFIX).unwrap();
+    let run = h
+        .service
+        .deliver_webhook("hook", &delivery(fresh))
+        .await
+        .expect("deliver");
+    assert_eq!(run.trigger, WorkflowTrigger::Webhook);
+}
+
+#[tokio::test]
+async fn a_scheduled_slot_that_cannot_start_is_recorded_not_lost() {
+    let h = Harness::new().await;
+    h.write(
+        "nightly",
+        "version = 1\nconcurrency = 1\n[trigger]\nevery = \"30m\"\nwebhook = true\n[[steps]]\nid = \"ok\"\nkind = \"ask\"\ntitle = \"OK?\"\nchoices = [\"Yes\", \"No\"]\n",
+    )
+    .await;
+    h.service.fire_due_schedules().await.expect("armed");
+    for _ in 0..=super::MAX_QUEUED_RUNS {
+        h.start("nightly", &[]).await;
+    }
+    let path = h.service.rotate_webhook("nightly").await.unwrap();
+    let armed = h.service.trigger_for_tests("nightly").await;
+    let due = chrono::Utc::now() - chrono::Duration::minutes(1);
+    h.service
+        .set_trigger_for_tests(
+            "nightly",
+            TriggerRow {
+                next_at: Some(due),
+                ..armed
+            },
+        )
+        .await;
+    let next = h.service.fire_due_schedules().await.expect("a next slot");
+    assert!(next > chrono::Utc::now());
+    let runs = h.service.runs(None, Some(200)).await.unwrap();
+    let skipped: Vec<_> = runs
+        .iter()
+        .filter(|run| run.trigger == WorkflowTrigger::Schedule)
+        .collect();
+    assert_eq!(skipped.len(), 1, "the slot is in the history");
+    assert_eq!(skipped[0].status, WorkflowRunStatus::Failed);
+    assert!(
+        skipped[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("did not start"),
+        "{:?}",
+        skipped[0].detail
+    );
+    // The slot moved on with it, and the rotated path is untouched.
+    let trigger = h.service.trigger_for_tests("nightly").await;
+    assert!(trigger.next_at.unwrap() > chrono::Utc::now());
+    assert_eq!(
+        trigger.webhook_secret.as_deref(),
+        path.strip_prefix(super::WEBHOOK_PREFIX)
+    );
+    h.service.fire_due_schedules().await;
+    assert_eq!(
+        h.service
+            .runs(None, Some(200))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|run| run.trigger == WorkflowTrigger::Schedule)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_folder_watcher_settles_after_a_reload() {
+    for enabled in [true, false] {
+        let h = Harness::new().await;
+        if !enabled {
+            h.service
+                .set_settings(WorkflowSettings { enabled: false })
+                .await
+                .unwrap();
+        }
+        h.service.start();
+        let before = h.service.rescans_for_tests();
+        std::fs::write(
+            h.dir.path().join(super::DIR).join("w.toml"),
+            "version = 1\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while h.service.rescans_for_tests() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write was never picked up (labs {enabled})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Let the write's own burst settle, then watch: the daemon reading
+        // the file must not count as a change.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let settled = h.service.rescans_for_tests();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let more = h.service.rescans_for_tests() - settled;
+        assert!(more == 0, "{more} more reloads with labs {enabled}");
+        h.service.shutdown().await;
+    }
+}
+
+#[test]
+fn only_changes_to_the_files_reload_them() {
+    use notify::EventKind;
+    use notify::event::{
+        AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+        RenameMode,
+    };
+    assert!(!super::reload_relevant(&EventKind::Access(
+        AccessKind::Open(AccessMode::Any)
+    )));
+    assert!(!super::reload_relevant(&EventKind::Access(
+        AccessKind::Close(AccessMode::Read)
+    )));
+    assert!(!super::reload_relevant(&EventKind::Modify(
+        ModifyKind::Metadata(MetadataKind::AccessTime)
+    )));
+    // A file closed after writing changed.
+    assert!(super::reload_relevant(&EventKind::Access(
+        AccessKind::Close(AccessMode::Write)
+    )));
+    assert!(super::reload_relevant(&EventKind::Modify(
+        ModifyKind::Data(DataChange::Any)
+    )));
+    assert!(super::reload_relevant(&EventKind::Modify(
+        ModifyKind::Name(RenameMode::To)
+    )));
+    assert!(super::reload_relevant(&EventKind::Create(CreateKind::File)));
+    assert!(super::reload_relevant(&EventKind::Remove(RemoveKind::File)));
 }

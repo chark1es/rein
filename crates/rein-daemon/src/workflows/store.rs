@@ -6,6 +6,12 @@
 //! still being active, inside one transaction: a cancel that lands while a
 //! step finishes wins, and the step's late result is dropped instead of
 //! reviving the run.
+//!
+//! Every write goes through one writer connection, and every transaction that
+//! reads before it writes opens with `BEGIN IMMEDIATE`, so it holds the write
+//! lock from its first read. Two writers never race for the lock half way
+//! through (`SQLITE_BUSY_SNAPSHOT`, which a busy timeout does not retry);
+//! they queue instead. Reads use their own connections and never wait.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -35,7 +41,8 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     detail TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    queued_at TEXT
 );
 CREATE INDEX IF NOT EXISTS workflow_runs_by_workflow ON workflow_runs (workflow, created_at);
 CREATE INDEX IF NOT EXISTS workflow_runs_by_status ON workflow_runs (status);
@@ -186,6 +193,18 @@ pub struct TriggerRow {
     pub next_at: Option<DateTime<Utc>>,
 }
 
+/// A schedule's next slot, saved with the run the due slot started so the
+/// two can never disagree after a restart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScheduleSlot {
+    /// The schedule and zone the slot was computed for.
+    pub key: String,
+    /// The anchor `every` schedules count from.
+    pub anchor: Option<DateTime<Utc>>,
+    /// The next slot.
+    pub next_at: Option<DateTime<Utc>>,
+}
+
 /// Why an answer was refused.
 #[derive(Debug, PartialEq)]
 pub enum AnswerError {
@@ -266,7 +285,18 @@ fn kind_text(kind: WorkflowStepKind) -> String {
 /// The workflow store.
 #[derive(Clone, Debug)]
 pub struct Store {
+    /// Reads.
     pool: SqlitePool,
+    /// Every write, one at a time.
+    writer: SqlitePool,
+    /// Test failpoint: how many of the next step checkpoints fail.
+    #[cfg(test)]
+    fail_checkpoints: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// Opens a transaction that holds the write lock from its first statement.
+async fn immediate(writer: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
+    Ok(writer.begin_with("BEGIN IMMEDIATE").await?)
 }
 
 impl Store {
@@ -284,9 +314,13 @@ impl Store {
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
+            .connect_with(options.clone())
+            .await?;
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
             .connect_with(options)
             .await?;
-        Self::migrate(pool).await
+        Self::migrate(pool, writer).await
     }
 
     /// An in-memory store for tests.
@@ -297,24 +331,95 @@ impl Store {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Self::migrate(pool).await
+        // One in-memory database is one connection: it reads and writes.
+        Self::migrate(pool.clone(), pool).await
     }
 
-    async fn migrate(pool: SqlitePool) -> Result<Self> {
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
-        Ok(Self { pool })
+    async fn migrate(pool: SqlitePool, writer: SqlitePool) -> Result<Self> {
+        sqlx::raw_sql(SCHEMA).execute(&writer).await?;
+        // A database from before runs had a queue time gets the column; a
+        // missing value falls back to the creation time.
+        let columns = sqlx::query("SELECT name FROM pragma_table_info('workflow_runs')")
+            .fetch_all(&writer)
+            .await?;
+        if !columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "queued_at")
+        }) {
+            sqlx::query("ALTER TABLE workflow_runs ADD COLUMN queued_at TEXT")
+                .execute(&writer)
+                .await?;
+        }
+        Ok(Self {
+            pool,
+            writer,
+            #[cfg(test)]
+            fail_checkpoints: std::sync::Arc::default(),
+        })
     }
 
-    /// Closes the pool.
+    /// Makes the next `count` step checkpoints fail (tests).
+    #[cfg(test)]
+    pub fn fail_next_checkpoints(&self, count: u32) {
+        self.fail_checkpoints
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn checkpoint_failpoint(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let mut left = self.fail_checkpoints.load(Ordering::SeqCst);
+        let failed = loop {
+            if left == 0 {
+                break false;
+            }
+            match self.fail_checkpoints.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => left = actual,
+            }
+        };
+        if failed {
+            Err(StoreError("database is locked (test failpoint)".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn checkpoint_failpoint(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Closes the pools.
     pub async fn close(&self) {
         self.pool.close().await;
+        self.writer.close().await;
     }
 
     /// Inserts a new run.
+    #[cfg(test)]
     pub async fn insert_run(&self, run: &RunRow) -> Result<()> {
+        self.insert_run_with_slot(run, None).await
+    }
+
+    /// Inserts a new run and, for a scheduled one, moves its schedule to the
+    /// next slot in the same transaction: a restart can neither start the
+    /// slot twice nor lose it.
+    pub async fn insert_run_with_slot(
+        &self,
+        run: &RunRow,
+        slot: Option<(&str, &ScheduleSlot)>,
+    ) -> Result<()> {
+        let mut tx = immediate(&self.writer).await?;
         sqlx::query(
-            "INSERT INTO workflow_runs (run_id, workflow, version, title, definition, trigger, payload, untrusted, status, step_index, detail, created_at, updated_at, finished_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO workflow_runs (run_id, workflow, version, title, definition, trigger, payload, untrusted, status, step_index, detail, created_at, updated_at, finished_at, queued_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&run.run_id.0)
         .bind(&run.workflow)
@@ -330,8 +435,13 @@ impl Store {
         .bind(time(run.created_at))
         .bind(time(run.updated_at))
         .bind(run.finished_at.map(time))
-        .execute(&self.pool)
+        .bind(time(run.created_at))
+        .execute(&mut *tx)
         .await?;
+        if let Some((workflow, slot)) = slot {
+            Self::write_schedule(&mut tx, workflow, slot).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -400,10 +510,25 @@ impl Store {
         ))
     }
 
-    /// The oldest queued run of a workflow.
+    /// The ids of a workflow's running and waiting runs.
+    pub async fn active_ids(&self, workflow: &str) -> Result<Vec<WorkflowRunId>> {
+        let rows = sqlx::query(
+            "SELECT run_id FROM workflow_runs WHERE workflow = ? AND status IN ('running', 'waiting')",
+        )
+        .bind(workflow)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(WorkflowRunId(row.try_get("run_id")?)))
+            .collect()
+    }
+
+    /// The run of a workflow that has waited longest for a slot. Queue order
+    /// is when a run was queued, so a retried run waits behind the runs
+    /// already in line.
     pub async fn oldest_queued(&self, workflow: &str) -> Result<Option<RunRow>> {
         let row = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workflow = ? AND status = 'queued' ORDER BY created_at, run_id LIMIT 1",
+            "SELECT * FROM workflow_runs WHERE workflow = ? AND status = 'queued' ORDER BY COALESCE(queued_at, created_at), run_id LIMIT 1",
         )
         .bind(workflow)
         .fetch_optional(&self.pool)
@@ -418,7 +543,7 @@ impl Store {
         )
         .bind(time(now))
         .bind(&run_id.0)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(done.rows_affected() == 1)
     }
@@ -464,7 +589,8 @@ impl Store {
         step: &StepRow,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        self.checkpoint_failpoint()?;
+        let mut tx = immediate(&self.writer).await?;
         if !Self::run_is_active(&mut tx, run_id).await? {
             return Ok(false);
         }
@@ -520,7 +646,8 @@ impl Store {
         outcome: &StepOutcome,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        self.checkpoint_failpoint()?;
+        let mut tx = immediate(&self.writer).await?;
         if !Self::run_is_active(&mut tx, run_id).await? {
             return Ok(false);
         }
@@ -579,7 +706,7 @@ impl Store {
         .bind(time(now))
         .bind(time(now))
         .bind(&run_id.0)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(done.rows_affected() == 1)
     }
@@ -593,7 +720,9 @@ impl Store {
         now: DateTime<Utc>,
     ) -> std::result::Result<usize, AnswerError> {
         let store = |error: sqlx::Error| AnswerError::Store(error.to_string());
-        let mut tx = self.pool.begin().await.map_err(store)?;
+        let mut tx = immediate(&self.writer)
+            .await
+            .map_err(|error| AnswerError::Store(error.0))?;
         let row = sqlx::query(
             "SELECT s.* FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id
              WHERE s.run_id = ? AND s.step_id = ? AND s.status = 'waiting' AND r.status = 'waiting'",
@@ -642,7 +771,7 @@ impl Store {
         run_id: &WorkflowRunId,
         now: DateTime<Utc>,
     ) -> Result<Option<WorkflowRunStatus>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = immediate(&self.writer).await?;
         let row = sqlx::query(&format!(
             "SELECT status FROM workflow_runs WHERE run_id = ? AND status IN {ACTIVE}"
         ))
@@ -681,7 +810,7 @@ impl Store {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = immediate(&self.writer).await?;
         if !Self::run_is_active(&mut tx, run_id).await? {
             return Ok(false);
         }
@@ -710,7 +839,7 @@ impl Store {
     /// Queues a failed run again from its failed step, dropping that step's
     /// checkpoint and keeping every earlier one. False when it is not failed.
     pub async fn retry(&self, run_id: &WorkflowRunId, now: DateTime<Utc>) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = immediate(&self.writer).await?;
         let row = sqlx::query(
             "SELECT step_index FROM workflow_runs WHERE run_id = ? AND status = 'failed'",
         )
@@ -727,8 +856,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "UPDATE workflow_runs SET status = 'queued', detail = NULL, updated_at = ?, finished_at = NULL WHERE run_id = ?",
+            "UPDATE workflow_runs SET status = 'queued', detail = NULL, updated_at = ?, finished_at = NULL, queued_at = ? WHERE run_id = ?",
         )
+        .bind(time(now))
         .bind(time(now))
         .bind(&run_id.0)
         .execute(&mut *tx)
@@ -746,7 +876,7 @@ impl Store {
         ))
         .bind(workflow)
         .bind(i64::from(keep))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -780,7 +910,65 @@ impl Store {
             .collect()
     }
 
-    /// Replaces a workflow's trigger state.
+    async fn write_schedule(
+        tx: &mut Transaction<'_, Sqlite>,
+        workflow: &str,
+        slot: &ScheduleSlot,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workflow_triggers (workflow, schedule_key, anchor, next_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT (workflow) DO UPDATE SET schedule_key = excluded.schedule_key,
+                anchor = excluded.anchor, next_at = excluded.next_at",
+        )
+        .bind(workflow)
+        .bind(&slot.key)
+        .bind(slot.anchor.map(time))
+        .bind(slot.next_at.map(time))
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Saves a schedule's next slot. Only the schedule columns are written,
+    /// so it never undoes a webhook path rotated meanwhile.
+    pub async fn set_schedule(&self, workflow: &str, slot: &ScheduleSlot) -> Result<()> {
+        let mut tx = immediate(&self.writer).await?;
+        Self::write_schedule(&mut tx, workflow, slot).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The workflow's webhook secret, storing `candidate` when it has none.
+    /// Two callers at once end up with the same secret.
+    pub async fn ensure_webhook_secret(&self, workflow: &str, candidate: &str) -> Result<String> {
+        let row = sqlx::query(
+            "INSERT INTO workflow_triggers (workflow, webhook_secret) VALUES (?, ?)
+             ON CONFLICT (workflow) DO UPDATE SET
+                webhook_secret = COALESCE(workflow_triggers.webhook_secret, excluded.webhook_secret)
+             RETURNING webhook_secret",
+        )
+        .bind(workflow)
+        .bind(candidate)
+        .fetch_one(&self.writer)
+        .await?;
+        Ok(row.try_get("webhook_secret")?)
+    }
+
+    /// Replaces the workflow's webhook secret. Only that column is written.
+    pub async fn rotate_webhook_secret(&self, workflow: &str, secret: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workflow_triggers (workflow, webhook_secret) VALUES (?, ?)
+             ON CONFLICT (workflow) DO UPDATE SET webhook_secret = excluded.webhook_secret",
+        )
+        .bind(workflow)
+        .bind(secret)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Replaces a workflow's whole trigger state (tests).
+    #[cfg(test)]
     pub async fn set_trigger(&self, workflow: &str, trigger: &TriggerRow) -> Result<()> {
         sqlx::query(
             "INSERT INTO workflow_triggers (workflow, webhook_secret, schedule_key, anchor, next_at)
@@ -793,7 +981,7 @@ impl Store {
         .bind(&trigger.schedule_key)
         .bind(trigger.anchor.map(time))
         .bind(trigger.next_at.map(time))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -931,6 +1119,189 @@ mod tests {
         let ids: Vec<&str> = runs.iter().map(|run| run.run_id.0.as_str()).collect();
         assert_eq!(ids, ["done-5", "old-active"]);
         assert_eq!(store.counts("w").await.unwrap(), (0, 1));
+    }
+
+    /// The real file, with its pool of readers and its writer, under writes
+    /// that overlap: each run's step finishing, a cancel racing it, and
+    /// answers. None of them may come back "database is locked".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_checkpoints_on_the_file_store_all_land() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open(&dir.path().join(DB_FILE)).await.expect("open");
+        let now = Utc::now();
+        const RUNS: usize = 24;
+        for index in 0..RUNS {
+            let id = format!("r{index}");
+            store
+                .insert_run(&run(&id, WorkflowRunStatus::Running, index as i64))
+                .await
+                .unwrap();
+            let step = if index % 3 == 2 {
+                StepRow {
+                    step_index: 0,
+                    step_id: "ask".into(),
+                    kind: Some(WorkflowStepKind::Ask),
+                    status: Some(WorkflowStepStatus::Waiting),
+                    ask_title: Some("Go?".into()),
+                    ask_choices: vec!["Yes".into(), "No".into()],
+                    ..StepRow::default()
+                }
+            } else {
+                StepRow {
+                    step_index: 0,
+                    step_id: "s".into(),
+                    kind: Some(WorkflowStepKind::Shell),
+                    status: Some(WorkflowStepStatus::Running),
+                    ..StepRow::default()
+                }
+            };
+            assert!(
+                store
+                    .step_started(&WorkflowRunId(id), &step, now)
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut tasks = Vec::new();
+        for index in 0..RUNS {
+            let id = WorkflowRunId(format!("r{index}"));
+            match index % 3 {
+                // A step finishing while a cancel lands on the same run.
+                0 => {
+                    let (a, b) = (store.clone(), store.clone());
+                    let (first, second) = (id.clone(), id);
+                    tasks.push(tokio::spawn(async move {
+                        let step = StepRow {
+                            step_index: 0,
+                            step_id: "s".into(),
+                            kind: Some(WorkflowStepKind::Shell),
+                            ..StepRow::default()
+                        };
+                        let outcome = StepOutcome {
+                            status: WorkflowStepStatus::Succeeded,
+                            output: Some("ok".into()),
+                            exit_code: Some(0),
+                            choice: None,
+                            error: None,
+                            run_status: WorkflowRunStatus::Running,
+                            next_index: 1,
+                            detail: None,
+                        };
+                        a.step_finished(&first, &step, &outcome, Utc::now())
+                            .await
+                            .map(|_| ())
+                    }));
+                    tasks.push(tokio::spawn(async move {
+                        b.cancel(&second, Utc::now()).await.map(|_| ())
+                    }));
+                }
+                1 => {
+                    let a = store.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let step = StepRow {
+                            step_index: 0,
+                            step_id: "s".into(),
+                            kind: Some(WorkflowStepKind::Shell),
+                            ..StepRow::default()
+                        };
+                        let outcome = StepOutcome {
+                            status: WorkflowStepStatus::Succeeded,
+                            output: Some("ok".into()),
+                            exit_code: Some(0),
+                            choice: None,
+                            error: None,
+                            run_status: WorkflowRunStatus::Succeeded,
+                            next_index: 1,
+                            detail: None,
+                        };
+                        a.step_finished(&id, &step, &outcome, Utc::now())
+                            .await
+                            .map(|_| ())
+                    }));
+                }
+                _ => {
+                    let (a, b) = (store.clone(), store.clone());
+                    let (first, second) = (id.clone(), id);
+                    tasks.push(tokio::spawn(async move {
+                        match a.answer(&first, "ask", "Yes", Utc::now()).await {
+                            Ok(_) | Err(AnswerError::NotWaiting) => Ok(()),
+                            Err(AnswerError::Store(error)) => Err(StoreError(error)),
+                            Err(AnswerError::BadChoice(_)) => panic!("a known choice"),
+                        }
+                    }));
+                    tasks.push(tokio::spawn(async move {
+                        b.cancel(&second, Utc::now()).await.map(|_| ())
+                    }));
+                }
+            }
+        }
+        for task in tasks {
+            task.await.expect("task").expect("every write lands");
+        }
+        for index in 0..RUNS {
+            let id = WorkflowRunId(format!("r{index}"));
+            let stored = store.run(&id).await.unwrap().unwrap();
+            let step = store.step(&id, 0).await.unwrap().unwrap();
+            match index % 3 {
+                0 | 2 => assert!(
+                    matches!(
+                        (stored.status, step.status),
+                        (
+                            WorkflowRunStatus::Cancelled,
+                            Some(WorkflowStepStatus::Cancelled)
+                        ) | (
+                            WorkflowRunStatus::Cancelled,
+                            Some(WorkflowStepStatus::Succeeded)
+                        )
+                    ),
+                    "{index}: {:?} {:?}",
+                    stored.status,
+                    step.status
+                ),
+                _ => assert_eq!(stored.status, WorkflowRunStatus::Succeeded),
+            }
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn schedule_writes_never_touch_the_webhook_path() {
+        let store = Store::in_memory().await.unwrap();
+        let first = store.ensure_webhook_secret("w", "one").await.unwrap();
+        assert_eq!(first, "one");
+        // A second caller keeps the stored secret.
+        assert_eq!(
+            store.ensure_webhook_secret("w", "two").await.unwrap(),
+            "one"
+        );
+        let slot = ScheduleSlot {
+            key: "k".into(),
+            anchor: Some(Utc::now()),
+            next_at: Some(Utc::now()),
+        };
+        store.set_schedule("w", &slot).await.unwrap();
+        store.rotate_webhook_secret("w", "three").await.unwrap();
+        // A schedule write computed before the rotation lands after it.
+        store.set_schedule("w", &slot).await.unwrap();
+        let mut run = run("a", WorkflowRunStatus::Queued, 1);
+        run.workflow = "w".into();
+        let later = ScheduleSlot {
+            next_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            ..slot
+        };
+        store
+            .insert_run_with_slot(&run, Some(("w", &later)))
+            .await
+            .unwrap();
+        let trigger = store.trigger("w").await.unwrap();
+        assert_eq!(trigger.webhook_secret.as_deref(), Some("three"));
+        assert_eq!(trigger.schedule_key.as_deref(), Some("k"));
+        // The run and its schedule's next slot were saved together.
+        assert_eq!(
+            trigger.next_at,
+            later.next_at.map(|at| parse_time(Some(time(at))).unwrap())
+        );
+        assert!(store.run(&run.run_id).await.unwrap().is_some());
     }
 
     #[tokio::test]

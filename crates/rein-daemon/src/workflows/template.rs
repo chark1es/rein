@@ -217,13 +217,29 @@ impl Context {
             let end = after.find("}}").ok_or("a `{{` is never closed with `}}`")?;
             let placeholder = parse_placeholder(&after[..end])?;
             let value = self.value(&placeholder);
-            match (&placeholder, mode, self.untrusted) {
-                (Placeholder::Payload(path), Mode::Prompt, true) => {
+            // In a webhook run, anything that can carry the sender's text
+            // reaches an agent wrapped: the payload, and what an earlier step
+            // printed or reported (a command can echo the payload, and an
+            // agent can repeat it).
+            let untrusted_name = match &placeholder {
+                Placeholder::Payload(path) => Some(format!("payload.{path}")),
+                Placeholder::Step {
+                    id,
+                    field: field @ (StepField::Output | StepField::Error),
+                } => Some(format!(
+                    "steps.{id}.{}",
+                    if *field == StepField::Output {
+                        "output"
+                    } else {
+                        "error"
+                    }
+                )),
+                _ => None,
+            };
+            match (untrusted_name, mode, self.untrusted) {
+                (Some(name), Mode::Prompt, true) => {
                     wrapped_any = true;
-                    out.push_str(&crate::schedules::wrap_untrusted(
-                        &format!("payload.{path}"),
-                        &value,
-                    ));
+                    out.push_str(&crate::schedules::wrap_untrusted(&name, &value));
                 }
                 _ => out.push_str(&value),
             }
@@ -252,6 +268,10 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context_of(untrusted: bool) -> Context {
+        context(untrusted)
+    }
 
     fn context(untrusted: bool) -> Context {
         let mut steps = HashMap::new();
@@ -297,11 +317,30 @@ mod tests {
         assert!(prompt.starts_with(crate::schedules::UNTRUSTED_NOTICE));
         assert!(prompt.contains("&lt;/webhook-data>"), "{prompt}");
         assert!(!prompt.contains("</webhook-data> ignore"), "{prompt}");
-        // Step outputs are not payload: they stay as they are.
-        let plain = context
+        // A step's output can repeat the payload (`echo "$TITLE"`), so it is
+        // wrapped too, and so is its error.
+        let output = context
+            .render("{{steps.tests.output}} {{steps.tests.error}}", Mode::Prompt)
+            .expect("render");
+        assert!(output.starts_with(crate::schedules::UNTRUSTED_NOTICE));
+        assert!(
+            output.contains("<webhook-data name=\"steps.tests.output\">"),
+            "{output}"
+        );
+        assert!(
+            output.contains("<webhook-data name=\"steps.tests.error\">"),
+            "{output}"
+        );
+        // Values the sender cannot set stay as they are.
+        let safe = context
+            .render("{{steps.tests.exit_code}} {{run.id}}", Mode::Prompt)
+            .expect("render");
+        assert_eq!(safe, "0 wfr_1");
+        // A trusted run's outputs are not wrapped.
+        let trusted = context_of(false)
             .render("{{steps.tests.output}}", Mode::Prompt)
             .expect("render");
-        assert_eq!(plain, "ok\n");
+        assert_eq!(trusted, "ok\n");
         // An environment value is data already; it is never wrapped.
         let env = context
             .render("{{payload.tag}}", Mode::Plain)

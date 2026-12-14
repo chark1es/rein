@@ -53,7 +53,7 @@ pub use store::DB_FILE;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,7 @@ use crate::threads::Clock;
 use definition::{Action, ConditionOp};
 #[cfg(test)]
 use store::TriggerRow;
-use store::{AnswerError, RunRow, StepOutcome, StepRow, Store};
+use store::{AnswerError, RunRow, ScheduleSlot, StepOutcome, StepRow, Store};
 use template::{Context, Mode, StepValues};
 
 /// The definitions folder inside the data directory.
@@ -99,6 +99,18 @@ const IDLE_WAKE: Duration = Duration::from_secs(60);
 
 /// How long the runner lets a burst of file events settle before reloading.
 const RELOAD_SETTLE: Duration = Duration::from_millis(200);
+
+/// Pauses between attempts to save a checkpoint before the run is left for
+/// the next start.
+const CHECKPOINT_RETRIES: [Duration; 4] = [
+    Duration::from_millis(20),
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+];
+
+/// How soon a scheduled start that could not be saved is tried again.
+const SCHEDULE_RETRY: Duration = Duration::from_secs(30);
 
 /// Expands a leading `~` to the daemon user's home.
 pub fn expand_home(path: &str) -> String {
@@ -202,10 +214,52 @@ struct Loaded {
 /// One run's driver task and the handles that stop it.
 struct Driver {
     generation: u64,
+    /// The run's workflow: a driver holds a slot of it until it ends.
+    workflow: String,
     cancel: watch::Sender<bool>,
     wake: Arc<Notify>,
     shell_cancel: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
+}
+
+/// How a run's driver ended.
+enum DriveEnd {
+    /// The run ended or is no longer active: its slot goes to the next run.
+    Ended(String),
+    /// Workflows were turned off, the daemon is stopping or the run went back
+    /// to the queue: everything stays as stored.
+    Held,
+    /// Progress could not be saved even after retries. The run stays as
+    /// stored, keeps its slot and resumes on the next start; it is never
+    /// read back as interrupted while this daemon runs.
+    Stranded,
+}
+
+/// How a run is being started.
+struct StartOptions<'a> {
+    trigger: WorkflowTrigger,
+    untrusted: bool,
+    /// A scheduled start's next slot, saved with the run.
+    slot: Option<ScheduleSlot>,
+    /// A webhook delivery's path secret, checked again at admission.
+    webhook_secret: Option<&'a str>,
+}
+
+/// Whether a folder event can change what the definitions say. Reads and
+/// opens (including the daemon's own rescans) and metadata-only changes do
+/// not; writes, creates, removes and renames do.
+fn reload_relevant(kind: &notify::EventKind) -> bool {
+    use notify::EventKind;
+    use notify::event::{AccessKind, AccessMode, ModifyKind};
+    match kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) => false,
+        EventKind::Any
+        | EventKind::Create(_)
+        | EventKind::Modify(_)
+        | EventKind::Remove(_)
+        | EventKind::Other => true,
+    }
 }
 
 /// The workflow engine.
@@ -228,6 +282,8 @@ struct Inner {
     runner_wake: Notify,
     dirty: AtomicBool,
     closed: AtomicBool,
+    /// How many times the folder was read.
+    rescans: AtomicU64,
     runner: Mutex<Option<JoinHandle<()>>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     deliveries: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -277,12 +333,13 @@ impl WorkflowService {
                 runner_wake: Notify::new(),
                 dirty: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                rescans: AtomicU64::new(0),
                 runner: Mutex::default(),
                 watcher: Mutex::default(),
                 deliveries: Mutex::default(),
             }),
         };
-        service.rescan().await;
+        service.reload().await;
         Ok(service)
     }
 
@@ -290,7 +347,10 @@ impl WorkflowService {
     pub fn start(&self) {
         let weak = Arc::downgrade(&self.inner);
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            if result.is_err() {
+            let Ok(event) = result else {
+                return;
+            };
+            if !reload_relevant(&event.kind) {
                 return;
             }
             if let Some(inner) = weak.upgrade() {
@@ -337,7 +397,7 @@ impl WorkflowService {
             if let Some(task) = driver.task.take() {
                 task.abort();
             }
-            driver.shell_cancel.store(true, Ordering::Relaxed);
+            driver.shell_cancel.store(true, Ordering::SeqCst);
         }
         self.inner.store.close().await;
     }
@@ -421,8 +481,20 @@ impl WorkflowService {
     // Definitions
     // ------------------------------------------------------------------
 
-    /// Re-reads the folder. Emits a change when any file differs.
+    /// Re-reads the folder. Emits a change when any file differs, and lets
+    /// queued runs into any slots a raised `concurrency` opened.
     async fn rescan(&self) {
+        if self.reload().await {
+            let names: Vec<String> = lock(&self.inner.defs).keys().cloned().collect();
+            for name in names {
+                self.pump(&name).await;
+            }
+        }
+    }
+
+    /// Re-reads the folder; true when anything changed.
+    async fn reload(&self) -> bool {
+        self.inner.rescans.fetch_add(1, Ordering::Relaxed);
         let dir = self.inner.dir.clone();
         let loaded = tokio::task::spawn_blocking(move || read_definitions(&dir))
             .await
@@ -445,6 +517,7 @@ impl WorkflowService {
             self.emit(WorkflowChangeReason::Definitions, None, None, None);
             self.inner.runner_wake.notify_one();
         }
+        changed
     }
 
     fn definition(&self, name: &str) -> Option<(Arc<Definition>, String)> {
@@ -698,8 +771,12 @@ impl WorkflowService {
             &definition,
             source,
             Value::Object(payload),
-            WorkflowTrigger::Manual,
-            false,
+            StartOptions {
+                trigger: WorkflowTrigger::Manual,
+                untrusted: false,
+                slot: None,
+                webhook_secret: None,
+            },
         )
         .await
     }
@@ -735,50 +812,85 @@ impl WorkflowService {
             .collect()
     }
 
+    /// Admits a new run through the one queue every start goes through.
+    ///
+    /// The run is stored as queued and the queue is pumped under the same
+    /// admission lock, so a new start never jumps runs already waiting, and
+    /// a scheduled start saves its schedule's next slot in the same write.
     async fn create_run(
         &self,
         definition: &Definition,
         source: String,
         payload: Value,
-        trigger: WorkflowTrigger,
-        untrusted: bool,
+        start: StartOptions<'_>,
     ) -> Result<WorkflowRunSummary> {
         self.require_on()?;
         let now = self.now();
-        let run = {
+        let mut run = RunRow {
+            run_id: WorkflowRunId::generate(),
+            workflow: definition.name.clone(),
+            version: definition.version,
+            title: definition.title.clone(),
+            definition: source,
+            trigger: start.trigger,
+            payload: payload.to_string(),
+            untrusted: start.untrusted,
+            status: WorkflowRunStatus::Queued,
+            step_index: 0,
+            detail: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+        };
+        let refused = {
             let _admission = self.inner.admit.lock().await;
-            let (active, queued) = self.inner.store.counts(&definition.name).await?;
-            let status = if active < definition.concurrency {
-                WorkflowRunStatus::Running
-            } else if queued < MAX_QUEUED_RUNS {
-                WorkflowRunStatus::Queued
-            } else {
-                return Err(WorkflowError::Conflict(format!(
+            if let Some(secret) = start.webhook_secret {
+                // The delivery was checked before its body was read; the
+                // workflow may have changed since. Admit it only if the
+                // definition being run still takes webhooks and the path is
+                // still this workflow's.
+                let stored = self.inner.store.trigger(&definition.name).await?;
+                let current = stored
+                    .webhook_secret
+                    .as_deref()
+                    .is_some_and(|stored| crate::schedules::constant_time_eq(stored, secret));
+                if !definition.trigger.webhook || !current {
+                    return Err(WorkflowError::NotFound(
+                        "No workflow owns this webhook path.".into(),
+                    ));
+                }
+            }
+            let (_, queued) = self.slots(&definition.name).await?;
+            let free = definition
+                .concurrency
+                .saturating_sub(self.active_count(&definition.name).await?);
+            let refused = (queued >= free.saturating_add(MAX_QUEUED_RUNS)).then(|| {
+                format!(
                     "{queued} runs of {} are already waiting for a free slot. Try again when one finishes.",
                     definition.title
-                )));
-            };
-            let run = RunRow {
-                run_id: WorkflowRunId::generate(),
-                workflow: definition.name.clone(),
-                version: definition.version,
-                title: definition.title.clone(),
-                definition: source,
-                trigger,
-                payload: payload.to_string(),
-                untrusted,
-                status,
-                step_index: 0,
-                detail: None,
-                created_at: now,
-                updated_at: now,
-                finished_at: None,
-            };
-            self.inner.store.insert_run(&run).await?;
-            if status == WorkflowRunStatus::Running {
-                self.spawn_driver(run.run_id.clone());
+                )
+            });
+            let slot = start
+                .slot
+                .as_ref()
+                .map(|slot| (definition.name.as_str(), slot));
+            match &refused {
+                // A scheduled slot that cannot start is recorded as a failed
+                // run, with the slot moved on in the same write, so it shows
+                // in the history instead of disappearing. Retry starts it.
+                Some(reason) if slot.is_some() => {
+                    run.status = WorkflowRunStatus::Failed;
+                    run.detail = Some(format!("This scheduled run did not start: {reason}"));
+                    run.finished_at = Some(now);
+                    self.inner.store.insert_run_with_slot(&run, slot).await?;
+                }
+                Some(reason) => return Err(WorkflowError::Conflict(reason.clone())),
+                None => {
+                    self.inner.store.insert_run_with_slot(&run, slot).await?;
+                    self.pump_locked(&definition.name).await;
+                }
             }
-            run
+            refused
         };
         self.emit(
             WorkflowChangeReason::Run,
@@ -786,7 +898,11 @@ impl WorkflowService {
             Some(&run.run_id),
             None,
         );
-        self.summary(&run).await
+        if let Some(reason) = refused {
+            return Err(WorkflowError::Conflict(reason));
+        }
+        let stored = self.inner.store.run(&run.run_id).await?.unwrap_or(run);
+        self.summary(&stored).await
     }
 
     /// Answers a run's question and lets it continue.
@@ -812,14 +928,15 @@ impl WorkflowService {
             }
             Err(AnswerError::Store(error)) => return Err(WorkflowError::Internal(error)),
         }
+        let workflow = self.inner.store.run(run_id).await?.map(|run| run.workflow);
         let wake = lock(&self.inner.drivers)
             .get(run_id)
             .map(|driver| Arc::clone(&driver.wake));
-        match wake {
-            Some(wake) => wake.notify_one(),
-            None => self.spawn_driver(run_id.clone()),
+        match (wake, &workflow) {
+            (Some(wake), _) => wake.notify_one(),
+            (None, Some(workflow)) => self.spawn_driver(run_id.clone(), workflow.clone()),
+            (None, None) => {}
         }
-        let workflow = self.inner.store.run(run_id).await?.map(|run| run.workflow);
         self.emit(
             WorkflowChangeReason::Run,
             workflow.as_deref(),
@@ -830,6 +947,10 @@ impl WorkflowService {
     }
 
     /// Cancels a run, ending its command or stopping its agent turn.
+    ///
+    /// The run is cancelled at once, but its slot stays taken until its
+    /// driver has ended the command or the turn: the next run never starts
+    /// beside a command that is still writing.
     pub async fn cancel(&self, run_id: &WorkflowRunId) -> Result<()> {
         let run = self.inner.store.run(run_id).await?.ok_or_else(|| {
             WorkflowError::NotFound(format!(
@@ -849,7 +970,7 @@ impl WorkflowService {
             )
         });
         if let Some((cancel, wake, shell_cancel)) = driver {
-            shell_cancel.store(true, Ordering::Relaxed);
+            shell_cancel.store(true, Ordering::SeqCst);
             let _ = cancel.send(true);
             wake.notify_one();
         } else if let Some(step) = self.inner.store.step(run_id, run.step_index).await?
@@ -870,7 +991,8 @@ impl WorkflowService {
         Ok(())
     }
 
-    /// Runs a failed run's failed step again.
+    /// Runs a failed run's failed step again, through the same queue as a
+    /// new start and within the same cap.
     pub async fn retry(&self, run_id: &WorkflowRunId) -> Result<()> {
         self.require_on()?;
         let run = self.inner.store.run(run_id).await?.ok_or_else(|| {
@@ -878,10 +1000,28 @@ impl WorkflowService {
                 "No workflow run `{run_id}` exists on this computer."
             ))
         })?;
-        if !self.inner.store.retry(run_id, self.now()).await? {
-            return Err(WorkflowError::Conflict(
-                "Only a failed run can be retried.".into(),
-            ));
+        {
+            let _admission = self.inner.admit.lock().await;
+            if run.status == WorkflowRunStatus::Failed {
+                let (_, queued) = self.slots(&run.workflow).await?;
+                let free = self
+                    .concurrency_of(&run.workflow)
+                    .saturating_sub(self.active_count(&run.workflow).await?);
+                if queued >= free.saturating_add(MAX_QUEUED_RUNS) {
+                    // Refused before the failed step's checkpoint is dropped,
+                    // so the run stays exactly as it was.
+                    return Err(WorkflowError::Conflict(format!(
+                        "{queued} runs of {} are already waiting for a free slot. Retry when one finishes.",
+                        run.title
+                    )));
+                }
+            }
+            if !self.inner.store.retry(run_id, self.now()).await? {
+                return Err(WorkflowError::Conflict(
+                    "Only a failed run can be retried.".into(),
+                ));
+            }
+            self.pump_locked(&run.workflow).await;
         }
         self.emit(
             WorkflowChangeReason::Run,
@@ -889,7 +1029,6 @@ impl WorkflowService {
             Some(run_id),
             None,
         );
-        self.pump(&run.workflow).await;
         Ok(())
     }
 
@@ -910,7 +1049,7 @@ impl WorkflowService {
         for run in runs {
             match run.status {
                 WorkflowRunStatus::Running | WorkflowRunStatus::Waiting => {
-                    self.spawn_driver(run.run_id);
+                    self.spawn_driver(run.run_id, run.workflow.clone());
                 }
                 _ => {}
             }
@@ -921,7 +1060,32 @@ impl WorkflowService {
         }
     }
 
-    fn spawn_driver(&self, run_id: WorkflowRunId) {
+    /// Queued runs, from the store.
+    async fn slots(&self, workflow: &str) -> Result<(u32, u32)> {
+        Ok(self.inner.store.counts(workflow).await?)
+    }
+
+    /// Runs holding a slot: every running or waiting run, plus every run whose
+    /// driver has not finished stopping (a cancelled command that is still
+    /// being ended).
+    async fn active_count(&self, workflow: &str) -> Result<u32> {
+        let mut holding: HashSet<WorkflowRunId> = self
+            .inner
+            .store
+            .active_ids(workflow)
+            .await?
+            .into_iter()
+            .collect();
+        holding.extend(
+            lock(&self.inner.drivers)
+                .iter()
+                .filter(|(_, driver)| driver.workflow == workflow)
+                .map(|(run_id, _)| run_id.clone()),
+        );
+        Ok(u32::try_from(holding.len()).unwrap_or(u32::MAX))
+    }
+
+    fn spawn_driver(&self, run_id: WorkflowRunId, workflow: String) {
         if self.closed() {
             return;
         }
@@ -939,7 +1103,7 @@ impl WorkflowService {
             let wake = Arc::clone(&wake);
             let shell_cancel = Arc::clone(&shell_cancel);
             tokio::spawn(async move {
-                let workflow = service.drive(&run_id, cancel_rx, wake, shell_cancel).await;
+                let end = service.drive(&run_id, cancel_rx, wake, shell_cancel).await;
                 {
                     let mut drivers = lock(&service.inner.drivers);
                     if drivers
@@ -949,8 +1113,16 @@ impl WorkflowService {
                         drivers.remove(&run_id);
                     }
                 }
-                let Some(workflow) = workflow else {
-                    return;
+                let workflow = match end {
+                    DriveEnd::Ended(workflow) => workflow,
+                    DriveEnd::Held => return,
+                    DriveEnd::Stranded => {
+                        // Nothing is respawned: a new driver would read the
+                        // stale checkpoint as an interruption. The run keeps
+                        // its slot and the next start resumes it.
+                        tracing::warn!(run = %run_id, "a workflow run is left for the next start because its progress could not be saved");
+                        return;
+                    }
                 };
                 service.prune_and_pump(&workflow).await;
                 // A retry that landed while this driver was on its way out
@@ -964,7 +1136,7 @@ impl WorkflowService {
                         WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
                     )
                 {
-                    service.spawn_driver(run_id);
+                    service.spawn_driver(run_id, workflow);
                 }
             })
         };
@@ -972,6 +1144,7 @@ impl WorkflowService {
             run_id,
             Driver {
                 generation,
+                workflow,
                 cancel,
                 wake,
                 shell_cancel,
@@ -987,15 +1160,20 @@ impl WorkflowService {
         self.pump(workflow).await;
     }
 
-    /// Admits queued runs while the workflow has free slots.
+    /// Admits queued runs, oldest first, while the workflow has free slots.
     async fn pump(&self, workflow: &str) {
+        let _admission = self.inner.admit.lock().await;
+        self.pump_locked(workflow).await;
+    }
+
+    /// [`Self::pump`] with the admission lock already held.
+    async fn pump_locked(&self, workflow: &str) {
         if !self.enabled() || self.closed() {
             return;
         }
-        let _admission = self.inner.admit.lock().await;
         let limit = self.concurrency_of(workflow);
         loop {
-            let Ok((active, _)) = self.inner.store.counts(workflow).await else {
+            let Ok(active) = self.active_count(workflow).await else {
                 return;
             };
             if active >= limit {
@@ -1006,7 +1184,7 @@ impl WorkflowService {
             };
             match self.inner.store.admit(&next.run_id, self.now()).await {
                 Ok(true) => {
-                    self.spawn_driver(next.run_id.clone());
+                    self.spawn_driver(next.run_id.clone(), workflow.to_owned());
                     self.emit(
                         WorkflowChangeReason::Run,
                         Some(workflow),
@@ -1055,30 +1233,65 @@ impl WorkflowService {
         }
     }
 
-    /// Records a step's end and where the run goes. Returns false when the
-    /// run is no longer active.
-    async fn finish_step(&self, run: &RunRow, step: &StepRow, outcome: StepOutcome) -> bool {
+    /// Writes a checkpoint, trying again a few times before giving up. A
+    /// write that still fails leaves the run as stored; it never means the
+    /// run ended.
+    async fn durably<T, F, Fut>(&self, what: &str, mut write: F) -> Option<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, store::StoreError>>,
+    {
+        let mut delays = CHECKPOINT_RETRIES.iter();
+        loop {
+            match write().await {
+                Ok(value) => return Some(value),
+                Err(error) => match delays.next() {
+                    Some(delay) if !self.closed() => {
+                        tracing::debug!(%error, what, "retrying a workflow checkpoint");
+                        tokio::time::sleep(*delay).await;
+                    }
+                    _ => {
+                        tracing::warn!(%error, what, "could not save a workflow checkpoint");
+                        return None;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Records a step's end and where the run goes. `Some(true)`: carry on;
+    /// `Some(false)`: the run ended or is no longer active; `None`: the
+    /// checkpoint could not be saved.
+    async fn finish_step(
+        &self,
+        run: &RunRow,
+        step: &StepRow,
+        outcome: StepOutcome,
+    ) -> Option<bool> {
         let terminal = outcome.run_status.is_terminal();
-        match self
-            .inner
-            .store
-            .step_finished(&run.run_id, step, &outcome, self.now())
-            .await
-        {
-            Ok(true) => {
-                self.emit(
-                    WorkflowChangeReason::Run,
-                    Some(&run.workflow),
-                    Some(&run.run_id),
-                    None,
-                );
-                !terminal
-            }
-            Ok(false) => false,
-            Err(error) => {
-                tracing::warn!(%error, run = %run.run_id, "could not checkpoint a workflow step");
-                false
-            }
+        let saved = self
+            .durably("step result", || {
+                self.inner
+                    .store
+                    .step_finished(&run.run_id, step, &outcome, self.now())
+            })
+            .await?;
+        if saved {
+            self.emit(
+                WorkflowChangeReason::Run,
+                Some(&run.workflow),
+                Some(&run.run_id),
+                None,
+            );
+        }
+        Some(saved && !terminal)
+    }
+
+    /// [`Self::finish_step`] for a step that ends the driver's work.
+    async fn finish_and_end(&self, run: &RunRow, step: &StepRow, outcome: StepOutcome) -> DriveEnd {
+        match self.finish_step(run, step, outcome).await {
+            Some(_) => DriveEnd::Ended(run.workflow.clone()),
+            None => DriveEnd::Stranded,
         }
     }
 
@@ -1114,80 +1327,94 @@ impl WorkflowService {
         }
     }
 
+    /// Whether this run's driver has been told to stop.
+    fn cancelled(cancel: &watch::Receiver<bool>, shell_cancel: &AtomicBool) -> bool {
+        *cancel.borrow() || shell_cancel.load(Ordering::SeqCst)
+    }
+
     /// Runs one run's steps until it ends, waits forever, is cancelled or
-    /// workflows are turned off. Returns the workflow name when the run
-    /// ended, so its slot can be handed on.
+    /// workflows are turned off.
     async fn drive(
         &self,
         run_id: &WorkflowRunId,
         cancel: watch::Receiver<bool>,
         wake: Arc<Notify>,
         shell_cancel: Arc<AtomicBool>,
-    ) -> Option<String> {
-        let mut workflow = None;
+    ) -> DriveEnd {
         loop {
             if self.closed() || !self.enabled() {
-                return None;
+                return DriveEnd::Held;
             }
             let run = match self.inner.store.run(run_id).await {
                 Ok(Some(run)) => run,
-                Ok(None) => return workflow,
+                Ok(None) => return DriveEnd::Held,
                 Err(error) => {
                     tracing::warn!(%error, run = %run_id, "could not read a workflow run");
-                    return None;
+                    return DriveEnd::Stranded;
                 }
             };
-            workflow = Some(run.workflow.clone());
+            let ended = DriveEnd::Ended(run.workflow.clone());
             if run.status.is_terminal() {
-                return workflow;
+                return ended;
             }
             if run.status == WorkflowRunStatus::Queued {
-                return None;
+                return DriveEnd::Held;
             }
             let definition = match definition::parse(&run.workflow, &run.definition) {
                 Ok(definition) => definition,
                 Err(error) => {
-                    let _ = self
-                        .inner
-                        .store
-                        .finish(
-                            run_id,
-                            WorkflowRunStatus::Failed,
-                            Some(format!(
-                                "The definition this run started with cannot be read: {error}"
-                            )),
-                            self.now(),
-                        )
+                    let detail =
+                        format!("The definition this run started with cannot be read: {error}");
+                    let saved = self
+                        .durably("run end", || {
+                            self.inner.store.finish(
+                                run_id,
+                                WorkflowRunStatus::Failed,
+                                Some(detail.clone()),
+                                self.now(),
+                            )
+                        })
                         .await;
+                    if saved.is_none() {
+                        return DriveEnd::Stranded;
+                    }
                     self.emit(
                         WorkflowChangeReason::Run,
                         Some(&run.workflow),
                         Some(run_id),
                         None,
                     );
-                    return workflow;
+                    return ended;
                 }
             };
             let index = run.step_index;
             let Some(step) = definition.steps.get(index) else {
-                let _ = self
-                    .inner
-                    .store
-                    .finish(run_id, WorkflowRunStatus::Succeeded, None, self.now())
+                let saved = self
+                    .durably("run end", || {
+                        self.inner.store.finish(
+                            run_id,
+                            WorkflowRunStatus::Succeeded,
+                            None,
+                            self.now(),
+                        )
+                    })
                     .await;
+                if saved.is_none() {
+                    return DriveEnd::Stranded;
+                }
                 self.emit(
                     WorkflowChangeReason::Run,
                     Some(&run.workflow),
                     Some(run_id),
                     None,
                 );
-                return workflow;
+                return ended;
             };
             let rows = match self.inner.store.steps(run_id).await {
                 Ok(rows) => rows,
                 Err(error) => {
                     tracing::warn!(%error, run = %run_id, "could not read workflow steps");
-                    return None;
+                    return DriveEnd::Stranded;
                 }
             };
             let context = Self::context(&run, &rows);
@@ -1210,15 +1437,20 @@ impl WorkflowService {
                             status: WorkflowStepStatus::Skipped,
                             ..Self::succeeded(None, None, index)
                         };
-                        if !self.finish_step(&run, &row, outcome).await {
-                            return workflow;
+                        match self.finish_step(&run, &row, outcome).await {
+                            Some(true) => continue,
+                            Some(false) => return ended,
+                            None => return DriveEnd::Stranded,
                         }
-                        continue;
                     }
                     Err(error) => {
-                        self.finish_step(&run, &row, Self::failed(step, error, None, None, index))
+                        return self
+                            .finish_and_end(
+                                &run,
+                                &row,
+                                Self::failed(step, error, None, None, index),
+                            )
                             .await;
-                        return workflow;
                     }
                 }
             }
@@ -1233,31 +1465,33 @@ impl WorkflowService {
                         detail: Some(reason.clone()),
                         ..Self::succeeded(Some(reason), None, index)
                     };
-                    self.finish_step(&run, &row, outcome).await;
-                    return workflow;
+                    return self.finish_and_end(&run, &row, outcome).await;
                 }
                 Action::Shell(shell) => {
                     if existing.as_ref().and_then(|row| row.status)
                         == Some(WorkflowStepStatus::Running)
                     {
                         // The daemon stopped while this command ran.
-                        let _ = self
-                            .inner
-                            .store
-                            .interrupt(
-                                run_id,
-                                index,
-                                "The daemon stopped while this command ran, so whether it finished is unknown. Retry runs it again.",
-                                self.now(),
-                            )
+                        let saved = self
+                            .durably("interruption", || {
+                                self.inner.store.interrupt(
+                                    run_id,
+                                    index,
+                                    "The daemon stopped while this command ran, so whether it finished is unknown. Retry runs it again.",
+                                    self.now(),
+                                )
+                            })
                             .await;
+                        if saved.is_none() {
+                            return DriveEnd::Stranded;
+                        }
                         self.emit(
                             WorkflowChangeReason::Run,
                             Some(&run.workflow),
                             Some(run_id),
                             None,
                         );
-                        return workflow;
+                        return ended;
                     }
                     let mut env = BTreeMap::new();
                     let mut render_error = None;
@@ -1282,27 +1516,28 @@ impl WorkflowService {
                         }
                     };
                     if let Some(error) = render_error {
-                        self.finish_step(&run, &row, Self::failed(step, error, None, None, index))
+                        return self
+                            .finish_and_end(
+                                &run,
+                                &row,
+                                Self::failed(step, error, None, None, index),
+                            )
                             .await;
-                        return workflow;
                     }
                     env.insert("REIN_WORKFLOW".into(), run.workflow.clone());
                     env.insert("REIN_RUN_ID".into(), run.run_id.0.clone());
                     env.insert("REIN_STEP".into(), step.id.clone());
                     row.status = Some(WorkflowStepStatus::Running);
                     row.started_at = Some(self.now());
-                    match self
-                        .inner
-                        .store
-                        .step_started(run_id, &row, self.now())
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => return workflow,
-                        Err(error) => {
-                            tracing::warn!(%error, "could not checkpoint a workflow step");
-                            return None;
-                        }
+                    let started = self
+                        .durably("step start", || {
+                            self.inner.store.step_started(run_id, &row, self.now())
+                        })
+                        .await;
+                    match started {
+                        Some(true) => {}
+                        Some(false) => return ended,
+                        None => return DriveEnd::Stranded,
                     }
                     self.emit(
                         WorkflowChangeReason::Run,
@@ -1310,7 +1545,12 @@ impl WorkflowService {
                         Some(run_id),
                         None,
                     );
-                    shell_cancel.store(false, Ordering::Relaxed);
+                    // A cancel that landed after the checkpoint set the flag
+                    // already; nothing ever clears it, so the command never
+                    // starts.
+                    if Self::cancelled(&cancel, &shell_cancel) {
+                        return ended;
+                    }
                     let job = shell::ShellJob {
                         shell: shell.shell,
                         command: shell.command.clone(),
@@ -1347,13 +1587,15 @@ impl WorkflowService {
                             None,
                             index,
                         ),
-                        shell::ShellEnd::Cancelled => return workflow,
+                        shell::ShellEnd::Cancelled => return ended,
                         shell::ShellEnd::Failed(error) => {
                             Self::failed(step, error, None, None, index)
                         }
                     };
-                    if !self.finish_step(&run, &row, outcome).await {
-                        return workflow;
+                    match self.finish_step(&run, &row, outcome).await {
+                        Some(true) => {}
+                        Some(false) => return ended,
+                        None => return DriveEnd::Stranded,
                     }
                 }
                 Action::Agent(agent) => {
@@ -1364,18 +1606,15 @@ impl WorkflowService {
                             row.thread_id = Some(thread_id.as_str().to_owned());
                             row.status = Some(WorkflowStepStatus::Running);
                             row.started_at = Some(self.now());
-                            match self
-                                .inner
-                                .store
-                                .step_started(run_id, &row, self.now())
-                                .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => return workflow,
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not checkpoint a workflow step");
-                                    return None;
-                                }
+                            let started = self
+                                .durably("step start", || {
+                                    self.inner.store.step_started(run_id, &row, self.now())
+                                })
+                                .await;
+                            match started {
+                                Some(true) => {}
+                                Some(false) => return ended,
+                                None => return DriveEnd::Stranded,
                             }
                             self.emit(
                                 WorkflowChangeReason::Run,
@@ -1387,19 +1626,22 @@ impl WorkflowService {
                         }
                     };
                     row.thread_id = Some(thread_id.as_str().to_owned());
+                    if Self::cancelled(&cancel, &shell_cancel) {
+                        return ended;
+                    }
                     if !self.inner.agents.exists(&thread_id).await {
                         let started = match context.render(&agent.prompt, Mode::Prompt) {
                             Ok(prompt) => self.inner.agents.start(&thread_id, agent, prompt).await,
                             Err(error) => Err(format!("`prompt`: {error}")),
                         };
                         if let Err(error) = started {
-                            self.finish_step(
-                                &run,
-                                &row,
-                                Self::failed(step, error, None, None, index),
-                            )
-                            .await;
-                            return workflow;
+                            return self
+                                .finish_and_end(
+                                    &run,
+                                    &row,
+                                    Self::failed(step, error, None, None, index),
+                                )
+                                .await;
                         }
                     }
                     let outcome = match self
@@ -1420,11 +1662,13 @@ impl WorkflowService {
                             None,
                             index,
                         ),
-                        AgentEnd::Cancelled => return workflow,
-                        AgentEnd::Detached => return None,
+                        AgentEnd::Cancelled => return ended,
+                        AgentEnd::Detached => return DriveEnd::Held,
                     };
-                    if !self.finish_step(&run, &row, outcome).await {
-                        return workflow;
+                    match self.finish_step(&run, &row, outcome).await {
+                        Some(true) => {}
+                        Some(false) => return ended,
+                        None => return DriveEnd::Stranded,
                     }
                 }
                 Action::Ask(ask) => {
@@ -1439,13 +1683,13 @@ impl WorkflowService {
                         let (title, body) = match (title, body.transpose()) {
                             (Ok(title), Ok(body)) => (title, body),
                             (Err(error), _) | (_, Err(error)) => {
-                                self.finish_step(
-                                    &run,
-                                    &row,
-                                    Self::failed(step, error, None, None, index),
-                                )
-                                .await;
-                                return workflow;
+                                return self
+                                    .finish_and_end(
+                                        &run,
+                                        &row,
+                                        Self::failed(step, error, None, None, index),
+                                    )
+                                    .await;
                             }
                         };
                         row.status = Some(WorkflowStepStatus::Waiting);
@@ -1453,18 +1697,15 @@ impl WorkflowService {
                         row.ask_body = body;
                         row.ask_choices = ask.choices.clone();
                         row.started_at = Some(self.now());
-                        match self
-                            .inner
-                            .store
-                            .step_started(run_id, &row, self.now())
-                            .await
-                        {
-                            Ok(true) => {}
-                            Ok(false) => return workflow,
-                            Err(error) => {
-                                tracing::warn!(%error, "could not checkpoint a workflow question");
-                                return None;
-                            }
+                        let started = self
+                            .durably("question", || {
+                                self.inner.store.step_started(run_id, &row, self.now())
+                            })
+                            .await;
+                        match started {
+                            Some(true) => {}
+                            Some(false) => return ended,
+                            None => return DriveEnd::Stranded,
                         }
                         let mut waiting = run.clone();
                         waiting.status = WorkflowRunStatus::Waiting;
@@ -1483,7 +1724,7 @@ impl WorkflowService {
                             _ = wake.notified() => {}
                             changed = cancel.changed() => {
                                 if changed.is_err() {
-                                    return None;
+                                    return DriveEnd::Held;
                                 }
                             }
                         }
@@ -1493,7 +1734,7 @@ impl WorkflowService {
                                     && current.step_index == index =>
                             {
                                 if self.closed() {
-                                    return None;
+                                    return DriveEnd::Held;
                                 }
                             }
                             _ => break,
@@ -1537,6 +1778,11 @@ impl WorkflowService {
 
     /// Starts every scheduled workflow whose slot has come and returns the
     /// soonest next slot. A slot more than ten minutes late is skipped.
+    ///
+    /// A due slot's run and the schedule's next slot are saved in one write,
+    /// so a restart can neither start a slot twice nor lose it. A start that
+    /// cannot be saved leaves the slot due and is tried again shortly, until
+    /// the slot is too late.
     pub(crate) async fn fire_due_schedules(&self) -> Option<DateTime<Utc>> {
         if !self.enabled() || self.closed() {
             return None;
@@ -1566,68 +1812,97 @@ impl WorkflowService {
             };
             let key = format!("{spec:?}|{zone_name}");
             let now = self.now();
-            let Ok(mut trigger) = self.inner.store.trigger(&definition.name).await else {
+            let Ok(trigger) = self.inner.store.trigger(&definition.name).await else {
                 continue;
             };
-            let mut fire = false;
-            if trigger.schedule_key.as_deref() != Some(&key) || trigger.next_at.is_none() {
-                if trigger.schedule_key.as_deref() != Some(&key) {
-                    trigger.anchor = Some(now);
+            let next_slot = |anchor: DateTime<Utc>| ScheduleSlot {
+                key: key.clone(),
+                anchor: Some(anchor),
+                next_at: crate::schedules::next_after(spec, zone, anchor, now)
+                    .ok()
+                    .flatten(),
+            };
+            let due = match trigger.next_at {
+                Some(next_at) if trigger.schedule_key.as_deref() == Some(key.as_str()) => next_at,
+                _ => {
+                    // A new or changed schedule only arms its next slot.
+                    let anchor = if trigger.schedule_key.as_deref() == Some(key.as_str()) {
+                        trigger.anchor.unwrap_or(now)
+                    } else {
+                        now
+                    };
+                    let slot = next_slot(anchor);
+                    if let Err(error) = self.inner.store.set_schedule(&definition.name, &slot).await
+                    {
+                        tracing::warn!(%error, "could not save a workflow's next slot");
+                    }
+                    soonest = min_time(soonest, slot.next_at);
+                    continue;
                 }
-                trigger.schedule_key = Some(key);
-            } else if let Some(next_at) = trigger.next_at
-                && next_at <= now
-            {
-                fire = now - next_at <= chrono::Duration::minutes(MISSED_SLOT_GRACE_MINUTES);
-                if !fire {
-                    tracing::info!(workflow = %definition.name, slot = %next_at, "skipping a scheduled workflow slot missed by more than ten minutes");
-                }
-            } else {
-                soonest = min_time(soonest, trigger.next_at);
+            };
+            if due > now {
+                soonest = min_time(soonest, Some(due));
                 continue;
             }
-            if fire {
-                let mut payload = Self::defaults(&definition);
-                payload.retain(|_, value| !value.is_null());
-                if let Err(error) = self
-                    .create_run(
-                        &definition,
-                        source,
-                        Value::Object(payload),
-                        WorkflowTrigger::Schedule,
-                        false,
-                    )
-                    .await
-                {
-                    tracing::warn!(%error, workflow = %definition.name, "a scheduled workflow run did not start");
+            let slot = next_slot(trigger.anchor.unwrap_or(now));
+            if now - due > chrono::Duration::minutes(MISSED_SLOT_GRACE_MINUTES) {
+                tracing::info!(workflow = %definition.name, slot = %due, "skipping a scheduled workflow slot missed by more than ten minutes");
+                if let Err(error) = self.inner.store.set_schedule(&definition.name, &slot).await {
+                    tracing::warn!(%error, "could not save a workflow's next slot");
+                }
+                soonest = min_time(soonest, slot.next_at);
+                continue;
+            }
+            let mut payload = Self::defaults(&definition);
+            payload.retain(|_, value| !value.is_null());
+            let started = self
+                .create_run(
+                    &definition,
+                    source,
+                    Value::Object(payload),
+                    StartOptions {
+                        trigger: WorkflowTrigger::Schedule,
+                        untrusted: false,
+                        slot: Some(slot.clone()),
+                        webhook_secret: None,
+                    },
+                )
+                .await;
+            match started {
+                // Started, or recorded as a run that could not start; either
+                // way the slot moved on with it.
+                Ok(_) | Err(WorkflowError::Conflict(_)) => {
+                    soonest = min_time(soonest, slot.next_at);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, workflow = %definition.name, "a scheduled workflow run did not start; trying again shortly");
+                    soonest = min_time(
+                        soonest,
+                        Some(now + chrono::Duration::from_std(SCHEDULE_RETRY).unwrap_or_default()),
+                    );
                 }
             }
-            let anchor = trigger.anchor.unwrap_or(now);
-            trigger.next_at = crate::schedules::next_after(spec, zone, anchor, now)
-                .ok()
-                .flatten();
-            if let Err(error) = self
-                .inner
-                .store
-                .set_trigger(&definition.name, &trigger)
-                .await
-            {
-                tracing::warn!(%error, "could not save a workflow's next slot");
-            }
-            soonest = min_time(soonest, trigger.next_at);
         }
         soonest
     }
 
     async fn webhook_secret(&self, workflow: &str, rotate: bool) -> Result<String> {
-        let mut trigger = self.inner.store.trigger(workflow).await?;
-        if let Some(secret) = trigger.webhook_secret.as_ref().filter(|_| !rotate) {
-            return Ok(secret.clone());
+        if !rotate && let Some(secret) = self.inner.store.trigger(workflow).await?.webhook_secret {
+            return Ok(secret);
         }
-        let secret = crate::auth::generate_token();
-        trigger.webhook_secret = Some(secret.clone());
-        self.inner.store.set_trigger(workflow, &trigger).await?;
-        Ok(secret)
+        let candidate = crate::auth::generate_token();
+        if rotate {
+            self.inner
+                .store
+                .rotate_webhook_secret(workflow, &candidate)
+                .await?;
+            return Ok(candidate);
+        }
+        Ok(self
+            .inner
+            .store
+            .ensure_webhook_secret(workflow, &candidate)
+            .await?)
     }
 
     fn webhook_workflow(&self, workflow: &str) -> Result<()> {
@@ -1702,6 +1977,11 @@ impl WorkflowService {
         request: &crate::schedules::WebhookRequest,
     ) -> Result<WorkflowRunSummary> {
         let (definition, source) = self.usable(workflow)?;
+        let Some(secret) = request.secret.as_deref() else {
+            return Err(WorkflowError::NotFound(
+                "No workflow owns this webhook path.".into(),
+            ));
+        };
         let safe = crate::schedules::sanitize_webhook_request(request);
         let body = serde_json::from_str::<Value>(&safe.body)
             .unwrap_or_else(|_| Value::String(safe.body.clone()));
@@ -1729,8 +2009,12 @@ impl WorkflowService {
             &definition,
             source,
             Value::Object(payload),
-            WorkflowTrigger::Webhook,
-            true,
+            StartOptions {
+                trigger: WorkflowTrigger::Webhook,
+                untrusted: true,
+                slot: None,
+                webhook_secret: Some(secret),
+            },
         )
         .await
     }
@@ -1849,7 +2133,7 @@ impl WorkflowService {
             if let Some(task) = driver.task.take() {
                 task.abort();
             }
-            driver.shell_cancel.store(true, Ordering::Relaxed);
+            driver.shell_cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1883,5 +2167,15 @@ impl WorkflowService {
     /// Whether the definitions changed on disk since the last read (tests).
     pub async fn rescan_for_tests(&self) {
         self.rescan().await;
+    }
+
+    /// How many times the folder was read (tests).
+    pub fn rescans_for_tests(&self) -> u64 {
+        self.inner.rescans.load(Ordering::Relaxed)
+    }
+
+    /// The store (tests).
+    pub(crate) fn store_for_tests(&self) -> &Store {
+        &self.inner.store
     }
 }

@@ -89,7 +89,9 @@ impl ManagerAgentHost {
             .get_thread(thread_id, 0)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        Ok(last_turn(snapshot.events.into_iter().map(|event| event.event)))
+        Ok(last_turn(
+            snapshot.events.into_iter().map(|event| event.event),
+        ))
     }
 }
 
