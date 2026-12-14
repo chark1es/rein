@@ -49,6 +49,7 @@ pub mod import;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
+pub mod devices;
 pub mod local_servers;
 pub mod mcp;
 pub mod mcp_sync;
@@ -141,6 +142,11 @@ pub use import::{
     path_keyed_source_size, path_source_key, source_key,
 };
 pub use issues::*;
+pub use devices::{
+    DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceInput,
+    DeviceKey, DeviceKind, DevicePlatform, DeviceState, DeviceStreamEnd, DeviceSummary, DeviceTool,
+    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesView,
+};
 pub use local_servers::{
     LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
     PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,

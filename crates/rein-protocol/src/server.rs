@@ -200,6 +200,14 @@ pub enum ServerFrame {
         /// Why.
         reason: crate::local_servers::TunnelCloseReason,
     },
+    /// A device screen this connection watched stopped coming (ADR-153). Its
+    /// stream id is not reused on the connection.
+    DeviceStreamEnded {
+        /// The watch's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::devices::DeviceStreamEnd,
+    },
 }
 
 /// A device paired directly (LAN/tailnet) with this computer.
@@ -413,6 +421,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// Whether the daemon answers `Devices` requests and sends
+        /// `device_frame` binary frames (ADR-153). An older daemon omits it
+        /// (`false`); a client then says the computer needs an update.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        devices: bool,
         /// This machine's load warnings (ADR-140); later changes come as
         /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
         /// that predates them omits it, and answers no `ForceStopAgent`.
@@ -1517,6 +1531,18 @@ pub enum ResponseBody {
     /// on `stream_id`.
     TunnelOpened {
         /// The binary stream id for this tunnel, unique on the connection.
+        stream_id: u32,
+    },
+    /// The devices and the switches around them (ADR-153).
+    Devices {
+        /// The list as this connection sees it.
+        view: crate::devices::DevicesView,
+    },
+    /// A device's screen is being watched, answering `Devices` `watch`
+    /// (ADR-153). Stills arrive as `device_frame` binary frames on
+    /// `stream_id`.
+    DeviceWatch {
+        /// The binary stream id for this watch, unique on the connection.
         stream_id: u32,
     },
     /// The preview tunnel setting (ADR-158).

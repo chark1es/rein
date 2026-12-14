@@ -1,0 +1,368 @@
+//! Simulators, emulators and Android phones beside a thread (ADR-153).
+//!
+//! The daemon lists the devices its computer can reach: Android emulators and
+//! phones through `adb`, the Android Virtual Devices `emulator` can start, and
+//! iOS Simulators through `xcrun simctl` on a Mac. A client watches one
+//! device's screen with [`DevicesRequest::Watch`]; the daemon then sends its
+//! screen as JPEG stills in binary [`crate::BinaryKind::DeviceFrame`] frames on
+//! the returned stream id, at most [`DEVICE_MAX_FPS`] a second and only while
+//! some connection watches. Input (tap, swipe, text, keys, rotate) reaches
+//! Android devices through `adb shell input`; iOS Simulators are view-only.
+//!
+//! Everything sits behind the computer's Labs switch **Devices**, off by
+//! default. A second switch, **Agents can use devices**, lists the
+//! `device_*` tools to the agents rein runs on this computer.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Most stills a watched device sends in one second.
+pub const DEVICE_MAX_FPS: u32 = 4;
+
+/// Longest side of a still, in pixels; larger screens are scaled down.
+pub const DEVICE_FRAME_MAX_SIDE: u32 = 1280;
+
+/// Largest still the daemon sends; it lowers the JPEG quality until a still
+/// fits. Well under the secure transport's 512 KiB frame.
+pub const DEVICE_FRAME_MAX_BYTES: usize = 400 * 1024;
+
+/// Longest text one [`DeviceInput::Text`] may type.
+pub const DEVICE_TEXT_MAX: usize = 1000;
+
+/// The operating system a device runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    /// Android.
+    Android,
+    /// iOS (a Simulator).
+    Ios,
+}
+
+/// What sort of device it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    /// An Android emulator (a running one or an AVD that can start).
+    Emulator,
+    /// An iOS Simulator.
+    Simulator,
+    /// A phone or tablet connected over USB or wireless debugging.
+    Physical,
+}
+
+/// Whether a device can show its screen now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    /// Running; its screen can be watched.
+    Running,
+    /// Starting up.
+    Booting,
+    /// Off; [`DevicesRequest::Start`] starts it.
+    Off,
+    /// The phone has not accepted this computer's USB debugging key.
+    Unauthorized,
+    /// `adb` sees it but cannot talk to it.
+    Offline,
+}
+
+/// One device this computer can reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceSummary {
+    /// Stable id: the `adb` serial, the Simulator's UDID, or `avd:<name>`
+    /// for an Android Virtual Device that is not running.
+    pub id: String,
+    /// The name to show (the AVD or Simulator name, or the phone's model).
+    pub name: String,
+    /// Its operating system.
+    pub platform: DevicePlatform,
+    /// What sort of device it is.
+    pub kind: DeviceKind,
+    /// Whether it is running.
+    pub state: DeviceState,
+    /// The OS version, when known (`15`, `iOS 18.2`).
+    #[serde(default)]
+    pub os_version: Option<String>,
+    /// Whether rein can send it taps, swipes, text and keys. iOS Simulators
+    /// are view-only.
+    #[serde(default)]
+    pub accepts_input: bool,
+}
+
+/// A command-line tool the device hub uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceTool {
+    /// Android SDK Platform-Tools' `adb`: Android emulators and phones.
+    Adb,
+    /// The Android Emulator: starting AVDs.
+    Emulator,
+    /// Xcode's `xcrun simctl`: iOS Simulators, macOS only.
+    Simctl,
+}
+
+/// Whether a tool is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceToolState {
+    /// Found.
+    Found,
+    /// Not found on `PATH`, under `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the
+    /// usual SDK folder.
+    Missing,
+    /// It does not exist on this operating system (`simctl` off macOS).
+    Unsupported,
+}
+
+/// One tool's state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceToolStatus {
+    /// The tool.
+    pub tool: DeviceTool,
+    /// Whether it is there.
+    pub state: DeviceToolState,
+}
+
+/// The devices one connection sees, and the switches around them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DevicesView {
+    /// Settings → Labs → **Devices** on this computer. While off nothing is
+    /// listed and no tool runs.
+    pub enabled: bool,
+    /// Settings → Labs → **Agents can use devices**: the agents rein runs on
+    /// this computer see the `device_*` tools.
+    pub agent_tools: bool,
+    /// Each tool and whether it is there; empty while off.
+    #[serde(default)]
+    pub tools: Vec<DeviceToolStatus>,
+    /// The devices, Android first, running first.
+    #[serde(default)]
+    pub devices: Vec<DeviceSummary>,
+    /// What went wrong while listing, in the tools' own words (an `adb`
+    /// server that did not start, a `simctl` that needs Xcode).
+    #[serde(default)]
+    pub problems: Vec<String>,
+    /// Whether this connection may start, stop and send input to devices
+    /// (it holds the `terminal` scope).
+    #[serde(default)]
+    pub control: bool,
+    /// Whether this connection may change the switches (`admin`).
+    #[serde(default)]
+    pub editable: bool,
+}
+
+/// A key a device can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKey {
+    /// Home.
+    Home,
+    /// Back.
+    Back,
+    /// Recent apps.
+    Recents,
+    /// Enter / Return.
+    Enter,
+    /// Backspace.
+    Delete,
+}
+
+/// One input to a device. Positions are fractions of the screen as last
+/// shown, from `0.0` (left, top) to `1.0` (right, bottom), so they do not
+/// depend on how large the client draws it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeviceInput {
+    /// A tap.
+    Tap {
+        /// Across, 0 to 1.
+        x: f64,
+        /// Down, 0 to 1.
+        y: f64,
+    },
+    /// A drag from one point to another.
+    Swipe {
+        /// Start across, 0 to 1.
+        from_x: f64,
+        /// Start down, 0 to 1.
+        from_y: f64,
+        /// End across, 0 to 1.
+        to_x: f64,
+        /// End down, 0 to 1.
+        to_y: f64,
+        /// How long the drag takes, 50 to 5000 ms.
+        duration_ms: u32,
+    },
+    /// Text typed into the focused field: printable ASCII and new lines,
+    /// at most [`DEVICE_TEXT_MAX`] characters.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// One key.
+    Key {
+        /// The key.
+        key: DeviceKey,
+    },
+    /// Turns the screen between portrait and landscape.
+    Rotate,
+}
+
+/// Why a device's screen stopped coming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceStreamEnd {
+    /// Settings → Labs → **Devices** was turned off.
+    TurnedOff,
+    /// The device stopped or was unplugged.
+    DeviceGone,
+    /// Taking a still kept failing.
+    Failed {
+        /// The tool's own words.
+        message: String,
+    },
+}
+
+/// One device operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DevicesRequest {
+    /// List the devices and tools. Answered with
+    /// [`crate::ResponseBody::Devices`].
+    List,
+    /// Start an AVD (`avd:<name>`) or boot a Simulator. Answered with
+    /// [`crate::ResponseBody::Ack`] once it is starting; list again to see
+    /// it run.
+    Start {
+        /// The device.
+        device_id: String,
+    },
+    /// Stop a running emulator or Simulator. A phone cannot be stopped.
+    Stop {
+        /// The device.
+        device_id: String,
+    },
+    /// Watch a running device's screen. Answered with
+    /// [`crate::ResponseBody::DeviceWatch`]; stills follow as `device_frame`
+    /// binary frames on its stream id until [`Self::Unwatch`], the end of the
+    /// connection, or [`crate::ServerFrame::DeviceStreamEnded`].
+    Watch {
+        /// The device.
+        device_id: String,
+    },
+    /// Stop watching. Answered with [`crate::ResponseBody::Ack`].
+    Unwatch {
+        /// The stream id from `DeviceWatch`.
+        stream_id: u32,
+    },
+    /// Send one input to a running Android device.
+    Input {
+        /// The device.
+        device_id: String,
+        /// The input.
+        input: DeviceInput,
+    },
+    /// Change the Labs switches. A field left out stays as it is. Answered
+    /// with [`crate::ResponseBody::Devices`].
+    SetSettings {
+        /// Settings → Labs → **Devices**.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        enabled: Option<bool>,
+        /// Settings → Labs → **Agents can use devices**.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_tools: Option<bool>,
+    },
+}
+
+impl DevicesRequest {
+    /// The pairing scope a remote device needs to send this request.
+    ///
+    /// Seeing a device's screen is a read. Driving it, or starting and
+    /// stopping one, runs commands on the computer, so it needs what a
+    /// terminal needs.
+    pub fn required_scope(&self) -> crate::connect::PairScope {
+        use crate::connect::PairScope::{Admin, Terminal, View};
+        match self {
+            Self::List | Self::Watch { .. } | Self::Unwatch { .. } => View,
+            Self::Start { .. } | Self::Stop { .. } | Self::Input { .. } => Terminal,
+            Self::SetSettings { .. } => Admin,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::PairScope;
+
+    #[test]
+    fn driving_a_device_needs_the_terminal_scope() {
+        let id = || "emulator-5554".to_owned();
+        assert_eq!(DevicesRequest::List.required_scope(), PairScope::View);
+        assert_eq!(
+            DevicesRequest::Watch { device_id: id() }.required_scope(),
+            PairScope::View
+        );
+        assert_eq!(
+            DevicesRequest::Input {
+                device_id: id(),
+                input: DeviceInput::Tap { x: 0.5, y: 0.5 }
+            }
+            .required_scope(),
+            PairScope::Terminal
+        );
+        assert_eq!(
+            DevicesRequest::Start { device_id: id() }.required_scope(),
+            PairScope::Terminal
+        );
+        assert_eq!(
+            DevicesRequest::SetSettings {
+                enabled: Some(true),
+                agent_tools: None
+            }
+            .required_scope(),
+            PairScope::Admin
+        );
+    }
+
+    #[test]
+    fn inputs_read_as_tagged_json() {
+        let input: DeviceInput =
+            serde_json::from_value(serde_json::json!({"type": "key", "key": "home"})).unwrap();
+        assert_eq!(
+            input,
+            DeviceInput::Key {
+                key: DeviceKey::Home
+            }
+        );
+        let request: DevicesRequest =
+            serde_json::from_value(serde_json::json!({"type": "set_settings", "enabled": true}))
+                .unwrap();
+        assert_eq!(
+            request,
+            DevicesRequest::SetSettings {
+                enabled: Some(true),
+                agent_tools: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_device_without_the_newer_fields_still_reads() {
+        let device: DeviceSummary = serde_json::from_value(serde_json::json!({
+            "id": "emulator-5554",
+            "name": "Pixel 8",
+            "platform": "android",
+            "kind": "emulator",
+            "state": "running"
+        }))
+        .unwrap();
+        assert_eq!(device.os_version, None);
+        assert!(!device.accepts_input);
+    }
+
+    const _: () = assert!(DEVICE_FRAME_MAX_BYTES < 512 * 1024 - crate::BINARY_HEADER_LEN);
+}
