@@ -21,6 +21,7 @@ import { sameFolder } from "@/lib/paths";
 import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
+import { ThreadGroupDialogs } from "./ThreadGroupDialogs";
 
 /**
  * Mounted once by the shell: Move to project and Ask a side question (ADR-112).
@@ -39,6 +40,7 @@ export function ThreadExtrasDialogs() {
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
       {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
+      <ThreadGroupDialogs />
     </>
   );
 }

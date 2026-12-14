@@ -57,6 +57,7 @@ import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
 import type { HostId } from "./HostId";
+import type { HostLoad } from "./HostLoad";
 import type { HostSummary } from "./HostSummary";
 import type { HostUpdateFailure } from "./HostUpdateFailure";
 import type { ImportProgress } from "./ImportProgress";
@@ -334,6 +335,19 @@ thread_watch?: boolean,
  * reads the list again, as it always did.
  */
 daemon_boot_id?: string, 
+/**
+ * This machine's load warnings (ADR-140); later changes come as
+ * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
+ * that predates them omits it, and answers no `ForceStopAgent`.
+ */
+host_load?: HostLoad, 
+/**
+ * This machine's Thread groups switch (ADR-145), from a daemon that
+ * answers `SetThreadGroup`, `RenameThreadGroup` and
+ * `UngroupThreads`. An older daemon omits it: its threads have no
+ * groups and cannot join one.
+ */
+thread_groups?: boolean, 
 /**
  * The name this computer goes by on every device (ADR-141): the one a
  * person gave it, or else its host name. Present from a daemon that
@@ -1258,7 +1272,11 @@ task_id: ScheduleTaskId,
 /**
  * The path to post to, absent when the task has no webhook URL.
  */
-path: string | null, } | { "type": "thread_renamed", 
+path: string | null, } | { "type": "thread_group_changed", 
+/**
+ * How many of this computer's threads changed.
+ */
+threads: number, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
  */

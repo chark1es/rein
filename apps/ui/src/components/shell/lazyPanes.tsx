@@ -23,6 +23,7 @@ import {
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
+import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -559,20 +560,31 @@ export function SettingsPage(props: { section?: string | undefined }) {
 }
 
 /**
- * Move to project and Ask a side question (ADR-112). Nothing mounts until
- * one is asked for; while the code arrives, or when it did not, the dialog
- * already shows its title, so the person sees their click land.
+ * Move to project and Ask a side question (ADR-112), and the thread group
+ * dialogs (ADR-145). Nothing mounts until one is asked for; while the code
+ * arrives, or when it did not, the dialog already shows its title, so the
+ * person sees their click land.
  */
 export function ThreadExtrasDialogs() {
   const { t } = useTranslation(["sidebar", "thread"]);
   const moving = useMovingThread();
   const asking = useSideChatAsk();
-  const opener = useModalOpener(Boolean(moving || asking));
-  if (!moving && !asking) return null;
-  const title = moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle");
+  const grouping = useGroupDialog();
+  const opener = useModalOpener(Boolean(moving || asking || grouping));
+  if (!moving && !asking && !grouping) return null;
+  const title = moving
+    ? t("sidebar:extras.moveTitle")
+    : asking
+      ? t("thread:sideChat.askTitle")
+      : grouping?.kind === "rename"
+        ? t("sidebar:groups.renameDialog.title")
+        : grouping?.kind === "unpin"
+          ? t("sidebar:groups.unpin")
+          : t("sidebar:groups.dialog.addTitle");
   const close = () => {
     closeMoveThread();
     closeSideChatAsk();
+    closeGroupDialog();
   };
   const dismissError = () => {
     threadExtras.reset();

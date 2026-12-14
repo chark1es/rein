@@ -23,6 +23,7 @@ import {
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
+import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
   idleProjects,
@@ -35,6 +36,7 @@ import {
   useProjectListsLoading,
   useProjectNames,
 } from "@/features/projects/store";
+import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -44,6 +46,7 @@ import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
+import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 
 /**
@@ -180,13 +183,16 @@ export function PhoneInbox() {
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(all);
   const grouped = settings.groupByProject;
+  // Thread groups (ADR-145): a grouped thread stays with its group in Active.
+  const inGroups = useInGroups();
   const parts = useMemo(
     () =>
       inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
+        inGroup: (thread) => groupOf(thread, inGroups) !== null,
       }),
-    [inboxInput, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped, inGroups],
   );
   // In the flat inbox, offer folders only until the first thread exists.
   const groups = useProjectGroups(parts.active, all, true);
@@ -292,6 +298,9 @@ export function PhoneInbox() {
         )}
         <div className="h-4" />
       </div>
+      {/* Below the list, not over it: the pill's height comes out of the
+          list's, so the last section stays readable and tappable (ADR-140). */}
+      {noComputer ? null : <PhoneLoadGate />}
     </>
   );
 }

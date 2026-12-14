@@ -204,6 +204,61 @@
     "settled": "整理済み",
     "showMore_other": "さらに {{count, number}} 件を表示"
   },
+  "groups": {
+    "label": "グループ {{name}}",
+    "actionsLabel": "グループ {{name}} の操作",
+    "actionsTitle": "グループの操作",
+    "toggle": "{{name}} を開く/閉じる",
+    "rename": "グループ名を変更…",
+    "pin": "グループをピン留め",
+    "unpin": "グループのピン留めを外す",
+    "unpinConfirm": {
+      "title": "「{{name}}」のピン留めを外しますか？",
+      "body": "このグループでピン留めされたスレッドはすべて、それぞれのコンピューターで「ピン留め」から外れます。"
+    },
+    "newThread": "グループに新しいスレッド",
+    "ungroup": "グループを解除",
+    "urgency": {
+      "needsYou": "対応が必要",
+      "unread": "未読",
+      "working": "作業中"
+    },
+    "addToGroup": "グループに追加…",
+    "moveToGroup": "別のグループへ移動…",
+    "removeFromGroup": "グループから外す",
+    "dialog": {
+      "addTitle": "グループに追加",
+      "moveTitle": "別のグループへ移動",
+      "description": "グループは、同じ目的のスレッドをプロジェクトやコンピューターをまたいでまとめます。",
+      "search": "グループ名",
+      "placeholder": "グループを探すか、新しいグループの名前を入力",
+      "create": "グループ「{{name}}」を作成",
+      "createShort": "グループを作成",
+      "none": "グループはまだありません。名前を入力すると作成できます。",
+      "noMatch": "その名前のグループはありません。下から作成できます。",
+      "add": "追加",
+      "move": "移動"
+    },
+    "renameDialog": {
+      "title": "グループ名を変更",
+      "description": "新しい名前は、このグループのスレッドがあるすべてのコンピューターに表示されます。",
+      "name": "名前",
+      "save": "変更"
+    },
+    "draft": "{{name}} に参加",
+    "draftRemove": "グループの外で開始",
+    "draftSkipped": "{{name}} の外で始まります。このコンピューターではスレッドグループがオフです。",
+    "toasts": {
+      "joinFailed": "スレッドをグループに追加できませんでした",
+      "leaveFailed": "スレッドをグループから外せませんでした",
+      "renameFailed": "グループ名を変更できませんでした",
+      "ungroupFailed": "グループを解除できませんでした",
+      "noComputer": "このグループのコンピューターがオンラインでないため、スレッドを開始できません。",
+      "notSaved": "オフラインのコンピューター向けのグループの変更をこのデバイスに保存できません",
+      "notSavedHow": "rein を開いている間は、コンピューターがオンラインに戻ると届きます。rein を閉じると失われます。"
+    },
+    "count_other": "{{count, number}} 件のスレッド"
+  },
   "menu": {
     "pin": "スレッドをピン留め",
     "unpin": "ピン留めを外す",
@@ -269,7 +324,9 @@
       "settle": "整理",
       "unsettle": "整理を解除",
       "wake": "スヌーズを解除",
-      "reorder": "並べ替え"
+      "reorder": "並べ替え",
+      "group": "グループに追加",
+      "ungroup": "グループから外す"
     }
   },
   "arrange": {
@@ -324,6 +381,52 @@
     "moveNote": "スレッドが作成したワークツリーを含め、ファイルはそのまま残ります。次のターンは、これまでの会話を引き継いだ新しいセッションでそこから始まります。",
     "moveChatNote": "チャットのフォルダーはそのまま残ります。そのフォルダーでプロジェクトとして続けるには、「プロジェクトにする」を選んでください。",
     "move": "移動"
+  },
+  "load": {
+    "label": "コンピューターの負荷",
+    "title": {
+      "memory": {
+        "elevated": "メモリが不足しています",
+        "severe": "メモリがほぼ残っていません"
+      },
+      "disk": {
+        "elevated": "ディスクの空きが不足しています",
+        "severe": "ディスクの空きがほぼありません"
+      },
+      "cpu": {
+        "elevated": "負荷が高すぎます",
+        "severe": "負荷が非常に高くなっています"
+      }
+    },
+    "memoryFree": "メモリの残り {{size}}",
+    "diskFree": "ディスクの空き {{size}}",
+    "cpuWaiting": "処理が CPU を待っています",
+    "onComputers": "{{computers}} で発生",
+    "heaviest": "使用量の多いもの",
+    "agentOf": "{{harness}} エージェント",
+    "cores_other": "{{cores}} コア",
+    "stop": "停止",
+    "stopping": "停止中…",
+    "stopped": "停止しました",
+    "stopLabel": "「{{title}}」のエージェントを停止",
+    "stopConfirmTitle": "このエージェントを停止しますか？",
+    "stopConfirmBody": "{{computer}} の「{{title}}」のエージェントを停止します。実行中のターンは終了し、起動したプロセスもすべて閉じられます。スレッドは残り、次にメッセージを送るとエージェントがまた起動します。",
+    "stopFailed": "「{{title}}」のエージェントを停止できませんでした",
+    "showDetails": "使用量の多いエージェントを表示",
+    "hideDetails": "エージェントを隠す",
+    "hideMenu": "この通知を隠す",
+    "hide": "隠す",
+    "hideUntilClear": "解消するまで",
+    "hideHour": "1 時間",
+    "hideTomorrow": "明日まで",
+    "hideUntilClearLong": "解消するまで隠す",
+    "hideHourLong": "1 時間隠す",
+    "hideTomorrowLong": "明日まで隠す",
+    "swipeHint": "通知を横にスワイプすると、解消するまで隠せます。",
+    "pillLabel": "{{title}}。{{details}}。詳細を表示",
+    "rowMemory": "メモリ不足の中で {{size}} を使用中",
+    "rowMemoryOverloaded": "負荷が高い中で {{size}} のメモリを使用中",
+    "rowCpu_other": "負荷が高い中で {{cores}} コアを使用中"
   },
   "settingsNav": {
     "back": "スレッドに戻る",

@@ -55,6 +55,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
@@ -92,6 +93,7 @@ import {
   useRemote,
 } from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
+import { useInGroups } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -118,6 +120,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
@@ -766,13 +769,16 @@ function ThreadsSidebar() {
   const anyOnline = useAnyMachineOnline();
 
   const grouped = settings.groupByProject;
+  // Thread groups (ADR-145): a grouped thread stays with its group in Active.
+  const inGroups = useInGroups();
   const parts = useMemo(
     () =>
       inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
+        inGroup: (thread) => groupOf(thread, inGroups) !== null,
       }),
-    [inboxInput, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped, inGroups],
   );
   const [dragging, setDragging] = useProjectDrag();
   // Empty folders are entry points before the first thread. Once a thread
@@ -963,6 +969,8 @@ function ThreadsSidebar() {
           />
         )}
       </div>
+
+      <SidebarLoadGate />
 
       <SidebarUpdatePill />
 

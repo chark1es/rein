@@ -7,6 +7,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **A notice when a computer runs short.** When one of your computers is low on memory or disk
+  space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
+  and names the computer. It lists the agents using the most, with a **Stop** that ends one to
+  free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
+  until tomorrow; a worse problem shows again. A message queued behind a stopped agent runs
+  once, on a fresh agent (with the conversation, for a harness that cannot resume one), and Stop
+  only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
+  every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
+  your other programs when memory runs out. See docs/load-warnings.md.
+
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.
@@ -14,6 +24,16 @@ All notable changes to rein are recorded here. The format follows
   keeps the name. A name you gave a computer's row in Settings → Devices before this becomes the
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
+- **Thread groups (Labs).** Turn on **Settings → Labs → Thread groups** for a computer to keep
+  threads with a shared goal together in the sidebar, across projects and computers, as in T3
+  Code. Add a thread from its menu, the palette or by dragging it onto a group; take it out the
+  same way. A group's heading folds away and then says its most urgent status, and its menu
+  renames it, pins it, starts a new thread in it or ungroups it. Forks join their source's group.
+  A group whose threads are all settled is no longer offered. Each computer has its own switch,
+  and turning it on changes nothing else there. A rename, an ungroup or a group pin reaches
+  every online computer at once and a computer that was offline when it is back and has sent its
+  up-to-date list; an ungroup delivered late leaves threads added to the group since, and a
+  late pin skips a thread that left the group. Unpin group offers one Undo for the whole group.
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and

@@ -52,6 +52,11 @@
       "reason": "Image annotation canvas belongs in its own lazy chunk"
     },
     {
+      "id": "LoadNotice",
+      "modules": ["src/features/hostLoad/LoadNotice.tsx", "src/features/hostLoad/loadNotice.css"],
+      "reason": "The load notice loads through LoadGate only when a computer warns (ADR-140)"
+    },
+    {
       "id": "lib/client/mock",
       "modules": ["src/lib/client/mock.ts"],
       "reason": "Demo/mock daemon fixtures must stay in their dynamic chunk"
