@@ -3851,6 +3851,7 @@ mod tests {
             start_id: None,
             waits: Vec::new(),
             title_generating: false,
+            suggested_prompt: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,

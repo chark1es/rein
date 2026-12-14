@@ -157,7 +157,9 @@
       "moveMenu": "Moverse por el menú @ o /",
       "insert": "Insertar el elemento resaltado",
       "closeMenu": "Cerrar el menú @ o /",
-      "closeDialog": "Cerrar un diálogo o volver"
+      "closeDialog": "Cerrar un diálogo o volver",
+      "acceptSuggestion": "Usar la indicación sugerida",
+      "dismissSuggestion": "Descartar la indicación sugerida"
     }
   }
 }

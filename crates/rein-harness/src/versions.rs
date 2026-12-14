@@ -309,6 +309,15 @@ pub fn is_newer(latest: &str, installed: &str) -> bool {
     }
 }
 
+/// Whether `installed` is `minimum` or newer. A version that does not parse
+/// is not.
+pub fn at_least(installed: &str, minimum: &str) -> bool {
+    match (version_parts(installed), version_parts(minimum)) {
+        (Some(installed), Some(minimum)) => installed >= minimum,
+        _ => false,
+    }
+}
+
 fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
     let core = version.split(['-', '+']).next()?.trim();
     let mut parts = core.split('.');

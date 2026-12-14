@@ -436,6 +436,7 @@ export type * from "./SubagentRequest";
 export type * from "./SubagentResult";
 export type * from "./SubagentState";
 export type * from "./SubagentView";
+export type * from "./SuggestedPrompt";
 export type * from "./TerminalExit";
 export type * from "./TerminalExitNotice";
 export type * from "./TerminalId";
