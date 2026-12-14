@@ -395,7 +395,7 @@ flowchart TD
     C -- "Add project…" --> F["Add project dialog"] -- "project added" --> D
     D --> G["Composer: task, harness, model, effort, mode"]
     E --> G
-    G --> H["Branch toolbar: Local or New worktree (git projects), From origin"]
+    G --> H["Row under the composer: computer, Local or New worktree (git projects), From origin, permission"]
     H --> I["Start ⌘⏎"]
     I -- "remote unreachable" --> J["Stays in the draft: Try again / Start from local branch"]
     I --> K["Thread opens; draft closes"]
@@ -418,26 +418,61 @@ name and its path; with projects on more than one host, the host too:
 +---------------------------------------------------------------+
 ```
 
-**Draft** — the main view, like T3 Code's draft chat. The header names the
-project (a button back to the chooser); the composer carries the controls;
-the branch toolbar sits under it. The model control is one picker (harness
-logo, model, reasoning level) that starts on what the harness reports as its
-defaults; an untouched draft sends neither, so the harness's own configuration
-decides:
+**Draft** — the main view, laid out like T3 Code's draft hero (ADR-139). The
+header reads "‹project› / New thread". The heading asks "What should we build
+in ‹project›?"; the project in it is the picker (a searchable list under it on
+a desktop, the chooser on a phone), and "or start without a project" sits
+under it. The composer's top sits 5rem above the middle of the view, with the
+heading above it and notices below it, so neither moves it. The row under the
+composer holds the computer, Local or New worktree, From origin and the
+permission mode. The model control is one picker (harness logo, model,
+reasoning level) that starts on what the harness reports as its defaults; an
+untouched draft sends neither, so the harness's own configuration decides:
 
 ```
-+-- New thread / [api v] -------------------------------- [x] --+
-|                                                               |
-|  api                                                          |
-|  Works in ~/code/api on atlas.                                |
-|  +---------------------------------------------------------+  |
-|  | Describe the task. Use @ for files and hosts, …          |  |
-|  |                                                         |  |
-|  | [clip] [(C) Opus 5.5 · High v] [Mode v]               (^)|  |
-|  +---------------------------------------------------------+  |
-|  [atlas v] [Local|New worktree] [branch (optional)] From origin [on]   ⌘⏎ start |
-+---------------------------------------------------------------+
++-- api / New thread -------------------------------------- [x] --+
+|                                                                 |
+|              What should we build in api?                       |
+|                 or start without a project                      |
+|  +-----------------------------------------------------------+  |
+|  | Ask anything. @ files and hosts, / commands               |  |
+|  |                                                           |  |
+|  | [clip] [@] [wand]          [(C) Opus 5.5 · High v] [mic] (^)|
+|  +-----------------------------------------------------------+  |
+|   [atlas v] | [Local v]                  From origin [on] [mode]|
++-----------------------------------------------------------------+
 ```
+
+When the heading does not fit on one line (or the window is under 1024 px), it
+stacks: "What should we build?" over the project. A chat reads "What should we
+work on?" over a **No project** picker. In a narrow box the composer's
+trailing controls (the stash, the model, the mic and Start) move together to a
+second row on the right; Start never shrinks, and the stash keeps only its
+icon. While a start runs, the desktop composer slides to the bottom of the
+view, where the thread's composer will be.
+
+On a phone the nav bar's back button names the screen under the draft:
+"‹ Inbox" over the inbox, "‹ Back" over a thread. The heading sits a third of
+the way down the free space with "on ‹machine› ›" under it (a monitor icon, as
+on T3's phone app). Local or New worktree sits over the composer at the
+bottom, as one tap that switches between them (its icon and the mode, no
+menu; it is named by the word it shows, and it and its chords are locked
+while a start runs). The box asks "Ask anything" and attaches with a plus. Like T3's, the
+draft measures the room the heading has between the nav bar and the dock (the
+keyboard, files and a long prompt all take from it): when the heading, its
+row and its padding would not fit, it goes compact (no heading; the project
+and machine sit over the composer) and it comes back only with room to spare,
+so the two never alternate. The first paint guesses from the window (440 px
+or less is compact). Everything over the box (notices, the project and
+machine when compact, where the agent works, attached files and reference
+chips) scrolls in one area that takes what the box and its controls row
+leave; those never shrink, so Start is never covered. When a start from
+origin is refused, its Retry and Start from local branch scroll into view.
+A long project name is shortened inside the heading's sentence, with the "…"
+right against the words after it (its full name in a tooltip). A refused
+start's actions scroll into view on the desktop too, without taking the
+cursor out of the box. The phone's model and permission row, when wider than
+the screen, fades at its trailing edge to show it scrolls sideways.
 
 On a phone the chooser and the draft are full screen, and the composer's
 controls are one row that scrolls sideways so Start stays in reach.

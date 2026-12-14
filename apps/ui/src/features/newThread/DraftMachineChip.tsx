@@ -1,3 +1,5 @@
+import type { TFunction } from "i18next";
+import { MonitorIcon } from "lucide-react";
 import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
@@ -14,6 +16,25 @@ import {
 } from "@/lib/store/appStore";
 
 /**
+ * How the draft names its computer, after T3 Code: a muted monitor, and on a
+ * phone "on ‹machine›" with a right chevron (its machine control under the
+ * heading).
+ */
+export function machineTrigger(phone: boolean, t: TFunction<"dialogs">) {
+  return {
+    leading: (
+      <MonitorIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+    ),
+    ...(phone
+      ? {
+          format: (machine: string) => t("newThread.onMachine", { machine }),
+          chevron: "right" as const,
+        }
+      : {}),
+  };
+}
+
+/**
  * Which computer the draft starts on, while more than one is connected
  * (ADR-134): the computers its project is on (every connected one for a
  * chat), in the composer controls' style. Choosing another moves the draft
@@ -26,11 +47,14 @@ export function DraftMachineChip({
   preset,
   text,
   fallback,
+  phone = false,
 }: {
   preset: NewThreadTarget | null;
   /** What is typed now, carried to the other computer's empty draft. */
   text: string;
   fallback: ReactNode;
+  /** Named the way the phone's heading names it. */
+  phone?: boolean;
 }) {
   const { t } = useTranslation("dialogs");
   const focus = useApp((state) => state.focus);
@@ -93,7 +117,8 @@ export function DraftMachineChip({
       groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
       side="top"
       align="start"
-      triggerClassName="q-model -ms-1.5"
+      triggerClassName="q-model"
+      {...machineTrigger(phone, t)}
       onChange={(value) => {
         if (value === "" || value === focus) return;
         const place = places.find((candidate) => candidate.machine === value);
