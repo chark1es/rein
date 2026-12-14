@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
+import { draftGroupTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {
@@ -244,13 +245,17 @@ export function useProjectChooser(
             host: splitThreadId(row.project.host).threadId,
             workspace: row.project.path,
           },
-          group ? { places: placesOf(group), project: group.key } : {},
+          {
+            ...(group ? { places: placesOf(group), project: group.key } : {}),
+            // A draft moving to another project keeps its group (ADR-145).
+            ...draftGroupTo(machine),
+          },
         );
         onClose();
         return;
       }
       case "chat":
-        openNewChat();
+        openNewChat(draftGroupTo);
         onClose();
         return;
       case "add":

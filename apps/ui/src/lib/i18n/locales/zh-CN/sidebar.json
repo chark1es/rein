@@ -246,6 +246,7 @@
     },
     "draft": "将加入 {{name}}",
     "draftRemove": "在分组外开始",
+    "draftSkipped": "将在 {{name}} 之外开始。这台电脑已关闭线程分组。",
     "toasts": {
       "joinFailed": "无法把线程加入分组",
       "leaveFailed": "无法把线程移出分组",

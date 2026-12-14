@@ -1377,6 +1377,53 @@ describe("NewThreadView drafts", () => {
     );
   });
 
+  describe("New thread in group (ADR-145)", () => {
+    const launch = { id: "g1", name: "Launch", named_at: "2026-12-13T08:00:00.000Z" };
+    const groupsSwitch = mock.state as unknown as { threadGroups?: boolean | null };
+    afterEach(() => {
+      delete groupsSwitch.threadGroups;
+    });
+
+    async function startDraft(): Promise<void> {
+      mock.createThread.mockResolvedValue(true);
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "plan the launch" } });
+    }
+
+    it("starts a draft carried from another computer in its group", async () => {
+      groupsSwitch.threadGroups = true;
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        group: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      await startDraft();
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ group: launch });
+    });
+
+    it("starts outside the group on a computer with groups off, and says so", async () => {
+      groupsSwitch.threadGroups = false;
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        groupSkipped: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      await startDraft();
+      expect(
+        screen.getByText("Starts outside Launch. This computer has thread groups off."),
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
+    });
+  });
+
   it("leaves the attachments of a draft opened for another project while a start ran", async () => {
     let finish: (ok: boolean) => void = () => undefined;
     mock.createThread.mockImplementation(

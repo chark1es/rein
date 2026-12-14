@@ -65,6 +65,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
+import { draftGroupOf, dropDraftGroup, groupsOnDraft } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
@@ -347,9 +348,14 @@ export function NewThreadView() {
 
   const preset = useApp((state) => state.ui.newThreadPreset);
   // **New thread in group** (ADR-145): the person can still start it outside
-  // the group; a new draft asks again.
+  // the group, and a move to another computer or project keeps that; a new
+  // draft asks again. On a computer that does not list groups, it starts
+  // outside the group and says so.
   const [groupDropped, setGroupDropped] = useState<object | null>(null);
-  const draftGroup = preset?.group && groupDropped !== preset ? preset.group : null;
+  const groupsHere = useApp((state) => groupsOnDraft(preset?.machine, state));
+  const ownGroup = groupDropped === preset ? null : draftGroupOf(preset);
+  const draftGroup = ownGroup && groupsHere ? ownGroup : null;
+  const skippedGroup = ownGroup && !groupsHere ? ownGroup : null;
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -1679,7 +1685,13 @@ export function NewThreadView() {
   // What T3 Code shows as banners: under the composer on a desktop, out of
   // the composer's way; over the controls on a phone.
   const notes =
-    !selectedHost || originError || draftGroup || (savedStart && !starting) || note || starting ? (
+    !selectedHost ||
+    originError ||
+    draftGroup ||
+    skippedGroup ||
+    (savedStart && !starting) ||
+    note ||
+    starting ? (
       <div className="q-draft-notes">
         {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
         {originError ? (
@@ -1712,10 +1724,20 @@ export function NewThreadView() {
               className="q-ibtn"
               aria-label={t("sidebar:groups.draftRemove")}
               title={t("sidebar:groups.draftRemove")}
-              onClick={() => setGroupDropped(preset)}
+              onClick={() => {
+                if (preset) dropDraftGroup(preset);
+                setGroupDropped(preset);
+              }}
             >
               <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             </button>
+          </p>
+        ) : skippedGroup ? (
+          <p className="q-nt-group">
+            <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
+            <span className="min-w-0 truncate">
+              {t("sidebar:groups.draftSkipped", { name: skippedGroup.name })}
+            </span>
           </p>
         ) : null}
         {savedStart && !starting ? (

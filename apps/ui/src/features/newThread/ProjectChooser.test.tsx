@@ -34,6 +34,10 @@ const mock = vi.hoisted(() => ({
   closeNewThreadChooser: vi.fn(),
 }));
 
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+vi.mock("@/features/threads/groups", () => ({ draftGroupTo: () => ({}) }));
+
 vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: (state: typeof mock.state) =>
     state.focus === null ? [] : [state.focus, ...Object.keys(state.elsewhere)],

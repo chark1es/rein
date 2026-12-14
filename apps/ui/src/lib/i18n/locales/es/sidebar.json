@@ -258,6 +258,7 @@
     },
     "draft": "Se une a {{name}}",
     "draftRemove": "Empezarlo fuera del grupo",
+    "draftSkipped": "Empieza fuera de {{name}}. Este ordenador tiene los grupos de hilos desactivados.",
     "toasts": {
       "joinFailed": "No se pudo añadir el hilo al grupo",
       "leaveFailed": "No se pudo quitar el hilo de su grupo",

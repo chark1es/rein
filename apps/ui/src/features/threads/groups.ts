@@ -21,6 +21,7 @@ import {
   claimThreadUndo,
   clientFor,
   getState,
+  type NewThreadTarget,
   openNewThreadOn,
   patchMachine,
   pinThread,
@@ -499,6 +500,51 @@ export function startThreadInGroup(group: MergedGroup): boolean {
       : { machine: key, host: own.host, workspace: own.project_path ?? own.workspace_path },
     { group: asGroup(group) },
   );
+}
+
+/**
+ * Whether the computer a draft is for lists groups. With no computer in
+ * front (one computer, before any machine key), the store's own switch.
+ */
+export function groupsOnDraft(
+  machine: MachineKey | undefined,
+  state: AppState = getState(),
+): boolean {
+  if (machine === undefined || state.focus === null) return state.threadGroups === true;
+  return groupsOnMachine(machine, state);
+}
+
+/** Drafts the person took out of their group (ADR-145); a move keeps that. */
+const droppedDrafts = new WeakSet<NewThreadTarget>();
+
+/** The person chose to start this draft outside its group. */
+export function dropDraftGroup(preset: NewThreadTarget): void {
+  droppedDrafts.add(preset);
+}
+
+/**
+ * The group a draft would join, whether or not its computer lists groups
+ * now: the one it was opened in, or carried from another computer that
+ * did; none once the person took it out.
+ */
+export function draftGroupOf(preset: NewThreadTarget | null): ThreadGroup | null {
+  if (!preset || droppedDrafts.has(preset)) return null;
+  return preset.group ?? preset.groupSkipped ?? null;
+}
+
+/**
+ * What the open draft takes along when it moves to another computer or
+ * project (ADR-145): its group, where that computer lists groups; where it
+ * does not (switched off, or a daemon from before them), the group only as
+ * the note that it starts outside it, so a move back joins again.
+ */
+export function draftGroupTo(
+  machine: MachineKey,
+  state: AppState = getState(),
+): Pick<NewThreadTarget, "group" | "groupSkipped"> {
+  const group = state.ui.newThreadOpen ? draftGroupOf(state.ui.newThreadPreset) : null;
+  if (!group) return {};
+  return groupsOnDraft(machine, state) ? { group } : { groupSkipped: group };
 }
 
 // ---------------------------------------------------------------------------

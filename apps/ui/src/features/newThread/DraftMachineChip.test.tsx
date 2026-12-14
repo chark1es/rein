@@ -22,6 +22,10 @@ const app = vi.hoisted(() => ({
   openNewThreadOn: vi.fn((_place: unknown, _extra?: unknown) => true),
 }));
 
+// What a moving draft takes along (its group) has its own test, on the real
+// store (groups.store.test.ts).
+vi.mock("@/features/threads/groups", () => ({ draftGroupTo: () => ({}) }));
+
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(app.state),
   connectedMachines: (state: typeof app.state) => state.connected,

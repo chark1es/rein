@@ -989,6 +989,11 @@ export type NewThreadTarget = (
   machine?: MachineKey;
   /** **New thread in group** (ADR-145): the group the thread joins when it starts. */
   group?: ThreadGroup;
+  /**
+   * The group a draft moved here from a computer that lists groups, on one
+   * that does not: it starts outside it, and says so.
+   */
+  groupSkipped?: ThreadGroup;
 };
 
 /**
@@ -1109,11 +1114,12 @@ export function draftPlaceOf(
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
-  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group"> = {},
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry" | "group" | "groupSkipped"> = {},
 ): boolean {
   const rest = {
     machine: place.machine,
     ...(extra.group ? { group: extra.group } : {}),
+    ...(extra.groupSkipped ? { groupSkipped: extra.groupSkipped } : {}),
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
@@ -1147,7 +1153,10 @@ export function chatPlaces(state: AppState = getState()): NewThreadPlace[] {
  * while it is online, ADR-115), with every other connected computer offered
  * in the draft.
  */
-export function openNewChat(): boolean {
+export function openNewChat(
+  /** What the draft takes along to the computer it opens on (its group, ADR-145). */
+  carried?: (machine: MachineKey) => Pick<NewThreadTarget, "group" | "groupSkipped">,
+): boolean {
   const state = getState();
   const places = chatPlaces(state);
   const preferred = defaultNewThreadMachine(
@@ -1157,7 +1166,7 @@ export function openNewChat(): boolean {
   );
   const place = places.find((candidate) => candidate.machine === preferred) ?? places[0];
   if (!place) return false;
-  return openNewThreadOn(place, { places });
+  return openNewThreadOn(place, { places, ...carried?.(place.machine) });
 }
 
 export function closeNewThreadChooser(): void {

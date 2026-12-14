@@ -252,6 +252,7 @@
     },
     "draft": "Joins {{name}}",
     "draftRemove": "Start it outside the group",
+    "draftSkipped": "Starts outside {{name}}. This computer has thread groups off.",
     "toasts": {
       "joinFailed": "Couldn’t add the thread to the group",
       "leaveFailed": "Couldn’t take the thread out of its group",

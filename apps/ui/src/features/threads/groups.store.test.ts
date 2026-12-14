@@ -123,6 +123,36 @@ vi.mock("@/lib/platform/phoneStart", async (importOriginal) => ({
   needsComputer: () => false,
 }));
 
+// The draft's computer picker as plain buttons: the tests below are about
+// where a choice sends the draft, not the menu itself.
+vi.mock("@/components/thread/CompactPicker", () => ({
+  CompactPicker: ({
+    groups,
+    onChange,
+  }: {
+    groups: Array<{ options: Array<{ value: string; label: string; disabled?: boolean }> }>;
+    onChange: (value: string) => void;
+  }) =>
+    createElement(
+      "div",
+      null,
+      groups.flatMap((group) =>
+        group.options.map((option) =>
+          createElement(
+            "button",
+            {
+              key: option.value,
+              type: "button",
+              disabled: option.disabled,
+              onClick: () => onChange(option.value),
+            },
+            option.label,
+          ),
+        ),
+      ),
+    ),
+}));
+
 import type { ReinClient } from "@/lib/client/client";
 
 type Store = typeof import("@/lib/store/appStore");
@@ -978,6 +1008,64 @@ describe("thread group writes across computers (ADR-145)", () => {
       // The desktop's row names its thread by the plain id.
       await store.pinThread("t_desk");
       expect(undo.currentUndoNotice()).toEqual({ action: "unpinned", count: 1 });
+    });
+  });
+
+  describe("New thread in group, moved to another computer", () => {
+    /** Both members are chats, so the draft can start on either computer. */
+    async function chatDraft() {
+      store.upsertThreadOn(
+        store.getState().focus,
+        thread("t_desk", "host_desk", { ...member(T2), chat: true }),
+      );
+      store.upsertThreadOn(LAPTOP, thread("t_lap", "host_laptop", { ...member(T1), chat: true }));
+      expect(groups.startThreadInGroup(group())).toBe(true);
+      await settle();
+      const preset = store.getState().ui.newThreadPreset;
+      expect(preset).toMatchObject({ chat: true, group: { id: "g1" } });
+      expect(preset?.machine).not.toBe(LAPTOP);
+      const { DraftMachineChip } = await import("@/features/newThread/DraftMachineChip");
+      render(createElement(DraftMachineChip, { preset, text: "Plan the launch", fallback: null }));
+      return preset;
+    }
+
+    async function pickLaptop(): Promise<void> {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Laptop" }));
+      });
+      await settle();
+    }
+
+    it("keeps the group when the draft moves to a computer that lists groups", async () => {
+      await chatDraft();
+      await pickLaptop();
+      const moved = store.getState().ui.newThreadPreset;
+      expect(moved).toMatchObject({ machine: LAPTOP, carry: "Plan the launch" });
+      expect(moved?.group?.id).toBe("g1");
+      expect(groups.draftGroupOf(moved)?.id).toBe("g1");
+    });
+
+    it("keeps the person's choice to start outside the group", async () => {
+      const preset = await chatDraft();
+      if (preset) groups.dropDraftGroup(preset);
+      await pickLaptop();
+      const moved = store.getState().ui.newThreadPreset;
+      expect(moved?.machine).toBe(LAPTOP);
+      expect(groups.draftGroupOf(moved)).toBeNull();
+    });
+
+    it("leaves the group behind on a computer with groups off, and joins again on the way back", async () => {
+      for (const listener of clientNamed("laptop").handlers.groups) listener(false);
+      await settle();
+      const preset = await chatDraft();
+      await pickLaptop();
+      const moved = store.getState().ui.newThreadPreset;
+      expect(moved?.machine).toBe(LAPTOP);
+      expect(moved?.group).toBeUndefined();
+      expect(moved?.groupSkipped?.id).toBe("g1");
+      expect(groups.draftGroupTo(preset?.machine as string)).toEqual({
+        group: expect.objectContaining({ id: "g1" }),
+      });
     });
   });
 

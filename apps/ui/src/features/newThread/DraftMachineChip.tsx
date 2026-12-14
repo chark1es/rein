@@ -4,6 +4,7 @@ import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { placesOf, useProjectGroups } from "@/features/projects/store";
+import { draftGroupTo } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
 import {
@@ -127,6 +128,8 @@ export function DraftMachineChip({
           places,
           ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),
           ...(text.trim() ? { carry: text } : {}),
+          // **New thread in group** (ADR-145): the group comes along.
+          ...draftGroupTo(place.machine),
         });
       }}
     />
