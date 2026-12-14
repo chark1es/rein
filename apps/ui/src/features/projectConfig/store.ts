@@ -206,9 +206,52 @@ export async function revokeProjectConfig(view: ProjectConfigView): Promise<void
   }
 }
 
+/** Counts run writes, so a listing knows which runs changed after it was asked. */
+let runWrite = 0;
+/** The write that last touched each run. */
+const runWritten = new Map<string, number>();
+
 /** Keeps a run's latest state; for this feature's lazily loaded parts. */
 export function putRun(run: ProjectActionRun, client: ReinClient): void {
+  runWrite += 1;
+  runWritten.set(run.run_id, runWrite);
   set((current) => ({ runs: { ...current.runs, [run.run_id]: { ...run, client } } }));
+}
+
+/** A mark to pass to {@link reconcileRuns} for a listing asked now. */
+export function runsMark(): number {
+  return runWrite;
+}
+
+/**
+ * Makes `threadId`'s runs from `client` what the daemon listed, as of `mark`
+ * (taken when the listing was asked). A run it no longer lists is forgotten:
+ * the daemon restarted or let it go, so its terminal is gone and its status
+ * can't be trusted. A run whose frame arrived after `mark` is newer than the
+ * listing and stays as that frame said.
+ */
+export function reconcileRuns(
+  client: ReinClient,
+  threadId: string,
+  listed: ProjectActionRun[],
+  mark: number,
+): void {
+  const newer = (runId: string) => (runWritten.get(runId) ?? 0) > mark;
+  set((current) => {
+    const runs = { ...current.runs };
+    for (const [runId, run] of Object.entries(runs)) {
+      if (run.client !== client || run.thread_id !== threadId || newer(runId)) continue;
+      delete runs[runId];
+      runWritten.delete(runId);
+    }
+    for (const run of listed) {
+      if (newer(run.run_id)) continue;
+      runWrite += 1;
+      runWritten.set(run.run_id, runWrite);
+      runs[run.run_id] = { ...run, client };
+    }
+    return { runs };
+  });
 }
 
 /**
@@ -246,5 +289,6 @@ onProjectActionFrame((event, source) => {
 export function resetProjectConfigForTests(): void {
   state = { entries: {}, runs: {}, defaults: null, reviewing: null };
   written.clear();
+  runWritten.clear();
   for (const listener of [...listeners]) listener();
 }

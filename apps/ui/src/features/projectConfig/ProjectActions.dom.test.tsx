@@ -14,6 +14,8 @@ let runError: ReinRequestError | null = null;
 let route: { kind: string; threadId?: string } = { kind: "thread", threadId: "thread_1" };
 /** What `list_project_action_runs` answers with. */
 let listed: ProjectActionRun[] = [];
+/** Runs while `list_project_action_runs` is in flight, when set. */
+let whileListing: (() => void) | null = null;
 
 const client = {
   projectConfig: true,
@@ -35,8 +37,11 @@ const client = {
         return { type: "project_config", view };
       case "get_project_config_defaults":
         return { type: "project_config_defaults", defaults: {} };
-      case "list_project_action_runs":
-        return { type: "project_action_runs", runs: listed };
+      case "list_project_action_runs": {
+        const runs = listed;
+        whileListing?.();
+        return { type: "project_action_runs", runs };
+      }
       case "run_project_action":
         if (runError) throw runError;
         return {
@@ -104,11 +109,11 @@ import { emitProjectActionFrame, setFrameFront } from "@/lib/client/frames";
 import { openThread } from "@/lib/store/appStore";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
 import { resetNoticesForTests, showRunOutput } from "./notices";
-import { runProjectAction } from "./ProjectActionsItems";
+import { loadThreadRuns, runProjectAction } from "./ProjectActionsItems";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
-import { resetProjectConfigForTests } from "./store";
+import { getProjectConfigState, resetProjectConfigForTests } from "./store";
 
 const summary = {
   thread_id: "thread_1",
@@ -161,6 +166,7 @@ beforeEach(() => {
   runError = null;
   route = { kind: "thread", threadId: "thread_1" };
   listed = [];
+  whileListing = null;
   vi.mocked(openThread).mockClear();
   resetProjectConfigForTests();
   resetNoticesForTests();
@@ -319,6 +325,52 @@ describe("project actions", () => {
         item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"),
       ).toBe(true);
     });
+  });
+
+  it("forgets runs a restarted daemon no longer lists, so no dead output is offered", async () => {
+    setFrameFront(null);
+    view = { ...file(), trust: "trusted" };
+    const cached: ProjectActionRun = {
+      run_id: "run_8",
+      host: "host_1",
+      thread_id: "thread_1",
+      action: "Setup",
+      command: "bun install",
+      trigger: "worktree_create",
+      cwd: "/work",
+      terminal_id: "term_8",
+      started_at: "2026-01-01T00:00:00Z",
+    };
+    act(() => emitProjectActionFrame(client, { run: cached }));
+    // The daemon restarted: its run history is empty.
+    listed = [];
+    render(<ProjectActionsMenu summary={summary} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Project actions" }));
+    await waitFor(() =>
+      expect(requests.some((r) => r.type === "list_project_action_runs")).toBe(true),
+    );
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: /^Setup/ })).toBeNull());
+    expect(getProjectConfigState().runs.run_8).toBeUndefined();
+  });
+
+  it("keeps a run's frame that arrived while its listing was in flight", async () => {
+    setFrameFront(null);
+    const started: ProjectActionRun = {
+      run_id: "run_9",
+      host: "host_1",
+      thread_id: "thread_1",
+      action: "Dev",
+      command: "bun dev",
+      trigger: "manual",
+      cwd: "/work",
+      terminal_id: "term_9",
+      started_at: "2026-01-01T00:00:00Z",
+    };
+    // The listing was read before the run started; its frame comes after.
+    listed = [];
+    whileListing = () => emitProjectActionFrame(client, { run: started });
+    await act(() => loadThreadRuns("host_1", "thread_1"));
+    expect(getProjectConfigState().runs.run_9?.terminal_id).toBe("term_9");
   });
 
   it("finds a rein.json added after the thread first looked, on activation and on reconnect", async () => {

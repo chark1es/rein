@@ -38,7 +38,9 @@ import {
   loadProjectConfig,
   openReview,
   putRun,
+  reconcileRuns,
   runFailed,
+  runsMark,
   useProjectConfigState,
 } from "./store";
 
@@ -51,17 +53,21 @@ export function useThreadRuns(threadId: string): ProjectActionRun[] {
     .sort((left, right) => right.started_at.localeCompare(left.started_at));
 }
 
-/** Reads the thread's recent runs again (a reconnect lost their frames). */
+/**
+ * Reads the thread's recent runs again: a reconnect lost their frames, and a
+ * daemon that restarted no longer has the runs this view remembers.
+ */
 export async function loadThreadRuns(host: string, threadId: string): Promise<void> {
   const client = getClient();
   if (!client.projectConfig) return;
+  const mark = runsMark();
   try {
     const reply = await client.request({
       type: "list_project_action_runs",
       host,
       thread_id: threadId,
     });
-    for (const run of reply.runs) putRun(run, client);
+    reconcileRuns(client, threadId, reply.runs, mark);
   } catch {
     // The menu still lists the actions; the runs just stay as they were.
   }

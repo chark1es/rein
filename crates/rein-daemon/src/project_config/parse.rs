@@ -531,6 +531,39 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    /// The JSON example in docs/project-config.md.
+    ///
+    /// `include_str!` keeps the checkout's line endings, so on a CRLF checkout
+    /// (Windows with `core.autocrlf`) the fence is followed by `\r\n`. Split on
+    /// the bare fence and trim, so both line endings find the same example.
+    fn documented_example(docs: &str) -> &str {
+        docs.split("```json")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .map(str::trim)
+            .expect("the docs have a JSON example")
+    }
+
+    #[test]
+    fn the_documented_example_is_found_with_either_line_ending() {
+        let docs = include_str!("../../../../docs/project-config.md");
+        let lf = docs.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let from_lf = documented_example(&lf);
+        let from_crlf = documented_example(&crlf);
+        assert!(!from_lf.is_empty());
+        assert_eq!(from_crlf.replace("\r\n", "\n"), from_lf);
+        let lf_value: serde_json::Value = serde_json::from_str(from_lf).expect("LF JSON");
+        let crlf_value: serde_json::Value = serde_json::from_str(from_crlf).expect("CRLF JSON");
+        assert_eq!(lf_value, crlf_value);
+        assert!(
+            parse(from_crlf.as_bytes())
+                .expect("CRLF parses")
+                .warnings
+                .is_empty()
+        );
+    }
+
     /// The documented example reads with no warning, and its `$schema` is the
     /// schema's own `$id`: a raw JSON URL an editor can load, not GitHub's
     /// HTML file viewer.
@@ -540,11 +573,7 @@ mod tests {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../../../docs/rein.schema.json"))
                 .expect("the schema is JSON");
-        let example = docs
-            .split("```json\n")
-            .nth(1)
-            .and_then(|rest| rest.split("```").next())
-            .expect("the docs have a JSON example");
+        let example = documented_example(docs);
         let parsed = parse(example.as_bytes()).expect("the example parses");
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         let value: serde_json::Value = serde_json::from_str(example).expect("JSON");
