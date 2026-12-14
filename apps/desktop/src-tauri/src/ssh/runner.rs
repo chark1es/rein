@@ -1,0 +1,701 @@
+//! Running the system `ssh`, `ssh-keygen` and the bundled `reind` for the
+//! SSH flow (ADR-142). Plain `std::process`, no shell on this side: every
+//! call is a program and an argument array. Tests point [`Programs`] at fake
+//! scripts, since CI has no SSH server.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::args::{self, KnownHosts, sh_quote};
+use super::errors::{Failure, FailureKind, classify};
+use super::hostkeys::{self, Fingerprint, Resolved};
+use super::probe::{self, HostReport};
+use super::target::SshTarget;
+
+/// How long a quick SSH call may take (resolve, probe, a script).
+pub const QUICK_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long copying reind to the host may take on a slow link.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long fetching and verifying a release here may take.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long `pair --ssh` waits for a daemon it just started.
+pub const START_WAIT_SECS: u64 = 30;
+
+/// The programs the flow runs.
+#[derive(Clone, Debug)]
+pub struct Programs {
+    /// The system `ssh`.
+    pub ssh: PathBuf,
+    /// The system `ssh-keygen`.
+    pub keygen: PathBuf,
+    /// This app's own `reind`, which fetches and verifies releases.
+    pub reind: PathBuf,
+}
+
+/// What a finished process left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Output {
+    /// The exit code; `None` when it was killed (a timeout) or by a signal.
+    pub code: Option<i32>,
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+    /// Whether it ran out of time.
+    pub timed_out: bool,
+}
+
+/// Runs `program` with `args`, feeding `stdin`, for at most `timeout`.
+/// Output is read on its own threads, so a chatty process never blocks on a
+/// full pipe.
+pub fn run(
+    program: &Path,
+    arguments: &[String],
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console(&mut command);
+    let mut child = command.spawn()?;
+    let writer = stdin.and_then(|bytes| {
+        let mut pipe = child.stdin.take()?;
+        Some(std::thread::spawn(move || {
+            // A remote side that stops reading is reported by its own exit.
+            let _ = pipe.write_all(&bytes);
+        }))
+    });
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut text);
+            }
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    };
+    let stdout = reader(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let stderr = reader(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    Ok(Output {
+        code: if timed_out {
+            None
+        } else {
+            status.and_then(|status| status.code())
+        },
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+        timed_out,
+    })
+}
+
+/// Keeps a console window from flashing up for each `ssh` on Windows.
+#[cfg(windows)]
+pub fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Nothing to hide elsewhere.
+#[cfg(not(windows))]
+pub fn hide_console(_command: &mut Command) {}
+
+/// A loopback port nothing listens on right now, preferring `wanted`.
+pub fn free_port(wanted: Option<u16>) -> std::io::Result<u16> {
+    if let Some(port) = wanted.filter(|port| *port != 0)
+        && TcpListener::bind(("127.0.0.1", port)).is_ok()
+    {
+        return Ok(port);
+    }
+    Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+}
+
+/// What `/healthz` on a loopback port said: the daemon's version, or `None`
+/// when nothing answered as a daemon.
+pub fn health(port: u16, timeout: Duration) -> Option<String> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    stream
+        .write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .ok()?;
+    let mut response = Vec::new();
+    let _ = stream.take(64 * 1024).read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response);
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Health {
+        status: String,
+        #[serde(default)]
+        version: Option<String>,
+    }
+    let health: Health = serde_json::from_str(body.trim()).ok()?;
+    (health.status == "ok").then(|| health.version.unwrap_or_default())
+}
+
+/// Where reind lives on the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostBinary {
+    /// rein's own `~/.rein/bin/reind`.
+    Ours,
+    /// One the person installed, by absolute path.
+    At(String),
+}
+
+impl HostBinary {
+    /// The binary as a shell word in a remote script.
+    pub fn shell_word(&self) -> String {
+        match self {
+            Self::Ours => format!("\"$HOME/{}/reind\"", probe::INSTALL_DIR),
+            Self::At(path) => sh_quote(path),
+        }
+    }
+}
+
+/// A host key the person has not trusted yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnknownHostKey {
+    /// `host` or `host:port`, as the app shows it.
+    pub host: String,
+    /// Each key's fingerprint.
+    pub fingerprints: Vec<Fingerprint>,
+    /// The known-hosts lines trusting it would add; kept in the shell.
+    #[serde(skip)]
+    pub lines: Vec<String>,
+}
+
+/// What `pair --ssh` gave back.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Offer {
+    /// The pairing link, with its one-time secret.
+    pub uri: String,
+    /// The daemon's address on the host.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// Its Noise key, hex.
+    pub daemon_key: String,
+    /// The host reind's version.
+    pub version: String,
+    /// The computer's name.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// The release fetched and verified on this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Fetched {
+    /// Its version.
+    pub version: String,
+    /// The binary's SHA-256, hex.
+    pub sha256: String,
+}
+
+/// The SSH side of the flow, for one desktop.
+#[derive(Clone, Debug)]
+pub struct Ssh {
+    /// The programs it runs.
+    pub programs: Programs,
+    /// The file of host keys the person confirmed in rein.
+    pub rein_known_hosts: PathBuf,
+    /// A private folder for key scans and fetched binaries.
+    pub scratch: PathBuf,
+}
+
+impl Ssh {
+    fn ssh(&self, arguments: &[String], stdin: Option<Vec<u8>>, timeout: Duration) -> Result<Output, Failure> {
+        run(&self.programs.ssh, arguments, stdin, timeout).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Failure::new(FailureKind::SshMissing, error.to_string())
+            } else {
+                Failure::new(FailureKind::Other, error.to_string())
+            }
+        })
+    }
+
+    /// The person's config for `target`.
+    pub fn resolve(&self, target: &SshTarget) -> Result<Resolved, Failure> {
+        let output = self.ssh(&args::resolve_args(target), None, QUICK_TIMEOUT)?;
+        if output.code != Some(0) {
+            return Err(Failure::new(classify(&output.stderr), output.stderr));
+        }
+        hostkeys::parse_resolved(&output.stdout)
+            .ok_or_else(|| Failure::new(FailureKind::Other, "ssh -G named no host"))
+    }
+
+    fn known(&self, resolved: &Resolved) -> KnownHosts {
+        KnownHosts {
+            user_files: resolved.user_known_hosts.clone(),
+            rein_file: self.rein_known_hosts.display().to_string(),
+        }
+    }
+
+    /// Runs `remote` on the host, feeding it `stdin`. `ssh`'s own failures
+    /// (exit 255) come back as a [`Failure`]; the remote command's exit code
+    /// is the caller's to read.
+    pub fn exec(
+        &self,
+        target: &SshTarget,
+        remote: &str,
+        stdin: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Output, Failure> {
+        let resolved = self.resolve(target)?;
+        let output = self.ssh(
+            &args::exec_args(target, &self.known(&resolved), remote),
+            stdin,
+            timeout,
+        )?;
+        if output.timed_out {
+            return Err(Failure::new(FailureKind::Unreachable, "the SSH call timed out"));
+        }
+        if output.code == Some(255) {
+            return Err(Failure::new(classify(&output.stderr), output.stderr));
+        }
+        Ok(output)
+    }
+
+    /// Runs a POSIX script on the host through `sh -s`.
+    pub fn script(&self, target: &SshTarget, script: &str, timeout: Duration) -> Result<Output, Failure> {
+        self.exec(target, "sh -s", Some(script.as_bytes().to_vec()), timeout)
+    }
+
+    /// Signs in and reads the host.
+    pub fn probe(&self, target: &SshTarget) -> Result<HostReport, Failure> {
+        let output = self.script(target, probe::PROBE_SCRIPT, QUICK_TIMEOUT)?;
+        probe::parse_report(&output.stdout).map_err(|_| {
+            Failure::new(
+                FailureKind::ShellUnsupported,
+                format!("{}\n{}", output.stdout, output.stderr),
+            )
+        })
+    }
+
+    /// Reads the host's key without trusting it or signing in.
+    pub fn scan_host_key(&self, target: &SshTarget) -> Result<UnknownHostKey, Failure> {
+        let resolved = self.resolve(target)?;
+        let dir = self.scratch.join(format!("scan-{}", super::store::new_id()));
+        std::fs::create_dir_all(&dir).map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+        let scanned = dir.join("known_hosts");
+        let empty = dir.join("empty");
+        let result = (|| {
+            std::fs::write(&scanned, b"").map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+            std::fs::write(&empty, b"").map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+            let output = self.ssh(&args::scan_args(target, &scanned, &empty), None, QUICK_TIMEOUT)?;
+            let lines = hostkeys::trusted_lines(&std::fs::read_to_string(&scanned).unwrap_or_default());
+            if lines.is_empty() {
+                return Err(Failure::new(classify(&output.stderr), output.stderr));
+            }
+            // The fingerprints are computed from exactly the lines trust adds.
+            std::fs::write(&scanned, format!("{}\n", lines.join("\n")))
+                .map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
+            let listed = run(
+                &self.programs.keygen,
+                &["-l".into(), "-f".into(), scanned.display().to_string()],
+                None,
+                QUICK_TIMEOUT,
+            )
+            .map_err(|error| Failure::new(FailureKind::SshMissing, error.to_string()))?;
+            let fingerprints = hostkeys::parse_fingerprints(&listed.stdout);
+            if fingerprints.is_empty() {
+                return Err(Failure::new(FailureKind::Other, listed.stderr));
+            }
+            let host = if resolved.port == 22 {
+                resolved.hostname.clone()
+            } else {
+                format!("{}:{}", resolved.hostname, resolved.port)
+            };
+            Ok(UnknownHostKey {
+                host,
+                fingerprints,
+                lines,
+            })
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    /// Trusts host keys the person confirmed: appends them to rein's file.
+    pub fn trust(&self, lines: &[String]) -> std::io::Result<()> {
+        if let Some(parent) = self.rein_known_hosts.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.rein_known_hosts)?;
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        file.sync_all()
+    }
+
+    /// The newest release's version for `target`, read without downloading.
+    pub fn latest_release(&self, target: &str) -> Result<String, Failure> {
+        let output = run(
+            &self.programs.reind,
+            &["fetch-release".into(), "--target".into(), target.into()],
+            None,
+            QUICK_TIMEOUT,
+        )
+        .map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        parse_json_line::<Fetched>(&output.stdout)
+            .map(|fetched| fetched.version)
+            .ok_or_else(|| Failure::new(FailureKind::ReleaseUnavailable, output.stderr))
+    }
+
+    /// Fetches and verifies `version` for `target` with this app's reind,
+    /// which refuses anything whose signature does not check out. Returns
+    /// the binary and its hash.
+    pub fn fetch_release(&self, target: &str, version: &str) -> Result<(Vec<u8>, String), Failure> {
+        std::fs::create_dir_all(&self.scratch)
+            .map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        let out = self.scratch.join(format!("reind-{}", super::store::new_id()));
+        let output = run(
+            &self.programs.reind,
+            &[
+                "fetch-release".into(),
+                "--target".into(),
+                target.into(),
+                "--version".into(),
+                version.into(),
+                "--out".into(),
+                out.display().to_string(),
+            ],
+            None,
+            FETCH_TIMEOUT,
+        );
+        let read = std::fs::read(&out);
+        let _ = std::fs::remove_file(&out);
+        let output = output.map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        let fetched = parse_json_line::<Fetched>(&output.stdout)
+            .filter(|_| output.code == Some(0))
+            .ok_or_else(|| Failure::new(FailureKind::ReleaseUnavailable, output.stderr.clone()))?;
+        let bytes = read.map_err(|error| Failure::new(FailureKind::ReleaseUnavailable, error.to_string()))?;
+        Ok((bytes, fetched.sha256))
+    }
+
+    /// Copies a verified binary to `~/.rein/bin/reind` on the host. The host
+    /// checks the hash before it moves the copy into place.
+    pub fn upload(&self, target: &SshTarget, binary: Vec<u8>, sha256: &str) -> Result<(), Failure> {
+        if sha256.len() != 64 || !sha256.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(Failure::new(FailureKind::InstallFailed, "bad checksum"));
+        }
+        let dir = probe::INSTALL_DIR;
+        let prepare = format!("umask 077\nmkdir -p \"$HOME/{dir}\" && rm -f \"$HOME/{dir}/reind.part\"\n");
+        let prepared = self.script(target, &prepare, QUICK_TIMEOUT)?;
+        if prepared.code != Some(0) {
+            return Err(Failure::new(FailureKind::InstallFailed, prepared.stderr));
+        }
+        // A plain redirect every login shell (sh, bash, zsh, fish, tcsh)
+        // reads the same way; the bytes are the standard input.
+        let copied = self.exec(target, &format!("cat > ~/{dir}/reind.part"), Some(binary), UPLOAD_TIMEOUT)?;
+        if copied.code != Some(0) {
+            return Err(Failure::new(FailureKind::InstallFailed, copied.stderr));
+        }
+        let finish = format!(
+            "f=\"$HOME/{dir}/reind.part\"\n\
+             if command -v sha256sum >/dev/null 2>&1; then s=$(sha256sum \"$f\" | cut -d ' ' -f 1)\n\
+             elif command -v shasum >/dev/null 2>&1; then s=$(shasum -a 256 \"$f\" | cut -d ' ' -f 1)\n\
+             else s=none; fi\n\
+             if [ \"$s\" = {expected} ]; then chmod 700 \"$f\" && mv -f \"$f\" \"$HOME/{dir}/reind\" && echo installed\n\
+             else rm -f \"$f\"; echo \"mismatch $s\"; fi\n",
+            expected = sh_quote(&sha256.to_ascii_lowercase()),
+        );
+        let finished = self.script(target, &finish, QUICK_TIMEOUT)?;
+        if finished.stdout.lines().any(|line| line.trim() == "installed") {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                FailureKind::InstallFailed,
+                format!("{}{}", finished.stdout, finished.stderr),
+            ))
+        }
+    }
+
+    /// Mints a pairing on the host; `Ok(None)` when no daemon answers there
+    /// within `wait_secs`.
+    pub fn mint(&self, target: &SshTarget, binary: &HostBinary, wait_secs: u64) -> Result<Option<Offer>, Failure> {
+        let script = format!(
+            "exec {} pair --ssh --scope approve --scope terminal --scope files --scope admin --wait-secs {wait_secs}\n",
+            binary.shell_word()
+        );
+        let output = self.script(target, &script, QUICK_TIMEOUT + Duration::from_secs(wait_secs))?;
+        if output.code == Some(3) {
+            return Ok(None);
+        }
+        parse_json_line::<Offer>(&output.stdout)
+            .filter(|_| output.code == Some(0))
+            .map(Some)
+            .ok_or_else(|| Failure::new(FailureKind::PairFailed, format!("{}{}", output.stdout, output.stderr)))
+    }
+
+    /// Starts reind on the host as the person's service, or in the
+    /// background where no service manager runs (a container).
+    pub fn start(&self, target: &SshTarget, binary: &HostBinary) -> Result<(), Failure> {
+        let script = format!(
+            "bin={bin}\nmkdir -p \"$HOME/.rein\"\n\
+             if \"$bin\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then echo service\n\
+             else nohup \"$bin\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null & echo background; fi\n",
+            bin = binary.shell_word(),
+        );
+        let output = self.script(target, &script, QUICK_TIMEOUT)?;
+        if output.code == Some(0) {
+            Ok(())
+        } else {
+            Err(Failure::new(FailureKind::StartFailed, format!("{}{}", output.stdout, output.stderr)))
+        }
+    }
+
+    /// The `ssh` command line for a forward.
+    pub fn forward_command(
+        &self,
+        target: &SshTarget,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<(PathBuf, Vec<String>), Failure> {
+        let resolved = self.resolve(target)?;
+        Ok((
+            self.programs.ssh.clone(),
+            args::forward_args(target, &self.known(&resolved), local_port, remote_host, remote_port),
+        ))
+    }
+}
+
+/// The last line of `text` that reads as a `T`.
+fn parse_json_line<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(|line| serde_json::from_str(line).ok())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A fake program: a shell script that logs its arguments and standard
+    /// input to `log`, prints `stdout`, and exits with `code`.
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A fake `ssh`: `-G` resolves every host; anything else runs `body`.
+    fn fake_ssh(dir: &Path, body: &str) -> Ssh {
+        let log = dir.join("log");
+        let ssh = fake(
+            dir,
+            "ssh",
+            &format!(
+                "if [ \"$1\" = -G ]; then printf 'hostname box.example.com\\nport 22\\nuser me\\nuserknownhostsfile {known}\\n'; exit 0; fi\n\
+                 echo \"ARGS $*\" >> {log}\n{body}",
+                known = dir.join("user_known").display(),
+                log = log.display(),
+            ),
+        );
+        let keygen = fake(dir, "ssh-keygen", "echo '256 SHA256:fakefingerprint box.example.com (ED25519)'");
+        let reind = fake(dir, "reind", "echo '{\"version\":\"2.7.0\",\"target\":\"x\",\"sha256\":\"00\"}'");
+        Ssh {
+            programs: Programs { ssh, keygen, reind },
+            rein_known_hosts: dir.join("rein_known_hosts"),
+            scratch: dir.join("scratch"),
+        }
+    }
+
+    #[test]
+    fn a_probe_runs_its_script_on_standard_input_with_strict_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "cat > /dev/null; printf 'rein-probe 1\\nos Darwin\\narch arm64\\nharness claude yes\\nharness codex no\\nharness opencode no\\nrein-probe-end\\n'",
+        );
+        let target = SshTarget::parse("me@box").unwrap();
+        let report = ssh.probe(&target).unwrap();
+        assert_eq!(report.target.as_deref(), Some("aarch64-apple-darwin"));
+        assert_eq!(report.harnesses_missing, vec!["codex", "opencode"]);
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.contains("BatchMode=yes"), "{log}");
+        assert!(log.contains("StrictHostKeyChecking=yes"), "{log}");
+        assert!(log.contains("-- me@box sh -s"), "{log}");
+    }
+
+    #[test]
+    fn ssh_failures_come_back_as_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "echo 'me@box: Permission denied (publickey).' >&2; exit 255",
+        );
+        let target = SshTarget::parse("me@box").unwrap();
+        assert_eq!(ssh.probe(&target).unwrap_err().kind, FailureKind::AuthNeeded);
+
+        let missing = Ssh {
+            programs: Programs {
+                ssh: dir.path().join("no-such-ssh"),
+                ..ssh.programs.clone()
+            },
+            ..ssh.clone()
+        };
+        assert_eq!(missing.probe(&target).unwrap_err().kind, FailureKind::SshMissing);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_run_the_probe_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(dir.path(), "cat > /dev/null; echo 'This account is currently not available.'; exit 1");
+        let target = SshTarget::parse("box").unwrap();
+        assert_eq!(ssh.probe(&target).unwrap_err().kind, FailureKind::ShellUnsupported);
+    }
+
+    #[test]
+    fn an_unknown_host_key_is_shown_and_only_trusted_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        // The scan writes the key to the file named in UserKnownHostsFile,
+        // as `accept-new` does, then fails to sign in.
+        let ssh = fake_ssh(
+            dir.path(),
+            "for a in \"$@\"; do case \"$a\" in UserKnownHostsFile=*) f=${a#UserKnownHostsFile=}; f=${f#\\\"}; f=${f%\\\"}; echo 'box.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake=' > \"$f\";; esac; done\n\
+             echo 'me@box: Permission denied (publickey).' >&2; exit 255",
+        );
+        let target = SshTarget::parse("me@box").unwrap();
+        let key = ssh.scan_host_key(&target).unwrap();
+        assert_eq!(key.host, "box.example.com");
+        assert_eq!(key.fingerprints[0].sha256, "SHA256:fakefingerprint");
+        assert_eq!(
+            key.lines,
+            vec!["box.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake="]
+        );
+        // Nothing is trusted yet, and the scan left nothing behind.
+        assert!(!ssh.rein_known_hosts.exists());
+        assert_eq!(std::fs::read_dir(&ssh.scratch).unwrap().count(), 0);
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.contains("StrictHostKeyChecking=accept-new"), "{log}");
+        assert!(log.contains("PubkeyAuthentication=no"), "{log}");
+
+        ssh.trust(&key.lines).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&ssh.rein_known_hosts).unwrap(),
+            "box.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake=\n"
+        );
+    }
+
+    #[test]
+    fn a_minted_pairing_is_read_and_a_stopped_daemon_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "script=$(cat)\ncase \"$script\" in *'--wait-secs 0'*) echo '{\"error\":\"not_running\"}'; exit 3;; esac\n\
+             echo '{\"uri\":\"rein://pair?x\",\"host\":\"127.0.0.1\",\"port\":47800,\"expires_at\":1,\"daemon_key\":\"ab\",\"version\":\"2.7.0\",\"label\":\"box\",\"scopes\":[]}'",
+        );
+        let target = SshTarget::parse("box").unwrap();
+        assert_eq!(ssh.mint(&target, &HostBinary::Ours, 0).unwrap(), None);
+        let offer = ssh.mint(&target, &HostBinary::Ours, 30).unwrap().unwrap();
+        assert_eq!(offer.port, 47800);
+        assert_eq!(offer.uri, "rein://pair?x");
+    }
+
+    #[test]
+    fn an_upload_is_checked_on_the_host_before_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "last=\"\"; for a in \"$@\"; do last=$a; done\n\
+             case \"$last\" in 'sh -s') cat > /dev/null; echo mismatch abc;; *) cat > /dev/null;; esac",
+        );
+        let target = SshTarget::parse("box").unwrap();
+        let error = ssh.upload(&target, b"binary".to_vec(), &"a".repeat(64)).unwrap_err();
+        assert_eq!(error.kind, FailureKind::InstallFailed);
+        assert!(ssh.upload(&target, b"binary".to_vec(), "not-a-hash").is_err());
+    }
+
+    #[test]
+    fn a_daemon_is_found_by_its_health_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            let body = r#"{"status":"ok","version":"2.7.0"}"#;
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        assert_eq!(health(port, Duration::from_secs(2)).as_deref(), Some("2.7.0"));
+        server.join().unwrap();
+        // Nothing listening is no daemon.
+        let closed = free_port(None).unwrap();
+        assert_eq!(health(closed, Duration::from_millis(300)), None);
+    }
+
+    #[test]
+    fn a_kept_port_is_reused_when_free() {
+        let port = free_port(None).unwrap();
+        assert_eq!(free_port(Some(port)).unwrap(), port);
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        assert_ne!(free_port(Some(busy)).unwrap(), busy);
+    }
+
+    #[test]
+    fn a_slow_process_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = fake(dir.path(), "slow", "sleep 5");
+        let output = run(&slow, &[], None, Duration::from_millis(200)).unwrap();
+        assert!(output.timed_out);
+        assert_eq!(output.code, None);
+    }
+}

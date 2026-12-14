@@ -1,0 +1,144 @@
+//! The computers this desktop added over SSH, kept in the app's config
+//! folder (ADR-142). No secret is kept here: the one-time pairing secret goes
+//! to the app once and is spent on the first handshake, and SSH keys stay in
+//! the person's own SSH setup.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The file name in the app's config folder.
+pub const STORE_FILE: &str = "ssh-computers.json";
+
+/// One computer added over SSH.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshComputer {
+    /// rein's own id for it (16 hex characters), never the host name, so a
+    /// renamed alias keeps its threads.
+    pub id: String,
+    /// The SSH destination as typed.
+    pub target: String,
+    /// The name to show until its daemon says its own.
+    pub label: String,
+    /// The daemon's address on the host, as the forward reaches it.
+    pub remote_host: String,
+    /// The daemon's port there.
+    pub remote_port: u16,
+    /// The loopback port on this computer the forward listens on. Kept, so
+    /// the app dials the same address after a restart when it is free.
+    pub local_port: u16,
+    /// The daemon's Noise key, hex: the computer's identity.
+    pub daemon_key: String,
+    /// When it was added, Unix seconds.
+    pub added_at: i64,
+}
+
+/// The store's file under `dir`.
+pub fn store_path(dir: &Path) -> PathBuf {
+    dir.join(STORE_FILE)
+}
+
+/// Every stored computer. A missing or unreadable file reads as none; a
+/// broken file is never overwritten until the next save.
+pub fn load(path: &Path) -> Vec<SshComputer> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Writes the list through a temporary file and a rename, readable only by
+/// this user.
+pub fn save(path: &Path, computers: &[SshComputer]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_vec_pretty(computers).map_err(std::io::Error::other)?;
+    let staging = path.with_extension("json.part");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staging)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&staging, path)
+}
+
+/// A new random id.
+pub fn new_id() -> String {
+    let mut bytes = [0u8; 8];
+    // A failing OS random source is not worth refusing an add over: the id
+    // only has to differ from this desktop's other SSH computers.
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        bytes = (nanos as u64).to_le_bytes();
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether `id` is one this store would have made: the app passes it back,
+/// and it names files and keys.
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 16 && id.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn computer(id: &str) -> SshComputer {
+        SshComputer {
+            id: id.into(),
+            target: "me@box".into(),
+            label: "box".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 47800,
+            local_port: 52011,
+            daemon_key: "ab".repeat(32),
+            added_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn computers_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        assert!(load(&path).is_empty());
+        let saved = vec![computer(&new_id()), computer(&new_id())];
+        save(&path, &saved).unwrap();
+        assert_eq!(load(&path), saved);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "private: {mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_broken_file_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(load(&path).is_empty());
+    }
+
+    #[test]
+    fn ids_are_hex_and_checked() {
+        let id = new_id();
+        assert!(valid_id(&id), "{id}");
+        assert_ne!(id, new_id());
+        assert!(!valid_id("../../etc"));
+        assert!(!valid_id("abc"));
+    }
+}
