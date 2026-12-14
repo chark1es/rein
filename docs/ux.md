@@ -266,6 +266,7 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | New thread | `⌘⇧N` | `Ctrl+Shift+N` | `⌘⇧⌥N` | General |
 | Settings | `⌘,` | `Ctrl+,` |  | General |
 | Toggle light and dark | `⌘⇧L` | `Ctrl+Shift+L` |  | General |
+| Reset theme and custom CSS | `⌘⌥⇧0` | `Ctrl+Alt+Shift+0` |  | General |
 | Go to threads | `⌘⇧H` | `Ctrl+Shift+H` |  | Navigate |
 | Go to pull requests | `⌘⇧P` | `Ctrl+Shift+P` | `⌘⇧⌥P` | Navigate |
 | Go to issues | `⌘⇧I` | `Ctrl+Shift+I` | `⌘⇧⌥X` | Navigate |

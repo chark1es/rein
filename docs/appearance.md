@@ -1,0 +1,120 @@
+# Appearance and themes
+
+How rein looks is set in **Settings → Appearance**. Themes, your own theme, custom CSS and the
+title bar tint are saved per device, like light and dark. A computer's colour is saved on that
+computer, so every device that connects to it shows the same colour. The decision is ADR-150.
+
+## Themes
+
+Pick a theme under **Theme → Palette**. Each card shows the theme's light half and its dark half,
+and **Color scheme** (System, Light, Dark) still decides which half you see.
+
+| Theme | What it is |
+|---|---|
+| Quiet | The default: cool graphite, tuned separately for light and dark (DESIGN.md). |
+| Paper | Warmer paper and charcoal. |
+| High contrast | Darker text, stronger hairlines and metadata close to body text. Code blocks use GitHub's high-contrast colours. |
+| Graphite | Untinted greys, with a deeper dark for OLED phone screens. |
+| Your theme | Four colours of your own per mode (below). |
+
+The accent stays blue in every built-in theme, because blue means "this needs you" (DESIGN.md).
+Every built-in theme passes the same WCAG contrast checks as Quiet (`palette.test.ts`).
+
+The terminal and code blocks follow the theme. Turn off **Terminal → Matches the app theme** to
+keep the terminal dark whatever the theme is.
+
+## Your own theme
+
+Choose **Create theme**. For each mode (Light, Dark) pick four colours: **Page**, **Sidebar**,
+**Text** and **Accent**. Use the colour well or type a hex value. Everything else (raised and sunk
+surfaces, hover and selection, hairlines, metadata, links, status and syntax colours) is worked out
+from those four, on Quiet's own steps.
+
+rein keeps your theme readable. Metadata, links, the accent's label, status colours and code are
+moved lighter or darker until each one reaches 4.5:1 against the surfaces it sits on (3:1 for the
+focus ring and input borders). The one pair rein leaves to you is body text on the page. The
+editor shows that ratio and warns below 4.5:1.
+
+The preview beside the colours draws a sidebar row, a heading, metadata, a code line, a link and a
+primary button in the mode you are editing, so you can judge the mode that is not on screen.
+
+**Export JSON** saves the theme as a file; **Import JSON** reads one back:
+
+```json
+{
+  "format": "rein.theme",
+  "version": 1,
+  "name": "Harbour",
+  "light": { "bg": "#f7f9fb", "side": "#eaf0f4", "fg": "#14222e", "accent": "#1f6fd1" },
+  "dark": { "bg": "#111a22", "side": "#0c1319", "fg": "#e3ebf2", "accent": "#3b82e6" }
+}
+```
+
+Only `#rrggbb` colours are accepted, so an imported file cannot add CSS of its own.
+
+## Custom CSS
+
+**Custom CSS** applies a style sheet after the theme, on this device only, in the desktop and web
+apps. It is off until you apply one.
+
+- Target `data-` attributes (for example `[data-slot="button"]`) rather than class names, which
+  change between releases.
+- Anything that loads from elsewhere is refused: `@import`, `image-set()`, `src()` and any `url()`
+  other than `data:` or `#id`, however it is spelt (CSS escapes included). A style sheet can
+  therefore never send what is on screen to a server. The app's content security policy blocks
+  remote images as well.
+- The phone does not offer custom CSS. A broken sheet there could leave no way back to Settings.
+
+**Risks.** Custom CSS can hide buttons, make text unreadable or cover the window, and a rein update
+can change what your selectors match.
+
+### Safe mode
+
+If a theme or a style sheet breaks the window:
+
+- Press **⌘⌥⇧0** (macOS) or **Ctrl+Alt+Shift+0** (Windows, Linux). It works from any text field.
+  Quiet comes back and custom CSS turns off; your own theme and your sheet are kept, to fix and
+  turn on again.
+- Or open rein with `?safe-mode` in the address (the web app, or a browser pointed at a daemon).
+  The theme and custom CSS stay off for that window only, and nothing saved changes. Settings →
+  Appearance says safe mode is on.
+
+The chord can be rebound in Settings → Shortcuts like any other.
+
+## A colour per computer
+
+Under **Computer colors**, give each connected computer one of six colours (Graphite, Teal, Moss,
+Violet, Rose, Copper) or none. The colour is stored on that computer's daemon
+(`machine-appearance.json` in its data folder), so your phone, your desktop and the web app all show
+it, and a change from one device reaches the others at once.
+
+It shows as a small rounded square:
+
+- after the computer's name on thread rows, while more than one computer is connected;
+- in a project folder's header, before the computers the folder is on.
+
+None of the six is blue, amber, green or red, which mean "you" and the three status states, and the
+mark is a square rather than a dot, so it never reads as a status. Each colour keeps 3:1 against the
+page, the sidebar and a selected row in every built-in theme.
+
+**Tint the title bar** (per device, off by default) gives the title bar a trace of the open
+thread's computer colour.
+
+Setting a colour needs the admin scope on that computer. A computer on an older rein keeps no
+colour: the picker says to update it first.
+
+## Out of scope
+
+Background images and publishing a theme for others to pick (T3 Code's environment themes and
+`t3 theme`) are not part of rein yet. Both are noted in ADR-150.
+
+## How it works
+
+- `apps/ui/src/lib/theme/palette.ts` derives a theme's tokens from its seeds and checks them.
+- `apps/ui/src/lib/theme/appearance.ts` keeps the per-device settings, puts the theme in a
+  `<style id="rein-palette">` in `<head>` and custom CSS last in `<body>`, and saves a copy for the
+  next boot (`rein.themeBoot`).
+- `apps/ui/public/theme-boot.js` paints that copy before the app's script runs, so a reload on the
+  desktop, the phone or the web never flashes Quiet first.
+- The daemon's `machine_appearance` service stores the computer colour, reports it in the hello
+  and pushes changes on the `hosts` topic.

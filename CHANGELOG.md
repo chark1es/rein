@@ -3,6 +3,22 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
+  contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
+  per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
+  status colours readable. Themes export and import as JSON. **Custom CSS** (desktop and web)
+  applies your own styles on this device and refuses anything that loads from elsewhere. If a
+  theme or sheet breaks the window, press ⌘⌥⇧0 / Ctrl+Alt+Shift+0 or open rein with
+  `?safe-mode`. The saved theme paints before the app loads, so nothing flashes. See
+  [docs/appearance.md](docs/appearance.md).
+- **A colour per computer.** Give each computer one of six colours. It is saved on that computer,
+  so every device shows it as a small square next to its threads and folders, and you can tint
+  the title bar with the open thread's computer colour.
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers
