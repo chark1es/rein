@@ -1310,7 +1310,7 @@ pub struct ToolCall {
     /// view and the call went through the hub. `None` for every other tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub mcp_app: Option<crate::mcp::McpAppRef>,
+    pub mcp_app: Option<Box<crate::mcp::McpAppRef>>,
 }
 
 /// What a search counted.

@@ -18737,11 +18737,9 @@ impl Inner {
                         )
                         && let Some(mcp) = self.mcp.get()
                     {
-                        tool_call.mcp_app = mcp.take_app_call(
-                            &thread_id,
-                            &tool_call.name,
-                            tool_call.input.as_ref(),
-                        );
+                        tool_call.mcp_app = mcp
+                            .take_app_call(&thread_id, &tool_call.name, tool_call.input.as_ref())
+                            .map(Box::new);
                     }
                     if let Some(active) = record.active.as_mut() {
                         // Any observed call is evidence the provider worked on
