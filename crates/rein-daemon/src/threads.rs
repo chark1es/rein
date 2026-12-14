@@ -6495,7 +6495,7 @@ impl ThreadManager {
     }
 
     /// Runs one placement tick now (tests outside this module).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn tick_now(&self) {
         self.inner.tick().await;
     }

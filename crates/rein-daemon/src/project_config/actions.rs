@@ -915,10 +915,12 @@ mod tests {
         .unwrap();
         let hello = spaced.join("hello.cmd");
         let echoed = spaced.join("echo.txt");
+        // The batch file goes last: one started without `call` need not
+        // hand control back to the rest of the line.
         let command = format!(
-            r#""{}" "x y" & echo "a b">"{}""#,
-            hello.display(),
-            echoed.display()
+            r#"echo "a b">"{}" & "{}" "x y""#,
+            echoed.display(),
+            hello.display()
         );
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         let launch = launch(&shell, &command);
