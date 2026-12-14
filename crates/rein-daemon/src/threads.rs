@@ -54543,15 +54543,25 @@ mod tests {
     async fn a_subagent_left_working_when_its_session_ends_is_recorded_stopped() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let host = HostId::new("host_test");
-        let (claude, injector) = FakeHarness::new().with_event_injector();
-        let manager =
-            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let completed = vec![HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        }];
+        // The second turn runs until the test ends its session.
+        let harness = FakeHarness::with_session_scripts(vec![completed, Vec::new()]);
+        let (harness, injector) = harness.with_event_injector();
+        let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, workspace.path(), "first"))
             .await
             .expect("create");
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        wait_for_idle(&manager, &created.thread_id).await;
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
         injector.emit(HarnessEvent::NativeSubagent {
             subagent: Box::new(rein_protocol::NativeSubagent {
                 task_id: "bg1".into(),
@@ -54585,11 +54595,11 @@ mod tests {
                 break;
             }
         }
-        injector.emit(HarnessEvent::TransportClosed {
-            message: "claude exited (exit status: 1)".into(),
-            retryable: false,
-            kind: TransportCloseKind::Exit,
-            reset_at: None,
+        // The CLI dies under the running turn, its subagent with it.
+        injector.close_transport();
+        injector.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
         });
         let stopped = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -54720,11 +54730,16 @@ mod tests {
             )
             .await
             .expect("answered");
+        // The daemon resolves the card only once the harness took the answer.
         loop {
-            if let Event::MessageDelta { text, .. } = next_event(&mut events).await.event
-                && text.starts_with("approval req-q")
+            if let Event::ApprovalResolved {
+                approval_id,
+                option_id,
+                ..
+            } = next_event(&mut events).await.event
             {
-                assert_eq!(text, format!("approval req-q: Approve ({answer})"));
+                assert_eq!(approval_id, cue);
+                assert_eq!(option_id.as_deref(), Some(answer));
                 break;
             }
         }
