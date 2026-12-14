@@ -38,6 +38,9 @@ function report(missing: string[]): SshHostReport {
     harnesses_found: all.filter((name) => !missing.includes(name)),
     harnesses_missing: missing,
     reind: [],
+    libc: "glibc 2.39",
+    // A headless Linux server without lingering, as most are by default.
+    linger: false,
   };
 }
 

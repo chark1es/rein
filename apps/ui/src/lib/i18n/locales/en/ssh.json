@@ -33,7 +33,11 @@
     "pathHint": "rein finds harness commands on the login shell's PATH. Check with <code>{{command}}</code>.",
     "rein": "rein",
     "reinKept": "rein {{version}} is there and stays",
-    "reinInstall": "Installs in ~/.rein/bin"
+    "reinInstall": "Installs in ~/.rein/bin",
+    "linger": "Signed out",
+    "lingerOff": "rein stops",
+    "lingerOn": "rein keeps running",
+    "lingerNote": "rein stops when you're signed out of {{host}}. To keep it running, run <code>{{command}}</code> there."
   },
   "stages": {
     "checking": "Checking the computer",
@@ -116,6 +120,10 @@
     "pair_failed": {
       "title": "Pairing didn't work",
       "hint": "Update rein on the computer, then try again."
+    },
+    "reind_too_old": {
+      "title": "rein on that computer is too old",
+      "hint": "Update reind on that computer, then try again."
     },
     "other": {
       "title": "Something went wrong",

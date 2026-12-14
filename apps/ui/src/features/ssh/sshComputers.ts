@@ -10,6 +10,7 @@
  */
 import { useSyncExternalStore } from "react";
 
+import { ensureNamedIdentity, forgetNamedIdentity } from "@/lib/client/secure";
 import { deleteSecret, getSecret, setSecret } from "@/lib/platform/secrets";
 import { type SshComputer, type SshForwardState, sshShell } from "@/lib/platform/sshShell";
 
@@ -119,4 +120,34 @@ export async function pendingPairing(id: string): Promise<string | null> {
 /** Forgets it: the handshake spent it, or the computer is gone. */
 export function forgetPendingPairing(id: string): void {
   void deleteSecret(`${PENDING_PREFIX}${id}`).catch(() => undefined);
+}
+
+// ---------------------------------------------------------------------------
+// This device's identity on each computer
+// ---------------------------------------------------------------------------
+
+const IDENTITY_PREFIX = "rein.ssh.identity.";
+
+/** Where `id`'s device identity is kept. */
+export function sshIdentityKey(id: string): string {
+  return `${IDENTITY_PREFIX}${id}`;
+}
+
+/**
+ * The device identity `id` knows this desktop by: one per computer added over
+ * SSH, never the device's own, so removing one revokes only that key and
+ * leaves every other pairing (another alias of the same computer included)
+ * alone. Made on its first handshake.
+ */
+export function sshIdentity(id: string): Promise<string> {
+  return ensureNamedIdentity(sshIdentityKey(id));
+}
+
+/**
+ * Forgets `id`'s identity: the computer was removed, or is paired again
+ * after its key was revoked there. The next handshake makes a fresh one,
+ * which the computer has never revoked.
+ */
+export function forgetSshIdentity(id: string): Promise<void> {
+  return forgetNamedIdentity(sshIdentityKey(id));
 }

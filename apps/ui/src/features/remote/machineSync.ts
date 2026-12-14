@@ -65,6 +65,12 @@ export type WantedInput = TrustInput & {
   removed: ReadonlySet<string>;
   /** The machine the desktop's own daemon is, when known. */
   ownMachineId: string | null;
+  /**
+   * Account machines the desktop already reaches through a computer it added
+   * over SSH (that daemon's hello named the same machine): shown once, as
+   * the SSH computer (ADR-142).
+   */
+  overSsh?: ReadonlySet<string>;
 };
 
 /** The account's computers this device keeps connected. */
@@ -74,6 +80,7 @@ export function wantedAccountMachines(input: WantedInput): MachineSummary[] {
     if (!machineEnabled(machine)) return false;
     if (input.removed.has(machine.id)) return false;
     if (input.ownMachineId !== null && machine.id === input.ownMachineId) return false;
+    if (input.overSsh?.has(machine.id)) return false;
     return machineTrusted(input, machine);
   });
 }
@@ -159,6 +166,23 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
 /** The daemon key each SSH computer's client was made for. */
 const sshDaemonKeys = new Map<MachineKey, string>();
 
+/**
+ * The account machines each connected SSH computer's daemon says it is, from
+ * its hello: a computer signed in to the account and added over SSH is
+ * listed once, as the SSH computer.
+ */
+function sshMachineIds(): Set<string> {
+  const state = getState();
+  const ids = new Set<string>();
+  for (const key of connectedMachines(state)) {
+    if (sshIdOf(key) === null) continue;
+    const reported =
+      key === state.focus ? state.daemonMachineId : state.elsewhere[key]?.daemonMachineId;
+    if (reported) ids.add(reported);
+  }
+  return ids;
+}
+
 let waitedForOwn = false;
 let ownTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -220,6 +244,7 @@ export function syncMachines(): void {
     keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
     removed,
     ownMachineId: own,
+    overSsh: sshMachineIds(),
     fixtures,
   });
 
@@ -318,6 +343,7 @@ export function startMachineSync(): void {
   let lastElsewhere: object | null = null;
   let lastOwn: string | null = null;
   let lastKeys = "";
+  let lastOverSsh = "";
   store.subscribe(() => {
     const state = getState();
     const own =
@@ -326,11 +352,15 @@ export function startMachineSync(): void {
         : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null);
     if (state.focus === lastFocus && state.elsewhere === lastElsewhere && own === lastOwn) return;
     const keys = Object.keys(state.elsewhere).join(",");
-    const changed = state.focus !== lastFocus || own !== lastOwn || keys !== lastKeys;
+    // An SSH computer's hello naming its account machine (ADR-142).
+    const overSsh = [...sshMachineIds()].sort().join(",");
+    const changed =
+      state.focus !== lastFocus || own !== lastOwn || keys !== lastKeys || overSsh !== lastOverSsh;
     lastFocus = state.focus;
     lastElsewhere = state.elsewhere;
     lastOwn = own;
     lastKeys = keys;
+    lastOverSsh = overSsh;
     // Only a background computer's threads moved: nothing to decide.
     if (changed) schedule();
   });

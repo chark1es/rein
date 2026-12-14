@@ -4,9 +4,10 @@
  * It is the encrypted transport a direct pairing uses, dialed at the
  * desktop shell's forward on this computer's loopback (`127.0.0.1:<port>`),
  * which ends at the computer's own daemon. The first handshake presents the
- * one-time secret the add minted; every later one is this device's own key,
- * which that handshake allowlisted. The forward's port is read on every
- * dial, so a forward the shell moved to another port is followed.
+ * one-time secret the add minted; every later one is the key this device
+ * keeps for that computer alone, which that handshake allowlisted. The
+ * forward's port is read on every dial, so a forward the shell moved to
+ * another port is followed.
  */
 import { ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL } from "@/lib/client/config";
@@ -23,6 +24,7 @@ import {
   onSshComputersChange,
   pendingPairing,
   sshComputer,
+  sshIdentity,
 } from "./sshComputers";
 
 /** The `/secure` address of `id`'s forward, as it is now. */
@@ -50,6 +52,8 @@ export function createSshClient(id: string): ReinClient {
       watchPaths: (listener) => onSshComputersChange(listener),
       pendingPsk: () => pendingPairing(id),
       onPaired: () => forgetPendingPairing(id),
+      // This computer's own key for this device (ADR-142).
+      identity: () => sshIdentity(id),
     },
   });
   return new ReinClient({

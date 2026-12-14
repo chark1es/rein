@@ -30,6 +30,7 @@ export type SshFailureKind =
   | "start_failed"
   | "forward_failed"
   | "pair_failed"
+  | "reind_too_old"
   | "other";
 
 /** A failed step: its kind, and `ssh`'s or reind's own text for Details. */
@@ -61,6 +62,14 @@ export type SshHostReport = {
   harnesses_found: string[];
   harnesses_missing: string[];
   reind: { path: string | null; version: string | null }[];
+  /** `glibc 2.35` on Linux; null elsewhere, or with no glibc. */
+  libc?: string | null;
+  /**
+   * Whether systemd keeps the person's services running while they are signed
+   * out there; false means rein stops when the tunnel's session ends. Null
+   * where systemd does not manage it, or it could not be read.
+   */
+  linger?: boolean | null;
 };
 
 export type SshFingerprint = { key_type: string; sha256: string };

@@ -21,7 +21,7 @@ import {
   type SshStage,
   setSshShellForTests,
 } from "@/lib/platform/sshShell";
-import { AddSshPage } from "./AddSshPage";
+import { AddSshPage, fingerprintCommand } from "./AddSshPage";
 
 await ensureNamespaces(PANE_NAMESPACES.addSsh);
 
@@ -194,5 +194,73 @@ describe("Add over SSH (ADR-142)", () => {
     await click("Add computer");
     expect(screen.getByRole("alert").textContent).toContain("Couldn't install rein there");
     expect(actions.adoptAdded).not.toHaveBeenCalled();
+  });
+
+  it("reports success only after the new pairing's hello, and the error when it is refused", async () => {
+    // A healthy tunnel, but the computer refuses the pairing: the checklist
+    // never says "added", and the failure is shown.
+    actions.adoptAdded.mockImplementationOnce(async () => {
+      throw { kind: "pair_failed", detail: "device is not paired" };
+    });
+    fakeShell();
+    render(<AddSshPage />);
+    await type("me@box");
+    await click("Add computer");
+    expect(actions.adoptAdded).toHaveBeenCalledWith(added);
+    expect(screen.queryByText("box is added")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("Pairing didn't work");
+    expect(screen.getByText("device is not paired")).toBeTruthy();
+  });
+
+  it("names the host key file that matches the key type shown", async () => {
+    fakeShell({
+      check: vi.fn(
+        async (): Promise<SshCheckResult> => ({
+          kind: "host_key",
+          token: "token-2",
+          host: "box",
+          fingerprints: [{ key_type: "RSA", sha256: "SHA256:rsaPrint" }],
+        }),
+      ),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await click("Test connection");
+    expect(screen.getByText("ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub")).toBeTruthy();
+    expect(fingerprintCommand("ECDSA")).toBe("ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub");
+    expect(fingerprintCommand("ED25519")).toBe("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub");
+  });
+
+  it("says rein stops when the person signs out where lingering is off", async () => {
+    const lingerOff = { ...report, linger: false };
+    fakeShell({
+      check: vi.fn(async (): Promise<SshCheckResult> => ({ kind: "ready", report: lingerOff })),
+      add: vi.fn(async () => ({ ...added, report: lingerOff })),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await click("Test connection");
+    expect(screen.getByText("rein stops")).toBeTruthy();
+    expect(screen.getByText(/signed out of me@box/)).toBeTruthy();
+    expect(screen.getByText("loginctl enable-linger")).toBeTruthy();
+
+    await click("Add computer");
+    expect(screen.getByText("box is added")).toBeTruthy();
+    expect(screen.getByText(/signed out of me@box/)).toBeTruthy();
+  });
+
+  it("says nothing about signing out where systemd keeps rein running or does not manage it", async () => {
+    fakeShell({
+      check: vi.fn(
+        async (): Promise<SshCheckResult> => ({
+          kind: "ready",
+          report: { ...report, linger: null },
+        }),
+      ),
+    });
+    render(<AddSshPage />);
+    await type("me@box");
+    await click("Test connection");
+    expect(screen.queryByText(/signed out of/)).toBeNull();
   });
 });

@@ -33,7 +33,11 @@
     "pathHint": "rein busca los comandos de los harnesses en el PATH del shell de inicio de sesión. Compruébalo con <code>{{command}}</code>.",
     "rein": "rein",
     "reinKept": "rein {{version}} ya está y se queda",
-    "reinInstall": "Se instala en ~/.rein/bin"
+    "reinInstall": "Se instala en ~/.rein/bin",
+    "linger": "Sin sesión",
+    "lingerOff": "rein se detiene",
+    "lingerOn": "rein sigue en marcha",
+    "lingerNote": "rein se detiene cuando cierras la sesión en {{host}}. Para que siga en marcha, ejecuta allí <code>{{command}}</code>."
   },
   "stages": {
     "checking": "Comprobando el ordenador",
@@ -116,6 +120,10 @@
     "pair_failed": {
       "title": "El emparejamiento no funcionó",
       "hint": "Actualiza rein en el ordenador y vuelve a intentarlo."
+    },
+    "reind_too_old": {
+      "title": "rein en ese ordenador es demasiado antiguo",
+      "hint": "Actualiza reind en ese ordenador y vuelve a intentarlo."
     },
     "other": {
       "title": "Algo salió mal",

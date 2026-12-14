@@ -213,6 +213,13 @@ export type RemoteTransportConfig = {
   pendingPsk?: (() => Promise<string | null>) | null;
   /** Called once a handshake that used `pendingPsk` succeeded. */
   onPaired?: (() => void) | null;
+  /**
+   * The device identity this machine knows this device by, when it is not
+   * the device's own: each computer added over SSH (ADR-142) has one of its
+   * own, so removing one revokes only that key, and a removed computer can be
+   * added again with a fresh one. Read on every attempt.
+   */
+  identity?: (() => Promise<string>) | null;
 };
 
 export type SecureTransportOptions = {
@@ -825,7 +832,7 @@ export class SecureTransport implements Transport {
     const psk = (await remote.pendingPsk?.()) ?? undefined;
     this.pairingWithPsk = psk !== undefined;
     return {
-      identity: await ensureDeviceIdentity(),
+      identity: remote.identity ? await remote.identity() : await ensureDeviceIdentity(),
       daemonPublic: remote.daemonPublic,
       psk,
       sessionId: session?.sessionId ?? "00".repeat(16),
@@ -1807,6 +1814,30 @@ export function ensureDeviceIdentity(): Promise<string> {
     const identity = generate_identity();
     await setSecret(IDENTITY_KEY, identity);
     return identity;
+  });
+}
+
+/**
+ * An identity kept under `key`, apart from the device's own: a computer added
+ * over SSH knows this device by one of its own (ADR-142). Made on first use.
+ */
+export function ensureNamedIdentity(key: string): Promise<string> {
+  if (key === IDENTITY_KEY) return ensureDeviceIdentity();
+  return withIdentityLock(async () => {
+    const existing = await getSecretStrict(key);
+    if (existing) return existing;
+    await loadTransportWasm();
+    const identity = generate_identity();
+    await setSecret(key, identity);
+    return identity;
+  });
+}
+
+/** Forgets an identity {@link ensureNamedIdentity} made; the next use makes a new one. */
+export function forgetNamedIdentity(key: string): Promise<void> {
+  if (key === IDENTITY_KEY) return Promise.resolve();
+  return withIdentityLock(async () => {
+    await deleteSecret(key);
   });
 }
 

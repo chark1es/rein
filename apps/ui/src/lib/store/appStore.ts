@@ -2566,7 +2566,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
  * (ADR-094). Its logs are saved by the usual path while it is in front.
  */
 async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Promise<void> {
-  const cache = savedThreads();
+  const cache = cacheFor(key);
   const info = entry.ready;
   const slice = getState().elsewhere[key];
   if (!cache || !info || !slice) return;
@@ -2596,7 +2596,7 @@ async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Pr
 
 /** A background computer's saved list, shown while it connects; its cursor seeds the subscribe. */
 async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<CursorSeed | null> {
-  const cache = savedThreads();
+  const cache = cacheFor(key);
   const target = cacheTargetFor(key);
   if (!cache || target === null) return null;
   let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
@@ -2625,6 +2625,36 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
     };
   });
   return found.journalId ? { journalId: found.journalId, seq: found.cursor } : null;
+}
+
+/**
+ * The saved-threads store for `key`'s threads: none for a computer added over
+ * SSH, whose threads are never read from or written to this device (ADR-142),
+ * whether it is in front or in the background. A save is keyed by the
+ * daemon's journal, so without this a background list or a transcript in
+ * front would still reach it, and outlive Remove.
+ */
+function cacheFor(key: MachineKey | null): ThreadCache | null {
+  return sshIdOf(key) !== null ? null : savedThreads();
+}
+
+/** The saved-threads store for the connection in front (see {@link cacheFor}). */
+function frontCache(): ThreadCache | null {
+  const key = client ? (clientKeys.get(client) ?? getState().focus) : getState().focus;
+  return cacheFor(key);
+}
+
+/**
+ * Forgets what this device saved of `key`'s daemon, by the journal its hello
+ * named: Remove on a computer added over SSH leaves nothing of it behind,
+ * whatever an older build saved (ADR-142).
+ */
+export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
+  const cache = savedThreads();
+  const info = key === getState().focus ? frontReady : background.get(key)?.ready;
+  if (!cache || !info) return;
+  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  if (hostKey !== null) await cache.clearHost(hostKey).catch(() => undefined);
 }
 
 /** Where a computer's threads are saved on this device (ADR-094). */
@@ -3350,7 +3380,7 @@ async function showSavedThreads(
   app: ReinClient,
   target: string | null,
 ): Promise<CursorSeed | null> {
-  const cache = savedThreads();
+  const cache = frontCache();
   if (!cache || target === null) return null;
   let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
   try {
@@ -3392,12 +3422,12 @@ function shownHostKey(): string | null {
 
 /** Whether a saved log for `threadId` may exist and was not looked for yet. */
 function mayHaveSavedLog(threadId: ThreadId): boolean {
-  return savedThreads() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
+  return frontCache() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
 }
 
 /** Puts `threadId`'s saved log on screen, marked as not yet caught up. */
 async function showSavedLog(threadId: ThreadId): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   const hostKey = shownHostKey();
   savedLogLookups.add(threadId);
   if (!cache || hostKey === null) return;
@@ -3499,7 +3529,7 @@ function adoptLiveHost(info: ReadyInfo): void {
 
 /** Shows `hostKey`'s saved list while the live one is on its way (rule A holds: hello named it). */
 async function showSavedHost(hostKey: string): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   if (!cache) return;
   let saved: Awaited<ReturnType<ThreadCache["loadHost"]>>;
   try {
@@ -3544,7 +3574,7 @@ function forgetRefusedHost(app: ReinClient): void {
  * showing saved data has nothing new to write.
  */
 async function saveToCache(): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   const hostKey = liveHostKey;
   const app = client;
   if (!cache || hostKey === null || app === null) return;

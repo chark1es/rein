@@ -5,12 +5,17 @@ const app = vi.hoisted(() => ({
   keep: vi.fn((_key: string, _info: { name: string }, _make: () => unknown) => undefined),
   release: vi.fn((_key: string) => undefined),
   connected: [] as string[],
+  elsewhere: {} as Record<string, { daemonMachineId: string | null }>,
+  remote: {
+    user: null as { id: string } | null,
+    machines: [] as unknown[],
+  },
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: () => app.connected,
   focusMachine: vi.fn(() => true),
-  getState: () => ({ focus: "local", elsewhere: {}, daemonMachineId: "desk" }),
+  getState: () => ({ focus: "local", elsewhere: app.elsewhere, daemonMachineId: "desk" }),
   keepMachine: app.keep,
   releaseMachine: app.release,
   store: { subscribe: () => () => undefined },
@@ -31,11 +36,14 @@ vi.mock("@/features/ssh/sshClient", () => ({
 }));
 
 vi.mock("./remoteStore", () => ({
-  remoteDescriptorFor: () => null,
+  remoteDescriptorFor: (id: string) =>
+    app.remote.user
+      ? { machineId: id, machineName: id, daemonNoiseKey: `key-${id}`, online: true }
+      : null,
   remoteStore: {
     getState: () => ({
-      user: null,
-      machines: [],
+      user: app.remote.user,
+      machines: app.remote.machines,
       device: null,
       verified: null,
       linkedSupported: false,
@@ -69,6 +77,8 @@ beforeEach(() => {
   app.keep.mockClear();
   app.release.mockClear();
   app.connected = ["local"];
+  app.elsewhere = {};
+  app.remote = { user: null, machines: [] };
   window.localStorage.setItem("rein.local.machine", "desk");
 });
 
@@ -96,5 +106,27 @@ describe("computers added over SSH stay connected (ADR-142)", () => {
     resetSshComputersForTests([computer("fedcba9876543210", { daemon_key: "cd".repeat(32) })]);
     syncMachines();
     expect(app.release).toHaveBeenCalledWith("ssh:fedcba9876543210");
+  });
+
+  it("shows a computer that is on the account and added over SSH once, as the SSH one", () => {
+    const account = (id: string) => ({
+      id,
+      name: id,
+      online: true,
+      last_seen: null,
+      daemon_device_id: `daemon-${id}`,
+      hosts: [{ id: `host-${id}`, name: id, kind: "host", distro: null, enabled: true }],
+      addresses: [],
+      account_trusted: true,
+    });
+    app.remote = { user: { id: "u_1" }, machines: [account("m_box"), account("m_other")] };
+    resetSshComputersForTests([computer("0123456789abcdef", { label: "box" })]);
+    app.connected = ["local", "ssh:0123456789abcdef"];
+    // The SSH computer's daemon said hello as the account's m_box.
+    app.elsewhere = { "ssh:0123456789abcdef": { daemonMachineId: "m_box" } };
+    syncMachines();
+    expect(kept()).toContain("ssh:0123456789abcdef");
+    expect(kept()).toContain("machine:m_other");
+    expect(kept()).not.toContain("machine:m_box");
   });
 });

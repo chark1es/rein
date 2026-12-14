@@ -33,7 +33,11 @@
     "pathHint": "rein 在登录 shell 的 PATH 中查找 harness 命令。可用 <code>{{command}}</code> 检查。",
     "rein": "rein",
     "reinKept": "已有 rein {{version}}，将保留",
-    "reinInstall": "将安装到 ~/.rein/bin"
+    "reinInstall": "将安装到 ~/.rein/bin",
+    "linger": "退出登录后",
+    "lingerOff": "rein 会停止",
+    "lingerOn": "rein 会继续运行",
+    "lingerNote": "退出 {{host}} 的登录后，rein 会停止。要让它继续运行，请在那台电脑上运行 <code>{{command}}</code>。"
   },
   "stages": {
     "checking": "检查电脑",
@@ -116,6 +120,10 @@
     "pair_failed": {
       "title": "配对失败",
       "hint": "请更新那台电脑上的 rein，然后重试。"
+    },
+    "reind_too_old": {
+      "title": "那台电脑上的 rein 版本过旧",
+      "hint": "请在那台电脑上更新 reind，然后重试。"
     },
     "other": {
       "title": "出了点问题",

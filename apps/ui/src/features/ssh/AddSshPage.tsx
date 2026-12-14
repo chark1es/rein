@@ -29,8 +29,18 @@ import { installMockSshShell, mockSshActive } from "./mockSshShell";
 import { adoptAdded, openSshComputer } from "./sshActions";
 import { noteSshComputerAdded } from "./sshComputers";
 
-/** What the fingerprint comparison command is. Not translated. */
-const FINGERPRINT_COMMAND = "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub";
+/**
+ * The command that prints the host's own fingerprint for the key type shown,
+ * so the two can be compared. Not translated.
+ */
+export function fingerprintCommand(keyType: string | undefined): string {
+  const file =
+    keyType?.toUpperCase() === "RSA" ? "rsa" : keyType?.toUpperCase() === "ECDSA" ? "ecdsa" : "ed25519";
+  return `ssh-keygen -lf /etc/ssh/ssh_host_${file}_key.pub`;
+}
+
+/** What keeps rein running while the person is signed out. Not translated. */
+const LINGER_COMMAND = "loginctl enable-linger";
 
 /** The login-shell check the brief names. Not translated. */
 const PATH_COMMAND = "sh -lc 'command -v claude codex opencode'";
@@ -135,7 +145,7 @@ function HostKeyCard({
           <Trans
             t={t}
             i18nKey="hostKey.compare"
-            values={{ command: FINGERPRINT_COMMAND }}
+            values={{ command: fingerprintCommand(fingerprints[0]?.key_type) }}
             components={{ code: <span className="q-mono" /> }}
           />
         </p>
@@ -171,7 +181,22 @@ function ReportRow({ label, value, ok }: { label: string; value: string; ok: boo
   );
 }
 
-function Report({ report }: { report: SshHostReport }) {
+/** Says rein stops when the person signs out of `host`, where systemd says so. */
+function LingerNote({ host }: { host: string }) {
+  const { t } = useTranslation(["ssh"]);
+  return (
+    <p className="q-pair-note">
+      <Trans
+        t={t}
+        i18nKey="report.lingerNote"
+        values={{ host, command: LINGER_COMMAND }}
+        components={{ code: <span className="q-mono" /> }}
+      />
+    </p>
+  );
+}
+
+function Report({ report, host }: { report: SshHostReport; host: string }) {
   const { t } = useTranslation(["ssh"]);
   const titleId = useId();
   const kept = report.reind.find((existing) => existing.version !== null);
@@ -195,7 +220,7 @@ function Report({ report }: { report: SshHostReport }) {
           value={
             report.target
               ? `${report.os} ${report.arch}`
-              : `${report.os} ${report.arch} · ${t("report.unsupported")}`
+              : `${report.os} ${report.arch}${report.libc ? ` (${report.libc})` : ""} · ${t("report.unsupported")}`
           }
           ok={report.target !== null}
         />
@@ -213,7 +238,15 @@ function Report({ report }: { report: SshHostReport }) {
           }
           ok
         />
+        {report.linger === false || report.linger === true ? (
+          <ReportRow
+            label={t("report.linger")}
+            value={report.linger ? t("report.lingerOn") : t("report.lingerOff")}
+            ok={report.linger}
+          />
+        ) : null}
       </ul>
+      {report.linger === false ? <LingerNote host={host} /> : null}
       {report.harnesses_missing.length > 0 ? (
         <p className="q-pair-note">
           <Trans
@@ -468,7 +501,7 @@ export function AddSshPage() {
             />
           ) : null}
 
-          {phase.kind === "report" ? <Report report={phase.report} /> : null}
+          {phase.kind === "report" ? <Report report={phase.report} host={value.trim()} /> : null}
 
           {phase.kind === "adding" ||
           phase.kind === "done" ||
@@ -495,6 +528,9 @@ export function AddSshPage() {
             <section className="q-ac-sec q-ssh-done" aria-live="polite">
               <h2 className="q-ssh-done-title">{t("done.title", { name })}</h2>
               <p className="q-ssh-done-body">{t("done.body")}</p>
+              {phase.added.report.linger === false ? (
+                <LingerNote host={phase.added.computer.target} />
+              ) : null}
               <div className="q-ssh-acts">
                 <button type="button" className="q-btn ghost" onClick={goBack}>
                   {t("done.close")}
