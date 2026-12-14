@@ -291,32 +291,6 @@
     gap: 6px;
     padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
   }
-  .q-draft-ph-dock > * {
-    flex-shrink: 0;
-  }
-  .q-draft-ph-dock > .q-draft-comp {
-    flex-shrink: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .q-draft-ph-dock .q-draft-comp > .q-att-tray {
-    flex-shrink: 0;
-    max-height: 76px;
-    overflow-y: auto;
-  }
-  .q-draft-ph-dock .q-draft-comp .q-comp-in {
-    flex: 0 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .q-draft-ph-dock .q-draft-comp textarea {
-    flex: 0 1 auto;
-  }
-  .q-draft-ph-dock .q-draft-comp .q-comp-f {
-    flex: none;
-  }
   /* No heading above it: the composer still waits at the bottom. */
   .q-draft-ph-dock.short {
     margin-top: auto;
@@ -420,6 +394,34 @@
   .q-draft-comp .q-send {
     width: 36px;
     height: 36px;
+  }
+  /* The dock's fit (see .q-draft-ph-dock): after the composer's own rules,
+     which these narrow. */
+  .q-draft-ph-dock > * {
+    flex-shrink: 0;
+  }
+  .q-draft-ph-dock > .q-draft-comp {
+    flex-shrink: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .q-draft-ph-dock .q-draft-comp > .q-att-tray {
+    flex-shrink: 0;
+    max-height: 76px;
+    overflow-y: auto;
+  }
+  .q-draft-ph-dock .q-draft-comp .q-comp-in {
+    flex: 0 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .q-draft-ph-dock .q-draft-comp textarea {
+    flex: 0 1 auto;
+  }
+  .q-draft-ph-dock .q-draft-comp .q-comp-f {
+    flex: none;
   }
   /* The start screen's way back is a touch-sized control. */
   .q-hero-pick {
