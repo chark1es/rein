@@ -95,11 +95,35 @@ describe("PermissionPicker", () => {
     fireEvent.keyDown(first, { key: "ArrowRight" });
     expect(document.activeElement).toBe(second);
     // The focused mode is named under the row (each segment also carries it as its description).
-    const shown = screen
-      .getAllByText("Edits files on its own; asks before commands.")
-      .filter((node) => !node.closest(".sr-only"));
-    expect(shown).toHaveLength(1);
+    const shown = document.querySelector("[data-mode-hints] [data-shown]");
+    expect(shown?.textContent).toContain("Edits files on its own; asks before commands.");
     fireEvent.keyDown(second, { key: "ArrowLeft" });
     expect(document.activeElement).toBe(first);
+  });
+
+  it("keeps every hint in the box so hovering a short one cannot resize the menu", () => {
+    render(
+      <PermissionPicker
+        modes={threadModeChoices("claude_code")}
+        value="approval_required"
+        onChange={vi.fn()}
+        open
+      />,
+    );
+    const hints = document.querySelector("[data-mode-hints]");
+    if (!hints) throw new Error("no hint box");
+    const cells = () => Array.from(hints.children);
+    const count = cells().length;
+    expect(count).toBe(threadModeChoices("claude_code").length);
+    const row = screen.getByRole("group", { name: "Permission mode" });
+    const plan = within(row).getByRole("menuitemradio", { name: "Plan" });
+    fireEvent.pointerEnter(plan);
+    // The same cells stay laid out; only which one is visible changes.
+    expect(cells()).toHaveLength(count);
+    const visible = cells().filter((cell) => !cell.classList.contains("invisible"));
+    expect(visible).toHaveLength(1);
+    expect(visible[0]?.textContent).toContain("Reads and plans; changes nothing.");
+    fireEvent.pointerLeave(plan);
+    expect(cells()).toHaveLength(count);
   });
 });
