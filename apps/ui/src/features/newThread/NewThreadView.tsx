@@ -117,6 +117,7 @@ import {
   startThread,
   useApp,
 } from "@/lib/store/appStore";
+import { focusedComputerName } from "@/lib/store/machines";
 import { defaultThreadHostId, localOnlyHostOptions } from "@/lib/thread-hosts";
 import {
   isDefaultModelChoice,
@@ -303,10 +304,7 @@ export function NewThreadView() {
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   // The computer's own host goes by the computer's name (ADR-141).
-  const computerName = useApp((state) => {
-    const front = state.focus === null ? undefined : state.machines[state.focus];
-    return front?.named ? front.name : null;
-  });
+  const computerName = useApp(focusedComputerName);
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
   // The phone's heading or T3 Code's compact draft, decided by the room the

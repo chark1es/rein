@@ -33,9 +33,16 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
 
 import { loadProjects, rememberProject, resetProjectsForTests } from "@/features/projects/store";
 import { reloadThreadSettings, setGroupByProject } from "@/features/threads/settings";
-import type { ThreadSummary } from "@/gen";
+import type { HostSummary, ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
-import { emptySlice, getState, navigate, openThread, store } from "@/lib/store/appStore";
+import {
+  emptySlice,
+  getState,
+  navigate,
+  noteComputerName,
+  openThread,
+  store,
+} from "@/lib/store/appStore";
 import { Sidebar } from "../shell/Sidebar";
 import { PhoneInbox } from "./PhoneInbox";
 
@@ -252,6 +259,50 @@ describe("the phone inbox's sections", () => {
     // Pinned stays above the folders, not inside one.
     expect(within(api).queryByText("Pinned work")).toBeNull();
     expect(titles().some((row) => row.includes("Pinned work"))).toBe(true);
+  });
+
+  it("names the computer's own folders after a rename and a reset, and keeps WSL's", () => {
+    seed([
+      thread("t_api", "Api work"),
+      thread("t_wsl", "Linux work", { host: "host_wsl", workspace_path: "linux" }),
+    ]);
+    store.setState({
+      ...getState(),
+      localHostId: "host_a",
+      focus: "local",
+      elsewhere: {},
+      machines: {
+        local: { key: "local", name: "atlas", kind: "local", machineId: null, alwaysOn: null },
+      },
+      hosts: {
+        ...getState().hosts,
+        host_wsl: {
+          ...(getState().hosts.host_a as HostSummary),
+          host_id: "host_wsl",
+          name: "Ubuntu",
+        },
+      },
+    });
+    setGroupByProject(true);
+    const places = () => ({
+      api: screen.getByRole("region", { name: /^api/ }).getAttribute("aria-label") ?? "",
+      linux: screen.getByRole("region", { name: /^linux/ }).getAttribute("aria-label") ?? "",
+    });
+    for (const view of ["side", "phone"] as const) {
+      const ui = render(view === "side" ? <Sidebar /> : <PhoneInbox />);
+      expect(places().api).toContain("atlas");
+      act(() => noteComputerName("local", "Studio"));
+      expect(places().api).toContain("Studio");
+      expect(places().api).not.toContain("atlas");
+      // A WSL host on the same computer keeps its own name.
+      expect(places().linux).toContain("Ubuntu");
+      expect(places().linux).not.toContain("Studio");
+      // Reset: the computer goes by its host's name again.
+      act(() => noteComputerName("local", "atlas"));
+      expect(places().api).toContain("atlas");
+      expect(places().api).not.toContain("Studio");
+      ui.unmount();
+    }
   });
 
   it("keeps a registered project's folder and New thread here with no Active thread", async () => {

@@ -59,6 +59,19 @@ export type MachineInfo = {
   renameable?: boolean;
 };
 
+/**
+ * The name the computer in front goes by once it said one (ADR-141), for
+ * the places that show its own host: null for an older daemon, which keeps
+ * its host's name.
+ */
+export function focusedComputerName(state: {
+  focus: MachineKey | null;
+  machines: Record<MachineKey, MachineInfo>;
+}): string | null {
+  const front = state.focus === null ? undefined : state.machines[state.focus];
+  return front?.named && front.name ? front.name : null;
+}
+
 // ---------------------------------------------------------------------------
 // Scoped thread ids
 // ---------------------------------------------------------------------------
