@@ -276,4 +276,198 @@
     margin-top: 0;
     border-top: 1px solid var(--line);
   }
+  /* The new-thread draft on a phone, after T3 Code's new-task screen: the
+     heading centred in the space between the nav bar and the composer
+     (a third above, two thirds below), and the workspace row over the
+     composer at the bottom. */
+  /* The room for the heading: whatever the dock leaves. Its content is laid
+     out inside it absolutely, so it never sizes the room it is measured by. */
+  .q-draft-ph-room {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 0;
+  }
+  .q-draft-ph-hero {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    overflow-y: auto;
+    padding: 24px 24px;
+  }
+  .q-draft-ph-hero::before {
+    content: "";
+    flex-grow: 1;
+  }
+  .q-draft-ph-hero::after {
+    content: "";
+    flex-grow: 2;
+  }
+  /* Compact: the heading stays, unseen, so its room can be measured. */
+  .q-draft-ph-hero.measuring {
+    visibility: hidden;
+  }
+  /* The dock fits the room it has: what does not fit gives way inside the
+     composer (the files scroll, then the box), so Start is always on screen. */
+  .q-draft-ph-dock {
+    flex: 0 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+  .q-draft-ph-dock .q-draft-notes {
+    position: static;
+    padding: 0 4px;
+  }
+  .q-draft-ph-above:empty {
+    display: none;
+  }
+  .q-draft-ph-dock .q-draft-strip {
+    min-height: 44px;
+    padding: 0 4px;
+  }
+  .q-ph-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+    max-width: 100%;
+    text-align: center;
+  }
+  .q-ph-hero.chat {
+    gap: 8px;
+  }
+  .q-ph-hero-title {
+    margin: 0;
+    max-width: 100%;
+    font-size: 24px;
+    line-height: 32px;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
+  /* The heading's measured block keeps to the screen's width; in a line
+     with a long project, the project gives way (ellipsized, as T3's phone
+     heading does), never the words of the sentence around it. */
+  .q-ph-hero-body {
+    width: 100%;
+    min-width: 0;
+  }
+  .q-ph-hero-line {
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+    align-items: baseline;
+    justify-content: center;
+  }
+  .q-ph-hero-line > * {
+    flex-shrink: 0;
+  }
+  .q-ph-hero-line > .q-hero-picker {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  /* The project, underlined and tappable, as on T3's phone app. */
+  .q-ph-hero-title .q-hero-picker {
+    max-width: 250px;
+    text-decoration-color: var(--fg-3);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 5px;
+  }
+  .q-ph-hero-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    max-width: 100%;
+  }
+  .q-ph-hero-row .q-model,
+  .q-ph-hero-chip {
+    height: 44px;
+    max-width: 220px;
+    padding: 0 10px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 400;
+    color: var(--fg-2);
+  }
+  .q-ph-hero-chip {
+    display: inline-flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+  }
+  .q-ph-hero-chip:active {
+    background: var(--hover);
+  }
+  /* T3's phone composer is a rounder card; the text keeps the 16 px size
+     that stops iOS zooming on focus. */
+  .q-composer.q-draft-comp {
+    border-radius: 24px;
+  }
+  .q-draft-comp .q-comp-in {
+    padding: 12px 16px 4px;
+  }
+  /* The box grows to about a quarter of the screen, so Start and the
+     controls stay on a short screen too. */
+  .q-draft-comp textarea {
+    font-size: 16px;
+    line-height: 22px;
+    min-height: 44px;
+    max-height: min(208px, 28dvh);
+  }
+  .q-draft-comp .q-comp-f {
+    flex-wrap: nowrap;
+    padding: 0 8px 8px;
+  }
+  /* On a phone the model's row scrolls sideways inside the group instead. */
+  .q-draft-comp .q-comp-r {
+    flex: 1;
+  }
+  .q-draft-comp .q-comp-r > .q-tctrls {
+    min-width: 0;
+  }
+  .q-draft-comp .q-send {
+    width: 36px;
+    height: 36px;
+  }
+  /* The dock's fit (see .q-draft-ph-dock): one scroll area over the box,
+     taking what the box and its controls row leave. Those never shrink
+     (the box keeps its two lines; its growth is capped above), so Start is
+     never covered; the area keeps at least 48 px, and below that the
+     heading's room gives way instead (it goes compact). */
+  .q-draft-ph-above {
+    flex: 0 1 auto;
+    min-height: 48px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .q-draft-ph-above > * {
+    flex-shrink: 0;
+  }
+  .q-draft-ph-above > .q-att-tray {
+    margin: 0;
+    padding: 0 4px;
+  }
+  .q-draft-ph-dock > .q-draft-comp {
+    flex: none;
+  }
+  /* The controls row that scrolls sideways fades at its trailing edge while
+     more of it is hidden there, so a cut-off control reads as scrollable. */
+  .q-draft-comp .q-tctrls[data-overflow]:not([data-at-end]) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+  /* The start screen's way back is a touch-sized control. */
+  .q-hero-pick {
+    height: 36px;
+    padding: 0 10px;
+  }
 }

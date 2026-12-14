@@ -94,19 +94,29 @@ function CommandDialog({
 function CommandInput({
   className,
   trailing,
+  compact = false,
   ...props
 }: WithClassName<React.ComponentProps<typeof CommandInputPrimitive>> & {
   trailing?: React.ReactNode;
+  /** The small search row of an anchored picker: a hairline under the text, not a full header. */
+  compact?: boolean;
 }) {
   return (
     <div
       data-slot="command-input-wrapper"
-      className="flex h-13 shrink-0 items-center gap-3 border-b border-border px-4"
+      className={cn(
+        "flex shrink-0 items-center border-b border-border",
+        compact ? "mx-3 mt-2.5 h-8 gap-2 focus-within:border-ring" : "h-13 gap-3 px-4",
+      )}
     >
-      <SearchIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <SearchIcon
+        className={cn("size-4 shrink-0", compact ? "text-fg-3" : "text-muted-foreground")}
+        aria-hidden="true"
+      />
       <CommandInputPrimitive
         className={cn(
-          "h-full min-w-0 flex-1 border-0 bg-transparent text-base text-foreground outline-none placeholder:text-fg-3 phone:text-lg",
+          "h-full min-w-0 flex-1 border-0 bg-transparent text-foreground outline-none placeholder:text-fg-3",
+          compact ? "text-base" : "text-base phone:text-lg",
           className,
         )}
         {...props}

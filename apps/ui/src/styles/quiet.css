@@ -4710,8 +4710,376 @@ dl.q-tool-io-in {
   max-width: none;
 }
 
-/* The new-thread draft's heading, after T3 Code: the question, the project
-   it starts in (an inline picker), and a way out of the project. */
+/* The new-thread draft, after T3 Code's draft hero (ChatView's composer
+   overlay, DraftHeroHeadline, ComposerSurface, BranchToolbar). The composer's
+   top sits 5rem above the middle of the view; the heading hangs above it and
+   the notes below it, both out of flow, so neither moves the composer. */
+.q-draft-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.q-draft-stage::before {
+  content: "";
+  flex: 0 0 max(0px, calc(50% - 5rem));
+}
+.q-draft-stage::after {
+  content: "";
+  flex: none;
+  height: 20px;
+}
+/* A short window keeps the composer near the bottom, with room for the
+   heading above it. */
+@media (max-height: 34rem) {
+  .q-draft-stage::before {
+    flex-basis: max(0px, calc(100% - 12rem));
+  }
+}
+.q-draft-stage[data-docked] {
+  justify-content: flex-end;
+}
+.q-draft-stage[data-docked]::before {
+  flex-basis: 0;
+}
+.q-draft-lane {
+  flex: none;
+  width: 100%;
+  padding: 0 12px;
+}
+@media (min-width: 640px) {
+  .q-draft-lane {
+    padding: 0 48px;
+  }
+}
+.q-draft-stack {
+  position: relative;
+  width: 100%;
+  max-width: 736px;
+  margin: 0 auto;
+}
+.q-draft-hero {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  padding-bottom: 16px;
+  transition:
+    opacity var(--duration-micro) var(--ease-enter),
+    visibility 0s;
+}
+.q-draft-stage[data-docked] .q-draft-hero {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity var(--duration-micro-exit) var(--ease-exit),
+    visibility 0s linear var(--duration-micro-exit);
+}
+.q-draft-notes {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  padding-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.q-draft-stage[data-docked] .q-draft-notes {
+  position: static;
+  padding-top: 8px;
+}
+@media (max-height: 34rem) {
+  .q-draft-notes {
+    position: static;
+  }
+}
+.q-th-head.q-draft-head {
+  border-bottom: 0;
+}
+
+/* The heading: 24 px, 30 px from 640 px, regular weight; the project is the
+   medium-weight picker. */
+.q-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin: 0 auto;
+}
+.q-hero-head {
+  position: relative;
+  width: 100%;
+}
+.q-hero-title {
+  margin: 0;
+  width: 100%;
+  text-align: center;
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+@media (min-width: 640px) {
+  .q-hero-title {
+    font-size: 30px;
+    line-height: 36px;
+  }
+}
+/* Stacked: "What should we build?" over the picker at 16 px. Inline (it fits
+   and the window is 1024 px or wider): one 30 px sentence. */
+.q-hero-split {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.q-hero-lead {
+  max-width: 100%;
+}
+.q-hero-inline {
+  display: none;
+}
+.q-hero-pickline {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: baseline;
+  justify-content: center;
+  font-size: 16px;
+  line-height: 24px;
+  letter-spacing: 0;
+}
+@media (min-width: 1024px) {
+  .q-hero-head[data-inline="true"] .q-hero-split {
+    flex-direction: row;
+  }
+  .q-hero-head[data-inline="true"] .q-hero-lead {
+    flex-shrink: 0;
+  }
+  .q-hero-head[data-inline="true"] .q-hero-stacked {
+    display: none;
+  }
+  .q-hero-head[data-inline="true"] .q-hero-inline {
+    display: inline;
+  }
+  .q-hero-head[data-inline="true"] .q-hero-pickline {
+    font-size: 30px;
+    line-height: 36px;
+    letter-spacing: -0.025em;
+  }
+  .q-hero-head[data-inline="true"] .q-hero-suffix {
+    flex-shrink: 0;
+    white-space: pre;
+  }
+}
+/* Too short for the question: the picker alone. */
+@media (max-height: 28rem) {
+  .q-hero-lead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .q-hero-head .q-hero-suffix {
+    display: none !important;
+  }
+}
+/* A copy of the inline sentence, measured to decide inline or stacked. */
+.q-hero-measure {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+.q-hero-measure-in {
+  display: flex;
+  width: max-content;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+  font-size: 30px;
+  line-height: 36px;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+/* T3's inline picker: the project in the heading's own type, underlined on
+   hover and while its list is open. */
+.q-hero-picker {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  font: inherit;
+  letter-spacing: inherit;
+  font-weight: 500;
+  color: var(--fg);
+  text-decoration-line: underline;
+  text-decoration-color: transparent;
+  text-decoration-thickness: from-font;
+  text-underline-offset: 4px;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+.q-hero-picker[data-open] {
+  text-decoration-color: currentColor;
+}
+@media (hover: hover) {
+  .q-hero-picker:hover {
+    text-decoration-color: currentColor;
+  }
+}
+.q-hero-picker:focus-visible,
+.q-hero-muted:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.q-hero-alt {
+  margin: 8px 0 0;
+  display: flex;
+  height: 24px;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 20px;
+}
+.q-hero-muted {
+  font-weight: 500;
+  color: var(--fg-2);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .q-hero-muted:hover {
+    color: var(--fg);
+    text-decoration-line: underline;
+  }
+}
+
+/* The draft's composer: T3's 16 px card with a light hairline and a small
+   shadow, 16 px of room around the text, and the controls row 8 px in. */
+.q-composer.q-draft-comp {
+  container: q-draft-comp / inline-size;
+  border-radius: 16px;
+  padding: 0;
+  background: var(--bg-raised);
+  box-shadow:
+    inset 0 0 0 1px var(--composer-line),
+    var(--composer-shadow);
+}
+.q-composer.q-draft-comp:focus-within {
+  box-shadow:
+    inset 0 0 0 1px var(--line-strong),
+    var(--composer-shadow);
+}
+.q-draft-comp .q-comp-in {
+  padding: 16px 16px 8px;
+}
+/* Files sit inside the card's edge, over the text. */
+.q-draft-comp > .q-att-tray {
+  margin: 0;
+  padding: 12px 12px 0;
+}
+.q-draft-comp textarea {
+  display: block;
+  font-size: 14px;
+  line-height: 22px;
+  min-height: 52px;
+  max-height: 208px;
+}
+.q-draft-comp .q-comp-f {
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0 8px 8px;
+  gap: 4px 2px;
+}
+/* The trailing group (stash, model, mic, Start) sits on the right; nothing in
+   it but the model's name gives way, and a box too narrow for one row puts
+   the whole group on a second one. */
+.q-comp-r {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+.q-comp-r > * {
+  flex-shrink: 0;
+}
+.q-comp-r > .q-tctrls {
+  flex-shrink: 1;
+  min-width: 96px;
+}
+.q-draft-comp .q-send {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin-left: 6px;
+}
+/* A narrow box drops the stash's word and keeps its icon, as T3 drops its
+   controls' labels. */
+@container q-draft-comp (max-width: 520px) {
+  .q-draft-comp .q-stash-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+/* The row under the composer: the machine, a hairline, where the agent
+   works; the origin switch and the permission at the trailing end. */
+.q-draft-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 8px 8px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-draft-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--line-2);
+}
+.q-draft-strip-note {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  color: var(--fg-3);
+}
+.q-draft-strip-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.q-hero-hint {
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 13px;
+}
 .q-hero-pick {
   display: inline-flex;
   align-items: center;
@@ -4723,45 +5091,16 @@ dl.q-tool-io-in {
   color: var(--fg-3);
   font-size: 13px;
 }
-.q-hero-pick[data-target] {
-  color: var(--fg);
-  font-weight: 500;
-}
 @media (hover: hover) {
   .q-hero-pick:hover {
     background: var(--hover);
     color: var(--fg);
   }
 }
-.q-hero-project {
-  font: inherit;
-  font-weight: 500;
-  color: var(--fg);
-  border-bottom: 1px dotted var(--line-strong);
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .q-hero-project:hover {
-    border-bottom-color: var(--fg-3);
-  }
-}
-.q-hero-pick:focus-visible,
-.q-hero-project:focus-visible {
+.q-hero-pick:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
   border-radius: 4px;
-}
-@media (max-width: 639px) {
-  /* On a phone these are the only way to change the project: touch-sized. */
-  .q-hero-pick {
-    height: 36px;
-    padding: 0 10px;
-  }
-}
-.q-hero-hint {
-  margin: 0;
-  color: var(--fg-3);
-  font-size: 13px;
 }
 
 .q-chips {
@@ -7537,9 +7876,6 @@ html.q-scanning #root {
 /* ── Layout v2: main header view cluster, right panel, IDE ──────────────── */
 .q-th-head.bare {
   padding-left: 12px;
-}
-.q-th-head.q-draft-bar {
-  border-bottom: 0;
 }
 .q-hd-l {
   display: flex;
@@ -11838,7 +12174,7 @@ button.q-upd-notes {
   gap: 6px;
   min-width: 0;
   margin: 0;
-  padding: 0 4px;
+  padding: 0 8px;
   font-size: 12px;
   color: var(--fg-2);
 }

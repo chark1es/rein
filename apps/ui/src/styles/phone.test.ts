@@ -108,3 +108,54 @@ describe("phone.css", () => {
     expect(imports.at(-1)).toBe("phone");
   });
 });
+
+describe("the phone draft", () => {
+  it("caps the box's growth so Start stays on a short screen", () => {
+    const css = code(phone);
+    const at = css.indexOf("\n  .q-draft-comp textarea {");
+    expect(at).toBeGreaterThan(-1);
+    expect(css.slice(at, css.indexOf("}", at))).toMatch(/max-height: min\(208px, 28dvh\)/);
+  });
+
+  it("puts everything over the box in one scroll area; the box and its controls row never shrink", () => {
+    const css = code(phone);
+    expect(rule(css, ".q-draft-ph-dock")).toMatch(/flex: 0 1 auto/);
+    const above = rule(css, ".q-draft-ph-above");
+    expect(above).toMatch(/overflow-y: auto/);
+    // It takes what is left, but never less than 48 px while it holds anything.
+    expect(above).toMatch(/flex: 0 1 auto/);
+    expect(above).toMatch(/min-height: 48px/);
+    expect(rule(css, ".q-draft-ph-above:empty")).toMatch(/display: none/);
+    // Its parts stay whole and scroll, never squashed to nothing.
+    expect(rule(css, ".q-draft-ph-above > *")).toMatch(/flex-shrink: 0/);
+    expect(rule(css, ".q-draft-ph-dock > .q-draft-comp")).toMatch(/flex: none/);
+    // No part of the box gives way any more.
+    expect(css).not.toMatch(/\.q-draft-comp > \.q-att-tray/);
+    expect(css).not.toMatch(/\.q-draft-ph-dock > \.q-draft-notes/);
+  });
+
+  it("gives the heading the room the dock leaves, without the heading sizing it", () => {
+    const css = code(phone);
+    expect(rule(css, ".q-draft-ph-room")).toMatch(/flex: 1 1 0/);
+    expect(rule(css, ".q-draft-ph-hero")).toMatch(/position: absolute/);
+    expect(rule(css, ".q-draft-ph-hero.measuring")).toMatch(/visibility: hidden/);
+  });
+
+  it("keeps the heading to the screen's width and ellipsizes a long project inside its sentence", () => {
+    const css = code(phone);
+    const body = rule(css, ".q-ph-hero-body");
+    expect(body).toMatch(/width: 100%/);
+    expect(body).toMatch(/min-width: 0/);
+    expect(rule(css, ".q-ph-hero-line")).toMatch(/min-width: 0/);
+    expect(rule(css, ".q-ph-hero-line > *")).toMatch(/flex-shrink: 0/);
+    const picker = rule(css, ".q-ph-hero-line > .q-hero-picker");
+    expect(picker).toMatch(/flex: 0 1 auto/);
+    expect(picker).toMatch(/min-width: 0/);
+  });
+
+  it("fades the sideways-scrolling controls row only while more of it is hidden", () => {
+    expect(rule(code(phone), ".q-draft-comp .q-tctrls[data-overflow]:not([data-at-end])")).toMatch(
+      /mask-image: linear-gradient\(to right, #000 calc\(100% - 28px\), transparent\)/,
+    );
+  });
+});
