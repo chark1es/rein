@@ -124,3 +124,50 @@ export function contrast(a: Oklch, b: Oklch): number {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
   return (hi + 0.05) / (lo + 0.05);
 }
+
+/** The lowest contrast `color` has against any colour in `against`. */
+export function weakest(color: Oklch, against: Oklch[]): number {
+  return Math.min(...against.map((other) => contrast(color, other)));
+}
+
+/**
+ * Walks `color` in lightness, a step at a time, one way (`+1` lighter, `-1`
+ * darker) until it clears `target` against every colour in `against`, or
+ * the end of the range. Chroma eases off as it goes, so it never leaves the
+ * gamut. Returns the first colour that clears, or the best one passed.
+ */
+function walk(color: Oklch, against: Oklch[], target: number, way: 1 | -1) {
+  let out = color;
+  let best = color;
+  let bestScore = weakest(color, against);
+  for (let step = 0; step < 101; step++) {
+    const score = weakest(out, against);
+    if (score >= target) return { color: out, ok: true };
+    if (score > bestScore) {
+      best = out;
+      bestScore = score;
+    }
+    if ((way > 0 && out.l >= 1) || (way < 0 && out.l <= 0)) break;
+    out = { ...out, l: Math.min(1, Math.max(0, out.l + way * 0.01)), c: out.c * 0.985 };
+  }
+  return { color: best, ok: false };
+}
+
+/**
+ * `color`, moved in lightness until it reaches `floor` against every colour
+ * in `against`. It tries toward ink first (darker on a light page, lighter on
+ * a dark one), then the other way, since a mid-grey page can need text
+ * lighter than itself. When neither way gets there, the colour that reads
+ * best is returned, and `deriveTheme` reports the shortfall.
+ */
+export function lift(color: Oklch, against: Oklch[], floor: number, darkPage: boolean): Oklch {
+  const target = floor + 0.05;
+  if (weakest(color, against) >= target) return color;
+  const first = walk(color, against, target, darkPage ? 1 : -1);
+  if (first.ok) return first.color;
+  const second = walk(color, against, target, darkPage ? -1 : 1);
+  if (second.ok) return second.color;
+  return weakest(first.color, against) >= weakest(second.color, against)
+    ? first.color
+    : second.color;
+}

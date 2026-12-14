@@ -12,6 +12,7 @@ import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
+import { highlightCode } from "@/lib/theme/codeTheme";
 import { cn } from "@/lib/utils";
 import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
@@ -30,7 +31,7 @@ const StreamingBlock = createContext(false);
 function CodeBlock({ code, language }: { code: string; language: string | null }) {
   const theme = useApp((state) => state.ui.theme);
   // Follows the theme too (ADR-150): High contrast uses GitHub's
-  // high-contrast pair.
+  // high-contrast pair, and other themes their own syntax tokens.
   const appearance = useAppearance();
   const shikiTheme = codeThemeFor(resolvedTheme(theme), appearance);
   const streaming = useContext(StreamingBlock);
@@ -58,8 +59,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
     let cancelled = false;
     void (async () => {
       try {
-        const { codeToHtml } = await import("shiki");
-        const output = await codeToHtml(code, { lang: language, theme: shikiTheme });
+        const output = await highlightCode(code, language, shikiTheme);
         rememberHighlight(code, language, shikiTheme, output);
         if (!cancelled) setHtml(output);
       } catch {

@@ -10,7 +10,7 @@
  * every built-in through the same code.
  */
 
-import { contrast, formatOklch, mix, type Oklch, parseColor, toHex } from "./color";
+import { contrast, formatOklch, lift, mix, type Oklch, parseColor, toHex, weakest } from "./color";
 import {
   type BuiltInId,
   type CustomTheme,
@@ -161,67 +161,22 @@ function must(value: string): Oklch {
   return color;
 }
 
-/** The lowest contrast `color` has against any colour in `against`. */
-function weakest(color: Oklch, against: Oklch[]): number {
-  return Math.min(...against.map((other) => contrast(color, other)));
-}
-
-/**
- * Walks `color` in lightness, a step at a time, one way (`+1` lighter, `-1`
- * darker) until it clears `target` against every colour in `against`, or
- * the end of the range. Chroma eases off as it goes, so it never leaves the
- * gamut. Returns the first colour that clears, or the best one passed.
- */
-function walk(color: Oklch, against: Oklch[], target: number, way: 1 | -1) {
-  let out = color;
-  let best = color;
-  let bestScore = weakest(color, against);
-  for (let step = 0; step < 101; step++) {
-    const score = weakest(out, against);
-    if (score >= target) return { color: out, ok: true };
-    if (score > bestScore) {
-      best = out;
-      bestScore = score;
-    }
-    if ((way > 0 && out.l >= 1) || (way < 0 && out.l <= 0)) break;
-    out = { ...out, l: Math.min(1, Math.max(0, out.l + way * 0.01)), c: out.c * 0.985 };
-  }
-  return { color: best, ok: false };
-}
-
-/**
- * `color`, moved in lightness until it reaches `floor` against every colour
- * in `against`. It tries toward ink first (darker on a light page, lighter on
- * a dark one), then the other way, since a mid-grey page can need text
- * lighter than itself. When neither way gets there, the colour that reads
- * best is returned, and `deriveTheme` reports the shortfall.
- */
-function lift(color: Oklch, against: Oklch[], floor: number, darkPage: boolean): Oklch {
-  const target = floor + 0.05;
-  if (weakest(color, against) >= target) return color;
-  const first = walk(color, against, target, darkPage ? 1 : -1);
-  if (first.ok) return first.color;
-  const second = walk(color, against, target, darkPage ? -1 : 1);
-  if (second.ok) return second.color;
-  return weakest(first.color, against) >= weakest(second.color, against)
-    ? first.color
-    : second.color;
-}
-
 /**
  * The pairs a derived theme must keep readable, as [text, surfaces, floor]:
  * DESIGN.md's checked pairs. A pair below its floor after the lift is one
  * these seeds cannot support, and the editor says so.
  */
 export const READABLE_PAIRS: ReadonlyArray<readonly [ThemeToken, readonly ThemeToken[], number]> = [
-  ["fg", ["bg", "bg-side"], TEXT_FLOOR],
+  // Code blocks and the terminal sit on the sunk surface.
+  ["fg", ["bg", "bg-side", "bg-sunk"], TEXT_FLOOR],
   ["fg-2", ["bg", "bg-side", "sel", "bg-sunk", "bg-raised"], TEXT_FLOOR],
   ["fg-3", ["bg", "bg-side", "sel", "bg-sunk", "bg-raised"], TEXT_FLOOR],
-  ["accent-fg", ["accent"], TEXT_FLOOR],
+  // The button label at rest and on its hover and pressed fill.
+  ["accent-fg", ["accent", "accent-hi"], TEXT_FLOOR],
   ["accent-tx", ["bg", "sel", "accent-soft", "bg-raised"], TEXT_FLOOR],
   ["warn", ["bg", "warn-soft"], TEXT_FLOOR],
   ["ok", ["bg"], TEXT_FLOOR],
-  ["danger", ["bg", "danger-soft"], TEXT_FLOOR],
+  ["danger", ["bg", "danger-soft", "bg-sunk"], TEXT_FLOOR],
   ["add-tx", ["add-bg"], TEXT_FLOOR],
   ["del-tx", ["del-bg"], TEXT_FLOOR],
   ["syn-kw", ["bg-sunk"], TEXT_FLOOR],
@@ -273,16 +228,22 @@ export function deriveTheme(seeds: Seeds, ladder?: Partial<Ladder>): DerivedThem
   const fg2 = lift(mix(fg, bg, step.fg2), readOn, TEXT_FLOOR, darkPage);
   const fg3 = lift(mix(fg, bg, step.fg3), readOn, TEXT_FLOOR, darkPage);
 
-  const accentHi = { ...accent, l: accent.l - (darkPage ? 0.045 : 0.05) };
   // The button label: white when it reads, else ink darkened as far as it
   // must go. Pure white or black always clears 4.5:1 on some side of any
   // accent, so one of the two does.
   const white = { l: 1, c: 0, h: accent.h };
-  const ink = lift({ l: 0.2, c: 0.01, h: accent.h }, [accent], TEXT_FLOOR, false);
-  const accentFg =
-    contrast(white, accent) >= TEXT_FLOOR || contrast(white, accent) >= contrast(ink, accent)
-      ? white
-      : ink;
+  const inkStart = { l: 0.2, c: 0.01, h: accent.h };
+  const whiteLabel =
+    contrast(white, accent) >= TEXT_FLOOR ||
+    contrast(white, accent) >= contrast(lift(inkStart, [accent], TEXT_FLOOR, false), accent);
+  // Hover and press fill one step away from the label, so it reads there
+  // too: darker under white, lighter under ink.
+  const hiStep = darkPage ? 0.045 : 0.05;
+  const accentHi = {
+    ...accent,
+    l: Math.min(1, Math.max(0, accent.l + (whiteLabel ? -hiStep : hiStep))),
+  };
+  const accentFg = whiteLabel ? white : lift(inkStart, [accent, accentHi], TEXT_FLOOR, false);
   const accentSoft = mix(bg, accent, darkPage ? 0.2 : 0.09);
   const accentStart = darkPage
     ? { l: Math.max(accent.l, 0.7), c: accent.c * 0.7, h: accent.h }
@@ -334,7 +295,7 @@ export function deriveTheme(seeds: Seeds, ladder?: Partial<Ladder>): DerivedThem
     "warn-soft": warnSoft,
     ok: text(hue.ok, [bg]),
     "ok-dot": okDot,
-    danger: text(dangerBase, [bg, dangerSoft]),
+    danger: text(dangerBase, [bg, dangerSoft, sunk]),
     "danger-soft": dangerSoft,
     "add-bg": addBg,
     "add-tx": text(hue.add, [addBg]),
