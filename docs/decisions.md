@@ -10365,9 +10365,11 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
 - **The composer docks while a start runs.** It slides (one 240 ms transform, none under reduced
   motion) to the bottom of the view, where the thread's composer will be, and the heading fades;
   a refused start brings them back.
-- **The phone is T3's new-task screen.** Nav bar "‹ Inbox · New thread"; the heading in two lines
-  ("What should we build" / "in ‹project›?") a third of the way down the free space, the computer
-  under it; Local or New worktree over the composer at the bottom.
+- **The phone is T3's new-task screen.** Nav bar "‹ Inbox · New thread" ("‹ Back" over a
+  thread); the heading in two lines ("What should we build" / "in ‹project›?") a third of the way
+  down the free space, "on ‹machine›" under it; Local or New worktree over the composer at the
+  bottom. A window of 440 px or less (T3's 380 px of room plus rein's nav bar) goes compact:
+  no heading, the project and machine over the composer.
 
 ### Consequences
 
@@ -10375,4 +10377,5 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
   The thread's own composer is unchanged.
 - Kept different from T3: rein's colour tokens and Geist; no `$ skills` in the placeholder (rein
   has no `$` trigger); a close button on a draft opened over a thread (rein's draft is an overlay,
-  not a route); the computer chip's label is the machine's name without T3's "on".
+  not a route); on the desktop the computer chip's label is the machine's name without T3's
+  "on" (the phone shows "on ‹machine›", as T3's phone app does).

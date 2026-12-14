@@ -445,11 +445,21 @@ untouched draft sends neither, so the harness's own configuration decides:
 
 When the heading does not fit on one line (or the window is under 1024 px), it
 stacks: "What should we build?" over the project. A chat reads "What should we
-work on?" over a **No project** picker. On a phone the nav bar reads
-"‹ Inbox · New thread", the heading sits in the middle of the free space with
-the computer under it, and Local or New worktree sits over the composer at the
-bottom. While a start runs, the desktop composer slides to the bottom of the
+work on?" over a **No project** picker. In a narrow box the composer's
+trailing controls (the stash, the model, the mic and Start) move together to a
+second row on the right; Start never shrinks, and the stash keeps only its
+icon. While a start runs, the desktop composer slides to the bottom of the
 view, where the thread's composer will be.
+
+On a phone the nav bar's back button names the screen under the draft:
+"‹ Inbox" over the inbox, "‹ Back" over a thread. The heading sits a third of
+the way down the free space with "on ‹machine› ›" under it (a monitor icon, as
+on T3's phone app), and Local or New worktree sits over the composer at the
+bottom. The box asks "Ask anything" and attaches with a plus. When the window
+is 440 px tall or less (under T3's 380 px of room once the nav bar is taken,
+as with the keyboard up), the draft goes compact like T3's: no heading, and
+the project and machine sit over the composer instead. The composer fits the
+room it has: attached files scroll and the box shrinks before Start's row.
 
 On a phone the chooser and the draft are full screen, and the composer's
 controls are one row that scrolls sideways so Start stays in reach.
