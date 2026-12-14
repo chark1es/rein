@@ -258,6 +258,16 @@ pub struct ThreadLifecycleSettings {
     #[serde(default = "default_true")]
     #[ts(as = "Option<bool>", optional)]
     pub continue_after_restart: bool,
+    /// Thread groups (ADR-145, T3 Code's Labs → Thread groups): this
+    /// machine's threads list in their groups on every device, and new
+    /// forks join their source's group. Off by default.
+    ///
+    /// The daemon always answers with a value. A save that leaves it out (a
+    /// client from before thread groups) keeps the stored value rather than
+    /// turning the feature off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_groups: Option<bool>,
 }
 
 impl Default for ThreadLifecycleSettings {
@@ -268,6 +278,7 @@ impl Default for ThreadLifecycleSettings {
             keep_pull_requests: false,
             snooze_presets: Some(default_snooze_presets()),
             continue_after_restart: true,
+            thread_groups: Some(false),
         }
     }
 }
@@ -1008,6 +1019,113 @@ pub struct ThreadSummary {
     #[serde(default = "default_true")]
     #[ts(as = "Option<bool>", optional)]
     pub continue_after_restart: bool,
+    /// The thread group this thread is in (ADR-145). The daemon keeps it
+    /// whether or not the machine's Thread groups switch is on; a client
+    /// lists the thread in its group only while it is on. An older daemon
+    /// omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub group: Option<ThreadGroupRef>,
+}
+
+/// Longest thread group id, in bytes (ADR-145).
+pub const THREAD_GROUP_ID_MAX: usize = 64;
+/// Longest thread group name, in characters (ADR-145).
+pub const THREAD_GROUP_NAME_MAX: usize = 80;
+
+/// A thread group (ADR-145): threads with a shared goal, listed together in
+/// the sidebar across projects and computers.
+///
+/// A group has no record of its own. Each member thread carries the group on
+/// its own computer, and clients merge members by `id`, so one group can
+/// span computers. The newest name wins: `named_at` (with the name as a tie
+/// break) decides which name every computer converges on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadGroup {
+    /// Random id the client or daemon that made the group chose, 1 to 64 of
+    /// `A-Z a-z 0-9 _ -`. Two groups with the same name stay apart.
+    pub id: String,
+    /// The group's name, one line, 1 to 80 characters.
+    pub name: String,
+    /// When the name was last set.
+    pub named_at: DateTime<Utc>,
+}
+
+impl ThreadGroup {
+    /// Why this group cannot be stored, when it cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if self.id.is_empty()
+            || self.id.len() > THREAD_GROUP_ID_MAX
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(
+                "a thread group id is 1 to 64 letters, digits, underscores or hyphens".into(),
+            );
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name != self.name {
+            return Err("a thread group name cannot be empty or start or end with a space".into());
+        }
+        if name.chars().count() > THREAD_GROUP_NAME_MAX {
+            return Err("a thread group name is at most 80 characters".into());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("a thread group name must be one line".into());
+        }
+        Ok(())
+    }
+
+    /// Whether this name is newer than `other`'s: a later `named_at`, or the
+    /// same moment and a name that sorts later, so every computer and every
+    /// device settles on the same one.
+    pub fn named_after(&self, other: &ThreadGroup) -> bool {
+        (self.named_at, &self.name) > (other.named_at, &other.name)
+    }
+
+    /// A thread title as a group name: one line, at most 80 characters, cut
+    /// between characters; `fallback` when nothing is left.
+    pub fn name_from_title(title: &str, fallback: &str) -> String {
+        let one_line = title
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cut: String = one_line.chars().take(THREAD_GROUP_NAME_MAX).collect();
+        let cut = cut.trim().to_owned();
+        if cut.is_empty() {
+            fallback.to_owned()
+        } else {
+            cut
+        }
+    }
+}
+
+/// A thread's group as its summary carries it (ADR-145).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadGroupRef {
+    /// The group's id.
+    pub id: String,
+    /// The name this computer last stored for it.
+    pub name: String,
+    /// When that name was set.
+    pub named_at: DateTime<Utc>,
+    /// When this thread joined the group. A group lists its threads in the
+    /// order they joined.
+    pub joined_at: DateTime<Utc>,
+}
+
+impl ThreadGroupRef {
+    /// The group, without this thread's join time.
+    pub fn group(&self) -> ThreadGroup {
+        ThreadGroup {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            named_at: self.named_at,
+        }
+    }
 }
 
 /// A thread row's linked pull request and its last read state (ADR-112).
@@ -1585,6 +1703,7 @@ mod tests {
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         }
     }
 

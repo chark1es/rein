@@ -1259,6 +1259,7 @@ mod tests {
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         }
     }
 

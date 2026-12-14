@@ -1367,6 +1367,7 @@ async fn create_thread_for_client(
         start_from_origin,
         chat,
         start_id,
+        group,
     } = request
     else {
         return Err(ProtoError::plain(
@@ -1394,7 +1395,7 @@ async fn create_thread_for_client(
         start_id: start_id.clone(),
     };
     let Some(start_id) = start_id else {
-        return create_thread_recorded(state, origin, request)
+        return create_thread_recorded(state, origin, request, group)
             .await
             .map(|created| ResponseBody::ThreadCreated {
                 thread_id: created.thread_id,
@@ -1429,7 +1430,7 @@ async fn create_thread_for_client(
                 })
             },
             move || async move {
-                create_thread_recorded(&task_state, &task_origin, request)
+                create_thread_recorded(&task_state, &task_origin, request, group)
                     .await
                     .map(|created| crate::thread_starts::StartedThread {
                         thread_id: created.thread_id,
@@ -1487,16 +1488,38 @@ async fn create_thread_recorded(
     state: &AppState,
     origin: &SessionOrigin,
     request: crate::threads::NewThread,
+    group: Option<rein_protocol::ThreadGroup>,
 ) -> Result<crate::threads::CreatedThread, ProtoError> {
+    if let Some(group) = &group {
+        group
+            .check()
+            .map_err(|message| ProtoError::new(ProtoErrorCode::InvalidRequest, message, ""))?;
+    }
     let requested_worktree = request
         .worktree
         .as_ref()
         .is_some_and(rein_protocol::WorktreeRequest::is_requested);
-    let created = state
+    let mut created = state
         .manager
         .create_thread(request)
         .await
         .map_err(crate::threads::ManagerError::into_proto)?;
+    // **New thread in group** (ADR-145): the thread joins once it exists. A
+    // join that fails leaves an ordinary thread, which is still the thread
+    // the person asked for, so the start answers with it.
+    if let Some(group) = group {
+        match state
+            .manager
+            .join_new_thread_group(&created.thread_id, group)
+            .await
+        {
+            Ok(Some(summary)) => created.summary = summary,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(thread = %created.thread_id, %error, "a new thread could not join its group");
+            }
+        }
+    }
     // A thread's workspace becomes an authorised IDE root. This is the only
     // way a workspace is added at runtime, so IDE mode cannot reach a path the
     // user never opened. Authorise the folder the thread actually uses: an ACP
@@ -1992,6 +2015,9 @@ impl Connection {
                             always_on: self.state.uptime.always_on(),
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
+                            thread_groups: Some(
+                                self.state.manager.thread_groups_enabled().await,
+                            ),
                         })
                     }
                 }
@@ -3846,6 +3872,7 @@ mod tests {
             pull_request: None,
             restart_interrupted: None,
             continue_after_restart: true,
+            group: None,
         }
     }
 

@@ -154,6 +154,14 @@ pub enum ServerFrame {
         /// The latest state of the run.
         event: crate::import::ImportEvent,
     },
+    /// This machine's Thread groups switch changed (ADR-145), on the
+    /// `threads` topic, so every device lists its threads in or out of their
+    /// groups at once. Not replayed; a reconnecting client reads it from its
+    /// new `Hello`. A client that does not know this frame ignores it.
+    ThreadGroupsChanged {
+        /// Whether Thread groups is on now.
+        enabled: bool,
+    },
     /// An ephemeral clone progress frame, outside the durable log.
     ///
     /// A reconnecting client asks again with
@@ -368,6 +376,13 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<String>", optional)]
         daemon_boot_id: Option<String>,
+        /// This machine's Thread groups switch (ADR-145), from a daemon that
+        /// answers `SetThreadGroup`, `RenameThreadGroup` and
+        /// `UngroupThreads`. An older daemon omits it: its threads have no
+        /// groups and cannot join one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_groups: Option<bool>,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -1350,6 +1365,11 @@ pub enum ResponseBody {
         task_id: crate::ScheduleTaskId,
         /// The path to post to, absent when the task has no webhook URL.
         path: Option<String>,
+    },
+    /// Answer to `RenameThreadGroup` and `UngroupThreads` (ADR-145).
+    ThreadGroupChanged {
+        /// How many of this computer's threads changed.
+        threads: u32,
     },
     /// A thread row after the owner renamed it.
     ThreadRenamed {

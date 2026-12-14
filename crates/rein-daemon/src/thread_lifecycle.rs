@@ -20,6 +20,9 @@ pub const LIFECYCLE_V2: &str = "lifecycle_v2";
 pub struct ThreadLifecycleSettingsStore {
     path: Option<PathBuf>,
     value: RwLock<ThreadLifecycleSettings>,
+    /// Each change of the Thread groups switch (ADR-145), for every
+    /// connection to pass on.
+    thread_groups: tokio::sync::broadcast::Sender<bool>,
 }
 
 impl ThreadLifecycleSettingsStore {
@@ -38,7 +41,8 @@ impl ThreadLifecycleSettingsStore {
         };
         Self {
             path: Some(path),
-            value: RwLock::new(with_snooze_presets(value, None)),
+            value: RwLock::new(with_filled_options(value, None)),
+            thread_groups: tokio::sync::broadcast::channel(8).0,
         }
     }
 
@@ -46,8 +50,19 @@ impl ThreadLifecycleSettingsStore {
     pub fn in_memory(value: ThreadLifecycleSettings) -> Self {
         Self {
             path: None,
-            value: RwLock::new(with_snooze_presets(value, None)),
+            value: RwLock::new(with_filled_options(value, None)),
+            thread_groups: tokio::sync::broadcast::channel(8).0,
         }
+    }
+
+    /// Whether Thread groups is on for this machine (ADR-145).
+    pub async fn thread_groups(&self) -> bool {
+        self.value.read().await.thread_groups == Some(true)
+    }
+
+    /// Every later change of the Thread groups switch.
+    pub fn subscribe_thread_groups(&self) -> tokio::sync::broadcast::Receiver<bool> {
+        self.thread_groups.subscribe()
     }
 
     /// The current settings.
@@ -81,7 +96,8 @@ impl ThreadLifecycleSettingsStore {
             );
         }
         let mut value = self.value.write().await;
-        let settings = with_snooze_presets(settings, Some(&value));
+        let settings = with_filled_options(settings, Some(&value));
+        let groups_changed = settings.thread_groups != value.thread_groups;
         if let Some(path) = &self.path {
             let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
             if let Some(parent) = path.parent() {
@@ -100,8 +116,29 @@ impl ThreadLifecycleSettingsStore {
             .map_err(|error| format!("could not save {}: {error}", path.display()))?;
         }
         *value = settings.clone();
+        if groups_changed {
+            // No connection listening is not an error.
+            let _ = self
+                .thread_groups
+                .send(settings.thread_groups == Some(true));
+        }
         Ok(settings)
     }
+}
+
+/// `settings` with every option an older client or file leaves out filled
+/// in from `previous`: the snooze options (else T3's defaults) and the
+/// Thread groups switch (else off, ADR-145).
+fn with_filled_options(
+    settings: ThreadLifecycleSettings,
+    previous: Option<&ThreadLifecycleSettings>,
+) -> ThreadLifecycleSettings {
+    let mut settings = with_snooze_presets(settings, previous);
+    if settings.thread_groups.is_none() {
+        settings.thread_groups =
+            Some(previous.and_then(|previous| previous.thread_groups) == Some(true));
+    }
+    settings
 }
 
 /// `settings` with its snooze options filled in: the ones it carries, else
@@ -624,6 +661,7 @@ mod tests {
             keep_pull_requests: true,
             snooze_presets: Some(rein_protocol::default_snooze_presets()),
             continue_after_restart: true,
+            thread_groups: Some(false),
         };
         store.set(never.clone()).await.unwrap();
         assert!(

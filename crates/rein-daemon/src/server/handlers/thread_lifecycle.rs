@@ -1,14 +1,17 @@
-//! Thread settlement, pins, order and visits (ADR-056), and continuing
-//! turns a restart cut short (ADR-117).
+//! Thread settlement, pins, order and visits (ADR-056), continuing turns a
+//! restart cut short (ADR-117), and thread groups (ADR-145).
 //!
 //! Each request maps onto one [`crate::threads::ThreadManager`] command; the
 //! manager writes the stored event and fires the settle hooks (guest links,
 //! pull-request watches), so nothing here has side effects of its own.
 
-use rein_protocol::{ActivePlacement, ClientRequest, ProtoError, ResponseBody};
+use rein_protocol::{ActivePlacement, ClientRequest, ProtoError, ResponseBody, ServerFrame, Topic};
 use tokio::task::JoinHandle;
 
 use crate::server::Connection;
+use crate::server::forward::{
+    ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
+};
 use crate::threads::{ManagerError, ThreadArrangement};
 
 /// Requests owned by this service.
@@ -27,6 +30,9 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::VisitThread { .. }
             | ClientRequest::GetThreadLifecycleSettings
             | ClientRequest::SetThreadLifecycleSettings { .. }
+            | ClientRequest::SetThreadGroup { .. }
+            | ClientRequest::RenameThreadGroup { .. }
+            | ClientRequest::UngroupThreads { .. }
     )
 }
 
@@ -138,6 +144,36 @@ pub(super) async fn handle(
             );
             Ok(ResponseBody::ThreadLifecycleSettings { settings })
         }
+        ClientRequest::SetThreadGroup { thread_id, group } => {
+            ack(manager.set_thread_group(&thread_id, group).await)
+        }
+        ClientRequest::RenameThreadGroup { group } => {
+            let id = group.id.clone();
+            let threads = manager
+                .rename_thread_group(group)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            conn.audit(
+                "threads.group_renamed",
+                Some("thread_group"),
+                Some(&id),
+                serde_json::json!({ "threads": threads }),
+            );
+            Ok(ResponseBody::ThreadGroupChanged { threads })
+        }
+        ClientRequest::UngroupThreads { group_id } => {
+            let threads = manager
+                .ungroup_threads(&group_id)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            conn.audit(
+                "threads.group_ungrouped",
+                Some("thread_group"),
+                Some(&group_id),
+                serde_json::json!({ "threads": threads }),
+            );
+            Ok(ResponseBody::ThreadGroupChanged { threads })
+        }
         other => Err(crate::server::not_implemented(&other)),
     }
 }
@@ -163,7 +199,24 @@ pub(crate) async fn arrange_into_active(
         .await
 }
 
-/// No transient events: every change is a stored thread event.
-pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(async {})
+/// Every change is a stored thread event, except the Thread groups switch
+/// (ADR-145), which every connection hears at once so each device lists
+/// this machine's threads in or out of their groups.
+pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
+    tokio::spawn(forward_loop(
+        conn.state.manager.subscribe_thread_groups(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "thread groups switch",
+            topic: Some(Topic::Threads),
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Drop,
+            after_replay: false,
+        },
+        |enabled: bool, _last| {
+            Some(ForwardFrame::transient(ServerFrame::ThreadGroupsChanged {
+                enabled,
+            }))
+        },
+    ))
 }

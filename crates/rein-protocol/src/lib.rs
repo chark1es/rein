@@ -84,7 +84,7 @@ pub use common::{
     HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
     PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
     RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, ThreadFilter,
-    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
+    THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
     ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
     context_fill_percent, default_snooze_presets, queue_page,

@@ -205,6 +205,12 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         start_id: Option<String>,
+        /// The thread group the new thread starts in (ADR-145, **New thread
+        /// in group**). Ignored while this computer's Thread groups switch is
+        /// off; an older daemon ignores it too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        group: Option<crate::ThreadGroup>,
     },
     /// Fork a thread at a settled turn.
     ///
@@ -551,6 +557,34 @@ pub enum ClientRequest {
         thread_id: ThreadId,
         /// Continue on its own, when the machine's setting allows it.
         enabled: bool,
+    },
+    /// Put a thread in a group, move it to another group, or take it out
+    /// with `None` (ADR-145). The thread takes `group` as given, with this
+    /// computer's time as its join time. Refused while this computer's
+    /// Thread groups switch is off, and for a subagent or a side chat. Needs
+    /// `hello.thread_groups`.
+    SetThreadGroup {
+        /// Thread to change.
+        thread_id: ThreadId,
+        /// The group to join, or `None` to leave its group.
+        #[serde(default)]
+        group: Option<crate::ThreadGroup>,
+    },
+    /// Rename a thread group on this computer (ADR-145): every thread here
+    /// in the group takes `group.name` when that name is newer than the one
+    /// it has ([`crate::ThreadGroup::named_after`]), so a late or repeated
+    /// rename never undoes a newer one. Answers with how many threads took
+    /// it. Needs `hello.thread_groups`.
+    RenameThreadGroup {
+        /// The group, with its new name and when it was set.
+        group: crate::ThreadGroup,
+    },
+    /// Take every thread on this computer out of a group (ADR-145),
+    /// whichever section it is in. Answers with how many left. Needs
+    /// `hello.thread_groups`.
+    UngroupThreads {
+        /// The group to dissolve here.
+        group_id: String,
     },
     /// Record that the person opened a thread; this clears `unread`.
     VisitThread {
@@ -2743,6 +2777,9 @@ impl ClientRequest {
             | Self::LinkIssue { .. }
             | Self::UnlinkIssue { .. }
             | Self::RenameThread { .. }
+            | Self::SetThreadGroup { .. }
+            | Self::RenameThreadGroup { .. }
+            | Self::UngroupThreads { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
             | Self::StartSideChat { .. }
