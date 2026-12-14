@@ -30,6 +30,8 @@ in the [root README](../README.md).
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
   branch.
+- [project-config.md](project-config.md): `rein.json`: project actions, worktree defaults and an
+  icon checked into the repository, and approving its commands per computer.
 - [diffs.md](diffs.md): the IDE's four diff sources (Uncommitted, Turn, Branch, Commits) and line
   comments.
 - [git-actions.md](git-actions.md): the git button: commit, push and open a pull request in one

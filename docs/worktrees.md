@@ -46,6 +46,10 @@ A worktree request fails with a clear message when:
 The main checkout is only read: rein runs `git worktree add` against it and never
 changes its index or working tree.
 
+A project can change two things about a new worktree: the branch it starts from and how
+submodules are checked out (`rein.json`'s `worktree` settings, or Settings → Projects), and it can
+run a setup action in the new checkout. See [project-config.md](project-config.md).
+
 ## Where they go
 
 By default: `<data_dir>/worktrees/<project>/<branch>`. `data_dir` is rein's data

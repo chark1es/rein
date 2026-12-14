@@ -3,6 +3,19 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test
+  and cleanup commands, worktree defaults (base branch, submodules) and an icon in `rein.json`.
+  Run an action from the ▷ menu in the thread header (on a phone, at the top of the ⋯ menu); its
+  output opens in a terminal. A setup action runs when rein creates a worktree for your thread, and
+  cleanup runs in a thread's worktree when it settles. Nothing runs until you review the file's
+  commands and approve that exact content on that computer; if the file changes, rein asks again.
+  **Settings → Projects** shows each project's file and lets a project or the computer override its
+  settings. See [docs/project-config.md](docs/project-config.md).
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers
