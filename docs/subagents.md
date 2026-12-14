@@ -73,6 +73,48 @@ unless a client asks for `include_children` (or opens the parent). The parent
 stays in **Working** while its own turn is blocked in a delegation tool, which
 is what "waiting on a child" means.
 
+## Claude's own subagents (ADR-139)
+
+Claude Code can run subagents by itself with its `Agent` tool. They live inside
+the parent thread's Claude session, not as rein threads, but rein shows and
+answers for them:
+
+- **Approvals.** rein runs Claude with `--permission-prompt-tool stdio`, so
+  every permission prompt, from the thread's agent or any subagent (background
+  ones included), arrives as a `can_use_tool` control request and waits. The
+  daemon raises it on the parent thread's approval card, which names the
+  subagent ("Asked by subagent “…”"); the subagent blocks until the person
+  answers. Deny reaches the subagent as an ordinary tool error and it carries
+  on. The thread's runtime mode still decides what asks: full access and
+  accept-edits don't ask for what they allow, and plan mode refuses file
+  changes without a card. A refused tool is shown on its tool row, never as a
+  failed turn.
+- **Tracking.** The adapter reads the CLI's `task_started`, `task_progress`,
+  `task_updated` and `task_notification` frames into `NativeSubagent` views.
+  The daemon journals each change as `native_subagent_updated` on the parent
+  thread, so past subagents are listed after a reload or a restart.
+- **Stopping.** `SubagentRequest::StopNativeSubagent { thread_id, task_id }`
+  sends Claude's `stop_task`; the subagent's open prompts are withdrawn and its
+  row reads Stopped.
+
+## The Subagents tab
+
+The tab lists every subagent of the thread, rein's children and Claude's own,
+as one list, the way T3 Code's panel does:
+
+- running and waiting subagents on top, newest first, nested under the
+  subagent that launched them; a subagent waiting on an approval is marked and
+  counted in the tab's badge;
+- finished ones (done, failed, stopped) folded under **Finished · N**, closed
+  by default;
+- each row shows its status, model, elapsed time and current activity;
+  selecting one shows its details: for rein's children the budget, workspace
+  and **Open thread**; for Claude's the task, final report and **Stop**.
+
+In the conversation each subagent has one line where it was launched (a Claude
+subagent's line stands in for its `Agent` tool call). **Open** shows its row in
+the tab. The phone sheet lists the same rows without the tree.
+
 ## Identity and visibility
 
 - `SubagentId` is stable (`sa_` + UUID v7) and stored on the child thread's
@@ -798,6 +840,13 @@ approval mirroring/cleanup, worktree create/remove and wall-time enforcement
 using `FakeHarness`. The ignored
 `real_claude_delegates_to_codex` test runs a real Claude Code parent delegating
 "Reply with exactly: pong" to a real Codex child.
+
+Claude's own subagents and stdio approvals are covered by the parser tests in
+`crates/rein-harness/src/claude_code/protocol.rs` and
+`crates/rein-harness/src/claude_code/subagents.rs` (frames copied from a
+Claude Code 2.1.346 probe), the daemon test
+`a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down`, and
+the UI tests in `apps/ui/src/features/subagents/`.
 
 `crates/rein-daemon/tests/e2e_worktrees.rs` lists and clears a settled subagent
 worktree over the wire, and the unit tests in `crates/rein-daemon/src/worktrees/`

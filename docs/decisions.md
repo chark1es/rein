@@ -10326,3 +10326,100 @@ page is the same at phone width; the existing group heading and row styles alrea
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
+
+## ADR-139: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
+
+**Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
+
+**Problem.** A thread asked Claude to "have an Opus subagent make" a page. The subagent's `Write`
+came back at once as `claude did not have permission to use Write: Claude requested permissions to
+write to C:\Users\…\index.html, but you haven't granted it yet`, shown as a failed turn with
+"Inspect the thread and retry when ready". The person was never asked. Separately, the Subagents
+tab listed only children rein spawned itself, so Claude's own subagents (the `Agent` tool) never
+appeared there at all.
+
+**What the CLI does** (probed against Claude Code 2.1.346 with a tiny stream-json session; the
+user's own session log confirms the same shape: a foreground `Agent` call with `model: "opus"`
+in `default` mode):
+
+- rein started `claude -p` with no permission-prompt handler. ADR-005 meant to configure an MCP
+  `approval_prompt` tool on the hub, but the hub never exposed one, so in print mode *every*
+  prompt, the root agent's and every subagent's, was auto-denied. The CLI reports the refusal as a
+  `system` frame with subtype `permission_denied` (`tool_name`, `tool_use_id`, `agent_id`,
+  `message`), and the adapter turned that frame into a turn error.
+- With `--permission-prompt-tool stdio` (the SDK control channel the Agent SDK and T3 Code use)
+  the CLI writes `{"type":"control_request","request":{"subtype":"can_use_tool", "tool_name",
+  "input", "tool_use_id", "description", "permission_suggestions", "agent_id"}}` and waits for a
+  `control_response` with the same `request_id`: `{"behavior":"allow","updatedInput":…}` or
+  `{"behavior":"deny","message":…}`. Foreground and background subagents both ask there, named by
+  `agent_id`; the `Agent` tool defaults to background in this CLI. A deny reaches the subagent as an
+  ordinary tool error and it carries on.
+- A Stop (`interrupt`) or `stop_task {task_id}` makes the CLI withdraw open prompts with
+  `{"type":"control_cancel_request","request_id"}`; `stop_task` ends the subagent with a
+  `task_notification` of status `stopped`.
+- A subagent's life is in `system` frames: `task_started` (`task_id` = agent id, the launching
+  `tool_use_id`, `description`, `subagent_type`, `is_backgrounded`, `spawn_depth`, `prompt`),
+  `task_progress` (`description`, `usage.total_tokens`, `usage.tool_uses`), `task_updated`
+  (`patch.status` `completed` / `failed` / `killed`) and `task_notification` (final `status`,
+  `summary`). Its own assistant frames carry `agent_id`, so its model and any nested `Agent` launch
+  can be attributed.
+- With a prompt handler the CLI also offers `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`,
+  which it leaves out without one.
+
+### Decision
+
+**Claude sessions answer prompts over stdio.** The adapter always passes
+`--permission-prompt-tool stdio` (unless `REIN_CLAUDE_PERMISSION_PROMPT_TOOL` names another
+handler) and `--disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode`, so the agent keeps the
+tool set it had. Each `can_use_tool` becomes `HarnessEvent::ApprovalRequested` with
+`native_subagent: Some(agent_id)` when a subagent asks; `respond_approval` writes the answer
+(approve sends the input back unchanged, deny tells the agent the person refused, cancel also
+interrupts). The thread's runtime mode still decides what asks at all: full access
+(`bypassPermissions`) and accept-edits never ask for what they allow. In plan mode the adapter
+refuses a file change itself, without a card, so plan mode still blocks edits.
+
+**A subagent's request is the parent thread's card, and the subagent waits.** The request already
+arrives on the parent's session, so the daemon raises it on the parent thread like any approval;
+`Event::ApprovalRequested` gains an optional `native_subagent` (left out when empty, optional in
+TypeScript) and the card, desktop and phone, says "Asked by subagent “…”". rein's own child-thread
+subagents were already mirrored onto the parent with `subagent_id`; the card now names them too.
+`HarnessEvent::ApprovalWithdrawn` takes a withdrawn card down everywhere (and its parent mirror).
+
+**A denial is never a failed turn.** `permission_denied` no longer becomes an error row: the tool
+row reads Denied with the CLI's reason, which is where that outcome belongs.
+
+**Claude's own subagents are tracked and journaled.** The adapter turns the `task_*` frames into
+`NativeSubagent` views (status `running` / `awaiting_approval` / `completed` / `failed` /
+`stopped`, title, prompt, type, model, background, depth and parent for nesting, timing, tool
+uses, tokens, final report). The daemon journals each change on the thread as
+`native_subagent_updated`, keyed to the turn the subagent started in, so the list survives a
+reload and a daemon restart. `SubagentRequest::StopNativeSubagent { thread_id, task_id }` stops
+one through `stop_task` (Approve scope, like `CancelSubagent`).
+
+**The Subagents tab lists every subagent, the way T3 Code's panel does.** One row type covers
+rein's children and Claude's subagents. Live and waiting rows come first, newest first, each with
+its nested subagents under it; a finished parent of live work stays with the live rows. Finished
+rows fold under "Finished · N", closed by default. A row shows its status, model, elapsed time and
+what it is doing; a waiting row is marked and counted in the tab badge. Selecting a Claude
+subagent shows its task, report and a Stop; selecting rein's child keeps its details and Open
+thread. A harness subagent the stream left running reads as stopped once its session can no longer
+run it (no open turn and no background task with its id), so a restart never leaves one running
+forever. The phone sheet lists the same rows flat, with the same fold.
+
+**Each subagent has one line in the conversation where it was launched.** A Claude subagent's line
+takes the place of the `Agent` tool call that started it; rein's `Delegated` line uses the same
+row. The line shows the status, model and elapsed time, and Open shows the row in the Subagents
+tab.
+
+### Consequences
+
+- Approval-required Claude threads now really ask, for the root agent too, where before every
+  prompt was silently refused. Threads in full access or accept-edits see no new cards for what
+  those modes allow.
+- `AskUserQuestion` and the plan tools stay off for Claude until rein answers them.
+- Left out from T3 Code for now: a Claude subagent's own transcript (T3 opens it as a linked child
+  thread; rein shows its task and final report, and its tool calls stay inside the CLI), workflow
+  groups, and Codex's collab/`spawn_agent` subagents (the Codex stream already shows them as tool
+  rows; they are not yet rows of the tab).
+- The stdio protocol is undocumented outside the SDK. It is the one the SDK and T3 Code depend
+  on; the adapter tests pin the frames this ADR lists.
