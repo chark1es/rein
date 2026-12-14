@@ -811,6 +811,18 @@ export function applyMcpEvent(event: Event): void {
     }
     return;
   }
+  if (event.type === "mcp_apps_changed") {
+    // Another client of this computer (a phone, another window) turned a
+    // server's apps on or off (ADR-149): the switch shows it, so its next
+    // click sends the opposite. Events come only from the computer in front
+    // (`ensureMcpEvents`), whose list this is; a server it does not list
+    // yet brings its switch when the list is read.
+    const server = state.servers.find((entry) => entry.name === event.server);
+    if (server && server.apps_enabled !== event.enabled) {
+      set({ servers: replaceServer({ ...server, apps_enabled: event.enabled }) });
+    }
+    return;
+  }
   if (event.type === "mcp_server_status") {
     const server = state.servers.find((entry) => entry.name === event.server);
     if (!server) return;
