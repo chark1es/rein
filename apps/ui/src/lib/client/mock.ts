@@ -4061,7 +4061,12 @@ class MockDaemon {
         const host = this.computer?.host ?? "atlas";
         const name = body.name?.trim() || null;
         if (name !== null && [...name].length > 64) {
-          this.err(frame.id, "invalid_request", "a computer's name can be at most 64 characters", null);
+          this.err(
+            frame.id,
+            "invalid_request",
+            "a computer's name can be at most 64 characters",
+            null,
+          );
           return;
         }
         mockComputerNames.set(host, name);

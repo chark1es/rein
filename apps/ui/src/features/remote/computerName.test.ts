@@ -5,10 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
 import type { MachineSummary } from "@/gen";
-import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import type { ReinClient } from "@/lib/client/client";
+import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import type { AppState } from "@/lib/store/appStore";
-import { checkComputerName, COMPUTER_NAME_MAX, renameRoute } from "./computerName";
+import { COMPUTER_NAME_MAX, checkComputerName, renameRoute } from "./computerName";
 import { applyComputerName, refreshMachines, remoteStore } from "./remoteStore";
 
 const initial = remoteStore.getState();
