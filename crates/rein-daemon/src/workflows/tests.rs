@@ -119,7 +119,10 @@ impl Harness {
 
     async fn write(&self, name: &str, source: &str) {
         std::fs::write(
-            self.dir.path().join(super::DIR).join(format!("{name}.toml")),
+            self.dir
+                .path()
+                .join(super::DIR)
+                .join(format!("{name}.toml")),
             source,
         )
         .expect("write definition");
@@ -231,14 +234,20 @@ command = "echo should-not-run"
     assert_eq!(waiting.summary.version, 3);
     assert_eq!(waiting.steps[0].output.as_deref(), Some("tested v1.2"));
     assert_eq!(waiting.steps[0].exit_code, Some(0));
-    assert!(waiting.steps[1].thread_id.is_some(), "an agent step has a thread");
+    assert!(
+        waiting.steps[1].thread_id.is_some(),
+        "an agent step has a thread"
+    );
     assert_eq!(
         waiting.steps[1].output.as_deref(),
         Some("reply: Notes for v1.2: tested v1.2")
     );
     let ask = waiting.summary.ask.clone().expect("an open question");
     assert_eq!(ask.title, "Ship v1.2?");
-    assert_eq!(ask.body.as_deref(), Some("reply: Notes for v1.2: tested v1.2"));
+    assert_eq!(
+        ask.body.as_deref(),
+        Some("reply: Notes for v1.2: tested v1.2")
+    );
     assert_eq!(ask.choices, ["Ship", "Hold"]);
     assert_eq!(h.service.asks().await.unwrap(), vec![ask.clone()]);
 
@@ -246,7 +255,10 @@ command = "echo should-not-run"
     let mut announced = false;
     while let Ok(event) = events.try_recv() {
         if event.reason == WorkflowChangeReason::Ask {
-            assert_eq!(event.ask.as_ref().map(|ask| ask.title.as_str()), Some("Ship v1.2?"));
+            assert_eq!(
+                event.ask.as_ref().map(|ask| ask.title.as_str()),
+                Some("Ship v1.2?")
+            );
             announced = true;
         }
     }
@@ -256,12 +268,17 @@ command = "echo should-not-run"
         h.service.answer(&run, "ship", "Maybe").await,
         Err(WorkflowError::Invalid(_))
     ));
-    h.service.answer(&run, "ship", "Hold").await.expect("answer");
+    h.service
+        .answer(&run, "ship", "Hold")
+        .await
+        .expect("answer");
     assert!(matches!(
         h.service.answer(&run, "ship", "Ship").await,
         Err(WorkflowError::Conflict(_))
     ));
-    let done = h.until(&run, "the stop", status(WorkflowRunStatus::Stopped)).await;
+    let done = h
+        .until(&run, "the stop", status(WorkflowRunStatus::Stopped))
+        .await;
     assert_eq!(done.summary.detail.as_deref(), Some("Held v1.2"));
     assert_eq!(done.steps[2].output.as_deref(), Some("Hold"));
     assert_eq!(done.steps[3].status, WorkflowStepStatus::Succeeded);
@@ -299,7 +316,9 @@ command = "exit 7"
     )
     .await;
     let run = h.start("w", &[]).await;
-    let done = h.until(&run, "the failure", status(WorkflowRunStatus::Failed)).await;
+    let done = h
+        .until(&run, "the failure", status(WorkflowRunStatus::Failed))
+        .await;
     assert_eq!(done.steps[0].status, WorkflowStepStatus::Succeeded);
     assert_eq!(done.steps[0].exit_code, Some(4));
     assert_eq!(done.steps[1].status, WorkflowStepStatus::Skipped);
@@ -373,19 +392,21 @@ prompt = "Think"
         ),
     )
     .await;
-    h.agents.hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let asking = h.start("ask", &[]).await;
     let slow = h.start("slow", &[]).await;
     let thinking = h.start("agent", &[]).await;
-    h.until(&asking, "the question", status(WorkflowRunStatus::Waiting)).await;
+    h.until(&asking, "the question", status(WorkflowRunStatus::Waiting))
+        .await;
     h.until(&slow, "the command to start", |detail| {
         detail.steps[0].status == WorkflowStepStatus::Running
     })
     .await;
     let before = h
         .until(&thinking, "the agent to start", |detail| {
-            detail.steps[0].thread_id.is_some()
-                && h.agents.prompts.lock().unwrap().len() == 1
+            detail.steps[0].thread_id.is_some() && h.agents.prompts.lock().unwrap().len() == 1
         })
         .await;
 
@@ -394,27 +415,62 @@ prompt = "Think"
     restarted.start();
 
     // A running command's result is unknown: interrupted, never re-run alone.
-    let interrupted = wait_for(&restarted, &slow, "the interruption", status(WorkflowRunStatus::Failed)).await;
+    let interrupted = wait_for(
+        &restarted,
+        &slow,
+        "the interruption",
+        status(WorkflowRunStatus::Failed),
+    )
+    .await;
     assert_eq!(interrupted.steps[0].status, WorkflowStepStatus::Interrupted);
-    assert!(interrupted.steps[0].error.as_deref().unwrap().contains("Retry"));
+    assert!(
+        interrupted.steps[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Retry")
+    );
     std::fs::write(&marker, "").unwrap();
     restarted.retry(&slow).await.expect("retry");
-    let retried = wait_for(&restarted, &slow, "the retry", status(WorkflowRunStatus::Succeeded)).await;
+    let retried = wait_for(
+        &restarted,
+        &slow,
+        "the retry",
+        status(WorkflowRunStatus::Succeeded),
+    )
+    .await;
     assert_eq!(retried.steps[0].output.as_deref(), Some("found\n"));
 
     // The question is still open, with its checkpointed first step.
     let asks = restarted.asks().await.unwrap();
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0].run_id, asking);
-    restarted.answer(&asking, "go", "Yes").await.expect("answer");
-    let done = wait_for(&restarted, &asking, "the end", status(WorkflowRunStatus::Succeeded)).await;
+    restarted
+        .answer(&asking, "go", "Yes")
+        .await
+        .expect("answer");
+    let done = wait_for(
+        &restarted,
+        &asking,
+        "the end",
+        status(WorkflowRunStatus::Succeeded),
+    )
+    .await;
     assert_eq!(done.steps[0].output.as_deref(), Some("one\n"));
     assert_eq!(done.steps[2].output.as_deref(), Some("two\n"));
 
     // The agent step waits for the same thread instead of starting another.
-    h.agents.hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    h.agents
+        .hold
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     h.agents.release.notify_waiters();
-    let thought = wait_for(&restarted, &thinking, "the agent", status(WorkflowRunStatus::Succeeded)).await;
+    let thought = wait_for(
+        &restarted,
+        &thinking,
+        "the agent",
+        status(WorkflowRunStatus::Succeeded),
+    )
+    .await;
     assert_eq!(thought.steps[0].thread_id, before.steps[0].thread_id);
     assert_eq!(h.agents.prompts.lock().unwrap().len(), 1, "one thread only");
     restarted.shutdown().await;
@@ -439,7 +495,12 @@ choices = ["Yes", "No"]
     let first = h.start("gate", &[]).await;
     let second = h.start("gate", &[]).await;
     let third = h.start("gate", &[]).await;
-    h.until(&first, "the first question", status(WorkflowRunStatus::Waiting)).await;
+    h.until(
+        &first,
+        "the first question",
+        status(WorkflowRunStatus::Waiting),
+    )
+    .await;
     assert_eq!(
         h.service.run(&second).await.unwrap().summary.status,
         WorkflowRunStatus::Queued
@@ -448,15 +509,30 @@ choices = ["Yes", "No"]
     assert_eq!((listed[0].active_runs, listed[0].queued_runs), (1, 2));
 
     h.service.answer(&first, "ok", "Yes").await.unwrap();
-    h.until(&first, "the first to end", status(WorkflowRunStatus::Succeeded)).await;
-    h.until(&second, "the second to be admitted", status(WorkflowRunStatus::Waiting)).await;
+    h.until(
+        &first,
+        "the first to end",
+        status(WorkflowRunStatus::Succeeded),
+    )
+    .await;
+    h.until(
+        &second,
+        "the second to be admitted",
+        status(WorkflowRunStatus::Waiting),
+    )
+    .await;
     assert_eq!(
         h.service.run(&third).await.unwrap().summary.status,
         WorkflowRunStatus::Queued
     );
     // A cancelled run hands its slot on too.
     h.service.cancel(&second).await.unwrap();
-    h.until(&third, "the third to be admitted", status(WorkflowRunStatus::Waiting)).await;
+    h.until(
+        &third,
+        "the third to be admitted",
+        status(WorkflowRunStatus::Waiting),
+    )
+    .await;
     let cancelled = h.service.run(&second).await.unwrap();
     assert_eq!(cancelled.summary.status, WorkflowRunStatus::Cancelled);
     assert_eq!(cancelled.steps[0].status, WorkflowStepStatus::Cancelled);
@@ -492,21 +568,31 @@ async fn cancel_ends_a_running_command_and_an_agent_turn() {
     .await;
     let started = std::time::Instant::now();
     h.service.cancel(&nap).await.unwrap();
-    let cancelled = h.until(&nap, "the cancel", status(WorkflowRunStatus::Cancelled)).await;
+    let cancelled = h
+        .until(&nap, "the cancel", status(WorkflowRunStatus::Cancelled))
+        .await;
     assert_eq!(cancelled.steps[0].status, WorkflowStepStatus::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(10));
 
-    h.agents.hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let agent = h.start("agent", &[]).await;
     let running = h
-        .until(&agent, "the agent", |detail| detail.steps[0].thread_id.is_some())
+        .until(&agent, "the agent", |detail| {
+            detail.steps[0].thread_id.is_some()
+        })
         .await;
     h.service.cancel(&agent).await.unwrap();
-    h.until(&agent, "the cancel", status(WorkflowRunStatus::Cancelled)).await;
+    h.until(&agent, "the cancel", status(WorkflowRunStatus::Cancelled))
+        .await;
     let thread = running.steps[0].thread_id.clone().unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !h.agents.stopped.lock().unwrap().contains(&thread) {
-        assert!(tokio::time::Instant::now() < deadline, "the turn was stopped");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn was stopped"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -529,7 +615,10 @@ async fn nothing_starts_while_workflows_are_off() {
         h.service.start_run("w", BTreeMap::new()).await.unwrap_err(),
         WorkflowError::Off
     );
-    assert_eq!(h.service.begin_webhook(&secret).await, WebhookStart::NotFound);
+    assert_eq!(
+        h.service.begin_webhook(&secret).await,
+        WebhookStart::NotFound
+    );
     assert!(h.service.fire_due_schedules().await.is_none());
     // Reads still answer, so the page can show what is there.
     assert_eq!(h.service.list().await.unwrap().len(), 1);
@@ -571,7 +660,9 @@ reason = "{{payload.tag}}/{{payload.note}}"
         Err(WorkflowError::NotFound(_))
     ));
     let run = h.start("w", &[("tag", "v1")]).await;
-    let done = h.until(&run, "the stop", status(WorkflowRunStatus::Stopped)).await;
+    let done = h
+        .until(&run, "the stop", status(WorkflowRunStatus::Stopped))
+        .await;
     assert_eq!(done.summary.detail.as_deref(), Some("v1/none"));
 }
 
@@ -584,7 +675,8 @@ async fn edits_reload_and_a_running_run_keeps_its_definition() {
     )
     .await;
     let run = h.start("w", &[]).await;
-    h.until(&run, "the question", status(WorkflowRunStatus::Waiting)).await;
+    h.until(&run, "the question", status(WorkflowRunStatus::Waiting))
+        .await;
     h.write(
         "w",
         "version = 2\n[[steps]]\nid = \"q\"\nkind = \"ask\"\ntitle = \"Second?\"\nchoices = [\"A\", \"B\"]\n[[steps]]\nkind = \"stop\"\nreason = \"v2\"\n",
@@ -593,12 +685,15 @@ async fn edits_reload_and_a_running_run_keeps_its_definition() {
     let listed = h.service.list().await.unwrap();
     assert_eq!(listed[0].version, 2);
     h.service.answer(&run, "q", "A").await.unwrap();
-    let done = h.until(&run, "the stop", status(WorkflowRunStatus::Stopped)).await;
+    let done = h
+        .until(&run, "the stop", status(WorkflowRunStatus::Stopped))
+        .await;
     assert_eq!(done.summary.version, 1);
     assert_eq!(done.summary.detail.as_deref(), Some("v1"));
 
     // A broken file is listed with its error and cannot run.
-    h.write("broken", "version = 1\n[[steps]]\nkind = \"deploy\"\n").await;
+    h.write("broken", "version = 1\n[[steps]]\nkind = \"deploy\"\n")
+        .await;
     let listed = h.service.list().await.unwrap();
     let broken = listed.iter().find(|entry| entry.name == "broken").unwrap();
     assert!(broken.error.as_deref().unwrap().contains("deploy"));
@@ -640,7 +735,11 @@ async fn a_schedule_fires_once_per_slot_and_skips_a_stale_one() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].trigger, WorkflowTrigger::Schedule);
     let done = h
-        .until(&runs[0].run_id, "the stop", status(WorkflowRunStatus::Stopped))
+        .until(
+            &runs[0].run_id,
+            "the stop",
+            status(WorkflowRunStatus::Stopped),
+        )
         .await;
     assert_eq!(done.summary.detail.as_deref(), Some("nightly"));
     // The slot moved on: a second look starts nothing.
@@ -660,7 +759,12 @@ async fn a_schedule_fires_once_per_slot_and_skips_a_stale_one() {
     h.service.fire_due_schedules().await;
     assert_eq!(h.service.runs(None, None).await.unwrap().len(), 1);
     assert!(
-        h.service.trigger_for_tests("nightly").await.next_at.unwrap() > chrono::Utc::now()
+        h.service
+            .trigger_for_tests("nightly")
+            .await
+            .next_at
+            .unwrap()
+            > chrono::Utc::now()
     );
 }
 
@@ -695,8 +799,15 @@ prompt = "Review {{{{payload.body.title}}}}"
     .await;
     let path = h.service.webhook_path("hook").await.expect("path");
     let secret = path.strip_prefix(super::WEBHOOK_PREFIX).unwrap().to_owned();
-    assert_eq!(h.service.webhook_path("hook").await.unwrap(), path, "stable until rotated");
-    assert_eq!(h.service.begin_webhook("wrong").await, WebhookStart::NotFound);
+    assert_eq!(
+        h.service.webhook_path("hook").await.unwrap(),
+        path,
+        "stable until rotated"
+    );
+    assert_eq!(
+        h.service.begin_webhook("wrong").await,
+        WebhookStart::NotFound
+    );
     assert_eq!(
         h.service.begin_webhook(&secret).await,
         WebhookStart::Start("hook".into())
@@ -709,15 +820,21 @@ prompt = "Review {{{{payload.body.title}}}}"
     headers.insert("x-event".to_owned(), "push".to_owned());
     let request = crate::schedules::WebhookRequest {
         method: "POST".into(),
-        path: format!("{path}"),
+        path: path.clone(),
         query: BTreeMap::new(),
         headers,
         body: serde_json::json!({ "title": hostile, "echo": secret }).to_string(),
         secret: Some(secret.clone()),
     };
-    let run = h.service.deliver_webhook("hook", &request).await.expect("deliver");
+    let run = h
+        .service
+        .deliver_webhook("hook", &request)
+        .await
+        .expect("deliver");
     assert_eq!(run.trigger, WorkflowTrigger::Webhook);
-    let done = h.until(&run.run_id, "the run", status(WorkflowRunStatus::Succeeded)).await;
+    let done = h
+        .until(&run.run_id, "the run", status(WorkflowRunStatus::Succeeded))
+        .await;
     assert_eq!(done.steps[0].output.as_deref(), Some(hostile.as_str()));
     assert!(!pwned.exists(), "a payload value ran as a command");
     assert!(!done.payload.contains(&token), "{}", done.payload);
@@ -726,14 +843,26 @@ prompt = "Review {{{{payload.body.title}}}}"
 
     let prompts = h.agents.prompts.lock().unwrap().clone();
     let prompt = &prompts[0].1;
-    assert!(prompt.starts_with(crate::schedules::UNTRUSTED_NOTICE), "{prompt}");
-    assert!(prompt.contains("<webhook-data name=\"payload.body.title\">"), "{prompt}");
+    assert!(
+        prompt.starts_with(crate::schedules::UNTRUSTED_NOTICE),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("<webhook-data name=\"payload.body.title\">"),
+        "{prompt}"
+    );
 
     // Rotation retires the old path; deliveries are rate limited.
     let rotated = h.service.rotate_webhook("hook").await.unwrap();
     assert_ne!(rotated, path);
-    assert_eq!(h.service.begin_webhook(&secret).await, WebhookStart::NotFound);
-    let fresh = rotated.strip_prefix(super::WEBHOOK_PREFIX).unwrap().to_owned();
+    assert_eq!(
+        h.service.begin_webhook(&secret).await,
+        WebhookStart::NotFound
+    );
+    let fresh = rotated
+        .strip_prefix(super::WEBHOOK_PREFIX)
+        .unwrap()
+        .to_owned();
     let mut outcomes = HashMap::new();
     // The window is per workflow: the delivery above already took a slot.
     for _ in 0..rein_protocol::WEBHOOK_RATE_LIMIT_PER_MINUTE {
@@ -746,10 +875,10 @@ prompt = "Review {{{{payload.body.title}}}}"
 #[tokio::test]
 async fn a_workflow_without_a_webhook_has_no_path() {
     let h = Harness::new().await;
-    h.write("w", "version = 1\n[[steps]]\nkind = \"stop\"\n").await;
+    h.write("w", "version = 1\n[[steps]]\nkind = \"stop\"\n")
+        .await;
     assert!(matches!(
         h.service.webhook_path("w").await,
         Err(WorkflowError::Invalid(message)) if message.contains("webhook = true")
     ));
 }
-

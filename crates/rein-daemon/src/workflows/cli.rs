@@ -83,7 +83,11 @@ fn run_line(run: &WorkflowRunSummary) -> String {
         run.created_at.format("%Y-%m-%d %H:%M UTC")
     );
     if let Some(ask) = &run.ask {
-        line.push_str(&format!("\n    asks: {} [{}]", ask.title, ask.choices.join(" / ")));
+        line.push_str(&format!(
+            "\n    asks: {} [{}]",
+            ask.title,
+            ask.choices.join(" / ")
+        ));
     } else if let Some(detail) = &run.detail {
         line.push_str(&format!("\n    {detail}"));
     }
@@ -175,7 +179,9 @@ pub async fn run(config: &Config, command: WorkflowCommand) -> Result<String> {
                 let mut out = Vec::new();
                 for definition in definitions {
                     match &definition.error {
-                        Some(error) => out.push(format!("{}  (cannot run)\n    {error}", definition.file)),
+                        Some(error) => {
+                            out.push(format!("{}  (cannot run)\n    {error}", definition.file))
+                        }
                         None => {
                             let mut line = format!(
                                 "{}  v{}  {} steps",

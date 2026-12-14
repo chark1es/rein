@@ -69,9 +69,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = WorkflowSettingsStore::open(dir.path());
         assert!(!store.get().enabled);
-        store
-            .set(WorkflowSettings { enabled: true })
-            .expect("save");
+        store.set(WorkflowSettings { enabled: true }).expect("save");
         assert!(WorkflowSettingsStore::open(dir.path()).get().enabled);
         std::fs::write(dir.path().join("workflow-settings.json"), "{").expect("write");
         assert!(!WorkflowSettingsStore::open(dir.path()).get().enabled);

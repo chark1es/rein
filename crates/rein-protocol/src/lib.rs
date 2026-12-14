@@ -161,12 +161,6 @@ pub use memory::{
     MemorySettingsUpdate, MemorySettingsView, MemoryStats, MemoryStatus, MemoryThreadView,
     MemoryTier, MemoryVerification,
 };
-pub use workflows::{
-    WORKFLOW_RUNS_PAGE_MAX, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
-    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
-    WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView, WorkflowStepInfo, WorkflowStepKind,
-    WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
-};
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
 pub use projects::{
     CloneStage, CloneState, DirectoryEntry, DirectoryListing, Project, ProjectClone,
@@ -222,6 +216,12 @@ pub use transport::{
     TransportStatus,
 };
 pub use usage::*;
+pub use workflows::{
+    WORKFLOW_RUNS_PAGE_MAX, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
+    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
+    WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView, WorkflowStepInfo, WorkflowStepKind,
+    WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
+};
 pub use worktrees::{
     DEFAULT_BRANCH_PREFIX, SkippedWorktree, TrackedWorktree, WorktreeAccess, WorktreeOrigin,
     WorktreeSettings, WorktreeStatus,

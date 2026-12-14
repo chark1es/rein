@@ -913,10 +913,14 @@ pub(crate) async fn serve_workflow_webhook(
             Json(json!({ "status": "accepted", "run": run.run_id.0 })),
         )
             .into_response(),
-        Err(crate::workflows::WorkflowError::Conflict(reason)) => {
-            (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": reason }))).into_response()
-        }
-        Err(crate::workflows::WorkflowError::Off | crate::workflows::WorkflowError::NotFound(_)) => (
+        Err(crate::workflows::WorkflowError::Conflict(reason)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": reason })),
+        )
+            .into_response(),
+        Err(
+            crate::workflows::WorkflowError::Off | crate::workflows::WorkflowError::NotFound(_),
+        ) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no workflow owns this path" })),
         )

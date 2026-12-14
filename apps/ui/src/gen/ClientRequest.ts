@@ -60,6 +60,7 @@ import type { UsageBucket } from "./UsageBucket";
 import type { UsageGroupBy } from "./UsageGroupBy";
 import type { UsageRange } from "./UsageRange";
 import type { UsageScope } from "./UsageScope";
+import type { WorkflowRequest } from "./WorkflowRequest";
 import type { WorktreeRequest } from "./WorktreeRequest";
 import type { WorktreeSettings } from "./WorktreeSettings";
 
@@ -911,7 +912,11 @@ request: McpRequest, } | { "type": "memory",
 /**
  * Operation to perform.
  */
-request: MemoryRequest, } | { "type": "skills_list", 
+request: MemoryRequest, } | { "type": "workflow", 
+/**
+ * Operation to perform.
+ */
+request: WorkflowRequest, } | { "type": "skills_list", 
 /**
  * Host to inspect.
  */

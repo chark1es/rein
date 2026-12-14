@@ -227,7 +227,10 @@ impl Step {
     /// A one-line description for lists.
     pub fn summary(&self) -> String {
         fn first_line(text: &str) -> String {
-            let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+            let line = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
             let line = line.trim();
             if line.chars().count() > 80 {
                 format!("{}…", line.chars().take(79).collect::<String>())
@@ -397,7 +400,8 @@ pub fn parse(name: &str, source: &str) -> Result<Definition, String> {
             MAX_FILE_BYTES / 1024
         ));
     }
-    let raw: RawDefinition = toml::from_str(source).map_err(|error| describe_toml_error(source, &error))?;
+    let raw: RawDefinition =
+        toml::from_str(source).map_err(|error| describe_toml_error(source, &error))?;
     let version = u32::try_from(raw.version)
         .ok()
         .filter(|version| *version >= 1)
@@ -537,7 +541,9 @@ fn parse_trigger(raw: Option<RawTrigger>) -> Result<Trigger, String> {
     } else if let Some(every) = raw.every {
         let duration = parse_duration(&every)
             .filter(|duration| duration.as_secs() >= 60 && duration.as_secs() % 60 == 0)
-            .ok_or("`[trigger] every` must be whole minutes or hours, such as \"30m\" or \"6h\".")?;
+            .ok_or(
+                "`[trigger] every` must be whole minutes or hours, such as \"30m\" or \"6h\".",
+            )?;
         let minutes = duration.as_secs() / 60;
         let spec = if minutes % 60 == 0 {
             ScheduleSpec::Every {
@@ -556,8 +562,13 @@ fn parse_trigger(raw: Option<RawTrigger>) -> Result<Trigger, String> {
         Some(spec)
     } else if let Some(time) = raw.daily {
         let spec = ScheduleSpec::Daily { time };
-        crate::schedules::next_after(&spec, chrono_tz::UTC, chrono::Utc::now(), chrono::Utc::now())
-            .map_err(|error| format!("`[trigger] daily`: {error}"))?;
+        crate::schedules::next_after(
+            &spec,
+            chrono_tz::UTC,
+            chrono::Utc::now(),
+            chrono::Utc::now(),
+        )
+        .map_err(|error| format!("`[trigger] daily`: {error}"))?;
         Some(spec)
     } else {
         None
@@ -640,10 +651,12 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                 (ConditionOp::Contains, condition.contains),
                 (ConditionOp::NotContains, condition.not_contains),
             ];
-            let mut chosen = ops.into_iter().filter_map(|(op, operand)| operand.map(|o| (op, o)));
-            let (op, operand) = chosen.next().ok_or(
-                "`if` needs one of `equals`, `not_equals`, `contains` or `not_contains`.",
-            )?;
+            let mut chosen = ops
+                .into_iter()
+                .filter_map(|(op, operand)| operand.map(|o| (op, o)));
+            let (op, operand) = chosen
+                .next()
+                .ok_or("`if` needs one of `equals`, `not_equals`, `contains` or `not_contains`.")?;
             if chosen.next().is_some() {
                 return Err("`if` takes one comparison, not several.".into());
             }
@@ -674,8 +687,9 @@ fn parse_step(id: &str, raw: RawStep, scope: &Scope, earlier: &[String]) -> Resu
                 ],
             )?;
             let harness_name = raw.harness.ok_or("an agent step needs `harness`.")?;
-            let harness: HarnessKind = enum_from_str(&harness_name)
-                .ok_or_else(|| format!("`harness = \"{harness_name}\"` is not a harness rein knows."))?;
+            let harness: HarnessKind = enum_from_str(&harness_name).ok_or_else(|| {
+                format!("`harness = \"{harness_name}\"` is not a harness rein knows.")
+            })?;
             if harness == HarnessKind::Acp && raw.agent.is_none() {
                 return Err("an `acp` agent step needs `agent`, the configured agent's id.".into());
             }
@@ -1010,7 +1024,11 @@ kind = "stop"
                 "version = 1\n[trigger]\nwebhook = {webhook}\n[[steps]]\nkind = \"stop\"\nreason = \"{{{{payload.body.action}}}}\"\n"
             )
         };
-        assert!(parse("w", &source(false)).unwrap_err().contains("no payload field"));
+        assert!(
+            parse("w", &source(false))
+                .unwrap_err()
+                .contains("no payload field")
+        );
         parse("w", &source(true)).expect("a webhook run has payload.body");
     }
 
@@ -1018,12 +1036,11 @@ kind = "stop"
     fn unknown_keys_and_kinds_are_reported_with_a_line() {
         let error = parse("w", "version = 1\ncolour = \"red\"\n").unwrap_err();
         assert!(error.starts_with("Line 2:"), "{error}");
-        let error = parse(
-            "w",
-            "version = 1\n[[steps]]\nkind = \"deploy\"\n",
-        )
-        .unwrap_err();
-        assert!(error.contains("must be agent, shell, ask or stop"), "{error}");
+        let error = parse("w", "version = 1\n[[steps]]\nkind = \"deploy\"\n").unwrap_err();
+        assert!(
+            error.contains("must be agent, shell, ask or stop"),
+            "{error}"
+        );
         let error = parse(
             "w",
             "version = 1\n[[steps]]\nkind = \"stop\"\ncommand = \"ls\"\n",
@@ -1037,9 +1054,17 @@ kind = "stop"
         assert!(parse("w", "version = 0\n[[steps]]\nkind = \"stop\"\n").is_err());
         assert!(parse("../w", "version = 1\n[[steps]]\nkind = \"stop\"\n").is_err());
         assert!(parse(".w", "version = 1\n[[steps]]\nkind = \"stop\"\n").is_err());
-        assert!(parse("w", "version = 1\n").unwrap_err().contains("at least one"));
         assert!(
-            parse("w", "version = 1\nconcurrency = 0\n[[steps]]\nkind = \"stop\"\n").is_err()
+            parse("w", "version = 1\n")
+                .unwrap_err()
+                .contains("at least one")
+        );
+        assert!(
+            parse(
+                "w",
+                "version = 1\nconcurrency = 0\n[[steps]]\nkind = \"stop\"\n"
+            )
+            .is_err()
         );
         let error = parse(
             "w",
@@ -1048,11 +1073,17 @@ kind = "stop"
         .unwrap_err();
         assert!(error.contains("not several"), "{error}");
         assert!(
-            parse("w", "version = 1\n[trigger]\ncron = \"61 * * * *\"\n[[steps]]\nkind = \"stop\"\n")
-                .is_err()
+            parse(
+                "w",
+                "version = 1\n[trigger]\ncron = \"61 * * * *\"\n[[steps]]\nkind = \"stop\"\n"
+            )
+            .is_err()
         );
-        let every = parse("w", "version = 1\n[trigger]\nevery = \"90m\"\n[[steps]]\nkind = \"stop\"\n")
-            .expect("parses");
+        let every = parse(
+            "w",
+            "version = 1\n[trigger]\nevery = \"90m\"\n[[steps]]\nkind = \"stop\"\n",
+        )
+        .expect("parses");
         assert_eq!(
             every.trigger.schedule,
             Some(ScheduleSpec::Every {
@@ -1065,7 +1096,9 @@ kind = "stop"
     #[test]
     fn ask_choices_are_checked() {
         let source = |choices: &str| {
-            format!("version = 1\n[[steps]]\nkind = \"ask\"\ntitle = \"Go?\"\nchoices = {choices}\n")
+            format!(
+                "version = 1\n[[steps]]\nkind = \"ask\"\ntitle = \"Go?\"\nchoices = {choices}\n"
+            )
         };
         assert!(parse("w", &source("[\"Yes\"]")).is_err());
         assert!(parse("w", &source("[\"Yes\", \"Yes\"]")).is_err());

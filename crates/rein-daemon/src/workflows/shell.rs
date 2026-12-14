@@ -151,8 +151,14 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
         _ => None,
     };
     let readers: Vec<_> = [
-        child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
     ]
     .into_iter()
     .flatten()
@@ -223,7 +229,9 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
         },
         Ending::Timeout => ShellEnd::TimedOut { output },
         Ending::Cancel => ShellEnd::Cancelled,
-        Ending::WaitFailed(error) => ShellEnd::Failed(format!("Waiting for the command failed: {error}")),
+        Ending::WaitFailed(error) => {
+            ShellEnd::Failed(format!("Waiting for the command failed: {error}"))
+        }
     }
 }
 

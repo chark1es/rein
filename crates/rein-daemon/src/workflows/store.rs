@@ -290,6 +290,7 @@ impl Store {
     }
 
     /// An in-memory store for tests.
+    #[cfg(test)]
     pub async fn in_memory() -> Result<Self> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
         let pool = SqlitePoolOptions::new()
@@ -441,7 +442,10 @@ impl Store {
         row.as_ref().map(step_from).transpose()
     }
 
-    async fn run_is_active(tx: &mut Transaction<'_, Sqlite>, run_id: &WorkflowRunId) -> Result<bool> {
+    async fn run_is_active(
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &WorkflowRunId,
+    ) -> Result<bool> {
         let row = sqlx::query(&format!(
             "SELECT 1 FROM workflow_runs WHERE run_id = ? AND status IN {ACTIVE}"
         ))
@@ -834,7 +838,12 @@ mod tests {
             status: Some(WorkflowStepStatus::Running),
             ..StepRow::default()
         };
-        assert!(store.step_started(&run("a", WorkflowRunStatus::Running, 1).run_id, &step, now).await.unwrap());
+        assert!(
+            store
+                .step_started(&run("a", WorkflowRunStatus::Running, 1).run_id, &step, now)
+                .await
+                .unwrap()
+        );
         let id = WorkflowRunId("a".into());
         assert_eq!(
             store.cancel(&id, now).await.unwrap(),
@@ -900,10 +909,17 @@ mod tests {
     #[tokio::test]
     async fn runs_list_every_active_run_and_the_newest_finished_ones() {
         let store = Store::in_memory().await.unwrap();
-        store.insert_run(&run("old-active", WorkflowRunStatus::Queued, 1)).await.unwrap();
+        store
+            .insert_run(&run("old-active", WorkflowRunStatus::Queued, 1))
+            .await
+            .unwrap();
         for at in 2..6 {
             store
-                .insert_run(&run(&format!("done-{at}"), WorkflowRunStatus::Succeeded, at))
+                .insert_run(&run(
+                    &format!("done-{at}"),
+                    WorkflowRunStatus::Succeeded,
+                    at,
+                ))
                 .await
                 .unwrap();
         }
@@ -922,7 +938,10 @@ mod tests {
         let store = Store::in_memory().await.unwrap();
         let now = Utc::now();
         let id = WorkflowRunId("a".into());
-        store.insert_run(&run("a", WorkflowRunStatus::Running, 1)).await.unwrap();
+        store
+            .insert_run(&run("a", WorkflowRunStatus::Running, 1))
+            .await
+            .unwrap();
         let first = StepRow {
             step_index: 0,
             step_id: "one".into(),

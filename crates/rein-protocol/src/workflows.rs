@@ -474,11 +474,9 @@ impl WorkflowRequest {
     pub fn required_scope(&self) -> crate::connect::PairScope {
         use crate::connect::PairScope::{Admin, Approve, View};
         match self {
-            Self::GetSettings
-            | Self::List
-            | Self::Runs { .. }
-            | Self::Run { .. }
-            | Self::Asks => View,
+            Self::GetSettings | Self::List | Self::Runs { .. } | Self::Run { .. } | Self::Asks => {
+                View
+            }
             Self::Start { .. } | Self::Answer { .. } | Self::Cancel { .. } | Self::Retry { .. } => {
                 Approve
             }

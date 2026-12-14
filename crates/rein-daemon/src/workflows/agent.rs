@@ -41,8 +41,12 @@ pub trait AgentHost: Send + Sync {
     /// Whether the thread exists.
     async fn exists(&self, thread_id: &ThreadId) -> bool;
     /// Creates the thread with the step's first prompt.
-    async fn start(&self, thread_id: &ThreadId, step: &AgentStep, prompt: String)
-    -> Result<(), String>;
+    async fn start(
+        &self,
+        thread_id: &ThreadId,
+        step: &AgentStep,
+        prompt: String,
+    ) -> Result<(), String>;
     /// Stops the thread's turn, if one is running.
     async fn stop(&self, thread_id: &ThreadId);
     /// Waits until the thread's turn settles, the run is cancelled or the
@@ -85,7 +89,11 @@ impl ManagerAgentHost {
             .get_thread(thread_id, 0)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        let events: Vec<Event> = snapshot.events.into_iter().map(|event| event.event).collect();
+        let events: Vec<Event> = snapshot
+            .events
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
         let last = events.iter().rev().find_map(|event| match event {
             Event::TurnCompleted { status, .. } => Some(*status),
             _ => None,
