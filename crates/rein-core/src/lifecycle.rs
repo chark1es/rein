@@ -196,26 +196,38 @@ pub struct ThreadState {
     /// and its child threads through [`Self::set_background_work`], so a
     /// replay starts with `false` until the daemon looks again.
     pub background_work: bool,
-    /// The settled phase a hand was raised over, when no turn ran: a
-    /// subagent's approval or secret card shown on an idle parent. Its
-    /// resolution returns the parent there instead of to a run that does not
-    /// exist.
-    pub settled_before_hand: Option<(Phase, AgentState)>,
+    /// The phase underneath a raised hand when no turn was running under it:
+    /// the idle, finished or paused thread a subagent's approval or secret
+    /// card is shown on (ADR-151). The last hand to come down returns the
+    /// thread there instead of to a run that does not exist; a pause comes
+    /// back as Scheduled or RateLimited from the auto-resume setting of the
+    /// moment.
+    pub under_hand: Option<(Phase, AgentState)>,
 }
 
 impl ThreadState {
-    /// A hand goes up: the thread waits on the person. Over a settled phase
-    /// (no turn running), that phase is kept for when the hand comes down.
+    /// Whether a hand is up: the thread waits on the person.
+    fn hand_up(&self) -> bool {
+        matches!(self.phase, Phase::AwaitingApproval)
+            && (self.pending_approval || self.pending_question)
+    }
+
+    /// A hand goes up: the thread waits on the person. Over a phase with no
+    /// turn running (idle, finished or paused), that phase is kept for when
+    /// the last hand comes down.
     fn raise_hand(&mut self) {
-        if matches!(self.phase, Phase::Idle | Phase::Completed { .. }) {
-            self.settled_before_hand = Some((self.phase.clone(), self.agent_state));
+        if matches!(
+            self.phase,
+            Phase::Idle | Phase::Completed { .. } | Phase::RateLimited
+        ) {
+            self.under_hand = Some((self.phase.clone(), self.agent_state));
         }
         self.phase = Phase::AwaitingApproval;
         self.agent_state = AgentState::AwaitingApproval;
     }
 
     /// A hand comes down. The last one returns a running turn to `running`,
-    /// and a thread with no turn to the settled phase it had.
+    /// and a thread with no turn to the phase underneath it.
     fn lower_hand(&mut self, running: AgentState) {
         if !matches!(self.phase, Phase::AwaitingApproval)
             || self.pending_approval
@@ -223,15 +235,43 @@ impl ThreadState {
         {
             return;
         }
-        match self.settled_before_hand.take() {
+        match self.under_hand.take() {
             Some((phase, agent_state)) => {
+                self.agent_state = match (&phase, &self.usage_limit) {
+                    (Phase::RateLimited, Some(limit)) => Self::limit_state(limit.auto_resume),
+                    _ => agent_state,
+                };
                 self.phase = phase;
-                self.agent_state = agent_state;
             }
             None => {
                 self.phase = Phase::Running;
                 self.agent_state = running;
             }
+        }
+    }
+
+    /// Sets a phase that does not end the hands that are up. While one is
+    /// up the thread keeps waiting on the person and the phase goes
+    /// underneath, for the last hand to return to.
+    fn set_phase_under_hands(&mut self, phase: Phase, agent_state: AgentState) {
+        if self.hand_up() {
+            self.under_hand = match phase {
+                Phase::Running => None,
+                phase => Some((phase, agent_state)),
+            };
+        } else {
+            self.under_hand = None;
+            self.phase = phase;
+            self.agent_state = agent_state;
+        }
+    }
+
+    /// How a usage pause shows: Scheduled when rein resumes by itself.
+    fn limit_state(auto_resume: bool) -> AgentState {
+        if auto_resume {
+            AgentState::Scheduled
+        } else {
+            AgentState::RateLimited
         }
     }
 
@@ -276,7 +316,7 @@ impl ThreadState {
             usage_limit: None,
             turn_count: 0,
             background_work: false,
-            settled_before_hand: None,
+            under_hand: None,
         }
     }
 
@@ -423,7 +463,7 @@ impl ThreadState {
 
         match event {
             ThreadEvent::TurnQueued { at } => {
-                self.settled_before_hand = None;
+                self.under_hand = None;
                 self.phase = Phase::Queued;
                 self.agent_state = AgentState::Queued;
                 self.pending_failure = false;
@@ -431,7 +471,7 @@ impl ThreadState {
                 self.clear_override(*at);
             }
             ThreadEvent::TurnStarted { at } => {
-                self.settled_before_hand = None;
+                self.under_hand = None;
                 self.phase = Phase::Running;
                 self.agent_state = AgentState::Thinking;
                 self.pending_approval = false;
@@ -462,7 +502,7 @@ impl ThreadState {
                 self.agent_state = *state;
             }
             ThreadEvent::Rewound { removed_turns, .. } => {
-                self.settled_before_hand = None;
+                self.under_hand = None;
                 self.turn_count = self.turn_count.saturating_sub(*removed_turns);
                 self.phase = Phase::Completed {
                     status: TurnStatus::Completed,
@@ -494,7 +534,7 @@ impl ThreadState {
                 self.unsnooze(*at);
             }
             ThreadEvent::TurnCompleted { status, at } => {
-                self.settled_before_hand = None;
+                self.under_hand = None;
                 self.phase = Phase::Completed { status: *status };
                 self.agent_state = match status {
                     TurnStatus::Completed => AgentState::Done,
@@ -520,13 +560,7 @@ impl ThreadState {
                 auto_resume,
                 ..
             } => {
-                self.settled_before_hand = None;
-                self.phase = Phase::RateLimited;
-                self.agent_state = if *auto_resume {
-                    AgentState::Scheduled
-                } else {
-                    AgentState::RateLimited
-                };
+                self.set_phase_under_hands(Phase::RateLimited, Self::limit_state(*auto_resume));
                 self.usage_limit = Some(UsageLimit {
                     reset_at: *reset_at,
                     auto_resume: *auto_resume,
@@ -538,19 +572,14 @@ impl ThreadState {
                     limit.auto_resume = *auto_resume;
                 }
                 if matches!(self.phase, Phase::RateLimited) {
-                    self.agent_state = if *auto_resume {
-                        AgentState::Scheduled
-                    } else {
-                        AgentState::RateLimited
-                    };
+                    self.agent_state = Self::limit_state(*auto_resume);
                 }
             }
             ThreadEvent::LimitResumeReleased { .. } => {
-                self.settled_before_hand = None;
                 // The pause's turn was already recorded and counted; it starts
-                // running now, so only the phase and the limit clear.
-                self.phase = Phase::Running;
-                self.agent_state = AgentState::Thinking;
+                // running now, so only the phase and the limit clear. A hand
+                // still up keeps the thread waiting on the person over it.
+                self.set_phase_under_hands(Phase::Running, AgentState::Thinking);
                 self.usage_limit = None;
                 self.pending_failure = false;
             }

@@ -1694,3 +1694,94 @@ fn a_hand_on_an_idle_thread_returns_it_to_its_settled_phase() {
     assert_eq!(state.phase, Phase::Running);
     assert_eq!(state.agent_state, AgentState::Thinking);
 }
+
+/// ADR-151: overlapping waits. A subagent's card can stay up across its
+/// parent's turn ending, a usage pause and the pause's release. Whatever
+/// order they come in, the thread waits on the person while a hand is up,
+/// and the last hand returns it to the phase underneath: a pause comes back
+/// as Scheduled or RateLimited from the auto-resume setting of that moment.
+#[test]
+fn the_last_hand_returns_a_thread_to_the_phase_underneath() {
+    let limit = |auto_resume| ThreadEvent::UsageLimitHit {
+        reset_at: None,
+        auto_resume,
+        at: at(3),
+    };
+    let ask = ThreadEvent::QuestionAsked { at: at(4) };
+    let answer = ThreadEvent::QuestionAnswered { at: at(9) };
+    let cases: Vec<(&str, Vec<ThreadEvent>, Phase, AgentState)> = vec![
+        (
+            "a pause, then a card, then the answer",
+            vec![limit(true), ask.clone(), answer.clone()],
+            Phase::RateLimited,
+            AgentState::Scheduled,
+        ),
+        (
+            "a card, then a pause, then the answer",
+            vec![ask.clone(), limit(false), answer.clone()],
+            Phase::RateLimited,
+            AgentState::RateLimited,
+        ),
+        (
+            "auto-resume turned on while the card waits",
+            vec![
+                limit(false),
+                ask.clone(),
+                ThreadEvent::LimitAutoResumeSet {
+                    auto_resume: true,
+                    at: at(5),
+                },
+                answer.clone(),
+            ],
+            Phase::RateLimited,
+            AgentState::Scheduled,
+        ),
+        (
+            "the pause released while the card waits",
+            vec![
+                limit(true),
+                ask.clone(),
+                ThreadEvent::LimitResumeReleased { at: at(6) },
+                answer.clone(),
+            ],
+            Phase::Running,
+            AgentState::Thinking,
+        ),
+        (
+            "the turn ended under the card",
+            vec![
+                ThreadEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    at: at(2),
+                },
+                ask.clone(),
+                answer.clone(),
+            ],
+            Phase::Completed {
+                status: TurnStatus::Completed,
+            },
+            AgentState::Done,
+        ),
+    ];
+    for (name, tail, phase, agent_state) in cases {
+        let mut events = sent(1);
+        events.extend(tail);
+        let answered = events.pop().expect("an answer");
+        let waiting = state_after(&events);
+        assert_eq!(
+            waiting.phase,
+            Phase::AwaitingApproval,
+            "{name}: not waiting"
+        );
+        assert_eq!(
+            waiting.agent_state,
+            AgentState::AwaitingApproval,
+            "{name}: not waiting"
+        );
+        events.push(answered);
+        let after = state_after(&events);
+        assert_eq!(after.phase, phase, "{name}");
+        assert_eq!(after.agent_state, agent_state, "{name}");
+        assert!(!after.phase.is_active() || phase.is_active(), "{name}");
+    }
+}
