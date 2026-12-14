@@ -88,7 +88,7 @@ export function pickedText(element: PickedElement, forwarded: Forwarded | null):
 /**
  * The part of a screenshot (`imageWidth` device pixels across a viewport of
  * `viewport.width` CSS pixels) to keep for an element: its box with a margin,
- * inside the image.
+ * grown toward a square, inside the image.
  */
 export function cropRect(
   element: Pick<PickedElement, "rect" | "viewport">,
@@ -109,7 +109,19 @@ export function cropRect(
     Math.ceil((element.rect.y + element.rect.height + margin) * scale),
   );
   if (right - left < 2 || bottom - top < 2) return null;
-  return { x: left, y: top, width: right - left, height: bottom - top };
+  // The draft's chip shows a square thumbnail that covers its box: a wide,
+  // short crop would lose its ends there ("41,902" read as "902"). Grow the
+  // shorter side toward a square around the element, within the image.
+  const grow = (start: number, end: number, want: number, limit: number) => {
+    const size = Math.min(limit, Math.max(end - start, want));
+    const from = Math.round((start + end) / 2 - size / 2);
+    const clamped = Math.max(0, Math.min(limit - size, from));
+    return [clamped, clamped + size] as const;
+  };
+  const side = Math.max(right - left, bottom - top);
+  const [x0, x1] = grow(left, right, side, imageWidth);
+  const [y0, y1] = grow(top, bottom, side, imageHeight);
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
 /** Crops `image` (PNG bytes) to `rect` and returns a PNG file. */

@@ -230,7 +230,8 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   if (client.isMock) return { load: shown, shown, forwarded: null, policy: OPEN_POLICY };
   const remote = !client.sameComputer;
   if (port === null) {
-    if (remote && isPrivateUrl(shown)) throw new Unreachable({ kind: "refused", reason: "private" });
+    if (remote && isPrivateUrl(shown))
+      throw new Unreachable({ kind: "refused", reason: "private" });
     const policy = remote
       ? remotePolicy(null)
       : tab.owner === "agent"
@@ -500,9 +501,7 @@ function onShellEvent(event: TabEvent): void {
   if (!tab) return;
   switch (event.kind) {
     case "loading":
-      setTabs((state) =>
-        patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }),
-      );
+      setTabs((state) => patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }));
       // A new document starts locked; the person who has control keeps it.
       if (tab.owner === "agent" && tab.control === "person") void applyLock(tab.id, false);
       return;
@@ -668,7 +667,12 @@ function captureTarget(tab: BrowserTab): CaptureTarget | null {
   if (!client || machine !== frontMachine()) return null;
   const thread = sliceFor(machine)?.threads[tab.threadId];
   if (!thread) return null;
-  return { machine, client, tray: threadTrayKey(thread.host, tab.threadId), threadId: tab.threadId };
+  return {
+    machine,
+    client,
+    tray: threadTrayKey(thread.host, tab.threadId),
+    threadId: tab.threadId,
+  };
 }
 
 /** Whether the computer a capture started for is still connected, the same client, and in front. */

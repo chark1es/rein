@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { isLocalLink } from "@/lib/browserLinks";
-import { loadUrl, loopbackPort, normaliseAddress, shownUrl } from "./address";
+import {
+  hostKind,
+  isPrivateUrl,
+  loadUrl,
+  logicalUrl,
+  loopbackPort,
+  normaliseAddress,
+  shownUrl,
+} from "./address";
 import { parseEvalResult, refusalCode } from "./bridge";
 import { cropRect, type PickedElement, readPicked } from "./pick";
 import {
@@ -60,6 +68,52 @@ describe("address bar", () => {
     expect(loopbackPort("https://[::1]/")).toBe(443);
     expect(loopbackPort("https://example.com:5173/")).toBeNull();
     expect(loopbackPort("file:///x")).toBeNull();
+  });
+
+  it("reads every loopback name as loopback, as the shell's policy does", () => {
+    for (const raw of [
+      "http://localhost.:8384/",
+      "http://x.localhost:8384/",
+      "http://0.0.0.0:8384/",
+      "http://127.0.0.2:8384/",
+      "http://127.1:8384/",
+      "http://0x7f000001:8384/",
+      "http://[::ffff:7f00:1]:8384/",
+      "http://[::ffff:127.0.0.1]:8384/",
+      "http://[::]:8384/",
+    ]) {
+      expect(loopbackPort(raw), raw).toBe(8384);
+    }
+    expect(hostKind("localhost.example.com")).toBe("public");
+    expect(hostKind("[2001:db8::1]")).toBe("public");
+  });
+
+  it("knows this desktop's private and link-local networks", () => {
+    for (const raw of [
+      "http://10.0.0.5/",
+      "http://172.16.3.4/",
+      "http://192.168.1.10:8080/",
+      "http://169.254.169.254/latest/meta-data",
+      "http://100.101.102.103/",
+      "http://[fd00::1]/",
+      "http://[fe80::1]/",
+      "http://[::ffff:192.168.1.1]/",
+    ]) {
+      expect(isPrivateUrl(raw), raw).toBe(true);
+    }
+    expect(isPrivateUrl("http://172.32.0.1/")).toBe(false);
+    expect(isPrivateUrl("https://example.com/")).toBe(false);
+  });
+
+  it("turns a loopback URL, or one on a forward the tab used, back into the thread's address", () => {
+    const used = new Map([["http://127.0.0.1:54001", 5173]]);
+    expect(logicalUrl("http://127.0.0.1:54001/a?b=1#c", used)).toBe(
+      "http://localhost:5173/a?b=1#c",
+    );
+    expect(logicalUrl("http://x.localhost:3000/cb")).toBe("http://localhost:3000/cb");
+    // The scheme is kept, never rewritten.
+    expect(logicalUrl("https://127.0.0.1:8443/")).toBe("https://localhost:8443/");
+    expect(logicalUrl("https://example.com/")).toBe("https://example.com/");
   });
 
   it("loads a forwarded port on the forward and shows the server's own address", () => {
@@ -178,7 +232,13 @@ describe("picked elements", () => {
   it("crops around the element in the screenshot's pixels", () => {
     const picked = readPicked(raw) as PickedElement;
     // A 2x screenshot of the 800 px viewport.
-    expect(cropRect(picked, 1600, 1200)).toEqual({ x: 176, y: 56, width: 208, height: 108 });
+    // The element's box with a margin, grown to a square so the draft's
+    // square thumbnail shows all of a wide element.
+    expect(cropRect(picked, 1600, 1200)).toEqual({ x: 176, y: 6, width: 208, height: 208 });
+    // Near the top the square slides down rather than leave the image.
+    expect(
+      cropRect({ ...picked, rect: { x: 222, y: 10, width: 143, height: 32 } }, 800, 600),
+    ).toEqual({ x: 210, y: 0, width: 167, height: 167 });
     // Clamped to the image, and nothing for a box wholly outside it.
     expect(
       cropRect({ ...picked, rect: { x: 790, y: 590, width: 40, height: 40 } }, 800, 600),

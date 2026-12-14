@@ -246,9 +246,7 @@ describe("opening pages", () => {
       openTab("t1", alias);
     }
     await settle();
-    expect(calls.open.map((call) => call.url)).toEqual(
-      Array(6).fill("http://127.0.0.1:54001/a"),
-    );
+    expect(calls.open.map((call) => call.url)).toEqual(Array(6).fill("http://127.0.0.1:54001/a"));
     // An unlisted port under another name is still refused.
     openTab("t1", "http://a.localhost:11434/");
     await settle();

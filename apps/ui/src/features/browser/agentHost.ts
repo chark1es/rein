@@ -280,8 +280,7 @@ export async function answer(
   const op: BrowserOp = call.op;
   const bridge = browserBridge();
   if (!bridge) return err("failed", "this app has no browser");
-  const own = (tab: string, typing: boolean) =>
-    agentTab(call.threadId, tab, { typing, machine });
+  const own = (tab: string, typing: boolean) => agentTab(call.threadId, tab, { typing, machine });
   try {
     switch (op.op) {
       case "open": {

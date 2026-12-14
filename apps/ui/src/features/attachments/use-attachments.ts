@@ -1,12 +1,12 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 import type { Attachment } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import {
   installDraftFlushHandlers,
   onThreadDraftDiscarded,
   onThreadDraftMoved,
 } from "@/lib/drafts";
-import type { ReinClient } from "@/lib/client/client";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
@@ -473,7 +473,9 @@ export function addAttachmentFiles(
   hydrate(trayKey);
   const current = draftsByThread.get(trayKey) ?? NO_TASKS;
   const room = Math.max(0, MAX_ATTACHMENTS - current.length);
-  const accepted = files.slice(0, room).map((file) => uploadTask(file, undefined, undefined, client));
+  const accepted = files
+    .slice(0, room)
+    .map((file) => uploadTask(file, undefined, undefined, client));
   if (accepted.length === 0) return [];
   for (const task of accepted) {
     if (task.invalid) continue;
