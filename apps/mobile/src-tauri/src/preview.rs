@@ -33,6 +33,42 @@ pub const PREVIEW_SCHEME: &str = "rein-preview";
 /// frame is created (see `docs/ux.md`).
 const PREVIEW_CSP: &str = "default-src 'none'; img-src data: https:; media-src data: https:; object-src data:; style-src 'unsafe-inline' https:; script-src 'unsafe-inline' https:; font-src data: https:; connect-src https:";
 
+/// The header policy for an MCP App's document (ADR-149).
+///
+/// A page's policies intersect, so this header only has to be wide enough for
+/// anything the app's own `<meta>` policy may allow; that policy, the trusted
+/// first element of the document the UI builds, allows only the origins the
+/// app declared (`connectDomains` over `wss:`/`http:` too, `frameDomains`,
+/// `blob:` images and media) and stays in control. `'self'` (the preview
+/// origin) is never allowed, and forms post nowhere.
+const MCP_APP_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https: http:; style-src 'unsafe-inline' https: http:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob: https: http:; connect-src https: http: wss: ws:; frame-src blob: https: http:; object-src 'none'; base-uri https: http:; form-action 'none'";
+
+/// Which policy a prepared document is served with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentKind {
+    /// An HTML preview the agent wrote: the narrow preview policy.
+    Preview,
+    /// An MCP App, whose document carries its own declared policy.
+    McpApp,
+}
+
+impl DocumentKind {
+    fn parse(kind: Option<&str>) -> Result<Self, String> {
+        match kind {
+            None | Some("preview") => Ok(Self::Preview),
+            Some("mcp-app") => Ok(Self::McpApp),
+            Some(other) => Err(format!("unknown preview kind \"{other}\"")),
+        }
+    }
+
+    fn policy(self) -> &'static str {
+        match self {
+            Self::Preview => PREVIEW_CSP,
+            Self::McpApp => MCP_APP_CSP,
+        }
+    }
+}
+
 /// Largest prepared document the shell stores, in bytes. The UI caps the
 /// embedded workspace at 10 MB; base64 expansion and markup need headroom.
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -43,7 +79,7 @@ const MAX_DOCUMENTS: usize = 4;
 
 #[derive(Default)]
 struct Documents {
-    entries: HashMap<String, String>,
+    entries: HashMap<String, (DocumentKind, String)>,
     order: VecDeque<String>,
 }
 
@@ -62,7 +98,7 @@ pub struct PreparedPreview {
 }
 
 impl PreviewStore {
-    fn insert(&self, html: String) -> Result<PreparedPreview, String> {
+    fn insert(&self, html: String, kind: DocumentKind) -> Result<PreparedPreview, String> {
         if html.len() > MAX_DOCUMENT_BYTES {
             return Err(format!(
                 "the prepared preview is larger than {} MiB",
@@ -80,7 +116,7 @@ impl PreviewStore {
             };
             documents.entries.remove(&oldest);
         }
-        documents.entries.insert(token.clone(), html);
+        documents.entries.insert(token.clone(), (kind, html));
         documents.order.push_back(token.clone());
         Ok(PreparedPreview {
             url: preview_url(&token),
@@ -94,7 +130,7 @@ impl PreviewStore {
         }
     }
 
-    fn get(&self, token: &str) -> Option<String> {
+    fn get(&self, token: &str) -> Option<(DocumentKind, String)> {
         self.0
             .lock()
             .ok()
@@ -212,12 +248,17 @@ fn document_start_scripts_supported() -> Option<bool> {
 }
 
 /// Stores one prepared document; answers with the URL to frame it.
+///
+/// `kind` is `"mcp-app"` for an MCP App's document (ADR-149), which is served
+/// with [`MCP_APP_CSP`] so its own declared policy decides; anything else is
+/// an HTML preview.
 #[tauri::command]
 pub fn preview_prepare(
     store: tauri::State<'_, PreviewStore>,
     html: String,
+    kind: Option<String>,
 ) -> Result<PreparedPreview, String> {
-    store.insert(html)
+    store.insert(html, DocumentKind::parse(kind.as_deref())?)
 }
 
 /// Forgets a prepared document. A stale or unknown URL is not an error.
@@ -233,10 +274,10 @@ pub fn preview_release(store: tauri::State<'_, PreviewStore>, url: String) -> Re
 pub fn respond(store: &PreviewStore, request: &tauri::http::Request<Vec<u8>>) -> Response<Vec<u8>> {
     let token = request.uri().path().trim_matches('/');
     match store.get(token) {
-        Some(html) => Response::builder()
+        Some((kind, html)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+            .header(header::CONTENT_SECURITY_POLICY, kind.policy())
             .header(header::CACHE_CONTROL, "no-store")
             .header("x-content-type-options", "nosniff")
             .body(html.into_bytes())
@@ -316,7 +357,9 @@ mod tests {
     #[test]
     fn a_prepared_document_is_served_with_its_own_policy() {
         let store = PreviewStore::default();
-        let prepared = store.insert("<p>hi</p>".into()).expect("store");
+        let prepared = store
+            .insert("<p>hi</p>".into(), DocumentKind::Preview)
+            .expect("store");
         let response = respond(&store, &request(&format!("/{}", token_of(&prepared))));
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -331,9 +374,38 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_app_is_served_with_a_policy_its_own_meta_policy_narrows() {
+        let store = PreviewStore::default();
+        let kind = DocumentKind::parse(Some("mcp-app")).expect("kind");
+        let prepared = store.insert("<p>app</p>".into(), kind).expect("store");
+        let response = respond(&store, &request(&format!("/{}", token_of(&prepared))));
+        let policy = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .expect("a policy");
+        assert_eq!(policy, MCP_APP_CSP);
+        // What an app may declare must not be cut off by the header.
+        for needed in [
+            "connect-src https: http: wss: ws:",
+            "frame-src blob: https: http:",
+            "img-src data: blob:",
+        ] {
+            assert!(policy.contains(needed), "{needed}");
+        }
+        // Never the preview origin itself, plugins or form posts.
+        assert!(!policy.contains("'self'"));
+        assert!(policy.contains("object-src 'none'") && policy.contains("form-action 'none'"));
+        assert_eq!(DocumentKind::parse(None), Ok(DocumentKind::Preview));
+        assert!(DocumentKind::parse(Some("other")).is_err());
+    }
+
+    #[test]
     fn releasing_a_document_or_asking_for_an_unknown_token_is_plain() {
         let store = PreviewStore::default();
-        let prepared = store.insert("<p>hi</p>".into()).expect("store");
+        let prepared = store
+            .insert("<p>hi</p>".into(), DocumentKind::Preview)
+            .expect("store");
         assert!(token_from_url(&prepared.url).is_some());
 
         store.remove(&token_of(&prepared));
@@ -356,7 +428,9 @@ mod tests {
         // from is that external fallback (which `preview_capabilities`
         // reports).
         let store = PreviewStore::default();
-        let prepared = store.insert("<p>hi</p>".into()).expect("store");
+        let prepared = store
+            .insert("<p>hi</p>".into(), DocumentKind::Preview)
+            .expect("store");
         let response = respond(&store, &request(&format!("/{}", token_of(&prepared))));
         let csp = response
             .headers()
@@ -377,9 +451,13 @@ mod tests {
     #[test]
     fn a_new_document_evicts_the_oldest() {
         let store = PreviewStore::default();
-        let first = store.insert("first".into()).expect("store");
+        let first = store
+            .insert("first".into(), DocumentKind::Preview)
+            .expect("store");
         for index in 0..MAX_DOCUMENTS {
-            store.insert(format!("doc {index}")).expect("store");
+            store
+                .insert(format!("doc {index}"), DocumentKind::Preview)
+                .expect("store");
         }
         assert!(store.get(&token_of(&first)).is_none());
         assert!(store.get(&new_token().expect("random source")).is_none());

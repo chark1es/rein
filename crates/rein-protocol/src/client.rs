@@ -3093,7 +3093,15 @@ impl ClientRequest {
             Self::Mcp { request } => match request {
                 crate::mcp::McpRequest::ListServers
                 | crate::mcp::McpRequest::ListTools { .. }
-                | crate::mcp::McpRequest::PendingApprovals => View,
+                | crate::mcp::McpRequest::PendingApprovals
+                // Showing the app a thread already rendered is part of
+                // viewing the thread.
+                | crate::mcp::McpRequest::ReadAppDocument { .. }
+                | crate::mcp::McpRequest::GetAppTool { .. } => View,
+                // An app's tool call or resource read acts for the thread and
+                // reaches its server, like a message.
+                crate::mcp::McpRequest::CallAppTool { .. }
+                | crate::mcp::McpRequest::ReadAppResource { .. } => Approve,
                 // Answering a remote call is the owner's approval, not an
                 // administrative reconfiguration.
                 crate::mcp::McpRequest::RespondApproval { .. } => Approve,
@@ -3579,6 +3587,60 @@ mod tests {
                     },
                 },
                 Approve,
+            ),
+            // MCP Apps (ADR-149): showing a rendered app is viewing the
+            // thread; an app reaching its server acts for the thread; the
+            // per-computer switch is the owner's.
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::ReadAppDocument {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        offset: 0,
+                        digest: None,
+                    },
+                },
+                View,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::GetAppTool {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        tool: "refresh".into(),
+                    },
+                },
+                View,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::CallAppTool {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        tool: "refresh".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::ReadAppResource {
+                        thread_id: thread(),
+                        tool_call_id: "call_1".into(),
+                        uri: "ui://chart/data.json".into(),
+                    },
+                },
+                Approve,
+            ),
+            (
+                ClientRequest::Mcp {
+                    request: crate::mcp::McpRequest::SetAppsEnabled {
+                        name: "chart".into(),
+                        enabled: false,
+                    },
+                },
+                Admin,
             ),
             // Both persist per-thread state, so a view-only device must not
             // be able to send them.

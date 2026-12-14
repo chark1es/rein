@@ -317,7 +317,7 @@ function sideTurnContent(turn: StreamTurn, threadId: string, mode: ToolCallMode)
             {item.text}
           </p>
         ) : (
-          <Markdown key={item.itemId} text={item.text} className="q-side-a" />
+          <Markdown key={item.itemId} text={item.text} className="q-side-a" math />
         ),
       );
     } else if (item.kind === "error") {
