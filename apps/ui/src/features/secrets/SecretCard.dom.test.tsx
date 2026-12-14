@@ -144,4 +144,58 @@ describe("SecretCard (ADR-151)", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(document.querySelector("input")).toBeNull();
   });
+
+  it("reads only the card's own fields, even ones named like object methods", async () => {
+    render(
+      <SecretCard
+        item={item(
+          {
+            fields: [
+              { name: "constructor", label: "Constructor", secret: true },
+              { name: "toString", label: "To string", secret: true },
+            ],
+          },
+          "pending",
+          false,
+        )}
+        threadId="th_1"
+      />,
+    );
+    const first = (await screen.findByLabelText(
+      "Constructor",
+      {},
+      { timeout: 5000 },
+    )) as HTMLInputElement;
+    const second = screen.getByLabelText("To string") as HTMLInputElement;
+    // Empty at first: nothing inherited is read as a value.
+    expect(first.value).toBe("");
+    expect(second.value).toBe("");
+    const save = screen.getByRole("button", { name: "Save securely" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(first, { target: { value: "first-value" } });
+    fireEvent.change(second, { target: { value: "second-value" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(sent.requests).toHaveLength(1));
+    expect(sent.requests[0]).toMatchObject({
+      answer: { type: "save", values: { constructor: "first-value", toString: "second-value" } },
+    });
+    // Decline works too.
+    cleanup();
+    render(
+      <SecretCard
+        item={item({ fields: [{ name: "constructor", label: "Constructor", secret: true }] })}
+        threadId="th_1"
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Decline" }, { timeout: 5000 }));
+    await waitFor(() => expect(sent.requests[1]).toMatchObject({ answer: { type: "decline" } }));
+  });
+
+  it("shows a card saved for offline (no fields) as its line, with no form", async () => {
+    render(
+      <SecretCard item={item({ fields: [], reason: "" }, "pending", false)} threadId="th_1" />,
+    );
+    expect(await screen.findByText("Waiting for you", {}, { timeout: 5000 })).toBeTruthy();
+    expect(document.querySelector("form")).toBeNull();
+  });
 });

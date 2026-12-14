@@ -6,6 +6,7 @@ import type { ClientRequest, SecretsStatus } from "@/gen";
 
 const daemon = vi.hoisted(() => ({
   requests: [] as ClientRequest[],
+  timeouts: [] as (number | undefined)[],
   status: null as SecretsStatus | null,
 }));
 
@@ -14,8 +15,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   return {
     ...actual,
     getClient: () => ({
-      request: async (body: ClientRequest) => {
+      request: async (body: ClientRequest, options: { timeoutMs?: number } = {}) => {
         daemon.requests.push(body);
+        daemon.timeouts.push(options.timeoutMs);
         if (body.type === "get_secrets_status") {
           return { type: "secrets_status", status: daemon.status };
         }
@@ -34,7 +36,11 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { ensureNamespaces } from "@/lib/i18n";
-import { SecretsSettings } from "./SecretsSettings";
+import {
+  SECRET_CHECK_TIMEOUT_MS,
+  SECRET_STATUS_TIMEOUT_MS,
+  SecretsSettings,
+} from "./SecretsSettings";
 
 beforeAll(async () => {
   await ensureNamespaces(["secrets"]);
@@ -43,6 +49,7 @@ beforeAll(async () => {
 afterEach(() => {
   cleanup();
   daemon.requests.length = 0;
+  daemon.timeouts.length = 0;
 });
 
 describe("Settings → Secrets (ADR-151)", () => {
@@ -76,6 +83,14 @@ describe("Settings → Secrets (ADR-151)", () => {
       "get_secrets_status",
       "check_secret_reference",
       "check_secret_reference",
+    ]);
+    // GPT P1: the app waits as long as the daemon's 45-second read, plus a
+    // little for the round trip, instead of the default 10 seconds.
+    expect(SECRET_CHECK_TIMEOUT_MS).toBeGreaterThan(45_000);
+    expect(daemon.timeouts).toEqual([
+      SECRET_STATUS_TIMEOUT_MS,
+      SECRET_CHECK_TIMEOUT_MS,
+      SECRET_CHECK_TIMEOUT_MS,
     ]);
   });
 

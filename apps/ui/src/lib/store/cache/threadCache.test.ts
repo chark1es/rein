@@ -131,6 +131,66 @@ describe("savedLogFrom", () => {
     expect(saved?.log.guestRequests).toEqual([]);
   });
 
+  it("saves a secret card as its label and state only, even mid-stream (ADR-151)", () => {
+    // Agent-written text the daemon already redacted, plus what a card holds.
+    const reason = ["the", "deploy", "script"].join(" ");
+    const saved = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          status: "running",
+          items: [
+            {
+              kind: "message",
+              itemId: "m",
+              role: "assistant",
+              text: "the key is [redacted] and",
+              attachments: [],
+              streaming: true,
+            },
+            {
+              kind: "secret_request",
+              itemId: "secret:sr_1",
+              status: "pending",
+              request: {
+                request_id: "sr_1",
+                label: "Deploy token",
+                reason,
+                url: "https://example.com/tokens",
+                fields: [
+                  { name: "value", label: "Paste it here", placeholder: "ghp_…", secret: true },
+                ],
+                delivery: "file",
+                created_at: "2026-12-01T00:00:00.000Z",
+                expires_at: "2026-12-01T00:10:00.000Z",
+              },
+            },
+          ],
+        } as StreamTurn,
+      ]),
+    );
+    const [message, card] = saved?.log.turns[0]?.items ?? [];
+    expect(message).toMatchObject({ text: "the key is [redacted] and" });
+    expect(card).toEqual({
+      kind: "secret_request",
+      itemId: "secret:sr_1",
+      status: "pending",
+      request: {
+        request_id: "sr_1",
+        label: "Deploy token",
+        reason: "",
+        fields: [],
+        delivery: "file",
+        created_at: "2026-12-01T00:00:00.000Z",
+        expires_at: "2026-12-01T00:10:00.000Z",
+      },
+    });
+    const json = JSON.stringify(saved?.log);
+    expect(json).not.toContain(reason);
+    expect(json).not.toContain("example.com");
+    expect(json).not.toContain("Paste it here");
+  });
+
   it("keeps a file tool's path, and no summary for any other tool", () => {
     const call = (name: string, summary: string) =>
       ({

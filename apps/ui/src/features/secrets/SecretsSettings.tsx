@@ -12,6 +12,14 @@ import { getClient, useApp } from "@/lib/store/appStore";
 const CLI_INSTALL_URL = "https://developer.1password.com/docs/cli/get-started/";
 /** Reference syntax, the same in every language. */
 const REFERENCE_SHAPE = "op://vault/item/field";
+/**
+ * The daemon ends a reference check within 45 seconds, waiting behind
+ * another read included, so the person has time to approve 1Password's
+ * prompt. The app waits that long plus a little for the round trip.
+ */
+export const SECRET_CHECK_TIMEOUT_MS = 50_000;
+/** The status probe runs `op` twice, ten seconds each at most. */
+export const SECRET_STATUS_TIMEOUT_MS = 25_000;
 
 function words(error: unknown): string {
   if (error instanceof ReinRequestError) {
@@ -37,7 +45,10 @@ export function SecretsSettings() {
     setLoading(true);
     setError(null);
     try {
-      const response = await getClient().request({ type: "get_secrets_status" });
+      const response = await getClient().request(
+        { type: "get_secrets_status" },
+        { timeoutMs: SECRET_STATUS_TIMEOUT_MS },
+      );
       setStatus(response.status);
     } catch (caught) {
       setStatus(null);
@@ -213,10 +224,10 @@ function ReferenceTest({ disabled }: { disabled: boolean }) {
     setBusy(true);
     setResult(null);
     try {
-      const response = await getClient().request({
-        type: "check_secret_reference",
-        reference: trimmed,
-      });
+      const response = await getClient().request(
+        { type: "check_secret_reference", reference: trimmed },
+        { timeoutMs: SECRET_CHECK_TIMEOUT_MS },
+      );
       setResult(response.check);
     } catch (caught) {
       setResult({ ok: false, problem: words(caught) });

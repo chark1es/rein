@@ -43,7 +43,11 @@ function hostOf(url: string): string {
  * quiet line that keeps the label and how it ended, never a value.
  */
 export function SecretCard({ item, threadId }: { item: SecretRequestItem; threadId: string }) {
-  if (item.status !== "pending") return <SecretLine item={item} />;
+  // A card saved for offline keeps only its label and state (no fields), so
+  // it shows as its line until the live thread brings the card back.
+  if (item.status !== "pending" || item.request.fields.length === 0) {
+    return <SecretLine item={item} />;
+  }
   return <SecretForm item={item} threadId={threadId} />;
 }
 
@@ -62,19 +66,21 @@ function SecretLine({ item }: { item: SecretRequestItem }) {
 function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: string }) {
   const { t } = useTranslation("secrets");
   const { request } = item;
-  const [values, setValues] = useState<Record<string, string>>({});
+  // A Map, never a plain object: a field may be called `constructor` or
+  // `toString`, which an object would answer with an inherited function.
+  const [values, setValues] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [busy, setBusy] = useState<"save" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Typed values live only in this component's state and go with it.
   const single = request.fields.length === 1;
-  const complete = request.fields.every((field) => (values[field.name] ?? "").trim() !== "");
+  const complete = request.fields.every((field) => (values.get(field.name) ?? "").trim() !== "");
 
   const send = async (answer: Record<string, string> | null) => {
     setBusy(answer === null ? "decline" : "save");
     setError(null);
     try {
       await answerSecretRequest(threadId, request.request_id, answer);
-      setValues({});
+      setValues(new Map());
     } catch (caught) {
       const words =
         caught instanceof ReinRequestError
@@ -89,7 +95,8 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!complete || busy) return;
-    void send(values);
+    // Own properties only, whatever the field names are.
+    void send(Object.fromEntries(values));
   };
 
   return (
@@ -131,8 +138,8 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
             // One value needs no label of its own: the card's title names it.
             label={single ? null : field.label}
             ariaLabel={single ? request.label : field.label}
-            value={values[field.name] ?? ""}
-            onChange={(value) => setValues((current) => ({ ...current, [field.name]: value }))}
+            value={values.get(field.name) ?? ""}
+            onChange={(value) => setValues((current) => new Map(current).set(field.name, value))}
           />
         ))}
       </fieldset>
