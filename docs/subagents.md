@@ -20,7 +20,7 @@ See [On another computer](#on-another-computer).
 ### From a parent agent
 
 Every harness session is injected with the `rein` MCP server. A model calls the
-five delegation tools under that namespace, for example `rein__spawn_subagent`:
+six delegation tools under that namespace, for example `rein__spawn_subagent`:
 
 | Tool | Purpose |
 | --- | --- |
@@ -29,6 +29,7 @@ five delegation tools under that namespace, for example `rein__spawn_subagent`:
 | `get_subagent_result` | Wait up to `wait_secs` (default 30, max 180) and return the handoff. |
 | `cancel_subagent` | Interrupt the child and clean up its worktree. |
 | `list_subagents` | List this thread's children, newest first. |
+| `follow_up_subagent` | Send a finished child a follow-up `message`; its thread continues and `get_subagent_result` waits for the new answer. |
 
 Spawn arguments:
 
@@ -70,6 +71,9 @@ protocol envelope `ClientRequest::Subagent`:
 - `SpawnSubagent { request }` — the Delegate button
 - `StopNativeSubagent { thread_id, task_id }` — stop one of the harness's own
 - `GetNativeSubagentTranscript { thread_id, task_id, … }` — read one's transcript
+- `FollowUpSubagent { subagent_id, message }` — continue a finished child
+- `StopNestedSubagent { subagent_id, nested_id }` — stop a subagent a child on
+  another computer runs itself
 
 Live progress arrives as `SubagentUpdated`; the parent's journal receives a
 durable `Delegated` item when the child is created and `SubagentFinished` when
@@ -124,6 +128,15 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   answer is refused rather than lost.
 - **Stop.** Cancel stops it there. If that computer is out of reach the record
   is stopped here at once and the stop is sent when it answers again.
+- **Its own subagents.** The subagents the child runs itself there (its
+  harness's own and the rein subagents it spawns) come with every update and
+  are kept on the parent's record (`SubagentView.remote.native_subagents` and
+  `.subagents`), so the parent's tab nests them under the child. Their hands
+  ask on the parent's card naming them ("Asked by subagent “…” on Studio"),
+  answered through the child's thread there. Stopping one
+  (`StopNestedSubagent`, a task id or a subagent id) travels to that computer,
+  which stops it only when it is nested in a child that computer started for
+  this one; a harness that cannot stop its own subagents says so.
 - **Dropped links and restarts.** While a computer is out of reach the row reads
   "Can't reach <computer>" and keeps the last state it reported. The link
   retries with backoff, and every reconnection asks for the whole state again,
@@ -202,7 +215,11 @@ own, as one list, the way T3 Code's panel does:
   report; a live row has a Stop action;
 - selecting a row shows its details: for rein's children the budget, workspace
   and **Open thread**; for the harness's own the task, final report,
-  **Open transcript** and **Stop**.
+  **Open transcript** and **Stop**;
+- a finished rein child's details offer **Follow up**: a message that its
+  thread continues with (see [Follow-ups](#follow-ups)). The harness's own
+  subagents are read-only, as in T3 Code: their details say to message the
+  thread instead.
 
 **Open transcript** shows what the subagent did, read-only, in place of the
 list: its task, messages and tool calls, following it while it works. rein
@@ -219,6 +236,31 @@ card; **Open** opens a harness subagent's transcript, or rein's child's row.
 The phone sheet lists the same rows without the tree, with **Open transcript**.
 Workflow members are not grouped yet: rein has no workflows until ADR-152
 lands, and the tab will group a workflow's members then.
+
+## Follow-ups
+
+A finished subagent can be handed one more message, as T3 Code's follow-up
+does: from its details in the Subagents tab, or by the parent agent with
+`follow_up_subagent`. The child's thread continues with that message as a new
+turn, on the same harness, model and computer, and the record follows it as a
+new run:
+
+- it reads as working again, and the parent's timeline line with it (a durable
+  `SubagentSpawned` on the parent), then settles with a new result and a new
+  `SubagentFinished`;
+- the budget starts over: turns, wall time and tokens count from the follow-up
+  (the tokens already spent are kept as a base);
+- a worktree child's worktree is checked out again on its kept branch, and
+  removed again when it settles; a child that was stopped or went over budget
+  lost its branch, so it is refused;
+- a child on another computer is followed up there (`follow_up` on the peer
+  route), by that computer's daemon and policy; while the computer is out of
+  reach the follow-up is refused and the record reads as before;
+- a subagent that is still working is refused: wait for it, or cancel it.
+
+The parent agent's follow-up inherits its calling turn's authority, as a spawn
+does. The harness's own subagents (Claude's `Agent`, Codex's `spawn_agent`,
+OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
 
 ## Identity and visibility
 

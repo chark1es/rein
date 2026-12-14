@@ -10547,8 +10547,9 @@ sharing uses), pins their keys, reaches them directly, over the tailnet or throu
 machine from its key and never from what it says. The route already dispatches on its first frame
 (MCP grants, MCP tunnel); a third handshake, `{"rein_subagents": "rein-subagents-1"}`, opens the
 subagent conversation, answered `{"ready": …}`. After that it carries small JSON requests
-(`spawn`, `get`, `cancel`, `respond`, `watch`, each answered by `id`) and pushes (`updated` with the
-child's view, `approvals` with its full set of waiting hands).
+(`spawn`, `get`, `cancel`, `respond`, `watch`, `follow_up`, `stop_nested`, each answered by `id`)
+and pushes (`updated` with the child's view and the subagents it runs itself, `approvals` with its
+full set of waiting hands, theirs included).
 
 ### Decision
 
@@ -10601,6 +10602,30 @@ subagent “…” on <computer>". A hand carries its structured questions and t
 subagent (ADR-155, ADR-156), so a remote child's question or plan is answered on the parent's card
 with the same buttons, free text and plan as on its own thread.
 
+**Nested subagents.** The child's own subagents follow it to the parent: each `updated` carries
+`nested` (its harness's own subagents, read once from its journal and then kept current from its
+events, and the rein subagents it spawned there), which the parent keeps on
+`SubagentView.remote.native_subagents` and `.subagents`; the tab nests them under the child. A
+nested rein subagent's hand is mirrored onto the child's thread there, so it is reported with the
+child's hands, naming the nested one (`subagent_id` in the hand; on the parent's card it rides
+`native_subagent`, which then names a subagent nested in the remote child), and answering it goes
+through the child's thread. `SubagentRequest::StopNestedSubagent { subagent_id, nested_id }`
+stops one through the child: `stop_nested` there cancels the rein subagent when it is a child of
+that thread, else asks the child's harness to stop its own subagent by task id; the computer only
+does this for a child it started for the asking computer.
+
+**Follow-up.** As in T3 Code, a finished child can be handed another message:
+`SubagentRequest::FollowUpSubagent` from the app and the `follow_up_subagent` tool for the parent
+agent. The child's thread continues with it; the record becomes a new run (working again, its
+budget counted from the follow-up with the tokens already spent as a base, a new result when it
+settles) and the parent's journal gets `SubagentSpawned` and later `SubagentFinished` again, so
+`get_subagent_result`, the panel and the timeline follow it. A worktree child's worktree is
+checked out again on its kept branch; a stopped or over-budget child lost its branch and is
+refused. For a child on another computer the parent marks the record working (kept out of `watch`
+until the answer) and sends `follow_up`; that computer runs it under its own policy. The harness's
+own subagents cannot be resumed through their CLIs' streams, so, as T3 Code does, they stay
+read-only and their details say to message the thread.
+
 **Stop.** Cancel sends `cancel` there and takes the child's final state. If the computer is out of
 reach the record is stopped here at once and owes the stop, which the link sends as soon as that
 computer answers again (T3 Code's owed stop); the parent's view keeps the outcome it saw.
@@ -10623,7 +10648,5 @@ child out of reach reads "Can't reach <computer>". Open thread opens the child o
   without asking is the most it gets; everything else asks on the parent's card.
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
-- Not yet: following a remote child's own nested subagents from the parent's panel (they appear on
-  the child's computer), and handing a finished remote child a follow-up message.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
   two-daemon tests over direct sockets.
