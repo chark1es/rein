@@ -776,6 +776,7 @@ impl Inner {
             )));
         }
 
+        let chosen = capabilities::Chosen::of(&request);
         let host = request.host.unwrap_or(parent.host.clone());
         let same_harness = harness == parent.harness;
         let model = child_model(request.model, &parent.model, same_harness);
@@ -785,8 +786,8 @@ impl Inner {
             (&parent.reasoning_effort, parent.fast),
             same_harness,
         );
-        // The parent chose the target; it must be one this computer runs.
-        self.check_target(harness, &model, reasoning_effort.as_deref(), fast)
+        // What the parent chose must be something this computer runs.
+        self.check_target(harness, &model, chosen, reasoning_effort.as_deref(), fast)
             .await?;
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
         let budget = resolve_budget(&request.budget, &self.options.default_budget);

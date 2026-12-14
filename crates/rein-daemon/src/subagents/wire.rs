@@ -67,6 +67,11 @@ pub struct RemoteSpawn {
     /// The parent's fast tier.
     #[serde(default)]
     pub fast: bool,
+    /// Which of model, effort and fast the parent's agent named; only those
+    /// are checked against this computer's lists. Absent from an older
+    /// computer, which then has nothing checked.
+    #[serde(default)]
+    pub chosen: super::capabilities::Chosen,
     /// The parent's own nesting depth (0 for a top-level thread).
     pub parent_depth: u32,
     /// What decides the folder the child runs in here.

@@ -395,6 +395,7 @@ impl Inner {
         }
         let task = request.task.trim().to_owned();
         let same_harness = harness == parent.harness;
+        let chosen = super::capabilities::Chosen::of(&request);
         let model = child_model(request.model, &parent.model, same_harness);
         // The other computer checks these against its own model lists.
         let (reasoning_effort, fast) = child_options(
@@ -489,6 +490,7 @@ impl Inner {
             runtime_mode,
             reasoning_effort,
             fast,
+            chosen,
             parent_depth: depth.saturating_sub(1),
             workspace,
         };

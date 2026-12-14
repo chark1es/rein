@@ -248,20 +248,60 @@ impl Inner {
         answers
     }
 
-    /// Checks a target against this computer's list for `harness`: an
-    /// explicit model must be one it lists, an effort one the model takes,
-    /// and fast only where it is not known to be missing. A list that is not
-    /// ready checks nothing. `model` is the resolved model (`default` runs the
+    /// Checks what the caller chose against this computer's list for
+    /// `harness`: a chosen model must be one it lists, a chosen effort one
+    /// the model takes, and a chosen fast tier only where it is not known to
+    /// be missing. What was inherited or defaulted is not checked, so a
+    /// parent's own setting never stops its child. A list that is not ready
+    /// checks nothing. `model` is the resolved model (`default` runs the
     /// harness's own).
     pub(super) async fn check_target(
         &self,
         harness: HarnessKind,
         model: &str,
+        chosen: Chosen,
         effort: Option<&str>,
         fast: bool,
     ) -> Result<(), SubagentError> {
+        if !chosen.any() {
+            return Ok(());
+        }
         let capabilities = self.local_capabilities().await;
-        check_target(&capabilities, harness, model, effort, fast)
+        check_target(&capabilities, harness, model, chosen, effort, fast)
+    }
+}
+
+/// Which parts of a target the caller named, rather than inherited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chosen {
+    /// The model.
+    #[serde(default)]
+    pub model: bool,
+    /// The effort level.
+    #[serde(default)]
+    pub effort: bool,
+    /// The fast tier.
+    #[serde(default)]
+    pub fast: bool,
+}
+
+impl Chosen {
+    /// What a spawn request names explicitly.
+    pub(super) fn of(request: &rein_protocol::SpawnSubagentRequest) -> Self {
+        let named = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        Self {
+            model: named(&request.model),
+            effort: named(&request.reasoning_effort),
+            fast: request.fast == Some(true),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.model || self.effort || self.fast
     }
 }
 
@@ -270,9 +310,12 @@ pub(super) fn check_target(
     capabilities: &[HarnessCapability],
     harness: HarnessKind,
     model: &str,
+    chosen: Chosen,
     effort: Option<&str>,
     fast: bool,
 ) -> Result<(), SubagentError> {
+    let effort = effort.filter(|_| chosen.effort);
+    let fast = fast && chosen.fast;
     let slug = tool_slug(harness);
     let Some(listed) = capabilities.iter().find(|entry| entry.harness == slug) else {
         // The installed check refuses a missing harness with its own message.
@@ -283,7 +326,7 @@ pub(super) fn check_target(
     }
     let model = model.trim();
     let named = !model.is_empty() && model != "default";
-    let entry = if named {
+    let entry = if named && chosen.model {
         match listed.models.iter().find(|entry| entry.id == model) {
             Some(entry) => Some(entry),
             None => {
@@ -294,6 +337,10 @@ pub(super) fn check_target(
                 )));
             }
         }
+    } else if named {
+        // An inherited model this list does not name is the harness's to
+        // judge; nothing more is checked against it.
+        listed.models.iter().find(|entry| entry.id == model)
     } else {
         listed.models.iter().find(|entry| entry.default)
     };
@@ -368,33 +415,103 @@ mod tests {
         }]
     }
 
+    const ALL: Chosen = Chosen {
+        model: true,
+        effort: true,
+        fast: true,
+    };
+
+    #[test]
+    fn what_was_inherited_is_not_checked() {
+        let caps = codex();
+        let inherited = Chosen::default();
+        assert!(
+            check_target(
+                &caps,
+                HarnessKind::Codex,
+                "gpt-old",
+                inherited,
+                Some("max"),
+                true
+            )
+            .is_ok()
+        );
+        // A chosen effort on an inherited model the list does not know.
+        let effort_only = Chosen {
+            effort: true,
+            ..Chosen::default()
+        };
+        assert!(
+            check_target(
+                &caps,
+                HarnessKind::Codex,
+                "gpt-old",
+                effort_only,
+                Some("max"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_target(
+                &caps,
+                HarnessKind::Codex,
+                "gpt-a",
+                effort_only,
+                Some("max"),
+                false
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn a_target_is_checked_against_the_harness_reported_models() {
         let caps = codex();
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", Some("high"), false).is_ok());
-        assert!(check_target(&caps, HarnessKind::Codex, "default", Some("low"), false).is_ok());
+        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, Some("high"), false).is_ok());
+        assert!(
+            check_target(
+                &caps,
+                HarnessKind::Codex,
+                "default",
+                ALL,
+                Some("low"),
+                false
+            )
+            .is_ok()
+        );
         // An unknown model names the real ones and the tool to ask.
-        let error = check_target(&caps, HarnessKind::Codex, "gpt-z", None, false)
+        let error = check_target(&caps, HarnessKind::Codex, "gpt-z", ALL, None, false)
             .expect_err("unknown model")
             .to_string();
         assert!(error.contains("gpt-a, gpt-b"), "{error}");
         assert!(error.contains("subagent_capabilities"), "{error}");
         // An effort the model does not take, or a model without effort.
-        let error = check_target(&caps, HarnessKind::Codex, "gpt-a", Some("max"), false)
+        let error = check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, Some("max"), false)
             .expect_err("bad effort")
             .to_string();
         assert!(error.contains("low, high"), "{error}");
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", Some("low"), false).is_err());
+        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", ALL, Some("low"), false).is_err());
         // Fast where it is known missing; unknown is left to the harness.
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", None, true).is_err());
-        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", None, true).is_ok());
+        assert!(check_target(&caps, HarnessKind::Codex, "gpt-a", ALL, None, true).is_err());
+        assert!(check_target(&caps, HarnessKind::Codex, "gpt-b", ALL, None, true).is_ok());
     }
 
     #[test]
     fn a_list_that_is_not_ready_checks_nothing() {
         let mut caps = codex();
         caps[0].models_status = "detecting".into();
-        assert!(check_target(&caps, HarnessKind::Codex, "anything", Some("max"), true).is_ok());
-        assert!(check_target(&caps, HarnessKind::Opencode, "x", None, false).is_ok());
+        assert!(
+            check_target(
+                &caps,
+                HarnessKind::Codex,
+                "anything",
+                ALL,
+                Some("max"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(check_target(&caps, HarnessKind::Opencode, "x", ALL, None, false).is_ok());
     }
 }

@@ -623,6 +623,7 @@ impl Inner {
         self.check_target(
             harness,
             &spawn.model,
+            spawn.chosen,
             spawn.reasoning_effort.as_deref(),
             spawn.fast,
         )
