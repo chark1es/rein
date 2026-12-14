@@ -35,7 +35,7 @@ import {
   runBulkThreadAction,
   summaryOf,
   threadArrangeSupported,
-  threadLifecycleSupported,
+  threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
 import { splitThreadId } from "@/lib/store/machines";
@@ -243,7 +243,6 @@ export function ThreadSections({
   const settings = useThreadSettings();
   const open = settings.openSections;
   const settledCount = useSettledTailCount();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const arrange = useApp((state) => threadArrangeSupported(state));
   const searching = useApp(
     (state) =>
@@ -350,11 +349,15 @@ export function ThreadSections({
         ? {
             onSweepPointerDown: (event, action) =>
               drag.onSweepPointerDown(event, thread, section, action, (key) => {
-                // Another computer's row is read on that computer (ADR-115).
+                // Another computer's row is read on that computer, by that
+                // computer's own daemon version (ADR-115).
                 const other = summaryOf(key);
                 return (
                   other !== undefined &&
-                  threadMenuModel(other, { now: Date.now(), lifecycle }).rowAction === action
+                  threadMenuModel(other, {
+                    now: Date.now(),
+                    lifecycle: threadLifecycleFor(key),
+                  }).rowAction === action
                 );
               }),
           }

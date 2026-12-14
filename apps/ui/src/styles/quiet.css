@@ -11216,9 +11216,12 @@ button.q-upd-notes {
 }
 /* A range action sweeping over rows (press Settle and drag), and rows
    picked for a bulk action (ADR-146): the accent's soft fill, apart from the
-   open row's grey. */
+   open row's grey. It wins over the hover and the open row's fills, the
+   sidebar's included, so a picked row under the pointer still reads picked. */
 .q-row.swept,
-.q-row.picked {
+.q-row.picked,
+.q-side .q-row.swept,
+.q-side .q-row.picked {
   background: var(--accent-soft);
 }
 /* Select mode's tick, in the state slot where the project's letters sit. */

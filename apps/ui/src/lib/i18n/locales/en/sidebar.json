@@ -499,14 +499,12 @@
   },
   "select": {
     "select": "Select",
-    "selectThreads": "Select threads",
     "count_one": "{{count, number}} selected",
     "count_other": "{{count, number}} selected",
     "menuLabel_one": "{{count, number}} thread selected",
     "menuLabel_other": "{{count, number}} threads selected",
     "withCount": "{{action}} ({{count, number}})",
     "clear": "Clear selection",
-    "exit": "Done",
     "hint": "Tap threads to select them",
     "bar": "Selected threads",
     "nothing": "Nothing to do for these threads"

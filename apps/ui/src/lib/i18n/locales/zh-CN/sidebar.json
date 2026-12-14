@@ -484,12 +484,10 @@
   },
   "select": {
     "select": "选择",
-    "selectThreads": "选择对话",
     "count_other": "已选 {{count, number}} 个",
     "menuLabel_other": "已选择 {{count, number}} 个对话",
     "withCount": "{{action}}（{{count, number}}）",
     "clear": "取消选择",
-    "exit": "完成",
     "hint": "轻点对话来选择",
     "bar": "已选对话",
     "nothing": "这些对话没有可做的操作"

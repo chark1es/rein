@@ -514,7 +514,6 @@
   },
   "select": {
     "select": "Seleccionar",
-    "selectThreads": "Seleccionar hilos",
     "count_one": "{{count, number}} seleccionado",
     "count_many": "{{count, number}} seleccionados",
     "count_other": "{{count, number}} seleccionados",
@@ -523,7 +522,6 @@
     "menuLabel_other": "{{count, number}} hilos seleccionados",
     "withCount": "{{action}} ({{count, number}})",
     "clear": "Quitar la selección",
-    "exit": "Listo",
     "hint": "Toca los hilos para seleccionarlos",
     "bar": "Hilos seleccionados",
     "nothing": "No hay nada que hacer con estos hilos"

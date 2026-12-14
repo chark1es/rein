@@ -10891,20 +10891,34 @@ be swept at all.
   (`features/threads/selection`), keyed by merged-list id (ADR-115), so it can hold any computer's
   threads. The rules are pure (`lib/threadBulk`) and follow T3's `threadSelectionStore`: `⌘`-click
   (`Ctrl`-click off Apple platforms, where `Ctrl`-click is the context menu) toggles a row; the
-  first one takes in the thread on screen; `⇧`-click adds the range from the anchor in the order
+  first one takes in the thread on screen when the list shows it (not one a search, a filter or a
+  side chat hides); `⇧`-click adds the range from the anchor in the order
   the list renders (`renderedThreadOrder`, the same order Next thread walks). The phone's Select
   mode starts from **Select** in a row's menu, which a long press opens (T3 mobile's row menu has
   the same entry), and the tab bar gives way to a Select bar while it lasts.
 - **Short-lived.** It clears after an action, on a plain click that opens a row, on any route
-  change, and on Escape that nothing else handled (`defaultPrevented`): closing an open menu with
+  change, when another computer comes to the front (the list's plain ids then name that
+  computer's threads), and on Escape that nothing else handled (`defaultPrevented`): closing an open menu with
   Escape keeps it. It drops a picked thread the list no longer has. A picked thread that moves to a
   closed section stays picked. No new shortcut: Escape only acts while something is picked, as a
   drag's Escape does, and the modifiers are clicks, not chords (docs/ux.md §4).
+- **Picked reads as selected.** While a selection exists a row's `aria-selected` is whether it
+  is picked, and the open row carries `aria-current`; the picked fill wins over the hover and the
+  open row's grey.
 - **What applies.** `planBulk` is T3's `resolveBulkThreadActions` in rein's terms: Settle leaves
   out a thread the daemon would refuse (`settleRefused`, as the row's own hover action does),
   Snooze leaves out one that cannot be snoozed now (`canSnooze`), a snoozed thread offers Wake.
   An item that applies to only some picked threads says how many ("Settle (3)"); the phone bar
   turns an action into its opposite when that is all the threads allow.
+- **Every target is fixed to its computer up front.** A plan holds each picked thread by
+  `fixedThreadId` (its merged-list id scoped with its computer, ADR-115), read before the first
+  await, and so do the queued senders and every Undo they leave: another computer coming to the
+  front mid-batch, or before Undo, never redirects a request. `runBulkThreadAction` answers with
+  the ids it was given, so the caller's navigation (Settle moving past the open thread) still
+  matches them. Planning, sending and restoring read the target computer's own
+  `thread_lifecycle` (`threadLifecycleFor`, from `sliceFor`), not the front's, so a mixed pair of
+  versions gets the shape each daemon takes. That last part also corrects the one-thread senders
+  for a background computer's thread, which used the front's version before.
 - **No bulk request.** Each thread gets the request its own menu sends (`settle_thread`,
   `snooze`, `pin_thread`, ...), through the same senders, so the daemon's checks, the in-flight
   marks and the Undo plans are the single-thread ones, and an older daemon needs nothing new.
@@ -10921,7 +10935,8 @@ be swept at all.
   moved (`showUndoNotices`, as the range settle already did); Pin, Un-settle and Wake have none, as
   for one thread. Bulk Pin keys each thread above today's top pin in the list's order, picked up
   front, so pins landing on several computers in any order still read in that order. Bulk Unpin
-  asks once when **Confirm before unpinning** is on (`ui.unpinConfirm` takes a list). Custom
+  asks once when **Confirm before unpinning** is on (`ui.unpinConfirm` takes a list); the
+  selection clears on Unpin and stays on Cancel. Custom
   snooze for several threads goes through the same sender.
 - **The range action across computers.** It no longer needs the one-request drop
   (`thread_lifecycle` 3) or a single computer: it sends the same per-thread requests, so it is on

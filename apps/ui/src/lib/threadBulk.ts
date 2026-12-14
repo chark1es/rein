@@ -122,17 +122,27 @@ export type BulkThreadAction = "settle" | "unsettle" | "snooze" | "wake" | "pin"
 export type BulkPlan = Readonly<Record<BulkThreadAction, readonly string[]>>;
 
 /**
- * What each bulk action would act on (T3's `resolveBulkThreadActions`, in
- * rein's terms). A thread the daemon would refuse to settle right now (a
- * running turn, an approval, a queued message) is left out of Settle rather
- * than sent and refused, as its row offers no Settle either; one that
- * cannot be snoozed now (a guest message, a turn about to start) is left out
- * of Snooze. A snoozed thread offers Wake, as its own menu does.
+ * One picked thread as a bulk action plans it: the id requests go to, fixed
+ * to its computer (`fixedThreadId`, ADR-115) so the plan keeps naming that
+ * thread whichever computer is in front, its summary, and whether its own
+ * computer's daemon takes the lifecycle requests (`thread_lifecycle` 2+).
  */
-export function planBulk(
-  threads: readonly ThreadSummary[],
-  options: { now: number; lifecycle: boolean },
-): BulkPlan {
+export type BulkTarget = {
+  readonly id: string;
+  readonly thread: ThreadSummary;
+  readonly lifecycle: boolean;
+};
+
+/**
+ * What each bulk action would act on (T3's `resolveBulkThreadActions`, in
+ * rein's terms), by each target's own id. A thread the daemon would refuse to
+ * settle right now (a running turn, an approval, a queued message) is left
+ * out of Settle rather than sent and refused, as its row offers no Settle
+ * either; one that cannot be snoozed now (a guest message, a turn about to
+ * start) is left out of Snooze. A snoozed thread offers Wake, as its own menu
+ * does.
+ */
+export function planBulk(targets: readonly BulkTarget[], options: { now: number }): BulkPlan {
   const plan: Record<BulkThreadAction, string[]> = {
     settle: [],
     unsettle: [],
@@ -141,10 +151,9 @@ export function planBulk(
     pin: [],
     unpin: [],
   };
-  for (const thread of threads) {
-    const id = thread.thread_id;
+  for (const { id, thread, lifecycle } of targets) {
     if (isSettled(thread)) plan.unsettle.push(id);
-    else if (!(options.lifecycle && settleRefused(thread))) plan.settle.push(id);
+    else if (!(lifecycle && settleRefused(thread))) plan.settle.push(id);
     if (isSnoozed(thread, options.now)) plan.wake.push(id);
     else if (canSnooze(thread, options.now)) plan.snooze.push(id);
     if (thread.pinned) plan.unpin.push(id);

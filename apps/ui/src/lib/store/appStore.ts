@@ -4317,6 +4317,16 @@ export function threadLifecycleSupported(state: AppState = getState()): boolean 
 }
 
 /**
+ * Whether a thread's own computer accepts the ADR-056 lifecycle requests,
+ * whichever computer is in front: each computer's daemon may be a different
+ * version, so a request about a thread is shaped for the one that receives it.
+ */
+export function threadLifecycleFor(id: string, state: AppState = getState()): boolean {
+  const slice = sliceFor(threadTarget(id, state).key, state);
+  return slice !== undefined && slice.threadLifecycle >= 2;
+}
+
+/**
  * Whether the daemon takes a drag's whole move as one request and keeps the
  * shared snooze options (`thread_lifecycle` 3). Dragging, Move up and down
  * and Arrange threads need it, so a refused drop never leaves half a move.
@@ -4352,6 +4362,16 @@ export function startIdsSupported(state: AppState = getState()): boolean {
  * this identity makes both name one claim.
  */
 function undoIdentity(id: string, state: AppState = getState()): string {
+  return fixedThreadId(id, state);
+}
+
+/**
+ * A merged-list id fixed to the computer it names now (ADR-115): a plain id
+ * (the computer in front's thread) comes back scoped with that computer, so
+ * it keeps naming the same thread after another computer comes to the front.
+ * Whatever sends a request later, after an await or from an Undo, holds this.
+ */
+export function fixedThreadId(id: string, state: AppState = getState()): ThreadId {
   const { key, threadId } = threadTarget(id, state);
   return idOn(key, threadId);
 }
@@ -4367,9 +4387,10 @@ function dropThreadUndo(kind: UndoKind, id: string): void {
 }
 
 /** The thread as an Undo plan reads it, from its summary before the action. */
-function undoState(summary: ThreadSummary | undefined): UndoThreadState | null {
+function undoState(threadId: ThreadId): UndoThreadState | null {
+  const summary = summaryOf(threadId);
   if (!summary) return null;
-  if (!threadLifecycleSupported()) {
+  if (!threadLifecycleFor(threadId)) {
     return { pinnedAt: summary.pinned ? "" : null, legacyTab: summary.tab };
   }
   return {
@@ -4393,7 +4414,7 @@ async function sendPin(
   dropThreadUndo("pin", threadId);
   dropThreadUndo("settle", threadId);
   dropThreadUndo("snooze", threadId);
-  if (!threadLifecycleSupported()) {
+  if (!threadLifecycleFor(threadId)) {
     return runThreadAction(
       threadId,
       "pin",
@@ -4431,7 +4452,7 @@ async function sendUnsettle(
   report?: ActionReport,
 ): Promise<boolean> {
   dropThreadUndo("settle", threadId);
-  if (!threadLifecycleSupported()) {
+  if (!threadLifecycleFor(threadId)) {
     return runThreadAction(
       threadId,
       "unsettle",
@@ -4479,7 +4500,7 @@ function runUndoStep(threadId: ThreadId, step: ThreadUndoStep): Promise<boolean>
       return sendPin(threadId, step.orderKey);
     case "reorderActive":
       // An older daemon has no order keys to restore.
-      if (!threadLifecycleSupported()) return Promise.resolve(true);
+      if (!threadLifecycleFor(threadId)) return Promise.resolve(true);
       return runThreadAction(threadId, "reorder", {
         type: "reorder_active_thread",
         thread_id: threadId,
@@ -4556,9 +4577,11 @@ async function sendUnpin(
   placement?: ActivePlacement,
   report?: ActionReport,
 ): Promise<{ ok: boolean; undo: UndoEntry | null }> {
-  const plan = planThreadUndo("unpin", undoState(summaryOf(threadId)));
+  // Undo pins it back on this computer, whichever one is in front by then.
+  const fixed = fixedThreadId(threadId);
+  const plan = planThreadUndo("unpin", undoState(threadId));
   const claim = claimThreadUndo("pin", threadId);
-  const ok = threadLifecycleSupported()
+  const ok = threadLifecycleFor(threadId)
     ? await runThreadAction(
         threadId,
         "unpin",
@@ -4572,7 +4595,7 @@ async function sendUnpin(
         report,
       );
   if (ok && claim.isCurrent()) {
-    return { ok, undo: { action: "unpinned", claim, undo: undoWith(threadId, plan) } };
+    return { ok, undo: { action: "unpinned", claim, undo: undoWith(fixed, plan) } };
   }
   claim.finish();
   return { ok, undo: null };
@@ -4590,16 +4613,18 @@ export function requestUnpin(threadId: ThreadId): void {
 
 /**
  * Unpins several selected threads (ADR-146), asking once first when this
- * device wants a confirmation, as one thread's menu does.
+ * device wants a confirmation, as one thread's menu does. Says whether it is
+ * asking, so the selection can wait for the answer.
  */
-export function requestUnpinMany(threadIds: readonly ThreadId[]): void {
-  if (threadIds.length === 0) return;
+export function requestUnpinMany(threadIds: readonly ThreadId[]): "asking" | "sent" {
+  if (threadIds.length === 0) return "sent";
   if (getThreadSettings().confirmUnpin) {
     const state = getState();
     setState({ ...state, ui: { ...state.ui, unpinConfirm: [...threadIds] } });
-    return;
+    return "asking";
   }
   void runBulkThreadAction("unpin", threadIds);
+  return "sent";
 }
 
 /** Pins an unpinned thread; unpins a pinned one (asking first when set to). */
@@ -4643,25 +4668,35 @@ export async function runBulkThreadAction(
   options: { until?: string } = {},
 ): Promise<Set<ThreadId>> {
   const state = getState();
+  // Every target fixed to its computer before anything is sent: a queued
+  // request, and the Undo it leaves, keep going to that computer when another
+  // one comes to the front meanwhile. The answer keeps the ids as given.
+  const asked = new Map<ThreadId, ThreadId>();
+  for (const id of threadIds) {
+    const fixed = fixedThreadId(id, state);
+    if (!asked.has(fixed)) asked.set(fixed, id);
+  }
+  const targets = [...asked.keys()];
   const undos: UndoEntry[] = [];
   // Pin goes on top in the order given: the last one just above today's top
   // pin, each one before it above that. A key per thread, picked now, so pins
-  // on several computers interleave by the list's order however they land.
+  // on several computers interleave by the list's order however they land; a
+  // computer without order keys (`thread_lifecycle` 1) ignores its key.
   const pinKeys = new Map<ThreadId, string>();
-  if (action === "pin" && threadLifecycleSupported(state)) {
+  if (action === "pin") {
     let next = topOfRunOrderKey(
       everyThread(state)
         .filter((thread) => thread.pinned)
         .map((thread) => thread.pin_order_key),
     );
-    for (const id of [...threadIds].reverse()) {
+    for (const id of [...targets].reverse()) {
       if (next === null) break;
       pinKeys.set(id, next);
       next = orderKeyBetween(null, next);
     }
   }
   const outcome = await runPerComputer(
-    threadIds,
+    targets,
     (id) => threadTarget(id, state).key,
     async (id) => {
       let message: string | undefined;
@@ -4713,7 +4748,7 @@ export async function runBulkThreadAction(
     pushToast({
       variant: "error",
       title: i18n.t(`shell:bulk.failed_${action}`, {
-        count: threadIds.length,
+        count: targets.length,
         done: outcome.done.length,
       }),
       description: joinSentences(
@@ -4724,7 +4759,7 @@ export async function runBulkThreadAction(
       ),
     });
   }
-  return new Set(outcome.done);
+  return new Set(outcome.done.map((id) => asked.get(id) ?? id));
 }
 
 /** Settles one thread; on success, the Undo entry that puts it back. */
@@ -4732,12 +4767,14 @@ async function sendSettle(
   threadId: ThreadId,
   report?: ActionReport,
 ): Promise<{ ok: boolean; undo: UndoEntry | null }> {
-  const plan = planThreadUndo("settle", undoState(summaryOf(threadId)));
+  // Undo un-settles it on this computer, whichever one is in front by then.
+  const fixed = fixedThreadId(threadId);
+  const plan = planThreadUndo("settle", undoState(threadId));
   // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
   dropThreadUndo("pin", threadId);
   dropThreadUndo("snooze", threadId);
   const claim = claimThreadUndo("settle", threadId);
-  const ok = threadLifecycleSupported()
+  const ok = threadLifecycleFor(threadId)
     ? await runThreadAction(
         threadId,
         "settle",
@@ -4754,7 +4791,7 @@ async function sendSettle(
     claim.finish();
     return { ok, undo: null };
   }
-  return { ok, undo: { action: "settled", claim, undo: undoWith(threadId, plan) } };
+  return { ok, undo: { action: "settled", claim, undo: undoWith(fixed, plan) } };
 }
 
 /** Brings a settled thread back to Active. */
@@ -4772,13 +4809,14 @@ export function toggleSettle(threadId: ThreadId): void {
 
 /** Snoozes a thread until `until` and offers Undo. */
 export async function snoozeThread(threadId: ThreadId, until: string): Promise<boolean> {
+  const fixed = fixedThreadId(threadId);
   const claim = claimThreadUndo("snooze", threadId);
   const ok = await sendSnooze(threadId, until);
   if (ok) {
     showUndoNotice({
       action: "snoozed",
       claim,
-      undo: undoWith(threadId, planThreadUndo("snooze")),
+      undo: undoWith(fixed, planThreadUndo("snooze")),
     });
   } else {
     claim.finish();
@@ -4797,7 +4835,7 @@ export async function wakeThread(
 
 /** Auto-settle behavior: `true` follows the machine settings, `false` is Never. */
 export async function setThreadAutoSettle(threadId: ThreadId, enabled: boolean): Promise<boolean> {
-  if (!threadLifecycleSupported()) return false;
+  if (!threadLifecycleFor(threadId)) return false;
   return runThreadAction(threadId, "autoSettle", {
     type: "set_thread_auto_settle",
     thread_id: threadId,

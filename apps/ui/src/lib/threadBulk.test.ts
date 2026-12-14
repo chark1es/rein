@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { ThreadSummary } from "@/gen";
 import { threadSummary } from "@/test/threadSummary";
 import {
   failuresByComputer,
@@ -96,8 +97,11 @@ describe("planBulk", () => {
   // An idle thread that has run before: nothing holds it.
   const idle = (patch: Parameters<typeof threadSummary>[0]) =>
     threadSummary({ tab: "done", section: "active", working: false, ...patch });
-  const plan = (threads: Parameters<typeof planBulk>[0], lifecycle = true) =>
-    planBulk(threads, { now: NOW, lifecycle });
+  const plan = (threads: readonly ThreadSummary[], lifecycle = true) =>
+    planBulk(
+      threads.map((thread) => ({ id: thread.thread_id, thread, lifecycle })),
+      { now: NOW },
+    );
 
   it("splits a mixed selection by what each thread allows", () => {
     const result = plan([
@@ -124,6 +128,22 @@ describe("planBulk", () => {
     expect(plan([running, waiting]).settle).toEqual([]);
     // An older daemon moves tabs and refuses none of these.
     expect(plan([running, waiting], false).settle).toEqual(["running", "waiting"]);
+  });
+
+  it("plans by each target's own id and its own computer's daemon", () => {
+    // Two computers each have a `t_1`; the plan must keep them apart.
+    const front = idle({ thread_id: "t_1", agent_state: "thinking", working: true });
+    const laptop = idle({ thread_id: "t_1", agent_state: "thinking", working: true });
+    const result = planBulk(
+      [
+        { id: "t_1@@machine:desk", thread: front, lifecycle: true },
+        // An older daemon on the laptop moves tabs and refuses no settle.
+        { id: "t_1@@machine:laptop", thread: laptop, lifecycle: false },
+      ],
+      { now: NOW },
+    );
+    expect(result.settle).toEqual(["t_1@@machine:laptop"]);
+    expect(result.pin).toEqual(["t_1@@machine:desk", "t_1@@machine:laptop"]);
   });
 
   it("leaves out of Snooze a thread with a guest message waiting", () => {

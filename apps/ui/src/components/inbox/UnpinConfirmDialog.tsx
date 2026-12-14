@@ -1,12 +1,14 @@
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { clearThreadSelection } from "@/features/threads/selection";
 import { runBulkThreadAction, setUi, summaryOf, unpinThread, useApp } from "@/lib/store/appStore";
 
 /**
  * "Unpin thread?" for a device with "Confirm before unpinning" on, as T3
  * asks. Only the menus and the shortcut ask; Undo still follows the unpin.
- * A multi-select's Unpin (ADR-146) asks once for all of its threads.
+ * A multi-select's Unpin (ADR-146) asks once for all of its threads; the
+ * selection ends on Unpin and stays on Cancel.
  */
 export function UnpinConfirmDialog() {
   const { t } = useTranslation("sidebar");
@@ -31,7 +33,10 @@ export function UnpinConfirmDialog() {
         if (!open) setUi({ unpinConfirm: null });
       }}
       onConfirm={() => {
-        if (many) void runBulkThreadAction("unpin", many);
+        if (many) {
+          clearThreadSelection();
+          void runBulkThreadAction("unpin", many);
+        }
         else if (one) void unpinThread(one);
       }}
     />

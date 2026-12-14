@@ -32,23 +32,31 @@ import {
   pickedThreadIds,
   useThreadSelection,
 } from "@/features/threads/selection";
-import type { ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
+  type AppState,
+  fixedThreadId,
+  getState,
   requestUnpinMany,
   runBulkThreadAction,
   summaryOf,
-  threadLifecycleSupported,
+  threadLifecycleFor,
   useApp,
 } from "@/lib/store/appStore";
-import { type BulkPlan, type BulkThreadAction, planBulk } from "@/lib/threadBulk";
+import {
+  type BulkPlan,
+  type BulkTarget,
+  type BulkThreadAction,
+  planBulk,
+} from "@/lib/threadBulk";
 import { snoozeWhen, useSnoozeLabel } from "./snoozeText";
 
 /**
  * Runs one action on the picked threads it applies to, then clears the
  * selection (T3). Settle moves past the open thread when it is among them;
- * Unpin asks first when this device wants that, as one thread's menu does.
+ * Unpin asks first when this device wants that, as one thread's menu does,
+ * and the selection stays until the person confirms, so Cancel keeps it.
  */
 export function actOnPicked(
   action: BulkThreadAction,
@@ -56,31 +64,49 @@ export function actOnPicked(
   options: { until?: string } = {},
 ): void {
   const ids = plan[action];
+  if (action === "unpin" && ids.length > 0 && requestUnpinMany(ids) === "asking") return;
   clearThreadSelection();
-  if (ids.length === 0) return;
+  if (ids.length === 0 || action === "unpin") return;
   if (action === "settle") void settleManyAndAdvance(ids);
-  else if (action === "unpin") requestUnpinMany(ids);
   else void runBulkThreadAction(action, ids, options);
 }
 
-/** The picked threads, in the list's order, and what each action would act on. */
+/**
+ * The picked threads, in the list's order, and what each action would act on.
+ * Each one is planned by its id fixed to its computer, and by that computer's
+ * own daemon version, so the requests (and their Undo) reach the thread
+ * picked whichever computer is in front when they go.
+ */
+export function pickedTargets(state: AppState = getState()): BulkTarget[] {
+  const targets: BulkTarget[] = [];
+  for (const key of pickedThreadIds()) {
+    const thread = summaryOf(key, state);
+    if (thread === undefined) continue;
+    targets.push({
+      id: fixedThreadId(key, state),
+      thread,
+      lifecycle: threadLifecycleFor(key, state),
+    });
+  }
+  return targets;
+}
+
 function usePickedPlan(): { count: number; plan: BulkPlan } {
   const selection = useThreadSelection();
   const now = useNow();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
   // Read from the latest list, so a row that changed on another device since
-  // it was picked is planned as it is now.
+  // it was picked is planned as it is now; the computer in front and each
+  // computer's daemon version decide where each request goes and its shape.
   const threads = useApp((state) => state.threads);
   const elsewhere = useApp((state) => state.elsewhere);
+  const focus = useApp((state) => state.focus);
+  const lifecycle = useApp((state) => state.threadLifecycle);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the lists are the trigger; summaries are read through `summaryOf`.
-  const picked = useMemo(
-    () =>
-      pickedThreadIds()
-        .map((id) => summaryOf(id))
-        .filter((thread): thread is ThreadSummary => thread !== undefined),
-    [selection, threads, elsewhere],
+  const targets = useMemo(
+    () => pickedTargets(),
+    [selection, threads, elsewhere, focus, lifecycle],
   );
-  return { count: selection.keys.size, plan: planBulk(picked, { now, lifecycle }) };
+  return { count: selection.keys.size, plan: planBulk(targets, { now }) };
 }
 
 /** "Settle" for all of them, "Settle (3)" when it applies to only some. */
@@ -194,7 +220,7 @@ function BarAction({
 
 /**
  * The phone's Select bar (ADR-146), in the tab bar's place while Select mode
- * is on: Done and the count, then Settle, Snooze and Pin for the picked
+ * is on: a close button and the count, then Settle, Snooze and Pin for the picked
  * threads. Each turns into its opposite (Un-settle, Wake, Unpin) when that is
  * all the picked threads allow, as T3's bar does.
  */
@@ -202,7 +228,10 @@ export function PhoneSelectBar() {
   const { t } = useTranslation("sidebar");
   const { count, plan } = usePickedPlan();
   const counted = useCounted(count);
-  const settle: BulkThreadAction = plan.settle.length > 0 ? "settle" : "unsettle";
+  // The opposite only when it applies; otherwise a disabled Settle, so a
+  // selection of running threads never reads Un-settle.
+  const settle: BulkThreadAction =
+    plan.settle.length === 0 && plan.unsettle.length > 0 ? "unsettle" : "settle";
   const pin: BulkThreadAction = plan.pin.length > 0 ? "pin" : "unpin";
   const wake = plan.snooze.length === 0 && plan.wake.length > 0;
   return (
@@ -233,11 +262,7 @@ export function PhoneSelectBar() {
         />
       ) : (
         <Menu>
-          <MenuTrigger
-            className="q-ph-tab"
-            disabled={plan.snooze.length === 0}
-            aria-label={t("menu.snooze")}
-          >
+          <MenuTrigger className="q-ph-tab" disabled={plan.snooze.length === 0}>
             <AlarmClockIcon className="q-icon s24" size={24} strokeWidth={1.5} aria-hidden />
             <span>{counted(t("menu.snooze"), plan.snooze.length)}</span>
           </MenuTrigger>

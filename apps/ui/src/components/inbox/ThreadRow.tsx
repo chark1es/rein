@@ -30,6 +30,7 @@ import {
   pickThreadRange,
   startThreadSelectMode,
   toggleThreadPicked,
+  useSelecting,
   useSelectMode,
   useThreadInBulk,
   useThreadPicked,
@@ -44,7 +45,7 @@ import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
 import { isSettled, isSnoozed, isUnread, isWorking } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
-import { threadLifecycleSupported, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
+import { threadLifecycleFor, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
@@ -266,10 +267,13 @@ export function ThreadRow({
 }: ThreadRowProps) {
   const { t } = useTranslation("sidebar");
   const intent = useOpenIntent(onIntent);
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
+  // The row's own computer decides what it offers (ADR-115): another
+  // computer's daemon may be older or newer than the one in front.
+  const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
   // Picked for a bulk action (ADR-146); a row re-renders only when its own
   // answer changes.
   const picked = useThreadPicked(thread.thread_id);
+  const selecting = useSelecting();
   const selectMode = useSelectMode();
   const bulkMenu = useThreadInBulk(thread.thread_id);
   const status = statusFor(thread, host?.online ?? false);
@@ -372,7 +376,10 @@ export function ThreadRow({
       >
         <MenuContextTrigger
           role="option"
-          aria-selected={selectMode ? picked : selected || picked}
+          // While a selection exists, selected means picked; the open row is
+          // then the current one, as a listbox with several selected says it.
+          aria-selected={selecting ? picked : selected}
+          aria-current={selecting && selected ? "true" : undefined}
           tabIndex={tabStop ? 0 : -1}
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
