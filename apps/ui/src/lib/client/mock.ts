@@ -107,6 +107,7 @@ import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind 
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
+import { MockProjectConfig } from "./mockProjectConfig";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -2430,6 +2431,7 @@ class MockDaemon {
   private syncEmitted = false;
   private readonly forge = new MockForge();
   private readonly memory = new MockMemory();
+  private readonly projectConfig = new MockProjectConfig();
   private created = 0;
   private nextTerminal = 0;
   private readonly failLists: boolean;
@@ -2880,6 +2882,7 @@ class MockDaemon {
           usage_prices: true,
           usage_hidden_models: true,
           prompt_enhancement: true,
+          project_config: true,
           memory: true,
           usage_model_merges: true,
           local_servers: true,
@@ -3865,7 +3868,8 @@ class MockDaemon {
         this.ok(frame.id, { type: "ack" });
         return;
       }
-      case "terminal_ack": {
+      case "terminal_ack":
+      case "terminal_detach": {
         this.ok(frame.id, { type: "ack" });
         return;
       }
@@ -4533,6 +4537,101 @@ class MockDaemon {
       case "list_project_clones":
         this.ok(frame.id, { type: "project_clones", clones: [...this.clones.values()] });
         return;
+      case "get_project_config":
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      case "set_project_config_trust": {
+        if (this.projectConfig.trust(body.path, body.hash) === "changed") {
+          this.err(
+            frame.id,
+            "conflict",
+            "rein.json changed since you reviewed it",
+            "Review the file again before approving it",
+          );
+          return;
+        }
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      }
+      case "set_project_config_overrides":
+        this.projectConfig.setOverrides(body.path, body.overrides);
+        this.ok(frame.id, {
+          type: "project_config",
+          view: this.projectConfig.view(body.host, body.path),
+        });
+        return;
+      case "get_project_config_defaults":
+        this.ok(frame.id, {
+          type: "project_config_defaults",
+          defaults: this.projectConfig.getDefaults(),
+        });
+        return;
+      case "set_project_config_defaults":
+        this.projectConfig.setDefaults(body.defaults);
+        this.ok(frame.id, { type: "project_config_defaults", defaults: body.defaults });
+        return;
+      case "list_project_action_runs":
+        this.ok(frame.id, {
+          type: "project_action_runs",
+          runs: this.projectConfig.list(body.thread_id),
+        });
+        return;
+      case "run_project_action": {
+        const found = this.projectConfig.action(body.path, body.action, body.hash);
+        if ("refused" in found) {
+          const words = {
+            forbidden: [
+              "rein.json is not approved on this computer",
+              "Review its commands and approve the file first",
+            ],
+            conflict: ["rein.json changed since you last saw it", "Review the file again"],
+            not_found: [
+              `rein.json has no action named ${body.action}`,
+              "Open the actions menu again",
+            ],
+          }[found.refused];
+          this.err(frame.id, found.refused, words[0] ?? "", words[1] ?? null);
+          return;
+        }
+        this.nextTerminal += 1;
+        this.nextStream += 1;
+        const action = found.action;
+        const info: TerminalInfo = {
+          terminal_id: `term_mock_${this.nextTerminal}`,
+          stream_id: this.nextStream,
+          thread_id: body.thread_id,
+          host: body.host,
+          cwd: body.path,
+          shell: "/bin/zsh",
+          cols: body.cols,
+          rows: body.rows,
+          alive: true,
+          viewers: 0,
+          exit: null,
+        };
+        const terminal: MockTerminal = { info, seq: 0, scrollback: "", line: "" };
+        terminal.scrollback = `${this.prompt(terminal)}${action.command}\r\n${this.projectConfig.output(action.command)}`;
+        this.terminals.set(info.terminal_id, terminal);
+        const run = this.projectConfig.record({
+          host: body.host,
+          ...(body.thread_id ? { thread_id: body.thread_id } : {}),
+          action: action.name,
+          command: action.command,
+          trigger: "manual",
+          cwd: body.path,
+          terminal_id: info.terminal_id,
+          started_at: iso(),
+          ...(action.preview_url ? { preview_url: action.preview_url } : {}),
+        });
+        this.ok(frame.id, { type: "project_action_run", run });
+        return;
+      }
       case "get_project_settings":
         this.ok(frame.id, { type: "project_settings", settings: this.projectSettings() });
         return;

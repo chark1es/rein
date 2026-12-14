@@ -10874,6 +10874,213 @@ so, and joins again if it moves back. The phone can start a thread in a group.
 - The sync reads every connected computer's list on each change, which is the merged list the
   sidebar already builds.
 
+## ADR-146: Many threads at once: a client-side selection, one request per thread, a queue per computer
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code clears an inbox in bulk: press and drag from a row's Settle, Un-settle or
+Wake button over a range (web and desktop), pick rows with Cmd/Ctrl-click and Shift-click and
+act from the right-click menu (desktop), and a Select mode with a bottom bar on mobile. rein had
+the drag range (ADR-056) only while one computer's rows were listed, and nothing else: settling,
+snoozing or pinning ten threads meant ten menus, and a list of several computers' rows could not
+be swept at all.
+
+**Decision.**
+
+- **The selection is a client view, not protocol.** One selection per window
+  (`features/threads/selection`), keyed by merged-list id (ADR-115), so it can hold any computer's
+  threads. The rules are pure (`lib/threadBulk`) and follow T3's `threadSelectionStore`: `⌘`-click
+  (`Ctrl`-click off Apple platforms, where `Ctrl`-click is the context menu) toggles a row; the
+  first one takes in the thread on screen when the list shows it (not one a search, a filter or a
+  side chat hides); `⇧`-click adds the range from the anchor in the order
+  the list renders (`renderedThreadOrder`, the same order Next thread walks). The phone's Select
+  mode starts from **Select** in a row's menu, which a long press opens (T3 mobile's row menu has
+  the same entry), and the tab bar gives way to a Select bar while it lasts.
+- **Short-lived.** It clears after an action, on a plain click that opens a row, on any route
+  change, when another computer comes to the front (the list's plain ids then name that
+  computer's threads), and on Escape that nothing else handled (`defaultPrevented`): closing an open menu with
+  Escape keeps it. It drops a picked thread the list no longer has. A picked thread that moves to a
+  closed section stays picked. No new shortcut: Escape only acts while something is picked, as a
+  drag's Escape does, and the modifiers are clicks, not chords (docs/ux.md §4).
+- **Picked reads as selected.** While a selection exists a row's `aria-selected` is whether it
+  is picked, and the open row carries `aria-current`; the picked fill wins over the hover and the
+  open row's grey.
+- **What applies.** `planBulk` is T3's `resolveBulkThreadActions` in rein's terms: Settle leaves
+  out a thread the daemon would refuse (`settleRefused`, as the row's own hover action does),
+  Snooze leaves out one that cannot be snoozed now (`canSnooze`), a snoozed thread offers Wake.
+  An item that applies to only some picked threads says how many ("Settle (3)"); the phone bar
+  turns an action into its opposite when that is all the threads allow.
+- **Every target is fixed to its computer up front.** A plan holds each picked thread by
+  `fixedThreadId` (its merged-list id scoped with its computer, ADR-115), read before the first
+  await, and so do the queued senders and every Undo they leave: another computer coming to the
+  front mid-batch, or before Undo, never redirects a request. `runBulkThreadAction` answers with
+  the ids it was given, so the caller's navigation (Settle moving past the open thread) still
+  matches them. Planning, sending and restoring read the target computer's own
+  `thread_lifecycle` (`threadLifecycleFor`, from `sliceFor`), not the front's, so a mixed pair of
+  versions gets the shape each daemon takes. That last part also corrects the one-thread senders
+  for a background computer's thread, which used the front's version before.
+- **No bulk request.** Each thread gets the request its own menu sends (`settle_thread`,
+  `snooze`, `pin_thread`, ...), through the same senders, so the daemon's checks, the in-flight
+  marks and the Undo plans are the single-thread ones, and an older daemon needs nothing new.
+  `runBulkThreadAction` groups the threads by computer (`runPerComputer`): each computer's
+  requests go one at a time in list order, the computers side by side, so one slow or unreachable
+  computer never holds up another, and a refusal stops nothing. A batch request would save round
+  trips but adds a protocol type, an old-daemon fallback and partial-failure semantics on the
+  daemon; a sidebar's worth of threads is a few dozen small requests, so it is not worth it now.
+- **Failures are said once.** A bulk sender passes a `report` to `runThreadAction`, which then
+  raises no toast of its own; one notice says how many changed ("2 of 3 threads settled") and, per
+  computer, how many did not and its first reason. A thread on a computer that is not connected
+  reports that.
+- **Undo as for one thread.** Settle, Snooze and Unpin offer one Undo covering every thread that
+  moved (`showUndoNotices`, as the range settle already did); Pin, Un-settle and Wake have none, as
+  for one thread. Bulk Pin keys each thread above today's top pin in the list's order, picked up
+  front, so pins landing on several computers in any order still read in that order. Bulk Unpin
+  asks once when **Confirm before unpinning** is on (`ui.unpinConfirm` takes a list); the
+  selection clears on Unpin and stays on Cancel. Custom
+  snooze for several threads goes through the same sender.
+- **The range action across computers.** It no longer needs the one-request drop
+  (`thread_lifecycle` 3) or a single computer: it sends the same per-thread requests, so it is on
+  in the one-list sidebar whenever no search or filter is on and threads are not grouped by
+  project. Reordering by drag stays as it was.
+
+**Deviations from T3, on purpose.** No Archive, Delete, Mark unread or Regenerate titles in the
+bulk menu (rein has no archive, and the rest stay single-thread for now), and no Add to group for
+several threads yet (ADR-145). The phone has no "select all".
+
+**Consequences.**
+
+- A bulk action is N requests; a daemon sees exactly what N clicks would have sent.
+- The failure notice lists computers by the name this device knows them by.
+- `runThreadAction` takes an optional reporter; every existing caller is unchanged.
+
+## ADR-147: rein.json project actions run only content this computer approved
+
+**Status:** Accepted (2026-12-13).
+
+**Problem.** T3 Code lets a repository check in `t3.json`: named actions (setup, dev, test,
+cleanup), worktree defaults and an icon, with actions run from a menu, when a worktree is created
+and when a thread settles. rein had nothing like it: every person retyped the same commands in a
+terminal, and a new worktree started without its dependencies. A checked-in command file is also
+someone else's code, and in rein an agent can edit the repository, so whatever runs on its own must
+be what the person agreed to, not what the branch says now.
+
+### Decision
+
+**The file.** `rein.json` at the folder's root (the project, or a thread's worktree): `icon`,
+`worktree { baseBranch, submodules, setup }` and up to 50 `scripts`
+(`name, command, icon, runOnWorktreeCreate, runOnSettle, stopOnSettle, previewUrl`). The schema is
+`docs/rein.schema.json`. The daemon parses it leniently (`project_config::parse`): unknown fields,
+wrong types, broken and duplicate actions are skipped with a warning naming the JSON path; only a
+non-object or a file over 256 KB is refused whole. It is read through the same inside-the-folder
+resolution as the IDE (`fs::paths::resolve_inside`), so a `rein.json` or icon that links outside the
+folder is not read. The icon is inlined as a `data:` URL only when it is an image (SVG by name and
+`<svg`, other formats by their bytes) of at most 64 KB.
+
+**Approval is by content, per project, per computer.** `<data_dir>/project-config.json` keeps the
+last four approved SHA-256s per project key (newest first; a first-version `trusted_hash` is read
+into the list). More than one, so the main checkout and a worktree on a branch whose file differs
+do not undo each other's approval; withdrawing forgets them all. The key is the folder's place in its repository's main checkout,
+so every worktree of a repository shares its project's approval and overrides. `rein.json` itself
+is read from disk on every use, never cached, so any change is seen at once:
+
+- `SetProjectConfigTrust` carries the hash the client showed; the daemon reads the file again and
+  refuses (`conflict`) when the content is no longer that, so an approval can only name what the
+  person saw. `None` withdraws it. It needs the admin scope.
+- `RunProjectAction` carries the hash the client showed and runs only when that is the file's
+  current content **and** the approved one (`conflict` / `forbidden` otherwise). It needs the
+  terminal scope, like opening a terminal.
+- Automatic runs need the file's current content to be the approved one. A worktree branch whose
+  agent edited `rein.json` therefore runs nothing until the person reviews it again. A refused
+  automatic run is recorded as skipped (`untrusted`) so the client can say what did not happen.
+- **One gate, right before every spawn** (`ProjectActions::launch_approved`): a manual run, each
+  setup command and each settle command reads the folder again, and starts only when the project
+  is the same and the content is still the one the run or batch was approved as, and that content
+  is still approved. A file edited or an approval withdrawn while an earlier command runs, or while
+  a settle waits for the daemon-wide queue, stops every later command. The command passed to the
+  shell is the one just read, so nothing between the check and the spawn reads the file.
+- A command or action name with invisible or reordering characters (C0/C1 controls other than
+  tab and line breaks, U+2028/2029, Unicode Cf: bidi overrides and isolates, zero-width
+  characters, the BOM, tag characters) is skipped with a warning: the review shows exactly what
+  runs.
+
+Manual runs need approval too (T3 asks the person to import a file's scripts before they run), so
+one rule covers every path and there is no "it was only a click" exception for a command the menu
+showed in a truncated line.
+
+**Requests are scoped to folders the daemon already serves.** Every project-config request names a
+folder, which must pass `FsService::workspace`: a registered project or a thread's workspace. A
+paired device cannot point the daemon at an arbitrary folder to read a file or run commands from it.
+A manual run for a thread must be in that thread's workspace.
+
+**Runs are terminals.** `ProjectActions` opens a daemon terminal with the host's default shell
+running the command once (`-l -c` for POSIX shells so the person's profile sets `PATH`; PowerShell
+`-Command` on Windows; `launch`). `cmd.exe` cannot take the command as an argument: the PTY builds
+the Windows command line with MSVCRT quoting (`\"`), which `cmd.exe` does not read, so
+`node "a b.js"` would break. The command travels in the `REIN_ACTION` variable and the arguments are
+`/d /v:off /s /c %REIN_ACTION%`, which contain no space or quote and so are never re-quoted;
+`cmd.exe` expands the variable once and parses the text exactly as typed. A `%NAME%` inside the
+command is not expanded a second time (documented). Output is therefore viewable
+from every client through the existing terminal protocol (ADR-007); the client attaches to the
+run's terminal instead of opening one. Sessions gained an exit watch, which the runner awaits, and
+a keep-after-exit flag: a failed run's terminal is reaped like a running one (an hour without a
+viewer), a successful one after the usual minute (ADR-123). A settle action that times out is
+stopped with `TerminalManager::stop`, which ends the shell as a close does but keeps the session,
+its viewers and its output, so **Show output** still attaches. A client showing a run's terminal it
+did not open sends `TerminalDetach` when its last view of it goes (a thread switch): the
+connection's viewer is removed and the command keeps running, so the terminal is reaped once nobody
+views it and an old viewport no longer sizes it. An older daemon answers with an error the client
+ignores. Runs are announced by a transient `project_action_event` frame and listed by
+`ListProjectActionRuns` for a client that reconnects; runs still going are kept apart from the
+bounded history of 200 finished ones, so a long-running dev server is never dropped from the
+`stopOnSettle` scan or loses its exit. Each run carries its project and file hash, so a client
+says once that one unapproved file's commands were skipped across many threads. Nothing is
+journaled.
+
+**Hooks.**
+
+- `runOnWorktreeCreate`: a new `WorktreeHook` on the thread manager fires after a thread a person
+  started (no parent, no subagent, no outside grant, as T3 skips agent-initiated worktrees) adopted
+  its new checkout. It runs in its own task, actions in file order, each after the previous ends;
+  the first turn never waits (T3's `async: false` is not supported).
+- `runOnSettle` and `stopOnSettle`: `SettleHook` gained `settled_now`, called only for a settle
+  that just happened (by hand or by the sweep), never for the restart catch-up that `settled`
+  also covers, so a restart does not run cleanup again. `settled_now` only spawns the work and
+  returns: closing terminals, reading the thread, the git probe and the file read all happen in
+  that task, so a slow checkout never delays a settle or the auto-settle sweep. Settle actions run
+  for the same threads as setup (`ThreadManager::settle_actions_workspace`: no parent, no subagent,
+  a worktree rein made at the person's request, which an outside grant's thread never has), so a
+  parent and its shared subagents run cleanup once, and an isolated subagent's discarded checkout
+  never runs it. Only in a linked worktree (never a main checkout, as T3), one action at a time
+  across the daemon, each stopped after 10 minutes and recorded as `timed_out`. The settle has
+  already been stored when the hook runs, so a failing action never blocks or undoes it.
+
+**Settings resolve per setting: project override, computer, file, default** (T3's order). Two
+settings map cleanly to rein: the base branch (project, file, default: there is no meaningful
+computer-wide branch name) and submodule checkout (all four tiers). `WorktreeCreator` resolves them
+for the workspace at create time (`ProjectWorktreeOptions`). A base branch changes where a branch
+rein makes starts: `<remote>/<branch>` fetched with From origin, the local branch otherwise (which
+must exist). Computer settings live in the same file, not in `WorktreeSettings`, so an older client
+saving Settings → Worktrees cannot wipe them.
+
+**Clients.** `hello.project_config` gates the requests; an older daemon gets "update rein on that
+computer" without the request being sent. A client reads a folder's file again on first use, each
+time the thread showing it becomes active, when the phone's thread menu opens and after a
+reconnect, so a file added or changed since is never hidden by a cached answer; a read that a newer
+answer (an approval) overtook is dropped. The thread header has a ▷ menu (the phone shows the same
+rows at the top of the ⋯ menu), the review dialog shows every command in full with what runs on its
+own, and Settings → Projects shows each project's status, overrides and computer settings with the
+source of each value.
+
+### Consequences
+
+- A repository can share setup and cleanup safely: nothing runs on a computer until someone there
+  read it, and any later change asks again.
+- The approval proves the content, not the commands' effects; the review says the commands run with
+  the person's account.
+- Not supported yet: T3's `iconPath`, `defaultThreadEnvMode`, sparse checkout, multi-repo fields,
+  `async: false`, opening `previewUrl`, per-computer local actions, per-action keybindings, and the
+  icon in the sidebar.
+
 ## ADR-148: The built-in browser is the desktop shell's own webviews, placed over the right panel; agents drive it through the hub, behind Labs
 
 **Status:** Accepted (2026-12-14). Builds on ADR-158 (dev servers and the preview tunnel), ADR-131 and

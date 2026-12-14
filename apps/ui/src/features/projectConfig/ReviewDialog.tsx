@@ -1,0 +1,254 @@
+import "./projectConfig.css";
+
+import {
+  BugIcon,
+  FlaskConicalIcon,
+  HammerIcon,
+  ListChecksIcon,
+  type LucideIcon,
+  PlayIcon,
+  Settings2Icon,
+  TriangleAlertIcon,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import type { ProjectActionIcon, ProjectConfigView, ProjectConfigWarning } from "@/gen";
+import { tildePath } from "@/lib/format";
+import { getClient, useApp } from "@/lib/store/appStore";
+import { runProjectAction } from "./ProjectActionsItems";
+import {
+  closeReview,
+  configKey,
+  failure,
+  getProjectConfigState,
+  loadProjectConfig,
+  putView,
+  revokeProjectConfig,
+  useProjectConfig,
+  useProjectConfigState,
+} from "./store";
+
+/**
+ * Approves exactly the content `view` shows. A file that changed since is
+ * refused by the daemon, and the review shows the new content instead.
+ */
+export async function approveProjectConfig(view: ProjectConfigView): Promise<boolean> {
+  const client = getClient();
+  if (!view.hash) return false;
+  try {
+    const reply = await client.request({
+      type: "set_project_config_trust",
+      host: view.host,
+      path: view.path,
+      hash: view.hash,
+    });
+    putView(reply.view, client);
+    return true;
+  } catch (error) {
+    failure(error);
+    void loadProjectConfig(view.host, view.path);
+    return false;
+  }
+}
+
+const ICONS: Record<ProjectActionIcon, LucideIcon> = {
+  play: PlayIcon,
+  test: FlaskConicalIcon,
+  lint: ListChecksIcon,
+  configure: Settings2Icon,
+  build: HammerIcon,
+  debug: BugIcon,
+};
+
+function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
+  const { t } = useTranslation("thread");
+  if (warnings.length === 0) return null;
+  return (
+    <div>
+      <p className="q-pc-note">{t("projectActions.reviewDialog.ignored")}</p>
+      <ul className="q-pc-ignored">
+        {warnings.map((warning) => (
+          <li key={`${warning.kind}:${warning.path}`}>
+            <code>{warning.path}</code> · {t(`projectActions.warning.${warning.kind}`)}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Every command the file can run, exactly as it will run. */
+export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
+  const { t } = useTranslation("thread");
+  const actions = view.config?.actions ?? [];
+  if (actions.length === 0) return <p className="q-pc-note">{t("projectActions.none")}</p>;
+  return (
+    <ul className="q-pc-actions" aria-label={t("projectActions.reviewDialog.commands")}>
+      {actions.map((action) => {
+        const Icon = ICONS[action.icon];
+        const flags = [
+          action.run_on_worktree_create ? t("projectActions.flags.worktreeCreate") : null,
+          action.run_on_settle ? t("projectActions.flags.settle") : null,
+          action.stop_on_settle ? t("projectActions.flags.stopOnSettle") : null,
+          action.preview_url
+            ? t("projectActions.flags.preview", { url: action.preview_url })
+            : null,
+        ].filter((flag): flag is string => flag !== null);
+        return (
+          <li key={action.name} className="q-pc-action">
+            <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            <div className="q-pc-action-body">
+              <span className="q-pc-action-name">{action.name}</span>
+              <pre className="q-pc-command">{action.command}</pre>
+              {flags.length > 0 ? (
+                <ul className="q-pc-flags">
+                  {flags.map((flag) => (
+                    <li key={flag}>{flag}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * The review of a folder's `rein.json` before any of its commands may run on
+ * that computer. Approval names the exact content shown here: if the file
+ * changes, the daemon refuses it and asks again.
+ */
+export function ProjectConfigReviewDialog() {
+  const { t } = useTranslation(["thread", "common"]);
+  const reviewing = useProjectConfigState((state) => state.reviewing);
+  const entry = useProjectConfig(reviewing?.host ?? null, reviewing?.path ?? null);
+  const hostName = useApp((state) =>
+    reviewing ? (state.hosts[reviewing.host]?.name ?? reviewing.host) : "",
+  );
+  const [busy, setBusy] = useState(false);
+  const open = reviewing !== null;
+
+  // Always show what is on disk now, not what an earlier read saw.
+  useEffect(() => {
+    if (reviewing) void loadProjectConfig(reviewing.host, reviewing.path);
+  }, [reviewing]);
+
+  const view = entry?.view ?? null;
+  const loading = !view && (entry?.loading ?? true);
+  const runAfter = reviewing?.runAfter
+    ? view?.config?.actions.find((action) => action.name === reviewing.runAfter)
+    : undefined;
+
+  const approve = async () => {
+    if (!view || !reviewing) return;
+    setBusy(true);
+    const approved = await approveProjectConfig(view);
+    setBusy(false);
+    if (!approved) return;
+    closeReview();
+    const fresh = getProjectConfigState().entries[configKey(view.host, view.path)]?.view;
+    if (runAfter && reviewing.threadId && fresh) {
+      void runProjectAction(reviewing.threadId, fresh, runAfter);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) closeReview();
+      }}
+    >
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{t("projectActions.reviewDialog.title")}</DialogTitle>
+          <DialogDescription>
+            {t("projectActions.reviewDialog.description", { computer: hostName })}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-3">
+          {loading ? (
+            <LoadingState label={t("projectActions.reviewDialog.loading")}>
+              <SkeletonFields rows={3} />
+            </LoadingState>
+          ) : !view ? (
+            <p className="q-pc-note" role="status">
+              {entry?.error?.message ?? t("projectActions.reviewDialog.gone")}
+            </p>
+          ) : (
+            <>
+              <p className="q-pc-path">
+                <span className="q-mono">{tildePath(view.config_path)}</span>
+                {view.hash ? (
+                  <span className="q-pc-hash">
+                    {" · "}
+                    {t("projectActions.reviewDialog.content", { hash: view.hash.slice(0, 12) })}
+                  </span>
+                ) : null}
+              </p>
+              {view.trust === "changed" ? (
+                <div className="q-pc-warning" role="note">
+                  <TriangleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  <span>{t("projectActions.reviewDialog.changed")}</span>
+                </div>
+              ) : null}
+              {view.error ? (
+                <div className="q-pc-warning" role="note">
+                  <TriangleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  <span>{t("projectActions.reviewDialog.unreadable", { error: view.error })}</span>
+                </div>
+              ) : !view.present ? (
+                <p className="q-pc-note">{t("projectActions.reviewDialog.gone")}</p>
+              ) : (
+                <>
+                  <ProjectConfigCommands view={view} />
+                  <Ignored warnings={view.warnings} />
+                  <p className="q-pc-note">{t("projectActions.reviewDialog.scope")}</p>
+                </>
+              )}
+            </>
+          )}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" onClick={closeReview}>
+            {t("common:cancel")}
+          </Button>
+          {view?.trust === "trusted" ? (
+            <Button
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                void revokeProjectConfig(view).then(closeReview);
+              }}
+            >
+              {t("projectActions.reviewDialog.revoke")}
+            </Button>
+          ) : (
+            <Button
+              disabled={busy || !view?.hash || !!view.error || !view.present}
+              onClick={() => void approve()}
+            >
+              {runAfter
+                ? t("projectActions.reviewDialog.approveAndRun", { name: runAfter.name })
+                : t("projectActions.reviewDialog.approve")}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

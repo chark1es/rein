@@ -24,7 +24,7 @@ import {
   localSnoozeTime,
   resolveCustomSnooze,
 } from "@/lib/snooze";
-import { navigate, snoozeThread } from "@/lib/store/appStore";
+import { navigate, runBulkThreadAction, snoozeThread } from "@/lib/store/appStore";
 
 type Unit = "minutes" | "hours" | "days";
 
@@ -62,7 +62,13 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
       return;
     }
     closeCustomSnooze();
-    for (const threadId of threadIds) void snoozeThread(threadId, wake.toISOString());
+    // Several threads (a multi-select, ADR-146) go to each computer on its
+    // own, with one Undo and one notice for any that did not snooze.
+    if (threadIds.length > 1) {
+      void runBulkThreadAction("snooze", threadIds, { until: wake.toISOString() });
+    } else {
+      for (const threadId of threadIds) void snoozeThread(threadId, wake.toISOString());
+    }
   };
   const unitLabel = (value: Unit) => t(`customSnooze.units.${value}`);
 

@@ -79,6 +79,30 @@ pub struct OriginBase {
     pub commit: String,
 }
 
+/// What a project's settings change about a new worktree (ADR-147),
+/// resolved from its override, this computer, its `rein.json` and the
+/// defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectWorktreeOptions {
+    /// The branch a new branch starts from: `<remote>/<branch>` fetched when
+    /// starting from origin, the local branch otherwise. `None` keeps the
+    /// remote's default branch or the main checkout's `HEAD`.
+    pub base_branch: Option<String>,
+    /// How submodules are checked out.
+    pub submodules: rein_protocol::WorktreeSubmodules,
+}
+
+impl ProjectWorktreeOptions {
+    /// The options `folder`'s project resolves to on this computer.
+    pub fn resolve(store: &crate::project_config::ProjectConfigStore, folder: &Path) -> Self {
+        let resolved = store.resolve(&crate::project_config::read_folder(folder));
+        Self {
+            base_branch: resolved.base_branch,
+            submodules: resolved.submodules,
+        }
+    }
+}
+
 /// The remote a start-from-origin fetches: the one the current branch
 /// tracks, else `origin`, else the only remote there is.
 fn origin_remote(repo: &Path) -> Result<String, String> {
@@ -172,8 +196,18 @@ fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
 /// big repository with many branches stays quick. The main checkout's
 /// working tree and index are never touched.
 pub fn resolve_origin_base(repo: &Path) -> Result<OriginBase, String> {
+    resolve_origin_base_on(repo, None)
+}
+
+/// [`resolve_origin_base`] for `branch` instead of the remote's default
+/// branch, when a project names one (`rein.json`'s `worktree.baseBranch` or
+/// its override, ADR-147).
+pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<OriginBase, String> {
     let remote = origin_remote(repo)?;
-    let branch = origin_default_branch(repo, &remote)?;
+    let branch = match branch {
+        Some(branch) => branch.to_owned(),
+        None => origin_default_branch(repo, &remote)?,
+    };
     if !is_valid_branch_name(&branch) {
         return Err(format!(
             "the remote `{remote}` names `{branch}` as its default branch, which is not a branch name rein can use"
@@ -1183,6 +1217,8 @@ pub struct WorktreeCreator {
     data_dir: PathBuf,
     settings: Arc<WorktreeSettingsStore>,
     pending: Arc<PendingWorktrees>,
+    /// Per-project base branch and submodules (ADR-147).
+    project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
 }
 
 impl WorktreeCreator {
@@ -1192,7 +1228,18 @@ impl WorktreeCreator {
             data_dir,
             settings,
             pending: Arc::default(),
+            project_config: None,
         }
+    }
+
+    /// Resolves each project's base branch and submodules from `store`.
+    #[must_use]
+    pub fn with_project_config(
+        mut self,
+        store: Arc<crate::project_config::ProjectConfigStore>,
+    ) -> Self {
+        self.project_config = Some(store);
+        self
     }
 
     /// Creates the requested worktree from the project's `HEAD`, off the
@@ -1227,9 +1274,13 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let prompt = prompt.to_owned();
         let request = request.clone();
+        let project_config = self.project_config.clone();
         // Every probe and `git worktree add` shells out and blocks.
         let mut created = tokio::task::spawn_blocking(move || {
-            create_blocking_from(
+            let options = project_config
+                .map(|store| ProjectWorktreeOptions::resolve(&store, &workspace))
+                .unwrap_or_default();
+            create_blocking_with(
                 &workspace,
                 &request,
                 &prompt,
@@ -1237,6 +1288,7 @@ impl WorktreeCreator {
                 &data_dir,
                 dirs::home_dir().as_deref(),
                 base,
+                &options,
             )
         })
         .await
@@ -1345,8 +1397,49 @@ pub fn create_blocking_from(
     home: Option<&Path>,
     base: WorktreeBase,
 ) -> Result<CreatedWorktree, CreateError> {
+    create_blocking_with(
+        workspace,
+        request,
+        prompt,
+        settings,
+        data_dir,
+        home,
+        base,
+        &ProjectWorktreeOptions::default(),
+    )
+}
+
+/// [`create_blocking_from`] with a project's base branch and submodule
+/// choice (ADR-147).
+///
+/// A base branch moves where a branch rein makes starts: from origin, that
+/// branch is fetched instead of the remote's default; otherwise it is the
+/// local branch of that name, which must exist. An existing branch is still
+/// attached with its own history.
+#[allow(clippy::too_many_arguments)]
+pub fn create_blocking_with(
+    workspace: &Path,
+    request: &WorktreeRequest,
+    prompt: &str,
+    settings: &rein_protocol::WorktreeSettings,
+    data_dir: &Path,
+    home: Option<&Path>,
+    base: WorktreeBase,
+    options: &ProjectWorktreeOptions,
+) -> Result<CreatedWorktree, CreateError> {
+    let base_branch = options.base_branch.as_deref();
     let origin = match base {
-        WorktreeBase::Head => None,
+        WorktreeBase::Head => match base_branch {
+            Some(branch) if workspace.is_dir() && git::is_git_repo(workspace) => {
+                match git::toplevel(workspace) {
+                    Some(repo) if makes_branch(&repo, request) => {
+                        Some(local_base(&repo, branch).map_err(CreateError::Failed)?)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
         // Anything that is not a repository is reported by the create below,
         // with the same message a local start gives.
         WorktreeBase::Origin if workspace.is_dir() && git::is_git_repo(workspace) => {
@@ -1363,7 +1456,10 @@ pub fn create_blocking_from(
                         None => true,
                     };
                     if fetch {
-                        Some(resolve_origin_base(&repo).map_err(CreateError::OriginUnavailable)?)
+                        Some(
+                            resolve_origin_base_on(&repo, base_branch)
+                                .map_err(CreateError::OriginUnavailable)?,
+                        )
                     } else {
                         None
                     }
@@ -1381,12 +1477,52 @@ pub fn create_blocking_from(
         data_dir,
         home,
         origin.as_ref(),
+        options.submodules,
     )
     .map_err(CreateError::Failed)
 }
 
+/// Whether this request makes a new branch (none named, or a valid name
+/// that does not exist yet), so a base branch applies.
+fn makes_branch(repo: &Path, request: &WorktreeRequest) -> bool {
+    match request
+        .branch()
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
+    {
+        Some(named) => is_valid_branch_name(named) && !branch_exists(repo, named),
+        None => true,
+    }
+}
+
+/// The local `branch` as a start point, for a project base branch without
+/// starting from origin.
+fn local_base(repo: &Path, branch: &str) -> Result<OriginBase, String> {
+    let commit = git::run_with_timeout(
+        repo,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+        CREATE_TIMEOUT,
+    )
+    .map_err(|_| {
+        format!(
+            "the project's base branch `{branch}` does not exist in this repository; create it, or turn on From origin"
+        )
+    })?;
+    Ok(OriginBase {
+        remote: String::new(),
+        branch: branch.to_owned(),
+        commit,
+    })
+}
+
 /// The create itself. `origin` is the fetched commit a new branch starts
 /// from; `None` starts it from the main checkout's `HEAD`.
+#[allow(clippy::too_many_arguments)]
 fn create_at(
     workspace: &Path,
     request: &WorktreeRequest,
@@ -1395,6 +1531,7 @@ fn create_at(
     data_dir: &Path,
     home: Option<&Path>,
     origin: Option<&OriginBase>,
+    submodules: rein_protocol::WorktreeSubmodules,
 ) -> Result<CreatedWorktree, String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -1684,8 +1821,10 @@ fn create_at(
     // New worktrees start without submodule contents. A repository that
     // declares them gets a full recursive checkout, so the agent does not run
     // against empty folders that look like real ones.
-    if dest.join(".gitmodules").is_file()
-        && let Err(error) = git::run_with_timeout(&dest, submodule_args(&dest), CREATE_TIMEOUT)
+    if submodules != rein_protocol::WorktreeSubmodules::None
+        && dest.join(".gitmodules").is_file()
+        && let Err(error) =
+            git::run_with_timeout(&dest, submodule_args(&dest, submodules), CREATE_TIMEOUT)
     {
         let created = CreatedWorktree {
             registration,
@@ -1796,7 +1935,7 @@ fn clean_failed_add(
 /// absolute or `file:` URL is a local checkout the person already has, so that
 /// one command may use local paths; a repository with only network remotes is
 /// left at git's stricter default.
-fn submodule_args(dest: &Path) -> Vec<&'static str> {
+fn submodule_args(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Vec<&'static str> {
     let needs_file = std::fs::read_to_string(dest.join(".gitmodules"))
         .map(|text| {
             text.lines().any(|line| {
@@ -1814,18 +1953,17 @@ fn submodule_args(dest: &Path) -> Vec<&'static str> {
             })
         })
         .unwrap_or(false);
-    if needs_file {
-        vec![
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "update",
-            "--init",
-            "--recursive",
-        ]
+    let mut args = if needs_file {
+        vec!["-c", "protocol.file.allow=always"]
     } else {
-        vec!["submodule", "update", "--init", "--recursive"]
+        Vec::new()
+    };
+    args.extend(["submodule", "update", "--init"]);
+    // Top level only checks out the repository's own submodules, not theirs.
+    if mode == rein_protocol::WorktreeSubmodules::Recursive {
+        args.push("--recursive");
     }
+    args
 }
 
 /// The daemon-generated branch for `prompt`, with a short suffix when the
@@ -2950,6 +3088,66 @@ mod tests {
         assert!(
             created.path.join("sub").join("inner.txt").is_file(),
             "the submodule is checked out in the worktree"
+        );
+    }
+
+    #[test]
+    fn a_project_can_skip_submodules_or_stop_at_the_top_level() {
+        assert_eq!(
+            submodule_args(
+                Path::new("/nowhere"),
+                rein_protocol::WorktreeSubmodules::TopLevel
+            ),
+            ["submodule", "update", "--init"]
+        );
+        assert_eq!(
+            submodule_args(
+                Path::new("/nowhere"),
+                rein_protocol::WorktreeSubmodules::Recursive
+            ),
+            ["submodule", "update", "--init", "--recursive"]
+        );
+
+        let sub = tempfile::tempdir().expect("submodule");
+        run(sub.path(), &["init", "-q", "-b", "main"]);
+        run(sub.path(), &["config", "user.email", "wt@example.invalid"]);
+        run(sub.path(), &["config", "user.name", "worktree test"]);
+        std::fs::write(sub.path().join("inner.txt"), "inside\n").expect("inner");
+        run(sub.path(), &["add", "inner.txt"]);
+        run(sub.path(), &["commit", "-q", "-m", "sub init"]);
+        let repo = repo();
+        run(repo.path(), &["config", "protocol.file.allow", "always"]);
+        run(
+            repo.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ],
+        );
+        run(repo.path(), &["commit", "-q", "-m", "add submodule"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking_with(
+            repo.path(),
+            &WorktreeRequest::Generated(true),
+            "without submodules",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &ProjectWorktreeOptions {
+                submodules: rein_protocol::WorktreeSubmodules::None,
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect("create");
+        assert!(
+            !created.path.join("sub").join("inner.txt").exists(),
+            "no submodule is checked out"
         );
     }
 
@@ -5993,6 +6191,91 @@ mod tests {
             .is_err(),
             "the thread's branch does not track the remote default branch"
         );
+    }
+
+    #[test]
+    fn a_project_base_branch_is_fetched_from_origin_instead_of_the_default() {
+        let fixture = Upstream::new();
+        run(&fixture.upstream, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(fixture.upstream.join("README.md"), "develop\n").expect("readme");
+        run(&fixture.upstream, &["commit", "-q", "-am", "develop"]);
+        run(&fixture.upstream, &["checkout", "-q", "trunk"]);
+        let data = tempfile::tempdir().expect("data");
+        let created = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "On develop",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Origin,
+            &ProjectWorktreeOptions {
+                base_branch: Some("develop".into()),
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect("create");
+        assert_eq!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.upstream, "develop"),
+            "the branch starts at the remote's develop, not trunk"
+        );
+    }
+
+    #[test]
+    fn a_project_base_branch_without_origin_starts_from_the_local_branch() {
+        let fixture = Upstream::new();
+        run(&fixture.project, &["branch", "release", "HEAD"]);
+        run(
+            &fixture.project,
+            &["config", "user.email", "wt@example.invalid"],
+        );
+        run(&fixture.project, &["config", "user.name", "worktree test"]);
+        std::fs::write(fixture.project.join("README.md"), "local\n").expect("readme");
+        run(
+            &fixture.project,
+            &["commit", "-q", "-am", "ahead of release"],
+        );
+        let data = tempfile::tempdir().expect("data");
+        let options = ProjectWorktreeOptions {
+            base_branch: Some("release".into()),
+            ..ProjectWorktreeOptions::default()
+        };
+        let created = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "From release",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &options,
+        )
+        .expect("create");
+        assert_eq!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.project, "release")
+        );
+        assert_ne!(
+            Upstream::rev(&created.path, "HEAD"),
+            Upstream::rev(&fixture.project, "HEAD")
+        );
+
+        let missing = create_blocking_with(
+            &fixture.project,
+            &WorktreeRequest::Generated(true),
+            "From nowhere",
+            &settings(None),
+            data.path(),
+            None,
+            WorktreeBase::Head,
+            &ProjectWorktreeOptions {
+                base_branch: Some("gone".into()),
+                ..ProjectWorktreeOptions::default()
+            },
+        )
+        .expect_err("the base branch must exist");
+        assert!(String::from(missing).contains("gone"));
     }
 
     #[test]

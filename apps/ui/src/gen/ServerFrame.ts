@@ -10,6 +10,7 @@ import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
 import type { LocalServersView } from "./LocalServersView";
 import type { MachineAppearance } from "./MachineAppearance";
+import type { ProjectActionEvent } from "./ProjectActionEvent";
 import type { ProjectCloneEvent } from "./ProjectCloneEvent";
 import type { ProtoError } from "./ProtoError";
 import type { ProxyEvent } from "./ProxyEvent";
@@ -106,7 +107,11 @@ enabled: boolean, } | { "kind": "project_clone_event",
 /**
  * The clone's latest state.
  */
-event: ProjectCloneEvent, } | { "kind": "local_servers_changed", 
+event: ProjectCloneEvent, } | { "kind": "project_action_event", 
+/**
+ * The run's latest state.
+ */
+event: ProjectActionEvent, } | { "kind": "local_servers_changed", 
 /**
  * The new list.
  */
