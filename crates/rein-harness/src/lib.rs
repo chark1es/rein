@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub mod account_limits;
 pub mod acp;
 mod acp_agent;
+pub mod agent_process;
 mod antigravity;
 mod attachments;
 mod claude_code;
@@ -830,6 +831,15 @@ pub trait HarnessSession: Send {
     /// event pump samples this instead of [`Self::is_closed`], so draining an
     /// adapter's events never waits on a `send` that holds the session lock.
     fn transport_health(&self) -> Option<TransportHealth> {
+        None
+    }
+
+    /// The harness process's id, which on Unix also leads its process group.
+    ///
+    /// The daemon reads it once, as the session goes live, to attribute
+    /// memory and CPU to the thread and to raise the process's OOM score
+    /// (ADR-140). Adapters without a process of their own keep the default.
+    fn process_id(&self) -> Option<u32> {
         None
     }
 

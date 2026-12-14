@@ -21,6 +21,7 @@ import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
+import { RowLoadMark } from "@/features/hostLoad/RowLoadMark";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
@@ -390,6 +391,7 @@ export function ThreadRow({
                   aria-label={t("row.pinned")}
                 />
               ) : null}
+              <RowLoadMark rowId={thread.thread_id} />
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
             <span className="q-row-l2">

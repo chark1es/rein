@@ -571,6 +571,10 @@ pub(crate) fn map_acp_error(error: AcpError, harness: HarnessKind) -> HarnessErr
 
 #[async_trait]
 impl HarnessSession for AcpSession {
+    fn process_id(&self) -> Option<u32> {
+        self.client.pid()
+    }
+
     fn kind(&self) -> HarnessKind {
         self.policy.harness
     }
