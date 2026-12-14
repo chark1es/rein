@@ -48,6 +48,7 @@ export function RightPanel({
   const sideChatCount = useApp((state) => sideChatsOf(state.threads, thread.thread_id).length);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
+  const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
 
   return (
     <aside className="q-rp" aria-label={t("panel.label")}>
@@ -145,6 +146,7 @@ export function RightPanel({
             key={`${thread.thread_id}:${previewPath ?? "empty"}`}
             thread={thread}
             path={previewPath}
+            server={previewServer}
           />
         </TabsPanel>
         <TabsPanel value="subagents">

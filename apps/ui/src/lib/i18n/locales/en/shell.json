@@ -390,6 +390,10 @@
     "threadExtrasUnsupported": {
       "message": "This daemon can't do that with threads yet.",
       "hint": "Update rein on that machine to regenerate titles, move threads and start side chats."
+    },
+    "localServersUnsupported": {
+      "message": "This computer can't list dev servers yet.",
+      "hint": "Update rein on that computer to open the servers its threads start."
     }
   },
   "notifications": {

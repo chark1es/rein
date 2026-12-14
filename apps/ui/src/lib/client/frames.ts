@@ -4,6 +4,7 @@ import type {
   HarnessSetupEvent,
   HarnessUpdateEvent,
   ImportEvent,
+  LocalServersView,
   ProjectCloneEvent,
   ProxyEvent,
   ScheduleEvent,
@@ -92,6 +93,8 @@ const schedule = frameChannel<ScheduleEvent>();
 const importRun = frameChannel<ImportEvent>({ everyComputer: true });
 const projectClone = frameChannel<ProjectCloneEvent>({ everyComputer: true });
 const harnessModels = frameChannel<HarnessModelCatalog>();
+// A thread's dev servers: only the computer in front's panel shows them.
+const localServers = frameChannel<LocalServersView>();
 
 export const onUsageFrame = usage.on;
 export const emitUsageFrame = usage.emit;
@@ -121,3 +124,7 @@ export const emitProjectCloneFrame = projectClone.emit;
 
 export const onHarnessModelsFrame = harnessModels.on;
 export const emitHarnessModelsFrame = harnessModels.emit;
+
+/** The watched thread's dev servers changed (ADR-139). */
+export const onLocalServersFrame = localServers.on;
+export const emitLocalServersFrame = localServers.emit;

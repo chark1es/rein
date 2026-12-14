@@ -42,5 +42,30 @@
     "noFile": "The daemon returned no file.",
     "kib": "{{size}} KiB",
     "mib": "{{size}} MiB"
+  },
+  "servers": {
+    "title": "Servers",
+    "loading": "Looking for servers…",
+    "failed": "The servers couldn’t be listed.",
+    "unsupported": "Update rein on this computer to see the servers its threads start.",
+    "empty": "No servers running. When the agent or a terminal in this thread starts one, it shows here.",
+    "fromAgent": "started by the agent",
+    "fromTerminal": "started in a terminal",
+    "open": "Open",
+    "openOnDevice": "Open on this device",
+    "openLabel": "Open {{server}} in the preview",
+    "openInBrowser": "Open in browser",
+    "openInBrowserLabel": "Open {{server}} in your browser",
+    "viaTunnel": "through the preview tunnel",
+    "frameTitle": "Page served at {{server}}",
+    "backToServers": "Back to servers",
+    "blocked": {
+      "hosted": "The browser can’t reach this computer’s ports. Open this thread in the rein desktop or phone app to view them.",
+      "noShell": "This browser can’t forward a port. Open this thread in the rein desktop or phone app to view it.",
+      "turnedOff": "The preview tunnel is off on this computer. Turn it on in Settings → Sharing & access on that computer.",
+      "notPermitted": "This device was paired without terminal access, which opening a server needs. Pair it again with terminal access.",
+      "discoveryOff": "Server discovery is off on this computer (REIN_PORT_DISCOVERY=0).",
+      "unsupportedOs": "rein can’t list listening ports on this computer’s operating system."
+    }
   }
 }

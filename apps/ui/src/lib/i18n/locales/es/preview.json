@@ -43,5 +43,30 @@
     "noFile": "El daemon no devolvió ningún archivo.",
     "kib": "{{size}} KiB",
     "mib": "{{size}} MiB"
+  },
+  "servers": {
+    "title": "Servidores",
+    "loading": "Buscando servidores…",
+    "failed": "No se pudieron mostrar los servidores.",
+    "unsupported": "Actualiza rein en este ordenador para ver los servidores que inician sus hilos.",
+    "empty": "No hay servidores en marcha. Cuando el agente o un terminal de este hilo inicie uno, aparecerá aquí.",
+    "fromAgent": "iniciado por el agente",
+    "fromTerminal": "iniciado en un terminal",
+    "open": "Abrir",
+    "openOnDevice": "Abrir en este dispositivo",
+    "openLabel": "Abrir {{server}} en la vista previa",
+    "openInBrowser": "Abrir en el navegador",
+    "openInBrowserLabel": "Abrir {{server}} en tu navegador",
+    "viaTunnel": "por el túnel de vista previa",
+    "frameTitle": "Página servida en {{server}}",
+    "backToServers": "Volver a los servidores",
+    "blocked": {
+      "hosted": "El navegador no puede llegar a los puertos de este ordenador. Abre este hilo en la app de escritorio o del teléfono de rein para verlos.",
+      "noShell": "Este navegador no puede reenviar un puerto. Abre este hilo en la app de escritorio o del teléfono de rein para verlo.",
+      "turnedOff": "El túnel de vista previa está desactivado en este ordenador. Actívalo en Ajustes → Compartir y acceso en ese ordenador.",
+      "notPermitted": "Este dispositivo se vinculó sin acceso al terminal, que hace falta para abrir un servidor. Vincúlalo de nuevo con acceso al terminal.",
+      "discoveryOff": "La detección de servidores está desactivada en este ordenador (REIN_PORT_DISCOVERY=0).",
+      "unsupportedOs": "rein no puede mostrar los puertos en escucha en el sistema operativo de este ordenador."
+    }
   }
 }

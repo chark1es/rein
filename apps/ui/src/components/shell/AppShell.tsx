@@ -259,6 +259,7 @@ function ShellLayout() {
       key={`${thread.thread_id}:${preview.path}`}
       thread={thread}
       path={preview.path}
+      server={preview.server ?? null}
       variant="full"
     />
   ) : ide ? (

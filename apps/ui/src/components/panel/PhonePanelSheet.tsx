@@ -1,3 +1,5 @@
+import { useThreadServers } from "@/features/servers/serversStore";
+import { frontThreadId } from "@/lib/store/machines";
 import { CheckIcon, ChevronDownIcon, CircleXIcon, FileIcon, PlusIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -196,12 +198,17 @@ export function PhonePanelSheet({
   const views = useSubagentViews(thread.thread_id);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
-  const tabState = tab === "preview" && !previewPath ? "changes" : tab;
+  const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
+  // The Preview segment also shows while the thread runs dev servers (ADR-139).
+  const servers = useThreadServers(frontThreadId(thread.thread_id));
+  const hasServers = (servers?.view?.servers.length ?? 0) > 0;
+  const showPreview = previewPath !== null || hasServers;
+  const tabState = tab === "preview" && !showPreview ? "changes" : tab;
 
   useEffect(() => setTab(initialTab), [initialTab]);
   useEffect(() => {
-    if (!previewPath && tab === "preview") setTab("changes");
-  }, [previewPath, tab]);
+    if (!showPreview && tab === "preview") setTab("changes");
+  }, [showPreview, tab]);
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
@@ -245,7 +252,7 @@ export function PhonePanelSheet({
                 {t("panel.changes")}
                 {files.length > 0 ? <TabsCount>{formatNumber(files.length)}</TabsCount> : null}
               </TabsTab>
-              {previewPath ? <TabsTab value="preview">{t("panel.preview")}</TabsTab> : null}
+              {showPreview ? <TabsTab value="preview">{t("panel.preview")}</TabsTab> : null}
               <TabsTab value="subagents">
                 {t("panel.subagents")}
                 {subagents.total > 0 ? (
@@ -263,6 +270,7 @@ export function PhonePanelSheet({
               key={`${thread.thread_id}:${previewPath ?? "empty"}`}
               thread={thread}
               path={previewPath}
+              server={previewServer}
               variant="phone"
             />
           ) : tabState === "subagents" ? (
