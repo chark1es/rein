@@ -137,6 +137,7 @@ async fn settle_is_refused_while_an_approval_waits() {
         options: vec![ApprovalOption {
             id: "go".into(),
             label: "Go".into(),
+            decision: None,
         }],
         native_subagent: None,
         questions: Vec::new(),

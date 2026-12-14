@@ -1932,6 +1932,7 @@ async fn approvals_are_answered_through_the_stream() {
             options: vec![ApprovalOption {
                 id: "go".into(),
                 label: "Go".into(),
+                decision: None,
             }],
             native_subagent: None,
             questions: Vec::new(),

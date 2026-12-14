@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
-    AgentState, ApprovalKind, ApprovalOption, ToolCall, ToolCallStatus, TurnStatus, Usage,
+    AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ToolCall, ToolCallStatus,
+    TurnStatus, Usage,
 };
 use serde_json::Value;
 
@@ -497,14 +498,17 @@ impl OpenCodeParser {
                 ApprovalOption {
                     id: "once".into(),
                     label: "Allow once".into(),
+                    decision: Some(ApprovalDecision::Approve),
                 },
                 ApprovalOption {
                     id: "always".into(),
                     label: "Always allow".into(),
+                    decision: Some(ApprovalDecision::Approve),
                 },
                 ApprovalOption {
                     id: "reject".into(),
                     label: "Deny".into(),
+                    decision: Some(ApprovalDecision::Deny),
                 },
             ],
             native_subagent: None,

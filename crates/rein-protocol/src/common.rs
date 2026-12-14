@@ -494,6 +494,12 @@ pub struct ApprovalOption {
     pub id: String,
     /// Human label shown on the standby bar.
     pub label: String,
+    /// The decision choosing this option is: a harness's "Deny" or "Cancel"
+    /// option is sent as that, never as an approval. Absent for an option
+    /// that only names an answer (a question's), which approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decision: Option<ApprovalDecision>,
 }
 
 /// One question an agent asks the person (Claude's `AskUserQuestion`,

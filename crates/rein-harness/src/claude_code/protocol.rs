@@ -656,6 +656,7 @@ impl ClaudeStreamParser {
                         .map(|option| ApprovalOption {
                             id: option.label.clone(),
                             label: option.label.clone(),
+                            decision: None,
                         })
                         .collect(),
                     _ => Vec::new(),

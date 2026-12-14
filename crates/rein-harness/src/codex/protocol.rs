@@ -774,6 +774,7 @@ pub fn approval_from_request(method: &str, params: &Value) -> Option<ApprovalReq
                             Some(ApprovalOption {
                                 id: label.to_string(),
                                 label: label.to_string(),
+                                decision: None,
                             })
                         })
                         .collect::<Vec<_>>()
@@ -852,9 +853,16 @@ pub fn approval_response(
     decision: ApprovalDecision,
     option_id: Option<&str>,
 ) -> Value {
+    // A command or patch option that is itself a denial or a cancel decides
+    // so, whatever decision an older client sent with it. (A question's
+    // option is its answer text, and is never read that way.)
+    let decided = match (decision, option_id) {
+        (ApprovalDecision::Approve, Some(option)) => option_decision(option),
+        (decision, _) => decision,
+    };
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            let selected = match decision {
+            let selected = match decided {
                 ApprovalDecision::Approve => match option_id {
                     Some("acceptForSession") => "acceptForSession",
                     _ => "accept",
@@ -890,7 +898,7 @@ pub fn approval_response(
             _ => json_rpc_error(rpc_id, "user declined to answer"),
         },
         "applyPatchApproval" | "execCommandApproval" => {
-            let decision = match decision {
+            let decision = match decided {
                 ApprovalDecision::Approve => match option_id {
                     Some("approved_for_session") => json!("approved_for_session"),
                     _ => json!("approved"),
@@ -922,6 +930,7 @@ fn command_options(params: &Value) -> Vec<ApprovalOption> {
                         Some(ApprovalOption {
                             id: id.to_string(),
                             label: label.to_string(),
+                            decision: None,
                         })
                     }
                     _ => None,
@@ -932,8 +941,28 @@ fn command_options(params: &Value) -> Vec<ApprovalOption> {
     if decisions.is_empty() {
         standard_options()
     } else {
-        decisions
+        with_decisions(decisions)
     }
+}
+
+/// What choosing a Codex option decides: its "Deny" and "Cancel" options are
+/// a denial and a cancel, never an approval.
+fn option_decision(id: &str) -> ApprovalDecision {
+    match id {
+        "decline" | "denied" => ApprovalDecision::Deny,
+        "cancel" | "abort" => ApprovalDecision::Cancel,
+        _ => ApprovalDecision::Approve,
+    }
+}
+
+fn with_decisions(options: Vec<ApprovalOption>) -> Vec<ApprovalOption> {
+    options
+        .into_iter()
+        .map(|option| ApprovalOption {
+            decision: Some(option_decision(&option.id)),
+            ..option
+        })
+        .collect()
 }
 
 fn file_change_options(params: &Value) -> Vec<ApprovalOption> {
@@ -944,45 +973,53 @@ fn file_change_options(params: &Value) -> Vec<ApprovalOption> {
 }
 
 fn standard_options() -> Vec<ApprovalOption> {
-    vec![
+    with_decisions(vec![
         ApprovalOption {
             id: "accept".into(),
             label: "Approve".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "acceptForSession".into(),
             label: "Approve for session".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "decline".into(),
             label: "Deny".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "cancel".into(),
             label: "Cancel".into(),
+            decision: None,
         },
-    ]
+    ])
 }
 
 fn legacy_options() -> Vec<ApprovalOption> {
-    vec![
+    with_decisions(vec![
         ApprovalOption {
             id: "approved".into(),
             label: "Approve".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "approved_for_session".into(),
             label: "Approve for session".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "denied".into(),
             label: "Deny".into(),
+            decision: None,
         },
         ApprovalOption {
             id: "abort".into(),
             label: "Abort turn".into(),
+            decision: None,
         },
-    ]
+    ])
 }
 
 fn json_rpc_error(id: &Value, message: &str) -> Value {
@@ -1254,6 +1291,57 @@ mod tests {
             Some("acceptForSession"),
         );
         assert_eq!(response["result"]["decision"], "acceptForSession");
+    }
+
+    /// Codex's Deny and Cancel options say so, and choosing one declines or
+    /// cancels: it is never sent as an approval.
+    #[test]
+    fn deny_and_cancel_options_decide_as_themselves() {
+        let request = approval_from_request(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-1",
+                "command": "rm -rf build",
+                "availableDecisions": ["accept", "decline", "cancel"]
+            }),
+        )
+        .expect("approval");
+        let decisions: Vec<(&str, Option<ApprovalDecision>)> = request
+            .options
+            .iter()
+            .map(|option| (option.id.as_str(), option.decision))
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                ("accept", Some(ApprovalDecision::Approve)),
+                ("decline", Some(ApprovalDecision::Deny)),
+                ("cancel", Some(ApprovalDecision::Cancel)),
+            ]
+        );
+        let answer = |decision, option| {
+            approval_response(
+                &json!(7),
+                "item/commandExecution/requestApproval",
+                &json!({}),
+                decision,
+                Some(option),
+            )["result"]["decision"]
+                .clone()
+        };
+        assert_eq!(answer(ApprovalDecision::Deny, "decline"), "decline");
+        assert_eq!(answer(ApprovalDecision::Cancel, "cancel"), "cancel");
+        // An older client that sent every option as an approval still denies.
+        assert_eq!(answer(ApprovalDecision::Approve, "decline"), "decline");
+        assert_eq!(answer(ApprovalDecision::Approve, "cancel"), "cancel");
+        let legacy = approval_response(
+            &json!(9),
+            "execCommandApproval",
+            &json!({}),
+            ApprovalDecision::Approve,
+            Some("abort"),
+        );
+        assert_eq!(legacy["result"]["decision"], "abort");
     }
 
     #[test]
