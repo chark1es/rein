@@ -168,6 +168,27 @@ function angleTokenLength(text: string, index: number): number {
 const REFERENCE_DEFINITION = /^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*\S[^\n]*/;
 
 /**
+ * The label of every link reference definition in `text`, also inside a
+ * quote or a list item, normalised as CommonMark matches them.
+ */
+const DEFINITION_LABEL =
+  /^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*){0,16}\[([^\]\n]{1,999})\]:[ \t]*\S/gm;
+
+/** A reference label as CommonMark compares them: case and spacing aside. */
+function normaliseLabel(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** The labels `text` defines links for. */
+function definedLabels(text: string): Set<string> {
+  const labels = new Set<string>();
+  for (const match of text.matchAll(DEFINITION_LABEL)) {
+    labels.add(normaliseLabel(match[1] as string));
+  }
+  return labels;
+}
+
+/**
  * A bare URL GFM links by itself (`https://…`, `www.…`) starting at `index`:
  * its length, or 0. It must start the text or follow a space or one of
  * `*_~(`, runs to a space or `<`, and drops trailing punctuation and an
@@ -202,8 +223,12 @@ type Ranges = [number, number][];
  * a link): link destinations and titles, reference labels, the opening `[`
  * of each of those links, autolinks, HTML tags, bare URLs and reference
  * definitions. Code spans are skipped; `scan` keeps them whole.
+ *
+ * A reference link (`[text][label]`, `[label][]`, `[label]`) is one only
+ * when `labels` (the message's definitions) holds its label: otherwise its
+ * brackets are text, as in `$A[i][j]$`, and math may cross them.
  */
-function protectedRanges(text: string): Ranges {
+function protectedRanges(text: string, labels: Set<string>): Ranges {
   const ranges: Ranges = [];
   const openers: number[] = [];
   let at = 0;
@@ -248,16 +273,30 @@ function protectedRanges(text: string): Ranges {
     }
     if (char === "]") {
       const open = openers.pop();
+      const inner = open === undefined ? "" : text.slice(open + 1, at);
+      const defined = (label: string) =>
+        label.trim() !== "" && !/[[\]]/.test(label) && labels.has(normaliseLabel(label));
       let end = -1;
+      // The bracketed text is the label too (`[label][]`, `[label]`): it
+      // stays as written, or it would no longer match its definition.
+      let labelled = false;
       if (text[at + 1] === "(") {
         end = linkDestinationEnd(text, at);
       } else if (text[at + 1] === "[") {
         const close = text.indexOf("]", at + 2);
         const label = close === -1 ? "" : text.slice(at + 2, close);
-        if (close !== -1 && !/[[\n]/.test(label)) end = close + 1;
+        // `[text][label]`, or `[label][]` naming itself.
+        if (close !== -1 && !/[[\n]/.test(label) && defined(label === "" ? inner : label)) {
+          end = close + 1;
+          labelled = label === "";
+        }
+      } else if (open !== undefined && defined(inner)) {
+        // A shortcut reference: `[label]` alone.
+        end = at + 1;
+        labelled = true;
       }
       if (end !== -1) {
-        if (open !== undefined) ranges.push([open, open + 1]);
+        if (open !== undefined) ranges.push(labelled ? [open, at] : [open, open + 1]);
         ranges.push([at, end]);
         at = end;
         continue;
@@ -321,8 +360,8 @@ function dedent(line: string, prefix: string): string {
 }
 
 /** Scans one stretch of non-fenced text. */
-function scan(text: string, formulas: Formula[]): string {
-  const ranges = protectedRanges(text);
+function scan(text: string, formulas: Formula[], labels: Set<string>): string {
+  const ranges = protectedRanges(text, labels);
   const verbatim = new Map(ranges);
   /** A formula over `[start, end)` unless it reaches into Markdown syntax. */
   const fits = (found: [number, string] | null, start: number) =>
@@ -411,6 +450,9 @@ export function extractMath(block: string, { fences = true } = {}): ExtractedMat
   if (block.includes(OPEN) || block.includes(CLOSE) || indentedCode(block)) {
     return { text: block, formulas };
   }
+  // Definitions apply to the whole message, which the splitter keeps whole
+  // when it has any (markdownBlocks.ts).
+  const labels = definedLabels(block);
   const lines = block.split("\n");
   let fence: FenceLine | null = null;
   // A ```math fence being collected: its lines as written.
@@ -418,7 +460,7 @@ export function extractMath(block: string, { fences = true } = {}): ExtractedMat
   let pending: string[] = [];
   const parts: string[] = [];
   const flush = () => {
-    if (pending.length > 0) parts.push(scan(pending.join("\n"), formulas));
+    if (pending.length > 0) parts.push(scan(pending.join("\n"), formulas, labels));
     pending = [];
   };
   /** A closing fence: only whitespace, quote markers and the fence. */

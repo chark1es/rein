@@ -65,6 +65,30 @@ describe("extractMath", () => {
     expect(formulas("cost:https $x$")).toEqual([["x", false]]);
   });
 
+  it("protects a reference label only when the message defines it", () => {
+    // GPT review round 3: brackets with no definition are text, so math
+    // may cross them.
+    expect(formulas("$A[i][j]$")).toEqual([["A[i][j]", false]]);
+    expect(formulas("so $M[a][]$ and $v[k]$ hold")).toEqual([
+      ["M[a][]", false],
+      ["v[k]", false],
+    ]);
+    // Defined labels stay links in every form, and their labels as written.
+    const keep = (text: string) => {
+      const extracted = extractMath(text);
+      expect(extracted.text).toBe(text);
+      expect(extracted.formulas).toEqual([]);
+    };
+    keep("Use $X and [edit][items$id$]\n\n[items$id$]: /x");
+    keep("Use $X and [Items$id$][]\n\n[items$id$]: /x");
+    keep("Use $X and [items$id$]\n\n[ITEMS$id$]: /x");
+    keep("- Use $X and [edit][a  b$c$]\n\n> [A b$c$]: /x");
+    // A defined reference beside math: the math still counts.
+    expect(formulas("$A[i][j]$ and [edit][ref]\n\n[ref]: /x")).toEqual([["A[i][j]", false]]);
+    // The link's own text holds math when the label is separate.
+    expect(formulas("[$a$][ref]\n\n[ref]: /x")).toEqual([["a", false]]);
+  });
+
   it("reads a math fence inside a list item or a quote, and never math inside code there", () => {
     const listed = extractMath("- first\n- ```math\n  x^2 +  1\n  ```\n- last");
     expect(listed.formulas).toEqual([
