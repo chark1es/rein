@@ -2557,6 +2557,51 @@ describe("NewThreadView drafts", () => {
     expect(attach.querySelector(".lucide-paperclip")).toBeNull();
   });
 
+  it("switches Local and New worktree with one tap on a phone, as T3's phone app does", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    const toggle = () => screen.getByRole("button", { name: /^Where the agent works:/ });
+    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: Local");
+    expect(toggle().getAttribute("aria-haspopup")).toBeNull();
+    expect(toggle().querySelector(".lucide-chevron-down")).toBeNull();
+    expect(toggle().querySelector(".lucide-folder")).toBeTruthy();
+    // Its description says what a tap does.
+    const hint = () => document.getElementById(toggle().getAttribute("aria-describedby") ?? "");
+    expect(hint()?.textContent).toBe("Switches to a new worktree");
+
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: New worktree");
+    expect(toggle().querySelector(".lucide-folder-git-2")).toBeTruthy();
+    expect(hint()?.textContent).toBe("Switches to the project's own checkout");
+    expect(screen.queryByRole("menuitemradio")).toBeNull();
+    // A worktree offers From origin.
+    expect(
+      screen.getByRole("switch", { name: "Start the worktree from the remote's default branch" }),
+    ).toBeTruthy();
+
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-label")).toBe("Where the agent works: Local");
+  });
+
+  it("keeps T3's Local / New worktree menu on a desktop", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(workspaceTrigger()?.getAttribute("aria-haspopup")).toBe("menu");
+    await chooseWorktree();
+    expect(workspaceTrigger()?.getAttribute("aria-label")).toBe(
+      "Where the agent works: New worktree",
+    );
+  });
+
   it("names the computer plainly in the desktop row under the composer", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";

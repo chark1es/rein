@@ -99,6 +99,8 @@
       "where": "智能体的工作位置",
       "local": "本地",
       "worktree": "新 worktree",
+      "toWorktree": "切换到新的 worktree",
+      "toLocal": "切换到项目自己的检出",
       "fromOrigin": "从远程开始",
       "fromOriginLabel": "从远程仓库的默认分支创建 worktree",
       "fromOriginHint": "先获取远程仓库，再从它的默认分支（例如 origin/main）创建分支，让对话从当前已发布的内容开始。关闭时从你的本地检出创建分支。",

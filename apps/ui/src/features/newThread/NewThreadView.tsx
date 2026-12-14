@@ -2,6 +2,7 @@ import {
   ArchiveRestoreIcon,
   AtSignIcon,
   ChevronLeftIcon,
+  FolderGit2Icon,
   FolderIcon,
   MessageSquareDashedIcon,
   PaperclipIcon,
@@ -398,6 +399,7 @@ export function NewThreadView() {
   /** The next project change came from "or start without a project". */
   const focusPickerNext = useRef(false);
   const originSwitchId = useId();
+  const workspaceHintId = useId();
 
   const presetWorkspace = chat ? CHAT_DRAFT_SLOT : (preset?.workspace ?? undefined);
 
@@ -1499,9 +1501,34 @@ export function NewThreadView() {
         ? t(THINKING_KEYS[harness as keyof typeof THINKING_KEYS])
         : null;
 
-  // Where the agent works, T3 Code's Local / New worktree menu, offered for a
-  // git project; otherwise a quiet line names the folder.
-  const workspacePicker = gitProject ? (
+  // Where the agent works, offered for a git project; otherwise a quiet line
+  // names the folder. On a phone it is T3 Code's one-tap toggle (its icon and
+  // the mode, no chevron; the name says the mode, the description what a tap
+  // does); on a desktop, T3's Local / New worktree menu.
+  const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
+  const workspacePicker = !gitProject ? null : isPhone ? (
+    <button
+      type="button"
+      className="q-model"
+      data-picker="workspace"
+      aria-label={`${t("newThread.branch.where")}: ${workspaceLabel}`}
+      aria-describedby={workspaceHintId}
+      onClick={() => {
+        setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+        setOriginError(null);
+      }}
+    >
+      {worktree ? (
+        <FolderGit2Icon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+      ) : (
+        <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
+      )}
+      <span className="min-w-0 truncate">{workspaceLabel}</span>
+      <span id={workspaceHintId} className="sr-only">
+        {worktree ? t("newThread.branch.toLocal") : t("newThread.branch.toWorktree")}
+      </span>
+    </button>
+  ) : (
     <CompactPicker
       kind="workspace"
       label={t("newThread.branch.where")}
@@ -1526,7 +1553,7 @@ export function NewThreadView() {
         setOriginError(null);
       }}
     />
-  ) : null;
+  );
   const folderNote = chat ? (
     <span className="q-draft-strip-note">
       <MessageSquareDashedIcon className="size-3.5 shrink-0" aria-hidden />
