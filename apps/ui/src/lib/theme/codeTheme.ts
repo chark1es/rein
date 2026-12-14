@@ -1,8 +1,45 @@
 /**
- * Code-block highlighting (ADR-150). Shiki loads on demand; this module is
- * small so the thread can import it up front.
+ * Code-block highlighting (ADR-150). Loaded with Shiki, on the first code
+ * block, so none of it is in the startup bundle.
  */
-import { CODE_TOKEN_COLORS, TOKEN_CODE_THEME } from "./themeIds";
+import { TOKEN_CODE_THEME } from "./themeIds";
+
+/**
+ * The token each of Shiki's CSS-variable colours falls back to in
+ * TOKEN_CODE_THEME. Each is one palette.ts checks on `bg-sunk`.
+ */
+export const CODE_TOKEN_COLORS = {
+  foreground: "fg",
+  background: "bg-sunk",
+  "token-keyword": "syn-kw",
+  "token-string": "syn-str",
+  "token-string-expression": "syn-str",
+  "token-function": "syn-fn",
+  "token-constant": "syn-fn",
+  "token-comment": "syn-cm",
+  "token-parameter": "fg",
+  "token-punctuation": "fg-2",
+  "token-link": "syn-str",
+  "token-inserted": "syn-str",
+  "token-deleted": "danger",
+  "token-changed": "syn-fn",
+  "ansi-black": "fg",
+  "ansi-red": "danger",
+  "ansi-green": "syn-str",
+  "ansi-yellow": "fg",
+  "ansi-blue": "syn-fn",
+  "ansi-magenta": "syn-kw",
+  "ansi-cyan": "syn-str",
+  "ansi-white": "fg",
+  "ansi-bright-black": "fg-2",
+  "ansi-bright-red": "danger",
+  "ansi-bright-green": "syn-str",
+  "ansi-bright-yellow": "fg",
+  "ansi-bright-blue": "syn-fn",
+  "ansi-bright-magenta": "syn-kw",
+  "ansi-bright-cyan": "syn-str",
+  "ansi-bright-white": "fg",
+} as const;
 
 type Shiki = typeof import("shiki");
 type ShikiTheme = ReturnType<Shiki["createCssVariablesTheme"]>;

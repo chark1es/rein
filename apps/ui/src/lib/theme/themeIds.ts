@@ -57,43 +57,6 @@ export function paletteCodeTheme(id: PaletteId, mode: Mode): string {
   return (id === "custom" ? TOKENS : CODE_THEMES[id])[mode];
 }
 
-/**
- * The token each of Shiki's CSS-variable colours falls back to in
- * TOKEN_CODE_THEME. Each is one palette.ts checks on `bg-sunk`.
- */
-export const CODE_TOKEN_COLORS = {
-  foreground: "fg",
-  background: "bg-sunk",
-  "token-keyword": "syn-kw",
-  "token-string": "syn-str",
-  "token-string-expression": "syn-str",
-  "token-function": "syn-fn",
-  "token-constant": "syn-fn",
-  "token-comment": "syn-cm",
-  "token-parameter": "fg",
-  "token-punctuation": "fg-2",
-  "token-link": "syn-str",
-  "token-inserted": "syn-str",
-  "token-deleted": "danger",
-  "token-changed": "syn-fn",
-  "ansi-black": "fg",
-  "ansi-red": "danger",
-  "ansi-green": "syn-str",
-  "ansi-yellow": "fg",
-  "ansi-blue": "syn-fn",
-  "ansi-magenta": "syn-kw",
-  "ansi-cyan": "syn-str",
-  "ansi-white": "fg",
-  "ansi-bright-black": "fg-2",
-  "ansi-bright-red": "danger",
-  "ansi-bright-green": "syn-str",
-  "ansi-bright-yellow": "fg",
-  "ansi-bright-blue": "syn-fn",
-  "ansi-bright-magenta": "syn-kw",
-  "ansi-bright-cyan": "syn-str",
-  "ansi-bright-white": "fg",
-} as const;
-
 /** Whether `value` is a plain `#rrggbb` colour, the only form a custom theme stores. */
 export function isHexColor(value: unknown): value is string {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);

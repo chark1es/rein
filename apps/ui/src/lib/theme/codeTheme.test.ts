@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { highlightCode } from "./codeTheme";
+import { CODE_TOKEN_COLORS, highlightCode } from "./codeTheme";
 import { contrast, parseColor } from "./color";
-import { BUILT_IN_THEMES, type Mode, paletteTokens, TEXT_FLOOR, type Tokens } from "./palette";
+import {
+  BUILT_IN_THEMES,
+  type Mode,
+  paletteTokens,
+  READABLE_PAIRS,
+  TEXT_FLOOR,
+  type Tokens,
+} from "./palette";
 import { type CustomTheme, type PaletteId, paletteCodeTheme } from "./themeIds";
 
 // Every kind of token Shiki colours in a short TypeScript file.
@@ -72,4 +79,13 @@ describe("code blocks read on the theme's own surface (council r2)", () => {
       }
     }
   }, 30_000);
+
+  it("falls back only to tokens the theme keeps readable on the code surface", () => {
+    for (const [name, token] of Object.entries(CODE_TOKEN_COLORS)) {
+      if (name === "background") continue;
+      const pair = READABLE_PAIRS.find(([text]) => text === token);
+      expect(pair?.[1], `${name} → ${token}`).toContain("bg-sunk");
+      expect(pair?.[2], name).toBe(TEXT_FLOOR);
+    }
+  });
 });

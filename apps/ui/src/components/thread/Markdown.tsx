@@ -12,7 +12,6 @@ import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
-import { highlightCode } from "@/lib/theme/codeTheme";
 import { cn } from "@/lib/utils";
 import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
@@ -59,6 +58,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
     let cancelled = false;
     void (async () => {
       try {
+        const { highlightCode } = await import("@/lib/theme/codeTheme");
         const output = await highlightCode(code, language, shikiTheme);
         rememberHighlight(code, language, shikiTheme, output);
         if (!cancelled) setHtml(output);
