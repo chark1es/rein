@@ -379,6 +379,11 @@
   .q-theme-edit {
     grid-template-columns: minmax(0, 1fr);
   }
+  .q-seed .well {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+  }
   .q-mc-opt {
     width: 34px;
     height: 34px;
