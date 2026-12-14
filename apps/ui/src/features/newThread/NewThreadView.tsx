@@ -210,7 +210,10 @@ function fitDraftBox(element: HTMLTextAreaElement, phone: boolean): void {
 
 /** The phone heading's padding above and below (T3's hero scroll view). */
 const PHONE_HERO_PADDING = 24;
-/** The row under the phone heading (machine, a chat's "No project") and the gap above it. */
+/**
+ * The row under the phone heading (machine, a chat's "No project") and the
+ * gap above it, until it is measured: one 44 px row under a 20 px gap.
+ */
 const PHONE_HERO_ROW = 44 + 20;
 /** How much more room than it needs the heading wants before it comes back. */
 const PHONE_HERO_HYSTERESIS = 16;
@@ -229,6 +232,8 @@ function usePhoneHeroRoom(initial: boolean, active: boolean) {
   const roomRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const contextRef = useRef<HTMLDivElement | null>(null);
+  /** The row under the heading as last measured (it can wrap to two lines). */
+  const rowRef = useRef(PHONE_HERO_ROW);
   const [compact, setCompact] = useState(initial);
   useLayoutEffect(() => {
     const room = roomRef.current;
@@ -240,7 +245,15 @@ function usePhoneHeroRoom(initial: boolean, active: boolean) {
       const lines = heading?.offsetHeight ?? 0;
       // Nothing laid out yet (hidden, or no layout engine): keep the guess.
       if (available === 0 && lines === 0) return;
-      const need = lines + PHONE_HERO_ROW + 2 * PHONE_HERO_PADDING;
+      // The row is shown only with the heading: measure it then (with the
+      // gap above it), and keep that while compact.
+      const row = body.querySelector<HTMLElement>(".q-ph-hero-row");
+      if (row && row.offsetHeight > 0) {
+        const hero = body.querySelector<HTMLElement>(".q-ph-hero");
+        const gap = hero ? Number.parseFloat(getComputedStyle(hero).rowGap) || 0 : 0;
+        rowRef.current = row.offsetHeight + gap;
+      }
+      const need = lines + rowRef.current + 2 * PHONE_HERO_PADDING;
       setCompact((current) => {
         if (!current) return available < need;
         // The row over the composer (and its gap) comes back to the heading.

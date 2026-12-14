@@ -2544,6 +2544,58 @@ describe("NewThreadView drafts", () => {
     }
   });
 
+  it("counts the row under the heading as it is laid out, two lines when a chat's chips wrap", async () => {
+    const callbacks: Array<() => void> = [];
+    const notify = () => {
+      for (const callback of callbacks) callback();
+    };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    let row = 96;
+    const heights = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (!this.classList.contains("q-draft-ph-room")) return 0;
+        // Compact, the project and machine row (and its gap) take 50 px of it.
+        return document.querySelector("[data-testid=draft-context]") ? 150 : 200;
+      });
+    const offsets = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === "H1") return 64;
+        if (this.classList.contains("q-ph-hero-row")) return row;
+        return this.getAttribute("data-testid") === "draft-context" ? 44 : 0;
+      });
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = { host: "host_a", chat: true };
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      // Two rows of chips (96 px): 64 + 96 + 48 = 208 px, more than the 200
+      // px of room. One assumed row (64 px) would have called it a fit.
+      expect(screen.queryByTestId("draft-context")).not.toBeNull();
+      // While compact the row is not shown; the last measure still counts.
+      row = 0;
+      act(() => notify());
+      expect(screen.queryByTestId("draft-context")).not.toBeNull();
+    } finally {
+      heights.mockRestore();
+      offsets.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     [568, "a 320×568 phone"],
     [508, "a 390×508 phone with its keyboard up"],
