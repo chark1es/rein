@@ -319,9 +319,9 @@ jobs:
       # would also rebuild and rerun the lib/bin unit tests the job above runs.
       - run: cargo nextest run -p rein-daemon --test '*' --locked --profile ci
 
-  # The close path's Windows fallback (a cloned console handle) and the `.cmd`
-  # shim spawns only run on Windows, so their unit tests get their own job
-  # instead of the Linux suite.
+  # The close path's Windows fallback (a cloned console handle), the `.cmd`
+  # shim spawns and a workflow shell step's PowerShell default only run on
+  # Windows, so their unit tests get their own job instead of the Linux suite.
   rust-windows-terminal:
     name: Windows terminal close
     needs: changes
@@ -353,7 +353,7 @@ jobs:
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & test(terminal::session)) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
 
   wasm:
     name: Browser transport wasm is current

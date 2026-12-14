@@ -116,6 +116,11 @@ PowerShell, or pass it on `stdin`. The shell reads it as data, so a value such a
 because it expands `%NAME%` before it parses the line. Every shell step also gets `REIN_WORKFLOW`,
 `REIN_RUN_ID` and `REIN_STEP`; your own names cannot start with `REIN_`.
 
+A few names change what runs or how a shell or interpreter starts before your command reads
+anything: `PATH`, `BASH_ENV`, `ENV`, `IFS`, `HOME`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`,
+`PYTHONPATH`, `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PSModulePath` and the like. You may set them
+to a fixed value, but not to a `{{…}}` value; use another name and read it in the command.
+
 ## Triggers
 
 A workflow always starts by hand: **Run** on the page (it opens the start form when there are
@@ -131,7 +136,10 @@ webhook = true
 
 Schedules use the [scheduled-task](scheduled-tasks.md#schedules) engine. A scheduled run uses the
 start form's defaults, so a required field needs a `default`. A slot missed by more than ten
-minutes, because the computer was off or workflows were off, is skipped rather than run late.
+minutes, because the computer was off or workflows were off, is skipped rather than run late. A
+schedule that can never come round, such as `cron = "0 0 31 2 *"`, is a file error. A slot is saved
+together with the run it starts, so a restart never runs it twice. When the queue is full the slot
+shows as a **Failed** run that says it did not start; **Retry step** starts it.
 
 `webhook = true` gives the workflow a secret path under `/webhooks/workflows/`. Choose **Webhook**
 on its row to see it, copy it or rotate it (admin only), or POST to it through a tunnel, exactly as
@@ -139,18 +147,21 @@ for [scheduled-task webhooks](scheduled-tasks.md#webhooks): the same listeners s
 is capped at 64 KiB, and one workflow accepts 30 deliveries a minute. Credential headers, the
 secret path and token-shaped values are removed before the request is saved as the payload. In an
 agent prompt each webhook value is wrapped as untrusted data with the same notice webhook prompts
-use. A delivery that finds the workflow's queue full answers 429.
+use, and so is what an earlier step printed or reported, since a command can echo the payload. A
+delivery that finds the workflow's queue full answers 429. The path and the `webhook = true` line
+are checked again once the body has arrived, so a delivery that was still uploading when you
+rotated the path or removed the webhook starts nothing.
 
 ## Runs
 
 | Status | Means |
 |---|---|
-| Queued | Waiting for a free slot under `concurrency`. Runs are admitted in the order they started; at most 50 wait. |
+| Queued | Waiting for a free slot under `concurrency`. Runs are admitted in the order they were queued, new starts and retries alike; at most 50 wait. Raising `concurrency` admits waiting runs at once. |
 | Running | A step is running. |
 | Needs you | An `ask` step is waiting. It shows at the top of the page and in the run, and raises a desktop or browser notification when **Settings → Notifications → Approvals** is on. |
 | Done / Stopped | Every step finished, or a `stop` step ended it. |
 | Failed | A step failed or was interrupted. **Retry step** runs that step again and keeps every earlier result. |
-| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. |
+| Cancelled | You cancelled it: a running command and everything it started is ended, and an agent's turn is stopped. Its slot goes to the next run only once that has happened. |
 
 A run carries out the definition it started with, even if you edit or delete the file meanwhile;
 `version` labels which one it was. Each workflow keeps its newest 200 finished runs.
@@ -164,11 +175,17 @@ A run carries out the definition it started with, even if you edit or delete the
   cannot tell whether the command finished. It is never run twice on its own; **Retry step** runs
   it again when you know that is safe.
 
+If rein cannot save a step's progress (the disk is full, for example), it tries again a few times.
+If that still fails, the run stays as it was saved and continues on the next start; it is not
+marked failed.
+
 Runs only move while the computer that runs them is on.
 
 ## Command line
 
-`reind workflow` talks to the running daemon on this computer:
+`reind workflow` talks to the running daemon on this computer. It sends the local access token only
+to a loopback address (a wildcard `--bind` is reached through `127.0.0.1` or `::1`), and says so if
+the daemon is too old for workflows:
 
 ```sh
 reind workflow list                       # definitions, with file errors
