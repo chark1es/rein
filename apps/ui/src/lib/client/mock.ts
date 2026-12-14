@@ -2331,6 +2331,8 @@ class MockDaemon {
   private readonly failThread: boolean;
   /** The `load` scenario's machine is short of memory and disk (ADR-140). */
   private hostLoad: HostLoad | null = null;
+  /** `origin-offline` in `?scenario=`: a worktree started from origin cannot reach the remote. */
+  private readonly originOffline: boolean;
   /** Keep the skeleton screens up while still publishing cached hosts. */
   private readonly holdLists: boolean;
   private resumePolicy: AutoResumePolicy = {
@@ -2394,6 +2396,20 @@ class MockDaemon {
     // the partial-host banner and the thread error state are both visible.
     this.failLists = scenario === "error" && this.attempt > 0;
     this.failThread = scenario === "error";
+    // Scenarios combine with commas: `?scenario=origin-offline,long-project`.
+    const tokens = scenario.split(",");
+    this.originOffline = tokens.includes("origin-offline");
+    if (tokens.includes("long-project")) {
+      // A registered git project whose name runs past a phone's width.
+      this.projects.push({
+        id: "prj_long",
+        host: "atlas",
+        path: "/home/you/code/payments-reconciliation-service-for-europe",
+        name: "payments-reconciliation-service-for-europe",
+        created_at: new Date(Date.now() - 3_600_000).toISOString(),
+        git: true,
+      });
+    }
     this.holdLists = scenario === "loading";
     if (scenario === "load") this.hostLoad = mockHostLoad();
     // A computer just signed in that nobody confirmed for MCP secrets yet
@@ -2791,6 +2807,15 @@ class MockDaemon {
         this.ok(frame.id, { type: "subscribed", replay_through: this.wireHead() });
         return;
       case "create_thread": {
+        if (this.originOffline && body.start_from_origin) {
+          this.err(
+            frame.id,
+            "origin_unavailable",
+            "could not reach the remote `origin`: network is unreachable",
+            null,
+          );
+          return;
+        }
         const id = `thr_new_${++this.created}`;
         const turnId = uid("turn");
         const now = Date.now();

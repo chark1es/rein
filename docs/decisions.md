@@ -10327,6 +10327,65 @@ page is the same at phone width; the existing group heading and row styles alrea
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
 
+## ADR-139: The new-thread draft is T3 Code's draft hero, on the desktop and the phone
+
+**Status:** Accepted (2026-12-13). Builds on the T3 home draft from #149.
+
+**Problem.** "In both mobile and desktop, the new thread/chat should look very similar, if not
+exact, like t3code." rein's draft centred one block (heading, composer, controls) with a bottom
+offset, so anything above or below the composer moved it; a draft opened over a thread had no
+heading and a second project picker in its header; the phone had no heading at all; and the
+composer, the row under it and the picker's look were rein's own.
+
+### Decision
+
+Copy T3 Code's current draft (24f93be526: `ChatView`'s draft hero overlay, `DraftHeroHeadline`,
+`DraftHeroProjectHeading`, `ComposerSurface`, `BranchToolbar`; on the phone `NewTaskDraftScreen`)
+in rein's tokens and fonts. The element-by-element comparison is kept with the PR.
+
+- **One layout for every draft.** The composer's top sits at `max(0, 50% − 5rem)` of the view
+  (`100% − 12rem` in a window under 34rem tall). The heading hangs above it and the notices
+  (origin error, saved start, model note, Starting…) under the row below it, both out of flow, so
+  neither moves the composer. The header is "‹project› / New thread"; the project is chosen only
+  in the heading.
+- **The heading is one translatable sentence.** "What should we build in {{project}}?" is split
+  at a private-use placeholder, so translators keep one sentence and the layout puts the picker
+  where the project goes. A hidden copy of the inline sentence is measured against its box; when
+  it does not fit, or the window is under 1024 px, it stacks as "What should we build?" over the
+  project.
+- **The picker is inline on a desktop.** It opens a search list anchored under it (the chooser's
+  rows and actions through `useProjectChooser`, so the "New thread in…" dialog and the picker can
+  never disagree). "No project" is the line under the heading, not a row. On a phone it opens the
+  full-screen chooser, as T3's phone app pushes its project screen.
+- **Controls go where T3 puts them.** Attach on the composer's leading edge; the model, the
+  microphone and Start on the trailing edge; computer, Local or New worktree (a menu, not a
+  segmented control), From origin (where T3 has its branch picker; rein's draft names no branch
+  since #248) and the permission mode in the row under it. rein's own controls join the nearest
+  group: mention and enhance with attach, the stash with the model.
+- **The composer docks while a start runs.** It slides (one 240 ms transform, none under reduced
+  motion) to the bottom of the view, where the thread's composer will be, and the heading fades;
+  a refused start brings them back.
+- **The phone is T3's new-task screen.** Nav bar "‹ Inbox · New thread" ("‹ Back" over a
+  thread); the heading in two lines ("What should we build" / "in ‹project›?") a third of the way
+  down the free space, "on ‹machine›" under it; Local or New worktree over the composer at the
+  bottom, a one-tap toggle as on T3's phone app. Like T3 (its 380 px of room after header and
+  keyboard), the draft measures the room the heading has and goes compact (no heading, the
+  project and machine over the composer) when the heading, its row and padding would not fit;
+  it comes back only with 16 px to spare, counting the row the dock gives up, so it never
+  alternates (the row under the heading is measured, two lines when a chat's chips wrap). A
+  window of 440 px or less is only the first paint's guess. Everything over the box (notices,
+  rows, files, chips) is one scroll area taking what the box and its controls row leave; those
+  never shrink, so Start is never covered.
+
+### Consequences
+
+- Two tokens, `--composer-line` and `--composer-shadow`, give the draft's card T3's lighter edge.
+  The thread's own composer is unchanged.
+- Kept different from T3: rein's colour tokens and Geist; no `$ skills` in the placeholder (rein
+  has no `$` trigger); a close button on a draft opened over a thread (rein's draft is an overlay,
+  not a route); on the desktop the computer chip's label is the machine's name without T3's
+  "on" (the phone shows "on ‹machine›", as T3's phone app does).
+
 ## ADR-140: Each computer warns when it runs short of memory, disk or CPU, and names the agents using the most
 
 **Status:** accepted · 2026-12-13
