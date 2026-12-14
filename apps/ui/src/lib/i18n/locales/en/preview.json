@@ -57,6 +57,7 @@
     "openLabel": "Open {{server}} in the preview",
     "openInBrowser": "Open in browser",
     "openInBrowserLabel": "Open {{server}} in your browser",
+    "browserFailed": "Couldn’t open {{server}} in your browser",
     "viaTunnel": "through the preview tunnel",
     "frameTitle": "Page served at {{server}}",
     "backToServers": "Back to servers",

@@ -1,6 +1,5 @@
 import {
   ArrowLeftIcon,
-  ExternalLinkIcon,
   EyeIcon,
   GlobeIcon,
   Maximize2Icon,
@@ -8,11 +7,14 @@ import {
   RefreshCwIcon,
   XIcon,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import { ServerBrowserButton } from "@/features/servers/ServerBrowserButton";
+import { ServerPage } from "@/features/servers/ServerPage";
+import { ServersSection } from "@/features/servers/ServersList";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
@@ -22,7 +24,6 @@ import {
   closePreview,
   collapsePreview,
   expandPreview,
-  getClient,
   type ServerPreview,
   setPanelTab,
 } from "@/lib/store/appStore";
@@ -34,27 +35,6 @@ import type { PreviewFailure as PreviewFailureKind } from "./loadPreview";
 import { MarkdownFile } from "./MarkdownFile";
 import { PREVIEW_LOADER_PATH, type PreviewCapabilities, previewCapabilities } from "./previewFrame";
 import { useHtmlPreview } from "./useHtmlPreview";
-
-// A thread's dev servers and their pages load on first use, not with the app
-// (ADR-158): first paint needs neither.
-const ServerPage = lazy(() =>
-  import("@/features/servers/ServerPage").then((module) => ({ default: module.ServerPage })),
-);
-const ServersSection = lazy(() =>
-  import("@/features/servers/ServersList").then((module) => ({
-    default: module.ServersSection,
-  })),
-);
-
-/** Opens a server's page in the system browser, keeping its forward for it. */
-function openServerInBrowser(threadId: string | null, server: ServerPreview): void {
-  if (server.via === "tunnel" && threadId) {
-    void import("@/features/servers/openServer")
-      .then((module) => module.keepForBrowser(getClient(), threadId, server.port))
-      .catch(() => undefined);
-  }
-  void openExternalUrl(server.url);
-}
 
 function fileName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
@@ -439,17 +419,8 @@ export function PreviewPanel({
   const loading = !server && preview.loading;
   const BarIcon = server ? GlobeIcon : EyeIcon;
   const external =
-    server && server.via !== "demo" ? (
-      <Tip label={t("servers.openInBrowser")}>
-        <button
-          type="button"
-          className="q-ibtn"
-          aria-label={t("servers.openInBrowserLabel", { server: path })}
-          onClick={() => openServerInBrowser(serverThreadId, server)}
-        >
-          <ExternalLinkIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-        </button>
-      </Tip>
+    server && path && server.via !== "demo" ? (
+      <ServerBrowserButton threadId={serverThreadId} server={server} label={path} />
     ) : null;
   // Only a forwarded page says how it arrives; the phone's bar has no room.
   const via =
@@ -546,21 +517,15 @@ export function PreviewPanel({
 
       <div className="q-pv-body">
         {server && path ? (
-          <Suspense fallback={null}>
-            <ServerPage
-              threadId={serverThreadId}
-              server={server}
-              label={path}
-              revision={serverRevision}
-            />
-          </Suspense>
+          <ServerPage
+            threadId={serverThreadId}
+            server={server}
+            label={path}
+            revision={serverRevision}
+          />
         ) : !path ? (
           <>
-            {serverThreadId ? (
-              <Suspense fallback={null}>
-                <ServersSection threadId={serverThreadId} />
-              </Suspense>
-            ) : null}
+            {serverThreadId ? <ServersSection threadId={serverThreadId} /> : null}
             <div className="q-sub-empty q-pv-state">
               <p className="q-pv-state-t">{t("empty.title")}</p>
               {/* The phone has no Files tab: its own words say where a preview comes from. */}

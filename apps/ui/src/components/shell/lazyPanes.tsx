@@ -145,7 +145,7 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 }
 
 /** What a screen shows when its code did not load. */
-function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
+export function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
   const { t } = useTranslation("common");
   return (
     <div className="q-center-empty">

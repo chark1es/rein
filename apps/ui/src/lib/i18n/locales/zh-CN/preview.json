@@ -56,6 +56,7 @@
     "openLabel": "在预览中打开 {{server}}",
     "openInBrowser": "在浏览器中打开",
     "openInBrowserLabel": "在浏览器中打开 {{server}}",
+    "browserFailed": "无法在浏览器中打开 {{server}}",
     "viaTunnel": "经由预览隧道",
     "frameTitle": "{{server}} 提供的页面",
     "backToServers": "返回服务器列表",

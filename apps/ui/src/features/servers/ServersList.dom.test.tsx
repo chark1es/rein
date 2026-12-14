@@ -5,9 +5,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalServersView, ThreadSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { emitLocalServersFrame } from "@/lib/client/frames";
 import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
-import { openForwardKeys, planFor, RETIRE_MS, serverPreview, stopAllForwards } from "./openServer";
+import {
+  GONE_GRACE_MS,
+  openForwardKeys,
+  planFor,
+  RETIRE_MS,
+  serverPreview,
+  stopAllForwards,
+} from "./openServer";
 import { SERVER_FRAME_SANDBOX } from "./ServerPage";
 import { ServersList } from "./ServersList";
 import { resetServersStore, type ServersState } from "./serversStore";
@@ -18,6 +27,8 @@ const client = vi.hoisted(() => {
     transport: "direct",
     /** Whether the computer answers a watch (with 5173 listed). */
     answers: false,
+    /** Whether the computer refuses a watch instead. */
+    rejects: false,
     tunnel: "available" as "available" | "turned_off",
   };
   const none = () => () => undefined;
@@ -39,28 +50,38 @@ const client = vi.hoisted(() => {
     sendBinary: () => undefined,
     // A forwarded page keeps its thread's list watched (ADR-158).
     request: (body: { request: { type: string; thread_id?: string | null } }) =>
-      state.answers && body.request.type === "watch" && body.request.thread_id
-        ? Promise.resolve({
-            type: "local_servers",
-            view: {
-              thread_id: body.request.thread_id,
-              servers: [
-                {
-                  port: 5173,
-                  all_interfaces: false,
-                  process_name: "node",
-                  pid: 42,
-                  source: { kind: "agent" },
-                },
-              ],
-              discovery: "on",
-              tunnel: state.tunnel,
-            },
-          })
-        : new Promise(() => undefined),
+      state.rejects && body.request.type === "watch"
+        ? Promise.reject(new Error("the computer could not list servers"))
+        : state.answers && body.request.type === "watch" && body.request.thread_id
+          ? Promise.resolve({
+              type: "local_servers",
+              view: {
+                thread_id: body.request.thread_id,
+                servers: [
+                  {
+                    port: 5173,
+                    all_interfaces: false,
+                    process_name: "node",
+                    pid: 42,
+                    source: { kind: "agent" },
+                  },
+                ],
+                discovery: "on",
+                tunnel: state.tunnel,
+              },
+            })
+          : new Promise(() => undefined),
   };
   return Object.assign(state, { fake });
 });
+
+// The system browser: records every address handed to it.
+const browser = vi.hoisted(() => ({ opened: [] as string[] }));
+vi.mock("@/lib/platform/openExternal", () => ({
+  openExternalUrl: async (url: string) => {
+    browser.opened.push(url);
+  },
+}));
 
 vi.mock("@/lib/store/appStore", async (original) => {
   const actual = await original<typeof import("@/lib/store/appStore")>();
@@ -133,12 +154,42 @@ function frameSources(container: HTMLElement): string[] {
 
 let roots: Root[] = [];
 
+/** The computer pushes `t1`'s list: 5173 while `listed`, and the tunnel's state. */
+function push({
+  listed = true,
+  tunnel = "available",
+}: {
+  listed?: boolean;
+  tunnel?: LocalServersView["tunnel"];
+} = {}) {
+  act(() =>
+    emitLocalServersFrame(client.fake, {
+      thread_id: "t1",
+      servers: listed
+        ? [
+            {
+              port: 5173,
+              all_interfaces: false,
+              process_name: "node",
+              pid: 42,
+              source: { kind: "agent" },
+            },
+          ]
+        : [],
+      discovery: "on",
+      tunnel,
+    }),
+  );
+}
+
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   client.sameComputer = true;
   client.transport = "direct";
   client.answers = false;
+  client.rejects = false;
   client.tunnel = "available";
+  browser.opened = [];
   shell.present = false;
   shell.next = 60000;
   shell.listens = 0;
@@ -361,6 +412,90 @@ describe("PreviewPanel with a server", () => {
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.textContent).toContain("preview tunnel is off");
     expect(shell.listens).toBe(0);
+    // Open in browser waits for the tunnel too.
+    expect(
+      button(container, "Open localhost:5173 in your browser")?.getAttribute("aria-disabled"),
+    ).toBe("true");
+
+    // The tunnel comes back on: the page opens a new forward by itself, with
+    // no Reload, and never loads the stored address.
+    push({ tunnel: "available" });
+    await settle();
+    expect(shell.listens).toBe(1);
+    expect(container.textContent).not.toContain("preview tunnel is off");
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe("http://127.0.0.1:60000/");
+    expect(getState().ui.preview?.server?.url).toBe("http://127.0.0.1:60000/");
+    expect(
+      button(container, "Open localhost:5173 in your browser")?.hasAttribute("aria-disabled"),
+    ).toBe(false);
+  });
+
+  it("says the list failed when the computer refuses the watch", async () => {
+    client.sameComputer = false;
+    shell.present = true;
+    client.rejects = true;
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    openPreview("localhost:5173", "t1", { port: 5173, url: "http://127.0.0.1:1/", via: "tunnel" });
+    const container = render(<Live thread={thread} />);
+    await settle();
+    expect(container.querySelector("iframe")).toBeNull();
+    const alert = container.querySelector(".q-pv-body [role='alert']");
+    const words = errorWords(toProtoError(new Error("the computer could not list servers")));
+    expect(alert?.textContent).toContain("localhost:5173");
+    expect(alert?.textContent).toContain(words.message);
+    expect(shell.listens).toBe(0);
+    expect(
+      button(container, "Open localhost:5173 in your browser")?.getAttribute("aria-disabled"),
+    ).toBe("true");
+  });
+
+  it("keeps Open in browser off until the computer has listed the thread's servers", async () => {
+    client.sameComputer = false;
+    shell.present = true;
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    openPreview("localhost:5173", "t1", { port: 5173, url: "http://127.0.0.1:1/", via: "tunnel" });
+    const container = render(<Live thread={thread} />);
+    await settle();
+    const open = button(container, "Open localhost:5173 in your browser");
+    expect(open?.getAttribute("aria-disabled")).toBe("true");
+    act(() => open?.click());
+    await settle();
+    expect(browser.opened).toEqual([]);
+  });
+
+  it("opens the browser on a live forward after a restart that outlasted the grace period", async () => {
+    vi.useFakeTimers();
+    client.sameComputer = false;
+    client.answers = true;
+    shell.present = true;
+    const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+    openPreview("localhost:5173", "t1", { port: 5173, url: "http://127.0.0.1:1/", via: "tunnel" });
+    const container = render(<Live thread={thread} />);
+    await settle();
+    const first = getState().ui.preview?.server?.url;
+    expect(first).toBe("http://127.0.0.1:60000/");
+
+    // The server stops for longer than the grace period: its forward stops.
+    push({ listed: false });
+    await act(() => vi.advanceTimersByTimeAsync(GONE_GRACE_MS + 500));
+    expect(shell.stops).toBe(1);
+    expect(openForwardKeys(client.fake as unknown as ReinClient)).toEqual([]);
+
+    // It restarts on the same port, and Open in browser is pressed without
+    // a Reload first: the browser gets a new forward, never the closed port.
+    push({ listed: true });
+    await settle();
+    const open = button(container, "Open localhost:5173 in your browser");
+    expect(open?.hasAttribute("aria-disabled")).toBe(false);
+    act(() => open?.click());
+    await settle();
+    expect(shell.listens).toBe(2);
+    expect(browser.opened).toEqual(["http://127.0.0.1:60001/"]);
+    // The page in the app moves to the live forward too.
+    expect(getState().ui.preview?.server?.url).toBe("http://127.0.0.1:60001/");
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe("http://127.0.0.1:60001/");
+    // The browser keeps that forward after the page stops showing.
+    expect(openForwardKeys(client.fake as unknown as ReinClient)).toEqual(["t1|5173"]);
   });
 });
 

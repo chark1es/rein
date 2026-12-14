@@ -6,7 +6,7 @@
 import "./servers.css";
 
 import { ExternalLinkIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
@@ -169,9 +169,5 @@ export function ServersList({ threadId, state }: { threadId: string; state: Serv
 /** The Servers list of `threadId`, watched while it shows. */
 export function ServersSection({ threadId }: { threadId: string }) {
   const state = useThreadServers(threadId);
-  // An opened page mounts at once and takes its forward before it retires.
-  useEffect(() => {
-    void import("./ServerPage").catch(() => undefined);
-  }, []);
   return <ServersList threadId={threadId} state={state} />;
 }

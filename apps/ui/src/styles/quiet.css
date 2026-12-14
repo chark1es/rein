@@ -364,7 +364,8 @@ body {
   background: var(--fill);
   color: var(--fg);
 }
-.q-ibtn[disabled] {
+.q-ibtn[disabled],
+.q-ibtn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
