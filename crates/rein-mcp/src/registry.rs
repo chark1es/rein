@@ -12,7 +12,7 @@
 //! ADR-012, so this is a storage-layout choice rather than a second system of
 //! record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -78,6 +78,50 @@ impl StoredTransport {
         }
     }
 
+    /// Whether `other` reaches the same endpoint: everything but where the
+    /// secret values are stored (ADR-149).
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        fn names(secrets: &[StoredSecret]) -> BTreeSet<&str> {
+            secrets.iter().map(|secret| secret.name.as_str()).collect()
+        }
+        match (self, other) {
+            (
+                Self::Stdio {
+                    command,
+                    args,
+                    cwd,
+                    env,
+                },
+                Self::Stdio {
+                    command: other_command,
+                    args: other_args,
+                    cwd: other_cwd,
+                    env: other_env,
+                },
+            ) => {
+                command == other_command
+                    && args == other_args
+                    && cwd == other_cwd
+                    && names(env) == names(other_env)
+            }
+            (
+                Self::Http { url, headers },
+                Self::Http {
+                    url: other_url,
+                    headers: other_headers,
+                },
+            )
+            | (
+                Self::Sse { url, headers },
+                Self::Sse {
+                    url: other_url,
+                    headers: other_headers,
+                },
+            ) => url == other_url && names(headers) == names(other_headers),
+            _ => false,
+        }
+    }
+
     /// The transport kind (`stdio`, `http`, `sse`).
     pub fn kind(&self) -> &'static str {
         match self {
@@ -110,6 +154,44 @@ pub struct ServerRecord {
     pub created_at: DateTime<Utc>,
     /// Last update time.
     pub updated_at: DateTime<Utc>,
+    /// Which upstream this is (ADR-149): an opaque id, new whenever the
+    /// endpoint changes (command, arguments, directory, URL, which variables
+    /// or headers it sends, or one of their values) and kept by a rename or a
+    /// move of its secrets to other storage keys. MCP Apps are bound to it,
+    /// and the computer that runs the server refuses an app whose revision is
+    /// no longer the one it runs. Never derived from a secret value.
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// A fresh upstream revision (ADR-149).
+pub fn new_revision() -> String {
+    format!("rev_{}", Uuid::now_v7().simple())
+}
+
+/// The revision a server written with `transport` gets (ADR-149).
+///
+/// It keeps `previous`'s when the server is the same one (same id) and its
+/// endpoint is the same: the same command, arguments, directory or URL and
+/// the same variable or header names, wherever their values are stored, and
+/// `values_changed` says no value changed. Anything else is a new upstream.
+pub fn next_revision(
+    previous: Option<&ServerRecord>,
+    id: &str,
+    transport: &StoredTransport,
+    values_changed: bool,
+) -> String {
+    match previous {
+        Some(previous)
+            if previous.id == id
+                && !values_changed
+                && !previous.revision.is_empty()
+                && previous.transport.same_endpoint(transport) =>
+        {
+            previous.revision.clone()
+        }
+        _ => new_revision(),
+    }
 }
 
 impl ServerRecord {
@@ -131,6 +213,7 @@ impl ServerRecord {
             imported_from,
             created_at: now,
             updated_at: now,
+            revision: new_revision(),
         }
     }
 }
@@ -165,8 +248,8 @@ pub trait RegistryStore: Send + Sync {
 
     /// Puts `record` in place of the server `old_id` in one step: the old
     /// row goes, the new one is written (it may take the old one's name),
-    /// and the old server's share grants move to it. Either all of it
-    /// happens or none (ADR-136 rule 4).
+    /// and the old server's share grants and MCP Apps switch (ADR-149) move
+    /// to it. Either all of it happens or none (ADR-136 rule 4).
     async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError>;
 
     /// Every share grant.
@@ -180,6 +263,23 @@ pub trait RegistryStore: Send + Sync {
 
     /// Removes every grant for a server.
     async fn remove_shares_for(&self, server_id: &str) -> Result<(), RegistryError>;
+
+    /// The switch keys of the servers whose MCP Apps are off on this
+    /// computer (ADR-149): `local:<server id>` for a server configured here,
+    /// `remote:<computer>/<name there>` for another computer's share, never
+    /// a name or alias here. Kept apart from the synced definition: it is a
+    /// choice about this computer's threads.
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError>;
+
+    /// Turns the MCP Apps of the server with switch key `key` on or off on
+    /// this computer.
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError>;
+}
+
+/// The key the MCP Apps switch of the server configured here with id `id`
+/// is saved under (ADR-149).
+pub(crate) fn local_apps_key(id: &str) -> String {
+    format!("local:{id}")
 }
 
 /// A registry failure.
@@ -204,6 +304,7 @@ pub enum RegistryError {
 pub struct MemoryRegistry {
     servers: Mutex<BTreeMap<String, ServerRecord>>,
     shares: Mutex<Vec<ShareRecord>>,
+    apps_off: Mutex<BTreeSet<String>>,
 }
 
 impl MemoryRegistry {
@@ -244,7 +345,13 @@ impl RegistryStore for MemoryRegistry {
         {
             return Err(RegistryError::Conflict(record.name.clone()));
         }
-        servers.insert(record.name.clone(), record.clone());
+        // A rename: the row under the old name goes.
+        servers.retain(|_, other| other.id != record.id);
+        let record = ServerRecord {
+            revision: revision_of(record),
+            ..record.clone()
+        };
+        servers.insert(record.name.clone(), record);
         Ok(())
     }
 
@@ -267,8 +374,14 @@ impl RegistryStore for MemoryRegistry {
         {
             return Err(RegistryError::Conflict(record.name.clone()));
         }
-        servers.remove(old_id);
-        servers.insert(record.id.clone(), record.clone());
+        servers.retain(|_, other| other.id != old_id && other.id != record.id);
+        servers.insert(
+            record.name.clone(),
+            ServerRecord {
+                revision: revision_of(record),
+                ..record.clone()
+            },
+        );
         drop(servers);
         for share in self
             .shares
@@ -278,6 +391,15 @@ impl RegistryStore for MemoryRegistry {
         {
             if share.server_id == old_id {
                 share.server_id = record.id.clone();
+            }
+        }
+        if old_id != record.id {
+            let mut off = self
+                .apps_off
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if off.remove(&local_apps_key(old_id)) {
+                off.insert(local_apps_key(&record.id));
             }
         }
         Ok(())
@@ -317,6 +439,37 @@ impl RegistryStore for MemoryRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|share| share.server_id != server_id);
         Ok(())
+    }
+
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError> {
+        Ok(self
+            .apps_off
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
+    }
+
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError> {
+        let mut set = self
+            .apps_off
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if off {
+            set.insert(key.to_owned());
+        } else {
+            set.remove(key);
+        }
+        Ok(())
+    }
+}
+
+/// The revision written with `record`: its own, or a fresh one for a record
+/// built without one, so no row is ever stored without a revision.
+fn revision_of(record: &ServerRecord) -> String {
+    if record.revision.is_empty() {
+        new_revision()
+    } else {
+        record.revision.clone()
     }
 }
 
@@ -382,6 +535,42 @@ impl SqliteRegistry {
         )
         .execute(&self.pool)
         .await?;
+        // Each server's upstream revision (ADR-149). A row from before it
+        // gets one now, once, and keeps it.
+        let columns = sqlx::query("PRAGMA table_info(mcp_servers)")
+            .fetch_all(&self.pool)
+            .await?;
+        if !columns.iter().any(|column| {
+            column
+                .try_get::<String, _>("name")
+                .is_ok_and(|name| name == "revision")
+        }) {
+            sqlx::query("ALTER TABLE mcp_servers ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+                .execute(&self.pool)
+                .await?;
+        }
+        for row in sqlx::query("SELECT id FROM mcp_servers WHERE revision = ''")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            sqlx::query("UPDATE mcp_servers SET revision = ? WHERE id = ? AND revision = ''")
+                .bind(new_revision())
+                .bind(row.try_get::<String, _>("id")?)
+                .execute(&self.pool)
+                .await?;
+        }
+        // Servers whose MCP Apps are off on this computer (ADR-149), by
+        // switch key. Unreleased builds kept them by name, which a share's
+        // alias here could pass to another server; those rows are dropped
+        // (every switch starts on again) rather than guessed at.
+        sqlx::query("DROP TABLE IF EXISTS mcp_apps_disabled")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS mcp_apps_off (server_key TEXT PRIMARY KEY NOT NULL)",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -397,8 +586,9 @@ impl SqliteRegistry {
     }
 
     /// Writes `record` on `conn` (inside the caller's transaction): by its
-    /// own id, or in place of `old_id`, which goes, its share grants moving
-    /// to `record` (a grant the new id already has wins). Refused when
+    /// own id, or in place of `old_id`, which goes, its share grants (a
+    /// grant the new id already has wins) and MCP Apps switch moving to
+    /// `record`. Refused when
     /// another server has the name. MCP sync uses it to write a server and
     /// its sync row in one transaction (ADR-136 rule 1).
     pub(crate) async fn write_record(
@@ -424,11 +614,11 @@ impl SqliteRegistry {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
+            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at, revision)\
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
              tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at, revision = excluded.revision",
         )
         .bind(&record.id)
         .bind(&record.name)
@@ -438,6 +628,7 @@ impl SqliteRegistry {
         .bind(&record.imported_from)
         .bind(record.created_at)
         .bind(record.updated_at)
+        .bind(revision_of(record))
         .execute(&mut *conn)
         .await?;
         if let Some(old_id) = old_id {
@@ -448,6 +639,18 @@ impl SqliteRegistry {
                 .await?;
             sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
                 .bind(old_id)
+                .execute(&mut *conn)
+                .await?;
+            // Its MCP Apps switch (ADR-149) moves with it too: the switch
+            // belongs to the server this computer keeps running, whatever
+            // id it now goes by. Off wins if both ids had a row.
+            sqlx::query("UPDATE OR IGNORE mcp_apps_off SET server_key = ? WHERE server_key = ?")
+                .bind(local_apps_key(&record.id))
+                .bind(local_apps_key(old_id))
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM mcp_apps_off WHERE server_key = ?")
+                .bind(local_apps_key(old_id))
                 .execute(&mut *conn)
                 .await?;
         }
@@ -464,6 +667,7 @@ impl SqliteRegistry {
             imported_from: row.try_get("imported_from")?,
             created_at: row.try_get::<DateTime<Utc>, _>("created_at")?,
             updated_at: row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            revision: row.try_get("revision")?,
         })
     }
 }
@@ -557,6 +761,28 @@ impl RegistryStore for SqliteRegistry {
             .await?;
         Ok(())
     }
+
+    async fn apps_off(&self) -> Result<BTreeSet<String>, RegistryError> {
+        let rows = sqlx::query("SELECT server_key FROM mcp_apps_off")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                row.try_get::<String, _>("server_key")
+                    .map_err(RegistryError::from)
+            })
+            .collect()
+    }
+
+    async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError> {
+        let query = if off {
+            "INSERT OR IGNORE INTO mcp_apps_off (server_key) VALUES (?)"
+        } else {
+            "DELETE FROM mcp_apps_off WHERE server_key = ?"
+        };
+        sqlx::query(query).bind(key).execute(&self.pool).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +819,21 @@ mod tests {
         let json = serde_json::to_string(&loaded).unwrap();
         assert!(!json.contains("ghp_"));
         assert!(json.contains("mcp/srv/env/TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn apps_switch_persists_per_key_in_sqlite() {
+        let registry = SqliteRegistry::open_memory().await.unwrap();
+        assert!(registry.apps_off().await.unwrap().is_empty());
+        let key = "remote:host_b/chart";
+        registry.set_apps_off(key, true).await.unwrap();
+        registry.set_apps_off(key, true).await.unwrap();
+        assert_eq!(
+            registry.apps_off().await.unwrap(),
+            BTreeSet::from([key.to_owned()])
+        );
+        registry.set_apps_off(key, false).await.unwrap();
+        assert!(registry.apps_off().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -660,6 +901,35 @@ mod tests {
         let shares = registry.list_shares().await.unwrap();
         assert_eq!(shares.len(), 1);
         assert_eq!(shares[0].server_id, "srv_new");
+    }
+
+    /// ADR-149: a server sync puts under another id keeps its MCP Apps
+    /// switch, in both stores; other servers' switches are untouched.
+    #[tokio::test]
+    async fn replace_moves_the_apps_switch() {
+        let stores: [Box<dyn RegistryStore>; 2] = [
+            Box::new(SqliteRegistry::open_memory().await.unwrap()),
+            Box::new(MemoryRegistry::new()),
+        ];
+        for registry in stores {
+            let old = record("linear");
+            registry.put(&old).await.unwrap();
+            registry
+                .set_apps_off(&local_apps_key(&old.id), true)
+                .await
+                .unwrap();
+            registry
+                .set_apps_off("remote:host_b/chart", true)
+                .await
+                .unwrap();
+            let mut new = record("linear");
+            new.id = "srv_new".into();
+            registry.replace(&old.id, &new).await.unwrap();
+            assert_eq!(
+                registry.apps_off().await.unwrap(),
+                BTreeSet::from([local_apps_key("srv_new"), "remote:host_b/chart".to_owned()])
+            );
+        }
     }
 
     #[test]

@@ -67,6 +67,7 @@ import {
   localHostId,
   type McpDetected,
   resolveMcpConflict,
+  setMcpAppsEnabled,
   setMcpEnabled,
   unshareMcpServer,
   useDetectedMcpImports,
@@ -1056,6 +1057,31 @@ export function McpPage() {
               </div>
               <ConflictCard server={server} />
             </div>
+
+            {/* An older daemon sends no switch: it has no apps (ADR-149). */}
+            {typeof server.apps_enabled === "boolean" ? (
+              <div className="q-sec">
+                <div className="q-sec-h">
+                  <h2>{t("mcp.apps.title")}</h2>
+                </div>
+                <div className="q-field">
+                  <div className="lab">
+                    <div className="t">{t("mcp.apps.label")}</div>
+                    <div className="s">{t("mcp.apps.hint")}</div>
+                  </div>
+                  <div className="ctl">
+                    <Toggle
+                      checked={server.apps_enabled}
+                      busy={
+                        pending[`${server.name}:apps`] === true || server.sync?.waiting === true
+                      }
+                      label={t("mcp.apps.toggle", { name: server.name })}
+                      onToggle={() => void setMcpAppsEnabled(server.name, !server.apps_enabled)}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             <SharedWithYou current={server} />
             <SharedFromHere server={server} />

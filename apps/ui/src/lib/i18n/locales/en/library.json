@@ -190,6 +190,13 @@
       "heldValuesTooLarge": "This server doesn't sync to your other computers: its secret values are too large to send (48 KB at most).",
       "heldDefinitionTooLarge": "This server doesn't sync to your other computers: its command, arguments or URL are too large to send. Shorten them to sync it.",
       "needsUpdate": "The rein-connect this computer uses doesn't sync MCP servers yet; it needs the update. Servers keep working here."
+    },
+    "apps": {
+      "title": "Apps",
+      "label": "Show its apps in threads",
+      "hint": "A tool that comes with an MCP App shows it under the tool call, sandboxed. Off hides them on this computer’s threads; the tools still run.",
+      "toggle": "Show {{name}}’s apps in threads",
+      "failed": "Couldn’t change {{name}}’s apps"
     }
   },
   "skills": {
