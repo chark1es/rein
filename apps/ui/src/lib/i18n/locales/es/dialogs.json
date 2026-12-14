@@ -92,7 +92,6 @@
     "chatTitle": "Nuevo chat",
     "close": "Cerrar el nuevo hilo",
     "back": "Atrás",
-    "changeProject": "Cambiar de proyecto",
     "changeProjectNamed": "Cambiar de proyecto ({{name}})",
     "chooseProject": "Elige un proyecto",
     "chooseFirst": "Elige primero un proyecto.",

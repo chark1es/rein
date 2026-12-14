@@ -36,3 +36,19 @@ describe("the draft composer's footer", () => {
     expect(quiet.slice(at, at + 200)).toMatch(/\.q-stash-label/);
   });
 });
+
+describe("the draft's retired strings", () => {
+  it("are gone from every language", () => {
+    for (const language of ["en", "zh-CN", "es", "ja"]) {
+      const catalogue = JSON.parse(
+        readFileSync(
+          new URL(`../../lib/i18n/locales/${language}/dialogs.json`, import.meta.url),
+          "utf8",
+        ),
+      );
+      // The header's "Change project" button and the old one-tag heading.
+      expect(catalogue.newThread.changeProject, language).toBeUndefined();
+      expect(catalogue.newThread.hero.project, language).toBeUndefined();
+    }
+  });
+});
