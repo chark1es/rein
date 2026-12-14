@@ -9,6 +9,7 @@
  */
 
 import { useSyncExternalStore } from "react";
+import type { MachineKey } from "@/lib/store/machines";
 import type { Forwarded } from "./address";
 import type { Viewport } from "./viewport";
 
@@ -19,8 +20,15 @@ export type TabOwner = "person" | "agent";
 
 /** Why a tab cannot show its page. */
 export type TabProblem =
-  /** The address is not a web page a tab may load. */
-  | { kind: "refused"; reason: "scheme" | "app_origin" | "invalid" }
+  /**
+   * The address is not a web page a tab may load, or not from this thread:
+   * `private` is this desktop's own network from a thread on another
+   * computer, `private_storage` an agent's tab where nothing can be kept private.
+   */
+  | {
+      kind: "refused";
+      reason: "scheme" | "app_origin" | "invalid" | "private" | "private_storage";
+    }
   /** The thread's computer cannot open its `localhost` here (ADR-158). */
   | {
       kind: "unreachable";
@@ -32,7 +40,11 @@ export type TabProblem =
         | "discoveryOff"
         | "unsupportedOs"
         | "notListed"
-        | "noList";
+        | "noList"
+        /** Another computer's `localhost` over HTTPS: forwards carry plain HTTP. */
+        | "https"
+        /** The thread's computer is no longer connected to this app. */
+        | "computerGone";
       port: number;
     }
   /** Anything else, in the words the error came with. */
@@ -41,6 +53,8 @@ export type TabProblem =
 export type BrowserTab = {
   id: string;
   threadId: string;
+  /** The thread's computer (null: the one in front, as in tests and demo mode). */
+  machine: MachineKey | null;
   owner: TabOwner;
   /** The address the bar shows (a forwarded page reads as `localhost:<port>`). */
   url: string;
@@ -85,6 +99,7 @@ export function addTab(
 ): TabsState | null {
   if (state.tabs.length >= MAX_TABS || findTab(state, tab.id)) return null;
   const full: BrowserTab = {
+    machine: null,
     title: "",
     loading: true,
     viewport: "fill",
@@ -125,7 +140,9 @@ export function patchTab(state: TabsState, id: string, patch: Partial<BrowserTab
   return {
     ...state,
     tabs: state.tabs.map((tab) =>
-      tab.id === id ? { ...tab, ...patch, id, threadId: tab.threadId } : tab,
+      tab.id === id
+        ? { ...tab, ...patch, id, threadId: tab.threadId, machine: tab.machine, owner: tab.owner }
+        : tab,
     ),
   };
 }

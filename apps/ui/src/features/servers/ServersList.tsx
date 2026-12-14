@@ -6,11 +6,12 @@
 import "./servers.css";
 
 import { ExternalLinkIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
 import type { LocalServer, LocalServersView } from "@/gen";
+import { takeServerLink } from "@/lib/browserLinks";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/platform/openExternal";
@@ -67,13 +68,13 @@ function ServerRow({
   const blocked = plan.kind === "blocked";
   const phone = isPhoneApp();
 
-  const open = async (where: "here" | "browser") => {
+  const open = async (where: "here" | "browser", route = "") => {
     setBusy(true);
     setError(null);
     try {
       const preview = await serverPreview(getClient(), threadId, server, plan, where);
       if (where === "browser") await openExternalUrl(preview.url);
-      else openPreview(label, threadId, preview);
+      else openPreview(label, threadId, route ? { ...preview, route } : preview);
     } catch (caught) {
       const words = errorWords(toProtoError(caught));
       setError(words.hint ? `${words.message} ${words.hint}` : words.message);
@@ -81,6 +82,16 @@ function ServerRow({
       setBusy(false);
     }
   };
+
+  // A `localhost` link clicked in the thread opens its server here, at the
+  // link's own page, when it may open (ADR-148).
+  const openRef = useRef(open);
+  openRef.current = open;
+  useEffect(() => {
+    if (blocked) return;
+    const link = takeServerLink(threadId, server.port);
+    if (link) void openRef.current("here", link.route);
+  }, [blocked, threadId, server.port]);
 
   return (
     <li className="q-srv-row">

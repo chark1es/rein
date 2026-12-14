@@ -145,6 +145,8 @@ export type ServerPreview = {
   url: string;
   /** `tunnel` when the page comes through a forward; `demo` in demo mode. */
   via: "local" | "tunnel" | "demo";
+  /** The page's path, query and hash on the server (a clicked link's), if not its root. */
+  route?: string;
 };
 
 export type ThreadFilterState = {
@@ -1437,6 +1439,21 @@ export function openPreview(path: string, threadId?: ThreadId, server?: ServerPr
   });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: { threadId: target, path } }));
+  }
+}
+
+/**
+ * Shows the Preview tab's server list for the thread in front, with no
+ * file or server page open: a `localhost` link clicked where there is no
+ * built-in browser (ADR-148). A phone hears the event and opens its sheet.
+ */
+export function showServerList(threadId: ThreadId): void {
+  const state = getState();
+  const layout = claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "preview" });
+  writeLayout(layout);
+  setState({ ...state, ui: { ...state.ui, preview: null, previewExpanded: false, layout } });
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: { threadId } }));
   }
 }
 

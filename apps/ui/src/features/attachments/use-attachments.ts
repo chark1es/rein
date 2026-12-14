@@ -6,6 +6,7 @@ import {
   onThreadDraftDiscarded,
   onThreadDraftMoved,
 } from "@/lib/drafts";
+import type { ReinClient } from "@/lib/client/client";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
@@ -276,11 +277,16 @@ function newItemKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${taskCounter}-${Math.random().toString(36).slice(2)}`;
 }
 
-function uploadTask(file: File, data?: string, key?: string): DraftTask {
+function uploadTask(
+  file: File,
+  data?: string,
+  key?: string,
+  client: ReinClient = getClient(),
+): DraftTask {
   const task: DraftTask = {
     key: key ?? newItemKey("att"),
     file,
-    uploader: new AttachmentUploader(getClient(), file),
+    uploader: new AttachmentUploader(client, file),
     previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
     invalid: validateFile(file),
     ...(data !== undefined ? { data } : {}),
@@ -454,15 +460,20 @@ export function replaceAttachmentFile(
 /**
  * Adds files to a tray from outside its composer (the browser's picked
  * element or screenshot, ADR-148), mounted or not, as a pick or a paste
- * would. Returns the new chips' item keys; files past the tray's limit are
- * left out.
+ * would. `client` is the computer the files are for, bound when the capture
+ * started, never whichever is in front once it ends. Returns the new chips'
+ * item keys; files past the tray's limit are left out.
  */
-export function addAttachmentFiles(trayKey: string, files: readonly File[]): string[] {
+export function addAttachmentFiles(
+  trayKey: string,
+  files: readonly File[],
+  client: ReinClient,
+): string[] {
   if (files.length === 0) return [];
   hydrate(trayKey);
   const current = draftsByThread.get(trayKey) ?? NO_TASKS;
   const room = Math.max(0, MAX_ATTACHMENTS - current.length);
-  const accepted = files.slice(0, room).map((file) => uploadTask(file));
+  const accepted = files.slice(0, room).map((file) => uploadTask(file, undefined, undefined, client));
   if (accepted.length === 0) return [];
   for (const task of accepted) {
     if (task.invalid) continue;

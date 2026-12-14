@@ -11,7 +11,7 @@
  */
 
 import { secretShell } from "@/lib/platform/secrets";
-import { getState, PREVIEW_EVENT, setPanelTab } from "@/lib/store/appStore";
+import { getState, setPanelTab, showServerList } from "@/lib/store/appStore";
 
 /** Whether `href` is an `http(s)` address on this computer's loopback. */
 export function isLocalLink(href: string | undefined): boolean {
@@ -40,9 +40,42 @@ export function openLocalLink(href: string): boolean {
     for (const listener of [...listeners]) listener();
     return true;
   }
-  setPanelTab("preview");
-  window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: { threadId } }));
+  // Whatever the Preview tab showed gives way to the thread's servers, and
+  // the server the link names opens there, at the link's own page.
+  const link = serverLink(href);
+  serverPending = link ? { threadId, ...link, at: Date.now() } : null;
+  showServerList(threadId);
   return true;
+}
+
+/** The port and the page (path, query, hash) a local link names. */
+export function serverLink(href: string): { port: number; route: string } | null {
+  try {
+    const url = new URL(href.trim());
+    const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+    const route = `${url.pathname}${url.search}${url.hash}`;
+    return { port, route: route === "/" ? "" : route };
+  } catch {
+    return null;
+  }
+}
+
+type ServerPending = { threadId: string; port: number; route: string; at: number };
+
+/** How long a clicked link waits for its server to be listed. */
+const SERVER_LINK_WAIT_MS = 15_000;
+let serverPending: ServerPending | null = null;
+
+/**
+ * The server page a clicked link asked the server list to open for
+ * `threadId` on `port`, if any; it is used up.
+ */
+export function takeServerLink(threadId: string, port: number): { route: string } | null {
+  if (serverPending && Date.now() - serverPending.at > SERVER_LINK_WAIT_MS) serverPending = null;
+  if (serverPending?.threadId !== threadId || serverPending.port !== port) return null;
+  const route = serverPending.route;
+  serverPending = null;
+  return { route };
 }
 
 /** The link waiting for `threadId`'s Browser tab, if any; it is used up. */

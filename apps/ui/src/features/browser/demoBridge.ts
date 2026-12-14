@@ -138,13 +138,14 @@ export function demoBrowserBridge(): BrowserBridge {
   };
   return {
     kind: "demo",
-    capabilities: async () => ({ supported: true, screenshots: true }),
+    capabilities: async () => ({ supported: true, screenshots: true, private_tabs: true }),
     open: async (id, url) => {
       const tab: DemoTab = { history: [url], index: 0, host: null, api: null };
       tabs.set(id, tab);
       show(id, tab);
     },
     layout: async () => undefined,
+    policy: async () => undefined,
     navigate: async (id, url) => {
       const tab = tabOf(id);
       tab.history = [...tab.history.slice(0, tab.index + 1), url];

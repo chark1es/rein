@@ -45,6 +45,7 @@
     "start": "在截图上标注",
     "failed": "无法截取页面。请重新加载后再试。"
   },
+  "computerChanged": "截图完成前另一台电脑切换到了前台，因此没有添加任何内容。请重试。",
   "agent": {
     "using": "{{harness}} 正在使用此标签页。",
     "usingUnnamed": "智能体正在使用此标签页。",
@@ -75,10 +76,20 @@
       "title": "不是有效地址",
       "body": "请检查地址后再试。"
     },
+    "private": {
+      "title": "该地址位于这台电脑的网络中",
+      "body": "此线程运行在 {{computer}} 上，因此它的标签页不会打开这台电脑自身网络中的地址。"
+    },
+    "private_storage": {
+      "title": "无法在此打开智能体的标签页",
+      "body": "这台电脑无法确保智能体的标签页不保存任何数据，因此不会打开它。"
+    },
     "unreachable": {
       "title": "无法在此打开 localhost:{{port}}",
-      "notListed": "localhost:{{port}} 不是此线程在 {{computer}} 上的服务器。从其他设备访问时，标签页只能连接该线程启动的服务器，它们列在“预览”标签页中。",
-      "noList": "{{computer}} 没有列出此线程的服务器。它可能需要更新 rein，或者已离线。"
+      "notListed": "localhost:{{port}} 不是此线程在 {{computer}} 上的服务器。其他设备上的标签页和智能体的标签页只能连接该线程启动的服务器，它们列在“预览”标签页中。",
+      "noList": "{{computer}} 没有列出此线程的服务器。它可能需要更新 rein，或者已离线。",
+      "https": "另一台电脑的 localhost 在这里只能通过 http 打开。请改用 http://localhost:{{port}}。",
+      "computerGone": "此线程的电脑已不再连接。请重新连接后再试。"
     },
     "failed": {
       "title": "页面未能打开"

@@ -45,6 +45,7 @@
     "start": "Draw on a screenshot",
     "failed": "The page could not be captured. Reload it and try again."
   },
+  "computerChanged": "Another computer came to the front before the capture finished, so nothing was added. Try again.",
   "agent": {
     "using": "{{harness}} is using this tab.",
     "usingUnnamed": "The agent is using this tab.",
@@ -75,10 +76,20 @@
       "title": "Not an address",
       "body": "Check the address and try again."
     },
+    "private": {
+      "title": "That address is on this computer's network",
+      "body": "This thread runs on {{computer}}, so its tabs don't open addresses on this computer's own network."
+    },
+    "private_storage": {
+      "title": "An agent's tab can't open here",
+      "body": "This computer can't keep an agent's tab from storing anything, so it doesn't open one."
+    },
     "unreachable": {
       "title": "localhost:{{port}} can't open here",
-      "notListed": "localhost:{{port}} is not one of this thread's servers on {{computer}}. From another device, a tab reaches only the servers the thread started. They are listed in the Preview tab.",
-      "noList": "{{computer}} did not list this thread's servers. It may need a newer rein, or it may be offline."
+      "notListed": "localhost:{{port}} is not one of this thread's servers on {{computer}}. A tab from another device, and an agent's tab, reach only the servers the thread started. They are listed in the Preview tab.",
+      "noList": "{{computer}} did not list this thread's servers. It may need a newer rein, or it may be offline.",
+      "https": "Another computer's localhost opens here over plain http only. Try http://localhost:{{port}} instead.",
+      "computerGone": "This thread's computer is no longer connected. Reconnect it, then try again."
     },
     "failed": {
       "title": "The page did not open"

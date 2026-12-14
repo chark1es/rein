@@ -6,6 +6,14 @@
  * tab loads it directly; from another computer it loads through a local
  * forward of the preview tunnel (ADR-158), only for a port the thread's
  * server list names, and the address bar keeps showing `localhost:<port>`.
+ *
+ * Each tab belongs to its thread's computer, and its pages may go only where
+ * a navigation policy says (`NavPolicy`), which the shell holds and checks on
+ * every navigation, not just the addresses typed here. When the shell
+ * refuses a page's own move to `localhost` (`not_forwarded`), this routes it
+ * through the thread's forward when the port is listed. History keeps the
+ * thread's addresses (`localhost:<port>`), so Back and Reload find a live
+ * forward even after the one a page used has closed.
  */
 
 import { threadTrayKey } from "@/features/attachments/persistence";
@@ -15,16 +23,32 @@ import { holdServers, latestServers, serversStatus } from "@/features/servers/se
 import type { LocalServersView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { appendToComposer, getClient, getState } from "@/lib/store/appStore";
-import { type Forwarded, loadUrl, loopbackPort, normaliseAddress, shownUrl } from "./address";
+import {
+  appendToComposer,
+  clientFor,
+  frontMachine,
+  getClient,
+  sliceFor,
+} from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+import {
+  type Forwarded,
+  isPrivateUrl,
+  loadUrl,
+  logicalUrl,
+  loopbackPort,
+  normaliseAddress,
+} from "./address";
 import {
   type BrowserBridge,
+  type NavPolicy,
   nativeBrowserBridge,
   refusalCode,
   type TabEvent,
   type TabLayout,
 } from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
+import { lockScript } from "./pageRuntime";
 import {
   captureName,
   cropImage,
@@ -35,6 +59,7 @@ import {
 } from "./pick";
 import {
   addTab,
+  type BrowserTab,
   findTab,
   frontTab,
   getTabs,
@@ -64,6 +89,11 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
   cached = bridge;
   releases.clear();
   placements.clear();
+  forwardHistory.clear();
+  agentPorts.clear();
+  lockNonces.clear();
+  stage = null;
+  lastStage = null;
   if (bridge) start(bridge);
 }
 
@@ -80,18 +110,45 @@ function start(bridge: BrowserBridge): void {
 const releases = new Map<string, () => void>();
 /** Each tab's last placement, kept while it is hidden. */
 const placements = new Map<string, TabLayout>();
+/**
+ * Every forward each tab loaded through: its local origin and the server's
+ * port. History and reload turn a page on one back into the thread's address.
+ */
+const forwardHistory = new Map<string, Map<string, number>>();
+/** The loopback ports an agent's tab on its own computer may load: listed ones it asked for. */
+const agentPorts = new Map<string, Set<number>>();
+/** Each agent's tab's lock nonce, which its frames recognise each other by. */
+const lockNonces = new Map<string, string>();
 
 function release(tabId: string): void {
   releases.get(tabId)?.();
   releases.delete(tabId);
 }
 
-type Target = { load: string; shown: string; forwarded: Forwarded | null };
+function forgetTab(tabId: string): void {
+  release(tabId);
+  placements.delete(tabId);
+  forwardHistory.delete(tabId);
+  agentPorts.delete(tabId);
+  lockNonces.delete(tabId);
+}
+
+type Target = {
+  load: string;
+  shown: string;
+  forwarded: Forwarded | null;
+  policy: NavPolicy;
+};
 
 class Unreachable extends Error {
   constructor(readonly problem: TabProblem) {
     super(problem.kind);
   }
+}
+
+/** The client of a tab's computer, or null when it is no longer connected. */
+function clientOf(tab: Pick<BrowserTab, "machine">): ReinClient | null {
+  return tab.machine === null ? getClient() : clientFor(tab.machine);
 }
 
 /** The thread's server list, waiting a few seconds for a first answer. */
@@ -114,48 +171,142 @@ function serversView(client: ReinClient, threadId: string): Promise<LocalServers
   });
 }
 
-/** Where `shown` loads for a tab of `threadId`, opening a forward when needed. */
-async function target(threadId: string, shown: string, tabId: string): Promise<Target> {
-  const port = loopbackPort(shown);
-  const client = getClient();
-  if (port === null || client.isMock || client.sameComputer) {
-    return { load: shown, shown, forwarded: null };
-  }
+/** The thread's server list, or why there is none (`port` is the one asked about). */
+async function serverList(
+  client: ReinClient,
+  threadId: string,
+  port: number,
+): Promise<LocalServersView> {
   const view = await serversView(client, threadId);
-  if (!view) {
-    const status = serversStatus(client, threadId);
-    if (status.status === "error" && status.error) {
-      throw new Unreachable({ kind: "failed", message: errorWords(status.error).message });
-    }
-    throw new Unreachable({ kind: "unreachable", reason: "noList", port });
+  if (view) return view;
+  const status = serversStatus(client, threadId);
+  if (status.status === "error" && status.error) {
+    throw new Unreachable({ kind: "failed", message: errorWords(status.error).message });
   }
+  throw new Unreachable({ kind: "unreachable", reason: "noList", port });
+}
+
+function requireListed(view: LocalServersView, port: number): void {
+  if (!view.servers.some((server) => server.port === port)) {
+    throw new Unreachable({ kind: "unreachable", reason: "notListed", port });
+  }
+}
+
+/** Anything at all: a person's tab on a thread of this computer, or demo mode. */
+const OPEN_POLICY: NavPolicy = { any_loopback: true, loopback_ports: [], private: true };
+
+function agentPolicy(tabId: string): NavPolicy {
+  return { any_loopback: false, loopback_ports: [...(agentPorts.get(tabId) ?? [])], private: true };
+}
+
+/** A thread on another computer: none of this desktop's own, except `forward`. */
+function remotePolicy(forward: number | null): NavPolicy {
+  return {
+    any_loopback: false,
+    loopback_ports: forward === null ? [] : [forward],
+    private: false,
+  };
+}
+
+function forwardPort(forwarded: Forwarded): number | null {
+  try {
+    const port = new URL(forwarded.origin).port;
+    return port ? Number(port) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where `shown` loads for `tab` and the policy its pages get, opening a
+ * forward when the thread is on another computer.
+ */
+async function target(tab: BrowserTab, shown: string): Promise<Target> {
+  const client = clientOf(tab);
+  const port = loopbackPort(shown);
+  if (!client) {
+    throw new Unreachable({ kind: "unreachable", reason: "computerGone", port: port ?? 0 });
+  }
+  if (client.isMock) return { load: shown, shown, forwarded: null, policy: OPEN_POLICY };
+  const remote = !client.sameComputer;
+  if (port === null) {
+    if (remote && isPrivateUrl(shown)) throw new Unreachable({ kind: "refused", reason: "private" });
+    const policy = remote
+      ? remotePolicy(null)
+      : tab.owner === "agent"
+        ? agentPolicy(tab.id)
+        : OPEN_POLICY;
+    return { load: shown, shown, forwarded: null, policy };
+  }
+  if (!remote) {
+    // On its own computer a person's tab opens any localhost; an agent's
+    // only the servers its thread started.
+    if (tab.owner === "person") return { load: shown, shown, forwarded: null, policy: OPEN_POLICY };
+    requireListed(await serverList(client, tab.threadId, port), port);
+    const ports = agentPorts.get(tab.id) ?? new Set<number>();
+    ports.add(port);
+    agentPorts.set(tab.id, ports);
+    return { load: shown, shown, forwarded: null, policy: agentPolicy(tab.id) };
+  }
+  // Forwards carry plain HTTP; an HTTPS page is refused, never rewritten.
+  if (new URL(shown).protocol !== "http:") {
+    throw new Unreachable({ kind: "unreachable", reason: "https", port });
+  }
+  const view = await serverList(client, tab.threadId, port);
   const plan = planFor(client, view);
   if (plan.kind === "blocked") {
     throw new Unreachable({ kind: "unreachable", reason: plan.reason, port });
   }
-  if (!view.servers.some((server) => server.port === port)) {
-    throw new Unreachable({ kind: "unreachable", reason: "notListed", port });
-  }
-  const preview = await serverPreview(client, threadId, { port }, plan);
+  requireListed(view, port);
+  const preview = await serverPreview(client, tab.threadId, { port }, plan);
   const forwarded: Forwarded = { port, origin: new URL(preview.url).origin };
   // The tab shows the page: the forward stays while it does.
-  const previous = releases.get(tabId);
-  releases.set(tabId, showForwardedPage(client, threadId, port));
+  const previous = releases.get(tab.id);
+  releases.set(tab.id, showForwardedPage(client, tab.threadId, port));
   previous?.();
-  return { load: loadUrl(shown, forwarded), shown, forwarded };
+  const history = forwardHistory.get(tab.id) ?? new Map<string, number>();
+  history.set(forwarded.origin, port);
+  forwardHistory.set(tab.id, history);
+  return {
+    load: loadUrl(shown, forwarded),
+    shown,
+    forwarded,
+    policy: remotePolicy(forwardPort(forwarded)),
+  };
 }
 
 function problemOf(caught: unknown): TabProblem {
   if (caught instanceof Unreachable) return caught.problem;
   const code = refusalCode(caught);
-  if (code === "scheme" || code === "app_origin" || code === "invalid") {
+  if (
+    code === "scheme" ||
+    code === "app_origin" ||
+    code === "invalid" ||
+    code === "private" ||
+    code === "private_storage"
+  ) {
     return { kind: "refused", reason: code };
   }
   const words = errorWords(toProtoError(caught));
   return { kind: "failed", message: words.hint ? `${words.message} ${words.hint}` : words.message };
 }
 
-const HIDDEN: TabLayout = { x: 0, y: 0, width: 1, height: 1, zoom: 1, visible: false };
+/** A page size worth laying out and capturing before a tab is first on screen. */
+const DEFAULT_SIZE = { width: 1280, height: 800 };
+/** The last place the Browser tab showed a page, kept after it hides. */
+let lastStage: Rect | null = null;
+
+/**
+ * Where a tab sits while hidden: its last place, or the Browser tab's last
+ * page area (else 1280 × 800), so an agent's page in the background lays out
+ * and captures at a real size. Visibility is apart from geometry.
+ */
+function hiddenLayout(tabId: string): TabLayout {
+  const previous = placements.get(tabId);
+  if (previous) return { ...previous, visible: false };
+  const size = lastStage ?? { x: 0, y: 0, ...DEFAULT_SIZE };
+  return { x: size.x, y: size.y, width: size.width, height: size.height, zoom: 1, visible: false };
+}
 
 /** Loads `shown` in a tab, opening its page in the shell the first time. */
 async function load(tabId: string, shown: string): Promise<void> {
@@ -164,7 +315,7 @@ async function load(tabId: string, shown: string): Promise<void> {
   if (!bridge || !tab) return;
   setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
   try {
-    const next = await target(tab.threadId, shown, tabId);
+    const next = await target(tab, shown);
     // Closed or moved on while the forward opened.
     const current = findTab(getTabs(), tabId);
     if (!current || current.url !== shown) return;
@@ -173,14 +324,17 @@ async function load(tabId: string, shown: string): Promise<void> {
     // its open answers, and it must already read as the server's address.
     setTabs((state) => patchTab(state, tabId, { forwarded: next.forwarded }));
     if (current.live) {
+      // The policy first: the page may only then go where it is told.
+      await bridge.policy(tabId, next.policy);
       await bridge.navigate(tabId, next.load);
     } else {
-      await bridge.open(
-        tabId,
-        next.load,
-        current.owner === "agent",
-        placements.get(tabId) ?? HIDDEN,
-      );
+      const layout = hiddenLayout(tabId);
+      placements.set(tabId, layout);
+      await bridge.open(tabId, next.load, layout, {
+        ephemeral: current.owner === "agent",
+        policy: next.policy,
+        initScript: current.owner === "agent" ? agentLock(tabId) : null,
+      });
     }
     setTabs((state) => patchTab(state, tabId, { live: true }));
     if (!current.live) relayout();
@@ -191,16 +345,24 @@ async function load(tabId: string, shown: string): Promise<void> {
 
 export type OpenResult = { ok: true; tabId: string } | { ok: false; reason: "address" | "full" };
 
-/** Opens a tab for `threadId` on `address` (what the person typed or an agent asked for). */
+/**
+ * Opens a tab for `threadId` on `address` (what the person typed or an agent
+ * asked for). `machine` is the thread's computer: the one in front unless an
+ * agent's host says otherwise.
+ */
 export function openTab(
   threadId: string,
   address: string,
-  { owner = "person", front = true }: { owner?: TabOwner; front?: boolean } = {},
+  {
+    owner = "person",
+    front = true,
+    machine = frontMachine(),
+  }: { owner?: TabOwner; front?: boolean; machine?: MachineKey | null } = {},
 ): OpenResult {
   const parsed = normaliseAddress(address);
   if (!parsed.ok) return { ok: false, reason: "address" };
   const id = newTabId();
-  const next = addTab(getTabs(), { id, threadId, owner, url: parsed.url }, { front });
+  const next = addTab(getTabs(), { id, threadId, owner, machine, url: parsed.url }, { front });
   if (!next) return { ok: false, reason: "full" };
   setTabs(next);
   void load(id, parsed.url);
@@ -217,8 +379,7 @@ export function navigateTab(tabId: string, address: string): boolean {
 
 export function closeTab(tabId: string): void {
   const bridge = browserBridge();
-  release(tabId);
-  placements.delete(tabId);
+  forgetTab(tabId);
   setTabs((state) => removeTab(state, tabId));
   void bridge?.close(tabId).catch(() => undefined);
   relayout();
@@ -241,11 +402,15 @@ export async function goForward(tabId: string): Promise<void> {
     .catch(() => undefined);
 }
 
-/** Reloads a tab; one whose page never opened is loaded again from scratch. */
+/**
+ * Reloads a tab. A page on another computer's server loads again through a
+ * live forward (the one it used may have closed), and one whose page never
+ * opened is loaded again from scratch.
+ */
 export async function reloadTab(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
   if (!tab) return;
-  if (!tab.live || tab.problem?.kind === "unreachable") {
+  if (!tab.live || tab.problem?.kind === "unreachable" || tab.forwarded) {
     await load(tabId, tab.url);
     return;
   }
@@ -273,6 +438,7 @@ let stage: Stage = null;
  */
 export function setStage(next: Stage): void {
   stage = next;
+  if (next) lastStage = next.rect;
   relayout();
 }
 
@@ -305,7 +471,7 @@ function relayout(): void {
     const layout: TabLayout =
       shown && stage
         ? { ...placePage(stage.rect, tab.viewport), visible: true }
-        : { ...(previous ?? HIDDEN), visible: false };
+        : hiddenLayout(tab.id);
     if (sameLayout(previous, layout)) continue;
     placements.set(tab.id, layout);
     void bridge.layout(tab.id, layout).catch(() => undefined);
@@ -314,40 +480,86 @@ function relayout(): void {
 
 // What the shell reports.
 
+/** The thread's address for a page the tab loaded, through any forward it used. */
+function shownFor(tab: BrowserTab, loaded: string): string {
+  const history = forwardHistory.get(tab.id);
+  if (!history) return loaded;
+  const url = (() => {
+    try {
+      return new URL(loaded);
+    } catch {
+      return null;
+    }
+  })();
+  if (!url || !history.has(url.origin)) return loaded;
+  return logicalUrl(loaded, history);
+}
+
 function onShellEvent(event: TabEvent): void {
   const tab = findTab(getTabs(), event.tab);
   if (!tab) return;
   switch (event.kind) {
     case "loading":
       setTabs((state) =>
-        patchTab(state, tab.id, { loading: true, url: shownUrl(event.url, tab.forwarded) }),
+        patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }),
       );
+      // A new document starts locked; the person who has control keeps it.
+      if (tab.owner === "agent" && tab.control === "person") void applyLock(tab.id, false);
       return;
     case "loaded":
       setTabs((state) =>
-        patchTab(state, tab.id, { loading: false, url: shownUrl(event.url, tab.forwarded) }),
+        patchTab(state, tab.id, { loading: false, url: shownFor(tab, event.url) }),
       );
-      // A new page has no lock: put it back while the agent has the tab.
-      if (tab.owner === "agent" && tab.control === "agent") void applyLock(tab.id, true);
+      void applyLock(tab.id, tab.owner === "agent" && tab.control === "agent");
       return;
     case "title":
       setTabs((state) => patchTab(state, tab.id, { title: event.title }));
       return;
     case "new_window":
-      // A link that asks for a new window opens a tab beside its page.
-      openTab(tab.threadId, shownUrl(event.url, tab.forwarded), { owner: tab.owner });
+      // A link that asks for a new window opens a tab beside its page, on
+      // the same computer and for the same owner.
+      openTab(tab.threadId, shownFor(tab, event.url), { owner: tab.owner, machine: tab.machine });
       return;
     case "blocked":
-      setTabs((state) =>
-        patchTab(state, tab.id, {
-          problem: {
-            kind: "refused",
-            reason: event.reason === "app_origin" ? "app_origin" : "scheme",
-          },
-        }),
-      );
+      void onBlocked(tab, event);
       return;
   }
+}
+
+/**
+ * Whether a cancelled navigation was the page's own: Windows says so; macOS
+ * asks about every frame without saying whose, so a URL one of the page's
+ * frames loads is taken as that frame's.
+ */
+async function isTopNavigation(tabId: string, url: string, top: boolean | null | undefined) {
+  if (typeof top === "boolean") return top;
+  try {
+    const answer = (await browserBridge()?.call(tabId, "frameOf", { url })) as {
+      frame?: boolean;
+    } | null;
+    return answer?.frame !== true;
+  } catch {
+    return true;
+  }
+}
+
+async function onBlocked(tab: BrowserTab, event: Extract<TabEvent, { kind: "blocked" }>) {
+  // A frame's refused load leaves the page as it is.
+  if (!(await isTopNavigation(tab.id, event.url, event.top))) return;
+  if (!findTab(getTabs(), tab.id)) return;
+  if (event.reason === "not_forwarded") {
+    // A link, redirect or history entry to the thread's `localhost`: route
+    // it through the thread's forward when its server is listed.
+    await load(tab.id, logicalUrl(event.url, forwardHistory.get(tab.id)));
+    return;
+  }
+  const reason =
+    event.reason === "app_origin" || event.reason === "private" || event.reason === "invalid"
+      ? event.reason
+      : "scheme";
+  setTabs((state) =>
+    patchTab(state, tab.id, { loading: false, problem: { kind: "refused", reason } }),
+  );
 }
 
 // The agent's tabs.
@@ -357,6 +569,19 @@ let lockLabel = "";
 /** The words the lock shows over an agent's page (set by the pane in the active language). */
 export function setLockLabel(label: string): void {
   lockLabel = label;
+}
+
+function nonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** The document-start lock of an agent's tab, made once per tab. */
+function agentLock(tabId: string): string {
+  const value = lockNonces.get(tabId) ?? nonce();
+  lockNonces.set(tabId, value);
+  return lockScript(value, lockLabel);
 }
 
 async function applyLock(tabId: string, on: boolean): Promise<void> {
@@ -418,9 +643,37 @@ export async function pickElement(
   }
 }
 
-function trayKeyOf(threadId: string): string | null {
-  const thread = getState().threads[threadId];
-  return thread ? threadTrayKey(thread.host, threadId) : null;
+/** The thread's computer changed (or went) while a capture ran: nothing was added. */
+export class ComputerChanged extends Error {
+  constructor() {
+    super("computerChanged");
+  }
+}
+
+/**
+ * The computer a capture is for, bound when it starts: the tab's computer,
+ * its client, and its thread's draft tray there. Null when the tab's
+ * computer is not connected or not in front.
+ */
+type CaptureTarget = {
+  machine: MachineKey;
+  client: ReinClient;
+  tray: string;
+  threadId: string;
+};
+
+function captureTarget(tab: BrowserTab): CaptureTarget | null {
+  const machine = tab.machine ?? frontMachine();
+  const client = clientOf(tab);
+  if (!client || machine !== frontMachine()) return null;
+  const thread = sliceFor(machine)?.threads[tab.threadId];
+  if (!thread) return null;
+  return { machine, client, tray: threadTrayKey(thread.host, tab.threadId), threadId: tab.threadId };
+}
+
+/** Whether the computer a capture started for is still connected, the same client, and in front. */
+function stillThere(target: CaptureTarget): boolean {
+  return clientFor(target.machine) === target.client && frontMachine() === target.machine;
 }
 
 /** A PNG of what the tab shows. */
@@ -433,34 +686,42 @@ export async function capture(tabId: string): Promise<Blob> {
 
 /**
  * Adds a picked element to its thread's draft: a block of text naming it,
- * and a crop of the page around it when the page can be captured.
+ * and a crop of the page around it when the page can be captured. Both go
+ * to the computer the pick was for; if that computer went or another came
+ * to the front meanwhile, nothing is added (`ComputerChanged`).
  */
 export async function attachPicked(tabId: string, element: PickedElement): Promise<void> {
   const tab = findTab(getTabs(), tabId);
   if (!tab) return;
-  appendToComposer(tab.threadId, pickedText(element, tab.forwarded));
-  const tray = trayKeyOf(tab.threadId);
-  if (!tray) return;
+  const bound = captureTarget(tab);
+  if (!bound) throw new ComputerChanged();
+  let file: File | null = null;
   try {
     const image = await capture(tabId);
     const bitmap = await createImageBitmap(image);
     const rect = cropRect(element, bitmap.width, bitmap.height);
     bitmap.close();
-    if (!rect) return;
-    const file = await cropImage(image, rect, captureName("element", tab.url));
-    addAttachmentFiles(tray, [file]);
+    if (rect) file = await cropImage(image, rect, captureName("element", tab.url));
   } catch {
     // The text alone still says which element was meant.
   }
+  if (!stillThere(bound)) throw new ComputerChanged();
+  appendToComposer(bound.threadId, pickedText(element, tab.forwarded));
+  if (file) addAttachmentFiles(bound.tray, [file], bound.client);
 }
 
-/** Adds a screenshot of the tab to its thread's draft and opens it to draw on. */
+/**
+ * Adds a screenshot of the tab to its thread's draft and opens it to draw
+ * on, on the computer the capture started for (`ComputerChanged` otherwise).
+ */
 export async function annotatePage(tabId: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
-  const tray = tab ? trayKeyOf(tab.threadId) : null;
-  if (!tab || !tray) return;
+  if (!tab) return;
+  const bound = captureTarget(tab);
+  if (!bound) throw new ComputerChanged();
   const image = await capture(tabId);
+  if (!stillThere(bound)) throw new ComputerChanged();
   const file = new File([image], captureName("page", tab.url), { type: "image/png" });
-  const [key] = addAttachmentFiles(tray, [file]);
+  const [key] = addAttachmentFiles(bound.tray, [file], bound.client);
   if (key) requestAnnotate(key);
 }

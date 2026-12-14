@@ -25,15 +25,48 @@ export type TabEvent =
   | { kind: "loaded"; tab: string; url: string }
   | { kind: "title"; tab: string; title: string }
   | { kind: "new_window"; tab: string; url: string }
-  | { kind: "blocked"; tab: string; url: string; reason: string };
+  /**
+   * A navigation the shell cancelled. `top` is whether it was the page's own
+   * navigation: true on Windows, unknown (null) on macOS, which asks about
+   * every frame's.
+   */
+  | { kind: "blocked"; tab: string; url: string; reason: string; top?: boolean | null };
 
-export type BrowserCapabilities = { supported: boolean; screenshots: boolean };
+/**
+ * Where a tab's pages may go, held and enforced by the shell on every
+ * navigation (`browser_url.rs` `Policy`).
+ */
+export type NavPolicy = {
+  /** Any loopback port (a person's tab on a thread of this same computer). */
+  any_loopback: boolean;
+  /** Otherwise, the loopback ports it may load: the thread's forwards, or an agent's listed ports. */
+  loopback_ports: number[];
+  /** Private and link-local addresses (never for a thread on another computer). */
+  private: boolean;
+};
+
+export type BrowserCapabilities = {
+  supported: boolean;
+  screenshots: boolean;
+  /** Whether an agent's tab can be kept from storing anything; agents are hosted only then. */
+  private_tabs?: boolean;
+};
+
+/** How a tab opens: whose it is, where its pages may go, and its document-start script. */
+export type OpenOptions = {
+  /** Keeps nothing between page visits (an agent's tab). */
+  ephemeral: boolean;
+  policy: NavPolicy;
+  /** Runs at the start of every document in every frame (an agent's input lock). */
+  initScript?: string | null;
+};
 
 export interface BrowserBridge {
   readonly kind: "native" | "demo";
   capabilities(): Promise<BrowserCapabilities>;
-  /** `ephemeral` keeps nothing between pages' visits (an agent's tab). */
-  open(tab: string, url: string, ephemeral: boolean, layout: TabLayout): Promise<void>;
+  open(tab: string, url: string, layout: TabLayout, options: OpenOptions): Promise<void>;
+  /** Sets where a tab's pages may go from now on. */
+  policy(tab: string, policy: NavPolicy): Promise<void>;
   layout(tab: string, layout: TabLayout): Promise<void>;
   navigate(tab: string, url: string): Promise<void>;
   go(tab: string, step: -1 | 1): Promise<void>;
@@ -76,11 +109,21 @@ export function nativeBrowserBridge(): BrowserBridge | null {
         return await shell.invoke<BrowserCapabilities>("browser_capabilities");
       } catch {
         // An older shell has no browser.
-        return { supported: false, screenshots: false };
+        return { supported: false, screenshots: false, private_tabs: false };
       }
     },
-    open: async (tab, url, ephemeral, layout) => {
-      await shell.invoke("browser_open", { tab, url, ephemeral, layout });
+    open: async (tab, url, layout, options) => {
+      await shell.invoke("browser_open", {
+        tab,
+        url,
+        layout,
+        ephemeral: options.ephemeral,
+        policy: options.policy,
+        initScript: options.initScript ?? null,
+      });
+    },
+    policy: async (tab, policy) => {
+      await shell.invoke("browser_policy", { tab, policy });
     },
     layout: async (tab, layout) => {
       await shell.invoke("browser_layout", { tab, layout });

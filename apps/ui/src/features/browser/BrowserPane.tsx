@@ -56,6 +56,7 @@ import {
   annotatePage,
   attachPicked,
   browserBridge,
+  ComputerChanged,
   closeTab,
   goBack,
   goForward,
@@ -84,6 +85,27 @@ function overlayOpen(): boolean {
     if (!node.closest("#root")) return true;
   }
   return false;
+}
+
+/**
+ * Calls `changed` when one of rein's overlays may have opened or closed: a
+ * portal added to or removed from `<body>`, or an overlay's role or open
+ * state changing. It does not watch the thread's own DOM, which changes with
+ * every streamed token and would force a layout each frame.
+ */
+export function watchOverlays(body: HTMLElement, changed: () => void): () => void {
+  const portals = new MutationObserver(changed);
+  portals.observe(body, { childList: true });
+  const states = new MutationObserver(changed);
+  states.observe(body, {
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["role", "data-open", "data-closed"],
+  });
+  return () => {
+    portals.disconnect();
+    states.disconnect();
+  };
 }
 
 const VIEWPORT_ICONS = {
@@ -144,18 +166,12 @@ function useStage(threadId: string, box: HTMLElement | null, enabled: boolean): 
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(box);
-    const portals = new MutationObserver(measure);
-    portals.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["role", "data-open", "data-closed"],
-    });
+    const stopOverlays = watchOverlays(document.body, measure);
     window.addEventListener("resize", measure);
     return () => {
       cancelAnimationFrame(frame);
       resize.disconnect();
-      portals.disconnect();
+      stopOverlays();
       window.removeEventListener("resize", measure);
       setStage(null);
     };
@@ -171,11 +187,16 @@ function problemWords(
     case "refused":
       return {
         title: t(`browser:problem.${problem.reason}.title`),
-        body: t(`browser:problem.${problem.reason}.body`),
+        body: t(`browser:problem.${problem.reason}.body`, { computer }),
       };
     case "unreachable": {
       const title = t("browser:problem.unreachable.title", { port: problem.port });
-      if (problem.reason === "notListed" || problem.reason === "noList") {
+      if (
+        problem.reason === "notListed" ||
+        problem.reason === "noList" ||
+        problem.reason === "https" ||
+        problem.reason === "computerGone"
+      ) {
         return {
           title,
           body: t(`browser:problem.unreachable.${problem.reason}`, {
@@ -377,8 +398,10 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
         await attachPicked(tab.id, element);
         setNotice(t("browser:pick.added"));
       }
-    } catch {
-      setNotice(t("browser:pick.failed"));
+    } catch (caught) {
+      setNotice(
+        caught instanceof ComputerChanged ? t("browser:computerChanged") : t("browser:pick.failed"),
+      );
     } finally {
       setPicking((current) => (current === controller ? null : current));
     }
@@ -390,8 +413,12 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     setNotice(null);
     try {
       await annotatePage(tab.id);
-    } catch {
-      setNotice(t("browser:annotate.failed"));
+    } catch (caught) {
+      setNotice(
+        caught instanceof ComputerChanged
+          ? t("browser:computerChanged")
+          : t("browser:annotate.failed"),
+      );
     }
   };
 

@@ -1,4 +1,5 @@
 import type {
+  BrowserAgentSettings,
   BrowserOp,
   ClientFrame,
   ClientRequest,
@@ -1044,6 +1045,7 @@ export class ReinClient {
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
   private readonly browserCallListeners = new Set<(call: BrowserCall) => void>();
+  private readonly browserAgentListeners = new Set<(settings: BrowserAgentSettings) => void>();
   private readonly tunnelClosedListeners = new Set<
     (closed: { streamId: number; reason: TunnelCloseReason }) => void
   >();
@@ -1359,6 +1361,12 @@ export class ReinClient {
   onBrowserCall(listener: (call: BrowserCall) => void): () => void {
     this.browserCallListeners.add(listener);
     return () => this.browserCallListeners.delete(listener);
+  }
+
+  /** The computer's agent browser setting changed, from any device (ADR-148). */
+  onBrowserAgentChanged(listener: (settings: BrowserAgentSettings) => void): () => void {
+    this.browserAgentListeners.add(listener);
+    return () => this.browserAgentListeners.delete(listener);
   }
 
   get localServers(): boolean {
@@ -2148,6 +2156,10 @@ export class ReinClient {
     if (frame.kind === "browser_call") {
       const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
       for (const listener of [...this.browserCallListeners]) listener(call);
+      return;
+    }
+    if (frame.kind === "browser_agent_changed") {
+      for (const listener of [...this.browserAgentListeners]) listener(frame.settings);
       return;
     }
     if (frame.kind === "tunnel_closed") {

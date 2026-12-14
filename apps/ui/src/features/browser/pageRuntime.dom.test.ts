@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it } from "vitest";
-import { type PageMethod, pageCall, pageRuntime } from "./pageRuntime";
+import { lockRuntime, lockScript, type PageMethod, pageCall, pageRuntime } from "./pageRuntime";
 
 /** Runs a call the way the desktop does: the text `browser_eval` evaluates. */
 function run(method: PageMethod, args?: unknown): Record<string, unknown> {
@@ -124,5 +124,144 @@ describe("the page runtime", () => {
     expect(cover?.textContent).toBe("Claude Code is using this tab");
     run("lock", { on: false });
     expect(document.querySelector("[data-rein-browser]")).toBeNull();
+  });
+});
+
+/** A frame inside the test's page: a page that is not the top one. */
+function framedPage(): { win: Window; doc: Document } {
+  const frame = document.createElement("iframe");
+  document.body.appendChild(frame);
+  const win = frame.contentWindow as Window;
+  return { win, doc: win.document };
+}
+
+type Locked = Window & { __reinLock?: (on: boolean, words?: string) => void };
+
+/** Hands the test's page back and removes its lock, so the next test starts clean. */
+function unlock(): void {
+  const win = window as Locked;
+  win.__reinLock?.(false);
+  delete win.__reinLock;
+  if (!document.body) document.documentElement.appendChild(document.createElement("body"));
+}
+
+/** Input the person makes: the browser marks it trusted, a script's is not. */
+const PERSON = Symbol("person");
+const fromPerson = (event: Event) => (event as unknown as Record<symbol, boolean>)[PERSON] === true;
+function personKey(target: EventTarget, win: Window): boolean {
+  const event = new (win as unknown as typeof globalThis).KeyboardEvent("keydown", {
+    key: "a",
+    bubbles: true,
+    cancelable: true,
+  });
+  (event as unknown as Record<symbol, boolean>)[PERSON] = true;
+  return target.dispatchEvent(event);
+}
+
+describe("an agent's tab's lock", () => {
+  afterEach(unlock);
+
+  it("is self-contained, so the shell can install its text in any page", () => {
+    const source = lockRuntime.toString();
+    for (const outside of ["__name", "__spread", "_extends", "import(", "require("]) {
+      expect(source.includes(outside), outside).toBe(false);
+    }
+    // The exact text the shell installs runs and leaves the lock in place.
+    // biome-ignore lint/security/noGlobalEval: the test runs the exact text the shell installs.
+    const evaluate: (source: string) => unknown = globalThis.eval;
+    evaluate(lockScript("n0", "Busy"));
+    expect(typeof (window as Locked).__reinLock).toBe("function");
+    expect(document.querySelector("[data-rein-browser]")?.textContent).toBe("Busy");
+  });
+
+  it("holds the person's input from the start of a slow page, before it has a body", async () => {
+    document.documentElement.removeChild(document.body);
+    lockRuntime(window, document, "n1", "Claude Code is using this tab", fromPerson);
+    // The page is still loading: no body yet, but the person's typing is held.
+    const early = document.createElement("input");
+    document.documentElement.appendChild(early);
+    let pageHeard = 0;
+    early.addEventListener("keydown", () => {
+      pageHeard += 1;
+    });
+    personKey(early, window);
+    expect(pageHeard).toBe(0);
+    // The body arrives later; the cover follows it.
+    document.documentElement.appendChild(document.createElement("body"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.body.querySelector("[data-rein-browser]")?.textContent).toBe(
+      "Claude Code is using this tab",
+    );
+    // An agent's own typing (by script, untrusted) still reaches the page.
+    early.dispatchEvent(new KeyboardEvent("keydown", { key: "b", bubbles: true }));
+    expect(pageHeard).toBe(1);
+    // Given back to the person: their input reaches the page, and the cover goes.
+    (window as Locked).__reinLock?.(false);
+    personKey(early, window);
+    expect(pageHeard).toBe(2);
+    expect(document.querySelector("[data-rein-browser]")).toBeNull();
+    early.remove();
+  });
+
+  it("holds input in a framed page until its parent says the tab is handed over", () => {
+    lockRuntime(window, document, "n2", "Busy", fromPerson);
+    const inner = framedPage();
+    lockRuntime(inner.win, inner.doc, "n2", "Busy", fromPerson);
+    const field = inner.doc.createElement("input");
+    inner.doc.body.appendChild(field);
+    let pageHeard = 0;
+    field.addEventListener("keydown", () => {
+      pageHeard += 1;
+    });
+    // A frame has no cover of its own, but its input is held all the same.
+    expect(inner.doc.querySelector("[data-rein-browser]")).toBeNull();
+    personKey(field, inner.win);
+    expect(pageHeard).toBe(0);
+    // The top frame passes a hand-over on to its frames.
+    const told: unknown[] = [];
+    const frameWindow = window.frames[0] as Window;
+    const post = frameWindow.postMessage;
+    frameWindow.postMessage = ((data: unknown) => {
+      told.push(data);
+    }) as Window["postMessage"];
+    (window as Locked).__reinLock?.(false);
+    frameWindow.postMessage = post;
+    expect(told).toEqual([{ __reinLock: "n2", on: false }]);
+    // A message without the tab's nonce, or not from the parent, changes nothing.
+    const message = (data: unknown, source: unknown) =>
+      inner.win.dispatchEvent(
+        new (inner.win as unknown as typeof globalThis).MessageEvent("message", {
+          data,
+          source: source as Window,
+        }),
+      );
+    message({ __reinLock: "guess", on: false }, inner.win.parent);
+    message({ __reinLock: "n2", on: false }, inner.win);
+    personKey(field, inner.win);
+    expect(pageHeard).toBe(0);
+    // The parent's word, with the nonce, lets the person in.
+    message({ __reinLock: "n2", on: false }, inner.win.parent);
+    personKey(field, inner.win);
+    expect(pageHeard).toBe(1);
+  });
+
+  it("is moved by the runtime's lock call when the shell installed it", () => {
+    lockRuntime(window, document, "n3", "Busy", fromPerson);
+    run("lock", { on: true, label: "Codex is using this tab" });
+    // One cover, not a second one drawn by the runtime.
+    expect(document.body.querySelectorAll(":scope > [data-rein-browser]")).toHaveLength(1);
+    expect(document.querySelector("[data-rein-browser]")?.textContent).toBe(
+      "Codex is using this tab",
+    );
+    run("lock", { on: false });
+    expect(document.querySelector("[data-rein-browser]")).toBeNull();
+  });
+
+  it("tells which URL a page's frame loads", () => {
+    const frame = document.createElement("iframe");
+    frame.src = "https://example.com/widget";
+    document.body.appendChild(frame);
+    expect(run("frameOf", { url: "https://example.com/widget" })).toEqual({ frame: true });
+    expect(run("frameOf", { url: "http://localhost:5173/" })).toEqual({ frame: false });
   });
 });

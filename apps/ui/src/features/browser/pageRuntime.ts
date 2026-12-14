@@ -434,6 +434,12 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   const setLock = (args: any) => {
     const on = !!(args && args.on);
     const words = String((args && args.label) || "");
+    // An agent's tab has the lock from the start of every document, in every
+    // frame (`lockRuntime`): this only moves it.
+    if (!frame && typeof win.__reinLock === "function") {
+      win.__reinLock(on, words);
+      return { ok: true };
+    }
     if (!on) {
       if (lock) {
         lock.off();
@@ -476,6 +482,24 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     return { ok: true };
   };
 
+  /**
+   * Whether `url` is what one of the page's frames loads: macOS asks the
+   * shell about every frame's navigation without saying whose it is.
+   */
+  const frameOf = (args: any) => {
+    let wanted = String((args && args.url) || "");
+    try {
+      wanted = String(new win.URL(wanted).href);
+    } catch {
+      return { frame: false };
+    }
+    const frames = doc.querySelectorAll("iframe, frame");
+    for (let i = 0; i < frames.length; i += 1) {
+      if (String(frames[i].src || "") === wanted) return { frame: true };
+    }
+    return { frame: false };
+  };
+
   const api = {
     v: 1,
     pickStart,
@@ -485,6 +509,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     click,
     type: typeInto,
     lock: setLock,
+    frameOf,
   };
   if (!frame) {
     try {
@@ -503,7 +528,8 @@ export type PageMethod =
   | "snapshot"
   | "click"
   | "type"
-  | "lock";
+  | "lock"
+  | "frameOf";
 
 /** One runtime's calls. */
 export type PageApi = Record<PageMethod, (args?: unknown) => unknown>;
@@ -518,6 +544,156 @@ export function pageCall(method: PageMethod, args: unknown = null): string {
   return `(function(){try{var api=(${source})(window,document,document,null);return api[${JSON.stringify(
     method,
   )}](${JSON.stringify(args)});}catch(e){return {error:String(e&&e.message||e)};}})()`;
+}
+
+/**
+ * The input lock of an agent's tab (ADR-148), installed by the shell at the
+ * start of every document in every frame, before the page's own scripts. It
+ * holds back the person's own (trusted) input from the first moment a page
+ * exists, through slow loads and in framed pages, until the view hands the
+ * tab over; an agent's clicks and typing are dispatched by script and pass.
+ *
+ * The top frame draws the cover with its words, again whenever the page
+ * rebuilds its body. Frames learn whether the tab is locked from their
+ * parent by `postMessage`, marked with the tab's nonce; a new frame asks.
+ * `window.__reinLock(on, words)` moves the lock (`pageRuntime`'s `lock`).
+ *
+ * Like `pageRuntime` it must stay self-contained: its source text is what
+ * the shell installs. A page can still call `__reinLock` itself, which
+ * only lets the person's input reach that page (see ADR-148).
+ */
+export function lockRuntime(
+  win: any,
+  doc: any,
+  nonce: string,
+  words: string,
+  person?: (event: any) => boolean,
+): void {
+  const KEY = "__reinLock";
+  // The person's own input is what the browser marks trusted; `person` is
+  // a test seam (jsdom cannot make a trusted event).
+  const fromPerson = person || ((event: any) => event.isTrusted === true);
+  if (win[KEY]) return;
+  const MARK = "data-rein-browser";
+  const top = win === win.top;
+  const state = { on: true, words: words };
+  let cover: any = null;
+  const kinds = [
+    "keydown",
+    "keypress",
+    "keyup",
+    "beforeinput",
+    "paste",
+    "cut",
+    "drop",
+    "dragstart",
+    "pointerdown",
+    "pointerup",
+    "mousedown",
+    "mouseup",
+    "click",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "touchstart",
+    "touchend",
+    "wheel",
+  ];
+  const block = (event: any) => {
+    if (!state.on || !fromPerson(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+  };
+  for (let i = 0; i < kinds.length; i += 1) {
+    win.addEventListener(kinds[i], block, { capture: true, passive: false });
+  }
+  const draw = () => {
+    if (!top) return;
+    if (!state.on) {
+      if (cover && cover.parentNode) cover.parentNode.removeChild(cover);
+      return;
+    }
+    const parent = doc.body || doc.documentElement;
+    if (!parent) return;
+    if (!cover) {
+      cover = doc.createElement("div");
+      cover.setAttribute(MARK, "");
+      cover.style.cssText =
+        "position:fixed;inset:0;z-index:2147483647;cursor:default;background:transparent;";
+      const label = doc.createElement("div");
+      label.setAttribute(MARK, "");
+      label.style.cssText =
+        "position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font:500 12px/1.4 system-ui,sans-serif;color:#fff;background:rgba(20,20,22,0.78);padding:4px 10px;border-radius:999px;white-space:nowrap;";
+      cover.appendChild(label);
+    }
+    cover.firstChild.textContent = state.words;
+    if (cover.parentNode !== parent) parent.appendChild(cover);
+  };
+  const tell = (target: any) => {
+    try {
+      target.postMessage({ __reinLock: nonce, on: state.on }, "*");
+    } catch {
+      // A frame that went away.
+    }
+  };
+  const spread = () => {
+    for (let i = 0; i < win.frames.length; i += 1) tell(win.frames[i]);
+  };
+  const set = (on: any, label: any) => {
+    state.on = !!on;
+    if (typeof label === "string" && label) state.words = label;
+    draw();
+    spread();
+  };
+  win.addEventListener(
+    "message",
+    (event: any) => {
+      const data = event.data;
+      if (!data || typeof data !== "object") return;
+      if (data.__reinLockAsk === nonce) {
+        if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+        if (event.source) tell(event.source);
+        return;
+      }
+      if (data.__reinLock === nonce && !top && event.source === win.parent) {
+        if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+        set(data.on, null);
+      }
+    },
+    true,
+  );
+  try {
+    Object.defineProperty(win, KEY, { value: set, configurable: true });
+  } catch {
+    win[KEY] = set;
+  }
+  if (top) {
+    // The body may not exist yet at the start of a document.
+    if (typeof win.MutationObserver === "function" && !doc.body) {
+      const watch = new win.MutationObserver(() => {
+        draw();
+        if (doc.body) watch.disconnect();
+      });
+      watch.observe(doc, { childList: true, subtree: true });
+    }
+    doc.addEventListener("DOMContentLoaded", draw);
+    win.addEventListener("load", draw);
+    draw();
+  } else {
+    try {
+      win.parent.postMessage({ __reinLockAsk: nonce }, "*");
+    } catch {
+      // A frame without a parent to ask stays locked.
+    }
+  }
+}
+
+/** The script that installs an agent tab's lock, locked, with `words` on its cover. */
+export function lockScript(nonce: string, words: string): string {
+  return `(function(){try{(${lockRuntime.toString()})(window,document,${JSON.stringify(
+    nonce,
+  )},${JSON.stringify(words)});}catch(e){}})();`;
 }
 
 /** The runtime bound to a demo page's shadow root (demo mode only). */

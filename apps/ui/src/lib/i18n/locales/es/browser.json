@@ -45,6 +45,7 @@
     "start": "Dibujar sobre una captura",
     "failed": "No se pudo capturar la página. Recárgala e inténtalo de nuevo."
   },
+  "computerChanged": "Otro ordenador pasó al frente antes de terminar la captura, así que no se añadió nada. Inténtalo de nuevo.",
   "agent": {
     "using": "{{harness}} está usando esta pestaña.",
     "usingUnnamed": "El agente está usando esta pestaña.",
@@ -75,10 +76,20 @@
       "title": "No es una dirección",
       "body": "Revisa la dirección e inténtalo de nuevo."
     },
+    "private": {
+      "title": "Esa dirección está en la red de este ordenador",
+      "body": "Este hilo se ejecuta en {{computer}}, así que sus pestañas no abren direcciones de la red de este ordenador."
+    },
+    "private_storage": {
+      "title": "La pestaña de un agente no se puede abrir aquí",
+      "body": "Este ordenador no puede impedir que la pestaña de un agente guarde datos, así que no la abre."
+    },
     "unreachable": {
       "title": "localhost:{{port}} no se puede abrir aquí",
-      "notListed": "localhost:{{port}} no es uno de los servidores de este hilo en {{computer}}. Desde otro dispositivo, una pestaña solo llega a los servidores que inició el hilo. Aparecen en la pestaña Vista previa.",
-      "noList": "{{computer}} no ha listado los servidores de este hilo. Puede que necesite una versión más reciente de rein o que esté desconectado."
+      "notListed": "localhost:{{port}} no es uno de los servidores de este hilo en {{computer}}. Una pestaña desde otro dispositivo, y la pestaña de un agente, solo llegan a los servidores que inició el hilo. Aparecen en la pestaña Vista previa.",
+      "noList": "{{computer}} no ha listado los servidores de este hilo. Puede que necesite una versión más reciente de rein o que esté desconectado.",
+      "https": "El localhost de otro ordenador solo se abre aquí por http. Prueba http://localhost:{{port}}.",
+      "computerGone": "El ordenador de este hilo ya no está conectado. Vuelve a conectarlo e inténtalo de nuevo."
     },
     "failed": {
       "title": "La página no se abrió"
