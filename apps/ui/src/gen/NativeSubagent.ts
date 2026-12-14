@@ -3,7 +3,7 @@ import type { NativeSubagentStatus } from "./NativeSubagentStatus";
 
 /**
  * A subagent the harness ran by itself (Claude Code's `Agent` tool), as the
- * harness's own stream reported it (ADR-139).
+ * harness's own stream reported it (ADR-155).
  *
  * rein does not start or own these: they live inside the parent thread's
  * harness session. Each change is journaled on the parent thread, so the

@@ -24,7 +24,7 @@ function shortPath(path: string): string {
   return path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
 }
 
-/** Names the subagent that asks, when one does (ADR-139). */
+/** Names the subagent that asks, when one does (ADR-155). */
 function AskerLine({ asker, sheet = false }: { asker: string | null; sheet?: boolean }) {
   const { t } = useTranslation("thread");
   return (

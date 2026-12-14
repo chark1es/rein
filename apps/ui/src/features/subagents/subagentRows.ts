@@ -1,5 +1,5 @@
 /**
- * One list of every subagent a thread has, past and present (ADR-139).
+ * One list of every subagent a thread has, past and present (ADR-155).
  *
  * A thread can have two kinds: rein's own (`SubagentView`, child threads the
  * daemon supervises) and the harness's own (`NativeSubagent`, Claude's `Agent`
@@ -254,7 +254,7 @@ export function elapsedLabel(row: Pick<SubagentRow, "startedAt" | "finishedAt">,
 
 /**
  * A turn's items with each harness subagent standing where it was launched
- * (ADR-139): its line takes the place of the `Agent` tool call that started
+ * (ADR-155): its line takes the place of the `Agent` tool call that started
  * it, as T3 Code's timeline does. A subagent whose launch is not in the turn
  * (a nested one, or one whose call fell out of a saved copy) stays where its
  * first view arrived.

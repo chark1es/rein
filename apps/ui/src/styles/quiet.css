@@ -2997,7 +2997,7 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* A subagent waiting on the person reads as the one to look at (ADR-139). */
+/* A subagent waiting on the person reads as the one to look at (ADR-155). */
 .q-sub-row.q-sub-row-wait {
   background: var(--accent-soft);
 }
@@ -3138,7 +3138,7 @@ dl.q-tool-io-in {
   margin: 2px 0 0 24px;
   overflow-wrap: anywhere;
 }
-/* The subagent that asks, named on the parent's card (ADR-139). Kept on
+/* The subagent that asks, named on the parent's card (ADR-155). Kept on
    narrow screens, where the folder line is hidden. */
 .q-ask-who {
   display: flex;
@@ -8611,7 +8611,7 @@ html.q-scanning #root {
   margin-left: 30px;
   width: calc(100% - 30px);
 }
-/* Finished subagents fold under one quiet line below the live ones (ADR-139). */
+/* Finished subagents fold under one quiet line below the live ones (ADR-155). */
 .q-sub-fold {
   display: flex;
   align-items: center;

@@ -27,7 +27,7 @@
 //! `REIN_MCP_BEARER_TOKEN`) entry of [`SessionSpec::env_overrides`] and never
 //! appears in argv or the child's environment.
 //!
-//! # Approvals (ADR-139)
+//! # Approvals (ADR-155)
 //!
 //! Claude Code in print mode has no interactive prompt of its own: anything
 //! that would prompt is auto-denied unless a prompt handler is configured.
@@ -105,7 +105,7 @@ pub const ENV_PERMISSION_MODE: &str = "REIN_CLAUDE_PERMISSION_MODE";
 /// rein's own stdio answers.
 pub const ENV_PERMISSION_PROMPT_TOOL: &str = "REIN_CLAUDE_PERMISSION_PROMPT_TOOL";
 /// The permission-prompt handler rein uses unless told otherwise: the SDK
-/// control channel on the CLI's own stdin and stdout (ADR-139).
+/// control channel on the CLI's own stdin and stdout (ADR-155).
 const STDIO_PROMPT_TOOL: &str = "stdio";
 /// Tools the CLI only offers when a prompt handler is set. rein has no answer
 /// for them yet, so the agent keeps the tool set it had without a handler.

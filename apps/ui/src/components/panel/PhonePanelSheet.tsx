@@ -183,7 +183,7 @@ function PhoneSubagent({
   );
 }
 
-/** One of the harness's own subagents on the phone (ADR-139). */
+/** One of the harness's own subagents on the phone (ADR-155). */
 function PhoneNativeSubagent({
   row,
   thread,

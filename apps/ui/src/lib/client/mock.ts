@@ -210,7 +210,7 @@ function assistantMessage(threadId: string, turnId: string, itemId: string, text
   };
 }
 
-/** One of Claude's own subagents as the daemon journals it (ADR-139). */
+/** One of Claude's own subagents as the daemon journals it (ADR-155). */
 function nativeSubagent(
   overrides: Partial<NativeSubagent> & Pick<NativeSubagent, "task_id" | "title" | "started_at">,
 ): NativeSubagent {
@@ -481,7 +481,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
           stats: { kind: "diff", added: 11, removed: 2 },
         }),
       },
-      // Claude's own subagents (ADR-139): one finished, one still working in
+      // Claude's own subagents (ADR-155): one finished, one still working in
       // the background with a nested subagent of its own.
       {
         type: "tool_call",

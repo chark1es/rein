@@ -1618,7 +1618,7 @@ pub enum Event {
         #[serde(default)]
         subagent_id: Option<SubagentId>,
         /// The harness's own subagent that raised the hand, when one did
-        /// (ADR-139): its [`crate::NativeSubagent::task_id`] on this thread.
+        /// (ADR-155): its [`crate::NativeSubagent::task_id`] on this thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         native_subagent: Option<String>,
@@ -1942,7 +1942,7 @@ pub enum Event {
         subagent: SubagentView,
     },
     /// A subagent the thread's harness runs by itself started or changed
-    /// (ADR-139).
+    /// (ADR-155).
     ///
     /// Durable: written to the thread's log, so the Subagents tab lists past
     /// subagents after a reload. Each carries the whole current view, which

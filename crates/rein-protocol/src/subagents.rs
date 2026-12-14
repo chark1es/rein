@@ -235,7 +235,7 @@ impl SubagentView {
     }
 }
 
-/// Where a harness's own subagent is in its life (ADR-139).
+/// Where a harness's own subagent is in its life (ADR-155).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeSubagentStatus {
@@ -260,7 +260,7 @@ impl NativeSubagentStatus {
 }
 
 /// A subagent the harness ran by itself (Claude Code's `Agent` tool), as the
-/// harness's own stream reported it (ADR-139).
+/// harness's own stream reported it (ADR-155).
 ///
 /// rein does not start or own these: they live inside the parent thread's
 /// harness session. Each change is journaled on the parent thread, so the
@@ -373,7 +373,7 @@ pub enum SubagentRequest {
         /// Fields of the new child.
         request: SpawnSubagentRequest,
     },
-    /// Stop a subagent the thread's harness runs by itself (ADR-139).
+    /// Stop a subagent the thread's harness runs by itself (ADR-155).
     StopNativeSubagent {
         /// Thread whose harness session runs it.
         thread_id: ThreadId,

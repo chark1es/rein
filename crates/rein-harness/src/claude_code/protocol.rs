@@ -11,8 +11,8 @@
 //! - `rate_limit_event` — the provider's window utilisation.
 //! - `control_request` `can_use_tool` — a permission prompt, from the root
 //!   agent or one of its subagents (`agent_id`), when rein answers prompts
-//!   over stdio (ADR-139); `control_cancel_request` withdraws one.
-//! - `system` `task_*` — the life of Claude's own subagents (ADR-139).
+//!   over stdio (ADR-155); `control_cancel_request` withdraws one.
+//! - `system` `task_*` — the life of Claude's own subagents (ADR-155).
 //!
 //! Everything else is ignored, except that a line which is not JSON at all
 //! becomes a diagnostic [`HarnessEvent::Error`]; a malformed vendor frame must
@@ -238,7 +238,7 @@ pub struct ClaudeStreamParser {
     /// Set by a compaction until the next request starts: a late frame of
     /// the request before it describes the context that was just discarded.
     context_frozen: bool,
-    /// Claude's own subagents (ADR-139).
+    /// Claude's own subagents (ADR-155).
     subagents: super::subagents::NativeSubagentTracker,
     /// The CLI's permission mode, as it last reported or was told.
     permission_mode: Option<String>,
@@ -553,7 +553,7 @@ impl ClaudeStreamParser {
                 // A refused tool is the tool call's own outcome: its row reads
                 // Denied with the CLI's reason as output. It is not a failed
                 // turn, and a subagent's refusal is the subagent's to handle
-                // (ADR-139), so no error row is raised for it.
+                // (ADR-155), so no error row is raised for it.
                 tracing::debug!(
                     target: "rein_harness::claude",
                     tool = frame.tool_name.as_deref().unwrap_or("tool"),
@@ -602,7 +602,7 @@ impl ClaudeStreamParser {
         let kind = permission_kind(&tool_name);
 
         // Plan mode keeps the workspace as it is until the plan is approved:
-        // a file change is refused here, without a card (ADR-139).
+        // a file change is refused here, without a card (ADR-155).
         if kind == ApprovalKind::FileChange && self.permission_mode.as_deref() == Some("plan") {
             self.auto_answers.push(serde_json::json!({
                 "type": "control_response",

@@ -212,7 +212,7 @@ function SubagentNode({
   );
 }
 
-/** Details of one of the harness's own subagents (ADR-139). */
+/** Details of one of the harness's own subagents (ADR-155). */
 function NativeDetails({
   row,
   subagent,
@@ -453,7 +453,7 @@ function pickSelected(
 
 /**
  * Desktop right-panel tab: every subagent of the thread, past and present
- * (ADR-139). Live ones on top, finished ones folded under a count.
+ * (ADR-155). Live ones on top, finished ones folded under a count.
  */
 export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);

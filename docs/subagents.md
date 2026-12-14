@@ -73,7 +73,7 @@ unless a client asks for `include_children` (or opens the parent). The parent
 stays in **Working** while its own turn is blocked in a delegation tool, which
 is what "waiting on a child" means.
 
-## Claude's own subagents (ADR-139)
+## Claude's own subagents (ADR-155)
 
 Claude Code can run subagents by itself with its `Agent` tool. They live inside
 the parent thread's Claude session, not as rein threads, but rein shows and

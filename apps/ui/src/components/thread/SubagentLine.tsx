@@ -30,7 +30,7 @@ function lineGlyph(status: SubagentRow["status"], agentState: AgentState) {
 }
 
 /**
- * One subagent in the conversation, where it was launched (ADR-139): what it
+ * One subagent in the conversation, where it was launched (ADR-155): what it
  * was asked to do, how it is doing and for how long. Opening it shows the
  * subagent's row in the Subagents tab. A harness subagent's line stands in
  * for the `Agent` tool call that launched it.

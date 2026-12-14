@@ -167,7 +167,7 @@ approval_id: string,
 subagent_id: SubagentId | null, 
 /**
  * The harness's own subagent that raised the hand, when one did
- * (ADR-139): its [`crate::NativeSubagent::task_id`] on this thread.
+ * (ADR-155): its [`crate::NativeSubagent::task_id`] on this thread.
  */
 native_subagent?: string, 
 /**

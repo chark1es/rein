@@ -46,7 +46,7 @@ export type ApprovalItem = {
   options: ApprovalOption[];
   /** The rein subagent that asks, when one does (its hand is mirrored here). */
   subagentId?: SubagentId | null;
-  /** The harness's own subagent that asks, by its task id (ADR-139). */
+  /** The harness's own subagent that asks, by its task id (ADR-155). */
   nativeSubagent?: string | null;
 };
 
@@ -80,7 +80,7 @@ export type DelegatedItem = {
 
 /**
  * A subagent the thread's harness ran by itself (Claude's `Agent` tool),
- * kept in the turn it started in (ADR-139). Each update replaces the view.
+ * kept in the turn it started in (ADR-155). Each update replaces the view.
  */
 export type NativeSubagentItem = {
   kind: "native_subagent";

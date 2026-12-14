@@ -1643,7 +1643,7 @@ struct ThreadRecord {
     handoff_satisfied_by: Option<u64>,
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
-    /// The turn each of the harness's own subagents started in (ADR-139), so
+    /// The turn each of the harness's own subagents started in (ADR-155), so
     /// its later updates stay with that turn. Daemon memory: after a restart
     /// a late update joins the thread's latest turn.
     native_subagent_turns: HashMap<String, TurnId>,
@@ -10489,7 +10489,7 @@ impl ThreadManager {
     }
 
     /// Stops one of the subagents a thread's harness runs by itself
-    /// (ADR-139). The rest of the session keeps running; the harness reports
+    /// (ADR-155). The rest of the session keeps running; the harness reports
     /// the subagent stopped through its own stream.
     pub async fn stop_native_subagent(
         &self,
@@ -18981,7 +18981,7 @@ impl Inner {
                     }
                 }
                 HarnessEvent::NativeSubagent { subagent } => {
-                    // One of the harness's own subagents (ADR-139). Every
+                    // One of the harness's own subagents (ADR-155). Every
                     // change is journaled with the turn it started in, so the
                     // Subagents tab and the timeline list it after a reload.
                     let turn_id = match record.native_subagent_turns.get(&subagent.task_id) {
@@ -54447,7 +54447,7 @@ mod tests {
 
     /// One of the harness's own subagents asks on its parent thread's card,
     /// naming itself; its views are journaled so a reload lists it; and a
-    /// prompt the harness withdraws takes the card down (ADR-139).
+    /// prompt the harness withdraws takes the card down (ADR-155).
     #[tokio::test]
     async fn a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down() {
         let workspace = tempfile::tempdir().expect("tempdir");

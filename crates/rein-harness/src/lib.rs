@@ -306,7 +306,7 @@ pub enum HarnessEvent {
         prompt: String,
         /// Selectable answers, when the hand is a question.
         options: Vec<ApprovalOption>,
-        /// The harness's own subagent that asks, when one does (ADR-139):
+        /// The harness's own subagent that asks, when one does (ADR-155):
         /// the [`rein_protocol::NativeSubagent::task_id`] it was reported
         /// under. `None` is the thread's own agent.
         #[serde(default)]
@@ -321,7 +321,7 @@ pub enum HarnessEvent {
         /// The id the request was raised under.
         approval_id: String,
     },
-    /// A subagent the harness runs by itself started or changed (ADR-139).
+    /// A subagent the harness runs by itself started or changed (ADR-155).
     ///
     /// Carries the whole current view; the daemon journals it on the thread
     /// so the Subagents tab can list it, past ones included.
@@ -797,7 +797,7 @@ pub trait HarnessSession: Send {
         option_id: Option<&str>,
     ) -> Result<(), HarnessError>;
 
-    /// Stops one subagent the harness runs by itself (ADR-139), leaving the
+    /// Stops one subagent the harness runs by itself (ADR-155), leaving the
     /// rest of the session running.
     ///
     /// `task_id` is the [`rein_protocol::NativeSubagent::task_id`] the

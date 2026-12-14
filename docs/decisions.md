@@ -10327,7 +10327,7 @@ page is the same at phone width; the existing group heading and row styles alrea
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
 
-## ADR-139: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
+## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 
 **Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
 

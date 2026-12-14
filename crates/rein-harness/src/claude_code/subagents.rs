@@ -1,4 +1,4 @@
-//! Claude Code's own subagents, read from its stream (ADR-139).
+//! Claude Code's own subagents, read from its stream (ADR-155).
 //!
 //! Claude's `Agent` tool runs a subagent inside the same CLI process. The
 //! stream reports its life in `system` frames (probed against Claude Code

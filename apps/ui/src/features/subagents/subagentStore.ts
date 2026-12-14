@@ -174,7 +174,7 @@ export function useSubagentViews(threadId: ThreadId): SubagentView[] {
 
 /**
  * Every subagent of a thread as one list of rows: rein's own and the
- * harness's own (ADR-139), grouped live-first with finished ones apart.
+ * harness's own (ADR-155), grouped live-first with finished ones apart.
  */
 export function useSubagentRows(threadId: ThreadId): SubagentGroups & { rows: SubagentRow[] } {
   const views = useSubagentViews(threadId);
@@ -388,7 +388,7 @@ export async function cancelSubagent(view: SubagentView): Promise<void> {
 }
 
 /**
- * Stops one of the harness's own subagents (ADR-139). The harness reports it
+ * Stops one of the harness's own subagents (ADR-155). The harness reports it
  * stopped through the thread's stream, which updates the row.
  */
 export async function stopNativeSubagent(threadId: ThreadId, taskId: string): Promise<boolean> {
@@ -421,7 +421,7 @@ export function dismissSubagent(threadId: ThreadId, id: SubagentId): void {
 
 /**
  * Which subagent raised an approval, for the card that asks the person
- * (ADR-139): `undefined` when the thread's own agent asks, `null` when a
+ * (ADR-155): `undefined` when the thread's own agent asks, `null` when a
  * subagent asks whose name is not known here, else its title.
  */
 export function useApprovalAsker(
