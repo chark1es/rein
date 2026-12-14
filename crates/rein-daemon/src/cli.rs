@@ -116,6 +116,20 @@ pub enum Command {
     },
     /// Revoke this daemon's connect session and forget it locally.
     Logout,
+    /// Show or change the name this computer goes by on every device.
+    ///
+    /// Without a name it prints the current one. Works whether or not the
+    /// daemon is running; a running daemon picks the new name up within
+    /// seconds and tells your other devices.
+    Name {
+        /// The new name (at most 64 characters). Leave it out to show the
+        /// current one.
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
+        /// Go back to the computer's host name.
+        #[arg(long, conflicts_with = "name")]
+        reset: bool,
+    },
     /// Pair a new device: over connect by default, or directly over LAN/tailnet.
     Pair {
         /// Skip connect and pair over a LAN or Tailscale endpoint.
@@ -382,6 +396,37 @@ mod tests {
                 force: true,
             } if version == "1.2.3"
         ));
+    }
+
+    #[test]
+    fn name_shows_sets_or_resets_the_computer_name() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(args)
+                .map(|cli| cli.into_parts().expect("parts").1)
+                .map_err(|error| error.kind())
+        };
+        assert!(matches!(
+            parse(&["reind", "name"]),
+            Ok(Command::Name {
+                name: None,
+                reset: false
+            })
+        ));
+        assert!(matches!(
+            parse(&["reind", "name", "Big box"]),
+            Ok(Command::Name { name: Some(name), reset: false }) if name == "Big box"
+        ));
+        assert!(matches!(
+            parse(&["reind", "name", "--reset"]),
+            Ok(Command::Name {
+                name: None,
+                reset: true
+            })
+        ));
+        assert_eq!(
+            parse(&["reind", "name", "Big box", "--reset"]).err(),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
     }
 
     #[test]

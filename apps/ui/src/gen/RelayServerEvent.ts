@@ -2,6 +2,7 @@
 import type { ConnectDevice } from "./ConnectDevice";
 import type { ConnectErrorBody } from "./ConnectErrorBody";
 import type { LibrarySyncKind } from "./LibrarySyncKind";
+import type { MachineRenamed } from "./MachineRenamed";
 import type { PresenceUpdate } from "./PresenceUpdate";
 import type { RelayFrame } from "./RelayFrame";
 
@@ -61,7 +62,11 @@ library_sync?: boolean,
  * write of the switch, so a notice older than what a daemon already
  * knows (two notices can arrive out of order) is ignored.
  */
-revision?: number, } | { "type": "error", 
+revision?: number, } | { "type": "machine_renamed", 
+/**
+ * The machine and its new name.
+ */
+renamed: MachineRenamed, } | { "type": "error", 
 /**
  * Session the error refers to, when applicable.
  */

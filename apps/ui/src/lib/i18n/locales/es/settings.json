@@ -757,7 +757,26 @@
     "addBack": "Volver a añadir",
     "removeHere": "Quitar de este dispositivo",
     "thisComputer": "Este equipo",
-    "asleep": "En reposo"
+    "asleep": "En reposo",
+    "rename": {
+      "button": "Cambiar el nombre de {{name}}…",
+      "label": "Cambiar nombre",
+      "title": "Cambiar el nombre de {{name}}",
+      "field": "Nombre del equipo",
+      "everywhere": "Todos tus dispositivos mostrarán el nombre nuevo.",
+      "later": "No se puede llegar a {{name}} ahora. Tomará el nombre nuevo la próxima vez que se conecte.",
+      "othersOnly": "Tus otros dispositivos muestran el nombre nuevo. Actualiza rein en {{name}} para que lo conserve.",
+      "olderComputer": "Actualiza rein en {{name}} para cambiarle el nombre desde aquí.",
+      "unreachable": "Conéctate a {{name}} o inicia sesión en rein-connect para cambiarle el nombre.",
+      "hint": "Déjalo vacío para usar su nombre de host, {{host}}.",
+      "hintNoHost": "Déjalo vacío para usar su nombre de host.",
+      "tooLong": "Usa como máximo {{max}} caracteres, o {{wide}} en chino, japonés o coreano.",
+      "lineBreak": "El nombre debe caber en una línea.",
+      "save": "Guardar nombre",
+      "failed": "No se pudo cambiar el nombre de {{name}}",
+      "olderRelay": "Este rein-connect aún no puede cambiar el nombre de los equipos. Actualiza rein-connect o ejecuta reind name en el equipo.",
+      "signedOut": "Inicia sesión en rein-connect para cambiar el nombre de un equipo que no está conectado."
+    }
   },
   "network": {
     "title": "Este equipo",

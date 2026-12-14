@@ -103,7 +103,8 @@
     "errors": {
       "noNoiseKey": "{{name}} aún no ha publicado su clave de conexión. Vuelve a ejecutar {{command}} en esa máquina."
     },
-    "removeHere": "Quitar {{name}} de este dispositivo"
+    "removeHere": "Quitar {{name}} de este dispositivo",
+    "rename": "Cambiar el nombre de {{name}}…"
   },
   "snoozed": {
     "wakesIn": "vuelve en {{age}}",

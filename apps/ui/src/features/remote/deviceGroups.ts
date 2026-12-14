@@ -10,7 +10,7 @@
  * the app out leaves the computer reachable, as ADR-096 says.
  */
 
-import type { ConnectDevice } from "@/gen";
+import type { ConnectDevice, MachineSummary } from "@/gen";
 
 /** One entry in the account's device list. */
 export type DeviceEntry = {
@@ -96,4 +96,24 @@ export function entryLastSeen(entry: DeviceEntry): string | null {
     }
   }
   return latest;
+}
+
+/**
+ * The computer a daemon's row stands for, when that daemon is the
+ * computer's current one (ADR-141): the machine's `daemon_device_id` is the
+ * row's id. A reinstall leaves the old daemon's row with the same machine id
+ * until it is removed; that row is an ordinary device, and renaming it must
+ * not rename the computer that took its place. `null` for every other row.
+ */
+export function computerOfRow(
+  device: Pick<ConnectDevice, "id" | "kind" | "machine_id">,
+  machines: readonly Pick<MachineSummary, "id" | "daemon_device_id">[],
+): string | null {
+  const machineId = device.machine_id;
+  if (device.kind !== "daemon" || !machineId) return null;
+  return machines.some(
+    (machine) => machine.id === machineId && machine.daemon_device_id === device.id,
+  )
+    ? machineId
+    : null;
 }
