@@ -189,9 +189,9 @@ pub use skills::{
 };
 pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,
-    SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentContextKind, SubagentCredential,
-    SubagentFileChange, SubagentIsolation, SubagentProgress, SubagentRequest, SubagentResult,
-    SubagentState, SubagentView,
+    NativeSubagent, NativeSubagentStatus, SpawnSubagentRequest, SubagentBudget, SubagentContext,
+    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation,
+    SubagentProgress, SubagentRequest, SubagentResult, SubagentState, SubagentView,
 };
 pub use terminal::{
     CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, TerminalExit, TerminalExitNotice, TerminalInfo,

@@ -165,6 +165,7 @@ fn permission_requests_become_approval_hands() {
                 kind,
                 prompt,
                 options,
+                ..
             } => Some((approval_id, kind, prompt, options)),
             _ => None,
         })

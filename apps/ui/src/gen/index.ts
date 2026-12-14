@@ -278,6 +278,8 @@ export type * from "./MessageImageUnavailable";
 export type * from "./MessageRole";
 export type * from "./ModelMergeChange";
 export type * from "./ModelPriceOverride";
+export type * from "./NativeSubagent";
+export type * from "./NativeSubagentStatus";
 export type * from "./OutsideAgentLevel";
 export type * from "./OutsideAgentSettings";
 export type * from "./OutsideAgentSignIn";

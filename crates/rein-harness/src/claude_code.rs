@@ -9,7 +9,8 @@
 //!        --verbose --include-partial-messages --replay-user-messages \
 //!        [--model <m>] [--resume <id>] \
 //!        [--mcp-config <0600 tempfile> --strict-mcp-config] \
-//!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>]
+//!        [--permission-mode <m>] --permission-prompt-tool stdio \
+//!        --disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode
 //! ```
 //!
 //! Answers arrive as newline-delimited JSON on stdout and are normalised by
@@ -26,17 +27,26 @@
 //! `REIN_MCP_BEARER_TOKEN`) entry of [`SessionSpec::env_overrides`] and never
 //! appears in argv or the child's environment.
 //!
-//! # Approvals
+//! # Approvals (ADR-139)
 //!
 //! Claude Code in print mode has no interactive prompt of its own: anything
-//! that would prompt is auto-denied unless a permission-prompt tool is
-//! configured. The daemon therefore sets
-//! `REIN_CLAUDE_PERMISSION_PROMPT_TOOL=mcp__rein__approval_prompt` once the
-//! hub exposes that tool, which the CLI calls on the rein MCP server; the
-//! hub owns the pending approval, so [`HarnessSession::respond_approval`]
-//! reports `Unsupported` rather than pretending it can answer. Without the
-//! override, Claude auto-denies the action and the adapter reports the denied
-//! `ToolCall` plus a diagnostic, which is honest about what happened.
+//! that would prompt is auto-denied unless a prompt handler is configured.
+//! rein answers prompts the way the Agent SDK does, over the stdio control
+//! channel (`--permission-prompt-tool stdio`): the CLI writes a
+//! `control_request` with subtype `can_use_tool` and waits for the matching
+//! `control_response`. The root agent and every subagent ask there, background
+//! ones included, and a subagent's request names it with `agent_id`, so a
+//! subagent blocks until the person answers on the parent thread's card.
+//! [`HarnessSession::respond_approval`] writes that answer. A Stop, or a
+//! stopped subagent, makes the CLI withdraw its prompts with a
+//! `control_cancel_request`, which the adapter reports as
+//! [`HarnessEvent::ApprovalWithdrawn`].
+//!
+//! With a prompt handler the CLI also offers `AskUserQuestion` and the plan
+//! tools, which it leaves out without one; they stay disallowed so the agent
+//! behaves as it did before rein answered prompts. `REIN_CLAUDE_PERMISSION_PROMPT_TOOL`
+//! still names a different handler (an MCP tool) when set; then the adapter
+//! cannot answer prompts itself.
 //!
 //! # Interrupt and shutdown
 //!
@@ -72,6 +82,7 @@ mod background;
 mod limit;
 pub(crate) mod process;
 mod protocol;
+mod subagents;
 
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;
@@ -90,8 +101,15 @@ pub const ENV_MCP_AUTH_TOKEN: &str = "REIN_MCP_AUTH_TOKEN";
 pub const ENV_MCP_BEARER_TOKEN: &str = "REIN_MCP_BEARER_TOKEN";
 /// Overrides `--permission-mode` (`manual`, `acceptEdits`, `plan`, ...).
 pub const ENV_PERMISSION_MODE: &str = "REIN_CLAUDE_PERMISSION_MODE";
-/// Names the MCP tool the CLI calls for permission prompts.
+/// Names another handler for permission prompts (an MCP tool) instead of
+/// rein's own stdio answers.
 pub const ENV_PERMISSION_PROMPT_TOOL: &str = "REIN_CLAUDE_PERMISSION_PROMPT_TOOL";
+/// The permission-prompt handler rein uses unless told otherwise: the SDK
+/// control channel on the CLI's own stdin and stdout (ADR-139).
+const STDIO_PROMPT_TOOL: &str = "stdio";
+/// Tools the CLI only offers when a prompt handler is set. rein has no answer
+/// for them yet, so the agent keeps the tool set it had without a handler.
+const PROMPT_ONLY_TOOLS: &str = "AskUserQuestion,EnterPlanMode,ExitPlanMode";
 /// Claude Code gateway base URL, **without** a trailing `/v1`.
 pub const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 /// Bearer token Claude Code sends to a gateway.
@@ -489,6 +507,14 @@ struct SharedState {
     /// How many prompts rein has written, so the stdout task can tell its
     /// parser a turn of rein's is open before that turn's output arrives.
     prompts_sent: u64,
+    /// Permission prompts waiting for the person, by request id: the tool
+    /// input an approval sends back.
+    pending_permissions: HashMap<String, serde_json::Value>,
+    /// Prompts rein answered since the stdout task last looked, so its parser
+    /// can mark the asking subagent as working again.
+    answered_permissions: Vec<String>,
+    /// A permission mode rein switched the CLI to, for the parser.
+    permission_mode: Option<String>,
 }
 
 impl SharedState {
@@ -505,6 +531,9 @@ impl SharedState {
             last_chain_uuid: None,
             control_closed: false,
             prompts_sent: 0,
+            pending_permissions: HashMap::new(),
+            answered_permissions: Vec::new(),
+            permission_mode: None,
         }
     }
 }
@@ -762,17 +791,51 @@ impl HarnessSession for ClaudeCodeSession {
 
     async fn respond_approval(
         &mut self,
-        _approval_id: &str,
-        _decision: ApprovalDecision,
+        approval_id: &str,
+        decision: ApprovalDecision,
         _option_id: Option<&str>,
     ) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported {
-            harness: self.kind,
-            feature: format!(
-                "answering approvals in-process; configure {ENV_PERMISSION_PROMPT_TOOL} \
-                 with an MCP tool on the rein hub so the hub owns the pending decision"
-            ),
-        })
+        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
+            return Err(HarnessError::Transport {
+                harness: self.kind,
+                message: "session is shut down".into(),
+            });
+        }
+        let Some(input) = lock(&self.shared)
+            .pending_permissions
+            .get(approval_id)
+            .cloned()
+        else {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: format!(
+                    "answering approval {approval_id}: Claude is not waiting for it any more"
+                ),
+            });
+        };
+        let frame = permission_answer(approval_id, decision, input);
+        self.write_frame(encode_frame(&frame)?).await?;
+        let mut shared = lock(&self.shared);
+        shared.pending_permissions.remove(approval_id);
+        shared.answered_permissions.push(approval_id.to_owned());
+        Ok(())
+    }
+
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "stopping a subagent without an id".into(),
+            });
+        }
+        // Probed against 2.1.346: the CLI kills the task, withdraws its open
+        // prompts and reports it `stopped` in a `task_notification`.
+        self.send_control_request(json!({
+            "subtype": "stop_task",
+            "task_id": task_id,
+        }))
+        .await
     }
 
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
@@ -815,7 +878,9 @@ impl HarnessSession for ClaudeCodeSession {
             "subtype": "set_permission_mode",
             "mode": mode_for_runtime(mode),
         }))
-        .await
+        .await?;
+        lock(&self.shared).permission_mode = Some(mode_for_runtime(mode).to_owned());
+        Ok(())
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), HarnessError> {
@@ -916,13 +981,36 @@ fn spawn_stdout_reader(
                 }
             };
 
-            let prompts_sent = lock(&shared).prompts_sent;
+            let (prompts_sent, answered, mode) = {
+                let mut state = lock(&shared);
+                (
+                    state.prompts_sent,
+                    std::mem::take(&mut state.answered_permissions),
+                    state.permission_mode.take(),
+                )
+            };
             if prompts_sent != prompts_seen {
                 prompts_seen = prompts_sent;
                 parser.note_prompt_sent();
             }
+            if let Some(mode) = mode {
+                parser.set_permission_mode(&mode);
+            }
+            // A subagent rein answered for is working again.
+            let mut answered_events = Vec::new();
+            for request_id in answered {
+                answered_events.extend(parser.permission_answered(&request_id));
+            }
             let echoes_before = parser.prompt_turns_started();
-            let mut events = parser.push_line(&line);
+            let mut events = answered_events;
+            events.extend(parser.push_line(&line));
+            // Answers the parser decided by itself (a file change in plan
+            // mode) go straight back to the CLI.
+            for answer in parser.take_auto_answers() {
+                if let (Some(sender), Ok(bytes)) = (stdin.upgrade(), encode_frame(&answer)) {
+                    let _ = sender.try_send(bytes);
+                }
+            }
             let prompt_turn_started = parser.prompt_turns_started() > echoes_before;
             // A Stop that landed on a turn Claude started by itself, while a
             // prompt of rein's waited behind it, was meant for that prompt:
@@ -949,6 +1037,23 @@ fn spawn_stdout_reader(
             }
             {
                 let mut state = lock(&shared);
+                // Keep what an approval sends back; a withdrawn prompt can no
+                // longer be answered.
+                for event in &events {
+                    match event {
+                        HarnessEvent::ApprovalRequested { approval_id, .. } => {
+                            if let Some(input) = parser.permission_input(approval_id) {
+                                state
+                                    .pending_permissions
+                                    .insert(approval_id.clone(), input.clone());
+                            }
+                        }
+                        HarnessEvent::ApprovalWithdrawn { approval_id } => {
+                            state.pending_permissions.remove(approval_id);
+                        }
+                        _ => {}
+                    }
+                }
                 state.session_id = parser.session_id().map(str::to_string);
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
@@ -1198,6 +1303,41 @@ fn encode_frame(frame: &serde_json::Value) -> Result<Vec<u8>, HarnessError> {
     Ok(bytes)
 }
 
+/// The `control_response` that answers one `can_use_tool` prompt.
+///
+/// An approval sends the tool input back unchanged; a denial tells the agent
+/// (or the subagent) the person refused, so it carries on without the tool;
+/// a cancel also stops the turn.
+fn permission_answer(
+    request_id: &str,
+    decision: ApprovalDecision,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    let response = match decision {
+        ApprovalDecision::Approve => json!({
+            "behavior": "allow",
+            "updatedInput": if input.is_object() { input } else { json!({}) },
+        }),
+        ApprovalDecision::Deny => json!({
+            "behavior": "deny",
+            "message": "The person denied this tool call. Do not retry it; continue without it or ask them.",
+        }),
+        ApprovalDecision::Cancel => json!({
+            "behavior": "deny",
+            "message": "The person stopped this turn.",
+            "interrupt": true,
+        }),
+    };
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response,
+        },
+    })
+}
+
 /// The optional CLI arguments one thread's Claude Code session is started with.
 ///
 /// Kept separate from the spawn so a test can prove the real flag each thread
@@ -1252,15 +1392,24 @@ fn session_args(
         args.push("--permission-mode".into());
         args.push(mode);
     }
-    if let Some(tool) = spec
-        .env_overrides
-        .get(ENV_PERMISSION_PROMPT_TOOL)
-        .filter(|tool| !tool.trim().is_empty())
-    {
-        args.push("--permission-prompt-tool".into());
-        args.push(tool.trim().to_string());
+    let tool = prompt_tool(&spec.env_overrides);
+    args.push("--permission-prompt-tool".into());
+    args.push(tool.clone());
+    if tool == STDIO_PROMPT_TOOL {
+        args.push("--disallowedTools".into());
+        args.push(PROMPT_ONLY_TOOLS.into());
     }
     args
+}
+
+/// The permission-prompt handler for a session: rein's stdio answers, unless
+/// the environment names another one.
+fn prompt_tool(env: &BTreeMap<String, String>) -> String {
+    env.get(ENV_PERMISSION_PROMPT_TOOL)
+        .map(|tool| tool.trim())
+        .filter(|tool| !tool.is_empty())
+        .unwrap_or(STDIO_PROMPT_TOOL)
+        .to_owned()
 }
 
 fn permission_mode(env: &BTreeMap<String, String>, runtime_mode: RuntimeMode) -> Option<String> {
@@ -2223,5 +2372,52 @@ done
         })
         .await
         .expect("the turn completed");
+    }
+
+    #[test]
+    fn every_session_answers_prompts_over_stdio_with_the_prompt_only_tools_off() {
+        let args = session_args(&spec(Path::new("/tmp")), None, None);
+        let pair = |flag: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+        };
+        assert_eq!(pair("--permission-prompt-tool").as_deref(), Some("stdio"));
+        assert_eq!(
+            pair("--disallowedTools").as_deref(),
+            Some("AskUserQuestion,EnterPlanMode,ExitPlanMode")
+        );
+    }
+
+    #[test]
+    fn a_named_prompt_tool_replaces_stdio() {
+        let mut spec = spec(Path::new("/tmp"));
+        spec.env_overrides.insert(
+            ENV_PERMISSION_PROMPT_TOOL.into(),
+            "mcp__rein__approval_prompt".into(),
+        );
+        let args = session_args(&spec, None, None);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--permission-prompt-tool"
+                    && pair[1] == "mcp__rein__approval_prompt")
+        );
+        assert!(!args.iter().any(|arg| arg == "--disallowedTools"));
+    }
+
+    #[test]
+    fn permission_answers_match_the_sdk_shape() {
+        let input = json!({ "file_path": "/w/a", "content": "x" });
+        let approve = permission_answer("r1", ApprovalDecision::Approve, input.clone());
+        assert_eq!(approve["type"], "control_response");
+        assert_eq!(approve["response"]["subtype"], "success");
+        assert_eq!(approve["response"]["request_id"], "r1");
+        assert_eq!(approve["response"]["response"]["behavior"], "allow");
+        assert_eq!(approve["response"]["response"]["updatedInput"], input);
+        let deny = permission_answer("r1", ApprovalDecision::Deny, input.clone());
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(deny["response"]["response"].get("interrupt").is_none());
+        let cancel = permission_answer("r1", ApprovalDecision::Cancel, input);
+        assert_eq!(cancel["response"]["response"]["interrupt"], true);
     }
 }

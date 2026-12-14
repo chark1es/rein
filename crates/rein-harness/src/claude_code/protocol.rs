@@ -9,6 +9,10 @@
 //! - `user` — tool results echoed by the harness.
 //! - `result` — the turn's usage, cost, duration and error status.
 //! - `rate_limit_event` — the provider's window utilisation.
+//! - `control_request` `can_use_tool` — a permission prompt, from the root
+//!   agent or one of its subagents (`agent_id`), when rein answers prompts
+//!   over stdio (ADR-139); `control_cancel_request` withdraws one.
+//! - `system` `task_*` — the life of Claude's own subagents (ADR-139).
 //!
 //! Everything else is ignored, except that a line which is not JSON at all
 //! becomes a diagnostic [`HarnessEvent::Error`]; a malformed vendor frame must
@@ -17,7 +21,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, TimeZone, Utc};
-use rein_protocol::{AgentState, ToolCall, ToolCallStatus, TurnStatus, Usage};
+use rein_protocol::{AgentState, ApprovalKind, ToolCall, ToolCallStatus, TurnStatus, Usage};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -234,6 +238,24 @@ pub struct ClaudeStreamParser {
     /// Set by a compaction until the next request starts: a late frame of
     /// the request before it describes the context that was just discarded.
     context_frozen: bool,
+    /// Claude's own subagents (ADR-139).
+    subagents: super::subagents::NativeSubagentTracker,
+    /// The CLI's permission mode, as it last reported or was told.
+    permission_mode: Option<String>,
+    /// Permission prompts raised over stdio and not answered yet.
+    permissions: HashMap<String, PermissionAsk>,
+    /// `control_response` frames the parser answered by itself (a file
+    /// change in plan mode), for the reader to write.
+    auto_answers: Vec<Value>,
+}
+
+/// One unanswered `can_use_tool` request.
+#[derive(Clone, Debug)]
+struct PermissionAsk {
+    /// The tool input, sent back unchanged with an approval.
+    input: Value,
+    /// The subagent that asked, when one did.
+    agent: Option<String>,
 }
 
 /// One model request's counters, as Anthropic reports them.
@@ -328,7 +350,40 @@ impl ClaudeStreamParser {
             turn_usage_streamed: false,
             context: None,
             context_frozen: false,
+            subagents: super::subagents::NativeSubagentTracker::default(),
+            permission_mode: None,
+            permissions: HashMap::new(),
+            auto_answers: Vec::new(),
         }
+    }
+
+    /// Tells the parser the permission mode rein switched the CLI to.
+    pub fn set_permission_mode(&mut self, mode: &str) {
+        self.permission_mode = Some(mode.to_owned());
+    }
+
+    /// The tool input of an unanswered permission prompt: an approval sends
+    /// it back as the call's `updatedInput`.
+    pub fn permission_input(&self, request_id: &str) -> Option<&Value> {
+        self.permissions.get(request_id).map(|ask| &ask.input)
+    }
+
+    /// Records that rein answered a permission prompt. Returns the subagent
+    /// view that changed, when a subagent asked.
+    pub fn permission_answered(&mut self, request_id: &str) -> Vec<HarnessEvent> {
+        let Some(ask) = self.permissions.remove(request_id) else {
+            return Vec::new();
+        };
+        ask.agent
+            .and_then(|agent| self.subagents.note_waiting(&agent, false))
+            .into_iter()
+            .collect()
+    }
+
+    /// `control_response` frames the parser decided by itself, to be written
+    /// to the CLI's stdin in order.
+    pub fn take_auto_answers(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.auto_answers)
     }
 
     /// Records that rein wrote a prompt: the output that follows belongs to
@@ -402,6 +457,8 @@ impl ClaudeStreamParser {
             Frame::User(frame) => self.on_user(frame),
             Frame::Result(frame) => self.on_result(frame),
             Frame::RateLimit(frame) => self.on_rate_limit(frame),
+            Frame::ControlRequest(frame) => self.on_control_request(frame),
+            Frame::ControlCancel(frame) => self.on_control_cancel(&frame.request_id),
             Frame::ControlResponse | Frame::Other => Vec::new(),
         });
         if ends_turn && self.background.turn_ended() == super::background::TurnOwner::Provider {
@@ -417,6 +474,7 @@ impl ClaudeStreamParser {
             }
         }
         events.extend(self.background.observe_line(line));
+        events.extend(self.subagents.observe_line(line, Utc::now()));
         events
     }
 
@@ -465,6 +523,9 @@ impl ClaudeStreamParser {
         if !frame.tools.is_empty() {
             self.tools = frame.tools;
         }
+        if let Some(mode) = frame.permission_mode.filter(|mode| !mode.is_empty()) {
+            self.permission_mode = Some(mode);
+        }
 
         let mut events = Vec::new();
         match frame.subtype.as_str() {
@@ -489,18 +550,108 @@ impl ClaudeStreamParser {
                 events.extend(self.on_compaction(frame.compact_metadata.as_ref()));
             }
             "permission_denied" => {
-                let tool_name = frame.tool_name.unwrap_or_else(|| "tool".into());
+                // A refused tool is the tool call's own outcome: its row reads
+                // Denied with the CLI's reason as output. It is not a failed
+                // turn, and a subagent's refusal is the subagent's to handle
+                // (ADR-139), so no error row is raised for it.
+                tracing::debug!(
+                    target: "rein_harness::claude",
+                    tool = frame.tool_name.as_deref().unwrap_or("tool"),
+                    subagent = frame.agent_id.as_deref().unwrap_or("-"),
+                    "claude denied a tool: {}",
+                    frame.message.as_deref().unwrap_or_default()
+                );
                 if let Some(tool_use_id) = frame.tool_use_id {
                     self.denied_tools.insert(tool_use_id, ());
                 }
-                let detail = frame.message.unwrap_or_default();
-                events.push(HarnessEvent::Error {
-                    message: format!("claude did not have permission to use {tool_name}: {detail}"),
-                    retryable: false,
-                });
             }
             _ => {}
         }
+        events
+    }
+
+    /// A permission prompt from the CLI (`--permission-prompt-tool stdio`).
+    ///
+    /// The root agent and every subagent, foreground or background, ask
+    /// here; `agent_id` names the subagent (probed against 2.1.346). The CLI
+    /// waits for the `control_response` with the same `request_id`, so the
+    /// subagent blocks until the person answers on the parent thread's card.
+    fn on_control_request(&mut self, frame: ControlRequestFrame) -> Vec<HarnessEvent> {
+        let request = frame.request;
+        if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+            return Vec::new();
+        }
+        let request_id = frame.request_id;
+        let tool_name = request
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_owned();
+        let display = request
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&tool_name)
+            .to_owned();
+        let input = request.get("input").cloned().unwrap_or(Value::Null);
+        let agent = request
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .filter(|agent| !agent.is_empty())
+            .map(str::to_owned);
+        let kind = permission_kind(&tool_name);
+
+        // Plan mode keeps the workspace as it is until the plan is approved:
+        // a file change is refused here, without a card (ADR-139).
+        if kind == ApprovalKind::FileChange && self.permission_mode.as_deref() == Some("plan") {
+            self.auto_answers.push(serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": {
+                        "behavior": "deny",
+                        "message": "Plan mode is on, so files cannot be changed yet. Finish the plan; the person switches modes when they approve it.",
+                    },
+                },
+            }));
+            return Vec::new();
+        }
+
+        let prompt = permission_prompt(&display, &tool_name, &input, &request);
+        self.permissions.insert(
+            request_id.clone(),
+            PermissionAsk {
+                input,
+                agent: agent.clone(),
+            },
+        );
+        let mut events = Vec::new();
+        if let Some(agent) = agent.as_deref()
+            && let Some(event) = self.subagents.note_waiting(agent, true)
+        {
+            events.push(event);
+        }
+        self.state = AgentState::AwaitingApproval;
+        events.push(HarnessEvent::ApprovalRequested {
+            approval_id: request_id,
+            kind,
+            prompt,
+            options: Vec::new(),
+            native_subagent: agent.filter(|agent| self.subagents.knows(agent)),
+        });
+        events
+    }
+
+    /// The CLI withdrew a prompt (a Stop, or the subagent was stopped).
+    fn on_control_cancel(&mut self, request_id: &str) -> Vec<HarnessEvent> {
+        if !self.permissions.contains_key(request_id) {
+            return Vec::new();
+        }
+        let mut events = self.permission_answered(request_id);
+        events.push(HarnessEvent::ApprovalWithdrawn {
+            approval_id: request_id.to_owned(),
+        });
         events
     }
 
@@ -1127,8 +1278,69 @@ enum Frame {
     RateLimit(RateLimitFrame),
     #[serde(rename = "control_response")]
     ControlResponse,
+    #[serde(rename = "control_request")]
+    ControlRequest(ControlRequestFrame),
+    #[serde(rename = "control_cancel_request")]
+    ControlCancel(ControlCancelFrame),
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlRequestFrame {
+    request_id: String,
+    #[serde(default)]
+    request: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlCancelFrame {
+    request_id: String,
+}
+
+/// What kind of hand a tool's permission prompt is.
+fn permission_kind(tool_name: &str) -> ApprovalKind {
+    match short_tool_name(tool_name).as_str() {
+        "bash" | "shell" | "powershell" => ApprovalKind::Command,
+        "write" | "edit" | "multiedit" | "notebookedit" => ApprovalKind::FileChange,
+        _ => ApprovalKind::Permission,
+    }
+}
+
+/// The line the approval card shows: the command itself for a shell tool,
+/// the tool and its file for an edit, and the tool's own words otherwise.
+fn permission_prompt(display: &str, tool_name: &str, input: &Value, request: &Value) -> String {
+    let field = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    match permission_kind(tool_name) {
+        ApprovalKind::Command => {
+            if let Some(command) = field("command") {
+                return command.to_owned();
+            }
+        }
+        ApprovalKind::FileChange => {
+            if let Some(path) = field("file_path").or_else(|| field("notebook_path")) {
+                return format!("{display} {path}");
+            }
+        }
+        _ => {}
+    }
+    let summary = tool_summary(tool_name, Some(input));
+    if !summary.is_empty() {
+        return format!("{display}: {summary}");
+    }
+    request
+        .get("title")
+        .or_else(|| request.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map_or_else(|| display.to_owned(), |text| format!("{display}: {text}"))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1149,6 +1361,12 @@ struct SystemFrame {
     tool_use_id: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    /// The subagent a frame is about, when it is one's.
+    #[serde(default)]
+    agent_id: Option<String>,
+    /// On `init` and `status`: the CLI's permission mode.
+    #[serde(default, rename = "permissionMode")]
+    permission_mode: Option<String>,
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
@@ -1671,6 +1889,128 @@ mod tests {
             r#"{"type":"assistant","uuid":"synthetic-1","message":{"model":"<synthetic>","content":[{"type":"text","text":"limit"}]}}"#,
         );
         assert_eq!(parser.last_assistant_uuid(), Some("message-7"));
+    }
+
+    // A subagent's prompt, as Claude Code 2.1.346 writes it over stdio.
+    const SUBAGENT_STARTED: &str = r#"{"type":"system","subtype":"task_started","task_id":"a5cf","tool_use_id":"toolu_A","description":"Create hello.txt","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Write it"}"#;
+    const SUBAGENT_ASKS: &str = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/w/hello.txt","content":"hi"},"description":"hello.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"toolu_W","agent_id":"a5cf"}}"#;
+
+    #[test]
+    fn a_subagent_permission_is_an_approval_on_the_parent_naming_the_subagent() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.push_line(SUBAGENT_STARTED);
+        let events = parser.push_line(SUBAGENT_ASKS);
+        let waiting = events.iter().find_map(|event| match event {
+            HarnessEvent::NativeSubagent { subagent } => Some(subagent.status),
+            _ => None,
+        });
+        assert_eq!(
+            waiting,
+            Some(rein_protocol::NativeSubagentStatus::AwaitingApproval)
+        );
+        let approval = events
+            .iter()
+            .find_map(|event| match event {
+                HarnessEvent::ApprovalRequested {
+                    approval_id,
+                    kind,
+                    prompt,
+                    native_subagent,
+                    ..
+                } => Some((approval_id, kind, prompt, native_subagent)),
+                _ => None,
+            })
+            .expect("an approval");
+        assert_eq!(approval.0, "req-1");
+        assert_eq!(*approval.1, ApprovalKind::FileChange);
+        assert_eq!(approval.2, "Write /w/hello.txt");
+        assert_eq!(approval.3.as_deref(), Some("a5cf"));
+        assert_eq!(parser.agent_state(), AgentState::AwaitingApproval);
+        assert_eq!(
+            parser.permission_input("req-1"),
+            Some(&serde_json::json!({ "file_path": "/w/hello.txt", "content": "hi" }))
+        );
+
+        // Answered: the subagent works again and the prompt is gone.
+        let answered = parser.permission_answered("req-1");
+        assert!(matches!(
+            answered.as_slice(),
+            [HarnessEvent::NativeSubagent { subagent }]
+                if subagent.status == rein_protocol::NativeSubagentStatus::Running
+        ));
+        assert!(parser.permission_input("req-1").is_none());
+    }
+
+    #[test]
+    fn a_root_command_prompt_shows_the_command() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build","description":"Clean"},"tool_use_id":"toolu_B"}}"#,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ApprovalRequested { kind: ApprovalKind::Command, prompt, native_subagent: None, .. }]
+                if prompt == "rm -rf build"
+        ));
+    }
+
+    #[test]
+    fn a_withdrawn_prompt_is_reported_once() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.push_line(SUBAGENT_STARTED);
+        parser.push_line(SUBAGENT_ASKS);
+        let events = parser.push_line(r#"{"type":"control_cancel_request","request_id":"req-1"}"#);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::ApprovalWithdrawn { approval_id } if approval_id == "req-1"
+        )));
+        assert!(
+            parser
+                .push_line(r#"{"type":"control_cancel_request","request_id":"req-1"}"#)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn plan_mode_refuses_a_file_change_without_a_card() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.push_line(
+            r#"{"type":"system","subtype":"init","session_id":"s","permissionMode":"plan"}"#,
+        );
+        let events = parser.push_line(SUBAGENT_ASKS);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ApprovalRequested { .. })),
+            "{events:?}"
+        );
+        let answers = parser.take_auto_answers();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["response"]["request_id"], "req-1");
+        assert_eq!(answers[0]["response"]["response"]["behavior"], "deny");
+
+        // Leaving plan mode lets the next change ask again.
+        parser.set_permission_mode("default");
+        assert!(
+            parser
+                .push_line(SUBAGENT_ASKS)
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ApprovalRequested { .. }))
+        );
+    }
+
+    #[test]
+    fn a_denied_tool_is_the_tool_rows_outcome_not_a_turn_error() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Write","tool_use_id":"toolu_W","agent_id":"a5cf","message":"Claude requested permissions to write to C:\\w\\index.html, but you haven't granted it yet."}"#,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Error { .. })),
+            "{events:?}"
+        );
     }
 
     #[test]

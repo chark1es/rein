@@ -3529,6 +3529,7 @@ mod tests {
                 turn_id: rein_protocol::TurnId::new("turn"),
                 approval_id: "a1".into(),
                 subagent_id: None,
+                native_subagent: None,
                 kind: rein_protocol::ApprovalKind::FileChange,
                 prompt: "allow?".into(),
                 options: Vec::new(),

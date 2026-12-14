@@ -29,4 +29,12 @@ subagent_id: SubagentId, } | { "type": "spawn_subagent",
 /**
  * Fields of the new child.
  */
-request: SpawnSubagentRequest, };
+request: SpawnSubagentRequest, } | { "type": "stop_native_subagent", 
+/**
+ * Thread whose harness session runs it.
+ */
+thread_id: ThreadId, 
+/**
+ * The harness's id for the subagent.
+ */
+task_id: string, };

@@ -75,6 +75,7 @@ fn catalog() -> Arc<StaticHarnessCatalog> {
             kind: ApprovalKind::Command,
             prompt: "run the child command".into(),
             options: Vec::<ApprovalOption>::new(),
+            native_subagent: None,
         }])
         .with_kind(HarnessKind::Opencode),
     ));

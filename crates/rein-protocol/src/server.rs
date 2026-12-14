@@ -1617,6 +1617,11 @@ pub enum Event {
         /// approval id; this names the child so the UI can attribute it.
         #[serde(default)]
         subagent_id: Option<SubagentId>,
+        /// The harness's own subagent that raised the hand, when one did
+        /// (ADR-139): its [`crate::NativeSubagent::task_id`] on this thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        native_subagent: Option<String>,
         /// What kind of hand is raised.
         kind: ApprovalKind,
         /// What the harness wants to do.
@@ -1935,6 +1940,20 @@ pub enum Event {
         parent_thread_id: ThreadId,
         /// Final view, including the result.
         subagent: SubagentView,
+    },
+    /// A subagent the thread's harness runs by itself started or changed
+    /// (ADR-139).
+    ///
+    /// Durable: written to the thread's log, so the Subagents tab lists past
+    /// subagents after a reload. Each carries the whole current view, which
+    /// replaces the one with the same `task_id`.
+    NativeSubagentUpdated {
+        /// Thread whose harness runs it.
+        thread_id: ThreadId,
+        /// Turn it started in.
+        turn_id: TurnId,
+        /// Current view.
+        subagent: crate::NativeSubagent,
     },
 }
 

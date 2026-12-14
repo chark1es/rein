@@ -235,6 +235,84 @@ impl SubagentView {
     }
 }
 
+/// Where a harness's own subagent is in its life (ADR-139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeSubagentStatus {
+    /// The subagent is working.
+    Running,
+    /// The subagent is blocked on a permission the parent thread's approval
+    /// card is showing.
+    AwaitingApproval,
+    /// The subagent finished and reported back.
+    Completed,
+    /// The subagent ended with an error.
+    Failed,
+    /// The subagent was stopped before it finished.
+    Stopped,
+}
+
+impl NativeSubagentStatus {
+    /// Whether no further work will happen for this subagent.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Stopped)
+    }
+}
+
+/// A subagent the harness ran by itself (Claude Code's `Agent` tool), as the
+/// harness's own stream reported it (ADR-139).
+///
+/// rein does not start or own these: they live inside the parent thread's
+/// harness session. Each change is journaled on the parent thread, so the
+/// Subagents tab lists past ones after a reload or a daemon restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NativeSubagent {
+    /// The harness's id for the subagent (Claude's agent/task id).
+    pub task_id: String,
+    /// The tool call that launched it, when the harness named one.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// The harness's short description of the task.
+    pub title: String,
+    /// The task prompt the subagent received, shortened.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The harness's agent type (`general-purpose`, `Explore`, ...).
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    /// The model it runs on, once known.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Current status.
+    pub status: NativeSubagentStatus,
+    /// Whether it runs in the background (the parent's turn does not wait).
+    #[serde(default)]
+    pub background: bool,
+    /// Nesting depth: 1 for a subagent of the thread's own agent.
+    pub depth: u32,
+    /// The subagent that launched this one, when it is nested.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    /// When it started.
+    pub started_at: DateTime<Utc>,
+    /// When it reached a terminal status.
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    /// What it is doing now, as the harness last said.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// Tool calls it made so far.
+    #[serde(default)]
+    pub tool_uses: u32,
+    /// Tokens it used so far.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub tokens: u64,
+    /// Its final report, shortened, once it finished.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
 /// A request to spawn a child thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SpawnSubagentRequest {
@@ -294,6 +372,13 @@ pub enum SubagentRequest {
     SpawnSubagent {
         /// Fields of the new child.
         request: SpawnSubagentRequest,
+    },
+    /// Stop a subagent the thread's harness runs by itself (ADR-139).
+    StopNativeSubagent {
+        /// Thread whose harness session runs it.
+        thread_id: ThreadId,
+        /// The harness's id for the subagent.
+        task_id: String,
     },
 }
 

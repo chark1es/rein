@@ -138,6 +138,7 @@ async fn settle_is_refused_while_an_approval_waits() {
             id: "go".into(),
             label: "Go".into(),
         }],
+        native_subagent: None,
     }]);
     let manager = open_test_manager(harness, host.clone()).await;
     let created = manager

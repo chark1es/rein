@@ -66,6 +66,9 @@ pub const BROADCAST_CAPACITY: usize = 512;
 /// 500 ms window a failed prompt waits for (`DEATH_DETAIL_WAIT`).
 const IDLE_DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
 
+/// The most subagent start turns one thread remembers before starting over.
+const NATIVE_SUBAGENT_TURNS: usize = 512;
+
 /// Environment keys only rein sets on a session: the MCP token that lets the
 /// harness reach rein's tools and the permission wiring. A proxy route never
 /// replaces them.
@@ -1640,6 +1643,10 @@ struct ThreadRecord {
     handoff_satisfied_by: Option<u64>,
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
+    /// The turn each of the harness's own subagents started in (ADR-139), so
+    /// its later updates stay with that turn. Daemon memory: after a restart
+    /// a late update joins the thread's latest turn.
+    native_subagent_turns: HashMap<String, TurnId>,
     last_signature: Option<SummarySignature>,
     /// A fingerprint of the summary this thread last published (ADR-124).
     ///
@@ -6777,6 +6784,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7058,6 +7066,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7613,6 +7622,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -10476,6 +10486,36 @@ impl ThreadManager {
                 },
             )
             .await;
+    }
+
+    /// Stops one of the subagents a thread's harness runs by itself
+    /// (ADR-139). The rest of the session keeps running; the harness reports
+    /// the subagent stopped through its own stream.
+    pub async fn stop_native_subagent(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+    ) -> Result<(), ManagerError> {
+        if task_id.trim().is_empty() {
+            return Err(ManagerError::InvalidRequest(
+                "name the subagent to stop".into(),
+            ));
+        }
+        let handle = self.inner.handle(thread_id).await?;
+        let session = handle.lock().await.live_session().cloned();
+        let Some(session) = session else {
+            return Err(ManagerError::Refused {
+                message: format!("thread {thread_id} has no running session"),
+                hint: Some("The subagent already ended with its session.".into()),
+            });
+        };
+        let result = session.lock().await.stop_native_subagent(task_id).await;
+        result.map_err(|error| match error {
+            rein_harness::HarnessError::Unsupported { feature, .. } => {
+                ManagerError::Unsupported(feature)
+            }
+            other => ManagerError::Internal(other.to_string()),
+        })
     }
 
     /// Answers a pending approval or question.
@@ -13674,12 +13714,40 @@ impl Inner {
             turn_id: record.turn_id_for_event(),
             approval_id: request.parent_approval_id,
             subagent_id: request.subagent_id,
+            native_subagent: None,
             kind: request.kind,
             prompt: format!("[Subagent] {}", request.prompt),
             options: request.options,
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
             tracing::warn!(%error, "could not mirror a subagent approval onto its parent");
+        }
+    }
+
+    /// Takes down the parent's copy of a child approval the child's harness
+    /// withdrew.
+    async fn withdraw_mirrored_approval(&self, mirror: ForwardedApproval) {
+        let Ok(handle) = self.handle(&mirror.thread_id).await else {
+            return;
+        };
+        let mut record = handle.lock().await;
+        let Some(pending) = record.pending_approvals.remove(&mirror.approval_id) else {
+            return;
+        };
+        let now = self.now();
+        let domain = vec![if pending.kind == ApprovalKind::Question {
+            ThreadEvent::QuestionAnswered { at: now }
+        } else {
+            ThreadEvent::ApprovalResolved { at: now }
+        }];
+        let wire = vec![Event::ApprovalResolved {
+            thread_id: mirror.thread_id,
+            approval_id: mirror.approval_id,
+            option_id: None,
+            by_device: None,
+        }];
+        if let Err(error) = self.emit(&mut record, domain, wire).await {
+            tracing::warn!(%error, "could not take down a withdrawn subagent approval");
         }
     }
 
@@ -14437,6 +14505,7 @@ impl Inner {
                 handoff_satisfied_by: None,
                 pump: None,
                 pending_approvals: BTreeMap::new(),
+                native_subagent_turns: HashMap::new(),
                 last_signature: None,
                 last_published: None,
                 quiet_since_epoch: None,
@@ -18493,6 +18562,9 @@ impl Inner {
             let mut detached: Option<SharedSession> = None;
             let mut settled = false;
             let mut forward_approval: Option<ForwardedRequest> = None;
+            // The other side of a withdrawn mirrored approval, to take down
+            // once this record is unlocked.
+            let mut withdrawn_mirror: Option<ForwardedApproval> = None;
             // Set when this pump has detached its own dead session and must
             // end once the event is applied: the session it holds keeps its
             // stream from ever ending.
@@ -18819,6 +18891,7 @@ impl Inner {
                     kind,
                     prompt,
                     options,
+                    native_subagent,
                 } => {
                     let turn_id = record.turn_id_for_event();
                     let parent_thread_id = record.meta.parent_thread_id.clone();
@@ -18854,6 +18927,7 @@ impl Inner {
                         turn_id,
                         approval_id: cue_id.clone(),
                         subagent_id,
+                        native_subagent,
                         kind,
                         prompt: prompt.clone(),
                         options: options.clone(),
@@ -18874,6 +18948,63 @@ impl Inner {
                             generation,
                         });
                     }
+                }
+                HarnessEvent::ApprovalWithdrawn { approval_id } => {
+                    // The harness took its question back (a Stop, or the
+                    // subagent that asked was stopped): the card comes down
+                    // everywhere, and an answer can no longer reach anything.
+                    let cue = record
+                        .pending_approvals
+                        .iter()
+                        .find(|(_, pending)| {
+                            pending.provider_id == approval_id
+                                && pending.generation == generation
+                                && (pending.forward.is_none()
+                                    || record.meta.parent_thread_id.is_some())
+                        })
+                        .map(|(cue, _)| cue.clone());
+                    if let Some(cue) = cue
+                        && let Some(pending) = record.pending_approvals.remove(&cue)
+                    {
+                        domain.push(if pending.kind == ApprovalKind::Question {
+                            ThreadEvent::QuestionAnswered { at: now }
+                        } else {
+                            ThreadEvent::ApprovalResolved { at: now }
+                        });
+                        wire.push(Event::ApprovalResolved {
+                            thread_id: thread_id.clone(),
+                            approval_id: cue,
+                            option_id: None,
+                            by_device: None,
+                        });
+                        withdrawn_mirror = pending.forward;
+                    }
+                }
+                HarnessEvent::NativeSubagent { subagent } => {
+                    // One of the harness's own subagents (ADR-139). Every
+                    // change is journaled with the turn it started in, so the
+                    // Subagents tab and the timeline list it after a reload.
+                    let turn_id = match record.native_subagent_turns.get(&subagent.task_id) {
+                        Some(turn_id) => turn_id.clone(),
+                        None => {
+                            let turn_id = record.turn_id_for_event();
+                            if record.native_subagent_turns.len() >= NATIVE_SUBAGENT_TURNS {
+                                record.native_subagent_turns.clear();
+                            }
+                            record
+                                .native_subagent_turns
+                                .insert(subagent.task_id.clone(), turn_id.clone());
+                            turn_id
+                        }
+                    };
+                    if let Some(active) = record.active.as_mut() {
+                        active.saw_work = true;
+                    }
+                    wire.push(Event::NativeSubagentUpdated {
+                        thread_id: thread_id.clone(),
+                        turn_id,
+                        subagent: *subagent,
+                    });
                 }
                 HarnessEvent::Usage { usage } => {
                     if let Some(active) = record.active.as_mut() {
@@ -19317,6 +19448,9 @@ impl Inner {
 
             if let Some(forwarded) = forward_approval {
                 self.forward_approval(forwarded).await;
+            }
+            if let Some(mirror) = withdrawn_mirror {
+                self.withdraw_mirrored_approval(mirror).await;
             }
             if let Some(session) = detached {
                 // The record is unlocked: shutting a session down while holding
@@ -28081,6 +28215,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests?".into(),
             options: Vec::new(),
+            native_subagent: None,
         });
         harness_events.emit(HarnessEvent::TransportClosed {
             message: "agy exited (exit status: 0)".into(),
@@ -54248,6 +54383,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -54309,6 +54445,118 @@ mod tests {
         manager.shutdown().await;
     }
 
+    /// One of the harness's own subagents asks on its parent thread's card,
+    /// naming itself; its views are journaled so a reload lists it; and a
+    /// prompt the harness withdraws takes the card down (ADR-139).
+    #[tokio::test]
+    async fn a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (claude, injector) = FakeHarness::new().with_event_injector();
+        let manager =
+            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+
+        let started_at = Utc::now();
+        let view = |status| rein_protocol::NativeSubagent {
+            task_id: "a1".into(),
+            tool_call_id: Some("toolu_A".into()),
+            title: "Build landing page".into(),
+            prompt: Some("Build it".into()),
+            agent_type: Some("general-purpose".into()),
+            model: Some("claude-opus-5-5".into()),
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at,
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+        };
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(view(rein_protocol::NativeSubagentStatus::AwaitingApproval)),
+        });
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-1".into(),
+            kind: ApprovalKind::FileChange,
+            prompt: "Write /w/index.html".into(),
+            options: Vec::new(),
+            native_subagent: Some("a1".into()),
+        });
+        let cue = approval_cue(&handle, "req-1").await;
+        loop {
+            if let Event::ApprovalRequested {
+                approval_id,
+                native_subagent,
+                ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                assert_eq!(native_subagent.as_deref(), Some("a1"));
+                break;
+            }
+        }
+
+        injector.emit(HarnessEvent::ApprovalWithdrawn {
+            approval_id: "req-1".into(),
+        });
+        loop {
+            if let Event::ApprovalResolved { approval_id, .. } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                break;
+            }
+        }
+        assert!(handle.lock().await.pending_approvals.is_empty());
+
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(view(rein_protocol::NativeSubagentStatus::Stopped)),
+        });
+        let journaled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = manager
+                    .get_thread(&created.thread_id, 0)
+                    .await
+                    .expect("snapshot");
+                let views: Vec<_> = snapshot
+                    .events
+                    .into_iter()
+                    .filter_map(|wire| match wire.event {
+                        Event::NativeSubagentUpdated {
+                            subagent, turn_id, ..
+                        } => Some((subagent.status, turn_id)),
+                        _ => None,
+                    })
+                    .collect();
+                if views.len() == 2 {
+                    return views;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both views were journaled");
+        assert_eq!(journaled[1].0, rein_protocol::NativeSubagentStatus::Stopped);
+        assert_eq!(
+            journaled[0].1, journaled[1].1,
+            "every update stays with the turn the subagent started in"
+        );
+        manager.shutdown().await;
+    }
+
     /// A Stop and an approval answer on the same thread never deadlock.
     ///
     /// Both reach the same harness session. The Stop takes the session lock and
@@ -54324,6 +54572,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
         };
         let manager = Arc::new(
             open_test_manager(FakeHarness::with_events(vec![approval]), host.clone()).await,
@@ -54444,6 +54693,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -54679,6 +54929,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
         });
         let old_cue = approval_cue(&handle, "7").await;
         assert!(old_cue.starts_with("ap_"), "the cue is daemon-minted");
@@ -54716,6 +54967,7 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests again".into(),
             options: Vec::new(),
+            native_subagent: None,
         });
         let new_cue = approval_cue(&handle, "7").await;
         assert_ne!(old_cue, new_cue, "each cue has its own client-facing id");

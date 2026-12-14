@@ -674,6 +674,7 @@ impl ApprovalRequest {
             kind: self.kind,
             prompt: self.prompt.clone(),
             options: self.options.clone(),
+            native_subagent: None,
         }
     }
 }

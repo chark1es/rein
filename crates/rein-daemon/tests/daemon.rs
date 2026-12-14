@@ -1881,6 +1881,7 @@ async fn approvals_are_answered_through_the_stream() {
                 id: "go".into(),
                 label: "Go".into(),
             }],
+            native_subagent: None,
         },
         HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,

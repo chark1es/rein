@@ -20,6 +20,7 @@ import type { McpShareApproval } from "./McpShareApproval";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { MemoryChangeReason } from "./MemoryChangeReason";
 import type { MemoryId } from "./MemoryId";
+import type { NativeSubagent } from "./NativeSubagent";
 import type { PlanStep } from "./PlanStep";
 import type { SkillSyncStatus } from "./SkillSyncStatus";
 import type { SubagentId } from "./SubagentId";
@@ -164,6 +165,11 @@ approval_id: string,
  * approval id; this names the child so the UI can attribute it.
  */
 subagent_id: SubagentId | null, 
+/**
+ * The harness's own subagent that raised the hand, when one did
+ * (ADR-139): its [`crate::NativeSubagent::task_id`] on this thread.
+ */
+native_subagent?: string, 
 /**
  * What kind of hand is raised.
  */
@@ -473,4 +479,16 @@ parent_thread_id: ThreadId,
 /**
  * Final view, including the result.
  */
-subagent: SubagentView, };
+subagent: SubagentView, } | { "type": "native_subagent_updated", 
+/**
+ * Thread whose harness runs it.
+ */
+thread_id: ThreadId, 
+/**
+ * Turn it started in.
+ */
+turn_id: TurnId, 
+/**
+ * Current view.
+ */
+subagent: NativeSubagent, };

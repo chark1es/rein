@@ -1543,6 +1543,7 @@ fn register_approval(
         kind,
         prompt,
         options,
+        native_subagent: None,
     }
 }
 

@@ -67,6 +67,13 @@ pub(super) async fn handle(
             .await
             .map(|subagent| ResponseBody::Subagent { subagent })
             .map_err(SubagentError::into_proto),
+        SubagentRequest::StopNativeSubagent { thread_id, task_id } => conn
+            .state
+            .manager
+            .stop_native_subagent(&thread_id, &task_id)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(crate::threads::ManagerError::into_proto),
     }
 }
 

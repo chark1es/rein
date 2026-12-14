@@ -498,6 +498,7 @@ impl OpenCodeParser {
                     label: "Deny".into(),
                 },
             ],
+            native_subagent: None,
         }]
     }
 
