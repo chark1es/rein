@@ -237,7 +237,7 @@ function Report({ report, host }: { report: SshHostReport; host: string }) {
           label={t("report.rein")}
           value={
             kept?.version
-              ? t("report.reinKept", { version: kept.version })
+              ? t("report.reinFound", { version: kept.version })
               : t("report.reinInstall")
           }
           ok

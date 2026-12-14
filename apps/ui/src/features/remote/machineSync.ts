@@ -26,7 +26,12 @@
  */
 
 import { createSshClient } from "@/features/ssh/sshClient";
-import { onSshComputersChange, sshComputers, startSshComputers } from "@/features/ssh/sshComputers";
+import {
+  onSshComputersChange,
+  revokeRetiredSshKeys,
+  sshComputers,
+  startSshComputers,
+} from "@/features/ssh/sshComputers";
 import type { MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import {
@@ -38,10 +43,13 @@ import {
 import { machineEnabled } from "@/lib/host-switch";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import {
+  type AppState,
+  clientFor,
   connectedMachines,
   focusMachine,
   getState,
   keepMachine,
+  onMachineReady,
   releaseMachine,
   store,
 } from "@/lib/store/appStore";
@@ -171,16 +179,37 @@ const sshDaemonKeys = new Map<MachineKey, string>();
  * its hello: a computer signed in to the account and added over SSH is
  * listed once, as the SSH computer.
  */
-function sshMachineIds(): Set<string> {
-  const state = getState();
-  const ids = new Set<string>();
+/**
+ * The account machines this device also reaches over SSH (ADR-142), by the
+ * machine id each SSH computer's daemon said hello as, with that SSH
+ * computer's key. Such a machine is shown and connected once, as the SSH one.
+ */
+export function machinesOverSsh(state: AppState = getState()): Map<string, MachineKey> {
+  const ids = new Map<string, MachineKey>();
   for (const key of connectedMachines(state)) {
     if (sshIdOf(key) === null) continue;
     const reported =
       key === state.focus ? state.daemonMachineId : state.elsewhere[key]?.daemonMachineId;
-    if (reported) ids.add(reported);
+    if (reported && !ids.has(reported)) ids.set(reported, key);
   }
   return ids;
+}
+
+/**
+ * The account's machines without the ones listed over SSH: `overSsh` is
+ * their ids joined by commas, as a store selector can compare them.
+ */
+export function withoutSshTwins<T extends { id: string }>(
+  machines: readonly T[],
+  overSsh: string,
+): readonly T[] {
+  if (overSsh === "") return machines;
+  const ids = new Set(overSsh.split(","));
+  return machines.filter((machine) => !ids.has(machine.id));
+}
+
+function sshMachineIds(): Set<string> {
+  return new Set(machinesOverSsh().keys());
 }
 
 let waitedForOwn = false;
@@ -267,6 +296,14 @@ export function syncMachines(): void {
     const machineId = machineIdOf(key);
     if (machineId === null || wantedKeys.has(key)) continue;
     if (key === getState().focus) {
+      // The computer in front is also connected over SSH (ADR-142): that
+      // connection, which already said hello, comes to the front, and the
+      // account's goes, so the computer is never connected twice.
+      const twin = machinesOverSsh().get(machineId);
+      if (twin !== undefined && focusMachine(twin)) {
+        releaseMachine(key);
+        continue;
+      }
       const gone = frontMachineGone({
         machineId,
         signedIn,
@@ -366,6 +403,13 @@ export function startMachineSync(): void {
   });
   onRemovedMachinesChange(schedule);
   onSshComputersChange(schedule);
+  // A key Pair again replaced is revoked over the session of the key that
+  // replaced it, on the first connect where that works (ADR-142).
+  onMachineReady((key) => {
+    const id = sshIdOf(key);
+    const client = id === null ? null : clientFor(key);
+    if (id !== null && client) void revokeRetiredSshKeys(id, client).catch(() => undefined);
+  });
   startSshComputers();
   schedule();
 }

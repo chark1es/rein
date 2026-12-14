@@ -508,7 +508,9 @@ fn add_blocking(
             steps.step(Event::Fetched);
             ssh.upload(target, bytes, &sha256)?;
             steps.step(Event::Uploaded);
-            HostBinary::Ours
+            // Moved into place by `start_and_mint` once the daemon it would
+            // replace is idle.
+            HostBinary::Staged
         }
     };
     let offer = start_and_mint(ssh, target, &binary, steps)?;
@@ -529,7 +531,7 @@ fn add_blocking(
             .map(|elapsed| elapsed.as_secs() as i64)
             .unwrap_or_default(),
         binary: match &binary {
-            HostBinary::Ours => None,
+            HostBinary::Ours | HostBinary::Staged => None,
             HostBinary::At(path) => Some(path.clone()),
         },
     };

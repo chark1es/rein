@@ -31,6 +31,7 @@ export type SshFailureKind =
   | "forward_failed"
   | "pair_failed"
   | "reind_too_old"
+  | "daemon_busy"
   | "other";
 
 /** A failed step: its kind, and `ssh`'s or reind's own text for Details. */

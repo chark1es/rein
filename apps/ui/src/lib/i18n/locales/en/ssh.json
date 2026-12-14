@@ -32,7 +32,7 @@
     "harnessesNone": "None found on the login shell's PATH",
     "pathHint": "rein finds harness commands on the login shell's PATH. Check with <code>{{command}}</code>.",
     "rein": "rein",
-    "reinKept": "rein {{version}} is there and stays",
+    "reinFound": "rein {{version}} is there. A newer release replaces it only while no turn is running.",
     "reinInstall": "Installs in ~/.rein/bin",
     "linger": "Signed out",
     "lingerOff": "rein stops",
@@ -125,6 +125,10 @@
       "title": "rein on that computer is too old",
       "hint": "Update reind on that computer, then try again."
     },
+    "daemon_busy": {
+      "title": "rein is busy on that computer",
+      "hint": "A turn is running there, so rein didn't update or restart it. Add the computer again when the turn has finished."
+    },
     "other": {
       "title": "Something went wrong",
       "hint": "Details says what."
@@ -138,7 +142,8 @@
       "connected": "Connected",
       "connecting": "Connecting…",
       "retrying": "Reconnecting in {{seconds}} s",
-      "stopped": "Stopped"
+      "stopped": "Stopped",
+      "refused": "Refused this app. Pair it again."
     },
     "reconnect": "Reconnect",
     "pairAgain": "Pair again",

@@ -46,6 +46,9 @@ pub enum FailureKind {
     /// The reind on the host is older than the first release that pairs
     /// over SSH, and no newer one could be installed: the person updates it.
     ReindTooOld,
+    /// The daemon on the host is running a turn, or does not say whether it
+    /// is, so rein neither replaced its binary nor restarted it.
+    DaemonBusy,
     /// Anything else; `detail` says what.
     Other,
 }

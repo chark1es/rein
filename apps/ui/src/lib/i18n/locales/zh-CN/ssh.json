@@ -32,7 +32,7 @@
     "harnessesNone": "登录 shell 的 PATH 中一个都没有找到",
     "pathHint": "rein 在登录 shell 的 PATH 中查找 harness 命令。可用 <code>{{command}}</code> 检查。",
     "rein": "rein",
-    "reinKept": "已有 rein {{version}}，将保留",
+    "reinFound": "已有 rein {{version}}。只有在没有正在运行的轮次时，才会用新版本替换它。",
     "reinInstall": "将安装到 ~/.rein/bin",
     "linger": "退出登录后",
     "lingerOff": "rein 会停止",
@@ -125,6 +125,10 @@
       "title": "那台电脑上的 rein 版本过旧",
       "hint": "请在那台电脑上更新 reind，然后重试。"
     },
+    "daemon_busy": {
+      "title": "那台电脑上的 rein 正忙",
+      "hint": "那里有轮次正在运行，因此 rein 没有更新或重启它。请在轮次结束后再次添加这台电脑。"
+    },
     "other": {
       "title": "出了点问题",
       "hint": "详细信息中有说明。"
@@ -138,7 +142,8 @@
       "connected": "已连接",
       "connecting": "正在连接…",
       "retrying": "{{seconds}} 秒后重新连接",
-      "stopped": "已停止"
+      "stopped": "已停止",
+      "refused": "已拒绝此应用。请重新配对。"
     },
     "reconnect": "重新连接",
     "pairAgain": "重新配对",

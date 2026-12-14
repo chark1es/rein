@@ -28,7 +28,8 @@ import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
-import { useApp } from "@/lib/store/appStore";
+import { sliceFor, useApp } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
   cancelDirectPairing,
@@ -317,11 +318,22 @@ export function DirectDevicesTable({
   );
 }
 
+/**
+ * This desktop's own daemon's connection, wherever it is now: in front or
+ * kept in the background while another computer is (ADR-142). Null when it
+ * is not connected; "This computer" then has nothing to show.
+ */
+export function useLocalConnection(): { transport: string; status: string } | null {
+  const transport = useApp((state) => sliceFor(LOCAL_MACHINE, state)?.connection.transport);
+  const status = useApp((state) => sliceFor(LOCAL_MACHINE, state)?.connection.status);
+  return transport === undefined || status === undefined ? null : { transport, status };
+}
+
 /** The "This computer" group on Settings → Hosts. */
 export function NetworkAccessSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const transport = useApp((state) => state.connection.transport);
-  const status = useApp((state) => state.connection.status);
+  const local = useLocalConnection();
+  const status = local?.status ?? "offline";
   const hostName = useApp((state) =>
     state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
   );
@@ -330,7 +342,7 @@ export function NetworkAccessSettings() {
   const [open, setOpen] = useState(false);
   const [scopes, setScopes] = useState<PairScope[]>(() => [...DEFAULT_PAIR_SCOPES]);
   const now = useNow(1_000);
-  const visible = networkAccessVisible(transport, active !== null);
+  const visible = local !== null && networkAccessVisible(local.transport, active !== null);
 
   const access = state.access;
   const enabled = access?.enabled ?? false;

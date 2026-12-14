@@ -3,14 +3,14 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { SshComputer, SshFailureKind, SshForwardState } from "@/lib/platform/sshShell";
 import { isSshFailure, sshShell } from "@/lib/platform/sshShell";
-import { navigate, useApp } from "@/lib/store/appStore";
+import { navigate, sliceFor, useApp } from "@/lib/store/appStore";
 import { sshMachineKey } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { installMockSshShell } from "./mockSshShell";
 import { ADD_SSH_ROUTE } from "./routes";
 import { pairAgain, removeSshComputer } from "./sshActions";
-import { startSshComputers, useSshComputers } from "./sshComputers";
+import { SSH_REFUSED_CODES, startSshComputers, useSshComputers } from "./sshComputers";
 
 type Tone = "on" | "off" | "wait";
 
@@ -19,12 +19,19 @@ export type SshRowStatus =
   | { tone: "on"; kind: "connected" }
   | { tone: "wait"; kind: "connecting" }
   | { tone: "off"; kind: "stopped" }
+  | { tone: "off"; kind: "refused" }
   | { tone: "off"; kind: "retrying"; seconds: number; reason: SshFailureKind };
 
-/** The app's connection while the tunnel is up, else the tunnel's own state. */
+/**
+ * The app's connection while the tunnel is up, else the tunnel's own state.
+ * A computer that refused this device's key over a healthy tunnel (revoked
+ * there, or a pairing that never finished) is "refused": the connection
+ * stops dialing it, so only Pair again helps.
+ */
 export function sshRowStatus(
   forward: SshForwardState,
   connection: string | undefined,
+  errorCode: string | null = null,
 ): SshRowStatus {
   if (forward === "stopped") return { tone: "off", kind: "stopped" };
   if (typeof forward === "object") {
@@ -36,27 +43,33 @@ export function sshRowStatus(
     };
   }
   if (forward === "up" && connection === "online") return { tone: "on", kind: "connected" };
+  if (connection === "offline" && errorCode !== null && SSH_REFUSED_CODES.has(errorCode)) {
+    return { tone: "off", kind: "refused" };
+  }
   return { tone: "wait", kind: "connecting" };
 }
 
-function useStatus(computer: SshComputer): { tone: Tone; text: string } {
+function useStatus(computer: SshComputer): { tone: Tone; text: string; refused: boolean } {
   const { t } = useTranslation(["ssh"]);
   const key = sshMachineKey(computer.id);
-  const connection = useApp((state) =>
-    state.focus === key ? state.connection.status : state.elsewhere[key]?.connection.status,
-  );
-  const status = sshRowStatus(computer.forward, connection);
+  const connection = useApp((state) => sliceFor(key, state)?.connection.status);
+  const errorCode = useApp((state) => sliceFor(key, state)?.connection.error?.code ?? null);
+  const status = sshRowStatus(computer.forward, connection, errorCode);
+  const refused = status.kind === "refused";
   switch (status.kind) {
     case "connected":
-      return { tone: status.tone, text: t("settings.status.connected") };
+      return { tone: status.tone, text: t("settings.status.connected"), refused };
+    case "refused":
+      return { tone: status.tone, text: t("settings.status.refused"), refused };
     case "connecting":
-      return { tone: status.tone, text: t("settings.status.connecting") };
+      return { tone: status.tone, text: t("settings.status.connecting"), refused };
     case "stopped":
-      return { tone: status.tone, text: t("settings.status.stopped") };
+      return { tone: status.tone, text: t("settings.status.stopped"), refused };
     case "retrying":
       return {
         tone: status.tone,
         text: `${t(`failure.${status.reason}.title`)} · ${t("settings.status.retrying", { seconds: status.seconds })}`,
+        refused,
       };
   }
 }
@@ -104,14 +117,16 @@ function Row({ computer }: { computer: SshComputer }) {
       await pairAgain(computer.id);
       pushToast({ variant: "success", title: t("settings.pairedAgain", { name }) });
     } catch (error) {
-      const kind =
-        typeof error === "object" && error !== null && "kind" in error
-          ? String((error as { kind: unknown }).kind)
-          : "other";
+      const failure = isSshFailure(error)
+        ? error
+        : {
+            kind: "other" as const,
+            detail: error instanceof Error ? error.message : String(error),
+          };
       pushToast({
         variant: "error",
-        title: t(`failure.${kind as SshFailureKind}.title`),
-        description: t(`failure.${kind as SshFailureKind}.hint`),
+        title: t(`failure.${failure.kind}.title`),
+        description: failure.detail || t(`failure.${failure.kind}.hint`),
       });
     } finally {
       setBusy(false);
@@ -166,14 +181,16 @@ function Row({ computer }: { computer: SshComputer }) {
                 {t("settings.reconnect")}
               </button>
             ) : null}
-            <button
-              type="button"
-              className="q-btn ghost sm"
-              disabled={busy}
-              onClick={() => void again()}
-            >
-              {t("settings.pairAgain")}
-            </button>
+            {status.refused ? (
+              <button
+                type="button"
+                className="q-btn ghost sm"
+                disabled={busy}
+                onClick={() => void again()}
+              >
+                {t("settings.pairAgain")}
+              </button>
+            ) : null}
             <button
               type="button"
               className="q-btn ghost sm"

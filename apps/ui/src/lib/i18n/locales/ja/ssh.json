@@ -32,7 +32,7 @@
     "harnessesNone": "ログインシェルの PATH に見つかりません",
     "pathHint": "rein はログインシェルの PATH からハーネスのコマンドを探します。<code>{{command}}</code> で確認できます。",
     "rein": "rein",
-    "reinKept": "rein {{version}} があり、そのまま使います",
+    "reinFound": "rein {{version}} があります。新しいリリースへの置き換えは、実行中のターンがないときだけです。",
     "reinInstall": "~/.rein/bin にインストールします",
     "linger": "サインアウト中",
     "lingerOff": "rein は停止します",
@@ -125,6 +125,10 @@
       "title": "このコンピューターの rein が古すぎます",
       "hint": "このコンピューターの reind を更新してから、もう一度お試しください。"
     },
+    "daemon_busy": {
+      "title": "このコンピューターの rein は使用中です",
+      "hint": "ターンが実行中のため、rein は更新も再起動もしていません。ターンが終わってから、もう一度コンピューターを追加してください。"
+    },
     "other": {
       "title": "問題が発生しました",
       "hint": "詳細に内容があります。"
@@ -138,7 +142,8 @@
       "connected": "接続済み",
       "connecting": "接続中…",
       "retrying": "{{seconds}}秒後に再接続",
-      "stopped": "停止"
+      "stopped": "停止",
+      "refused": "このアプリは拒否されました。もう一度ペアリングしてください。"
     },
     "reconnect": "再接続",
     "pairAgain": "もう一度ペアリング",

@@ -10,9 +10,20 @@
  */
 import { useSyncExternalStore } from "react";
 
+import type { ClientRequest, ResponseBody } from "@/gen";
 import { ensureNamedIdentity, forgetNamedIdentity } from "@/lib/client/secure";
 import { deleteSecret, getSecret, setSecret } from "@/lib/platform/secrets";
 import { type SshComputer, type SshForwardState, sshShell } from "@/lib/platform/sshShell";
+
+/**
+ * The connection errors that mean the computer refused this device's key or
+ * pairing secret for good: retrying cannot fix them, pairing again can.
+ */
+export const SSH_REFUSED_CODES: ReadonlySet<string> = new Set([
+  "unauthorized",
+  "forbidden",
+  "unsupported",
+]);
 
 type State = { loaded: boolean; computers: readonly SshComputer[] };
 
@@ -150,4 +161,175 @@ export function sshIdentity(id: string): Promise<string> {
  */
 export function forgetSshIdentity(id: string): Promise<void> {
   return forgetNamedIdentity(sshIdentityKey(id));
+}
+
+/** `id`'s identity as kept now, or null when there is none; never makes one. */
+export async function keptSshIdentity(id: string): Promise<string | null> {
+  try {
+    return await getSecret(sshIdentityKey(id));
+  } catch {
+    return null;
+  }
+}
+
+/** Puts back an identity a Pair again that did not finish had set aside. */
+export function restoreSshIdentity(id: string, identity: string): Promise<void> {
+  return setSecret(sshIdentityKey(id), identity);
+}
+
+// ---------------------------------------------------------------------------
+// Every key this desktop paired with a computer
+// ---------------------------------------------------------------------------
+
+const KEYS_PREFIX = "rein.ssh.keys.";
+
+/**
+ * The public keys (hex) this desktop paired with a computer and no longer
+ * uses, kept while the computer stays listed (ADR-142). `retired` keys still
+ * need a revoke there; `revoked` ones the computer confirmed are gone. So a
+ * key Pair again replaced is revoked once the new one works, on the next
+ * connect if that did not happen, and by Remove at the latest; and a Remove
+ * tried again after its first attempt revoked everything says so.
+ */
+export type SshKeyRecord = { retired: string[]; revoked: string[] };
+
+function parseKeyRecord(raw: string | null): SshKeyRecord {
+  if (!raw) return { retired: [], revoked: [] };
+  try {
+    const value = JSON.parse(raw) as Partial<SshKeyRecord>;
+    const strings = (list: unknown) =>
+      Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : [];
+    return { retired: strings(value.retired), revoked: strings(value.revoked) };
+  } catch {
+    return { retired: [], revoked: [] };
+  }
+}
+
+/** `id`'s record as kept now. */
+export async function sshKeyRecord(id: string): Promise<SshKeyRecord> {
+  try {
+    return parseKeyRecord(await getSecret(`${KEYS_PREFIX}${id}`));
+  } catch {
+    return { retired: [], revoked: [] };
+  }
+}
+
+const recordWrites = new Map<string, Promise<unknown>>();
+
+/** Changes `id`'s record, one change at a time. */
+function updateKeyRecord(
+  id: string,
+  change: (record: SshKeyRecord) => SshKeyRecord,
+): Promise<SshKeyRecord> {
+  const run = async () => {
+    const next = change(await sshKeyRecord(id));
+    const name = `${KEYS_PREFIX}${id}`;
+    if (next.retired.length === 0 && next.revoked.length === 0) await deleteSecret(name);
+    else await setSecret(name, JSON.stringify(next));
+    return next;
+  };
+  const write = (recordWrites.get(id) ?? Promise.resolve()).then(run, run);
+  recordWrites.set(
+    id,
+    write.catch(() => undefined),
+  );
+  return write;
+}
+
+const withKey = (list: string[], key: string) => (list.includes(key) ? list : [...list, key]);
+const withoutKey = (list: string[], key: string) => list.filter((known) => known !== key);
+
+/**
+ * Notes a key this desktop is about to stop using for `id`, before its
+ * identity is dropped: it is revoked there later. One the computer already
+ * confirmed gone needs nothing.
+ */
+export function retireSshKey(id: string, key: string): Promise<SshKeyRecord> {
+  return updateKeyRecord(id, (record) =>
+    record.revoked.includes(key) ? record : { ...record, retired: withKey(record.retired, key) },
+  );
+}
+
+/** A retired key that is back in use: a Pair again that did not finish. */
+export function unretireSshKey(id: string, key: string): Promise<SshKeyRecord> {
+  return updateKeyRecord(id, (record) => ({
+    ...record,
+    retired: withoutKey(record.retired, key),
+  }));
+}
+
+function noteSshKeyRevoked(id: string, key: string): Promise<SshKeyRecord> {
+  return updateKeyRecord(id, (record) => ({
+    retired: withoutKey(record.retired, key),
+    revoked: withKey(record.revoked, key),
+  }));
+}
+
+/** Forgets `id`'s record: the computer was removed here. */
+export async function forgetSshKeyRecord(id: string): Promise<void> {
+  await updateKeyRecord(id, () => ({ retired: [], revoked: [] }));
+}
+
+/** What revokes a key: a connected client of that computer. */
+export type SshRevoker = {
+  request(body: ClientRequest): Promise<ResponseBody>;
+};
+
+function alreadyGone(error: unknown): boolean {
+  const proto = (error as { proto?: { code?: unknown } } | null)?.proto;
+  return proto?.code === "not_found";
+}
+
+/**
+ * Revokes `keys` on computer `id`, in order, over `client` (null when it is
+ * not connected), and records each one the computer confirmed: its answer,
+ * or its "no device paired with that key". True when every key is now
+ * confirmed gone, earlier confirmations included. Put this device's own
+ * current key last: the computer ends the session its revoke came over.
+ */
+export async function revokeSshKeys(
+  id: string,
+  keys: readonly string[],
+  client: SshRevoker | null,
+): Promise<boolean> {
+  let all = true;
+  for (const key of keys) {
+    if ((await sshKeyRecord(id)).revoked.includes(key)) continue;
+    if (!client) {
+      all = false;
+      continue;
+    }
+    try {
+      await client.request({ type: "revoke_direct_device", key });
+    } catch (error) {
+      if (!alreadyGone(error)) {
+        all = false;
+        continue;
+      }
+    }
+    await noteSshKeyRevoked(id, key);
+  }
+  return all;
+}
+
+const retiredRevokes = new Map<string, Promise<boolean>>();
+
+/**
+ * Revokes `id`'s retired keys over `client`, the session of the key that
+ * replaced them; true once none is left. Called after Pair again's new key
+ * said hello, and on every later connect until it worked.
+ */
+export function revokeRetiredSshKeys(id: string, client: SshRevoker): Promise<boolean> {
+  const running = retiredRevokes.get(id);
+  if (running) return running;
+  const run = (async () => {
+    try {
+      const { retired } = await sshKeyRecord(id);
+      return retired.length === 0 ? true : await revokeSshKeys(id, retired, client);
+    } finally {
+      retiredRevokes.delete(id);
+    }
+  })();
+  retiredRevokes.set(id, run);
+  return run;
 }

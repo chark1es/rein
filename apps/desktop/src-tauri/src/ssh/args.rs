@@ -251,6 +251,9 @@ pub fn scan_args(target: &SshTarget, scan_file: &Path, empty_file: &Path) -> Vec
         "ForwardAgent=no".to_owned(),
         "ForwardX11=no".to_owned(),
         "PermitLocalCommand=no".to_owned(),
+        // An alias with `RemoteCommand` would refuse the `exit` below
+        // before the key exchange.
+        "RemoteCommand=none".to_owned(),
     ]
     .into_iter()
     .flat_map(|option| ["-o".to_owned(), option])
@@ -403,6 +406,7 @@ mod tests {
         assert!(options.contains(&"PubkeyAuthentication=no"));
         assert!(options.contains(&"PasswordAuthentication=no"));
         assert!(options.contains(&"ControlPath=none"));
+        assert!(options.contains(&"RemoteCommand=none"));
         let separator = args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(&args[separator + 1..], ["box", "exit"]);
     }

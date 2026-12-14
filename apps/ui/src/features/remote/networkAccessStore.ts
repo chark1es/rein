@@ -9,8 +9,10 @@
 import { useSyncExternalStore } from "react";
 
 import type { DirectDevice, PairScope } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
-import { getClient } from "@/lib/store/appStore";
+import { clientFor, connectedMachines } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 
 /** What another device on this network would dial. */
 export type NetworkAccessView = {
@@ -69,6 +71,17 @@ function describe(error: unknown): string {
   return toProtoError(error).message;
 }
 
+/**
+ * The client of this desktop's own daemon, whatever computer is in front;
+ * null when it is not connected. Every request here, and every answer to a
+ * pairing confirmation, is about this computer and goes to it alone: never
+ * to a computer added over SSH or on the account that happens to be in
+ * front (ADR-142).
+ */
+export function localClient(): ReinClient | null {
+  return connectedMachines().includes(LOCAL_MACHINE) ? clientFor(LOCAL_MACHINE) : null;
+}
+
 export function getNetworkAccessState(): NetworkAccessState {
   return state;
 }
@@ -95,10 +108,12 @@ let inFlight: Promise<void> | null = null;
 /** Reads the setting and its current addresses once per mount. */
 export function loadNetworkAccess(): Promise<void> {
   if (inFlight) return inFlight;
+  const client = localClient();
+  if (!client) return Promise.resolve();
   inFlight = (async () => {
     update({ loading: true, error: null });
     try {
-      const response = await getClient().request({ type: "get_network_access" });
+      const response = await client.request({ type: "get_network_access" });
       if (response.type === "network_access") {
         update({
           loading: false,
@@ -124,9 +139,11 @@ export function loadNetworkAccess(): Promise<void> {
 
 /** Turns the dedicated network listener on or off. */
 export async function setNetworkAccess(enabled: boolean): Promise<boolean> {
+  const client = localClient();
+  if (!client) return false;
   update({ saving: true, error: null });
   try {
-    const response = await getClient().request({ type: "set_network_access", enabled });
+    const response = await client.request({ type: "set_network_access", enabled });
     if (response.type !== "network_access") {
       update({ saving: false });
       return false;
@@ -159,9 +176,11 @@ export async function setNetworkAccess(enabled: boolean): Promise<boolean> {
  * a time.
  */
 export async function createDirectPairing(scopes: PairScope[]): Promise<DirectPairingView | null> {
+  const client = localClient();
+  if (!client) return null;
   update({ creating: true, offerError: null });
   try {
-    const response = await getClient().request({
+    const response = await client.request({
       type: "create_direct_pairing",
       scopes,
       label: null,
@@ -186,8 +205,10 @@ export async function createDirectPairing(scopes: PairScope[]): Promise<DirectPa
 
 /** Reads the devices paired directly with this computer. */
 export async function loadDirectDevices(): Promise<void> {
+  const client = localClient();
+  if (!client) return;
   try {
-    const response = await getClient().request({ type: "list_direct_devices" });
+    const response = await client.request({ type: "list_direct_devices" });
     if (response.type === "direct_devices") {
       update({ devices: response.devices, devicesError: null });
     }
@@ -201,9 +222,11 @@ export async function loadDirectDevices(): Promise<void> {
  * live sessions, so it has to pair again to come back.
  */
 export async function revokeDirectDevice(key: string): Promise<boolean> {
+  const client = localClient();
+  if (!client) return false;
   update({ revoking: key, devicesError: null });
   try {
-    const response = await getClient().request({ type: "revoke_direct_device", key });
+    const response = await client.request({ type: "revoke_direct_device", key });
     update({
       revoking: null,
       devices:
@@ -221,8 +244,10 @@ export async function revokeDirectDevice(key: string): Promise<boolean> {
 /** Closes the open pairing window and hides its QR. */
 export async function cancelDirectPairing(): Promise<void> {
   update({ offer: null, offerError: null });
+  const client = localClient();
+  if (!client) return;
   try {
-    await getClient().request({ type: "cancel_direct_pairing" });
+    await client.request({ type: "cancel_direct_pairing" });
   } catch (error) {
     update({ offerError: describe(error) });
   }

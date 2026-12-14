@@ -159,15 +159,29 @@ pub fn mint(
     })
 }
 
-/// The version of the daemon this configuration names, once it answers its
-/// health check (`Some(None)` when it names none), asking for up to `wait`;
-/// `None` when nothing answered.
-async fn wait_until_running(config: &Config, wait: Duration) -> Option<Option<String>> {
+/// What the daemon this configuration names said in its health check.
+struct Running {
+    /// Its version; `None` when it names none.
+    version: Option<String>,
+    /// Turns in flight; `None` when it does not say.
+    active_turns: Option<usize>,
+}
+
+/// The daemon this configuration names, once it answers its health check,
+/// asking for up to `wait`; `None` when nothing answered.
+async fn wait_until_running(config: &Config, wait: Duration) -> Option<Running> {
     let addr = update::health_addr(config.bind);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if let DaemonState::Running { version, .. } = update::daemon_state(addr, false).await {
-            return Some(version);
+        if let DaemonState::Running {
+            version,
+            active_turns,
+        } = update::daemon_state(addr, false).await
+        {
+            return Some(Running {
+                version,
+                active_turns,
+            });
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
@@ -188,10 +202,22 @@ pub fn daemon_outdated(running: Option<&str>, this: &str) -> bool {
     }
 }
 
+/// What `pair --ssh` prints for a daemon older than this reind: its version
+/// and its turns in flight (`null` when its health check does not say), so
+/// the desktop restarts it onto this binary only while it is idle, as `reind
+/// update` does (ADR-142).
+pub fn outdated_answer(version: Option<&str>, active_turns: Option<usize>) -> serde_json::Value {
+    serde_json::json!({
+        "error": "daemon_outdated",
+        "daemon_version": version,
+        "active_turns": active_turns,
+    })
+}
+
 /// `reind pair --ssh`: prints the offer; or `{"error":"not_running"}` and
 /// exits with [`NOT_RUNNING_EXIT`] when no daemon answers within `wait`; or
-/// `{"error":"daemon_outdated"}` and [`DAEMON_OUTDATED_EXIT`] when the daemon
-/// that answers is older than this reind, without minting anything.
+/// [`outdated_answer`] and [`DAEMON_OUTDATED_EXIT`] when the daemon that
+/// answers is older than this reind, without minting anything.
 pub async fn pair_command(
     config: &Config,
     label: Option<String>,
@@ -202,10 +228,10 @@ pub async fn pair_command(
         println!("{}", serde_json::json!({ "error": "not_running" }));
         std::process::exit(NOT_RUNNING_EXIT);
     };
-    if daemon_outdated(running.as_deref(), crate::version()) {
+    if daemon_outdated(running.version.as_deref(), crate::version()) {
         println!(
             "{}",
-            serde_json::json!({ "error": "daemon_outdated", "daemon_version": running })
+            outdated_answer(running.version.as_deref(), running.active_turns)
         );
         std::process::exit(DAEMON_OUTDATED_EXIT);
     }
@@ -424,6 +450,22 @@ mod tests {
         assert!(!daemon_outdated(Some("2.8.0"), "2.7.0"));
         // A build whose own version cannot be read restarts nothing.
         assert!(!daemon_outdated(Some("2.6.0"), "dev"));
+    }
+
+    #[test]
+    fn an_outdated_daemon_says_whether_it_is_running_a_turn() {
+        assert_eq!(
+            outdated_answer(Some("2.6.0"), Some(2)),
+            serde_json::json!({
+                "error": "daemon_outdated",
+                "daemon_version": "2.6.0",
+                "active_turns": 2,
+            })
+        );
+        assert_eq!(
+            outdated_answer(None, None)["active_turns"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]

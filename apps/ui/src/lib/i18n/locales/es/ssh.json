@@ -32,7 +32,7 @@
     "harnessesNone": "Ninguno en el PATH del shell de inicio de sesión",
     "pathHint": "rein busca los comandos de los harnesses en el PATH del shell de inicio de sesión. Compruébalo con <code>{{command}}</code>.",
     "rein": "rein",
-    "reinKept": "rein {{version}} ya está y se queda",
+    "reinFound": "rein {{version}} ya está. Una versión más nueva solo lo reemplaza cuando no hay ningún turno en curso.",
     "reinInstall": "Se instala en ~/.rein/bin",
     "linger": "Sin sesión",
     "lingerOff": "rein se detiene",
@@ -125,6 +125,10 @@
       "title": "rein en ese ordenador es demasiado antiguo",
       "hint": "Actualiza reind en ese ordenador y vuelve a intentarlo."
     },
+    "daemon_busy": {
+      "title": "rein está ocupado en ese ordenador",
+      "hint": "Hay un turno en curso, así que rein no lo actualizó ni lo reinició. Vuelve a añadir el ordenador cuando termine el turno."
+    },
     "other": {
       "title": "Algo salió mal",
       "hint": "Detalles explica qué."
@@ -138,7 +142,8 @@
       "connected": "Conectado",
       "connecting": "Conectando…",
       "retrying": "Reconectando en {{seconds}} s",
-      "stopped": "Detenido"
+      "stopped": "Detenido",
+      "refused": "Rechazó esta app. Vuelve a emparejarla."
     },
     "reconnect": "Reconectar",
     "pairAgain": "Emparejar de nuevo",

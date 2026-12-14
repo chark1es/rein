@@ -70,7 +70,9 @@ import { DeleteAccountButton } from "./DeleteAccount";
 import { computerOfRow, entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
-import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
+import { machinesOverSsh, withoutSshTwins } from "./machineSync";
+import { NetworkAccessSettings, networkAccessVisible, useLocalConnection } from "./NetworkAccess";
+import { localClient } from "./networkAccessStore";
 import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
 import {
   DEFAULT_PAIR_SCOPES,
@@ -484,6 +486,10 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
     [hosts],
   );
   const isSignedIn = signedIn(user);
+  // A computer on the account that this desktop also added over SSH is
+  // listed once, as the SSH one (ADR-142).
+  const overSsh = useApp((state) => [...machinesOverSsh(state).keys()].sort().join(","));
+  const accountMachines = useMemo(() => withoutSshTwins(machines, overSsh), [machines, overSsh]);
   // Devices signed in to this account reach this computer on their own
   // (ADR-097), so a phone needs no pairing code from here; an older relay or
   // daemon does not say so, and the code stays on offer.
@@ -592,11 +598,11 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       {isSignedIn ? <PairingConfirmations /> : null}
 
       {isSignedIn ? (
-        machines.length > 0 ? (
+        accountMachines.length > 0 ? (
           <>
             {error ? <RelayUnreachable connectUrl={connectUrl} error={error} /> : null}
             <MachineRows
-              machines={machines}
+              machines={accountMachines}
               activeId={activeId}
               connection={connection}
               busy={busy}
@@ -1045,7 +1051,9 @@ function usePairingConfirmations(enabled: boolean): {
     let cancelled = false;
     const load = async () => {
       try {
-        const response = await getClient().request({ type: "pairing_confirmations" });
+        const client = localClient();
+        if (!client) return;
+        const response = await client.request({ type: "pairing_confirmations" });
         if (!cancelled && response.type === "pairing_confirmations") {
           setEntries(response.confirmations);
         }
@@ -1062,10 +1070,13 @@ function usePairingConfirmations(enabled: boolean): {
   }, [enabled]);
 
   const decide = async (deviceId: string, confirm: boolean) => {
+    // This computer's own daemon answers, never the one in front.
+    const client = localClient();
+    if (!client) return;
     // Hide the card immediately; the next poll confirms the daemon's answer.
     setEntries((current) => current.filter((entry) => entry.device_id !== deviceId));
     try {
-      await getClient().request({ type: "confirm_pairing", device_id: deviceId, confirm });
+      await client.request({ type: "confirm_pairing", device_id: deviceId, confirm });
       pushToast({
         variant: "success",
         title: confirm
@@ -1081,7 +1092,7 @@ function usePairingConfirmations(enabled: boolean): {
         title: i18n.t("settings:devices.pairing.decisionFailed"),
         description: error instanceof Error ? error.message : String(error),
       });
-      const response = await getClient()
+      const response = await client
         .request({ type: "pairing_confirmations" })
         .catch(() => null);
       if (response?.type === "pairing_confirmations") setEntries(response.confirmations);
@@ -1096,11 +1107,13 @@ function PairingConfirmations() {
   const { t } = useTranslation(["settings", "common"]);
   const isSignedIn = useRemote((state) => state.user !== null);
   const remoteActive = useRemote((state) => state.active !== null);
-  const transport = useApp((state) => state.connection.transport);
+  const localConnection = useLocalConnection();
   // Only this computer's own daemon asks its owner to compare codes, and
-  // only its local app may answer (`admin`). A phone or browser reaching a
+  // only its local app may answer (`admin`), over its own connection even
+  // while another computer is in front. A phone or browser reaching a
   // computer through the account would be refused every two seconds.
-  const local = networkAccessVisible(transport, remoteActive);
+  const local =
+    localConnection !== null && networkAccessVisible(localConnection.transport, remoteActive);
   const { entries: confirmations, decide: decidePairing } = usePairingConfirmations(
     isSignedIn && local,
   );
