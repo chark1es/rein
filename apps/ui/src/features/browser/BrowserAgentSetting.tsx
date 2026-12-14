@@ -9,8 +9,8 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
-import { useFrontClient } from "@/features/servers/serversStore";
 import { errorWords, toProtoError } from "@/lib/client/errors";
+import { getClient, onClientChange } from "@/lib/store/appStore";
 import { agentSettingChanged } from "./agentSetting";
 
 type Setting = { on: boolean; editable: boolean } | "unsupported" | null;
@@ -23,7 +23,9 @@ function read(answer: unknown): { on: boolean; editable: boolean } | null {
 
 export function BrowserAgentSetting() {
   const { t } = useTranslation(["settings", "common"]);
-  const client = useFrontClient();
+  // The computer in front: the setting is that computer's.
+  const [client, setClient] = useState(getClient);
+  useEffect(() => onClientChange(setClient), []);
   const [setting, setSetting] = useState<Setting>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);

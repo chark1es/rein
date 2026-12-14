@@ -7,6 +7,8 @@ const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  // The agent browser switch (ADR-148) follows the client in front.
+  onClientChange: () => () => undefined,
   getState: () => ({ localHostId: "atlas" }),
   pushToast: vi.fn(),
   useApp: (selector: (state: unknown) => unknown) =>

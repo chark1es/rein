@@ -326,7 +326,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
       el.textContent = text;
       fire(el, "input", win.InputEvent || win.Event, typed);
     } else {
-      return { error: "notEditable" };
+      return { error: "not_editable" };
     }
     if (args && args.submit) {
       const keys = { key: "Enter", code: "Enter", keyCode: 13, which: 13 };

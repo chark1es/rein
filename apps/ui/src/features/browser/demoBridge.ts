@@ -160,7 +160,7 @@ export function demoBrowserBridge(): BrowserBridge {
     focus: async () => undefined,
     call: async (id, method, args) => {
       const api = tabOf(id).api;
-      if (!api) return { error: "not shown" };
+      if (!api) return { error: "not_shown" };
       return api[method](args);
     },
     screenshot: async (id) => {
