@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{Event, HostId, ThreadId, TurnStatus};
+use rein_protocol::{Event, HostId, Item, MessageRole, ThreadId, TurnStatus};
 use tokio::sync::{broadcast, watch};
 
 use crate::threads::{NewThread, ThreadManager};
@@ -89,17 +89,41 @@ impl ManagerAgentHost {
             .get_thread(thread_id, 0)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        let events: Vec<Event> = snapshot
-            .events
-            .into_iter()
-            .map(|event| event.event)
-            .collect();
-        let last = events.iter().rev().find_map(|event| match event {
-            Event::TurnCompleted { status, .. } => Some(*status),
-            _ => None,
-        });
-        Ok(last.map(|status| (status, crate::subagents::latest_reply(events))))
+        Ok(last_turn(snapshot.events.into_iter().map(|event| event.event)))
     }
+}
+
+/// The last settled turn's status and its final answer: the last assistant
+/// message that belongs to that turn.
+///
+/// A progress note before a tool call is not the answer, and a turn that
+/// ended without a message has an empty answer rather than an earlier turn's.
+fn last_turn(events: impl IntoIterator<Item = Event>) -> Option<(TurnStatus, String)> {
+    let events: Vec<Event> = events.into_iter().collect();
+    let (turn, status) = events.iter().rev().find_map(|event| match event {
+        Event::TurnCompleted {
+            turn_id, status, ..
+        } => Some((turn_id.clone(), *status)),
+        _ => None,
+    })?;
+    let reply = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::ItemCompleted {
+                turn_id,
+                item:
+                    Item::Message {
+                        role: MessageRole::Assistant,
+                        text,
+                        ..
+                    },
+                ..
+            } if *turn_id == turn && !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Some((status, reply))
 }
 
 fn describe(status: TurnStatus) -> &'static str {
@@ -216,5 +240,65 @@ impl AgentHost for ManagerAgentHost {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rein_protocol::{TurnId, Usage};
+
+    fn said(turn: &str, text: &str) -> Event {
+        Event::ItemCompleted {
+            thread_id: ThreadId::new("th_step"),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: format!("{turn}:{text}"),
+                role: MessageRole::Assistant,
+                text: text.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        }
+    }
+
+    fn ended(turn: &str, status: TurnStatus) -> Event {
+        Event::TurnCompleted {
+            thread_id: ThreadId::new("th_step"),
+            turn_id: TurnId::new(turn),
+            usage: Usage::default(),
+            status,
+            changes: None,
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_last_message_of_the_finished_turn() {
+        // A progress note before a tool call is not the answer.
+        let events = vec![
+            said("t1", "Let me run the tests first."),
+            said("t1", "  "),
+            said("t1", "ok"),
+            ended("t1", TurnStatus::Completed),
+        ];
+        assert_eq!(
+            last_turn(events),
+            Some((TurnStatus::Completed, "ok".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_silent_continuation_does_not_inherit_an_earlier_reply() {
+        let events = vec![
+            said("t1", "first answer"),
+            ended("t1", TurnStatus::Interrupted),
+            // The restart's continuation finished without saying anything.
+            ended("t2", TurnStatus::Completed),
+        ];
+        assert_eq!(
+            last_turn(events),
+            Some((TurnStatus::Completed, String::new()))
+        );
+        assert_eq!(last_turn(vec![said("t1", "still going")]), None);
     }
 }
