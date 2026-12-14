@@ -9,10 +9,11 @@ harness. The design is recorded in
 and
 [ADR-039](decisions.md#adr-039-delegation-policy-is-enforced-by-the-daemon-not-the-parent).
 
-The child always runs on the same **host** as the parent. Cross-host delegation
-is not implemented yet: a request naming another host fails with `Unsupported`
-before any thread is created, and the Delegate dialog lists other online hosts
-but disables them with that reason.
+The child runs on the parent's computer unless the request names **another
+computer** on the same rein-connect account; then it runs there as a thread of
+its own and the parent's daemon follows it
+([ADR-157](decisions.md#adr-157-a-subagent-can-run-on-another-of-the-accounts-computers-followed-over-the-peer-route)).
+See [On another computer](#on-another-computer).
 
 ## Using it
 
@@ -45,8 +46,10 @@ Spawn arguments:
 `harness` defaults to the parent's harness; `model` defaults to the parent's
 model when it is absent or blank and the child runs on the parent's harness (on
 another harness it runs that harness's own default), while `"default"` runs the
-harness's own default model, as it does for a thread; `isolation` is `shared` (default) or `worktree`. There is no host
-argument: the child runs on the parent's host. Context is one of:
+harness's own default model, as it does for a thread; `isolation` is `shared` (default) or `worktree`. `host` names
+another computer of the account (by its name, host id or rein-connect machine
+id; the tool's description lists them) and `workspace` a project there; both
+are optional, see [On another computer](#on-another-computer). Context is one of:
 
 - `{"kind":"none"}` — only the task text;
 - `{"kind":"summary","summary":"..."}` — the task plus a caller-written handoff;
@@ -72,6 +75,63 @@ it settles. Child threads are hidden from the top-level thread list and inbox
 unless a client asks for `include_children` (or opens the parent). The parent
 stays in **Working** while its own turn is blocked in a delegation tool, which
 is what "waiting on a child" means.
+
+## On another computer
+
+Every daemon signed in to the same rein-connect account knows the others as
+peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
+
+```json
+{"task": "Run the GPU benchmarks", "harness": "codex", "host": "Studio", "workspace": "api"}
+```
+
+- **The channel.** The parent's daemon opens the peer-only Noise route
+  `/secure-mcp` to that computer (directly, over the tailnet or through the
+  relay) with the subagent handshake, and keeps one link per computer while a
+  child there is unfinished. That computer admits only a key registered as one
+  of the account's daemons and names the caller from the key alone.
+- **The child.** It is an ordinary thread on that computer, listed in its
+  sidebar and opened from the parent's Subagents tab (**Open thread** brings
+  that computer to the front). Its approvals ask on that thread as always.
+- **The parent's record.** `SubagentView.remote` names the computer
+  (`machine_id`, `machine_name`), says whether it can be reached now
+  (`reachable`) and when it was last heard from. `get_subagent_status`,
+  `get_subagent_result` and `list_subagents` read it like any record.
+- **Policy is the other computer's.** The harness must be installed there; its
+  nesting limit, default budgets and budget enforcement apply; it never runs a
+  peer's child with full access (accept-edits at most, everything else asks on
+  the parent's card). It only lets a computer see, stop or answer the children
+  that computer started.
+- **Folder.** `workspace` (a project's name, id or path there), else that
+  computer's one checkout of the parent's repository, else the project at the
+  same place under home, else a new folder in its chats folder. Only a
+  registered project is used. `isolation: "worktree"` makes the worktree there
+  and needs a project.
+- **Context.** A files context is read on the parent's computer and sent as
+  text, within the same 128 KiB cap; the other computer never opens a path from
+  this one.
+- **Approvals.** The child's waiting hands are shown on the parent's card
+  ("Asked by subagent “…” on Studio"); answering there sends the answer to
+  that computer and resolves it on the child's thread too.
+- **Stop.** Cancel stops it there. If that computer is out of reach the record
+  is stopped here at once and the stop is sent when it answers again.
+- **Dropped links and restarts.** While a computer is out of reach the row reads
+  "Can't reach <computer>" and keeps the last state it reported. The link
+  retries with backoff, and every reconnection asks for the whole state again,
+  so either daemon restarting ends in the same state as an unbroken link. A
+  restart of the child's computer ends the child there as failed (its harness
+  session is gone), and the parent learns it on reconnect.
+
+Failure modes of a request naming another computer:
+
+| Error | Meaning |
+| --- | --- |
+| `invalid_request`: no computer named X | X is not one of this account's other computers; the message lists them. |
+| `unsupported`: not linked to other computers | This daemon has no secure transport or is not signed in to rein-connect. |
+| `conflict`: X is offline | rein-connect reports the computer offline. |
+| `conflict`: can't reach X | The link could not be opened (the computer refused this one, is unreachable, or runs a rein without this feature); nothing started. |
+| `conflict`: lost the link to X while it started | The request may have started the child there. It is tracked under the id in the message; the next reconnection says whether it started. |
+| `X: …` | The other computer refused: harness not installed, depth limit, a bad budget, an unknown or ambiguous project, or worktree isolation without a project. |
 
 ## Claude's own subagents (ADR-139)
 
@@ -157,9 +217,9 @@ The daemon, not the parent model, enforces:
   `max_tokens`. Omitted fields use daemon defaults (20 turns, 900 s, 50k
   tokens); `0` is rejected. A run that exceeds any budget is interrupted and
   marked `BudgetExceeded` with a redacted reason in its result.
-- **Hosts** — only the local host is supported in this phase. A non-local host
-  returns a clear `not_implemented`-style unsupported error with a TODO for the
-  remote path.
+- **Hosts** — another computer of the same account runs the child itself and
+  enforces this policy there (see [On another computer](#on-another-computer));
+  any other host is refused with the list of computers.
 - **Approvals** — the child inherits the parent's runtime mode. A child's
   approval is mirrored onto the parent thread as `sa:<approval id>` with a
   `[Subagent]` prompt prefix and the child's `SubagentId`. Answering either the
@@ -848,6 +908,13 @@ Claude Code 2.1.346 probe), the daemon test
 `a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down`, and
 the UI tests in `apps/ui/src/features/subagents/`.
 
+`crates/rein-daemon/tests/e2e_remote_subagents.rs` boots two daemons that know
+each other as peers and drives the real `/secure-mcp` route: spawning through
+the MCP tool by computer name, the child thread on the other computer, the
+result handoff, answering a remote approval from the parent's card, stopping,
+resyncing after either daemon restarts, and a computer that no longer lists the
+caller refusing it.
+
 `crates/rein-daemon/tests/e2e_worktrees.rs` lists and clears a settled subagent
 worktree over the wire, and the unit tests in `crates/rein-daemon/src/worktrees/`
 use real temporary git repositories.
@@ -855,5 +922,6 @@ use real temporary git repositories.
 ```text
 cargo test -p rein-daemon --test e2e_subagents
 cargo test -p rein-daemon --test e2e_worktrees
+cargo test -p rein-daemon --test e2e_remote_subagents
 cargo test -p rein-daemon --test e2e_subagents -- --ignored --nocapture
 ```

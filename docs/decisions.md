@@ -10423,3 +10423,99 @@ tab.
   rows; they are not yet rows of the tab).
 - The stdio protocol is undocumented outside the SDK. It is the one the SDK and T3 Code depend
   on; the adapter tests pin the frames this ADR lists.
+
+## ADR-157: A subagent can run on another of the account's computers, followed over the peer route
+
+**Status:** Accepted (2026-12-13). Amends ADR-038 and ADR-039; builds on ADR-037 and ADR-115.
+
+**Problem.** rein already ran a subagent on another *harness* (a Claude parent, a Codex child), but
+always on the parent's computer: `spawn_subagent` had no host argument, a request naming another
+host failed with `Unsupported`, and the Delegate dialog showed other hosts disabled. T3 Code lets a
+thread delegate to a linked environment: the child runs as a thread there, and the parent tracks
+it, waits on it, answers its questions and stops it like any other task. rein already keeps every
+computer of the account connected (ADR-115) and lists their threads together, so the missing piece
+was the daemon-to-daemon half.
+
+**Channel.** No second channel. ADR-037's peer-only Noise route `/secure-mcp` already connects the
+account's daemons: each one knows the others from rein-connect (`PeerDirectory`, the same list MCP
+sharing uses), pins their keys, reaches them directly, over the tailnet or through the relay
+(`RelayService::SecureMcp`), and admits only keys registered as peer daemons, resolving the caller's
+machine from its key and never from what it says. The route already dispatches on its first frame
+(MCP grants, MCP tunnel); a third handshake, `{"rein_subagents": "rein-subagents-1"}`, opens the
+subagent conversation, answered `{"ready": …}`. After that it carries small JSON requests
+(`spawn`, `get`, `cancel`, `respond`, `watch`, each answered by `id`) and pushes (`updated` with the
+child's view, `approvals` with its full set of waiting hands).
+
+### Decision
+
+**The child is an ordinary thread on the other computer; the parent's daemon keeps the record.**
+`spawn_subagent` (and `SpawnSubagentRequest.host`) names a computer by host id, rein-connect machine
+id or name; the tool's description lists the account's computers. The parent's daemon composes the
+first prompt (a files context is read there, from the parent's workspace, and sent as text within
+the same 128 KiB cap: the other computer never opens a path from this one), records the subagent
+(`SubagentView.remote`: machine id, name, `reachable`, `last_seen`) and asks the other daemon to
+start it under the same `SubagentId`. There the child is a top-level thread (no local parent, so it
+is listed and opens like any thread, and its approvals ask on it as always) whose supervisor record
+carries its `origin`. Repeating a spawn with the same id from the same computer answers with the
+child it already started.
+
+**The computer that runs the child enforces the policy (ADR-039).** It checks the harness is
+installed there, applies its own depth limit to the parent's reported depth, fills and enforces the
+budgets, picks the folder and makes the worktree. It never trusts the parent for policy: a peer's
+child is capped at accept-edits (`RuntimeMode::clamped_to(AutoAcceptEdits)`), because that computer
+cannot see the parent's turn or grant, so it never runs a peer's child unattended; commands still
+ask, on the parent's card. A computer only ever sees, stops or answers children it asked for
+itself; any other id reads as not found.
+
+**The folder, the way T3 Code picks one.** The project the caller named (`workspace`: a project's
+name, id or path there), else the one project there that is a checkout of the parent's repository
+(the `host/owner/repo` key projects already carry, ADR-134), else the project at the same place
+under home, else a new chat folder there. Only a registered project is ever used; a named folder
+that is not one is refused with the list. Several checkouts of the repository are refused with the
+list too. Worktree isolation applies there and needs a project.
+
+**Following.** One link per computer, opened when something needs it and kept while a child there
+is unfinished or owes a stop. Each update there is pushed; the parent folds it into its record,
+journals `Delegated` on spawn and `SubagentFinished` once, so `get_subagent_result`, the panel and
+the parent's timeline work unchanged. While the link is down (a path dropped, the computer asleep,
+the session given up after a ten-second resume grace) every record there says `reachable: false`
+and keeps the last state reported; the link retries with backoff and at once when the peer list
+changes. Every (re)connection starts with `watch`, the full state of every followed child, so a
+restart of either daemon, or a dropped link, ends in the same state as an unbroken one: a parent
+restart restores the records as out of reach rather than failed; a restart of the child's computer
+ends the child there as failed (it lost its harness session, as for a local child), and the parent
+learns that on the next `watch`. A child the other computer has no record of is failed here.
+
+**Approvals.** The other computer reports the child's waiting hands with every change; the parent's
+daemon raises each on the parent thread's card (`subagent_id` set, `[Subagent]` prefix, an id
+derived from the hand's id there so a resync finds the card it already raised) and takes down the
+ones no longer reported. Answering the card sends the answer there (`respond`), which resolves it on
+the child's own thread too; the card comes down once that computer took it. An answer that cannot
+reach the computer leaves the card up with "can't reach <computer>". The card reads "Asked by
+subagent “…” on <computer>".
+
+**Stop.** Cancel sends `cancel` there and takes the child's final state. If the computer is out of
+reach the record is stopped here at once and owes the stop, which the link sends as soon as that
+computer answers again (T3 Code's owed stop); the parent's view keeps the outcome it saw.
+
+**App.** The Delegate dialog lists the parent's computer and every other connected computer, each
+enabled only while it is online, switched on, on the account (as this one must be) and has the
+chosen harness, otherwise with the reason; choosing one offers an optional "Project on <computer>".
+Subagents tab rows (desktop and phone) name the computer and wear its account face; an unfinished
+child out of reach reads "Can't reach <computer>". Open thread opens the child on its computer
+(brought to the front, ADR-115).
+
+### Consequences
+
+- The peer route now starts work, not only shares tools. That is why the receiving side caps the
+  mode, uses only registered projects, owns budgets and depth, and checks the peer is still on the
+  account before every request; a computer removed from the account loses the session at once.
+- A peer's child cannot run with full access even under a full-access parent. Accepting edits
+  without asking is the most it gets; everything else asks on the parent's card.
+- Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
+  enforced there only.
+- Not yet: following a remote child's own nested subagents from the parent's panel (they appear on
+  the child's computer), a picker of the other computer's projects in the dialog (it takes a name),
+  and handing a finished remote child a follow-up message.
+- The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
+  two-daemon tests over direct sockets.
