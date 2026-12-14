@@ -10659,8 +10659,9 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
 
 ### Consequences
 
-- Startup grew 1.9 KB gzip (896.4 to 898.3 KB against main with #255): the strings, the
-  detection check and the slot.
+- Startup grew 2.8 KB gzip (896.4 to 899.2 KB against main with #255): the strings, the
+  detection check, the slot and, after review round 1, the copy serializer. That leaves 0.8 KB
+  under the 900 KB budget.
   The math chunk (78.6 KB gzip, plus 8.1 KB of CSS and fonts loaded on demand) and the app frame
   (5.6 KB gzip) load only when a reply needs them.
 - The protocol gains `ToolCall.mcp_app`, `McpServerView.apps_enabled`, five MCP requests and four
