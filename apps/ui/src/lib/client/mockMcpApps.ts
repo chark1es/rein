@@ -55,7 +55,7 @@ export const DEMO_MATH_REPLY = [
 const APP_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Bar chart</title>
 <style>
-:root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+:root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
 body { margin: 0; padding: 14px 16px 12px; background: var(--color-background-primary, transparent); color: var(--color-text-primary, CanvasText); }
 h1 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
 .sub { margin: 0 0 12px; font-size: 12px; color: var(--color-text-secondary, GrayText); }
@@ -87,7 +87,7 @@ button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; 
     for (var key in vars) document.documentElement.style.setProperty(key, vars[key]);
     if (context.theme) document.documentElement.style.colorScheme = context.theme;
   }
-  function size() { notify("ui/notifications/size-changed", { height: document.documentElement.scrollHeight }); }
+  function size() { notify("ui/notifications/size-changed", { height: Math.ceil(document.body.getBoundingClientRect().height) }); }
   function render(data) {
     if (!data || !data.bars) return;
     document.getElementById("title").textContent = data.title;
