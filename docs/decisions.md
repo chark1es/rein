@@ -10454,7 +10454,11 @@ its own computer, and every client merges members by id.
     thread added since stays), a rename only moves forward, and a pin or unpin is sent as
     `PinGroupMember { thread_id, group_id, pinned }`, which changes nothing once the thread has
     left that group. The device still drops a pin whose fresh row already left the group or
-    already has that pin, so nothing is sent for it. Group times are stamped at millisecond
+    already has that pin, so nothing is sent for it. Each thread's pin slot holds one write at a
+    time: Pin group or Unpin group reads a member's pin from its queued write before its row, a
+    new write replaces an unsent one (and a reversal of an unsent one cancels it, so that
+    computer receives nothing), and a write made while one is in flight waits for that answer
+    and is then sent without the row check, because the row may not show the answer yet. Group times are stamped at millisecond
     precision, the precision a client reads them at, so a cutoff a client picks from a list
     always covers every member it saw.
   - *Retries.* An entry is dropped only when its computer answers. A failed request waits 15 s
@@ -10497,7 +10501,8 @@ its own computer, and every client merges members by id.
   its group's block takes it out, except into Settled, which settles it and keeps its group (T3).
   One reading decides everything a release does, the section move, its cue and the group, so the
   cue never disagrees with the outcome: the row's centre where the list reorders (as T3 sorts),
-  the pointer where it does not (rows of several computers, where no row moves).
+  the pointer where it does not (rows of several computers, where no row moves). A drop that
+  moves sections and leaves the group shows both ("Pin · Remove from group").
   Joining and leaving work while rows of several computers are listed, when reordering is off,
   because each thread changes on its own computer.
 
@@ -10506,7 +10511,9 @@ has no order key of its own, and moving its members' keys across computers is a 
 Settled and Snoozed do not show group headings. There is no multi-select, so Add to group acts
 on one thread. Agents get no group tools yet. The New thread in group draft shares the project's
 draft text, with a line saying which group it joins and a button to start it outside the group.
-The phone can start a thread in a group.
+Moving the draft to another computer or project keeps its group, and keeps the choice to start
+outside it; on a computer with groups off (or an older daemon) it starts outside the group, says
+so, and joins again if it moves back. The phone can start a thread in a group.
 
 **Consequences.**
 

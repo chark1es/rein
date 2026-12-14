@@ -23,14 +23,16 @@ use groups there.
   from group**.
 - **By dragging** (desktop): drop a thread on a group's heading or its rows to add it; drag a
   thread out of its group, into Pinned or Active, to take it out. What the dragged row says
-  (**Settle**, **Remove from group**, …) is what happens when you let go. Dragging a grouped thread into
+  (**Settle**, **Remove from group**, or both, such as **Pin · Remove from group**) is what
+  happens when you let go. Dragging a grouped thread into
   **Settled** settles it and keeps it in its group, and so does letting go anywhere else. A thread
   on a computer with Thread groups off (or an older rein) cannot be dragged into a group.
 - **From the command palette**: **Add to group…**, **Move to group…** and **Remove from group** act
   on the open thread.
 - **New thread in group** (the heading's menu or the palette) opens a draft in the project of the
   group's newest thread. A line above the box says which group it joins; the × starts it outside
-  the group.
+  the group. Moving the draft to another computer or project keeps the group (or your choice to
+  leave it out). On a computer with Thread groups off, it starts outside the group and says so.
 - **Forks join their source's group.** Forking a thread that has no group puts both in a new group
   named after it. Subagents and side chats never join a group, because they list under their
   thread.
