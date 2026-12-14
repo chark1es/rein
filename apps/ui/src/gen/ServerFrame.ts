@@ -6,6 +6,7 @@ import type { HarnessSetupEvent } from "./HarnessSetupEvent";
 import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
 import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
+import type { ProjectActionEvent } from "./ProjectActionEvent";
 import type { ProjectCloneEvent } from "./ProjectCloneEvent";
 import type { ProtoError } from "./ProtoError";
 import type { ProxyEvent } from "./ProxyEvent";
@@ -88,4 +89,8 @@ event: ImportEvent, } | { "kind": "project_clone_event",
 /**
  * The clone's latest state.
  */
-event: ProjectCloneEvent, };
+event: ProjectCloneEvent, } | { "kind": "project_action_event", 
+/**
+ * The run's latest state.
+ */
+event: ProjectActionEvent, };

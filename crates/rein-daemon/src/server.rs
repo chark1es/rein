@@ -1980,6 +1980,7 @@ impl Connection {
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
+                            project_config: true,
                             prompt_enhancement: true,
                             continue_after_restart: Some(
                                 self.state
