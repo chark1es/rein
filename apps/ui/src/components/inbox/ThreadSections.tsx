@@ -1,5 +1,5 @@
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon } from "lucide-react";
-import { Fragment, type ReactNode, useMemo, useRef } from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
@@ -14,6 +14,7 @@ import {
   useClosedGroups,
   useInGroups,
 } from "@/features/threads/groups";
+import { pruneThreadSelection } from "@/features/threads/selection";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
@@ -31,11 +32,11 @@ import {
 import {
   openThread,
   prefetchThread,
+  runBulkThreadAction,
+  summaryOf,
   threadArrangeSupported,
-  threadLifecycleSupported,
-  unsettleThread,
+  threadLifecycleFor,
   useApp,
-  wakeThread,
 } from "@/lib/store/appStore";
 import { splitThreadId } from "@/lib/store/machines";
 import { buildListItems } from "@/lib/threadDrop";
@@ -242,7 +243,6 @@ export function ThreadSections({
   const settings = useThreadSettings();
   const open = settings.openSections;
   const settledCount = useSettledTailCount();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const arrange = useApp((state) => threadArrangeSupported(state));
   const searching = useApp(
     (state) =>
@@ -266,6 +266,16 @@ export function ThreadSections({
     [parts],
   );
   const dragEnabled = variant === "side" && !folders && arrange && !searching && !mixed;
+  // The range action settles, un-settles or wakes each thread on its own
+  // computer (ADR-146), so it works while several computers' rows are listed
+  // and on a daemon that cannot take a one-request drop.
+  const sweepEnabled = variant === "side" && !folders && !searching;
+  // A picked thread the list no longer has (deleted, its computer gone)
+  // leaves the selection; one that moved to a closed section stays picked.
+  useEffect(() => {
+    const listed = Object.values(parts).flatMap((rows) => rows.map((row) => row.thread_id));
+    pruneThreadSelection(new Set(listed));
+  }, [parts]);
   // Thread groups (ADR-145) list in the one list only; project folders hold
   // Active by project instead.
   const inGroups = useInGroups();
@@ -317,17 +327,13 @@ export function ThreadSections({
     activeTimeOrdered: settings.workingSection,
     threads,
     onSweep: (action, keys) => {
-      // One Undo for the whole sweep, as T3 offers; un-settle and wake have none.
+      // One Undo for the whole sweep, as T3 offers; un-settle and wake have
+      // none. Each computer gets its own threads, side by side (ADR-146).
       if (action === "settle") {
         void settleManyAndAdvance(keys);
         return;
       }
-      void (async () => {
-        for (const key of keys) {
-          if (action === "unsettle") await unsettleThread(key);
-          else await wakeThread(key);
-        }
-      })();
+      void runBulkThreadAction(action, keys);
     },
   });
   const view = drag.view;
@@ -339,14 +345,19 @@ export function ThreadSections({
       ...(anyDrag
         ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) }
         : {}),
-      ...(dragEnabled
+      ...(sweepEnabled
         ? {
             onSweepPointerDown: (event, action) =>
               drag.onSweepPointerDown(event, thread, section, action, (key) => {
-                const other = threads[key];
+                // Another computer's row is read on that computer, by that
+                // computer's own daemon version (ADR-115).
+                const other = summaryOf(key);
                 return (
                   other !== undefined &&
-                  threadMenuModel(other, { now: Date.now(), lifecycle }).rowAction === action
+                  threadMenuModel(other, {
+                    now: Date.now(),
+                    lifecycle: threadLifecycleFor(key),
+                  }).rowAction === action
                 );
               }),
           }

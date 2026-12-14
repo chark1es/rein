@@ -1095,7 +1095,11 @@ body {
   right: 6px;
 }
 .q-row.sel::before,
-.q-row.sel + .q-row::before {
+.q-row.sel + .q-row::before,
+.q-row.swept::before,
+.q-row.swept + .q-row::before,
+.q-row.picked::before,
+.q-row.picked + .q-row::before {
   opacity: 0;
 }
 @media (hover: hover) {
@@ -10529,6 +10533,17 @@ button.q-upd-notes {
 .q-row:has(.q-row-tools > :nth-child(2)) {
   --row-tools-w: 24px;
 }
+/* Select mode (ADR-146): a tap picks the row, so its tools step aside and
+   hovering keeps the time and the title's full width. */
+.q-row-tools[hidden] {
+  display: none;
+}
+.q-row:has(.q-row-tools[hidden]) .q-row-time {
+  visibility: visible;
+}
+.q-row:has(.q-row-tools[hidden]) .q-row-title {
+  padding-right: 0;
+}
 
 /* One label column and one control column. Inputs and selects fill the
    control column, so they start at one x; switches, values and buttons sit at
@@ -11199,9 +11214,71 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--accent-tx);
 }
-/* A range action sweeping over rows (press Settle and drag). */
-.q-row.swept {
+/* A range action sweeping over rows (press Settle and drag), and rows
+   picked for a bulk action (ADR-146): the accent's soft fill, apart from the
+   open row's grey. It wins over the hover and the open row's fills, the
+   sidebar's included (in dark mode too), so a picked row under the pointer,
+   or the open row once picked, still reads picked. */
+.q-row.swept,
+.q-row.picked,
+.q-side .q-row.swept,
+.q-side .q-row.picked,
+.dark .q-side .q-row.swept,
+.dark .q-side .q-row.picked {
   background: var(--accent-soft);
+}
+/* Select mode's tick, in the state slot where the project's letters sit. */
+.q-row-pick {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--line-strong);
+  color: var(--accent-fg);
+}
+.q-ph-pg .q-row-pick {
+  width: 20px;
+  height: 20px;
+}
+.q-row.picked .q-row-pick {
+  background: var(--accent);
+  box-shadow: none;
+}
+/* The phone's Select bar, in the tab bar's place: Done and the count, then
+   the tab-shaped actions. */
+.q-ph-selbar {
+  align-items: center;
+  gap: 2px;
+  padding-inline: 4px 8px;
+}
+.q-ph-selbar-done {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--fg-2);
+  border-radius: 999px;
+}
+.q-ph-selbar-count {
+  flex: 1.4;
+  min-width: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-ph-selbar .q-ph-tab {
+  color: var(--fg-2);
+}
+.q-ph-selbar .q-ph-tab:disabled,
+.q-ph-selbar .q-ph-tab[data-disabled] {
+  color: var(--fg-3);
+  opacity: 0.5;
 }
 .q-drag-bound {
   position: absolute;

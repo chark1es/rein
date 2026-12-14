@@ -20,6 +20,17 @@ All notable changes to rein are recorded here. The format follows
   Settings → Secrets says why. The thread shows **Needs
   input** while it waits, and a subagent's card shows on its parent too. See
   [docs/secrets.md](docs/secrets.md) (ADR-151).
+- **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
+  Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
+  for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
+  applies to when not all. On the phone, long-press a thread and choose **Select**: tap threads to
+  pick them and use the bar at the bottom to settle, snooze or pin them. Escape, the bar's close
+  button or opening a thread ends the selection. Press-and-drag from a row's Settle button now
+  also works while threads from several computers are listed. Each computer gets its own threads'
+  requests, side by side, so one that is slow or offline holds up no other, and each request and
+  its Undo reach that thread's computer even if another comes to the front meanwhile; anything
+  that did not change is said once, with the computer and the reason, and Settle, Snooze and
+  Unpin keep their one Undo (ADR-146).
 - **Project actions from a checked-in `rein.json`.** A repository can name its setup, dev, test
   and cleanup commands, worktree defaults (base branch, submodules) and an icon in `rein.json`.
   Run an action from the ▷ menu in the thread header (on a phone, at the top of the ⋯ menu); its
