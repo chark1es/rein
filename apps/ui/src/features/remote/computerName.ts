@@ -116,7 +116,11 @@ export function renameRoute(
   }
   if (ref.machineId && signedIn) {
     const why: RelayRenameWhy =
-      online && !info?.renameable ? "olderComputer" : online || relayOnline ? "elsewhere" : "offline";
+      online && !info?.renameable
+        ? "olderComputer"
+        : online || relayOnline
+          ? "elsewhere"
+          : "offline";
     return { kind: "relay", machineId: ref.machineId, why };
   }
   return { kind: "none", why: online && !info?.renameable ? "olderComputer" : "unreachable" };
