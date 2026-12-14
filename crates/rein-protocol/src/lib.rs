@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 mod acp_agent;
+mod appearance;
 mod binary;
 mod blob;
 mod client;
@@ -67,6 +68,7 @@ mod worktrees;
 pub use acp_agent::{
     AcpAgent, AcpAgentMode, AcpAgentModel, AcpAgentProbe, AcpAgentSpec, AcpWorkingDir,
 };
+pub use appearance::{MachineAppearance, MachineColor};
 pub use binary::{
     BINARY_HEADER_LEN, BINARY_MAGIC, BINARY_VERSION, BinaryFrame, BinaryFrameError, BinaryKind,
     PTY_INPUT_ORDINAL_BITS, PTY_INPUT_ORDINAL_MAX, PTY_INPUT_ORDINAL_SHIFT,

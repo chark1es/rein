@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { MachineMark } from "@/components/common/MachineMark";
 import { ThreadRows } from "@/components/inbox/ThreadSections";
 import {
   Menu,
@@ -24,7 +25,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
-import type { HostSummary } from "@/gen";
+import type { HostSummary, MachineColor } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { monogram } from "@/lib/grouping";
 import { formatList, formatNumber } from "@/lib/i18n";
@@ -138,6 +139,7 @@ export function ProjectGroupSection({
   const you = group.threads.some((thread) => needsAttention(thread, now));
   const active = group.threads.some((thread) => thread.thread_id === selectedId);
   const hostName = useGroupPlace(group, hosts);
+  const groupColors = useGroupColors(group);
   const folder = folderOf(group);
   const newThreadHere = () => startNewThreadIn(group);
   // A folder is registered with its own computer's daemon, so only a folder
@@ -207,6 +209,13 @@ export function ProjectGroupSection({
               </span>
             )}
             <span className="nm">{group.name}</span>
+            {groupColors.length > 0 ? (
+              <span className="q-pg-mcs">
+                {groupColors.map((color) => (
+                  <MachineMark key={color} color={color} />
+                ))}
+              </span>
+            ) : null}
             <span className="hn">{hostName}</span>
             <span className="grow" />
             {closed ? (
@@ -446,6 +455,22 @@ export function useProjectDrag(): [string | null, (key: string | null) => void] 
  * host as before; with more, the computers the project is on (ADR-134), so
  * the same repository on two computers reads "Mac and Studio".
  */
+/**
+ * The colours of the computers a folder is on (ADR-150), each once, in the
+ * order the header names them. Shown only where the header names computers.
+ */
+export function useGroupColors(group: Pick<SidebarProject, "members">): MachineColor[] {
+  const machines = useApp((state) => state.machines);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  if (!many) return [];
+  const colors: MachineColor[] = [];
+  for (const member of group.members) {
+    const color = machines[member.machine]?.color;
+    if (color && !colors.includes(color)) colors.push(color);
+  }
+  return colors;
+}
+
 export function useGroupPlace(
   group: Pick<SidebarProject, "host" | "members">,
   hosts: Record<string, HostSummary>,

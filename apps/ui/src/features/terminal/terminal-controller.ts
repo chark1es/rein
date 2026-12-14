@@ -20,7 +20,7 @@ import { i18n } from "@/lib/i18n";
 import { leavesTerminal } from "./focus-controls";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
-import { isDarkTheme, terminalTheme } from "./theme";
+import { currentTerminalTheme } from "./theme";
 
 export type TerminalPhase = "opening" | "attached" | "exited" | "error" | "offline";
 
@@ -132,7 +132,7 @@ export class TerminalController {
       scrollback: 5000,
       scrollOnUserInput: true,
       rightClickSelectsWord: true,
-      theme: terminalTheme(isDarkTheme()),
+      theme: currentTerminalTheme(),
       allowTransparency: true,
     });
     this.term = term;
@@ -401,12 +401,12 @@ export class TerminalController {
 
   private bindTheme(): void {
     const refresh = () => {
-      if (this.term) this.term.options.theme = terminalTheme(isDarkTheme());
+      if (this.term) this.term.options.theme = currentTerminalTheme();
     };
     const observer = new MutationObserver(refresh);
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["class", "data-terminal-theme"],
+      attributeFilter: ["class", "data-terminal-theme", "data-palette-rev"],
     });
     this.themeObserver = observer;
 
