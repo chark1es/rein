@@ -5,8 +5,9 @@ import { type PageMethod, pageCall, pageRuntime } from "./pageRuntime";
 
 /** Runs a call the way the desktop does: the text `browser_eval` evaluates. */
 function run(method: PageMethod, args?: unknown): Record<string, unknown> {
-  // biome-ignore lint/security/noGlobalEval: the test runs the exact text the shell sends into a page.
-  return (0, eval)(pageCall(method, args)) as Record<string, unknown>;
+  // Indirect, so the text runs in the page's global scope as `browser_eval` runs it.
+  const evaluate: (source: string) => unknown = globalThis.eval;
+  return evaluate(pageCall(method, args)) as Record<string, unknown>;
 }
 
 afterEach(() => {

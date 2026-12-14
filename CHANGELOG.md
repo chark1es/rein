@@ -7,6 +7,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **A real browser beside the thread.** The desktop app on macOS and Windows has a **Browser** tab in
+  the right panel: tabs, an address bar, back, forward and reload, and Phone, Tablet and Desktop
+  viewports. `localhost` means the thread's computer, so a dev server on another computer opens
+  through the preview tunnel. **Pick an element** adds it to your draft with a picture of it, and
+  **Draw on a screenshot** opens the drawing editor on a capture of the page. Pages keep their own
+  cookies and storage and can never reach rein. `localhost` links in messages open there too. In
+  **Settings → Labs → Agent browser access** (off by default) a computer's agents get tools to open,
+  read, click and type in their own tabs while you watch; **Take control** pauses them until you
+  give the tab back. Linux, the phone and the web app say the browser is in the desktop app for now.
+
 - **See a dev server running on another computer, from any device.** When the agent or a terminal
   in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
   `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and

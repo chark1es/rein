@@ -339,7 +339,11 @@ The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 `_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
 `MemoryToolsProvider` in `crates/rein-daemon/src/memory/tools.rs`, listed only while Settings →
 Labs → Memory is on, the harness's rein-tools switch is on and memory is not off for the thread or
-its project ([memory.md](memory.md), ADR-088). Outside agents use the same `/mcp` route with
+its project ([memory.md](memory.md), ADR-088). The browser tools (`rein__browser_open`,
+`_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close`) are the
+`BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
+Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a
+desktop app that hosts the browser ([browser.md](browser.md), ADR-148). Outside agents use the same `/mcp` route with
 an OAuth token and a smaller tool set; see [outside-agents.md](outside-agents.md).
 
 ### Waiting tools

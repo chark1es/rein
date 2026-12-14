@@ -10874,6 +10874,131 @@ so, and joins again if it moves back. The phone can start a thread in a group.
 - The sync reads every connected computer's list on each change, which is the merged list the
   sidebar already builds.
 
+## ADR-148: The built-in browser is the desktop shell's own webviews, placed over the right panel; agents drive it through the hub, behind Labs
+
+**Status:** Accepted (2026-12-14). Builds on ADR-158 (dev servers and the preview tunnel), ADR-131 and
+ADR-137 (the title bar), ADR-114 (lazy panes) and ADR-036 (the MCP hub).
+
+**Problem.** The Preview tab shows workspace HTML in a sandboxed frame and, since ADR-158, a thread's
+dev server. That is not a browser: no address bar, no history, no tabs, no way to point at an element
+and say "this one", and no way for an agent to look at what it built. T3 Code has a built-in browser
+with tabs, viewport presets, an element picker and annotations, and tools that let agents open,
+read, click and type in a tab the person can watch and take over. rein needed the same, in its own
+terms: a desktop shell that is Tauri v2, a daemon that may run on another computer, and clients that
+are only views.
+
+### Decision
+
+**A tab is a child webview of the main window, on macOS and Windows.** The shell
+(`apps/desktop/src-tauri/src/browser.rs`) creates one webview per tab with Tauri's multiwebview API
+(`Window::add_child`, the `unstable` feature), labelled `browser-<id>`, and the view places it over
+the Browser tab's page box (`browser_layout`, CSS pixels, re-measured on resize and when the panel
+moves). A viewport preset (Phone 390 × 844, Tablet 820 × 1180, Desktop 1440 × 900) sizes the page and
+shrinks it with page zoom when the panel is narrower, so the page still lays out at the preset's CSS
+width. The alternatives were worse: an `<iframe>` is refused by most sites (`X-Frame-Options`,
+`frame-ancestors`), cannot be picked from or captured across origins, and is what the Preview tab
+already is; a separate borderless window per tab cannot follow the panel cleanly (focus moves to it,
+the app's shortcuts stop, it lags a moving window, and Wayland does not let a window place itself).
+
+- **Linux has no browser tabs yet.** Tauri 2.12 packs a Linux child webview into the window's
+  `GtkBox`, where it cannot be placed, and building the main view as a child there drops the edge
+  resizing the undecorated window relies on (ADR-131). The `unstable` feature is therefore enabled
+  for macOS and Windows targets only (target-specific features in `Cargo.toml`), and on Linux the
+  tab says so and points to the Preview tab. Windows keeps its edge resizing: rein takes the frame
+  off with `set_decorations(false)`, which re-attaches Tauri's resize handler whatever the view's kind.
+- **The main window is looked up by label.** With a tab open the window holds two webviews and Tauri
+  stops counting it as a webview window (`get_webview_window("main")` answers `None`). The shell now
+  finds the window and its view separately (`main_view.rs`), and the title-bar commands take a
+  `Window`.
+- **Every page load is reported to the view** (`rein://browser`: loading, loaded, title, a popup
+  asking for a new window, a navigation that was refused) and only to the main view.
+
+**A page can never reach rein.** Tauri decides a webview is "local", and lets it call the shell's
+commands, by its URL: the app's own origin, the dev server's origin in a dev build, and the shell's
+own schemes (`tauri:`, `rein-preview:`, on Windows `http://<scheme>.localhost`). So:
+
+- a tab loads only `http:` and `https:` pages on any other origin, plus `about:blank`
+  (`browser_url.rs`); `file:`, `data:`, `blob:`, `javascript:` and every other scheme are refused
+  when the app asks and when a page navigates there. Files are not opened at all for now: a picked
+  `file:` URL would need its own trust decision;
+- the shell's command handler answers the `main` webview only (`main_view::only_main`), whatever
+  Tauri's origin rule says, and the capability file is bound to the `main` webview rather than the
+  window, so a tab gets no plugin permission either; events with codes (deep links, notification
+  taps) go to `main` alone;
+- storage is the browser's own: a profile folder on Windows, a named `WKWebsiteDataStore` on
+  macOS 14 and later. Before macOS 14 WebKit would fall back to the app's own store, so an older Mac
+  browses without keeping anything. An agent's tab never keeps anything;
+- downloads are refused, a popup becomes a new tab the view opens through the same rules, and files
+  dropped on a page never become Tauri drag-and-drop events (which would widen the asset scope).
+
+**A thread's `localhost` is its computer's.** The address bar takes a URL, a host or a bare port, and
+has no search. On the thread's own computer a `localhost` page loads directly; from another one it
+loads through ADR-158's local forward, only for a port the thread's server list names, and the bar
+(and the agent) keep reading `http://localhost:<port>/…`. A port the thread did not start is refused
+before anything is dialled, with the reason. A tab holds its forward's use while it shows the page.
+
+**Picking and drawing attach to the draft.** The page runtime (`pageRuntime.ts`) is one
+self-contained function: the desktop sends its source text into the page through `browser_eval`
+(which returns a JSON-serialisable value synchronously; the view polls the picker every 200 ms while
+picking), and demo mode calls the same function on its demo page in a shadow root, with no `eval`,
+which the hosted app's policy forbids. A picked element adds a short block to the draft (page, CSS
+selector, accessible name, text, box and viewport) and a crop of a native screenshot around it
+(`WKWebView.takeSnapshot`, WebView2 `CapturePreview`). **Draw on a screenshot** adds the capture to
+the draft and opens the attachment's drawing editor (ImageAnnotator) on it. What a page answers is
+the page's own word: it can change what the runtime leaves on `window`, so a pick's text is data,
+never an instruction.
+
+**Agents drive tabs through the hub, behind Labs.** Settings → Labs → **Agent browser access**, per
+computer, off by default (`browser-agent.json`; a file that cannot be read is off; changing it needs
+`admin`). While it is on, harness sessions with a thread list `rein__browser_open`, `_navigate`,
+`_snapshot` (accessibility text with `[ref=eN]` handles), `_screenshot`, `_click`, `_type` and
+`_close`. The pages live in a desktop app, so the protocol runs the other way round:
+
+- a desktop app whose Browser tab has been opened offers the computer in front its tabs
+  (`browser` `host`, needing `terminal`); the daemon sends each call as a `browser_call` frame to the
+  newest host and waits up to 45 s for that connection's `reply`. A reply from any other connection is
+  ignored; a host that leaves fails its waiting calls; turning the switch off drops every host;
+- the daemon records the tabs each thread's agents opened and refuses any other tab id (another
+  thread's, or the person's own), up to four per thread; the app checks the same and refuses clicks,
+  typing and navigation while the person has taken control. Reading the page and screenshots stay
+  allowed then;
+- **Take control** in the tab's banner hands an agent's tab to the person; until they **Give back**,
+  the agent's input is refused. While the agent has the tab, the page carries a transparent cover
+  that holds back the person's own (trusted) input and names the agent, so the two never type at
+  once. An agent's typing and clicks are script events (`isTrusted` false): enough for forms and most
+  apps, not for pages that insist on real input;
+- `hello.browser_agent` says a daemon understands all of this; the app never sends `browser` to one
+  that does not, and Labs says to update that computer.
+
+**Phone and web.** The full browser is desktop-only and says so: the hosted web app's Browser tab
+explains where it lives and opens the Preview tab, whose server list (ADR-158) opens pages in the
+phone app's in-app view. A `localhost` link in a thread's messages opens inside rein: in the Browser
+tab on the desktop, and in the Preview server list elsewhere.
+
+### Consequences
+
+- The Browser tab, its words and its page runtime load with the tab (`lazyPane` and
+  `PANE_NAMESPACES.browser`); a localhost link waits in a tiny module until the tab takes it.
+- A native page draws above the view. The pane hides it while one of rein's dialogs, menus or
+  listboxes is open (they render outside `#root`); a tooltip over the page edge can still sit under
+  it. Tabs are closed when the view starts (a reload or an interface update) and when the app quits,
+  so the window is a plain webview window again when its state is saved.
+- Tabs belong to the desktop app, not the computer: another device does not see them, and an agent
+  reaches only a desktop app that has opened its Browser tab this session for the computer in front.
+- The `unstable` feature builds the main view as a child webview on macOS and Windows too; the title
+  bar, window drags, resizing and fullscreen need a device test on both.
+
+### Left for later
+
+- Linux tabs, once Tauri places Linux child webviews (or a GtkFixed container is upstream).
+- Several named profiles and importing a desktop browser's cookies; a default viewport, zoom and
+  appearance in Settings; recordings with key and pointer presses; find on page.
+- Tabs owned by the computer and streamed to the phone and the web (T3's headless host browser).
+- Floating an agent's tab over the conversation when its thread is in front but the panel is closed;
+  hosting for every connected computer rather than the one in front.
+- Real (trusted) input for agents, through the platforms' own input APIs.
+- `file:` pages chosen explicitly by the person.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).
