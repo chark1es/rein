@@ -43,10 +43,10 @@ Each action:
 | Field | What it does |
 |---|---|
 | `name` | Shown in the actions menu. Names must differ, ignoring case. |
-| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd /c` or PowerShell `-Command` on Windows. |
+| `command` | Run once by the computer's default shell in the thread's workspace: a login shell (`-l -c`) on macOS and Linux, so your profile sets `PATH`; `cmd.exe` or PowerShell `-Command` on Windows. `cmd.exe` gets the command exactly as written, quotes included, through the `REIN_ACTION` variable; it expands variables only once, so a `%NAME%` inside the command stays as written (use PowerShell, or a script, for that). A command with invisible or text-reordering characters (control characters other than tab and line breaks, zero-width or bidi characters) is skipped with a warning, so the command you approve reads as it runs. |
 | `icon` | `play` (default), `test`, `lint`, `configure`, `build` or `debug`. |
 | `runOnWorktreeCreate` | Runs when rein creates a worktree for a thread you started, in that worktree. Several run in file order, each after the previous one ends. The thread's first turn does not wait for them. |
-| `runOnSettle` | Runs in the thread's worktree each time the thread settles, by you or by auto-settle. Never in a main checkout. Settle actions run one at a time on each computer, and one still running after 10 minutes is stopped. A settle never waits for them or fails because of them. |
+| `runOnSettle` | Runs in the thread's worktree each time the thread settles, by you or by auto-settle, for the same threads as setup: a thread you started, in a worktree rein made for it. Never in a main checkout, and never for a subagent (which shares or discards its parent's checkout) or an outside agent's thread. Settle actions run one at a time on each computer, and one still running after 10 minutes is stopped; its output stays readable. A settle never waits for them or fails because of them. |
 | `stopOnSettle` | When the thread settles, closes the terminals of this action that are still running for it (a dev server, say). |
 | `previewUrl` | The page the action serves, shown in the review. |
 
@@ -56,7 +56,9 @@ duplicate name and anything past 50 actions are skipped, and the review lists ea
 JSON path. Only a file that is not a JSON object, or is larger than 256 KB, is refused as a whole.
 
 rein reads the `rein.json` of the folder a thread runs in. For a thread in its own worktree that is
-the branch's copy, so a change on that branch applies to that thread.
+the branch's copy, so a change on that branch applies to that thread. The menu reads the file again
+each time you open the thread, on a phone each time you open its menu, and after a reconnect, so a
+file added or changed since shows up without restarting anything.
 
 ## Approval: nothing runs until you check the commands
 
@@ -70,11 +72,17 @@ until you approve that exact file on that computer.**
   ignored. **Approve** sends back the SHA-256 of the content you were shown; the computer approves
   only if the file still has that content.
 - The computer keeps that hash for the project (the repository's main checkout, so all its
-  worktrees share it). If the file changes in any way, including an agent editing it in a
-  worktree, the menu says **Changed since you approved it** and nothing runs until you review it
-  again.
-- An automatic action that was not approved is not run; you get a notice with **Review**.
-- **Withdraw approval** in the review, or in **Settings → Projects**, turns it off again.
+  worktrees share it), and the last four contents you approved, so a worktree on a branch whose
+  file differs from the main checkout's does not undo the other's approval. If the file changes to
+  anything you have not approved, including an agent editing it in a worktree, the menu says
+  **Changed since you approved it** and nothing runs until you review it again.
+- The check is made again right before every command starts. A file edited, or an approval
+  withdrawn, while an earlier setup or cleanup command runs or waits its turn stops every later
+  one.
+- An automatic action that was not approved is not run; you get a notice with **Review**. Many
+  threads of one project skipped together get one notice.
+- **Withdraw approval** in the review, or in **Settings → Projects**, forgets every approved
+  content of the project.
 
 Approval is per computer: approving on your laptop does not approve the same file on your server.
 It needs the computer's admin scope, and running an action needs its terminal scope.
@@ -88,7 +96,9 @@ start, stopped after 10 minutes) shows a notice with **Show output**, and its te
 an hour, as a running one is. A run that succeeds closes like any finished terminal after a minute
 with no one viewing it.
 
-Closing an action's tab closes its terminal and stops the command.
+Closing an action's tab closes its terminal and stops the command. Switching to another thread
+only stops viewing it: the command keeps running, and the terminal closes like any other once
+nobody has viewed it for a while.
 
 ## Settings and where each value comes from
 
