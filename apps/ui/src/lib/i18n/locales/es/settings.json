@@ -132,7 +132,7 @@
       "body": "Vuelve Quiet y el CSS personalizado está desactivado. Tu tema y tu CSS se conservan."
     },
     "themes": {
-      "label": "Tema",
+      "label": "Paleta",
       "create": "Crear tema",
       "about": {
         "quiet": "El predeterminado: grafito frío, ajustado para claro y oscuro.",

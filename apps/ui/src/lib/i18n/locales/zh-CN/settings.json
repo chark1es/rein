@@ -128,7 +128,7 @@
       "body": "已恢复 Quiet，并关闭自定义 CSS。你的主题和 CSS 仍会保留。"
     },
     "themes": {
-      "label": "主题",
+      "label": "配色",
       "create": "创建主题",
       "about": {
         "quiet": "默认主题：冷色石墨，分别为浅色和深色调校。",

@@ -727,6 +727,61 @@ describe("ReinClient", () => {
     }
   });
 
+  it("reads the computer's colour from its hello and folds an early push into the ready (ADR-150)", async () => {
+    vi.useFakeTimers();
+    try {
+      let answerSubscribe: Reply | null = null;
+      const colors: Array<string | null | undefined> = [];
+      const supported: Array<boolean | undefined> = [];
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "2.7.0",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                machine_appearance: true,
+                appearance: { color: "teal" },
+              });
+              return true;
+            }
+            if (frame.body.type !== "subscribe") return false;
+            answerSubscribe = reply;
+            return true;
+          }),
+      );
+      const heard: Array<string | null> = [];
+      const stopHeard = client.onMachineAppearance((appearance) => heard.push(appearance.color));
+      const stopReady = client.onReady((info) => {
+        colors.push(info.appearance?.color);
+        supported.push(info.machineAppearance);
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      // Another device changed it while this one subscribed: the newer
+      // colour wins over the hello's.
+      transports[0]?.frame({ kind: "machine_appearance", appearance: { color: "rose" } });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 0 });
+      await settle();
+      expect(colors).toEqual(["rose"]);
+      expect(supported).toEqual([true]);
+      expect(heard).toEqual([]);
+      transports[0]?.frame({ kind: "machine_appearance", appearance: { color: null } });
+      expect(heard).toEqual([null]);
+      stopHeard();
+      stopReady();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
     vi.useFakeTimers();
     try {

@@ -54,13 +54,17 @@
     if (record && typeof record.customCss === "string" && record.customCss) {
       // Last in <body>, after every app sheet, as the app keeps it.
       const css = record.customCss;
-      document.addEventListener("DOMContentLoaded", () => {
-        if (document.getElementById("rein-custom-css")) return;
-        const style = document.createElement("style");
-        style.id = "rein-custom-css";
-        style.textContent = css;
-        document.body.appendChild(style);
-      });
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => {
+          if (document.getElementById("rein-custom-css")) return;
+          const style = document.createElement("style");
+          style.id = "rein-custom-css";
+          style.textContent = css;
+          document.body.appendChild(style);
+        },
+        { once: true },
+      );
     }
     // The page colour (tokens.css --bg, or the theme's), in hex because not
     // every browser reads oklch in a theme-color meta. The hosted build's

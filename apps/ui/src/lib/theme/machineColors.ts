@@ -10,10 +10,10 @@ import type { MachineColor } from "@/gen";
  */
 export const MACHINE_COLORS: Record<MachineColor, string> = {
   graphite: "oklch(0.6 0.012 260)",
-  teal: "oklch(0.62 0.1 195)",
-  moss: "oklch(0.62 0.11 128)",
+  teal: "oklch(0.585 0.1 195)",
+  moss: "oklch(0.585 0.11 128)",
   violet: "oklch(0.6 0.13 305)",
-  rose: "oklch(0.62 0.14 355)",
+  rose: "oklch(0.6 0.14 355)",
   copper: "oklch(0.6 0.11 50)",
 };
 

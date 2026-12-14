@@ -130,7 +130,7 @@
       "body": "Quiet is back and custom CSS is off. Your own theme and CSS are kept."
     },
     "themes": {
-      "label": "Theme",
+      "label": "Palette",
       "create": "Create theme",
       "about": {
         "quiet": "The default: cool graphite, tuned for light and dark.",

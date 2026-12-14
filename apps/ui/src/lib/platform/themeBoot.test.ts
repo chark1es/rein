@@ -5,6 +5,15 @@ import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { applyTheme, THEME_COLOR } from "@/lib/store/appStore";
+import {
+  CUSTOM_CSS_STYLE_ID,
+  KEYS,
+  PALETTE_STYLE_ID,
+  reloadAppearance,
+  setCustomCss,
+  setPalette,
+  themeColorFor,
+} from "@/lib/theme/appearance";
 
 // The real file index.html loads before the first paint.
 const SOURCE = readFileSync(resolve(__dirname, "../../../public/theme-boot.js"), "utf8");
@@ -41,6 +50,8 @@ function root() {
 }
 
 afterEach(() => {
+  document.getElementById(PALETTE_STYLE_ID)?.remove();
+  document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
   document.documentElement.className = "";
   delete document.documentElement.dataset.theme;
   document.head.innerHTML = "";
@@ -127,5 +138,67 @@ describe("applyTheme", () => {
       meta.getAttribute("content"),
     );
     expect(colours).toEqual([THEME_COLOR.light, THEME_COLOR.light]);
+  });
+});
+
+describe("theme-boot.js with a theme (ADR-150)", () => {
+  /** What the app saved for the next boot, then a fresh page. */
+  function savedThenReloaded(save: () => void, mode: "light" | "dark" = "light") {
+    window.localStorage.setItem("rein.theme", mode);
+    document.documentElement.className = mode;
+    document.head.innerHTML = '<meta name="theme-color" content="#fdfdfe">';
+    reloadAppearance();
+    save();
+    const painted = document.getElementById(PALETTE_STYLE_ID)?.textContent ?? "";
+    const color = themeColorFor(mode);
+    document.getElementById(PALETTE_STYLE_ID)?.remove();
+    document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
+    document.head.innerHTML = '<meta name="theme-color" content="#fdfdfe">';
+    document.documentElement.className = "";
+    return { painted, color };
+  }
+
+  it("paints the saved theme before the app runs, as the app paints it", () => {
+    systemDark(false);
+    const { painted, color } = savedThenReloaded(() => setPalette("paper"), "dark");
+    expect(painted).toContain("html:root.dark {");
+    boot();
+    expect(document.getElementById(PALETTE_STYLE_ID)?.textContent).toBe(painted);
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(color);
+    expect(color).not.toBe(THEME_COLOR.dark);
+  });
+
+  it("adds custom CSS last in the body once the page is parsed", () => {
+    systemDark(false);
+    savedThenReloaded(() => setCustomCss("p { color: red; }"));
+    boot();
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    const sheet = document.getElementById(CUSTOM_CSS_STYLE_ID);
+    expect(sheet?.textContent).toBe("p { color: red; }");
+    expect(sheet?.parentElement).toBe(document.body);
+  });
+
+  it("paints neither in safe mode", () => {
+    systemDark(false);
+    savedThenReloaded(() => {
+      setPalette("contrast");
+      setCustomCss("* { display: none; }");
+    });
+    boot(undefined, "?safe-mode=1");
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    expect(document.getElementById(PALETTE_STYLE_ID)).toBeNull();
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(
+      THEME_COLOR.light,
+    );
+  });
+
+  it("ignores an unreadable copy", () => {
+    systemDark(false);
+    window.localStorage.setItem(KEYS.boot, "{not json");
+    boot();
+    expect(document.getElementById(PALETTE_STYLE_ID)).toBeNull();
+    expect(root().theme).toBe("light");
   });
 });
