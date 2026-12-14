@@ -50,7 +50,7 @@ const threads = [
   thread("a3", { active_order_key: "t" }),
 ];
 
-function renderList(variant: "side" | "phone" = "side") {
+function renderList(variant: "side" | "phone" = "side", selectedId: string | null = null) {
   const parts = partitionThreads(threads, { now: Date.now(), workingSection: false });
   return render(
     <>
@@ -58,7 +58,7 @@ function renderList(variant: "side" | "phone" = "side") {
         variant={variant}
         parts={parts}
         hosts={{}}
-        selectedId={null}
+        selectedId={selectedId}
         revealId={null}
         now={Date.now()}
         showHost={false}
@@ -93,8 +93,18 @@ afterEach(() => {
   cleanup();
   setWorkingSection(true);
   const state = getState();
-  store.setState({ ...state, ui: { ...state.ui, route: { kind: "inbox" } } });
+  store.setState({ ...state, ui: { ...state.ui, route: { kind: "inbox" }, query: "" } });
 });
+
+/** Changes some of the store's threads, leaving the rendered rows as they are. */
+function patchThreads(patch: Record<string, Partial<ThreadSummary>>): void {
+  const state = getState();
+  const next = { ...state.threads };
+  for (const [id, change] of Object.entries(patch)) {
+    next[id] = { ...(next[id] as ThreadSummary), ...change };
+  }
+  store.setState({ ...state, threads: next });
+}
 
 describe("rowClickIntent", () => {
   const click = { metaKey: false, ctrlKey: false, shiftKey: false };
@@ -120,6 +130,53 @@ describe("picking threads in the sidebar (ADR-146)", () => {
     expect(picked()).toEqual(["a1", "a2"]);
     expect(actions.openThread).not.toHaveBeenCalled();
     expect(option("a2").getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("leaves the open thread out when a search hides it", () => {
+    renderList();
+    act(() => {
+      const state = getState();
+      // Only a2 and a3 match; the open a1 is not listed.
+      store.setState({ ...state, ui: { ...state.ui, query: "Thread a2" } });
+    });
+    fireEvent.click(option("a2"), { ctrlKey: true });
+    expect([...getThreadSelection().keys]).toEqual(["a2"]);
+    act(() => clearThreadSelection());
+    fireEvent.click(option("a2"), { shiftKey: true });
+    expect([...getThreadSelection().keys]).toEqual(["a2"]);
+  });
+
+  it("leaves out an open thread the list does not show, such as a side chat", () => {
+    renderList();
+    act(() => {
+      const state = getState();
+      store.setState({
+        ...state,
+        ui: { ...state.ui, route: { kind: "thread", threadId: "side_1" }, selectedThreadId: "side_1" },
+      });
+    });
+    fireEvent.click(option("a2"), { ctrlKey: true });
+    expect([...getThreadSelection().keys]).toEqual(["a2"]);
+    act(() => clearThreadSelection());
+    fireEvent.click(option("a3"), { shiftKey: true });
+    expect([...getThreadSelection().keys]).toEqual(["a3"]);
+  });
+
+  it("says picked rows are selected and the open row is current while a selection lasts", () => {
+    renderList("side", "a1");
+    expect(option("a1").getAttribute("aria-selected")).toBe("true");
+    expect(option("a1").hasAttribute("aria-current")).toBe(false);
+    fireEvent.click(option("a2"), { ctrlKey: true });
+    fireEvent.click(option("a1"), { ctrlKey: true });
+    // a1 is open but no longer picked: not selected, and current.
+    expect(picked()).toEqual(["a2"]);
+    expect(option("a1").getAttribute("aria-selected")).toBe("false");
+    expect(option("a1").getAttribute("aria-current")).toBe("true");
+    expect(option("a1").closest(".q-row")?.classList.contains("picked")).toBe(false);
+    expect(option("a2").getAttribute("aria-selected")).toBe("true");
+    act(() => clearThreadSelection());
+    expect(option("a1").getAttribute("aria-selected")).toBe("true");
+    expect(option("a1").hasAttribute("aria-current")).toBe(false);
   });
 
   it("a Shift- or Ctrl-press does not select the list's text, a plain one does", () => {
@@ -262,6 +319,39 @@ describe("the phone's Select mode (ADR-146)", () => {
     expect(actions.settleThreads).toHaveBeenCalledWith(["p1", "a1"]);
     expect(screen.queryByRole("toolbar")).toBeNull();
     expect(screen.getByRole("navigation")).toBeTruthy();
+  });
+
+  it("keeps a disabled Settle when no picked thread can be settled or un-settled now", async () => {
+    // Both turns are running: the daemon would refuse to settle either.
+    patchThreads({
+      a1: { agent_state: "thinking", working: true },
+      a2: { agent_state: "thinking", working: true },
+    });
+    renderList("phone");
+    await act(async () => {
+      fireEvent.contextMenu(option("a1"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Select" }));
+    });
+    fireEvent.click(option("a2"));
+    const settle = screen.getByRole("button", { name: "Settle" }) as HTMLButtonElement;
+    expect(settle.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /Un-settle/ })).toBeNull();
+  });
+
+  it("names Snooze with how many it applies to", async () => {
+    // A guest message waits on a1, so only a2 can be snoozed now.
+    patchThreads({ a1: { pending_guest_requests: 1 } });
+    renderList("phone");
+    await act(async () => {
+      fireEvent.contextMenu(option("a1"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Select" }));
+    });
+    fireEvent.click(option("a2"));
+    expect(screen.getByRole("button", { name: "Snooze (1)" })).toBeTruthy();
   });
 
   it("Done leaves Select mode without acting", async () => {
