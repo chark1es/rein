@@ -399,6 +399,8 @@ export function NewThreadView() {
   /** The next project change came from "or start without a project". */
   const focusPickerNext = useRef(false);
   const originSwitchId = useId();
+  /** The origin error's Retry / Start from local branch row. */
+  const originActionsRef = useRef<HTMLDivElement | null>(null);
   const workspaceHintId = useId();
 
   const presetWorkspace = chat ? CHAT_DRAFT_SLOT : (preset?.workspace ?? undefined);
@@ -1276,6 +1278,13 @@ export function NewThreadView() {
   const docked = starting && !isPhone;
   const dockRef = useDockTransition(docked);
 
+  // A refused start's notice sits in the phone's scroll area: bring its
+  // Retry / Start from local branch into view, whatever else is above it.
+  useEffect(() => {
+    if (!originError || !isPhone) return;
+    originActionsRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [originError, isPhone]);
+
   // The box grows with its text, from two lines to about nine, as T3's does.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `prompt` is what changes the height.
   useLayoutEffect(() => {
@@ -1614,7 +1623,7 @@ export function NewThreadView() {
               <span className="font-medium">{t("newThread.origin.title")}</span>{" "}
               <span className="text-fg-2">{originError.message}</span>
             </p>
-            <div className="flex shrink-0 gap-1.5">
+            <div ref={originActionsRef} className="flex shrink-0 gap-1.5">
               <Button size="sm" variant="ghost" onClick={() => void submit()}>
                 {t("newThread.origin.retry")}
               </Button>
@@ -1645,6 +1654,13 @@ export function NewThreadView() {
       </div>
     ) : null;
 
+  const tray = (
+    <AttachmentTray
+      tasks={attachments.tasks}
+      onRemove={attachments.remove}
+      onRetry={attachments.retry}
+    />
+  );
   const composer = (
     <fieldset
       ref={rootRef}
@@ -1658,11 +1674,7 @@ export function NewThreadView() {
       }}
       {...fileDrop.handlers}
     >
-      <AttachmentTray
-        tasks={attachments.tasks}
-        onRemove={attachments.remove}
-        onRetry={attachments.retry}
-      />
+      {isPhone ? null : tray}
       {fileDrop.dragging ? <FileDropOverlay label={t("composer:attach.drop")} /> : null}
       <input
         ref={attachments.inputRef}
@@ -1675,7 +1687,7 @@ export function NewThreadView() {
         onChange={(event) => attachments.onInputChange(event.target.files)}
       />
       <div className="q-comp-in">
-        {editor.chips}
+        {isPhone ? null : editor.chips}
         <textarea
           ref={textareaRef}
           id="new-thread-task"
@@ -1873,20 +1885,28 @@ export function NewThreadView() {
           </div>
         </div>
         <div className="q-draft-ph-dock">
-          {notes}
-          {short ? (
-            <div ref={heroRoom.contextRef} className="q-draft-strip" data-testid="draft-context">
-              <PhoneProjectChip label={targetName} />
-              {machine}
-            </div>
-          ) : null}
-          {workspacePicker || originSwitch || folderNote ? (
-            <div className="q-draft-strip">
-              {workspacePicker}
-              {folderNote}
-              {originSwitch}
-            </div>
-          ) : null}
+          {/* Everything over the box scrolls in one area: the notices, the
+              project and machine (compact), where the agent works, the files
+              and the chips. It takes the room the box and its controls row
+              leave, which never shrink, so Start is never covered. */}
+          <div className="q-draft-ph-above" data-testid="draft-above">
+            {notes}
+            {short ? (
+              <div ref={heroRoom.contextRef} className="q-draft-strip" data-testid="draft-context">
+                <PhoneProjectChip label={targetName} />
+                {machine}
+              </div>
+            ) : null}
+            {workspacePicker || originSwitch || folderNote ? (
+              <div className="q-draft-strip">
+                {workspacePicker}
+                {folderNote}
+                {originSwitch}
+              </div>
+            ) : null}
+            {tray}
+            {editor.chips}
+          </div>
           {composer}
         </div>
       </section>

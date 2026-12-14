@@ -2328,7 +2328,7 @@ class MockDaemon {
   private nextTerminal = 0;
   private readonly failLists: boolean;
   private readonly failThread: boolean;
-  /** `?scenario=origin-offline`: a worktree started from origin cannot reach the remote. */
+  /** `origin-offline` in `?scenario=`: a worktree started from origin cannot reach the remote. */
   private readonly originOffline: boolean;
   /** Keep the skeleton screens up while still publishing cached hosts. */
   private readonly holdLists: boolean;
@@ -2393,7 +2393,20 @@ class MockDaemon {
     // the partial-host banner and the thread error state are both visible.
     this.failLists = scenario === "error" && this.attempt > 0;
     this.failThread = scenario === "error";
-    this.originOffline = scenario === "origin-offline";
+    // Scenarios combine with commas: `?scenario=origin-offline,long-project`.
+    const tokens = scenario.split(",");
+    this.originOffline = tokens.includes("origin-offline");
+    if (tokens.includes("long-project")) {
+      // A registered git project whose name runs past a phone's width.
+      this.projects.push({
+        id: "prj_long",
+        host: "atlas",
+        path: "/home/you/code/payments-reconciliation-service-for-europe",
+        name: "payments-reconciliation-service-for-europe",
+        created_at: new Date(Date.now() - 3_600_000).toISOString(),
+        git: true,
+      });
+    }
     this.holdLists = scenario === "loading";
     // A computer just signed in that nobody confirmed for MCP secrets yet
     // (ADR-136): its synced servers wait and it asks about nobody.

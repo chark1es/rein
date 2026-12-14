@@ -2222,6 +2222,51 @@ describe("NewThreadView drafts", () => {
     }
   });
 
+  it("puts a phone's notices, files and rows in one scroll area over the box, and brings a refused start's actions into view", async () => {
+    mock.createThread.mockResolvedValueOnce(false);
+    mock.startError = {
+      code: "origin_unavailable",
+      message: "could not reach the remote `origin`: offline",
+      hint: null,
+    };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+    mock.phone = true;
+    const scrolled: Element[] = [];
+    const scroll = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scroll,
+    });
+    try {
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const above = screen.getByTestId("draft-above");
+      const composer = screen.getByRole("group", { name: "New thread message" });
+      // The box and its controls row are outside the area; the rows are in it.
+      expect(above.contains(composer)).toBe(false);
+      expect(above.contains(screen.getByRole("button", { name: /Local$/ }))).toBe(true);
+      expect(
+        above.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: /Local$/ }));
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      const alert = await screen.findByRole("alert");
+      expect(above.contains(alert)).toBe(true);
+      const actions = within(alert).getByRole("button", { name: "Start from local branch" })
+        .parentElement as Element;
+      await waitFor(() => expect(scrolled).toContain(actions));
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
   it("offers the local branch when the remote cannot be reached", async () => {
     mock.createThread.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mock.startError = {
