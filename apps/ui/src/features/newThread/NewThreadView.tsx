@@ -335,6 +335,8 @@ export function NewThreadView() {
   /** Start is confirming its files with the daemon; a second press waits for it. */
   const preparing = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** The next project change came from "or start without a project". */
+  const focusPickerNext = useRef(false);
   const originSwitchId = useId();
 
   const presetWorkspace = chat ? CHAT_DRAFT_SLOT : (preset?.workspace ?? undefined);
@@ -459,6 +461,17 @@ export function NewThreadView() {
     }
     setEnvMode("local");
     setOriginError(null);
+    // "or start without a project" leaves the cursor on the heading's picker,
+    // as T3 Code does, so the keyboard stays where it was.
+    if (focusPickerNext.current) {
+      focusPickerNext.current = false;
+      requestAnimationFrame(() =>
+        document
+          .querySelector<HTMLElement>("[data-testid=new-thread-view] [data-draft-project-trigger]")
+          ?.focus(),
+      );
+      return;
+    }
     textareaRef.current?.focus();
   }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
 
@@ -1700,7 +1713,11 @@ export function NewThreadView() {
   };
   // A chat on this draft's host, as the chooser's "No project" would start.
   const startWithoutProject =
-    !chat && boundHost ? () => openNewThread({ host: boundHost, chat: true }) : undefined;
+    !chat && boundHost
+      ? () => {
+          focusPickerNext.current = openNewThread({ host: boundHost, chat: true }) !== false;
+        }
+      : undefined;
 
   if (isPhone) {
     // T3 Code's new-task screen: the heading centred in the space above, and

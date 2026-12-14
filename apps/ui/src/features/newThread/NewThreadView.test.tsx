@@ -2246,6 +2246,25 @@ describe("NewThreadView drafts", () => {
     expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("api work");
   });
 
+  it("leaves the cursor on the heading's picker after 'or start without a project'", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "or start without a project" }));
+    expect(mock.openNewThread).toHaveBeenCalledWith({ host: "host_a", chat: true });
+
+    mock.state.ui.newThreadPreset = { host: "host_a", chat: true };
+    view.rerender(<NewThreadView />);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Change project (No project)" }),
+      ),
+    );
+  });
+
   it("keeps Start disabled until a project is chosen", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
