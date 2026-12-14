@@ -285,7 +285,9 @@ describe("project actions", () => {
 
     // Another content of the file is another thing to say.
     act(() => {
-      emitProjectActionFrame(client, { run: { ...skip("s4", "thread_3", "Clean"), config_hash: "zzz" } });
+      emitProjectActionFrame(client, {
+        run: { ...skip("s4", "thread_3", "Clean"), config_hash: "zzz" },
+      });
     });
     expect(dismissed).toHaveLength(2);
     expect(toasts[3]?.title).toBe("Clean didn't run on settle: rein.json isn't approved");
