@@ -1700,6 +1700,7 @@
       "none": "Sin rein.json",
       "unreadable": "No se puede leer",
       "trusted_one": "Aprobado · {{count}} acción",
+      "trusted_many": "Aprobado · {{count}} acciones",
       "trusted_other": "Aprobado · {{count}} acciones",
       "changed": "Cambió desde la aprobación",
       "untrusted": "No aprobado"

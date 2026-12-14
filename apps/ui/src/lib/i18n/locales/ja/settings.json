@@ -1643,7 +1643,6 @@
     "status": {
       "none": "rein.json なし",
       "unreadable": "読み取れません",
-      "trusted_one": "承認済み · {{count}} 件のアクション",
       "trusted_other": "承認済み · {{count}} 件のアクション",
       "changed": "承認後に変更あり",
       "untrusted": "未承認"

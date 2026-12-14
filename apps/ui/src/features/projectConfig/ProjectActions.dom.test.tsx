@@ -129,7 +129,8 @@ afterEach(cleanup);
 
 describe("project actions", () => {
   it("is hidden when the thread's folder has no rein.json", async () => {
-    view = { ...file(), present: false, trust: undefined, config: undefined, hash: undefined };
+    const { trust: _trust, config: _config, hash: _hash, ...rest } = file();
+    view = { ...rest, present: false };
     render(<ProjectActionsMenu summary={summary} />);
     await waitFor(() => expect(requests.some((r) => r.type === "get_project_config")).toBe(true));
     expect(screen.queryByRole("button", { name: "Project actions" })).toBeNull();
@@ -192,13 +193,13 @@ describe("project actions", () => {
     expect(toasts[0]?.action?.label).toBe("Show output");
 
     act(() => {
+      const { terminal_id: _none, ...noTerminal } = run;
       emitProjectActionFrame(client, {
         run: {
-          ...run,
+          ...noTerminal,
           run_id: "run_10",
           trigger: "worktree_create",
           skipped: "untrusted",
-          terminal_id: undefined,
         },
       });
     });

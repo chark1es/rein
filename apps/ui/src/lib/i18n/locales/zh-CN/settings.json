@@ -1643,7 +1643,6 @@
     "status": {
       "none": "没有 rein.json",
       "unreadable": "无法读取",
-      "trusted_one": "已批准 · {{count}} 个操作",
       "trusted_other": "已批准 · {{count}} 个操作",
       "changed": "批准后已更改",
       "untrusted": "未批准"
