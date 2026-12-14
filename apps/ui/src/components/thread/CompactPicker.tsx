@@ -1,5 +1,5 @@
-import { ChevronDownIcon } from "lucide-react";
-import { Fragment, useState } from "react";
+import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { Fragment, type ReactNode, useState } from "react";
 
 import {
   Menu,
@@ -43,6 +43,9 @@ export function CompactPicker({
   triggerClassName = "q-model",
   open: openProp,
   onOpenChange,
+  leading,
+  format,
+  chevron = "down",
 }: {
   groups: readonly CompactPickerGroup[];
   /** The chosen option's value; "" when none. */
@@ -61,6 +64,12 @@ export function CompactPicker({
   /** Controlled open state, for a picker chord that opens the menu. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** An icon before the chosen option's name. */
+  leading?: ReactNode;
+  /** The trigger's text for the chosen option's name ("on atlas"); its accessible name keeps the name. */
+  format?: (text: string) => string;
+  /** A right chevron says the choice opens somewhere else, as T3's phone controls do. */
+  chevron?: "down" | "right";
 }) {
   const [ownOpen, setOwnOpen] = useState(false);
   const open = openProp ?? ownOpen;
@@ -70,6 +79,8 @@ export function CompactPicker({
   };
   const shown = groups.flatMap((group) => group.options).find((option) => option.value === value);
   const text = shown?.label ?? placeholder;
+  // What the trigger shows; its accessible name holds it whole (WCAG 2.5.3).
+  const visible = shown && format ? format(text) : text;
   const offered = groups.filter((group) => group.options.length > 0);
 
   return (
@@ -77,16 +88,21 @@ export function CompactPicker({
       <MenuTrigger
         className={cn(triggerClassName, "min-w-0 shrink")}
         disabled={disabled || offered.length === 0}
-        aria-label={`${label}: ${text}`}
+        aria-label={`${label}: ${visible}`}
         title={text}
         data-picker={kind}
       >
-        <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>{text}</span>
-        <ChevronDownIcon
-          className={cn("q-icon s14 shrink-0", open && "q-rot180")}
-          strokeWidth={1.5}
-          aria-hidden
-        />
+        {leading}
+        <span className={cn("min-w-0 truncate", !shown && "text-muted-foreground")}>{visible}</span>
+        {chevron === "right" ? (
+          <ChevronRightIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+        ) : (
+          <ChevronDownIcon
+            className={cn("q-icon s14 shrink-0", open && "q-rot180")}
+            strokeWidth={1.5}
+            aria-hidden
+          />
+        )}
       </MenuTrigger>
       <MenuContent side={side} align={align} className="w-56">
         <MenuRadioGroup value={value} onValueChange={(next: string) => onChange(next)}>
