@@ -248,8 +248,8 @@ pub trait RegistryStore: Send + Sync {
 
     /// Puts `record` in place of the server `old_id` in one step: the old
     /// row goes, the new one is written (it may take the old one's name),
-    /// and the old server's share grants move to it. Either all of it
-    /// happens or none (ADR-136 rule 4).
+    /// and the old server's share grants and MCP Apps switch (ADR-149) move
+    /// to it. Either all of it happens or none (ADR-136 rule 4).
     async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError>;
 
     /// Every share grant.
@@ -274,6 +274,12 @@ pub trait RegistryStore: Send + Sync {
     /// Turns the MCP Apps of the server with switch key `key` on or off on
     /// this computer.
     async fn set_apps_off(&self, key: &str, off: bool) -> Result<(), RegistryError>;
+}
+
+/// The key the MCP Apps switch of the server configured here with id `id`
+/// is saved under (ADR-149).
+pub(crate) fn local_apps_key(id: &str) -> String {
+    format!("local:{id}")
 }
 
 /// A registry failure.
@@ -385,6 +391,15 @@ impl RegistryStore for MemoryRegistry {
         {
             if share.server_id == old_id {
                 share.server_id = record.id.clone();
+            }
+        }
+        if old_id != record.id {
+            let mut off = self
+                .apps_off
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if off.remove(&local_apps_key(old_id)) {
+                off.insert(local_apps_key(&record.id));
             }
         }
         Ok(())
@@ -571,8 +586,9 @@ impl SqliteRegistry {
     }
 
     /// Writes `record` on `conn` (inside the caller's transaction): by its
-    /// own id, or in place of `old_id`, which goes, its share grants moving
-    /// to `record` (a grant the new id already has wins). Refused when
+    /// own id, or in place of `old_id`, which goes, its share grants (a
+    /// grant the new id already has wins) and MCP Apps switch moving to
+    /// `record`. Refused when
     /// another server has the name. MCP sync uses it to write a server and
     /// its sync row in one transaction (ADR-136 rule 1).
     pub(crate) async fn write_record(
@@ -623,6 +639,18 @@ impl SqliteRegistry {
                 .await?;
             sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
                 .bind(old_id)
+                .execute(&mut *conn)
+                .await?;
+            // Its MCP Apps switch (ADR-149) moves with it too: the switch
+            // belongs to the server this computer keeps running, whatever
+            // id it now goes by. Off wins if both ids had a row.
+            sqlx::query("UPDATE OR IGNORE mcp_apps_off SET server_key = ? WHERE server_key = ?")
+                .bind(local_apps_key(&record.id))
+                .bind(local_apps_key(old_id))
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM mcp_apps_off WHERE server_key = ?")
+                .bind(local_apps_key(old_id))
                 .execute(&mut *conn)
                 .await?;
         }
@@ -873,6 +901,38 @@ mod tests {
         let shares = registry.list_shares().await.unwrap();
         assert_eq!(shares.len(), 1);
         assert_eq!(shares[0].server_id, "srv_new");
+    }
+
+    /// ADR-149: a server sync puts under another id keeps its MCP Apps
+    /// switch, in both stores; other servers' switches are untouched.
+    #[tokio::test]
+    async fn replace_moves_the_apps_switch() {
+        let stores: [Box<dyn RegistryStore>; 2] = [
+            Box::new(SqliteRegistry::open_memory().await.unwrap()),
+            Box::new(MemoryRegistry::new()),
+        ];
+        for registry in stores {
+            let old = record("linear");
+            registry.put(&old).await.unwrap();
+            registry
+                .set_apps_off(&local_apps_key(&old.id), true)
+                .await
+                .unwrap();
+            registry
+                .set_apps_off("remote:host_b/chart", true)
+                .await
+                .unwrap();
+            let mut new = record("linear");
+            new.id = "srv_new".into();
+            registry.replace(&old.id, &new).await.unwrap();
+            assert_eq!(
+                registry.apps_off().await.unwrap(),
+                BTreeSet::from([
+                    local_apps_key("srv_new"),
+                    "remote:host_b/chart".to_owned()
+                ])
+            );
+        }
     }
 
     #[test]

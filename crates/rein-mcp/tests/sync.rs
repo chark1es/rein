@@ -1949,6 +1949,8 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
         .unwrap();
     a.hub.upsert(server("linear", "npx", None)).await.unwrap();
     b.hub.upsert(server("linear", "uvx", None)).await.unwrap();
+    // B turned github's MCP Apps off before the join (ADR-149).
+    b.hub.set_apps_enabled("github", false).await.unwrap();
 
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
@@ -1957,6 +1959,9 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
     let b_record = b.hub.registry().get("github").await.unwrap().unwrap();
     assert_eq!(b_record.id, a_id);
     assert_eq!(value_of(&b, "github").await, Some(token("same")));
+    // The switch went with B's server to its new id; A's is untouched.
+    assert!(!b.hub.apps_enabled("github").await, "B's apps stay off");
+    assert!(a.hub.apps_enabled("github").await, "A's apps stay on");
     // linear differs: B keeps running its own and asks.
     assert_eq!(status.conflicts.len(), 1, "{status:?}");
     let conflict = &status.conflicts[0];
@@ -2527,6 +2532,8 @@ async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses
         })
         .await
         .unwrap();
+    // B turned its server's MCP Apps off (ADR-149).
+    b.hub.set_apps_enabled("linear", false).await.unwrap();
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
     let conflict = status.conflicts[0].clone();
@@ -2546,6 +2553,7 @@ async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses
     assert_eq!(still.id, local.id);
     assert_eq!(value_of(&b, "linear").await, Some(token("b")));
     assert_eq!(b.hub.registry().list_shares().await.unwrap().len(), 1);
+    assert!(!b.hub.apps_enabled("linear").await);
 
     // It goes through: the synced id, this computer's value, its share.
     resolve().await.unwrap();
@@ -2556,9 +2564,25 @@ async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses
     let shares = b.hub.registry().list_shares().await.unwrap();
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].server_id, a_id, "the share moved with it");
+    assert!(
+        !b.hub.apps_enabled("linear").await,
+        "the apps switch moved with it"
+    );
     b.sync.sync_now().await;
     a.sync.sync_now().await;
     assert_eq!(value_of(&a, "linear").await, Some(token("b")));
+    assert_eq!(
+        b.hub
+            .registry()
+            .apps_off()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![format!("local:{a_id}")],
+        "no row is left under the old id"
+    );
+    assert!(a.hub.apps_enabled("linear").await, "A's apps stay on");
 }
 
 /// Rule 4 (ADR-136): a replace a crash interrupted is finished or undone

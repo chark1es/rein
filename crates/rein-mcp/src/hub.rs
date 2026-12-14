@@ -250,7 +250,7 @@ fn remote_identity_of(machine: &HostId, remote: &str, revision: &str) -> String 
 /// registry id, so a rename keeps the switch and a server added later under
 /// the name starts with apps on.
 fn local_switch(record: &ServerRecord) -> String {
-    format!("local:{}", record.id)
+    crate::registry::local_apps_key(&record.id)
 }
 
 /// The key a shared server's MCP Apps switch is saved under (ADR-149): the
