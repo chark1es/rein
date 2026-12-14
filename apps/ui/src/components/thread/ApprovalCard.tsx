@@ -1,8 +1,9 @@
-import { ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
+import { BotIcon, ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { Tip } from "@/components/ui/tooltip";
+import { approvalPromptText, useApprovalAsker } from "@/features/subagents/subagentStore";
 import { harnessLabel } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
@@ -32,6 +33,7 @@ export function ApprovalCard({
     });
 
   const first = pending[0];
+  const asker = useApprovalAsker(threadId, first?.kind === "approval" ? first : undefined);
   if (first?.kind !== "approval") return null;
 
   const status = log?.approvals?.[first.approvalId]?.status ?? "pending";
@@ -59,6 +61,16 @@ export function ApprovalCard({
           {more > 0 ? t("approval.more", { count: more }) : t("approval.now")}
         </span>
       </div>
+      {asker !== undefined ? (
+        <div className="q-ask-who" data-approval-asker>
+          <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <span>
+            {asker
+              ? t("approval.fromSubagent", { name: asker })
+              : t("approval.fromSubagentUnnamed")}
+          </span>
+        </div>
+      ) : null}
       {summary?.workspace_path ? (
         <div className="q-ask-sub">
           <span className="q-mono" style={{ fontSize: 12 }}>
@@ -66,7 +78,7 @@ export function ApprovalCard({
           </span>
         </div>
       ) : null}
-      <div className="q-cmd">{first.prompt}</div>
+      <div className="q-cmd">{approvalPromptText(first)}</div>
       {first.options.length > 0 ? (
         <div className="q-ask-f" style={{ marginTop: 8 }}>
           {first.options.map((option) => (

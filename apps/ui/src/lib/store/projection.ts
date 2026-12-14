@@ -10,6 +10,7 @@ import type {
   HarnessKind,
   HostId,
   MessageRole,
+  NativeSubagent,
   PlanStep,
   SubagentId,
   SubagentState,
@@ -43,6 +44,10 @@ export type ApprovalItem = {
   approvalKind: ApprovalKind;
   prompt: string;
   options: ApprovalOption[];
+  /** The rein subagent that asks, when one does (its hand is mirrored here). */
+  subagentId?: SubagentId | null;
+  /** The harness's own subagent that asks, by its task id (ADR-139). */
+  nativeSubagent?: string | null;
 };
 
 export type LimitItem = {
@@ -71,6 +76,16 @@ export type DelegatedItem = {
   model: string;
   state: SubagentState;
   agentState: AgentState;
+};
+
+/**
+ * A subagent the thread's harness ran by itself (Claude's `Agent` tool),
+ * kept in the turn it started in (ADR-139). Each update replaces the view.
+ */
+export type NativeSubagentItem = {
+  kind: "native_subagent";
+  itemId: string;
+  subagent: NativeSubagent;
 };
 
 export type PlanItem = {
@@ -104,6 +119,7 @@ export type TurnItem =
   | LimitItem
   | ErrorItem
   | DelegatedItem
+  | NativeSubagentItem
   | PlanItem
   | HarnessSwitchItem;
 
@@ -692,6 +708,40 @@ function foldInto(draft: Draft, event: Event, at: string): void {
       return;
     }
 
+    case "native_subagent_updated": {
+      const subagent = event.subagent;
+      const itemId = `native:${subagent.task_id}`;
+      // An update stays with the row the subagent already has, wherever it
+      // landed; a first view goes to the turn it started in.
+      let turnAt = -1;
+      for (let index = draft.log.turns.length - 1; index >= 0; index -= 1) {
+        if (
+          (draft.log.turns[index] as StreamTurn).items.some(
+            (item) => item.kind === "native_subagent" && item.itemId === itemId,
+          )
+        ) {
+          turnAt = index;
+          break;
+        }
+      }
+      if (turnAt < 0) turnAt = turnIndex(draft.log, event.turn_id);
+      // A late update for a turn this log no longer has (a restart re-keyed
+      // it) joins the newest agent turn instead of opening a running one.
+      if (turnAt < 0) turnAt = lastDaemonTurnIndex(draft.log);
+      if (turnAt < 0) return;
+      const turn = ownTurnAt(draft, turnAt);
+      const item: NativeSubagentItem = { kind: "native_subagent", itemId, subagent };
+      const found = turn.items.findIndex(
+        (candidate) => candidate.kind === "native_subagent" && candidate.itemId === itemId,
+      );
+      if (found >= 0) {
+        turn.items[found] = item;
+      } else {
+        turn.items.push(item);
+      }
+      return;
+    }
+
     case "tool_call": {
       const turn = ensureTurn(draft, event.turn_id, event.tool_call.started_at);
       upsertTool(turn, event.tool_call);
@@ -728,6 +778,8 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           approvalKind: event.kind,
           prompt: event.prompt,
           options: event.options,
+          subagentId: event.subagent_id ?? null,
+          nativeSubagent: event.native_subagent ?? null,
         });
       }
       if (!draft.log.approvals[event.approval_id]) {

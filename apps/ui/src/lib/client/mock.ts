@@ -48,6 +48,7 @@ import type {
   McpToolInfo,
   McpTransportView,
   ModelPriceOverride,
+  NativeSubagent,
   PairScope,
   Project,
   ProjectClone,
@@ -206,6 +207,28 @@ function assistantMessage(threadId: string, turnId: string, itemId: string, text
     thread_id: threadId,
     turn_id: turnId,
     item: messageItem(itemId, "assistant", text),
+  };
+}
+
+/** One of Claude's own subagents as the daemon journals it (ADR-139). */
+function nativeSubagent(
+  overrides: Partial<NativeSubagent> & Pick<NativeSubagent, "task_id" | "title" | "started_at">,
+): NativeSubagent {
+  return {
+    tool_call_id: null,
+    prompt: `${overrides.title}. Report what you find in a few lines.`,
+    agent_type: "general-purpose",
+    model: "mock-claude-a",
+    status: "running",
+    background: false,
+    depth: 1,
+    parent_task_id: null,
+    finished_at: null,
+    activity: null,
+    tool_uses: 0,
+    tokens: 0,
+    summary: null,
+    ...overrides,
   };
 }
 
@@ -456,6 +479,83 @@ function buildHistory(thread: ThreadSummary): Event[] {
           started_at: iso(-6_400),
           completed_at: iso(-6_000),
           stats: { kind: "diff", added: 11, removed: 2 },
+        }),
+      },
+      // Claude's own subagents (ADR-139): one finished, one still working in
+      // the background with a nested subagent of its own.
+      {
+        type: "tool_call",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        tool_call: toolCall({
+          tool_call_id: "tool_a_agent_scan",
+          name: "Agent",
+          summary: "Find every fake-timer setup",
+          input: { description: "Find every fake-timer setup", subagent_type: "Explore" },
+          started_at: iso(-7_200),
+          completed_at: iso(-6_900),
+        }),
+      },
+      {
+        type: "native_subagent_updated",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        subagent: nativeSubagent({
+          task_id: "agent_a_scan",
+          tool_call_id: "tool_a_agent_scan",
+          title: "Find every fake-timer setup",
+          agent_type: "Explore",
+          status: "completed",
+          started_at: iso(-7_200),
+          finished_at: iso(-6_900),
+          tool_uses: 6,
+          tokens: 18_400,
+          summary:
+            "Two places install fake timers: tests/setup.ts (global, before every file) and src/auth/session.test.ts (again, per test).",
+        }),
+      },
+      {
+        type: "tool_call",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        tool_call: toolCall({
+          tool_call_id: "tool_a_agent_repeat",
+          name: "Agent",
+          summary: "Repeat the auth suite until it fails",
+          input: { description: "Repeat the auth suite until it fails", run_in_background: true },
+          status: "completed",
+          started_at: iso(-6_200),
+          completed_at: iso(-6_150),
+        }),
+      },
+      {
+        type: "native_subagent_updated",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        subagent: nativeSubagent({
+          task_id: "agent_a_repeat",
+          tool_call_id: "tool_a_agent_repeat",
+          title: "Repeat the auth suite until it fails",
+          background: true,
+          started_at: iso(-6_200),
+          activity: "Running pnpm vitest --repeat 50",
+          tool_uses: 3,
+          tokens: 9_100,
+        }),
+      },
+      {
+        type: "native_subagent_updated",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        subagent: nativeSubagent({
+          task_id: "agent_a_logs",
+          title: "Collect the failing seeds",
+          depth: 2,
+          parent_task_id: "agent_a_repeat",
+          started_at: iso(-5_000),
+          activity: "Reading test output",
+          tool_uses: 1,
+          tokens: 2_300,
         }),
       },
       {
@@ -3543,6 +3643,28 @@ class MockDaemon {
             this.emitSubagent(view, "subagent_finished");
           }
           this.ok(frame.id, { type: "subagent", subagent: view });
+          return;
+        }
+        if (request.type === "stop_native_subagent") {
+          const entry = this.threads.get(request.thread_id);
+          const last = [...(entry?.events ?? [])]
+            .reverse()
+            .find(
+              (event) =>
+                event.type === "native_subagent_updated" &&
+                event.subagent.task_id === request.task_id,
+            );
+          if (last?.type !== "native_subagent_updated") {
+            this.err(frame.id, "not_found", "That subagent is gone.", null);
+            return;
+          }
+          this.ok(frame.id, { type: "ack" });
+          if (last.subagent.status === "running" || last.subagent.status === "awaiting_approval") {
+            this.emit(request.thread_id, {
+              ...last,
+              subagent: { ...last.subagent, status: "stopped", finished_at: iso() },
+            });
+          }
           return;
         }
         const parent = this.threads.get(request.request.parent_thread);

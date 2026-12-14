@@ -200,6 +200,19 @@ function savedItem(item: TurnItem): TurnItem {
       };
     case "delegated":
       return { ...item, task: redactSecrets(item.task) };
+    case "native_subagent":
+      // The prompt and report can quote anything; the saved copy keeps the
+      // row (title, status, timing) and drops them.
+      return {
+        ...item,
+        subagent: {
+          ...item.subagent,
+          title: redactSecrets(item.subagent.title),
+          prompt: null,
+          summary: null,
+          activity: item.subagent.activity === null ? null : redactSecrets(item.subagent.activity),
+        },
+      };
     case "plan":
       return {
         ...item,

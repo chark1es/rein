@@ -152,6 +152,8 @@
     "label": "审批请求",
     "theHost": "主机",
     "agent": "智能体",
+    "fromSubagent": "由子智能体“{{name}}”请求",
+    "fromSubagentUnnamed": "由子智能体请求",
     "wants": {
       "command": "{{host}} 上的 {{harness}} 想要运行命令",
       "file_change": "{{host}} 上的 {{harness}} 想要修改文件",
@@ -347,6 +349,27 @@
     "emptyBody": "当 {{harness}} 把工作交给子智能体时，它会显示在这里，包括运行位置、预算以及正在等待什么。",
     "parent": "父对话",
     "avatar": "子智能体",
+    "finished_other": "已完成 · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "状态",
+        "starting": "正在启动",
+        "running": "运行中",
+        "waiting": "需要批准",
+        "scheduled": "已计划",
+        "completed": "已完成",
+        "failed": "失败",
+        "stopped": "已停止"
+      },
+      "toolUses_other": "{{count, number}} 次工具调用",
+      "background": "在后台",
+      "foreground": "在前台",
+      "type": "类型",
+      "approvals": "在此线程中询问",
+      "task": "任务",
+      "report": "报告",
+      "stop": "停止子智能体"
+    },
     "details": {
       "runsOn": "运行于",
       "model": "模型",
@@ -382,7 +405,9 @@
       "delegated": "已委派给 {{harness}}。",
       "delegateFailed": "无法委派。",
       "cancelled": "子智能体已取消。",
-      "cancelFailed": "无法取消。"
+      "cancelFailed": "无法取消。",
+      "stopped": "子智能体已停止。",
+      "stopFailed": "无法停止子智能体。"
     }
   },
   "terminal": {

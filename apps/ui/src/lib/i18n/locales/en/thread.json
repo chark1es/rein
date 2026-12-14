@@ -155,6 +155,8 @@
     "label": "Approval request",
     "theHost": "the host",
     "agent": "Agent",
+    "fromSubagent": "Asked by subagent “{{name}}”",
+    "fromSubagentUnnamed": "Asked by a subagent",
     "wants": {
       "command": "{{harness}} on {{host}} wants to run a command",
       "file_change": "{{harness}} on {{host}} wants to change a file",
@@ -360,6 +362,29 @@
     "emptyBody": "When {{harness}} hands work to a subagent, it shows here with where it runs, its budget, and what it’s waiting on.",
     "parent": "parent",
     "avatar": "subagent",
+    "finished_one": "Finished · {{count, number}}",
+    "finished_other": "Finished · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "Status",
+        "starting": "Starting",
+        "running": "Running",
+        "waiting": "Needs approval",
+        "scheduled": "Scheduled",
+        "completed": "Done",
+        "failed": "Failed",
+        "stopped": "Stopped"
+      },
+      "toolUses_one": "{{count, number}} tool call",
+      "toolUses_other": "{{count, number}} tool calls",
+      "background": "in the background",
+      "foreground": "in the foreground",
+      "type": "Type",
+      "approvals": "Asked on this thread",
+      "task": "Task",
+      "report": "Report",
+      "stop": "Stop subagent"
+    },
     "details": {
       "runsOn": "Runs on",
       "model": "Model",
@@ -397,7 +422,9 @@
       "delegated": "Delegated to {{harness}}.",
       "delegateFailed": "Could not delegate.",
       "cancelled": "Subagent cancelled.",
-      "cancelFailed": "Could not cancel."
+      "cancelFailed": "Could not cancel.",
+      "stopped": "Subagent stopped.",
+      "stopFailed": "Could not stop the subagent."
     }
   },
   "terminal": {

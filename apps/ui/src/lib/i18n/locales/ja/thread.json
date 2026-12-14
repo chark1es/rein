@@ -152,6 +152,8 @@
     "label": "承認リクエスト",
     "theHost": "ホスト",
     "agent": "エージェント",
+    "fromSubagent": "サブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamed": "サブエージェントからの確認",
     "wants": {
       "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
       "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
@@ -347,6 +349,27 @@
     "emptyBody": "{{harness}} がサブエージェントに作業を渡すと、実行場所、予算、何を待っているかとともにここに表示されます。",
     "parent": "親",
     "avatar": "サブエージェント",
+    "finished_other": "完了済み · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "状態",
+        "starting": "起動中",
+        "running": "実行中",
+        "waiting": "承認が必要",
+        "scheduled": "スケジュール済み",
+        "completed": "完了",
+        "failed": "失敗",
+        "stopped": "停止済み"
+      },
+      "toolUses_other": "ツール呼び出し {{count, number}} 回",
+      "background": "バックグラウンド",
+      "foreground": "フォアグラウンド",
+      "type": "種類",
+      "approvals": "このスレッドで確認",
+      "task": "タスク",
+      "report": "報告",
+      "stop": "サブエージェントを停止"
+    },
     "details": {
       "runsOn": "実行場所",
       "model": "モデル",
@@ -382,7 +405,9 @@
       "delegated": "{{harness}} に委任しました。",
       "delegateFailed": "委任できませんでした。",
       "cancelled": "サブエージェントをキャンセルしました。",
-      "cancelFailed": "キャンセルできませんでした。"
+      "cancelFailed": "キャンセルできませんでした。",
+      "stopped": "サブエージェントを停止しました。",
+      "stopFailed": "サブエージェントを停止できませんでした。"
     }
   },
   "terminal": {

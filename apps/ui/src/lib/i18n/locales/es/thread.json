@@ -158,6 +158,8 @@
     "label": "Solicitud de aprobación",
     "theHost": "el host",
     "agent": "Agente",
+    "fromSubagent": "Lo pide el subagente «{{name}}»",
+    "fromSubagentUnnamed": "Lo pide un subagente",
     "wants": {
       "command": "{{harness}} en {{host}} quiere ejecutar un comando",
       "file_change": "{{harness}} en {{host}} quiere cambiar un archivo",
@@ -373,6 +375,31 @@
     "emptyBody": "Cuando {{harness}} pase trabajo a un subagente, aparecerá aquí con dónde se ejecuta, su presupuesto y qué está esperando.",
     "parent": "padre",
     "avatar": "subagente",
+    "finished_one": "Terminado · {{count, number}}",
+    "finished_many": "Terminados · {{count, number}}",
+    "finished_other": "Terminados · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "Estado",
+        "starting": "Iniciando",
+        "running": "En curso",
+        "waiting": "Necesita aprobación",
+        "scheduled": "Programado",
+        "completed": "Hecho",
+        "failed": "Falló",
+        "stopped": "Detenido"
+      },
+      "toolUses_one": "{{count, number}} llamada a herramienta",
+      "toolUses_many": "{{count, number}} llamadas a herramientas",
+      "toolUses_other": "{{count, number}} llamadas a herramientas",
+      "background": "en segundo plano",
+      "foreground": "en primer plano",
+      "type": "Tipo",
+      "approvals": "Se piden en este hilo",
+      "task": "Tarea",
+      "report": "Informe",
+      "stop": "Detener subagente"
+    },
     "details": {
       "runsOn": "Se ejecuta en",
       "model": "Modelo",
@@ -412,7 +439,9 @@
       "delegated": "Delegado a {{harness}}.",
       "delegateFailed": "No se pudo delegar.",
       "cancelled": "Subagente cancelado.",
-      "cancelFailed": "No se pudo cancelar."
+      "cancelFailed": "No se pudo cancelar.",
+      "stopped": "Subagente detenido.",
+      "stopFailed": "No se pudo detener el subagente."
     }
   },
   "terminal": {

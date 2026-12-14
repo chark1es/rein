@@ -13,10 +13,10 @@ import {
 import { memo, type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
+import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
@@ -27,7 +27,6 @@ import { absoluteTime } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { forkThread } from "@/lib/store/appStore";
 import type {
-  DelegatedItem,
   HarnessSwitchItem,
   MessageItem,
   PlanItem,
@@ -43,6 +42,7 @@ import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
 import { MessageThreadContext } from "./MessageMedia";
+import { DelegatedLine, NativeSubagentLine } from "./SubagentLine";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
 function AssistantMessage({
@@ -191,30 +191,6 @@ export function LimitItemView({
   );
 }
 
-function DelegatedItemView({ item }: { item: DelegatedItem }) {
-  const { t } = useTranslation("thread");
-  const glyph = glyphForAgentState(item.agentState);
-  return (
-    <div className="q-sub-row">
-      <AgentGlyph glyph={glyph} size={14} />
-      <span className="t">
-        <span className="q-faint">{t("turn.delegated")}</span> {item.task}
-      </span>
-      <span className="q-faint q-num" style={{ fontSize: 12 }}>
-        {harnessLabel(item.harness)} · {item.model}
-      </span>
-      <button
-        type="button"
-        className="q-btn ghost"
-        style={{ height: 24 }}
-        onClick={() => window.dispatchEvent(new CustomEvent("rein:subagents"))}
-      >
-        {t("turn.open")}
-      </button>
-    </div>
-  );
-}
-
 function ErrorItemView({
   message,
   hint,
@@ -345,7 +321,9 @@ function Item({
     case "limit":
       return <LimitItemView resetAt={item.resetAt} autoResume={item.autoResume} />;
     case "delegated":
-      return <DelegatedItemView item={item} />;
+      return <DelegatedLine item={item} />;
+    case "native_subagent":
+      return <NativeSubagentLine item={item} threadId={threadId} />;
     case "plan":
       return <PlanItemView item={item} />;
     case "error":
@@ -486,7 +464,7 @@ function TurnBlockView({
   // Hidden calls leave the agent's messages next to each other; the live line
   // still names the tool that is running (lib/toolCallMode.ts).
   const visible = new Set<TurnItem>(visibleTurnItems(turn.items, toolCallMode, turn.status));
-  for (const item of turn.items) {
+  for (const item of placeSubagentLines(turn.items)) {
     const revealed = item.kind === "tool" && item.toolCall.tool_call_id === revealedTool;
     if (!visible.has(item) && !revealed) continue;
     if (item.kind === "tool") {

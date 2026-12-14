@@ -863,6 +863,73 @@ describe("foldEvent", () => {
     });
   });
 
+  it("names the harness subagent that raised an approval", () => {
+    const log = foldEvent(createThreadLog(), {
+      type: "approval_requested",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      approval_id: "appr_2",
+      subagent_id: null,
+      native_subagent: "agent_1",
+      kind: "file_change",
+      prompt: "Write /w/index.html",
+      options: [],
+    });
+    expect(log.turns[0]?.items[0]).toMatchObject({
+      kind: "approval",
+      nativeSubagent: "agent_1",
+      subagentId: null,
+    });
+  });
+
+  it("keeps each harness subagent in the turn it started in, replacing its view", () => {
+    const subagent = {
+      task_id: "agent_1",
+      tool_call_id: "toolu_1",
+      title: "Build the page",
+      prompt: null,
+      agent_type: "general-purpose",
+      model: "claude-opus-5-5",
+      status: "running" as const,
+      background: false,
+      depth: 1,
+      parent_task_id: null,
+      started_at: "2026-01-01T00:00:00.000Z",
+      finished_at: null,
+      activity: null,
+      tool_uses: 0,
+      tokens: 0,
+      summary: null,
+    };
+    let log = foldEvent(createThreadLog(), {
+      type: "turn_started",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      at: "2026-01-01T00:00:00.000Z",
+    } as never);
+    log = foldEvent(log, {
+      type: "native_subagent_updated",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      subagent,
+    });
+    log = foldEvent(log, {
+      type: "native_subagent_updated",
+      // A later update names another turn (a restart re-keyed it): it still
+      // replaces the row the subagent has.
+      thread_id: "t1",
+      turn_id: "turn_9",
+      subagent: { ...subagent, status: "completed", summary: "Done." },
+    });
+    const items = log.turns.flatMap((turn) => turn.items);
+    expect(items.filter((item) => item.kind === "native_subagent")).toHaveLength(1);
+    expect(items[items.length - 1]).toMatchObject({
+      kind: "native_subagent",
+      subagent: { status: "completed", summary: "Done." },
+    });
+    expect(log.turns.some((turn) => turn.id === "turn_9")).toBe(false);
+  });
+
   it("resolves an approval from the event stream", () => {
     let log = foldEvent(createThreadLog(), {
       type: "approval_requested",

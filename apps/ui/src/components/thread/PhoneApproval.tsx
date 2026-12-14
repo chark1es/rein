@@ -1,4 +1,4 @@
-import { ShieldCheckIcon } from "lucide-react";
+import { BotIcon, ShieldCheckIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { buttonVariants } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
+import { approvalPromptText, useApprovalAsker } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { respondApproval } from "@/lib/store/appStore";
@@ -21,6 +22,19 @@ import type { ApprovalItem } from "@/lib/store/projection";
 
 function shortPath(path: string): string {
   return path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
+}
+
+/** Names the subagent that asks, when one does (ADR-139). */
+function AskerLine({ asker, sheet = false }: { asker: string | null; sheet?: boolean }) {
+  const { t } = useTranslation("thread");
+  return (
+    <div className={sheet ? "q-ask-who q-ph-sheet-who" : "q-ask-who"} data-approval-asker>
+      <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+      <span className="truncate">
+        {asker ? t("approval.fromSubagent", { name: asker }) : t("approval.fromSubagentUnnamed")}
+      </span>
+    </div>
+  );
 }
 
 /** Compact approval summary for the phone dock; opens the review sheet. */
@@ -37,6 +51,7 @@ export function PhoneApprovalSummary({
 }) {
   const { t } = useTranslation("thread");
   const harness = harnessLabel(thread.harness);
+  const asker = useApprovalAsker(thread.thread_id, approval);
   return (
     <section className="q-ph-ask" aria-label={t("approval.label")}>
       <div className="q-ph-ask-h">
@@ -50,7 +65,8 @@ export function PhoneApprovalSummary({
           )}
         </span>
       </div>
-      <div className="q-ph-ask-cmd">{approval.prompt}</div>
+      {asker !== undefined ? <AskerLine asker={asker} /> : null}
+      <div className="q-ph-ask-cmd">{approvalPromptText(approval)}</div>
       <div className="q-ph-ask-f">
         <button type="button" className="q-btn secondary sm" onClick={onReview}>
           {t("approval.phone.details")}
@@ -77,6 +93,7 @@ export function PhoneApprovalSheet({
 }) {
   const { t } = useTranslation("thread");
   const harness = harnessLabel(thread.harness);
+  const asker = useApprovalAsker(thread.thread_id, approval);
   const respond = (decision: "approve" | "deny") => () => {
     void respondApproval(thread.thread_id, approval.approvalId, decision);
   };
@@ -102,7 +119,8 @@ export function PhoneApprovalSheet({
           </div>
         </SheetHeader>
         <SheetBody className="gap-4 px-0 pt-1">
-          <div className="q-cmd q-ph-sheet-cmd">{approval.prompt}</div>
+          {asker !== undefined ? <AskerLine asker={asker} sheet /> : null}
+          <div className="q-cmd q-ph-sheet-cmd">{approvalPromptText(approval)}</div>
           <div className="q-ph-group">
             <div className="q-ph-li">
               <span className="grow q-muted">{t("approval.phone.folder")}</span>

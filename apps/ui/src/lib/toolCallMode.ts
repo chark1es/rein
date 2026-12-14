@@ -226,6 +226,7 @@ export function visibleTurnItems(
           case "tool":
           case "plan":
           case "delegated":
+          case "native_subagent":
             return false;
         }
         return false;

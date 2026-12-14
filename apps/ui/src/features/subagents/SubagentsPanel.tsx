@@ -1,5 +1,7 @@
 import {
   CheckIcon,
+  ChevronRightIcon,
+  CircleSlashIcon,
   CircleXIcon,
   KeyRoundIcon,
   LoaderIcon,
@@ -12,7 +14,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import type { SubagentState, SubagentView, ThreadSummary } from "@/gen";
+import type { NativeSubagent, SubagentState, SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
@@ -21,18 +23,19 @@ import { openThread, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { DelegateDialog } from "./DelegateDialog";
+import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import {
   cancelSubagent,
+  clearSubagentFocus,
   loadSubagents,
   openDelegate,
-  selectSubagent,
+  stopNativeSubagent,
   subagentStore,
-  useSelectedSubagent,
+  useNow,
   useSubagentError,
   useSubagentLoading,
+  useSubagentRows,
   useSubagentStore,
-  useSubagentViews,
-  waitingSubagentCount,
 } from "./subagentStore";
 
 function stateLabel(view: SubagentView): string {
@@ -86,78 +89,111 @@ function budgetPercent(view: SubagentView): number {
   return Math.min(100, Math.max(0, Math.round(Math.max(...ratios) * 100)));
 }
 
-function subagentGlyph(view: SubagentView) {
-  if (view.state === "failed" || view.state === "budget_exceeded") {
-    return <CircleXIcon className="q-icon s14 q-danger" strokeWidth={1.5} aria-hidden />;
+function rowGlyph(row: SubagentRow) {
+  switch (row.status) {
+    case "failed":
+      return <CircleXIcon className="q-icon s14 q-danger" strokeWidth={1.5} aria-hidden />;
+    case "completed":
+      return <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />;
+    case "stopped":
+      return <CircleSlashIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />;
+    default:
+      if (row.source.kind === "rein") {
+        return <AgentGlyph glyph={glyphForAgentState(row.source.view.agent_state)} size={14} />;
+      }
+      return (
+        <AgentGlyph
+          glyph={glyphForAgentState(row.status === "waiting" ? "awaiting_approval" : "thinking")}
+          size={14}
+        />
+      );
   }
-  if (view.state === "completed") {
-    return <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />;
+}
+
+/** What a harness subagent is doing, or how it ended. */
+function nativeLine(subagent: NativeSubagent, row: SubagentRow): string {
+  const parts: string[] = [];
+  if (row.status === "waiting") parts.push(i18n.t("thread:subagents.waitingOnYou"));
+  else if (row.active && subagent.activity) parts.push(subagent.activity);
+  if (subagent.tool_uses > 0) {
+    parts.push(i18n.t("thread:subagents.native.toolUses", { count: subagent.tool_uses }));
   }
-  if (view.state === "cancelled") {
-    return <CircleXIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />;
+  if (subagent.tokens > 0) {
+    parts.push(i18n.t("thread:subagents.tokens", { tokens: formatTokens(subagent.tokens) }));
   }
-  return <AgentGlyph glyph={glyphForAgentState(view.agent_state)} size={14} />;
+  return parts.join(" · ");
 }
 
 function SubagentNode({
-  view,
-  parentThreadId,
+  row,
+  thread,
+  now,
   selected,
   onSelect,
 }: {
-  view: SubagentView;
-  parentThreadId: string;
+  row: SubagentRow;
+  thread: ThreadSummary;
+  now: number;
   selected: boolean;
   onSelect: () => void;
 }) {
   const { t } = useTranslation("thread");
-  const percent = budgetPercent(view);
-  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
-  const waiting = view.state === "awaiting_approval";
+  const view = row.source.kind === "rein" ? row.source.view : null;
+  const native = row.source.kind === "native" ? row.source.subagent : null;
+  const host = view?.host ?? thread.host;
+  const harness = view?.harness ?? thread.harness;
+  const hostName = useApp((state) => state.hosts[host]?.name ?? host);
+  const percent = view ? budgetPercent(view) : 0;
+  const waiting = row.status === "waiting";
+  const line = view ? progressLine(view) : native ? nativeLine(native, row) : "";
   return (
     <button
       type="button"
-      className={cn("q-node", "q-sub-node", selected && "sel", view.depth > 1 && "kid2")}
-      style={{ ["--d" as string]: view.depth - 1 }}
+      className={cn("q-node", "q-sub-node", selected && "sel", row.depth > 1 && "kid2")}
+      style={{ ["--d" as string]: row.depth - 1 }}
       aria-pressed={selected}
+      data-subagent-row={row.key}
       onClick={onSelect}
     >
-      <span className="gl">{subagentGlyph(view)}</span>
+      <span className="gl">{rowGlyph(row)}</span>
       <div className="bd">
         <div className="t">
-          <span title={view.task}>{view.task}</span>
+          <span title={row.title}>{row.title}</span>
           <span className="q-faint q-num" style={{ fontSize: 12 }}>
-            {elapsedText(view.progress.elapsed_ms)}
+            {elapsedLabel(row, now)}
           </span>
         </div>
         <div className="w">
-          <EntityAvatar
-            seed={subagentSeed(view.host, parentThreadId, view.subagent_id)}
-            kind="subagent"
-            label={t("subagents.avatar")}
-            size={14}
-          />
-          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={hostName} size={14} />
+          {view ? (
+            <EntityAvatar
+              seed={subagentSeed(view.host, thread.thread_id, view.subagent_id)}
+              kind="subagent"
+              label={t("subagents.avatar")}
+              size={14}
+            />
+          ) : null}
+          <EntityAvatar seed={machineSeed(host)} kind="machine" label={hostName} size={14} />
           {hostName} ·{" "}
           <EntityAvatar
-            seed={harnessSeed(view.host, view.harness)}
+            seed={harnessSeed(host, harness)}
             kind="harness"
-            label={harnessLabel(view.harness)}
+            label={harnessLabel(harness)}
             size={12}
           />{" "}
-          {harnessLabel(view.harness)}
+          {harnessLabel(harness)}
+          {row.model ? <span className="q-mono"> · {row.model}</span> : null}
         </div>
         <div className="s q-num">
           {waiting ? (
             <span className="q-accent" style={{ fontWeight: 500 }}>
-              {stateLabel(view)}
+              {rowStatusLabel(row)}
             </span>
           ) : (
-            stateLabel(view)
+            rowStatusLabel(row)
           )}
-          {` · ${progressLine(view)}`}
+          {line ? ` · ${line}` : ""}
         </div>
-        {percent > 0 && view.state === "running" ? (
+        {percent > 0 && view?.state === "running" ? (
           <div
             className="prog"
             role="progressbar"
@@ -173,6 +209,102 @@ function SubagentNode({
         ) : null}
       </div>
     </button>
+  );
+}
+
+/** Details of one of the harness's own subagents (ADR-139). */
+function NativeDetails({
+  row,
+  subagent,
+  thread,
+  now,
+}: {
+  row: SubagentRow;
+  subagent: NativeSubagent;
+  thread: ThreadSummary;
+  now: number;
+}) {
+  const { t } = useTranslation("thread");
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const cancelling = useSubagentStore((state) => state.cancelling);
+  const stopping = cancelling === `native:${subagent.task_id}`;
+  return (
+    <div className="q-insp-sec">
+      <h3>{subagent.title}</h3>
+      <dl className="q-kv">
+        <dt>{t("subagents.native.status.label")}</dt>
+        <dd>
+          {rowStatusLabel(row)} · {elapsedLabel(row, now)}
+        </dd>
+        <dt>{t("subagents.details.runsOn")}</dt>
+        <dd>
+          {harnessLabel(thread.harness)} ·{" "}
+          {subagent.background
+            ? t("subagents.native.background")
+            : t("subagents.native.foreground")}
+        </dd>
+        <dt>{t("subagents.details.model")}</dt>
+        <dd className="q-mono">{subagent.model || t("subagents.details.parentDefault")}</dd>
+        {subagent.agent_type ? (
+          <>
+            <dt>{t("subagents.native.type")}</dt>
+            <dd className="q-mono">{subagent.agent_type}</dd>
+          </>
+        ) : null}
+        <dt>{t("subagents.details.progress")}</dt>
+        <dd className="q-num">
+          {t("subagents.native.toolUses", { count: subagent.tool_uses })} ·{" "}
+          {t("subagents.tokens", { tokens: formatTokens(subagent.tokens) })}
+        </dd>
+        <dt>{t("subagents.details.approvals")}</dt>
+        <dd>{t("subagents.native.approvals")}</dd>
+      </dl>
+      {subagent.prompt ? (
+        <details className="q-sub-text">
+          <summary>{t("subagents.native.task")}</summary>
+          <p className="q-sub-body">{subagent.prompt}</p>
+        </details>
+      ) : null}
+      {subagent.summary ? (
+        <details className="q-sub-text" open>
+          <summary>{t("subagents.native.report")}</summary>
+          <p className="q-sub-body">{subagent.summary}</p>
+        </details>
+      ) : null}
+      {row.active ? (
+        <div style={{ display: "flex", gap: 6, marginTop: 14, flexWrap: "wrap" }}>
+          {confirming === subagent.task_id ? (
+            <>
+              <button type="button" className="q-btn ghost" onClick={() => setConfirming(null)}>
+                {t("subagents.details.keepRunning")}
+              </button>
+              <button
+                type="button"
+                className="q-btn danger"
+                disabled={stopping}
+                onClick={() => {
+                  setConfirming(null);
+                  void stopNativeSubagent(thread.thread_id, subagent.task_id);
+                }}
+              >
+                {stopping ? (
+                  <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                ) : null}
+                {t("subagents.native.stop")}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="q-btn ghost"
+              onClick={() => setConfirming(subagent.task_id)}
+            >
+              {t("subagents.native.stop")}
+            </button>
+          )}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -301,39 +433,80 @@ function SubagentSkeleton() {
   );
 }
 
-/** Desktop right-panel tab: live delegation tree plus the selected child. */
+/**
+ * Which row the panel shows details for: the person's pick while it is still
+ * listed, else a subagent waiting on them, else the newest live one, else the
+ * newest finished one.
+ */
+function pickSelected(
+  rows: SubagentRow[],
+  active: SubagentRow[],
+  finished: SubagentRow[],
+  chosen: string | null,
+): SubagentRow | null {
+  if (chosen) {
+    const row = rows.find((candidate) => candidate.key === chosen);
+    if (row) return row;
+  }
+  return active.find((row) => row.status === "waiting") ?? active[0] ?? finished[0] ?? null;
+}
+
+/**
+ * Desktop right-panel tab: every subagent of the thread, past and present
+ * (ADR-139). Live ones on top, finished ones folded under a count.
+ */
 export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);
   const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
-  const views = useSubagentViews(thread.thread_id);
+  const { rows, active, finished, waiting, total } = useSubagentRows(thread.thread_id);
   const loading = useSubagentLoading(thread.thread_id);
   const error = useSubagentError(thread.thread_id);
-  const selected = useSelectedSubagent();
-  const waiting = waitingSubagentCount(thread.thread_id);
+  const spawned = useSubagentStore((state) => state.selected);
+  const focus = useSubagentStore((state) => state.focus);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [showFinished, setShowFinished] = useState(false);
+  const now = useNow(active.length > 0);
 
   useEffect(() => {
     void loadSubagents(thread.thread_id);
   }, [thread.thread_id]);
 
+  // A subagent the person just delegated is the one they want to see.
   useEffect(() => {
-    if (views.length === 0) {
-      if (selected) selectSubagent(null);
-      return;
-    }
-    if (!selected || !views.some((view) => view.subagent_id === selected.subagent_id)) {
-      selectSubagent(views[0]?.subagent_id ?? null);
-    }
-  }, [views, selected]);
+    if (spawned) setChosen(`sa:${spawned}`);
+  }, [spawned]);
+
+  // A subagent line in the timeline opened the tab on its row.
+  useEffect(() => {
+    if (!focus) return;
+    setChosen(focus);
+    clearSubagentFocus();
+  }, [focus]);
+
+  const selected = pickSelected(rows, active, finished, chosen);
+  const finishedOpen =
+    showFinished || (selected !== null && finished.some((row) => row.key === selected.key));
+
+  const renderRow = (row: SubagentRow) => (
+    <SubagentNode
+      key={row.key}
+      row={row}
+      thread={thread}
+      now={now}
+      selected={selected?.key === row.key}
+      onSelect={() => setChosen(row.key)}
+    />
+  );
 
   return (
     <>
       <div className="q-rp-bar">
         <span className="q-faint" style={{ fontSize: 12 }}>
-          {views.length === 0
+          {total === 0
             ? t("subagents.none")
             : waiting > 0
-              ? `${t("subagents.count", { count: views.length })} · ${t("subagents.waiting", { count: waiting })}`
-              : t("subagents.count", { count: views.length })}
+              ? `${t("subagents.count", { count: total })} · ${t("subagents.waiting", { count: waiting })}`
+              : t("subagents.count", { count: total })}
         </span>
         <span className="grow" />
         <Tip label={t("subagents.refresh")}>
@@ -352,7 +525,7 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
         </button>
       </div>
       <div className="q-rp-body q-scroll">
-        {error ? (
+        {error && total === 0 ? (
           <div className="q-empty q-sub-empty">
             <h3>{t("subagents.loadFailed")}</h3>
             <p>{error}</p>
@@ -364,9 +537,9 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
               {t("common:retry")}
             </button>
           </div>
-        ) : loading && views.length === 0 ? (
+        ) : loading && total === 0 ? (
           <SubagentSkeleton />
-        ) : views.length === 0 ? (
+        ) : total === 0 ? (
           <div className="q-empty q-sub-empty">
             <h3>{t("subagents.emptyTitle")}</h3>
             <p>{t("subagents.emptyBody", { harness: harnessLabel(thread.harness) })}</p>
@@ -408,19 +581,45 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
                   <div className="s q-num">{glyphForAgentState(thread.agent_state).label}</div>
                 </div>
               </div>
-              <div className="q-kids">
-                {views.map((view) => (
-                  <SubagentNode
-                    key={view.subagent_id}
-                    view={view}
-                    parentThreadId={thread.thread_id}
-                    selected={selected?.subagent_id === view.subagent_id}
-                    onSelect={() => selectSubagent(view.subagent_id)}
-                  />
-                ))}
-              </div>
+              {active.length > 0 ? (
+                <div className="q-kids" data-testid="subagents-active">
+                  {active.map(renderRow)}
+                </div>
+              ) : null}
+              {finished.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="q-sub-fold"
+                    aria-expanded={finishedOpen}
+                    onClick={() => setShowFinished(!finishedOpen)}
+                  >
+                    <ChevronRightIcon
+                      className="q-icon s14"
+                      strokeWidth={1.5}
+                      aria-hidden
+                      style={finishedOpen ? { transform: "rotate(90deg)" } : undefined}
+                    />
+                    {t("subagents.finished", { count: finished.length })}
+                  </button>
+                  {finishedOpen ? (
+                    <div className="q-kids" data-testid="subagents-finished">
+                      {finished.map(renderRow)}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
             </div>
-            {selected ? <Details view={selected} /> : null}
+            {selected?.source.kind === "rein" ? (
+              <Details view={selected.source.view} />
+            ) : selected?.source.kind === "native" ? (
+              <NativeDetails
+                row={selected}
+                subagent={selected.source.subagent}
+                thread={thread}
+                now={now}
+              />
+            ) : null}
           </>
         )}
       </div>

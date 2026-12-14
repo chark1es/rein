@@ -7,7 +7,7 @@
  * through the daemon; nothing here invents progress.
  */
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import type {
   Event,
@@ -21,7 +21,16 @@ import type {
 } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, onAppEvent, pushToast } from "@/lib/store/appStore";
+import { getClient, onAppEvent, pushToast, useApp } from "@/lib/store/appStore";
+
+import {
+  groupSubagents,
+  nativeSubagentsOf,
+  rowFromNative,
+  rowFromView,
+  type SubagentGroups,
+  type SubagentRow,
+} from "./subagentRows";
 
 export type SubagentEntry = {
   views: Record<SubagentId, SubagentView>;
@@ -37,6 +46,8 @@ export type SubagentStoreState = {
   cancelling: SubagentId | null;
   delegateOpen: boolean;
   error: string | null;
+  /** A row the timeline asked the panel to show (`sa:…` or `native:…`). */
+  focus: string | null;
 };
 
 function emptyEntry(): SubagentEntry {
@@ -72,6 +83,7 @@ export const subagentStore = createStore({
   cancelling: null,
   delegateOpen: false,
   error: null,
+  focus: null,
 });
 
 export function useSubagentStore<T>(selector: (state: SubagentStoreState) => T): T {
@@ -160,21 +172,42 @@ export function useSubagentViews(threadId: ThreadId): SubagentView[] {
   );
 }
 
+/**
+ * Every subagent of a thread as one list of rows: rein's own and the
+ * harness's own (ADR-139), grouped live-first with finished ones apart.
+ */
+export function useSubagentRows(threadId: ThreadId): SubagentGroups & { rows: SubagentRow[] } {
+  const views = useSubagentViews(threadId);
+  const log = useApp((state) => state.logs[threadId]);
+  const thread = useApp((state) => state.threads[threadId]);
+  return useMemo(() => {
+    const rows = [
+      ...views.map(rowFromView),
+      ...nativeSubagentsOf(log).map((subagent) => rowFromNative(subagent, thread)),
+    ];
+    return { ...groupSubagents(rows), rows };
+  }, [views, log, thread]);
+}
+
+/** The current time, ticking every second while `live` is true. */
+export function useNow(live: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [live]);
+  return now;
+}
+
 /** Header badge shared by the desktop panel and the phone sheet. */
 export function useSubagentCount(threadId: ThreadId): {
   total: number;
   waiting: number;
   loading: boolean;
 } {
-  const total = useSubagentStore(
-    (state) => Object.keys(state.byThread[threadId]?.views ?? {}).length,
-  );
-  const waiting = useSubagentStore(
-    (state) =>
-      Object.values(state.byThread[threadId]?.views ?? {}).filter(
-        (view) => view.state === "awaiting_approval",
-      ).length,
-  );
+  const { total, waiting } = useSubagentRows(threadId);
   const loading = useSubagentStore((state) => state.byThread[threadId]?.loading ?? false);
   return { total, waiting, loading };
 }
@@ -189,6 +222,20 @@ export function useSubagentError(threadId: ThreadId): string | null {
 
 export function selectSubagent(id: SubagentId | null): void {
   patch({ selected: id });
+}
+
+/**
+ * Opens the Subagents tab on one row (`sa:<id>` or `native:<task id>`), the
+ * way a subagent line in the timeline does.
+ */
+export function focusSubagent(key: string): void {
+  patch({ focus: key });
+  window.dispatchEvent(new CustomEvent("rein:subagents"));
+}
+
+/** The panel took the focused row. */
+export function clearSubagentFocus(): void {
+  patch({ focus: null });
 }
 
 export function openDelegate(): void {
@@ -340,7 +387,70 @@ export async function cancelSubagent(view: SubagentView): Promise<void> {
   }
 }
 
+/**
+ * Stops one of the harness's own subagents (ADR-139). The harness reports it
+ * stopped through the thread's stream, which updates the row.
+ */
+export async function stopNativeSubagent(threadId: ThreadId, taskId: string): Promise<boolean> {
+  patch({ cancelling: `native:${taskId}` as SubagentId, error: null });
+  try {
+    await getClient().request({
+      type: "subagent",
+      request: { type: "stop_native_subagent", thread_id: threadId, task_id: taskId },
+    });
+    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.stopped") });
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    patch({ error: message });
+    pushToast({
+      variant: "error",
+      title: i18n.t("thread:subagents.toasts.stopFailed"),
+      description: message,
+    });
+    return false;
+  } finally {
+    patch({ cancelling: null });
+  }
+}
+
 /** Forgets a finished row locally; the daemon keeps its record. */
 export function dismissSubagent(threadId: ThreadId, id: SubagentId): void {
   remove(threadId, id);
+}
+
+/**
+ * Which subagent raised an approval, for the card that asks the person
+ * (ADR-139): `undefined` when the thread's own agent asks, `null` when a
+ * subagent asks whose name is not known here, else its title.
+ */
+export function useApprovalAsker(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): string | null | undefined {
+  const reinTask = useSubagentStore((state) =>
+    approval?.subagentId ? state.byThread[threadId]?.views[approval.subagentId]?.task : undefined,
+  );
+  const nativeTitle = useApp((state) => {
+    const taskId = approval?.nativeSubagent;
+    if (!taskId) return undefined;
+    for (const turn of state.logs[threadId]?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.kind === "native_subagent" && item.subagent.task_id === taskId) {
+          return item.subagent.title;
+        }
+      }
+    }
+    return undefined;
+  });
+  if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
+  return reinTask ?? nativeTitle ?? null;
+}
+
+/** A mirrored approval's prompt without the daemon's `[Subagent]` tag. */
+export function approvalPromptText(approval: {
+  prompt: string;
+  subagentId?: SubagentId | null;
+}): string {
+  return approval.subagentId ? approval.prompt.replace(/^\[Subagent\]\s*/, "") : approval.prompt;
 }

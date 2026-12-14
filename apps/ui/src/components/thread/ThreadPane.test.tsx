@@ -150,6 +150,11 @@ vi.mock("@/features/subagents/subagentStore", () => ({
   openDelegate: vi.fn(),
   useSubagentCount: () => ({ total: 0, waiting: 0 }),
   useSubagentViews: () => [],
+  useSubagentRows: () => ({ rows: [], active: [], finished: [], waiting: 0, total: 0 }),
+  useNow: () => Date.now(),
+  focusSubagent: vi.fn(),
+  useApprovalAsker: () => undefined,
+  approvalPromptText: (approval: { prompt: string }) => approval.prompt,
 }));
 
 vi.mock("@/components/panel/usePanelChanges", () => ({
