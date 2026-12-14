@@ -46,6 +46,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { BLOCKED } from "@/features/servers/ServersList";
 import { useFrontClient, useThreadServers } from "@/features/servers/serversStore";
 import type { ThreadSummary } from "@/gen";
+import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { harnessLabel } from "@/lib/entities";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -260,6 +261,19 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
     !!showingTab?.problem && (!showingTab.live || showingTab.problem.kind === "unreachable");
   useStage(thread.thread_id, box, support === "native" && !!showingTab && !blocking);
   const servers = useThreadServers(usable && !showingTab ? thread.thread_id : null);
+
+  // A localhost link clicked in the thread opens here (ADR-148).
+  useEffect(() => {
+    if (!usable) return;
+    const take = () => {
+      const url = takeLocalLink(thread.thread_id);
+      if (!url) return;
+      setBlank(false);
+      openTab(thread.thread_id, url);
+    };
+    take();
+    return onLocalLink(take);
+  }, [usable, thread.thread_id]);
 
   // Agents may use this app's tabs once the browser is open (ADR-148).
   useEffect(() => {

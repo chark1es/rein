@@ -169,6 +169,9 @@ async function load(tabId: string, shown: string): Promise<void> {
     const current = findTab(getTabs(), tabId);
     if (!current || current.url !== shown) return;
     if (!next.forwarded) release(tabId);
+    // Before the page loads: the shell's first load event can arrive before
+    // its open answers, and it must already read as the server's address.
+    setTabs((state) => patchTab(state, tabId, { forwarded: next.forwarded }));
     if (current.live) {
       await bridge.navigate(tabId, next.load);
     } else {
@@ -179,7 +182,7 @@ async function load(tabId: string, shown: string): Promise<void> {
         placements.get(tabId) ?? HIDDEN,
       );
     }
-    setTabs((state) => patchTab(state, tabId, { live: true, forwarded: next.forwarded }));
+    setTabs((state) => patchTab(state, tabId, { live: true }));
     if (!current.live) relayout();
   } catch (caught) {
     setTabs((state) => patchTab(state, tabId, { loading: false, problem: problemOf(caught) }));
