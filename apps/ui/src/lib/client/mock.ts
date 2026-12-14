@@ -107,8 +107,8 @@ import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind 
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
-import type { MockWorkflows } from "./mockWorkflows";
 import { MockProjectConfig } from "./mockProjectConfig";
+import type { MockWorkflows } from "./mockWorkflows";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
