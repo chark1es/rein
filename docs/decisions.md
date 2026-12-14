@@ -10372,8 +10372,10 @@ in rein's tokens and fonts. The element-by-element comparison is kept with the P
   keyboard), the draft measures the room the heading has and goes compact (no heading, the
   project and machine over the composer) when the heading, its row and padding would not fit;
   it comes back only with 16 px to spare, counting the row the dock gives up, so it never
-  alternates. A window of 440 px or less is only the first paint's guess. The dock gives way in
-  a fixed order: notices, then files, then text, never the box's two lines or its controls row.
+  alternates (the row under the heading is measured, two lines when a chat's chips wrap). A
+  window of 440 px or less is only the first paint's guess. Everything over the box (notices,
+  rows, files, chips) is one scroll area taking what the box and its controls row leave; those
+  never shrink, so Start is never covered.
 
 ### Consequences
 
