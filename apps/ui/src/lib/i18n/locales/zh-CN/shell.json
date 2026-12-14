@@ -657,5 +657,15 @@
       "attention": "需要你处理",
       "working": "运行中"
     }
+  },
+  "bulk": {
+    "notConnected": "那台电脑没有连接。",
+    "failed_settle_other": "{{count, number}} 个对话中有 {{done, number}} 个已了结",
+    "failed_unsettle_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消了结",
+    "failed_snooze_other": "{{count, number}} 个对话中有 {{done, number}} 个已稍后提醒",
+    "failed_wake_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消稍后提醒",
+    "failed_pin_other": "{{count, number}} 个对话中有 {{done, number}} 个已置顶",
+    "failed_unpin_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消置顶",
+    "failedOn_other": "{{computer}} 上有 {{count, number}} 个对话没有变化。"
   }
 }

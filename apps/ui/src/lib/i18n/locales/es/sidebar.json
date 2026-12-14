@@ -315,7 +315,10 @@
   "unpinConfirm": {
     "title": "¿Desfijar «{{title}}»?",
     "titleUntitled": "¿Desfijar este hilo?",
-    "body": "Saldrá de «Fijados». Puedes deshacerlo durante unos segundos."
+    "body": "Saldrá de «Fijados». Puedes deshacerlo durante unos segundos.",
+    "titleMany_one": "¿Desfijar {{count, number}} hilo?",
+    "titleMany_many": "¿Desfijar {{count, number}} hilos?",
+    "titleMany_other": "¿Desfijar {{count, number}} hilos?"
   },
   "customSnooze": {
     "title": "Posponer hasta…",
@@ -509,5 +512,19 @@
     "remote": "Remoto",
     "stopped": "Detenido",
     "waiting": "Esperando los secretos"
+  },
+  "select": {
+    "select": "Seleccionar",
+    "count_one": "{{count, number}} seleccionado",
+    "count_many": "{{count, number}} seleccionados",
+    "count_other": "{{count, number}} seleccionados",
+    "menuLabel_one": "{{count, number}} hilo seleccionado",
+    "menuLabel_many": "{{count, number}} hilos seleccionados",
+    "menuLabel_other": "{{count, number}} hilos seleccionados",
+    "withCount": "{{action}} ({{count, number}})",
+    "clear": "Quitar la selección",
+    "hint": "Toca los hilos para seleccionarlos",
+    "bar": "Hilos seleccionados",
+    "nothing": "No hay nada que hacer con estos hilos"
   }
 }
