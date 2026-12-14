@@ -672,6 +672,10 @@ up_to_chunk: number, } | { "type": "terminal_close",
 /**
  * Terminal to close.
  */
+terminal_id: TerminalId, } | { "type": "terminal_detach", 
+/**
+ * Terminal to stop viewing.
+ */
 terminal_id: TerminalId, } | { "type": "fs_list", 
 /**
  * Host that owns the filesystem.

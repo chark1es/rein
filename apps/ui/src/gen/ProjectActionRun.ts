@@ -57,4 +57,13 @@ skipped?: ProjectActionSkip,
 /**
  * The action's page, to open once it runs.
  */
-preview_url?: string, };
+preview_url?: string, 
+/**
+ * The project whose approval the run needed (its main checkout), so a
+ * client can say once for many threads that one file is not approved.
+ */
+project_path?: string, 
+/**
+ * The SHA-256 of the `rein.json` content the run came from.
+ */
+config_hash?: string, };

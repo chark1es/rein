@@ -703,6 +703,7 @@ async fn slow_viewer_resyncs_from_a_snapshot() {
                     // times while staying cheap for the VT parser.
                     "head -c 33554432 /dev/zero".into(),
                 ],
+                env: Vec::new(),
                 cols: 80,
                 rows: 24,
             },
@@ -972,6 +973,7 @@ async fn raw_cat_terminal() -> (Arc<TerminalManager>, TerminalInfo, tempfile::Te
                 cwd: cwd.path().to_string_lossy().to_string(),
                 shell: Some("/bin/sh".into()),
                 args: vec!["-c".into(), "stty raw -echo; exec cat".into()],
+                env: Vec::new(),
                 cols: 80,
                 rows: 24,
             },
@@ -2412,6 +2414,7 @@ async fn open_bare(manager: &TerminalManager, args: Vec<String>) -> TerminalInfo
                 cwd: cwd.to_string_lossy().to_string(),
                 shell: Some("/bin/sh".into()),
                 args,
+                env: Vec::new(),
                 cols: 80,
                 rows: 24,
             },
