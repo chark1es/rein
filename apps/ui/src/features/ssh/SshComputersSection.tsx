@@ -2,7 +2,7 @@ import { PlusIcon, TerminalSquareIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { SshComputer, SshFailureKind, SshForwardState } from "@/lib/platform/sshShell";
-import { sshShell } from "@/lib/platform/sshShell";
+import { isSshFailure, sshShell } from "@/lib/platform/sshShell";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { sshMachineKey } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
@@ -82,7 +82,18 @@ function Row({ computer }: { computer: SshComputer }) {
             },
       );
     } catch (error) {
-      pushToast({ variant: "error", title: t("failure.other.title"), description: String(error) });
+      // The computer stays listed, so Remove can be tried again.
+      const failure = isSshFailure(error)
+        ? error
+        : {
+            kind: "other" as const,
+            detail: error instanceof Error ? error.message : String(error),
+          };
+      pushToast({
+        variant: "error",
+        title: t(`failure.${failure.kind}.title`),
+        description: failure.detail || t(`failure.${failure.kind}.hint`),
+      });
       setBusy(false);
     }
   };

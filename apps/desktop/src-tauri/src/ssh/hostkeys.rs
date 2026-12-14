@@ -35,7 +35,9 @@ pub struct Resolved {
 pub fn split_paths(value: &str) -> Vec<String> {
     let starts_path = |word: &str| {
         let bytes = word.as_bytes();
+        // `__PROGRAMDATA__\ssh/…` is how Windows' OpenSSH names its globals.
         word.starts_with(['/', '~', '%', '\\'])
+            || word.starts_with("__")
             || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
     };
     let mut paths: Vec<String> = Vec::new();
@@ -179,6 +181,15 @@ mod tests {
             vec!["/x/Jo Ann/.ssh/known_hosts", "/y/k2", "~/.ssh/k3"]
         );
         assert!(split_paths("none").is_empty());
+        assert_eq!(
+            split_paths(
+                "__PROGRAMDATA__\\ssh/ssh_known_hosts __PROGRAMDATA__\\ssh/ssh_known_hosts2"
+            ),
+            vec![
+                "__PROGRAMDATA__\\ssh/ssh_known_hosts",
+                "__PROGRAMDATA__\\ssh/ssh_known_hosts2"
+            ]
+        );
     }
 
     #[test]
