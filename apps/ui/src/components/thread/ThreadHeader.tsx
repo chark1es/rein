@@ -204,6 +204,7 @@ export function ThreadHeader({
         </MenuTrigger>
       </Tip>
       <MenuContent align="end" className="min-w-56">
+        {isPhone ? <ProjectActionsSection summary={summary} /> : null}
         <ThreadMenuItems thread={summary} shortcuts label={t("header.thread")} />
         <MenuSeparator />
         <MenuGroup>
@@ -226,7 +227,6 @@ export function ThreadHeader({
             </MenuItem>
           )}
         </MenuGroup>
-        {isPhone ? <ProjectActionsSection summary={summary} /> : null}
         <ToolCallModeMenu threadId={summary.thread_id} />
         <MenuSeparator />
         <MenuItem

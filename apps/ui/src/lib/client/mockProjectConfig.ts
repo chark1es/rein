@@ -64,6 +64,31 @@ const FILES: Record<string, { config: ProjectConfig; hash: string }> = {
     config: { actions: REIN_ACTIONS, base_branch: "main", submodules: "top_level" },
     hash: "9f2c4e81a7d03b6e5c1f88a2d4b7e90c13a6f5d2e8b4c7a1093e6d5f2b8c4a71",
   },
+  "/home/you/code/infra": {
+    config: {
+      icon: "assets/icon.svg",
+      actions: [
+        {
+          name: "Plan",
+          command: "terraform plan -out=tfplan",
+          icon: "play",
+          run_on_worktree_create: false,
+          run_on_settle: false,
+          stop_on_settle: false,
+        },
+        {
+          name: "Validate",
+          command: "terraform validate",
+          icon: "lint",
+          run_on_worktree_create: false,
+          run_on_settle: false,
+          stop_on_settle: false,
+        },
+      ],
+      submodules: "none",
+    },
+    hash: "c4e9a1d7b02f63e8d5a1c9b47e0f2d6a83b5c1e7d9f04a26b8c3e5d1f7a90b24",
+  },
   "/home/you/code/demo-app": {
     config: {
       actions: [
@@ -106,8 +131,14 @@ const OUTPUT: Record<string, string> = {
 };
 
 export class MockProjectConfig {
-  private trusted = new Map<string, string>();
-  private overrides = new Map<string, ProjectConfigOverrides>();
+  // infra was approved earlier and pins its own base branch, so Settings →
+  // Projects shows each state; rein waits for its first review.
+  private trusted = new Map<string, string>([
+    ["/home/you/code/infra", FILES["/home/you/code/infra"]?.hash ?? ""],
+  ]);
+  private overrides = new Map<string, ProjectConfigOverrides>([
+    ["/home/you/code/infra", { base_branch: "release" }],
+  ]);
   private defaults: ProjectConfigDefaults = {};
   private runs: ProjectActionRun[] = [];
   private nextRun = 0;

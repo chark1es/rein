@@ -195,7 +195,7 @@ export function ProjectActionsMenu({ summary }: { summary: ThreadSummary }) {
   );
 }
 
-/** The phone's thread menu: the same rows, under a label, inline. */
+/** The top of the phone's thread menu: the same rows, under a label, inline. */
 export function ProjectActionsSection({ summary }: { summary: ThreadSummary }) {
   const view = useThreadProjectConfig(summary);
   const present = view !== null;
@@ -205,8 +205,8 @@ export function ProjectActionsSection({ summary }: { summary: ThreadSummary }) {
   if (!view) return null;
   return (
     <>
-      <MenuSeparator />
       <ProjectActionsItems summary={summary} view={view} label />
+      <MenuSeparator />
     </>
   );
 }

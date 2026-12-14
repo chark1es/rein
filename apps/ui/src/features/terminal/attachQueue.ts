@@ -36,6 +36,11 @@ export function showTerminal(attach: TerminalAttach): void {
   setLayout({ terminalOpen: true });
 }
 
+/** Whether a terminal is waiting to be shown in `threadId`'s panel. */
+export function hasQueuedTerminal(threadId: string): boolean {
+  return queue.some((queued) => queued.threadId === threadId);
+}
+
 /** Removes and returns `threadId`'s queued terminals. */
 export function takeTerminalAttaches(threadId: string): TerminalAttach[] {
   const taken = queue.filter((queued) => queued.threadId === threadId);

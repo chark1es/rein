@@ -22,7 +22,7 @@ import { machineSeed } from "@/lib/entities";
 import { ariaKeyShortcut, bindingFor, chordText, useKeybindingsVersion } from "@/lib/keybindings";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
+import { hasQueuedTerminal, takeTerminalAttaches, useQueuedTerminalCount } from "./attachQueue";
 import { focusControlsHint, registerTerminalControls } from "./focus-controls";
 import { shellName, shortPath } from "./names";
 import { TerminalView } from "./TerminalView";
@@ -77,9 +77,13 @@ export function TerminalPanel({
   const isPhone = useIsPhone();
   const online = useApp((state) => state.connection.status === "online");
   const hostName = useApp((state) => state.hosts[host]?.name ?? host);
-  const [tabs, setTabs] = useState<Tab[]>(() => [
-    { key: "tab-1", name: null, shell: null, spawned: null, osc: null, failed: false },
-  ]);
+  // A panel opened to show an action's output starts with that terminal
+  // alone, not an extra shell beside it.
+  const [tabs, setTabs] = useState<Tab[]>(() =>
+    hasQueuedTerminal(threadId)
+      ? []
+      : [{ key: "tab-1", name: null, shell: null, spawned: null, osc: null, failed: false }],
+  );
   const [activeKey, setActiveKey] = useState<string>("tab-1");
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
