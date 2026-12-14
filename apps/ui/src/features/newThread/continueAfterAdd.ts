@@ -14,14 +14,27 @@ import type { MachineKey } from "@/lib/store/machines";
  * gives up; "Continue in background" gives up at once (the clone's toast
  * offers "Start a thread" instead). The draft opens on the computer the
  * project was added on (ADR-134), whatever is in front once the dialog
- * closes; `closeAddProject` continues it.
+ * closes; `closeAddProject` continues it through `continueInto`.
  */
 export type PendingAdd = {
   /** The project this add finished with, while the dialog showed it. */
   added: Project | null;
   /** The computer it was added on, when the adder knew it. */
   machine?: MachineKey | null;
+  /**
+   * Opens the draft in the added project (`moveDraftAfterAdd`): it takes
+   * along the group the draft had when "Add project…" was chosen, or the
+   * person's choice to start outside it (ADR-145).
+   */
+  continueInto: ContinueInto;
 };
+
+/** Opens the new thread's draft in the project an add named. */
+export type ContinueInto = (added: {
+  host: string;
+  workspace: string;
+  machine: MachineKey | null;
+}) => boolean;
 
 /**
  * The one "Add project…" that should continue into a new thread, wherever it
@@ -32,8 +45,8 @@ export type PendingAdd = {
 let pending: PendingAdd | null = null;
 
 /** "Add project…" was chosen to start a thread: continue once one is added. */
-export function beginAddThenThread(): void {
-  pending = { added: null };
+export function beginAddThenThread(continueInto: ContinueInto): void {
+  pending = { added: null, continueInto };
 }
 
 /** The add waiting to continue into a new thread, if any. */

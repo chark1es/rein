@@ -1118,6 +1118,82 @@ describe("thread group writes across computers (ADR-145)", () => {
     });
   });
 
+  describe("New thread in group, then Add project… from its draft", () => {
+    const added = {
+      id: "p_new",
+      host: "host_desk",
+      path: "/home/desk/new",
+      name: "new",
+      created_at: "2026-12-14T08:00:00Z",
+      git: true,
+    };
+
+    /** A draft in g1 on the desktop, with its chooser open over it. */
+    async function groupDraft(optOut: boolean) {
+      store.upsertThreadOn(store.getState().focus, thread("t_desk", "host_desk", member(T2)));
+      expect(groups.startThreadInGroup(group())).toBe(true);
+      await settle();
+      const preset = store.getState().ui.newThreadPreset;
+      expect(preset).toMatchObject({ group: { id: "g1" } });
+      if (optOut && preset) groups.dropDraftGroup(preset);
+      return preset;
+    }
+
+    /** "Add project…" in the real chooser; the dialog adds a folder on the desktop and closes. */
+    async function addThroughChooser(): Promise<void> {
+      store.openNewThread();
+      const { ProjectChooser } = await import("@/features/newThread/ProjectChooser");
+      render(createElement(ProjectChooser));
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add project…"));
+      });
+      await settle();
+      const { markAdded } = await import("@/features/newThread/continueAfterAdd");
+      markAdded(added as never, store.getState().focus);
+      store.closeAddProject();
+      await settle();
+    }
+
+    it("continues into the added project in the draft's group", async () => {
+      await groupDraft(false);
+      await addThroughChooser();
+      const moved = store.getState().ui.newThreadPreset;
+      expect(moved).toMatchObject({ host: "host_desk", workspace: "/home/desk/new" });
+      expect(moved?.group?.id).toBe("g1");
+      expect(groups.draftGroupOf(moved)?.id).toBe("g1");
+    });
+
+    it("keeps the person's choice to start outside the group", async () => {
+      await groupDraft(true);
+      await addThroughChooser();
+      const moved = store.getState().ui.newThreadPreset;
+      expect(moved).toMatchObject({ host: "host_desk", workspace: "/home/desk/new" });
+      expect(groups.draftGroupOf(moved)).toBeNull();
+    });
+
+    it("reopens a draft parked under Add project still outside the group it was taken out of", async () => {
+      await groupDraft(true);
+      store.openAddProject();
+      expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+      expect(store.getState().ui.newThreadOpen).toBe(false);
+      store.closeAddProject();
+      await settle();
+      const back = store.getState().ui.newThreadPreset;
+      expect(store.getState().ui.newThreadOpen).toBe(true);
+      expect(back?.workspace).toBeDefined();
+      expect(groups.draftGroupOf(back)).toBeNull();
+    });
+
+    it("reopens a parked draft in its group when the person left it in", async () => {
+      await groupDraft(false);
+      store.openAddProject();
+      expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+      store.closeAddProject();
+      await settle();
+      expect(groups.draftGroupOf(store.getState().ui.newThreadPreset)?.id).toBe("g1");
+    });
+  });
+
   describe("with two windows open on this device", () => {
     it("keeps both windows' pending writes, and each window takes in the other's", async () => {
       const first = groups;

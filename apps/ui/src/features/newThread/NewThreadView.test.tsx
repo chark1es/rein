@@ -242,6 +242,7 @@ import {
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
+import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
 
@@ -1496,6 +1497,71 @@ describe("NewThreadView drafts", () => {
       expect(mock.openNewThreadOn).toHaveBeenCalledWith({ machine: "local", host: "host_a" }, {});
       expect(screen.queryByText("Joins Launch")).toBeNull();
       expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ chat: true });
+      expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
+    });
+    /**
+     * A project draft in Launch; "Add project…" in the heading's picker, the
+     * dialog adds a folder on this computer and closes (what
+     * `closeAddProject` runs, tested on the store), then Start.
+     */
+    async function startInAddedProject(optOut: boolean): Promise<void> {
+      groupsSwitch.threadGroups = true;
+      mock.createThread.mockResolvedValue(true);
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.state.ui.newThreadPreset = {
+        host: "host_a",
+        workspace: DEFAULT_NEW_THREAD_WORKSPACE,
+        group: launch,
+      } as typeof mock.state.ui.newThreadPreset;
+      const view = render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      if (optOut) {
+        fireEvent.click(screen.getByRole("button", { name: "Start it outside the group" }));
+        expect(screen.queryByText("Joins Launch")).toBeNull();
+      }
+      const picker = screen.getByRole("button", { name: /Change project/ });
+      await act(async () => {
+        fireEvent.pointerDown(picker);
+        fireEvent.click(picker);
+      });
+      fireEvent.click(await screen.findByText("Add project…"));
+      // The draft closes under the dialog; the add continues it later.
+      mock.state.ui.newThreadOpen = false;
+      const waiting = pendingAdd();
+      if (!waiting) throw new Error("Add project… did not wait for an add");
+      clearPendingAdd(waiting);
+      waiting.continueInto({ host: "host_a", workspace: "/work/new", machine: "local" });
+      mock.state.ui.newThreadOpen = true;
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "plan the launch" } });
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    }
+
+    it("keeps the group when the draft continues into a project Add project… added", async () => {
+      await startInAddedProject(false);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+        { machine: "local", host: "host_a", workspace: "/work/new" },
+        { group: launch },
+      );
+      expect(screen.getByText("Joins Launch")).toBeTruthy();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        workspacePath: "/work/new",
+        group: launch,
+      });
+    });
+
+    it("stays out of the group the person took it out of, through Add project… too", async () => {
+      await startInAddedProject(true);
+      expect(mock.openNewThreadOn).toHaveBeenCalledWith(
+        { machine: "local", host: "host_a", workspace: "/work/new" },
+        {},
+      );
+      expect(screen.queryByText("Joins Launch")).toBeNull();
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ workspacePath: "/work/new" });
       expect(mock.createThread.mock.calls[0]?.[0]).not.toHaveProperty("group");
     });
   });

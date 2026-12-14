@@ -9,6 +9,7 @@ import {
   writeActiveRemote,
 } from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
+import { copyDraft } from "@/features/threads/draftGroupDrop";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
   ActivePlacement,
@@ -1036,7 +1037,8 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
   // Placing a draft is a choice of computer (ADR-134), made now; the start
   // screen's own draft is not the person's choice.
   const chosen = preset.auto !== true;
-  let target: NewThreadTarget = { ...preset };
+  // A copy keeps the person's choice to start outside the draft's group (ADR-145).
+  let target: NewThreadTarget = copyDraft(preset);
   const open = {
     newThreadOpen: true,
     newThreadChooserOpen: false,
@@ -1199,7 +1201,8 @@ export function openAddProject(): void {
 /**
  * Closes Add project. An add made to start a thread ("Add project…" in the
  * chooser) continues into its draft on the computer it was added on, through
- * `openNewThread`; otherwise what the dialog's computer choice closed
+ * the move the chooser decided (`moveDraftAfterAdd`, which keeps the draft's
+ * group, ADR-145); otherwise what the dialog's computer choice closed
  * underneath opens again.
  */
 export function closeAddProject(): void {
@@ -1209,10 +1212,10 @@ export function closeAddProject(): void {
     clearPendingAdd(waiting);
     if (waiting.added) {
       forgetParked();
-      openNewThread({
+      waiting.continueInto({
         host: waiting.added.host,
         workspace: waiting.added.path,
-        ...(waiting.machine ? { machine: waiting.machine } : {}),
+        machine: waiting.machine ?? null,
       });
       return;
     }
@@ -3080,7 +3083,10 @@ function afterFrontMove(before: AppState, key: MachineKey, park: boolean): void 
     newThreadPreset.auto !== true &&
     before.focus !== null
   ) {
-    parked = { draft: { ...newThreadPreset, machine: newThreadPreset.machine ?? before.focus } };
+    // A copy keeps the person's choice to start outside the draft's group (ADR-145).
+    parked = {
+      draft: copyDraft(newThreadPreset, { machine: newThreadPreset.machine ?? before.focus }),
+    };
   }
 }
 

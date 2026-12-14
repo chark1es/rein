@@ -9,6 +9,7 @@
  * arrive as ordinary `thread_upserted` events.
  */
 import { useMemo, useSyncExternalStore } from "react";
+import type { ContinueInto } from "@/features/newThread/continueAfterAdd";
 
 import type { ThreadGroup, ThreadId, ThreadSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
@@ -32,7 +33,13 @@ import {
   unpinThreadsQuietly,
   useApp,
 } from "@/lib/store/appStore";
-import { type MachineKey, machineOfRow, mergedRows, scopedThreadId } from "@/lib/store/machines";
+import {
+  LOCAL_MACHINE,
+  type MachineKey,
+  machineOfRow,
+  mergedRows,
+  scopedThreadId,
+} from "@/lib/store/machines";
 import {
   asGroup,
   type InGroups,
@@ -43,8 +50,11 @@ import {
 } from "@/lib/threadGroups";
 import { showUndoNotices, type UndoEntry } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
+import { draftGroupDropped } from "./draftGroupDrop";
 import { openGroupUnpin } from "./groupDialogs";
 import { getThreadSettings } from "./settings";
+
+export { dropDraftGroup } from "./draftGroupDrop";
 
 // ---------------------------------------------------------------------------
 // Which computers list groups
@@ -530,21 +540,13 @@ export function groupsOnDraft(
   return groupsOnMachine(machine, state);
 }
 
-/** Drafts the person took out of their group (ADR-145); a move keeps that. */
-const droppedDrafts = new WeakSet<NewThreadTarget>();
-
-/** The person chose to start this draft outside its group. */
-export function dropDraftGroup(preset: NewThreadTarget): void {
-  droppedDrafts.add(preset);
-}
-
 /**
  * The group a draft would join, whether or not its computer lists groups
  * now: the one it was opened in, or carried from another computer that
  * did; none once the person took it out.
  */
 export function draftGroupOf(preset: NewThreadTarget | null): ThreadGroup | null {
-  if (!preset || droppedDrafts.has(preset)) return null;
+  if (!preset || draftGroupDropped(preset)) return null;
   return preset.group ?? preset.groupSkipped ?? null;
 }
 
@@ -557,24 +559,55 @@ export function draftGroupOf(preset: NewThreadTarget | null): ThreadGroup | null
 export function draftGroupTo(
   machine: MachineKey | undefined,
   state: AppState = getState(),
+  group: ThreadGroup | null = openDraftGroup(state),
 ): Pick<NewThreadTarget, "group" | "groupSkipped"> {
-  const group = state.ui.newThreadOpen ? draftGroupOf(state.ui.newThreadPreset) : null;
   if (!group) return {};
   return groupsOnDraft(machine, state) ? { group } : { groupSkipped: group };
+}
+
+/** The group the open draft would join; none with no draft open. */
+function openDraftGroup(state: AppState): ThreadGroup | null {
+  return state.ui.newThreadOpen ? draftGroupOf(state.ui.newThreadPreset) : null;
 }
 
 /**
  * Moves the open draft to another computer, project or a chat (or opens one
  * from the chooser when none is open). Every such move in the new-thread
- * screen goes through here or `moveDraftToChat`, so none leaves the draft's
- * group behind (ADR-145); a draft the person took out of its group stays
- * out. The group is not the caller's to pass.
+ * screen goes through here, `moveDraftToChat` or `moveDraftAfterAdd`, so
+ * none leaves the draft's group behind (ADR-145); a draft the person took
+ * out of its group stays out. The group is not the caller's to pass.
  */
 export function moveDraftTo(
   place: NewThreadPlace,
   extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
 ): boolean {
-  return openNewThreadOn(place, { ...extra, ...draftGroupTo(place.machine) });
+  return moveDraftWith(place, extra, openDraftGroup(getState()));
+}
+
+function moveDraftWith(
+  place: NewThreadPlace,
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry">,
+  group: ThreadGroup | null,
+): boolean {
+  return openNewThreadOn(place, { ...extra, ...draftGroupTo(place.machine, getState(), group) });
+}
+
+/**
+ * "Add project…" from a draft: the move to the project it adds, decided
+ * now and made when the Add project dialog closes (`closeAddProject`). The
+ * draft may be closed or parked by then, so it takes along the group it has
+ * now, or none once the person took it out (ADR-145).
+ */
+export function moveDraftAfterAdd(): ContinueInto {
+  const state = getState();
+  const group = openDraftGroup(state);
+  return ({ host, workspace, machine }) =>
+    moveDraftWith(
+      // Before any computer is in front, the one computer is the local one.
+      { machine: machine ?? getState().focus ?? LOCAL_MACHINE, host, workspace },
+      {},
+      group,
+    );
 }
 
 /** A new chat on the computer new threads start on, taking the open draft's group along. */

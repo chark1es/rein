@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
-import { moveDraftTo, moveDraftToChat } from "@/features/threads/groups";
+import { moveDraftAfterAdd, moveDraftTo, moveDraftToChat } from "@/features/threads/groups";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {
@@ -227,9 +227,10 @@ export function useProjectChooser(
   // "Add project…" (here or on the inbox start screen) continues into a new
   // thread when the Add project dialog closes, in the project that add named
   // (`markAdded`) and on the computer it was added on: `closeAddProject`
-  // opens it through `openNewThread`, which binds the draft to that
-  // computer (ADR-134). A background clone's toast offers "Start a thread"
-  // instead of opening a draft minutes later.
+  // makes the move decided here (`moveDraftAfterAdd`), which binds the draft
+  // to that computer (ADR-134) and keeps its group (ADR-145). A background
+  // clone's toast offers "Start a thread" instead of opening a draft
+  // minutes later.
 
   const choose = (row: ChooserRow) => {
     switch (row.kind) {
@@ -254,7 +255,8 @@ export function useProjectChooser(
         onClose();
         return;
       case "add":
-        beginAddThenThread();
+        // The draft's group goes along to the project the add names (ADR-145).
+        beginAddThenThread(moveDraftAfterAdd());
         closeNewThreadChooser();
         onClose();
         openAddProject();

@@ -509,7 +509,7 @@ describe("each opening's own requests (ADR-134)", () => {
       view.rerender(<AddProjectDialog />);
       // The next opening waits on a new thread of its own.
       appState.ui.addProjectOpen = true;
-      beginAddThenThread();
+      beginAddThenThread(() => true);
       view.rerender(<AddProjectDialog />);
 
       await act(async () => first.resolve({ project }));
@@ -619,7 +619,7 @@ describe("AddProjectDialog for a new thread", () => {
       git: false,
     };
     projectsStore.addProject.mockResolvedValueOnce({ project });
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     render(<AddProjectDialog />);
     const add = await screen.findByRole("button", { name: /^Add/ });
     await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
@@ -630,7 +630,7 @@ describe("AddProjectDialog for a new thread", () => {
   it("gives up the new thread when a clone goes to the background", () => {
     cloneState.clones = { cln_1: running() };
     cloneState.watching = "cln_1";
-    beginAddThenThread();
+    beginAddThenThread(() => true);
     render(<AddProjectDialog />);
     fireEvent.click(screen.getByRole("button", { name: "Continue in background" }));
     expect(pendingAdd()).toBeNull();

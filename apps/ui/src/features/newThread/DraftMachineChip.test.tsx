@@ -33,6 +33,10 @@ vi.mock("@/features/threads/groups", async () => {
     moveDraftTo: (place: Parameters<typeof store.openNewThreadOn>[0], extra = {}) =>
       store.openNewThreadOn(place, extra),
     moveDraftToChat: () => store.openNewChat(() => ({})),
+    moveDraftAfterAdd:
+      () =>
+      ({ host, workspace, machine }: { host: string; workspace: string; machine: string | null }) =>
+        store.openNewThreadOn({ machine: machine ?? "local", host, workspace }, {}),
   };
 });
 

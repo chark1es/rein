@@ -943,9 +943,10 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project into a draft on the computer it added on, after a switch (ADR-134)", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
     // A desktop thread is open; New thread → Add project… → the laptop.
     store.openThread("t_1");
-    beginAddThenThread();
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
     markAdded(
@@ -975,7 +976,8 @@ describe("every computer at once (ADR-115)", () => {
 
   it("continues Add project on its computer even with another in front by then", async () => {
     const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     // Added on the laptop (a clone it finished, say) while the desktop is in front.
     markAdded(
@@ -999,7 +1001,8 @@ describe("every computer at once (ADR-115)", () => {
     const { beginAddThenThread, pendingAdd } = await import(
       "@/features/newThread/continueAfterAdd"
     );
-    beginAddThenThread();
+    const { moveDraftAfterAdd } = await import("@/features/threads/groups");
+    beginAddThenThread(moveDraftAfterAdd());
     store.openAddProject();
     store.closeAddProject();
     expect(store.getState().ui.newThreadOpen).toBe(false);
