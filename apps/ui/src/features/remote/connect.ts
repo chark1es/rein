@@ -29,6 +29,8 @@ import type {
   LoginCompleteResponse,
   LoginStartResponse,
   MachineHost,
+  MachineRenamed,
+  MachineRenameRequest,
   MachineSummary,
   PairingClaimResponse,
   PairingCreateResponse,
@@ -745,6 +747,20 @@ export class ConnectClient {
 
   async renameDevice(id: string, name: string): Promise<ConnectDevice> {
     return this.authorizedJson<ConnectDevice>("PATCH", `/v1/devices/${id}`, { name });
+  }
+
+  /**
+   * Renames a computer of the account (ADR-141); `null` gives it its host
+   * name again. A rein-connect older than computer names answers 404 or 405
+   * without a code.
+   */
+  async renameMachine(id: string, name: string | null): Promise<MachineRenamed> {
+    const body: MachineRenameRequest = { name };
+    return this.authorizedJson<MachineRenamed>(
+      "PUT",
+      `/v1/machines/${encodeURIComponent(id)}/name`,
+      body,
+    );
   }
 
   async revokeDevice(id: string): Promise<void> {

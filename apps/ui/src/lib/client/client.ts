@@ -545,7 +545,9 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                     ? Extract<ResponseBody, { type: "host_update" }>
                                     : T extends "enhance_prompt"
                                       ? Extract<ResponseBody, { type: "prompt_enhanced" }>
-                                      : ResponseOfRest<T>;
+                                      : T extends "set_computer_name"
+                                        ? Extract<ResponseBody, { type: "computer_name" }>
+                                        : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -1614,6 +1616,7 @@ export class ReinClient {
         continueAfterRestart: hello.continue_after_restart ?? null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
+        computerName: hello.computer_name ?? null,
         serverVersion: hello.server_version,
         selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
         deviceId: hello.device_id,

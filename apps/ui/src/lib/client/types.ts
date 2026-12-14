@@ -85,6 +85,12 @@ export type ReadyInfo = {
    * daemon has not measured two days yet or is older than the field.
    */
   alwaysOn?: boolean | null;
+  /**
+   * The name the computer goes by on every device (ADR-141), from its
+   * `hello`: the one a person gave it, or else its host name. `null` from a
+   * daemon older than the name, which can't be renamed through it.
+   */
+  computerName?: string | null;
   serverVersion: string;
   /**
    * How another rein can update this daemon's machine, and whether this

@@ -630,7 +630,24 @@
     "addBack": "元に戻す",
     "removeHere": "このデバイスから削除",
     "thisComputer": "このコンピューター",
-    "asleep": "スリープ中"
+    "asleep": "スリープ中",
+    "rename": {
+      "button": "{{name}} の名前を変更…",
+      "title": "{{name}} の名前を変更",
+      "field": "コンピューター名",
+      "everywhere": "使っているすべてのデバイスに新しい名前が表示されます。",
+      "later": "{{name}} には今つながりません。次に接続したときに新しい名前になります。",
+      "olderComputer": "ここから名前を変更するには、{{name}} の rein を更新してください。",
+      "unreachable": "名前を変更するには、{{name}} に接続するか rein-connect にサインインしてください。",
+      "hint": "空欄にするとホスト名（{{host}}）を使います。",
+      "hintNoHost": "空欄にするとホスト名を使います。",
+      "tooLong": "{{max}} 文字以内にしてください。",
+      "lineBreak": "名前は 1 行で入力してください。",
+      "save": "名前を保存",
+      "failed": "{{name}} の名前を変更できませんでした",
+      "olderRelay": "この rein-connect はまだコンピューターの名前を変更できません。rein-connect を更新するか、そのコンピューターで reind name を実行してください。",
+      "signedOut": "接続していないコンピューターの名前を変更するには、rein-connect にサインインしてください。"
+    }
   },
   "network": {
     "title": "このコンピューター",

@@ -50,3 +50,29 @@ export function emitRelayPresence(payload: unknown): void {
   };
   for (const listener of [...listeners]) listener(presence);
 }
+
+/**
+ * A computer of the account was renamed (ADR-141): rein-connect pushes
+ * `{ type: "machine_renamed", renamed }` to every device of the account, so
+ * its name changes on screen without waiting for the next machine read.
+ */
+export type RelayMachineRenamed = { machineId: string; name: string };
+
+type RenameListener = (renamed: RelayMachineRenamed) => void;
+
+const renameListeners = new Set<RenameListener>();
+
+export function onRelayMachineRenamed(listener: RenameListener): () => void {
+  renameListeners.add(listener);
+  return () => renameListeners.delete(listener);
+}
+
+/** Reads one relay `machine_renamed` payload; anything malformed is ignored. */
+export function emitRelayMachineRenamed(payload: unknown): void {
+  if (typeof payload !== "object" || payload === null) return;
+  const raw = payload as Record<string, unknown>;
+  if (typeof raw.machine_id !== "string" || typeof raw.name !== "string") return;
+  if (raw.name.trim() === "") return;
+  const renamed = { machineId: raw.machine_id, name: raw.name };
+  for (const listener of [...renameListeners]) listener(renamed);
+}

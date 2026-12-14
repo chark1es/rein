@@ -57,6 +57,12 @@ import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
+import {
+  COMPUTER_NAME_MAX,
+  checkComputerName,
+  connectedKeyFor,
+  renameComputer,
+} from "./computerName";
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
@@ -75,6 +81,7 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
+import { RenameComputerDialog, type RenameComputerTarget } from "./RenameComputerDialog";
 import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
   activateMachine,
@@ -193,6 +200,7 @@ export function MachineRows({
     hostId: string;
     name: string;
   } | null>(null);
+  const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const toggle = (machine: MachineSummary, host: MachineHost, enabled: boolean) => {
     // Switching off the machine this device is connected to ends the session,
     // so it asks first. Everything else moves at once.
@@ -309,6 +317,21 @@ export function MachineRows({
                   {ownConnection && online && on ? latencyText(ownConnection.latencyMs) : "—"}
                 </td>
                 <td className="r">
+                  <button
+                    type="button"
+                    className="q-ibtn q-host-rename"
+                    aria-label={t("hosts.rename.button", { name: machine.name })}
+                    title={t("hosts.rename.button", { name: machine.name })}
+                    onClick={() =>
+                      setRenaming({
+                        key: own !== null ? key : null,
+                        machineId: machine.id,
+                        name: machine.name,
+                      })
+                    }
+                  >
+                    <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  </button>
                   {isPhone && facts && on ? (
                     <HostVersionAction machine={facts} target={target} />
                   ) : null}
@@ -417,6 +440,7 @@ export function MachineRows({
         }}
       />
       <HostUpdateConfirm />
+      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
     </div>
   );
 }
@@ -782,6 +806,7 @@ export function DeviceRow({
   now,
   onRename,
   onRevoke,
+  nameLimit,
 }: {
   device: ConnectDevice;
   /**
@@ -796,6 +821,8 @@ export function DeviceRow({
   now: number;
   onRename: (name: string) => Promise<boolean>;
   onRevoke: () => Promise<boolean>;
+  /** A computer's name is counted in characters, at most this many (ADR-141). */
+  nameLimit?: number | undefined;
 }) {
   const withApp = apps.length > 0;
   const { t } = useTranslation(["settings", "common"]);
@@ -811,7 +838,10 @@ export function DeviceRow({
   const [saving, setSaving] = useState(false);
   const trimmed = draft.trim();
   // The relay stores at most 120 bytes of UTF-8; say so instead of cutting.
-  const tooLong = new TextEncoder().encode(trimmed).length > DEVICE_NAME_MAX_BYTES;
+  const tooLong =
+    nameLimit !== undefined
+      ? [...trimmed].length > nameLimit || checkComputerName(trimmed).ok === false
+      : new TextEncoder().encode(trimmed).length > DEVICE_NAME_MAX_BYTES;
   const canSave = trimmed.length > 0 && trimmed !== device.name && !tooLong && !saving;
   const errorId = `device-name-error-${device.id}`;
 
@@ -1394,7 +1424,19 @@ function PairedDevicesGroup() {
                 lastSeen={entryLastSeen(entry)}
                 current={current}
                 now={now}
-                onRename={(name) => renameDevice(entry.device.id, name)}
+                // A computer's row renames the computer, on every device
+                // (ADR-141); any other device is renamed on rein-connect.
+                onRename={(name) => {
+                  const machineId = entry.device.machine_id;
+                  return entry.device.kind === "daemon" && machineId
+                    ? renameComputer(
+                        { key: connectedKeyFor(machineId), machineId },
+                        name,
+                        entry.device.name,
+                      )
+                    : renameDevice(entry.device.id, name);
+                }}
+                nameLimit={entry.device.kind === "daemon" ? COMPUTER_NAME_MAX : undefined}
                 // On the computer itself the row signs this app out and keeps
                 // the computer reachable (ADR-096); elsewhere it removes the
                 // computer, and the relay takes its app with it.

@@ -33,7 +33,11 @@ import type {
 } from "@/gen";
 import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
 import { createMachineClient, MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
-import { onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
+import {
+  onRelayMachineRenamed,
+  onRelayPresence,
+  type RelayPresence,
+} from "@/lib/client/relayPresence";
 import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
 import {
   hostEnabled,
@@ -67,6 +71,8 @@ import {
   getState as getAppState,
   keepMachine,
   navigate,
+  noteMachineRenamed,
+  onComputerNamed,
   onConnectionReady,
   pushToast,
   releaseMachine,
@@ -77,7 +83,7 @@ import {
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
-import { LOCAL_MACHINE, machineKeyFor } from "@/lib/store/machines";
+import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -110,6 +116,7 @@ import {
 } from "./connect";
 import { removedWith } from "./deviceGroups";
 import { browserDeviceName, deviceLabel } from "./deviceName";
+import { keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
@@ -777,6 +784,16 @@ export function initializeRemote(): void {
   if (!presenceSubscribed) {
     presenceSubscribed = true;
     onRelayPresence(applyRelayPresence);
+    // A computer renamed from any device (ADR-141): pushed by rein-connect,
+    // or said by the computer itself over its own connection.
+    onRelayMachineRenamed(({ machineId, name }) => {
+      applyComputerName(machineId, name);
+      noteMachineRenamed(keyForMachine(getAppState(), machineId), name);
+    });
+    onComputerNamed((key, name) => {
+      const machineId = key === LOCAL_MACHINE ? ownMachineIdOf(getAppState()) : machineIdOfKey(key);
+      if (machineId) applyComputerName(machineId, name);
+    });
     announceSignIns();
   }
 
@@ -1238,11 +1255,24 @@ let switchChanges = 0;
 let presencePushes = 0;
 const pushedPresence = new Map<string, { seq: number; presence: RelayPresence }>();
 
-type MachineRead = { seq: number; switchChanges: number; presencePushes: number };
+/**
+ * Names computers said or rein-connect pushed (ADR-141), numbered like
+ * presence pushes: a machine read that started before one answers with the
+ * old name, so the new one is laid back over that read's rows.
+ */
+let namePushes = 0;
+const pushedNames = new Map<string, { seq: number; name: string }>();
+
+type MachineRead = {
+  seq: number;
+  switchChanges: number;
+  presencePushes: number;
+  namePushes: number;
+};
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges, presencePushes };
+  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes };
 }
 
 /**
@@ -1282,6 +1312,44 @@ function withPushedPresence(machines: MachineSummary[], since: number): MachineS
   });
 }
 
+function withPushedNames(machines: MachineSummary[], since: number): MachineSummary[] {
+  if (namePushes === since) return machines;
+  return machines.map((machine) => {
+    const pushed = pushedNames.get(machine.id);
+    return pushed && pushed.seq > since && pushed.name !== machine.name
+      ? { ...machine, name: pushed.name }
+      : machine;
+  });
+}
+
+/**
+ * Shows a computer's new name in every list of the account's machines
+ * (ADR-141): the hosts menu, Settings → Hosts and the saved machine this
+ * device connects to. A read already on its way can't take it back.
+ */
+export function applyComputerName(machineId: string, name: string): void {
+  if (!name) return;
+  namePushes += 1;
+  pushedNames.set(machineId, { seq: namePushes, name });
+  const state = getRemoteState();
+  const apply = (machine: MachineSummary): MachineSummary =>
+    machine.id === machineId && machine.name !== name ? { ...machine, name } : machine;
+  const machines = state.machines.map(apply);
+  const linkedMachines = state.linkedMachines.map(apply);
+  const changed =
+    machines.some((machine, index) => machine !== state.machines[index]) ||
+    linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]);
+  const saved = readActiveRemote();
+  if (saved?.machineId === machineId && saved.machineName !== name) {
+    writeActiveRemote({ ...saved, machineName: name });
+  }
+  const active =
+    state.active?.machineId === machineId && state.active.machineName !== name
+      ? { ...state.active, machineName: name }
+      : state.active;
+  if (changed || active !== state.active) patch({ machines, linkedMachines, active });
+}
+
 function machineReadIsFresh(read: MachineRead): boolean {
   if (read.seq < machineReadApplied || read.switchChanges !== switchChanges) return false;
   machineReadApplied = read.seq;
@@ -1308,14 +1376,19 @@ function machinesPatch(
   read: MachineRead,
 ): Partial<RemoteState> {
   return {
-    machines: withPendingSwitches(withPushedPresence(machines, read.presencePushes)),
+    machines: withPendingSwitches(
+      withPushedNames(withPushedPresence(machines, read.presencePushes), read.namePushes),
+    ),
     // A failed presence request keeps the last known answer rather than
     // claiming the relay dropped its filter.
     ...(linked === null
       ? {}
       : {
           linkedMachines: withPendingSwitches(
-            withPushedPresence(linked.machines, read.presencePushes),
+            withPushedNames(
+              withPushedPresence(linked.machines, read.presencePushes),
+              read.namePushes,
+            ),
           ),
           linkedSupported: linked.supported,
         }),
@@ -3084,6 +3157,32 @@ export async function revokePairing(id: string): Promise<void> {
 // ---------------------------------------------------------------------------
 // Devices
 // ---------------------------------------------------------------------------
+
+/**
+ * Renames a computer through rein-connect (ADR-141), for one this device
+ * can't reach: the computer takes the name when it next connects. `null`
+ * gives it its host name. Resolves the name it has now; throws what
+ * rein-connect answered.
+ */
+export async function renameMachineOnRelay(
+  machineId: string,
+  name: string | null,
+): Promise<string> {
+  let renamed: string;
+  if (mockFixtures) {
+    const machine = getRemoteState().machines.find((candidate) => candidate.id === machineId);
+    renamed = name ?? (machine ? (mainHost(machine)?.name ?? machine.name) : machineId);
+  } else {
+    const client = await loadConnectClient();
+    if (!client) {
+      throw new RemoteFailure({ kind: "sent", text: i18n.t("settings:hosts.rename.signedOut") });
+    }
+    renamed = (await client.renameMachine(machineId, name)).name;
+  }
+  applyComputerName(machineId, renamed);
+  noteMachineRenamed(keyForMachine(getAppState(), machineId), renamed);
+  return renamed;
+}
 
 /** Renames a device optimistically and rolls back on failure. */
 export async function renameDevice(id: string, name: string): Promise<boolean> {

@@ -19,6 +19,7 @@ import {
   LogInIcon,
   PanelLeftCloseIcon,
   PanelLeftIcon,
+  PencilIcon,
   PlugIcon,
   PlusIcon,
   QrCodeIcon,
@@ -83,6 +84,10 @@ import {
   useMachineStateSignature,
 } from "@/features/remote/machineStatus";
 import {
+  RenameComputerDialog,
+  type RenameComputerTarget,
+} from "@/features/remote/RenameComputerDialog";
+import {
   bringThisComputerToFront,
   forgetMachine,
   pickMachine,
@@ -96,7 +101,7 @@ import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
-import { hostEnabled, machineEnabled } from "@/lib/host-switch";
+import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
@@ -257,6 +262,7 @@ function useHostRows(): HostRow[] {
           machine.hosts.length > 0
             ? machine.hosts.filter(hostEnabled)
             : [{ id: machine.id, name: machine.name, kind: "host" as const, distro: null }];
+        const main = mainHost(machine);
         for (const host of machineHosts) {
           const daemonHost = byName.get(host.name.toLowerCase());
           const online = machineOnline;
@@ -264,7 +270,9 @@ function useHostRows(): HostRow[] {
           const path = online ? (own ? own.transport : (daemonHost?.path ?? null)) : null;
           rows.push({
             id: host.id,
-            name: host.name,
+            // The computer's own host goes by the computer's name (ADR-141);
+            // a WSL distribution by its own.
+            name: host.id === main?.id ? machine.name : host.name,
             online,
             lastSeen: online ? null : (machine.last_seen ?? null),
             sub: host.kind === "wsl",
@@ -280,8 +288,14 @@ function useHostRows(): HostRow[] {
       }
       return rows;
     }
-    // The daemon drops a switched-off distro itself and marks its own host.
-    const list = Object.values(hosts).filter(hostEnabled);
+    // The daemon drops a switched-off distro itself and marks its own host,
+    // which goes by the computer's name (ADR-141).
+    const own = app.focus === null ? undefined : app.machines[app.focus];
+    const list = Object.values(hosts)
+      .filter(hostEnabled)
+      .map((host) =>
+        own?.named && host.host_id === app.localHostId ? { ...host, name: own.name } : host,
+      );
     const roots = list
       .filter((host) => !host.platform.startsWith("wsl:"))
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
@@ -329,10 +343,13 @@ function HostsMenuContent({
   rows,
   connection,
   onClose,
+  onRename,
 }: {
   rows: HostRow[];
   connection: { status: string; latencyMs: number | null; transport: string };
   onClose: () => void;
+  /** Opens the rename dialog for the computer in use (ADR-141). */
+  onRename: (target: RenameComputerTarget) => void;
 }) {
   const { t } = useTranslation("sidebar");
   const user = useRemote((state) => state.user);
@@ -345,6 +362,15 @@ function HostsMenuContent({
   // Computers listed as their own rows (ADR-115), not their WSL hosts.
   const computers = rows.filter((row) => row.key !== null && !row.sub).length;
   const active = rows.find((row) => row.active) ?? rows.find((row) => row.online);
+  // The menu renames the computer in use, as it removes it (ADR-141).
+  const inUse = rows.find((row) => row.active && !row.sub);
+  const renameTarget: RenameComputerTarget | null = inUse
+    ? {
+        key: inUse.key ?? (inUse.machineId === null ? getState().focus : null),
+        machineId: inUse.machineId,
+        name: inUse.name,
+      }
+    : null;
   // The daemon answers but this host does not: that is an unreachable host,
   // shown in `danger` with its last-seen time (DESIGN §States).
   const reachableLink = connection.status === "online";
@@ -486,6 +512,11 @@ function HostsMenuContent({
             line under the list would read as the last row's detail. */}
         {computers < 2 ? <MenuNote className="q-hp-conn">{connectionLine}</MenuNote> : null}
       </MenuGroup>
+      {renameTarget ? (
+        <MenuItem icon={<PencilIcon />} onSelect={() => onRename(renameTarget)}>
+          {t("hosts.rename", { name: renameTarget.name })}
+        </MenuItem>
+      ) : null}
       {stored ? (
         <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine()}>
           {t("hosts.removeHere", { name: stored.machineName })}
@@ -565,6 +596,7 @@ function SidebarFooter({
 }) {
   const { t } = useTranslation("sidebar");
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const noComputer = useApp((state) => state.noComputer);
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
   // Memory is a Labs feature: its button appears only while it is on.
@@ -600,8 +632,10 @@ function SidebarFooter({
           rows={rows}
           connection={connection}
           onClose={() => setPopoverOpen(false)}
+          onRename={setRenaming}
         />
       </Menu>
+      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
       {DESTINATIONS.filter((item) => item.key !== "memory" || memoryOn).map((item) => (
         <Tip
           key={item.key}

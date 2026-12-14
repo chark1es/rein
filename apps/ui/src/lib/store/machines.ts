@@ -47,6 +47,16 @@ export type MachineInfo = {
    * device): `false` for a computer that is often offline, `null` unknown.
    */
   alwaysOn: boolean | null;
+  /**
+   * The computer said its own name (ADR-141): its `hello` or a
+   * `hosts_changed` named it. Connect's machine list, which can be older, no
+   * longer replaces that name; a rename pushed by rein-connect still does.
+   */
+  named?: boolean;
+  /** The daemon's own host name, which the computer goes by when nobody named it. */
+  hostName?: string | null;
+  /** Whether its daemon renames the computer itself (`set_computer_name`). */
+  renameable?: boolean;
 };
 
 // ---------------------------------------------------------------------------

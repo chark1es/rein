@@ -257,10 +257,13 @@ export function ThreadRow({
       : thread.chat
         ? null
         : projectName(thread.project_path ?? thread.workspace_path ?? "");
-  const meta = [
-    layout.project ? context : null,
-    hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
-  ]
+  // A renamed computer's own host is still the computer (ADR-141).
+  const ownHost =
+    hostName !== null &&
+    [machine?.name, machine?.hostName].some(
+      (name) => name && name.toLowerCase() === hostName.toLowerCase(),
+    );
+  const meta = [layout.project ? context : null, hostName && !ownHost ? hostName : null]
     .filter(Boolean)
     .join(" · ");
 
