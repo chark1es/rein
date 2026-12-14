@@ -21,6 +21,8 @@ import type { McpSyncStatus } from "./McpSyncStatus";
 import type { MemoryChangeReason } from "./MemoryChangeReason";
 import type { MemoryId } from "./MemoryId";
 import type { PlanStep } from "./PlanStep";
+import type { SecretRequest } from "./SecretRequest";
+import type { SecretRequestStatus } from "./SecretRequestStatus";
 import type { SkillSyncStatus } from "./SkillSyncStatus";
 import type { SubagentId } from "./SubagentId";
 import type { SubagentView } from "./SubagentView";
@@ -478,4 +480,28 @@ parent_thread_id: ThreadId,
 /**
  * Final view, including the result.
  */
-subagent: SubagentView, };
+subagent: SubagentView, } | { "type": "secret_requested", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Turn that asked.
+ */
+turn_id: TurnId, 
+/**
+ * The card.
+ */
+request: SecretRequest, } | { "type": "secret_request_resolved", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The card's id.
+ */
+request_id: string, 
+/**
+ * How it ended; never [`crate::SecretRequestStatus::Pending`].
+ */
+status: SecretRequestStatus, };

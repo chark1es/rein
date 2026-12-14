@@ -110,6 +110,8 @@ import type { RewoundPrompt } from "./RewoundPrompt";
 import type { ScheduleRun } from "./ScheduleRun";
 import type { ScheduleTask } from "./ScheduleTask";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
+import type { SecretReferenceCheck } from "./SecretReferenceCheck";
+import type { SecretsStatus } from "./SecretsStatus";
 import type { SelfUpdate } from "./SelfUpdate";
 import type { SeqEvent } from "./SeqEvent";
 import type { SkillConflict } from "./SkillConflict";
@@ -350,7 +352,13 @@ machine_appearance?: boolean,
 /**
  * This computer's look (ADR-150); default from an older daemon.
  */
-appearance?: MachineAppearance, } | { "type": "host_update", 
+appearance?: MachineAppearance, 
+/**
+ * Whether this daemon reads `op://` references and opens secret
+ * cards (ADR-151). An older daemon omits it, and Settings → Secrets
+ * says to update it.
+ */
+secrets?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -505,7 +513,15 @@ plan: RewindPlan, } | { "type": "machine_appearance",
 /**
  * What is saved now.
  */
-appearance: MachineAppearance, } | { "type": "git_settings", 
+appearance: MachineAppearance, } | { "type": "secrets_status", 
+/**
+ * What the daemon found.
+ */
+status: SecretsStatus, } | { "type": "secret_reference_checked", 
+/**
+ * The outcome.
+ */
+check: SecretReferenceCheck, } | { "type": "git_settings", 
 /**
  * The saved settings.
  */
