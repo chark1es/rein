@@ -168,7 +168,16 @@ describe("pickDevice", () => {
   });
 
   it("follows an AVD to the emulator it starts as", () => {
-    const booted = [{ ...(RUNNING.devices[0] as DeviceSummary), id: "emulator-5556", avd: "Tablet" }];
+    const phone: DeviceSummary = {
+      ...(RUNNING.devices[0] as DeviceSummary),
+      id: "R58M123ABC",
+      name: "Galaxy S23",
+      kind: "physical",
+    };
+    const booted = [
+      phone,
+      { ...(RUNNING.devices[0] as DeviceSummary), id: "emulator-5556", avd: "Tablet" },
+    ];
     const tablet = { id: "avd:Tablet", avd: "Tablet", name: "Tablet" };
     expect(pickDevice(booted, tablet).device?.id).toBe("emulator-5556");
   });
