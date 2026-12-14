@@ -10539,6 +10539,86 @@ in could not be named, and `reind name` would need the network); a CLI that talk
 daemon over its socket (the file works with the daemon stopped, and the daemon already watches
 files the CLI writes); a menu inside each hosts-menu row.
 
+## ADR-143: Suggested next prompt comes from the harness's own cached request
+
+**Status:** Accepted
+
+T3 Code shows a predicted next message in the empty composer after a Claude or Codex turn, taken
+with Tab or Right Arrow and dismissed with Escape. People asked for the same in rein.
+
+### Decision
+
+**The harness makes the prediction, the way T3 Code drives it, so it reuses the conversation's
+prompt cache.** rein's own text-generation model is not used: it would send the conversation
+uncached to another model.
+
+- **Claude Code** runs with `--prompt-suggestions` (stream-json print mode; checked against
+  2.1.341, the oldest build on hand that has it). After a turn's `result` the CLI writes a
+  `prompt_suggestion` frame; the parser turns it into `HarnessEvent::PromptSuggestion` unless a
+  prompt of rein's is already queued in the CLI or a newer turn is open. The CLI skips the first
+  turn and accounts near their limit itself. The flag lasts for the process, so the gate is asked
+  once, at start: a session that starts near a limit runs without it. A session already running
+  relies on the CLI's own limit check, and the daemon drops what it predicts once the gate closes.
+- **Codex** asks the app-server `thread/sample` with T3 Code's prompt, `expectedTurnId` and
+  `effort: "low"` after a root turn completes (not one the person stopped, not a subagent's).
+  `thread/sample` is experimental, so only a session that samples sends
+  `capabilities.experimentalApi` in `initialize`; Codex older than 0.165 is never asked. The
+  request runs on its own task with a 60 s limit; Codex refuses it once a newer turn started.
+  The reply carries the turn it was asked after, and the daemon offers it only while that is
+  still the thread's latest completed turn (matched through the provider turn ids it records,
+  as T3 Code matches its run id), so a late reply never lands on a newer turn.
+- The daemon drops a suggestion that repeats the last message the harness took (a prompt or a
+  steer) when that message carried attachments (T3 Code's `repeatsAttachmentPrompt`): taking it
+  fills in only the words, without the files. It compares the person's own words, before rein
+  puts a memory block or a handoff in front of them, so it covers both harnesses the same way.
+- Other harnesses don't suggest. Old CLIs start as before, without suggestions, and Settings says
+  which versions are needed.
+
+**The daemon owns the policy through one gate.** `SessionSpec::prompt_suggestions` carries a
+`PromptSuggestions` gate (`None` = never). The daemon gives one to Claude Code and Codex threads
+that are not subagents; Claude Code only while the setting is on at session start (its flag is
+fixed for the process), Codex always (it asks before every sample, so the switch applies to a
+live session). The gate answers, without waiting, whether the machine's **Suggest next prompt**
+is on (`ThreadLifecycleSettings::suggest_next_prompt`, default on, mirrored in an atomic) and
+whether the account is near its limit, and, for the thread's own session, that no message waits
+in its queue (a queued message is the next prompt, so a Codex sample would be wasted; the flag
+is refreshed on every commit). "Near" is `AccountLimitGauge`, read from the Usage page's cached
+reads (ADR-064/065) and never starting one. It reads only the sources the current routing sends
+the harness through (the local plan, or the proxy profile that routes it), each only under its
+current revision, so an unused proxy's accounts or a read from before a routing change say
+nothing. Near means every OK account there has a window other than credits at 90% or more that
+has not reset yet, or a cooldown that has not ended. Nothing read yet is not near.
+
+The setting is `Option<bool>` on the wire. A save that leaves it out (a client from before it)
+keeps the stored value, as `snooze_presets` does, so an older client never turns suggestions
+back on after someone turned them off; a settings file from before it reads as on.
+
+**A suggestion is thread state in daemon memory.** `ThreadSummary::suggested_prompt` (`text` and
+the `turn_id` it followed) is set when the event arrives while no turn runs, nothing is queued,
+no limit holds the thread and the gate still allows it. Starting any turn clears it (it is
+cleared in `begin_turn_with_id`, which every send, queue promotion and provider-started turn goes
+through), as do a rewind, a harness switch and turning the setting off. It is published live on
+the summary, but the journal strips it from every summary it stores, so the prediction is not
+on disk and a summary replayed after a restart offers nothing the daemon no longer holds. A
+device's offline thread cache (`savedSummary`) leaves it out too. An older client ignores the
+field; an older daemon never sends it.
+
+**The composer offers it as its placeholder.** Plain Tab or Right Arrow in an empty, focused box
+takes it; plain Escape dismisses it, in this device's memory, keyed by host, thread and turn. The
+keys are the editor's, not app shortcuts (docs/ux.md allows no bare global keys), so the keybinding
+registry does not hold them; the shortcuts dialog lists them under **While typing**. A desktop
+shows a Tab keycap button. The phone shows a small labelled **Use suggestion** pill on its own
+line above the input row, so it never reads as a second send button and never narrows the ghost
+text, which stops at two lines with an ellipsis. A polite live region reads each suggestion once
+per device; on a phone it names the button instead of Tab and Escape.
+
+### Consequences
+
+- Each suggestion spends one cached request on the person's plan, as in T3 Code.
+- Every root Codex session on 0.165 or newer opts into Codex's experimental API surface, so that
+  turning the switch on reaches it without a restart.
+- The mock client offers demo suggestions after finished Claude Code and Codex turns.
+
 ## ADR-147: rein.json project actions run only content this computer approved
 
 **Status:** Accepted (2026-12-13).

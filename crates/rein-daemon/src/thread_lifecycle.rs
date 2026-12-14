@@ -20,6 +20,9 @@ pub const LIFECYCLE_V2: &str = "lifecycle_v2";
 pub struct ThreadLifecycleSettingsStore {
     path: Option<PathBuf>,
     value: RwLock<ThreadLifecycleSettings>,
+    /// `suggest_next_prompt`, readable without waiting: a harness adapter
+    /// asks it from its reader task (ADR-143).
+    suggest_next_prompt: std::sync::atomic::AtomicBool,
 }
 
 impl ThreadLifecycleSettingsStore {
@@ -38,7 +41,8 @@ impl ThreadLifecycleSettingsStore {
         };
         Self {
             path: Some(path),
-            value: RwLock::new(with_snooze_presets(value, None)),
+            suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
+            value: RwLock::new(with_stored_defaults(value, None)),
         }
     }
 
@@ -46,13 +50,20 @@ impl ThreadLifecycleSettingsStore {
     pub fn in_memory(value: ThreadLifecycleSettings) -> Self {
         Self {
             path: None,
-            value: RwLock::new(with_snooze_presets(value, None)),
+            suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
+            value: RwLock::new(with_stored_defaults(value, None)),
         }
     }
 
     /// The current settings.
     pub async fn get(&self) -> ThreadLifecycleSettings {
         self.value.read().await.clone()
+    }
+
+    /// Whether **Suggest next prompt** is on (ADR-143). Never waits.
+    pub fn suggest_next_prompt(&self) -> bool {
+        self.suggest_next_prompt
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The current settings, read-locked until the guard drops.
@@ -67,8 +78,8 @@ impl ThreadLifecycleSettingsStore {
 
     /// Validates, saves and applies new settings.
     ///
-    /// A save without snooze options (a client from before they existed)
-    /// keeps the stored ones.
+    /// A save without snooze options or **Suggest next prompt** (a client
+    /// from before they existed) keeps the stored values.
     pub async fn set(
         &self,
         settings: ThreadLifecycleSettings,
@@ -81,7 +92,7 @@ impl ThreadLifecycleSettingsStore {
             );
         }
         let mut value = self.value.write().await;
-        let settings = with_snooze_presets(settings, Some(&value));
+        let settings = with_stored_defaults(settings, Some(&value));
         if let Some(path) = &self.path {
             let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
             if let Some(parent) = path.parent() {
@@ -99,15 +110,20 @@ impl ThreadLifecycleSettingsStore {
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("could not save {}: {error}", path.display()))?;
         }
+        self.suggest_next_prompt.store(
+            settings.suggests_next_prompt(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         *value = settings.clone();
         Ok(settings)
     }
 }
 
-/// `settings` with its snooze options filled in: the ones it carries, else
-/// `previous`'s, else T3's defaults. A stored file from before snooze options
-/// has none, and so does a save from an older client.
-fn with_snooze_presets(
+/// `settings` with what it left out filled in: its snooze options and
+/// **Suggest next prompt** are the ones it carries, else `previous`'s, else
+/// the defaults (T3's snooze options; suggestions on). A stored file from
+/// before either has none, and so does a save from an older client.
+fn with_stored_defaults(
     mut settings: ThreadLifecycleSettings,
     previous: Option<&ThreadLifecycleSettings>,
 ) -> ThreadLifecycleSettings {
@@ -116,6 +132,13 @@ fn with_snooze_presets(
             previous
                 .map(ThreadLifecycleSettings::snooze_presets_or_default)
                 .unwrap_or_else(rein_protocol::default_snooze_presets),
+        );
+    }
+    if settings.suggest_next_prompt.is_none() {
+        settings.suggest_next_prompt = Some(
+            previous
+                .map(ThreadLifecycleSettings::suggests_next_prompt)
+                .unwrap_or(true),
         );
     }
     settings
@@ -624,6 +647,7 @@ mod tests {
             keep_pull_requests: true,
             snooze_presets: Some(rein_protocol::default_snooze_presets()),
             continue_after_restart: true,
+            suggest_next_prompt: Some(false),
         };
         store.set(never.clone()).await.unwrap();
         assert!(
@@ -637,5 +661,50 @@ mod tests {
         );
         let reloaded = ThreadLifecycleSettingsStore::load(path).await;
         assert_eq!(reloaded.get().await, never);
+        // The switch adapters read without waiting follows the saved value.
+        assert!(!store.suggest_next_prompt());
+        assert!(!reloaded.suggest_next_prompt());
+    }
+
+    /// A settings file written before suggested prompts (ADR-143) turns them on.
+    #[tokio::test]
+    async fn an_older_settings_file_suggests_next_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        std::fs::write(
+            &path,
+            br#"{"auto_settle_after_days":7,"settle_on_merge":true,"keep_pull_requests":false}"#,
+        )
+        .unwrap();
+        let store = ThreadLifecycleSettingsStore::load(path).await;
+        assert_eq!(store.get().await.suggest_next_prompt, Some(true));
+        assert!(store.suggest_next_prompt());
+    }
+
+    /// A save from a client that predates **Suggest next prompt** leaves it
+    /// out; that keeps what the person chose instead of turning it back on.
+    #[tokio::test]
+    async fn a_legacy_save_keeps_suggestions_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread-lifecycle.json");
+        let store = ThreadLifecycleSettingsStore::load(path.clone()).await;
+        let off = ThreadLifecycleSettings {
+            suggest_next_prompt: Some(false),
+            ..store.get().await
+        };
+        store.set(off).await.unwrap();
+
+        let legacy: ThreadLifecycleSettings = serde_json::from_str(
+            r#"{"auto_settle_after_days":14,"settle_on_merge":true,"keep_pull_requests":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.suggest_next_prompt, None);
+        let saved = store.set(legacy).await.unwrap();
+        assert_eq!(saved.auto_settle_after_days, Some(14));
+        assert_eq!(saved.suggest_next_prompt, Some(false));
+        assert!(!store.suggest_next_prompt());
+        let reloaded = ThreadLifecycleSettingsStore::load(path).await;
+        assert_eq!(reloaded.get().await.suggest_next_prompt, Some(false));
+        assert!(!reloaded.suggest_next_prompt());
     }
 }

@@ -87,11 +87,11 @@ pub use common::{
     DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,
     HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
     PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
-    RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, ThreadFilter,
-    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
-    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
-    ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
-    context_fill_percent, default_snooze_presets, queue_page,
+    RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, SuggestedPrompt,
+    ThreadFilter, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey,
+    ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
+    ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage,
+    WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,

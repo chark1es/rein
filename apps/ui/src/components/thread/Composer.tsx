@@ -9,9 +9,17 @@ import {
   PlusIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
-
+import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
@@ -19,6 +27,14 @@ import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/u
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
+import {
+  clampToLines,
+  placeholderHeight,
+  suggestionKeyAction,
+  suggestionToAccept,
+  useOfferedSuggestion,
+  useSuggestionAnnouncement,
+} from "@/features/suggestions/promptSuggestion";
 import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
 import { useThreadExtras } from "@/features/threads/extras";
 import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
@@ -278,6 +294,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // next thread (T3's "Send and go to next", ADR-110).
     onSubmit: (opposite) => void (running ? submit(opposite) : submit(false, opposite)),
     onKeyDown: (event) => {
+      // An offered suggestion (ADR-143): plain Tab or Right Arrow takes it,
+      // Escape dismisses it. Only while the box is empty and showing one;
+      // otherwise these keys do what they always do.
+      if (suggestion.text !== null) {
+        const action = suggestionKeyAction(event);
+        if (action) {
+          event.preventDefault();
+          if (action === "accept") acceptSuggestion();
+          else suggestion.dismiss();
+          return true;
+        }
+      }
       // Alt/Option+Up with the caret at the very start edits the newest
       // queued message; the chord is rebindable in Settings → Shortcuts.
       if (editing || (queued?.length ?? 0) === 0) return false;
@@ -375,7 +403,67 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const element = ref.current;
     if (!element) return;
     element.style.height = "auto";
-    element.style.height = `${Math.min(element.scrollHeight, 132)}px`;
+    // An empty box showing a suggestion is as tall as the suggestion's words.
+    const shown =
+      element.value.length === 0 && suggestionShown.current
+        ? Math.max(element.scrollHeight, placeholderHeight(element))
+        : element.scrollHeight;
+    element.style.height = `${Math.min(shown, 132)}px`;
+  };
+
+  // The harness's prediction of the next message (ADR-143), offered only in an
+  // empty box with nothing in the way: no running turn, no queued message open
+  // for editing, a daemon in reach.
+  const suggestion = useOfferedSuggestion(summary, {
+    empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
+    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+  });
+  const suggestionShown = useRef(false);
+  suggestionShown.current = suggestion.text !== null;
+  // A phone has no Tab or Escape key: it is told about the button instead.
+  const announceWords = useCallback(
+    (words: string) =>
+      t(isPhone ? "suggestion.announcePhone" : "suggestion.announce", { text: words }),
+    [t, isPhone],
+  );
+  // On a phone the ghost text stops at two lines (with an ellipsis), so a long
+  // suggestion never pushes the thread up; the whole of it is what the button
+  // fills in. Measured against the box once it is laid out, and again when the
+  // screen turns.
+  const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    const words = suggestion.text;
+    const element = ref.current;
+    if (!isPhone || words === null || !element) {
+      setPhoneGhost(null);
+      return;
+    }
+    const measure = () => setPhoneGhost(clampToLines(element, words, 2));
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [isPhone, suggestion.text]);
+  const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
+  useEffect(() => {
+    const frame = requestAnimationFrame(autosize);
+    return () => cancelAnimationFrame(frame);
+  }, [suggestion.text]);
+
+  /** Puts the offered suggestion in the box, ready to edit or send. */
+  const acceptSuggestion = () => {
+    const accepted = suggestionToAccept(suggestion.text, ref.current?.value ?? text);
+    if (accepted === null) return;
+    editor.reset();
+    update(accepted);
+    requestAnimationFrame(() => {
+      const element = ref.current;
+      if (!element) return;
+      // A tap is not keyboard navigation: no focus ring for the box it fills.
+      element.focus({ focusVisible: false } as FocusOptions);
+      element.setSelectionRange(accepted.length, accepted.length);
+      autosize();
+    });
   };
 
   const update = useCallback(
@@ -739,7 +827,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       value={text}
       rows={1}
       aria-label={replyTo}
-      placeholder={disabledReason ?? replyTo}
+      placeholder={disabledReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
+      data-suggestion={suggestion.text !== null ? "" : undefined}
       disabled={!typable}
       {...editor.textareaProps}
       onInput={autosize}
@@ -753,6 +842,38 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       {editor.desktopMenu}
     </div>
   );
+
+  // Read out once per suggestion, politely, after whatever is being said.
+  const suggestionLive = (
+    <span className="sr-only" aria-live="polite" aria-atomic="true">
+      {suggestionAnnouncement}
+    </span>
+  );
+
+  // The pointer's way to take a suggestion: a Tab keycap on a desktop, a
+  // labelled pill where Tab is out of reach (the phone), on its own line above
+  // the input row so it never reads as a second send button. It never takes
+  // focus from the box, so a click lands the words where the caret is.
+  const suggestionButton =
+    suggestion.text !== null ? (
+      <button
+        type="button"
+        className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
+        tabIndex={-1}
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={acceptSuggestion}
+        aria-label={isPhone ? undefined : t("suggestion.use")}
+        title={isPhone ? undefined : t("suggestion.useTitle")}
+      >
+        {isPhone ? (
+          t("suggestion.use")
+        ) : (
+          <span aria-hidden>
+            <KeyCaps value={TAB} />
+          </span>
+        )}
+      </button>
+    ) : null;
 
   // The button does what the chord does in an empty box: bring back the
   // newest. With text in the box the chord stashes instead, so the button
@@ -882,6 +1003,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+        {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
         <div className="q-ph-comp">
           <button
             type="button"
@@ -915,6 +1037,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         </div>
         {editor.phoneMenu}
         {hiddenInput}
+        {suggestionLive}
       </fieldset>
     );
   }
@@ -946,6 +1069,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         {fileDrop.dragging ? <FileDropOverlay label={t("attach.drop")} /> : null}
 
         {hiddenInput}
+        {suggestionLive}
 
         <div className="q-comp-f">
           <button
@@ -981,6 +1105,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           />
           {enhanceButton}
           <span className="grow" />
+          {suggestionButton}
           {stashButton}
 
           <ThreadControls summary={summary} />

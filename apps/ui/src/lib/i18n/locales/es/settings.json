@@ -418,6 +418,12 @@
       "continue": "Continuar los hilos tras reinicios",
       "continueHint": "Tras una actualización, un fallo o un reinicio del equipo, un turno que rein interrumpió continúa solo cuando su agente puede retomar la conversación. Los demás esperan a que pulses Continuar.",
       "updateDaemon": "Actualiza rein en este equipo para continuar los hilos tras reinicios."
+    },
+    "suggestions": {
+      "title": "Sugerencias",
+      "suggest": "Sugerir la siguiente indicación",
+      "suggestHint": "Cuando termina un turno de Claude Code o Codex, el compositor vacío te ofrece el mensaje que probablemente enviarás después. Cada sugerencia es una solicitud en caché que cuenta para tu plan y se omite cerca de los límites de tu cuenta. Requiere Claude Code 2.1.341 o Codex 0.165 o posterior; las versiones anteriores no sugieren. Los hilos de Claude Code abiertos aplican el cambio cuando empieza su siguiente sesión.",
+      "updateDaemon": "Actualiza rein en esta computadora para recibir indicaciones sugeridas."
     }
   },
   "schedules": {
