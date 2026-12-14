@@ -894,7 +894,7 @@ impl ConnectionDevices {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_count(&self) -> usize {
         let mut watches = self.watches.lock().unwrap_or_else(|p| p.into_inner());
         watches.retain(|_, (task, _)| !task.is_finished());
