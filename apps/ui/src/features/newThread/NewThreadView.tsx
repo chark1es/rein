@@ -233,9 +233,11 @@ export function NewThreadView() {
   const localHostId = useApp((state) => state.localHostId);
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
-  // Too short for the heading (a phone with its keyboard up): T3 Code's
-  // compact draft, with the project and machine over the composer instead.
-  const short = useMediaQuery("(max-height: 600px)");
+  // Too short for the heading: T3 Code goes compact when under 380 px is
+  // left for it, which here is a window of 440 px or less once rein's
+  // 44 px nav bar and the dock's edges are taken. The project and machine
+  // then sit over the composer instead.
+  const short = useMediaQuery("(max-height: 440px)");
   // Where this draft was opened. A start that fails moves the route to the
   // start screen under the draft; one opened over a thread still closes.
   const [openedOnStart, setOpenedOnStart] = useState<boolean | null>(null);

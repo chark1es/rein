@@ -93,8 +93,8 @@ const mock = vi.hoisted(() => {
     running: new Set<string>(),
     /** The phone layout is on. */
     phone: false,
-    /** The window is short, as a phone's is with its keyboard up. */
-    short: false,
+    /** The window's height, which `(max-height: …)` queries answer from. */
+    height: 900,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
     /** Every tray matcher the draft asked to clear. */
@@ -171,7 +171,10 @@ vi.mock("@/features/proxy/proxyStore", () => ({
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.phone,
   // A short window (a phone with its keyboard up) is the only other query the draft asks.
-  useMediaQuery: (query: string) => query.includes("max-height") && mock.short,
+  useMediaQuery: (query: string) => {
+    const max = /max-height:\s*(\d+)px/.exec(query);
+    return max ? mock.height <= Number(max[1]) : false;
+  },
   usePrefersReducedMotion: () => false,
 }));
 
@@ -447,7 +450,7 @@ describe("NewThreadView drafts", () => {
     mock.state.ui.newThreadChooserOpen = false;
     mock.state.ui.route = { kind: "thread" };
     mock.phone = false;
-    mock.short = false;
+    mock.height = 900;
     // The chooser (or a project's own action) names the folder.
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE };
     mock.harness.agents = [];
@@ -2366,7 +2369,8 @@ describe("NewThreadView drafts", () => {
     mock.state.localHostId = "host_a";
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
     mock.phone = true;
-    mock.short = true;
+    // 390×375: under T3's 380 px of room once the nav bar is taken.
+    mock.height = 375;
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
@@ -2381,11 +2385,16 @@ describe("NewThreadView drafts", () => {
     ).toBeTruthy();
   });
 
-  it("keeps the heading on a phone with room for it", async () => {
+  it.each([
+    [568, "a 320×568 phone"],
+    [508, "a 390×508 phone with its keyboard up"],
+    [441, "just over the compact height"],
+  ])("keeps the heading at %i px tall (%s)", async (height) => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
     mock.phone = true;
+    mock.height = height;
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
