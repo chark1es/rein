@@ -15,9 +15,7 @@ const mock = vi.hoisted(() => {
     threads: Record<string, unknown>;
     logs: Record<string, unknown>;
     /** One computer: the heading's project list reads these. */
-    focus: string | null;
     elsewhere: Record<string, unknown>;
-    machines: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -33,9 +31,7 @@ const mock = vi.hoisted(() => {
     machines: {},
     threads: {},
     logs: {},
-    focus: null,
     elsewhere: {},
-    machines: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
