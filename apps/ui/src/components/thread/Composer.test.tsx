@@ -209,12 +209,12 @@ vi.mock("@/features/voice/DictationButton", () => ({
 
 import { quoteBlock } from "@/features/composer/cite";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
-import { resetDismissedSuggestions } from "@/features/suggestions/promptSuggestion";
 import {
   clearWorkspaceFilesCache,
   type WorkspaceFileLister,
   WorkspaceFilesContext,
 } from "@/features/composer/workspaceFiles";
+import { resetDismissedSuggestions } from "@/features/suggestions/promptSuggestion";
 import type { FileEntry, FsListing } from "@/gen";
 import { setFollowUpBehavior, setMultilineEnter } from "@/lib/chatSettings";
 import {
@@ -3246,7 +3246,9 @@ describe("Suggested next prompt (ADR-143)", () => {
     mock.state.ui.phone = true;
     renderComposer(offered);
     const use = screen.getByRole("button", { name: "Use suggestion" });
-    expect(use.textContent).toContain("Use suggestion");
+    // The phone's own tap target, not the desktop's Tab keycap.
+    expect(use.classList.contains("q-suggest-use")).toBe(true);
+    expect(use.querySelector("kbd")).toBeNull();
     fireEvent.click(use);
     expect(textarea().value).toBe("Run the full test suite");
     // The send button takes the slot back once there is something to send.

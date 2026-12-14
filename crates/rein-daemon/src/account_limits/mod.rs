@@ -1164,7 +1164,10 @@ impl crate::threads::AccountLimitGauge for AccountLimitService {
     fn near_limit(&self, harness: HarnessKind) -> bool {
         let state = self.lock();
         near_limit_in(
-            state.cache.values().filter_map(|cached| cached.read.as_ref()),
+            state
+                .cache
+                .values()
+                .filter_map(|cached| cached.read.as_ref()),
             harness,
             Utc::now(),
         )
@@ -1184,7 +1187,9 @@ fn near_limit_in<'a>(
 ) -> bool {
     let mut accounts = sources
         .flat_map(|source| source.accounts.iter())
-        .filter(|account| account.harness == Some(harness) && account.state == AccountLimitState::Ok)
+        .filter(|account| {
+            account.harness == Some(harness) && account.state == AccountLimitState::Ok
+        })
         .peekable();
     if accounts.peek().is_none() {
         return false;
@@ -1395,7 +1400,11 @@ fn provider_for(kind: HarnessKind) -> &'static str {
 mod tests {
     use super::*;
 
-    fn account(harness: HarnessKind, kind: rein_protocol::LimitWindowKind, used: f64) -> AccountLimit {
+    fn account(
+        harness: HarnessKind,
+        kind: rein_protocol::LimitWindowKind,
+        used: f64,
+    ) -> AccountLimit {
         AccountLimit {
             harness: Some(harness),
             state: AccountLimitState::Ok,
@@ -1426,7 +1435,11 @@ mod tests {
         assert!(!near(&[source(vec![account(claude, Session, 40.0)])]));
         assert!(near(&[source(vec![account(claude, Weekly, 90.0)])]));
         // Another harness's full account says nothing about this one.
-        assert!(!near(&[source(vec![account(HarnessKind::Codex, Session, 99.0)])]));
+        assert!(!near(&[source(vec![account(
+            HarnessKind::Codex,
+            Session,
+            99.0
+        )])]));
         // Credits running low are not a plan limit.
         assert!(!near(&[source(vec![account(claude, Credits, 99.0)])]));
         // One full account of two: the other still serves the harness.

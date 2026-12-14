@@ -161,7 +161,11 @@ async fn a_suggestion_is_dropped_while_a_turn_runs() {
     tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
         .await
         .expect("the prompt reached the fake");
-    let handle = manager.inner.handle(&created.thread_id).await.expect("handle");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
     let dispatch = {
         let record = handle.lock().await;
         Arc::clone(&record.active.as_ref().expect("a running turn").dispatch)

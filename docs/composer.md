@@ -79,6 +79,26 @@ A thread becomes a **chip** above the box instead of text: hovering or focusing 
 
 Chips are kept with the draft on this device like its text and files, so a reload or a trip to another thread keeps them; at most twelve. On send each chip becomes a plain line after the message, in the person's language, because a harness takes only text: a thread gives its title, id, harness and folder and, when this device has its history loaded, an excerpt of its latest reply; a pull request gives its number, title and address. A send carries the chips in the box once its file check is done, so one added during the check goes with it and one removed during it stays out. The chips a send carried leave with it, including a send the daemon could not confirm once its **May have been delivered** row appears; one added after the send went stays. Chips are text, so offline a reply of chips alone can wait in the outbox like typed text; the send button and `↵` follow the same rule. While a queued message is open for editing, the draft's chips wait in the draft, and a chip added during the edit joins them.
 
+## Suggested next prompt
+
+After a Claude Code or Codex turn completes, the empty composer shows the message you are likely to send next, where its placeholder would be (T3 Code's **Suggested next prompt**, ADR-143). It is as tall as its words, like the same text typed.
+
+- **Tab** or **→** takes it into the box, with the caret at the end, ready to edit or send. **Esc** dismisses it. These keys act only while the box is empty, focused and showing a suggestion; anything typed, or a modifier held (Shift+Tab still moves focus back), leaves them as they always are. The shortcuts dialog lists them under **While typing**.
+- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, **Use suggestion** sits where the send button is until there is something to send.
+- A screen reader hears each suggestion once, politely, after whatever it is reading.
+- Nothing is sent: a suggestion only fills the box.
+- A dismissal is this device's and lasts until rein reloads; the next turn's suggestion shows again.
+- It is offered only while no turn runs, nothing waits in the queue, no queued message is open for editing and the computer is reachable. The next turn (your send, a queued message, a turn the harness starts itself), a rewind and a harness switch take it down.
+
+Each computer decides for its own threads: **Settings → Threads → Suggestions → Suggest next prompt** (on by default). Turning it off takes every offered suggestion down. Each suggestion is one cached request against your plan, made by the harness the way it makes its own:
+
+- **Claude Code** is started with `--prompt-suggestions` and predicts after each turn itself; it skips the first turn and accounts near their limit on its own. The switch applies to a Claude Code thread when its next session starts.
+- **Codex** is asked with `thread/sample` (a low-effort, cached fork of the conversation) right after a turn completes; a turn you stopped is not asked about. The switch applies at once.
+- rein also skips the request when the Usage page's last read shows the account at 90% of a limit window or cooling down (every account the harness can use, for a proxy), and while the thread is held by a limit.
+- Other harnesses don't suggest. Claude Code older than 2.1.341 and Codex older than 0.165 start as before, without suggestions. Subagent threads never suggest: nobody types in them.
+
+A daemon that predates suggestions sends none, and Settings says to update rein on that computer.
+
 ## Prompt stash
 
 `⌘S` with anything in the composer puts its text, files and chips aside and empties it; `⌘S` in an empty composer brings back the newest (T3 Code's prompt stash). Each thread and each new-thread slot keeps a short list on this device, across a reload: stashing again adds to the list and never replaces what is waiting, and a list that already holds 20 refuses the stash with a notice and leaves the box as it was. If the browser's storage is full or blocked, the stash is kept for this window instead; the box only empties once the stash reads back. Stashing a recalled prompt stashes it and brings back the draft that recall left in storage, instead of erasing it. While anything waits, a small **Stashed** button beside the controls (**Stashed · 2** with more than one) brings back the newest, like `⌘S` in an empty box; with something in the box it waits until the box is empty. Files are kept by their upload, so bringing them back uploads nothing; files still uploading or failed keep the stash from being taken.

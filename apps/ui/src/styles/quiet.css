@@ -1903,20 +1903,25 @@ body {
   background: var(--hover);
   color: var(--fg-2);
 }
-/* The phone's tap target for the same: where the send button sits while the
-   box is empty. */
+/* The phone's tap target for the same: a round arrow in the send button's
+   place while the box is empty, so the ghost text keeps the row's width. */
 .q-suggest-use {
+  position: relative;
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
-  min-height: 32px;
-  padding: 0 10px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
   box-shadow: inset 0 0 0 1px var(--line-2);
-  font-size: 13px;
   color: var(--fg-2);
-  white-space: nowrap;
+}
+.q-suggest-use::after {
+  /* A 44px touch target around the 32px circle. */
+  content: "";
+  position: absolute;
+  inset: -6px;
 }
 .q-suggest-use:active {
   background: var(--hover);

@@ -14371,11 +14371,13 @@ impl Inner {
         if meta.harness == HarnessKind::ClaudeCode && !settings.suggest_next_prompt() {
             return None;
         }
-        Some(rein_harness::PromptSuggestions::new(Arc::new(SuggestionPolicy {
-            settings,
-            gauge: self.limit_gauge.get().cloned(),
-            harness: meta.harness,
-        })))
+        Some(rein_harness::PromptSuggestions::new(Arc::new(
+            SuggestionPolicy {
+                settings,
+                gauge: self.limit_gauge.get().cloned(),
+                harness: meta.harness,
+            },
+        )))
     }
 
     /// Offers a suggestion the harness predicted on the thread's summary.
@@ -18678,7 +18680,8 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. } | HarnessEvent::PromptSuggestion { .. } => {}
+                HarnessEvent::CommandsAdvertised { .. } | HarnessEvent::PromptSuggestion { .. } => {
+                }
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again

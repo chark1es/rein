@@ -82,13 +82,13 @@ pub use fake::{
     SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
-pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
     OpenCodeHarness, OpenCodeParser, OpenCodeSession, config_content_for, detect_opencode,
     provider_config,
 };
+pub use prompt_suggestions::{PromptSuggestionPolicy, PromptSuggestions};
 pub use registry::{HarnessRegistry, builtin_adapters};
 
 /// How a harness kind drops rewound turns from its own history.

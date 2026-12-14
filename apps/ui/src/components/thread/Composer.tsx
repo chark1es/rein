@@ -432,7 +432,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     requestAnimationFrame(() => {
       const element = ref.current;
       if (!element) return;
-      element.focus();
+      // A tap is not keyboard navigation: no focus ring for the box it fills.
+      element.focus({ focusVisible: false } as FocusOptions);
       element.setSelectionRange(accepted.length, accepted.length);
       autosize();
     });
@@ -834,13 +835,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         onPointerDown={(event) => event.preventDefault()}
         onClick={acceptSuggestion}
         aria-label={t("suggestion.use")}
-        title={isPhone ? undefined : t("suggestion.useTitle")}
+        title={isPhone ? t("suggestion.use") : t("suggestion.useTitle")}
       >
         {isPhone ? (
-          <>
-            <ArrowRightIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
-            {t("suggestion.use")}
-          </>
+          <ArrowRightIcon className="q-icon s18" strokeWidth={1.75} aria-hidden />
         ) : (
           <kbd aria-hidden>Tab</kbd>
         )}

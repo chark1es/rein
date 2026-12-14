@@ -280,10 +280,9 @@ impl Harness for CodexHarness {
         let interrupt_requested = Arc::new(AtomicBool::new(false));
         // `thread/sample` is Codex 0.165's (ADR-143); an older app-server
         // samples nothing and is never asked for its experimental API.
-        let suggestions = spec
-            .prompt_suggestions
-            .clone()
-            .filter(|_| crate::prompt_suggestions::version_supported(self.kind(), &install.version));
+        let suggestions = spec.prompt_suggestions.clone().filter(|_| {
+            crate::prompt_suggestions::version_supported(self.kind(), &install.version)
+        });
 
         spawn_stdout_reader(
             stdout,
@@ -1183,7 +1182,9 @@ fn spawn_prompt_sample(
             .as_str()
             .and_then(crate::prompt_suggestions::clean)
         {
-            let _ = events_tx.send(HarnessEvent::PromptSuggestion { text }).await;
+            let _ = events_tx
+                .send(HarnessEvent::PromptSuggestion { text })
+                .await;
         }
     });
 }
@@ -1292,8 +1293,7 @@ fn spawn_stdout_reader(
                 let root = lock(&shared).session_id.clone();
                 if completed
                     && let Some(gate) = &suggestions
-                    && let Some((thread_id, turn_id)) =
-                        completed_root_turn(&value, root.as_deref())
+                    && let Some((thread_id, turn_id)) = completed_root_turn(&value, root.as_deref())
                     && gate.allow()
                 {
                     samples += 1;
@@ -2410,12 +2410,20 @@ done
         let closed = crate::PromptSuggestions::new(Arc::new(Switch(AtomicBool::new(false))));
         let (suggestions, frames) = turn_with_sampler("0.177.3", Some(closed)).await;
         assert!(suggestions.is_empty());
-        assert!(!frames.iter().any(|frame| frame["method"] == "thread/sample"));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/sample")
+        );
 
         let (suggestions, frames) =
             turn_with_sampler("0.164.0", Some(crate::PromptSuggestions::always())).await;
         assert!(suggestions.is_empty());
-        assert!(!frames.iter().any(|frame| frame["method"] == "thread/sample"));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/sample")
+        );
         let init = frames
             .iter()
             .find(|frame| frame["method"] == "initialize")

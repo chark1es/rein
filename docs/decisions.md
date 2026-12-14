@@ -10326,3 +10326,61 @@ page is the same at phone width; the existing group heading and row styles alrea
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
   state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
   its hello, so the mock account lists atlas once.
+
+## ADR-143: Suggested next prompt comes from the harness's own cached request
+
+**Status:** Accepted
+
+T3 Code shows a predicted next message in the empty composer after a Claude or Codex turn, taken
+with Tab or Right Arrow and dismissed with Escape. People asked for the same in rein.
+
+### Decision
+
+**The harness makes the prediction, the way T3 Code drives it, so it reuses the conversation's
+prompt cache.** rein's own text-generation model is not used: it would send the conversation
+uncached to another model.
+
+- **Claude Code** runs with `--prompt-suggestions` (stream-json print mode; checked against
+  2.1.341, the oldest build on hand that has it). After a turn's `result` the CLI writes a
+  `prompt_suggestion` frame; the parser turns it into `HarnessEvent::PromptSuggestion` unless a
+  prompt of rein's is already queued in the CLI or a newer turn is open. The CLI skips the first
+  turn and accounts near their limit itself.
+- **Codex** asks the app-server `thread/sample` with T3 Code's prompt, `expectedTurnId` and
+  `effort: "low"` after a root turn completes (not one the person stopped, not a subagent's).
+  `thread/sample` is experimental, so only a session that samples sends
+  `capabilities.experimentalApi` in `initialize`; Codex older than 0.165 is never asked. The
+  request runs on its own task with a 60 s limit; Codex refuses it once a newer turn started.
+- Other harnesses don't suggest. Old CLIs start as before, without suggestions, and Settings says
+  which versions are needed.
+
+**The daemon owns the policy through one gate.** `SessionSpec::prompt_suggestions` carries a
+`PromptSuggestions` gate (`None` = never). The daemon gives one to Claude Code and Codex threads
+that are not subagents; Claude Code only while the setting is on at session start (its flag is
+fixed for the process), Codex always (it asks before every sample, so the switch applies to a
+live session). The gate answers, without waiting, whether the machine's **Suggest next prompt**
+is on (`ThreadLifecycleSettings::suggest_next_prompt`, default on, mirrored in an atomic) and
+whether the account is near its limit. "Near" is `AccountLimitGauge`, read from the Usage page's
+cached reads (ADR-064/065) and never starting one: every OK account of that harness has a window
+other than credits at 90% or more, or a cooldown that has not ended. Nothing read yet is not near.
+
+**A suggestion is thread state in daemon memory.** `ThreadSummary::suggested_prompt` (`text` and
+the `turn_id` it followed) is set when the event arrives while no turn runs, nothing is queued,
+no limit holds the thread and the gate still allows it. Starting any turn clears it (it is
+cleared in `begin_turn_with_id`, which every send, queue promotion and provider-started turn goes
+through), as do a rewind, a harness switch and turning the setting off. It is never journalled; a
+restart drops it. An older client ignores the field; an older daemon never sends it.
+
+**The composer offers it as its placeholder.** Plain Tab or Right Arrow in an empty, focused box
+takes it; plain Escape dismisses it, in this device's memory, keyed by host, thread and turn. The
+keys are the editor's, not app shortcuts (docs/ux.md allows no bare global keys), so the keybinding
+registry does not hold them; the shortcuts dialog lists them under **While typing**. A desktop
+shows a Tab keycap button, the phone a **Use suggestion** button in the send button's slot. A
+polite live region reads each suggestion once per device.
+
+### Consequences
+
+- Each suggestion spends one cached request on the person's plan, as in T3 Code.
+- Every root Codex session on 0.165 or newer opts into Codex's experimental API surface, so that
+  turning the switch on reaches it without a restart.
+- The mock client offers demo suggestions after finished Claude Code and Codex turns.
+

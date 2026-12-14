@@ -1932,14 +1932,23 @@ mod tests {
     async fn only_a_cli_new_enough_is_started_with_prompt_suggestions() {
         let gate = || Some(crate::PromptSuggestions::always());
         let new = started_args(crate::prompt_suggestions::MIN_CLAUDE_VERSION, gate()).await;
-        assert!(new.iter().any(|arg| arg == "--prompt-suggestions"), "{new:?}");
+        assert!(
+            new.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{new:?}"
+        );
         // An older CLI would refuse the unknown flag and never start.
         let old = started_args("2.1.329", gate()).await;
         assert!(old.iter().any(|arg| arg == "stream-json"), "{old:?}");
-        assert!(!old.iter().any(|arg| arg == "--prompt-suggestions"), "{old:?}");
+        assert!(
+            !old.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{old:?}"
+        );
         // The setting off (no gate) never adds it.
         let off = started_args(crate::prompt_suggestions::MIN_CLAUDE_VERSION, None).await;
-        assert!(!off.iter().any(|arg| arg == "--prompt-suggestions"), "{off:?}");
+        assert!(
+            !off.iter().any(|arg| arg == "--prompt-suggestions"),
+            "{off:?}"
+        );
     }
 
     /// A fake CLI that logs every frame it receives and answers a control

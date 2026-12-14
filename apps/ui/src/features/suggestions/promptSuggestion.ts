@@ -130,9 +130,7 @@ export function useOfferedSuggestion(
   const dismiss = useCallback(() => {
     if (turnId !== null) dismissSuggestion(host, threadId, turnId);
   }, [host, threadId, turnId]);
-  return offered
-    ? { text: suggestion.text, key, dismiss }
-    : { text: null, key: null, dismiss };
+  return offered ? { text: suggestion.text, key, dismiss } : { text: null, key: null, dismiss };
 }
 
 /**

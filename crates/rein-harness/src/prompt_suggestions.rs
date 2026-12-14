@@ -132,7 +132,10 @@ mod tests {
 
     #[test]
     fn cleans_suggestions() {
-        assert_eq!(clean("  run the tests \n").as_deref(), Some("run the tests"));
+        assert_eq!(
+            clean("  run the tests \n").as_deref(),
+            Some("run the tests")
+        );
         assert_eq!(clean("   "), None);
         assert_eq!(clean("Delegated task finished: ..."), None);
         assert_eq!(clean(&"a".repeat(MAX_SUGGESTION_CHARS + 1)), None);

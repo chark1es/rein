@@ -3,6 +3,18 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **Suggested next prompt.** After a Claude Code or Codex turn finishes, the empty composer shows
+  the message you're likely to send next, in place of its placeholder. Press Tab or Right Arrow
+  to take it into the box, or Escape to dismiss it; on a phone, tap **Use suggestion**. Nothing
+  is sent until you send it. Each suggestion is one cached request against your plan, made the
+  way the harness itself makes it, and skipped near your account's limits. Turn it off per
+  computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
+  0.165 or newer; older versions don't suggest.
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers
