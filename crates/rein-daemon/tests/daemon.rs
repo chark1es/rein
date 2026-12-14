@@ -687,6 +687,7 @@ async fn hello_says_this_machines_load() {
     let missing = client
         .request(ClientRequest::ForceStopAgent {
             thread_id: rein_protocol::ThreadId::new("thr_missing"),
+            agent_id: None,
         })
         .await;
     assert!(missing.is_err(), "{missing:?}");

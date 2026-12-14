@@ -132,23 +132,34 @@ pub(crate) fn disk_grade(previous: LoadLevel, sample: &Sample) -> Option<LoadLev
 }
 
 /// The volume that earns disk its level, with that level: the worst graded,
-/// and of those the one with the least free space. Its figures are the ones
-/// shown, so a warning never quotes a healthy volume's free space.
+/// and of those the one nearest its own warning line (free space over the
+/// space at which it warns). Its figures are the ones shown, so a warning
+/// never quotes a healthy volume's free space. That holds while a warning
+/// clears too: with every volume graded fine again, the one that warned is
+/// still the nearest to its line, where a small healthy volume may well have
+/// less free space.
 pub(crate) fn worst_volume(previous: LoadLevel, sample: &Sample) -> Option<(LoadLevel, Volume)> {
     sample
         .volumes
         .iter()
         .filter(|volume| volume.total > 0)
         .map(|volume| {
+            let elevated = share_or_cap(volume.total, DISK_ELEVATED_SHARE, DISK_ELEVATED_CAP);
             let level = below(
                 previous,
                 volume.free,
-                share_or_cap(volume.total, DISK_ELEVATED_SHARE, DISK_ELEVATED_CAP),
+                elevated,
                 share_or_cap(volume.total, DISK_SEVERE_SHARE, DISK_SEVERE_CAP),
             );
-            (level, *volume)
+            (level, *volume, elevated.max(1))
         })
-        .max_by(|(left, a), (right, b)| left.cmp(right).then(b.free.cmp(&a.free)))
+        .max_by(|(left, a, a_line), (right, b, b_line)| {
+            // a.free / a_line against b.free / b_line, without rounding.
+            let a_ratio = u128::from(a.free) * u128::from(*b_line);
+            let b_ratio = u128::from(b.free) * u128::from(*a_line);
+            left.cmp(right).then(b_ratio.cmp(&a_ratio))
+        })
+        .map(|(level, volume, _)| (level, volume))
 }
 
 /// CPU's level: load per core, while the CPUs are nearly all busy.
@@ -572,6 +583,37 @@ mod tests {
             Some(5 * GIB)
         );
         assert_eq!(worst_volume(LoadLevel::None, &Sample::default()), None);
+    }
+
+    #[test]
+    fn a_clearing_disk_warning_keeps_quoting_the_volume_it_was_about() {
+        // The 1 TiB volume warned and is recovering: 20 GiB free is past its
+        // 10 GiB line, so every volume grades fine. The small 4 GiB volume
+        // has less free space (1 GiB) but is far from its own line, so the
+        // clearing notice still quotes the large one.
+        let clearing = Sample {
+            volumes: vec![
+                Volume {
+                    free: GIB,
+                    total: 4 * GIB,
+                },
+                Volume {
+                    free: 20 * GIB,
+                    total: 1024 * GIB,
+                },
+            ],
+            ..Sample::default()
+        };
+        assert_eq!(
+            worst_volume(LoadLevel::Elevated, &clearing),
+            Some((
+                LoadLevel::None,
+                Volume {
+                    free: 20 * GIB,
+                    total: 1024 * GIB,
+                }
+            ))
+        );
     }
 
     #[test]

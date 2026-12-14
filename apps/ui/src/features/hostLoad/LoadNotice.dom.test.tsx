@@ -94,6 +94,48 @@ describe("SidebarLoadNotice", () => {
     await waitFor(() => expect(screen.getByText("Stopped")).toBeTruthy());
   });
 
+  it("stops one agent run, and the agent that replaces it on that thread can be stopped too", async () => {
+    const run = (agentId: string): HostLoad => ({
+      ...shortMemory,
+      agents: [
+        { thread_id: "t_big", harness: "claude_code", agent_id: agentId, memory_bytes: 4 * GIB },
+      ],
+    });
+    act(() => setHostLoad("local", run("r.1")));
+    render(<SidebarLoadNotice />);
+    fireEvent.click(screen.getByRole("button", { name: "Show the agents using the most" }));
+    const stopA = () =>
+      screen.getByRole("button", { name: "Stop the agent of Fix the flaky login test" });
+    fireEvent.click(stopA());
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        type: "force_stop_agent",
+        thread_id: "t_big",
+        agent_id: "r.1",
+      }),
+    );
+    await waitFor(() => expect(stopA().textContent).toBe("Stopped"));
+    expect((stopA() as HTMLButtonElement).disabled).toBe(true);
+
+    // A queued message started agent B on the same thread, and the next
+    // sample names it with no empty list in between: B is not "Stopped".
+    act(() => setHostLoad("local", run("r.2")));
+    const stopB = stopA();
+    expect(stopB.textContent).toBe("Stop");
+    expect((stopB as HTMLButtonElement).disabled).toBe(false);
+    request.mockClear();
+    fireEvent.click(stopB);
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        type: "force_stop_agent",
+        thread_id: "t_big",
+        agent_id: "r.2",
+      }),
+    );
+  });
+
   it("names the computer while more than one is connected", () => {
     const current = store.getState();
     store.setState({
@@ -223,5 +265,24 @@ describe("RowLoadMark", () => {
     const marks = container.querySelectorAll("[data-load-mark]");
     expect(marks).toHaveLength(1);
     expect(marks[0]?.getAttribute("aria-label")).toMatch(/Using 4\s?GB while memory is short/);
+  });
+
+  it("does not say memory is short on a CPU-only overload's first sample", () => {
+    // Only the CPU is overloaded, and the first sample has no rate yet: the
+    // computer ranks by memory, which is fine.
+    act(() =>
+      setHostLoad("local", {
+        memory: "none",
+        disk: "none",
+        cpu: "severe",
+        since: { cpu: "2026-12-14T15:00:00Z" },
+        agents: [{ thread_id: "t_big", harness: "claude_code", memory_bytes: 4 * GIB }],
+        agents_by: "memory",
+      }),
+    );
+    const { container } = render(<RowLoadMark rowId="t_big" />);
+    const label = container.querySelector("[data-load-mark]")?.getAttribute("aria-label") ?? "";
+    expect(label).toMatch(/^Using 4\s?GB of memory while the computer is overloaded$/);
+    expect(label).not.toMatch(/memory is short/);
   });
 });

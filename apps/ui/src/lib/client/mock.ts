@@ -2730,6 +2730,16 @@ class MockDaemon {
         });
         return;
       case "force_stop_agent": {
+        // A stop chosen for an agent that has since been replaced is refused.
+        const named = this.hostLoad?.agents.find((agent) => agent.thread_id === body.thread_id);
+        if (body.agent_id !== undefined && named && named.agent_id !== body.agent_id) {
+          this.err(
+            frame.id,
+            "conflict",
+            "That agent already ended; the thread's newer agent was left running.",
+          );
+          return;
+        }
         this.ok(frame.id, { type: "ack" });
         // The stopped agent no longer counts once the machine reads again.
         const load = this.hostLoad;
@@ -7466,8 +7476,13 @@ function mockHostLoad(): HostLoad {
     memory_available_bytes: 640 * 1024 ** 2,
     disk_free_bytes: 7 * 1024 ** 3,
     agents: [
-      { thread_id: "thr_a", harness: "claude_code", memory_bytes: 4.5 * 1024 ** 3 },
-      { thread_id: "thr_d", harness: "codex", memory_bytes: 1.25 * 1024 ** 3 },
+      {
+        thread_id: "thr_a",
+        harness: "claude_code",
+        agent_id: "demo.1",
+        memory_bytes: 4.5 * 1024 ** 3,
+      },
+      { thread_id: "thr_d", harness: "codex", agent_id: "demo.1", memory_bytes: 1.25 * 1024 ** 3 },
     ],
     agents_by: "memory",
   };

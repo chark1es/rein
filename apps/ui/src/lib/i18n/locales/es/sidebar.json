@@ -388,6 +388,7 @@
     "swipeHint": "Desliza el aviso a un lado para ocultarlo hasta que se resuelva.",
     "pillLabel": "{{title}}. {{details}}. Mostrar detalles",
     "rowMemory": "Usa {{size}} con poca memoria",
+    "rowMemoryOverloaded": "Usa {{size}} de memoria con el ordenador sobrecargado",
     "rowCpu_one": "Usa {{cores}} núcleo con el ordenador sobrecargado",
     "rowCpu_other": "Usa {{cores}} núcleos con el ordenador sobrecargado",
     "rowCpu_many": "Usa {{cores}} núcleos con el ordenador sobrecargado"

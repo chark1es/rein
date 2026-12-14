@@ -19,10 +19,13 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::ForceStopAgent { thread_id } => conn
+        ClientRequest::ForceStopAgent {
+            thread_id,
+            agent_id,
+        } => conn
             .state
             .manager
-            .force_stop_agent(&thread_id)
+            .force_stop_agent(&thread_id, agent_id.as_deref())
             .await
             .map(|()| ResponseBody::Ack)
             .map_err(crate::threads::ManagerError::into_proto),

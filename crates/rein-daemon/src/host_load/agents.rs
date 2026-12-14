@@ -32,6 +32,8 @@ pub(crate) struct Root {
     pub thread_id: ThreadId,
     pub harness: HarnessKind,
     pub pid: u32,
+    /// The session's agent id ([`super::agent_id`]).
+    pub agent_id: String,
 }
 
 /// What one agent's tree used at one sample.
@@ -39,6 +41,7 @@ pub(crate) struct Root {
 pub(crate) struct Usage {
     pub thread_id: ThreadId,
     pub harness: HarnessKind,
+    pub agent_id: String,
     pub memory_bytes: u64,
     /// Cores in use since the last sample; `None` on the first.
     pub cpu_cores: Option<f64>,
@@ -128,6 +131,7 @@ pub(crate) fn attribute(
         usage.push(Usage {
             thread_id: root.thread_id.clone(),
             harness: root.harness,
+            agent_id: root.agent_id.clone(),
             memory_bytes,
             cpu_cores: elapsed_ms.map(|elapsed| cpu_delta_ms as f64 / elapsed as f64),
         });
@@ -212,6 +216,7 @@ pub(crate) fn heaviest(usage: &[Usage], by: rein_protocol::LoadMeasure) -> Vec<L
         .map(|usage| LoadAgent {
             thread_id: usage.thread_id.clone(),
             harness: usage.harness,
+            agent_id: Some(usage.agent_id.clone()),
             memory_bytes: round_coarsely(usage.memory_bytes),
             cpu_cores: usage.cpu_cores.map(round_cores),
         })
@@ -309,6 +314,7 @@ mod tests {
             thread_id: ThreadId::new(thread),
             harness: HarnessKind::ClaudeCode,
             pid,
+            agent_id: format!("{thread}.1"),
         }
     }
 
@@ -390,6 +396,7 @@ mod tests {
         let usage = |thread: &str, memory_mib: u64, cores: Option<f64>| Usage {
             thread_id: ThreadId::new(thread),
             harness: HarnessKind::Codex,
+            agent_id: format!("{thread}.1"),
             memory_bytes: memory_mib * MIB,
             cpu_cores: cores,
         };

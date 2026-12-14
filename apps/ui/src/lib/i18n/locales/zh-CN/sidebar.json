@@ -368,6 +368,7 @@
     "swipeHint": "将提示滑到一旁，可隐藏到恢复正常为止。",
     "pillLabel": "{{title}}。{{details}}。显示详情",
     "rowMemory": "内存不足时占用了 {{size}}",
+    "rowMemoryOverloaded": "电脑负载过高时占用了 {{size}} 内存",
     "rowCpu_other": "电脑负载过高时占用了 {{cores}} 个核心"
   }
 }

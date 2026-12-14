@@ -368,6 +368,7 @@
     "swipeHint": "通知を横にスワイプすると、解消するまで隠せます。",
     "pillLabel": "{{title}}。{{details}}。詳細を表示",
     "rowMemory": "メモリ不足の中で {{size}} を使用中",
+    "rowMemoryOverloaded": "負荷が高い中で {{size}} のメモリを使用中",
     "rowCpu_other": "負荷が高い中で {{cores}} コアを使用中"
   }
 }

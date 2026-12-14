@@ -18,10 +18,15 @@ export function RowLoadMark({ rowId }: { rowId: string }) {
   const agent = useLoadCulprit(rowId, front);
   if (!agent) return null;
   // The figure the computer ranked its agents by, as the notice's list shows.
-  const byCpu = showsCpu(culpritLoad(getHostLoads(), rowId, front), agent);
+  const load = culpritLoad(getHostLoads(), rowId, front);
+  const byCpu = showsCpu(load, agent);
+  // Ranked by memory with memory fine: the computer is overloaded and has no
+  // CPU rate yet (its first sample). Say what it uses, not that memory is short.
   const label = byCpu
     ? t("load.rowCpu", { count: agent.cpu_cores, cores: formatNumber(agent.cpu_cores ?? 0) })
-    : t("load.rowMemory", { size: formatSize(agent.memory_bytes) });
+    : t(load?.memory === "none" ? "load.rowMemoryOverloaded" : "load.rowMemory", {
+        size: formatSize(agent.memory_bytes),
+      });
   const Icon = byCpu ? CpuIcon : MemoryStickIcon;
   return (
     <span className="q-row-load" role="img" aria-label={label} title={label} data-load-mark="">

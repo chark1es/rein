@@ -10416,7 +10416,8 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   least elevated", "at least severe", "at most elevated", "none"), so readings that alternate
   between elevated and severe still raise elevated. Each kind's problem is dated when it leaves
   none (`since`), and the date survives elevated ↔ severe. Disk quotes the free space of the
-  volume that earned its level (the worst graded, then the least free), never a healthier one.
+  volume that earned its level (the worst graded, then the nearest its own warning line, by free
+  space over that line, which still finds it while the warning clears), never a healthier one.
 - **Agents are attributed by process tree** (`agents.rs`, pure): the harness's pid is read once
   as its session goes live (`HarnessSession::process_id`, kept on the live slot with the OS's
   start time for it). While memory or CPU is elevated, and only then, the sampler reads the process
@@ -10450,6 +10451,21 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   hold lasts until the pump's exit handling detaches the dead session (30 s at most), then the
   held turn moves to a fresh session. The OS calls sit behind an `AgentKiller` trait, so tests
   drive the stuck-turn path with a fake.
+- **A force stop names one agent run.** Each `LoadAgent` carries an opaque `agent_id` (this
+  daemon run's random nonce plus the thread's session generation; generations restart with the
+  daemon, so the nonce keeps an old id from naming a later agent). The client sends it back in
+  `ForceStopAgent`, and under the record lock the daemon refuses with a conflict ("that agent
+  already ended") when another session is live on the thread; with none live it stays a no-op.
+  The UI keys "Stopping"/"Stopped" by that run, so the agent a queued message starts on the same
+  thread is never shown as stopped. Both fields are optional: an older client stops whatever
+  runs, and an older daemon's agents are told apart by thread.
+- **Retiring a session that cannot resume owes its history.** The idle reaper (ADR-123) never
+  ends a session whose harness cannot load or resume it; a force stop has to. So before it
+  retires such a session (a clean retirement) or ends its processes (a forced exit), it sets the
+  durable `handoff_pending` flag, as a harness switch does, and the next turn opens with the
+  bounded handoff of the journaled history. The flag is set under the record lock while the hold
+  keeps turns off the session, and saved before a turn can clear it; a kill that is refused
+  takes it back.
 - **OOM protection on Linux: only agents move.** Every harness is spawned with
   `oom_score_adj` 300, written in the child between fork and exec (`agent_process::as_agent`,
   next to `process_group(0)`), so the harness and everything it ever starts (MCP servers during

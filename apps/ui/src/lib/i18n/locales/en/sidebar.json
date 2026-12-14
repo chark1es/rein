@@ -378,6 +378,7 @@
     "swipeHint": "Swipe the notice aside to hide it until it clears.",
     "pillLabel": "{{title}}. {{details}}. Show details",
     "rowMemory": "Using {{size}} while memory is short",
+    "rowMemoryOverloaded": "Using {{size}} of memory while the computer is overloaded",
     "rowCpu_one": "Using {{cores}} core while the computer is overloaded",
     "rowCpu_other": "Using {{cores}} cores while the computer is overloaded"
   }

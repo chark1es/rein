@@ -73,12 +73,28 @@ function rowIdOf(machine: MachineKey, threadId: string, front: MachineKey | null
   return machine === front ? threadId : scopedThreadId(machine, threadId);
 }
 
-/** Force-stops one agent on its own computer; says so if it fails. */
-async function forceStop(rowId: string, title: string): Promise<boolean> {
+/**
+ * One agent run: a later agent on the same thread is another. An older
+ * computer names no run, so its agents are told apart by thread only.
+ */
+export function agentKey(agent: LoadAgent): string {
+  return agent.agent_id === undefined ? agent.thread_id : `${agent.thread_id}\u0000${agent.agent_id}`;
+}
+
+/**
+ * Force-stops one agent on its own computer; says so if it fails. The
+ * computer refuses when that agent has already ended, so a stop chosen from
+ * an older list never ends the agent that replaced it.
+ */
+async function forceStop(rowId: string, agent: LoadAgent, title: string): Promise<boolean> {
   const { client, threadId } = threadTarget(rowId);
   if (!client) return false;
   try {
-    await client.request({ type: "force_stop_agent", thread_id: threadId });
+    await client.request(
+      agent.agent_id === undefined
+        ? { type: "force_stop_agent", thread_id: threadId }
+        : { type: "force_stop_agent", thread_id: threadId, agent_id: agent.agent_id },
+    );
     return true;
   } catch (error) {
     const proto = toProtoError(error);
@@ -200,10 +216,12 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
   ).split("\u0000");
   const [stopping, setStopping] = useState<string | null>(null);
   const [stopped, setStopped] = useState<ReadonlySet<string>>(new Set());
-  // An agent the computer no longer names is forgotten.
+  // Keyed by agent run, not thread: the agent that replaces a stopped one on
+  // the same thread can be stopped too. One the computer no longer names is
+  // forgotten.
   useEffect(() => {
     setStopped((before) => {
-      const named = new Set(agents.map((agent) => agent.thread_id));
+      const named = new Set(agents.map(agentKey));
       const kept = new Set([...before].filter((id) => named.has(id)));
       return kept.size === before.size ? before : kept;
     });
@@ -235,7 +253,8 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
               const title =
                 titles[index] || t("load.agentOf", { harness: harnessLabel(agent.harness) });
               const rowId = rowIdOf(target.machine, agent.thread_id, front);
-              const done = stopped.has(agent.thread_id);
+              const key = agentKey(agent);
+              const done = stopped.has(key);
               // The figure the computer ranked by, so the list reads in order.
               const amount =
                 showsCpu(target.load, agent) && agent.cpu_cores !== undefined
@@ -245,7 +264,7 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                     })
                   : formatSize(agent.memory_bytes);
               return (
-                <li key={agent.thread_id} className="q-load-agent">
+                <li key={key} className="q-load-agent">
                   <button
                     type="button"
                     className="q-load-agent-title"
@@ -258,13 +277,13 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                   <button
                     type="button"
                     className="q-btn secondary q-load-stop"
-                    disabled={done || stopping === agent.thread_id}
+                    disabled={done || stopping === key}
                     aria-label={t("load.stopLabel", { title })}
                     onClick={() => setConfirm({ agent, title })}
                   >
                     {done
                       ? t("load.stopped")
-                      : stopping === agent.thread_id
+                      : stopping === key
                         ? t("load.stopping")
                         : t("load.stop")}
                   </button>
@@ -292,11 +311,14 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
         onConfirm={() => {
           if (!confirm) return;
           const { agent, title } = confirm;
-          setStopping(agent.thread_id);
-          void forceStop(rowIdOf(target.machine, agent.thread_id, front), title).then((ok) => {
-            setStopping(null);
-            if (ok) setStopped((before) => new Set([...before, agent.thread_id]));
-          });
+          const key = agentKey(agent);
+          setStopping(key);
+          void forceStop(rowIdOf(target.machine, agent.thread_id, front), agent, title).then(
+            (ok) => {
+              setStopping((now) => (now === key ? null : now));
+              if (ok) setStopped((before) => new Set([...before, key]));
+            },
+          );
         }}
       />
     </div>

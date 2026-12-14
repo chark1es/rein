@@ -34,7 +34,13 @@ seconds, its processes are killed, but only after rein confirms the process is s
 (a process the system cannot confirm is left alone, and Stop says it could not end it). A
 message you queued behind the stopped turn is not lost: it waits until the old agent is gone and
 then runs once, on a fresh agent. The thread stays, and your next message there starts the
-agent again where the conversation left off. The thread's row in the list carries a small memory
+agent again where the conversation left off. A harness that cannot pick a conversation up again
+(an ACP agent without session load or resume) gets the thread's earlier messages with that next
+message instead, as after switching harness.
+
+Each Stop is for the one agent you chose. If a queued message has already started a new agent on
+that thread by the time you confirm (or another device stopped the old one first), nothing is
+stopped and rein says that agent already ended; the new agent's own Stop works as usual. The thread's row in the list carries a small memory
 (or CPU) mark while its agent is one of those named, even while the notice is hidden.
 
 ## Hiding it

@@ -352,6 +352,14 @@ pub enum ClientRequest {
     ForceStopAgent {
         /// Thread whose agent should stop.
         thread_id: ThreadId,
+        /// The agent the person chose: its [`crate::LoadAgent::agent_id`].
+        /// When another agent has replaced it on the thread since, nothing is
+        /// stopped and the request is refused as a conflict ("that agent
+        /// already ended"). Absent from older clients, which stop whichever
+        /// agent the thread runs now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<String>,
     },
     /// Answer a harness approval request.
     RespondApproval {

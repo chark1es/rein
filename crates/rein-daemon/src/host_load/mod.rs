@@ -42,6 +42,17 @@ pub(crate) const DETAIL_GAP: Duration = Duration::from_secs(30);
 /// not stat them all every few seconds.
 const MAX_PATHS: usize = 32;
 
+/// This daemon run's part of every agent id. A thread's session generations
+/// start again after a restart, so the run is what keeps an id from an older
+/// run from naming a later agent.
+static AGENT_RUN: std::sync::LazyLock<u64> = std::sync::LazyLock::new(rand::random);
+
+/// The [`rein_protocol::LoadAgent::agent_id`] of a thread's session
+/// `generation` on this daemon run: one agent, never the one after it.
+pub(crate) fn agent_id(generation: u64) -> String {
+    format!("{:016x}.{generation}", *AGENT_RUN)
+}
+
 /// The live threads' harness processes.
 #[async_trait]
 pub(crate) trait AgentSource: Send + Sync {
@@ -431,11 +442,13 @@ mod tests {
                     thread_id: ThreadId::new("t_small"),
                     harness: HarnessKind::Codex,
                     pid: 10,
+                    agent_id: agent_id(1),
                 },
                 Root {
                     thread_id: ThreadId::new("t_big"),
                     harness: HarnessKind::ClaudeCode,
                     pid: 20,
+                    agent_id: agent_id(1),
                 },
             ])),
             Arc::new(NoVolumes),

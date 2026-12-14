@@ -72,6 +72,14 @@ pub struct LoadAgent {
     pub thread_id: ThreadId,
     /// The harness running it.
     pub harness: HarnessKind,
+    /// Opaque id of this one agent run (the thread's harness session) on this
+    /// daemon: a later agent on the same thread has another. A client sends it
+    /// back with [`crate::ClientRequest::ForceStopAgent`], so a stop chosen
+    /// from an older sample can never end the agent that replaced it. Absent
+    /// from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<String>,
     /// Resident memory of the harness and every process it started, rounded
     /// coarsely (to within an eighth) so ordinary growth sends nothing.
     #[ts(type = "number")]
