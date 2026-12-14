@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **MCP Apps in threads.** A tool that comes with an MCP App now shows it under the tool call, on
+  the desktop, the phone and the web app, also through rein-connect. The app runs sandboxed with
+  only the network it declared, can call only its own server's tools as far as the thread could,
+  and asks you before a tool that changes things, a link or a message to the thread. Turn a
+  server's apps off in Settings → MCP. See [docs/mcp.md](docs/mcp.md#mcp-apps).
+- **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
+  "$5 and $10" stay text, and copying keeps the TeX. Turn it off in Settings → Appearance. It loads
+  only when a reply has math.
+
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
   per mode (page, sidebar, text, accent); rein works out the rest and keeps metadata, links and
@@ -22,6 +31,9 @@ All notable changes to rein are recorded here. The format follows
   the title bar with the open thread's computer colour.
 
 ### Changed
+
+- MCP tool hints (`readOnlyHint` and the rest) now use MCP's spelling: a server's read-only hint
+  was being dropped, and harnesses never saw rein's own.
 
 - **The new-thread screen looks like T3 Code's on desktop and phone.** The heading asks "What
   should we build in ‹project›?" with the project as an inline picker (a search list on desktop),

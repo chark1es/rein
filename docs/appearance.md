@@ -125,6 +125,15 @@ can keep a colour, and the app never sends a colour to one that has not.
 Background images and publishing a theme for others to pick (T3 Code's environment themes and
 `t3 theme`) are not part of rein yet. Both are noted in ADR-150.
 
+## Math in replies
+
+Replies and Markdown previews typeset LaTeX with KaTeX: `$…$` and `\(…\)` inline, `$$…$$`,
+`\[…\]` and ```` ```math ```` fences as display math. Prices stay text (`$5 and $10`), and `\$` is
+a dollar. Nothing inside code is math. Copying gives back the TeX as written. Turn it off on this
+device with **Math in replies**; replies then show the TeX as it is. Sent prompts are never
+typeset. KaTeX is not in the startup bundle: it loads the first time a reply could hold math
+(ADR-149).
+
 ## How it works
 
 - `apps/ui/src/lib/theme/palette.ts` derives a theme's tokens from its seeds and checks them. It is

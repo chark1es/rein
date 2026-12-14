@@ -314,13 +314,52 @@ may ask, it does not grant access. User devices are refused `secure_mcp` outrigh
 Phones are clients and never run servers or hold shares. Revocation of a sibling daemon is
 noticed on the next relay event, not instantly.
 
+## MCP Apps
+
+A server that follows the [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) extension
+(revision 2026-01-26) can give a tool a view: `_meta.ui.resourceUri` names a `ui://` resource whose
+contents are HTML (`text/html;profile=mcp-app`). rein shows that view inline under the tool call,
+on the desktop, the phone and the web app, and through the relay
+([ADR-149](decisions.md#adr-149-mcp-apps-render-inline-through-the-hub-math-in-replies-loads-lazily)).
+
+- **The hub forwards it.** `_meta` on tools, results and resource contents now passes through the
+  hub untouched. When a harness calls a tool with a view under a thread's token, the hub remembers
+  the call for that thread; when the harness reports the finished call, the daemon attaches the app
+  (server, tool, resource, bounded arguments and result) to it as `ToolCall.mcp_app`, and the journal
+  keeps it. Tools marked app-only (`_meta.ui.visibility: ["app"]`) are not listed to the model and
+  a harness cannot call them.
+- **The daemon reads the view.** `ReadAppDocument` fetches the resource from the server, only when
+  one of that server's tools declares it, at most 5 MiB, in parts that each fit one transport frame.
+- **It runs sandboxed.** The frame has `sandbox="allow-scripts allow-forms"` (no same origin, no
+  popups, no top navigation). Its policy allows only the origins the app declared in
+  `_meta.ui.csp`; an app that declared none gets no network. The `allow` attribute lists only the
+  device features it asked for in `_meta.ui.permissions`. If the app leaves its page, it is stopped.
+- **The bridge.** The app talks JSON-RPC over `postMessage`. rein answers `ui/initialize` (theme,
+  colours, width, locale), sends the call's arguments and result, follows `size-changed` and sends
+  theme and width changes. An app may call `tools/call` and `resources/read` on its own server
+  only, under the thread's scope, and only tools whose visibility includes `app`. A tool that is
+  not annotated read-only, a link (`ui/open-link`) and a message to the thread (`ui/message`) each
+  wait for your yes in a bar above the app. Messages over 1 MiB, unknown methods and malformed
+  messages get a JSON-RPC error. Full screen, `ui/update-model-context` and downloads are not
+  offered.
+
+### Turning apps off
+
+Each server's page in Settings → MCP has an **Apps** switch (**Show its apps in threads**). It is
+on by default and applies to this computer's threads only (it is stored in `mcp.db`, beside the
+synced definition, not in it). With it off the tools still run; their views are not recorded or
+served (`SetAppsEnabled`). A server waiting for its synced secrets cannot be switched, like its other
+switches. An older daemon sends no switch, and the page hides it.
+
 ## Protocol operations
 
 `ClientRequest::Mcp { request }` carries every operation:
 
 `ListServers`, `Upsert`, `Remove`, `SetEnabled`, `Import`, `ApplyImport`, `ResolveConflict`,
 `Share`, `Unshare`, `PendingApprovals`, `RespondApproval`, `ListTools`, `TestCall`,
-`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`.
+`ListOutsideAgents`, `RevokeOutsideAgent`, `AgentTools`, `SetAgentToolsEnabled`, and for MCP Apps
+`SetAppsEnabled`, `ReadAppDocument`, `GetAppTool`, `CallAppTool` and `ReadAppResource` (the last
+four name a thread; its harness's scope applies, and only `CallAppTool` needs the `approve` scope).
 
 The legacy `McpList`, `McpUpsert` and `McpRemove` requests are mapped onto `ListServers`, `Upsert`
 and `Remove` for older clients. Responses use `McpServers`, `McpServer`, `McpImportPreview`,
@@ -372,6 +411,9 @@ and subagents until they are stopped, so a thread waiting only on those offers n
 
 - `crates/rein-mcp/tests/mcp_stdio.rs` starts a real stdio MCP fixture process behind the HTTP hub
   and covers auth, negotiation, namespacing, tool calls, resources, prompts and token scopes.
+- `crates/rein-mcp/tests/mcp_apps.rs` runs the fixture with `--apps` and covers `_meta`
+  forwarding, app-only tools, remembering a call per thread, the document in parts, which tools an
+  app may call, and the per-server switch.
 - `crates/rein-daemon/tests/mcp.rs` covers the protocol operations, secret non-leakage in the
   SQLite registry and views, and two daemons proxying a shared server over the encrypted tunnel.
 - `crates/rein-daemon/tests/mcp_peering.rs` boots two daemons with no hand-built tunnel, shares a
