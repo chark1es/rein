@@ -116,9 +116,24 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
 - **Policy is the other computer's.** The harness must be installed there and
   the model, effort and fast tier must be ones its lists offer; its nesting
   limit, default budgets and budget enforcement apply. The child runs in the
-  parent's permission mode, full access included, unless that computer's owner
-  set a lower limit for other computers' children. It only lets a computer
-  see, stop or answer the children that computer started.
+  parent's permission mode for the turn that asked, full access included, on
+  every run: a follow-up takes the parent's mode as it is then, so one asked
+  from a supervised turn never resumes the child at full access. There is no
+  per-computer limit yet; no setting lets a computer's owner cap what other
+  computers' children run with. It only lets a computer see, stop or answer
+  the children that computer started.
+- **Sign-ins.** When the parent's turn runs for an outside agent's sign-in, the
+  parent's computer checks the sign-in is still live right before it sends a
+  spawn or follow-up, and sends nothing when it was revoked. Only the
+  sign-in's client travels. The other computer cannot check it again, so it
+  honours it for that run alone: a resume after a usage limit, or anything
+  else that would start later under it, is refused there, and a run that
+  stops at a usage limit ends as failed saying so. Continue it with a
+  follow-up.
+- **Naming a computer or project.** An exact host id, machine id, project id
+  or path wins; a name is used only when one computer or project has it, and
+  a shared name is refused with the ids to choose from. This computer's own
+  name or machine id means here.
 - **Folder.** `workspace` (a project's name, id or path there, or `":new"` for
   a new folder there), else that computer's one checkout of the parent's
   repository, else the project at the same place under home, else a new folder
@@ -139,6 +154,9 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   answer is refused rather than lost.
 - **Stop.** Cancel stops it there. If that computer is out of reach the record
   is stopped here at once and the stop is sent when it answers again.
+- **Its own subagents after it returns.** A child that finishes while a rein
+  subagent it started is still running keeps the link up, and that
+  subagent's questions keep asking on the parent's card until it ends.
 - **Its own subagents.** The subagents the child runs itself there (its
   harness's own and the rein subagents it spawns) come with every update and
   are kept on the parent's record (`SubagentView.remote.native_subagents` and
@@ -227,6 +245,10 @@ own, as one list, the way T3 Code's panel does:
 - selecting a row shows its details: for rein's children the budget, workspace
   and **Open thread**; for the harness's own the task, final report,
   **Open transcript** and **Stop**;
+- a rein child's own subagents (its harness's and the rein subagents it
+  started) are listed under it, on this computer as on another; their
+  questions ask on this thread's card too, naming them, and an answer there
+  reaches them;
 - a finished rein child's details offer **Follow up**: a message that its
   thread continues with (see [Follow-ups](#follow-ups)). The harness's own
   subagents are read-only, as in T3 Code: their details say to message the
@@ -236,7 +258,10 @@ own, as one list, the way T3 Code's panel does:
 list: its task, messages and tool calls, following it while it works. rein
 reads it from the harness's own record on the thread's computer (Claude's
 subagent transcript, Codex's child rollout), so it is there after a reload too.
-OpenCode keeps no such record.
+OpenCode keeps no such record. Only a subagent the thread's journal records is
+read, and where to look (its harness, session and start) comes from that
+record, never from the request. While it works, each read carries only what
+changed since the last one (a byte cursor), and the file is found once.
 
 When a session ends, or the daemon restarts, while one of its subagents is
 still marked working, the daemon writes it as stopped.
@@ -244,7 +269,15 @@ still marked working, the daemon writes it as stopped.
 In the conversation each subagent has one line where it was launched (a Claude
 subagent's line stands in for its `Agent` tool call). Hovering it shows the same
 card; **Open** opens a harness subagent's transcript, or rein's child's row.
-The phone sheet lists the same rows without the tree, with **Open transcript**.
+The phone sheet lists the same rows without the tree, with the same actions
+for each state (**Open thread** or **Open transcript**, **Cancel subagent**
+while it runs, **Follow up** once it finished), and a line that asks for a
+transcript opens it there too.
+
+The approval card names who asks: the subagent, and its harness, computer and
+folder rather than the parent's; what has not loaded yet is left out. Each of
+a harness's options sends its own decision, so a Deny or Cancel option denies
+or cancels.
 Workflow members are not grouped yet: rein has no workflows until ADR-152
 lands, and the tab will group a workflow's members then.
 
@@ -261,16 +294,21 @@ new run:
   `SubagentFinished`;
 - the budget starts over: turns, wall time and tokens count from the follow-up
   (the tokens already spent are kept as a base);
+- its result is that run's only: the text and usage after the follow-up
+  began, an empty answer included when the run only used tools;
+- it runs in the parent's mode as it is now, not the mode an earlier run had;
 - a worktree child's worktree is checked out again on its kept branch, and
   removed again when it settles; a child that was stopped or went over budget
-  lost its branch, so it is refused;
+  lost its branch, so it is refused. rein reuses or removes the folder only
+  when git has it registered as that child's worktree on its branch; anything
+  else at that path is refused and left as it is;
 - a child on another computer is followed up there (`follow_up` on the peer
   route), by that computer's daemon and policy; while the computer is out of
   reach the follow-up is refused and the record reads as before;
 - a subagent that is still working is refused: wait for it, or cancel it.
 
 The parent agent's follow-up inherits its calling turn's authority, as a spawn
-does. The harness's own subagents (Claude's `Agent`, Codex's `spawn_agent`,
+does: its mode and its grant (checked again before it is sent). The harness's own subagents (Claude's `Agent`, Codex's `spawn_agent`,
 OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
 
 ## Identity and visibility

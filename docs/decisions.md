@@ -10728,10 +10728,25 @@ permission mode, full access included: rein's own children here and on another c
 harness's own subagents, which run inside the parent's session under its mode and ask on its card
 with no extra restriction from rein. A child on another computer gets the mode the parent's
 daemon sends in the spawn, which that computer accepts because the request comes from one of the
-account's own daemons, by its key; the only limit it applies is its owner's own
-(`SubagentOptions::peer_mode_ceiling`, unset by default). An earlier draft capped a peer's child at
-accept-edits; that is gone. As in T3 Code, the mode is read when the child starts: changing the
-parent's mode later applies to the subagents it starts after that, not to running ones.
+account's own daemons, by its key. There is no per-computer limit yet: no setting lets an owner
+cap what other computers' children run with. The code keeps one hook for it
+(`SubagentOptions::peer_mode_ceiling`, always unset), which the target applies as
+`min(parent's mode for that turn, its own limit)` on every run. An earlier draft capped a peer's
+child at accept-edits; that is gone. As in T3 Code, the mode is read when a run starts: changing
+the parent's mode later applies to the runs that start after that, not to running ones. Every run
+takes it afresh, a follow-up's too, so a follow-up asked from a supervised turn never resumes a
+child that once ran with full access at full access.
+
+**A grant travels by identity, and lasts one run there.** The mode sent is the parent thread's
+mode held to the calling turn's grant ceiling (an outside agent's sign-in). The parent's daemon
+checks that grant is still live just before it sends a spawn or a follow-up, and sends nothing
+when it was revoked. Only the grant's client id travels; its token family stays on the parent's
+computer, which is the only one that can check it. The target therefore vouches for it for the run
+it was sent with only: it opens a `peer:` grant family for that run (`ThreadManager::
+open_peer_grant`) and closes it when the run's turn ends. Work that would start later under it
+(an auto-resume after a usage limit, a restart's continuation, anything the child's tools armed)
+meets the closed family at delivery and is refused like a revoked grant's; a run paused on a usage
+limit ends as failed with that reason instead of waiting for a resume that cannot come.
 
 **The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
 agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
@@ -10808,13 +10823,45 @@ reach the record is stopped here at once and owes the stop, which the link sends
 computer answers again (T3 Code's owed stop); the parent's view keeps the outcome it saw.
 
 **App.** The Delegate dialog lists the parent's computer and every other connected computer, each
-enabled only while it is online, switched on, on the account (as this one must be) and has the
-chosen harness, otherwise with the reason; choosing one offers a picker of that computer's projects
+enabled only while it is online, switched on, on the account (as this one must be) and has a
+harness installed, otherwise with the reason. The computer is picked first: its harnesses and that
+computer's own model list (read from it) follow, so a Claude-only laptop can send to a Codex-only
+desktop. Choosing one offers a picker of that computer's projects
 (the per-computer lists the all-machines sidebar keeps, ADR-134), with "Its checkout of this
 repository" first and "New folder there" last; a new folder turns worktree isolation off.
 Subagents tab rows (desktop and phone) name the computer and wear its account face; an unfinished
 child out of reach reads "Can't reach <computer>". Open thread opens the child on its computer
-(brought to the front, ADR-115).
+(brought to the front, ADR-115). Phone rows offer the desktop's actions for each state (open,
+stop, follow up), and a timeline line that asks for a transcript opens it on the phone too. The
+approval card's heading and folder describe the asker (its harness, computer and folder), not the
+parent; what has not loaded yet is left out.
+
+**Hardening (council round 1).**
+- *Ids and paths.* A peer's subagent id must be canonical (`sa_` and a lower-case hyphenated uuid)
+  before it names anything, and a worktree path is checked to stay inside `<data>/subagents` by
+  its parts and, for what exists, after links resolve. Branches and delegation rows use the random
+  end of the id, never the time-ordered start, so two children started together in one
+  repository get their own branch. The `home_relative` folder hint follows only plain folder
+  names. Projects and computers are matched by exact id (and path) first; a name two of them share
+  is refused with their ids. This computer's own name or machine id as `host` means here, and the
+  capabilities list it by name.
+- *Worktree reuse.* A follow-up reuses, and finalization removes, a worktree only when git has it
+  registered for the child's repository on its branch at the path rein keeps it; anything else
+  there is refused and left as it is.
+- *A follow-up's result* is that run's only: the record keeps the child thread's journal position
+  where the run began, and the answer and usage are read after it, an empty answer included.
+- *Descendants.* A finished child's cleanup takes down only its own requests. A remote child that
+  returns while a rein subagent it started still runs keeps its link and that subagent's approval
+  routes until it ends. A local child's own subagents are listed under it on the root's panel
+  (`SubagentView.nested`, refreshed as they change; a view without it leaves a client's copy as
+  it was), and a grandchild's request is mirrored onto every ancestor up to the root, naming its
+  asker and harness subagent. Each copy points at the owning cue, so an answer on any of them
+  reaches the session that asked and every copy comes down.
+- *Codex and OpenCode stops.* A child stopped or finished while it asks withdraws its own open
+  approvals (`ApprovalWithdrawn`); its siblings' stay.
+- *Option decisions.* An approval option carries its decision, so a harness's Deny and Cancel
+  options deny and cancel rather than approve; Codex reads a decline or cancel option as one even
+  from an older client.
 
 ### Consequences
 
@@ -10824,7 +10871,9 @@ child out of reach reads "Can't reach <computer>". Open thread opens the child o
   account loses the session at once.
 - A full-access parent's child on another computer runs with full access there too. That is the
   user's choice: the account's own daemons trust each other's requests the way one daemon trusts
-  its own threads.
+  its own threads. No computer can yet set a lower limit for other computers' children.
+- Grant-bound work on another computer stops at the end of the run it was sent with; continuing it
+  takes a follow-up from the parent, whose daemon checks the grant again.
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
