@@ -105,7 +105,7 @@
   },
   "appearance": {
     "title": "外观",
-    "lead": "rein 默认跟随系统。主题仅应用于此设备。",
+    "lead": "rein 默认跟随系统设置。主题和自定义 CSS 仅应用于此设备；电脑颜色保存在各自的电脑上。",
     "theme": "主题",
     "colorScheme": "配色方案",
     "followsSystem": "跟随系统设置",
@@ -123,7 +123,114 @@
     "interfaceLanguage": "界面语言",
     "languageSystem": "系统",
     "languageFollowsSystem": "跟随系统：{{language}}",
-    "languageThisDevice": "仅应用于此设备"
+    "languageThisDevice": "仅应用于此设备",
+    "resetToast": {
+      "title": "外观已重置",
+      "body": "已恢复 Quiet，并关闭自定义 CSS。你的主题和 CSS 仍会保留。"
+    },
+    "themes": {
+      "label": "配色",
+      "create": "创建主题",
+      "about": {
+        "quiet": "默认主题：冷色石墨，分别为浅色和深色调校。",
+        "paper": "更暖的纸色与炭灰。",
+        "contrast": "更深的文字、更明显的线条和更亮的辅助信息。",
+        "graphite": "中性灰，深色模式更暗，适合 OLED 屏幕。",
+        "custom": "你自己的配色。rein 会确保每种文字颜色都清晰可读。"
+      },
+      "names": {
+        "quiet": "Quiet",
+        "paper": "纸张",
+        "contrast": "高对比度",
+        "graphite": "石墨",
+        "custom": "我的主题"
+      }
+    },
+    "safeMode": {
+      "on": "安全模式：此窗口中已关闭你的主题和自定义 CSS。不带 ?safe-mode 打开 rein 即可恢复。"
+    },
+    "editor": {
+      "title": "你的主题",
+      "lead": "为每种模式选择四种颜色。rein 会推算其余颜色，并调整辅助信息、链接和状态颜色以保持可读。",
+      "name": "名称",
+      "mode": "要编辑的模式",
+      "seeds": {
+        "page": "页面",
+        "sidebar": "侧边栏",
+        "text": "文字",
+        "accent": "强调色"
+      },
+      "hexLabel": "{{name}}（十六进制）",
+      "preview": {
+        "thread": "修复不稳定的认证测试",
+        "other": "更新依赖",
+        "title": "修复不稳定的认证测试",
+        "meta": "atlas · Claude Code · 4 分钟",
+        "code": "cargo test -p auth",
+        "link": "需要批准",
+        "button": "批准"
+      },
+      "contrast": "页面上的文字：{{ratio}}:1",
+      "lowContrast": "页面上的文字为 {{ratio}}:1，低于 4.5:1。请选择更深的文字或更浅的页面以保持可读。",
+      "unreadable": {
+        "message": "{{where}}，即使经过 rein 调整，部分文字在这些颜色上仍达不到 4.5:1。{{advice}}{{accent}}",
+        "light": "在浅色模式下",
+        "dark": "在深色模式下",
+        "both": "在两种模式下",
+        "advice": "请让页面和侧边栏的亮度更接近，并与文字颜色拉开差距。",
+        "accent": "换一个强调色也可能有帮助。"
+      },
+      "export": "导出 JSON",
+      "import": "导入 JSON",
+      "importFailed": "无法导入主题",
+      "importProblems": {
+        "notJson": "该文件不是 JSON。",
+        "notTheme": "该文件不是 rein 主题。它需要 format 为 rein.theme，并为浅色和深色各提供四个十六进制颜色。",
+        "newer": "该主题由更新版本的 rein 创建。请更新 rein 后再导入。"
+      },
+      "imported": "已导入 {{name}}",
+      "reset": "从 Quiet 重新开始"
+    },
+    "css": {
+      "title": "自定义 CSS",
+      "phone": "自定义 CSS 可在桌面版和网页版中使用。在手机上，出错的样式表可能导致无法恢复。",
+      "lead": "在主题之后应用的样式，仅限此设备。请使用 data- 属性作为选择器，例如 [data-slot=\"button\"]；类名会随版本变化。",
+      "toggle": "使用自定义 CSS",
+      "on": "已在此设备上应用",
+      "off": "关闭",
+      "label": "样式表",
+      "help": "禁止从其他位置加载：@import、image-set()，以及指向 data: 或 #id 以外的 url()。",
+      "problems": {
+        "tooLong": "样式表过长。请控制在 32,000 个字符以内。",
+        "import": "已禁止 @import：样式表不能加载其他文件。",
+        "url": "url() 只能指向 data: 或 #id：样式表不能从其他位置加载内容。",
+        "imageSet": "已禁止 image-set() 和 src()：样式表不能从其他位置加载内容。"
+      },
+      "apply": "应用",
+      "risks": "自定义 CSS 可能隐藏按钮、让文字无法阅读或遮住窗口，而且 rein 更新后，你的选择器匹配的内容可能会变化。",
+      "recover": "如果窗口出现问题，请按",
+      "recoverUrl": "切换回 Quiet 并关闭自定义 CSS，或用以下参数打开 rein："
+    },
+    "machineColors": {
+      "title": "电脑颜色",
+      "lead": "为每台电脑设置一种颜色。颜色保存在该电脑上，因此每台设备都会在它的线程和文件夹旁显示。",
+      "empty": "连接一台电脑后即可为它设置颜色。",
+      "offline": "这台电脑未连接。",
+      "tint": "为标题栏着色",
+      "tintHint": "打开线程时，标题栏会带上该线程所在电脑的淡淡颜色。仅限此设备。",
+      "update": "请先更新 {{name}} 上的 rein，才能为它设置颜色。",
+      "checking": "正在等待 {{name}} 响应。",
+      "none": "无颜色",
+      "pickLabel": "{{name}} 的颜色",
+      "names": {
+        "graphite": "石墨",
+        "teal": "青绿",
+        "moss": "苔绿",
+        "violet": "紫罗兰",
+        "rose": "玫瑰",
+        "copper": "铜色"
+      }
+    }
   },
   "notifications": {
     "title": "通知",

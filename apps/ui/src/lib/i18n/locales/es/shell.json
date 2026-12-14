@@ -397,6 +397,10 @@
     "projectConfigUnsupported": {
       "message": "El rein de esta computadora aún no lee rein.json.",
       "hint": "Actualiza rein en esa computadora para usar las acciones del proyecto."
+    },
+    "machineAppearanceUnsupported": {
+      "message": "Este ordenador todavía no puede guardar un color.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."
     }
   },
   "notifications": {

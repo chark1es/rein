@@ -391,6 +391,10 @@
     "projectConfigUnsupported": {
       "message": "このコンピューターの rein はまだ rein.json を読み取れません。",
       "hint": "プロジェクトのアクションを使うには、そのコンピューターの rein を更新してください。"
+    },
+    "machineAppearanceUnsupported": {
+      "message": "このコンピューターはまだ色を保存できません。",
+      "hint": "そのコンピューターの rein を更新してから、もう一度色を選んでください。"
     }
   },
   "notifications": {

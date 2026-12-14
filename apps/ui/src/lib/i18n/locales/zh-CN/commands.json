@@ -84,6 +84,9 @@
     "focus": {
       "next": "聚焦下一个区域",
       "previous": "聚焦上一个区域"
+    },
+    "appearance": {
+      "reset": "重置主题和自定义 CSS"
     }
   },
   "palette": {

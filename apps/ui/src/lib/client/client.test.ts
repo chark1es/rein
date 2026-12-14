@@ -772,6 +772,99 @@ describe("ReinClient", () => {
     }
   });
 
+  it("reads the computer's colour from its hello and folds an early push into the ready (ADR-150)", async () => {
+    vi.useFakeTimers();
+    try {
+      let answerSubscribe: Reply | null = null;
+      const colors: Array<string | null | undefined> = [];
+      const supported: Array<boolean | undefined> = [];
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "2.7.0",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                machine_appearance: true,
+                appearance: { color: "teal" },
+              });
+              return true;
+            }
+            if (frame.body.type !== "subscribe") return false;
+            answerSubscribe = reply;
+            return true;
+          }),
+      );
+      const heard: Array<string | null> = [];
+      const stopHeard = client.onMachineAppearance((appearance) => heard.push(appearance.color));
+      const stopReady = client.onReady((info) => {
+        colors.push(info.appearance?.color);
+        supported.push(info.machineAppearance);
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      // Another device changed it while this one subscribed: the newer
+      // colour wins over the hello's.
+      transports[0]?.frame({ kind: "machine_appearance", appearance: { color: "rose" } });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 0 });
+      await settle();
+      expect(colors).toEqual(["rose"]);
+      expect(supported).toEqual([true]);
+      expect(heard).toEqual([]);
+      transports[0]?.frame({ kind: "machine_appearance", appearance: { color: null } });
+      expect(heard).toEqual([null]);
+      stopHeard();
+      stopReady();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never sends a colour picked during a slow hello to a daemon that cannot keep one (ADR-150)", async () => {
+    const hellos: Reply[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello") return false;
+          // The hello waits, so the write below is queued behind it.
+          hellos.push(reply);
+          return true;
+        }),
+    );
+    client.start();
+    const queued = client
+      .request({ type: "set_machine_appearance", appearance: { color: "teal" } })
+      .catch((caught: unknown) => caught);
+    await settle();
+    expect(hellos).toHaveLength(1);
+    // An older daemon: its hello says nothing about a computer colour.
+    hellos[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.5.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+    });
+    const error = await queued;
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe(
+      "machineAppearanceUnsupported",
+    );
+    const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    expect(sent).not.toContain("set_machine_appearance");
+    client.stop();
+  });
+
   it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
     vi.useFakeTimers();
     try {

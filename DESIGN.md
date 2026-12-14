@@ -186,6 +186,20 @@ Strategy: **Restrained.** Graphite neutrals tinted toward 260° (cool, not blue)
 | syn-cm / bg-sunk | 5.17 | 5.24 | code comments (lowest syntax pair) |
 | focus / bg | 3.95 | 6.87 | focus ring (non-text, ≥ 3) |
 
+### Themes and computer colours
+
+Quiet is the default and the reference. Other themes (Paper, High contrast, Graphite, and the
+person's own) are four seeds per mode (page, sidebar, text, accent) from which the tokens above are
+derived on Quiet's own steps, then lifted until every pair in the table clears its floor
+(ADR-150, [docs/appearance.md](docs/appearance.md)). The accent stays blue in every built-in theme.
+A token change here flows into the derived themes; keep `QUIET_SEEDS` in `palette.ts` equal to
+these values (a test checks it).
+
+A computer may wear one of six colours (graphite, teal, moss, violet, rose, copper): an 8 px
+rounded square after its name on rows and in folder headers, never a dot, and never blue, amber,
+green or red. The marks hold 3:1 on page, sidebar and selected row in every built-in theme. The
+title bar tint, when turned on, mixes 9% of that colour into the title bar and nothing else.
+
 ### Charts
 
 Charts use a categorical order validated with the dataviz validator (CVD ΔE ≥ 9.2 on adjacent pairs, normal-vision ≥ 24.6, both modes). The colours stay fixed per harness: Claude Code blue, Codex orange, OpenCode aqua, Antigravity violet. The default slot 4 (yellow) was skipped on purpose because it collides with the amber status colour. Light-mode aqua sits below 3:1 against the surface, so every chart ships a legend with values and a "View as table" toggle. Bars are 2 px apart with a 3 px rounded top, the grid is recessive, there's a hover tooltip per day, and there is only ever one axis.

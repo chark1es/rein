@@ -7,6 +7,7 @@ import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
 import type { HostUpdateEvent } from "./HostUpdateEvent";
 import type { ImportEvent } from "./ImportEvent";
 import type { ProjectActionEvent } from "./ProjectActionEvent";
+import type { MachineAppearance } from "./MachineAppearance";
 import type { ProjectCloneEvent } from "./ProjectCloneEvent";
 import type { ProtoError } from "./ProtoError";
 import type { ProxyEvent } from "./ProxyEvent";
@@ -73,7 +74,11 @@ event: HostUpdateEvent, } | { "kind": "host_update_available",
 /**
  * The version, or `None` when there is none any more.
  */
-available_version: string | null, } | { "kind": "harness_models_event", 
+available_version: string | null, } | { "kind": "machine_appearance", 
+/**
+ * What is saved now.
+ */
+appearance: MachineAppearance, } | { "kind": "harness_models_event", 
 /**
  * The harness's new catalogue.
  */

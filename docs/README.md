@@ -10,6 +10,8 @@ in the [root README](../README.md).
 - [DESIGN.md](../DESIGN.md): the Quiet native design system: tokens, type, layout, components.
 - [ux.md](ux.md): the frame, the thread lifecycle (Pinned, Active, Working, Snoozed, Settled), the
   keyboard map, and the rules for states, errors and wording.
+- [appearance.md](appearance.md): themes, your own theme, custom CSS and safe mode, and a colour
+  per computer.
 - [PRIVACY.md](../PRIVACY.md): the privacy policy (the website's `/privacy/` renders it).
 - [design/brand](../design/brand/README.md): the logo and app icon sources.
 

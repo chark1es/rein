@@ -107,7 +107,7 @@
   },
   "appearance": {
     "title": "Appearance",
-    "lead": "rein follows your system by default. The theme applies to this device.",
+    "lead": "rein follows your system by default. Themes and custom CSS apply to this device; computer colors are saved on each computer.",
     "theme": "Theme",
     "colorScheme": "Color scheme",
     "followsSystem": "Follows your system setting",
@@ -125,7 +125,114 @@
     "interfaceLanguage": "Interface language",
     "languageSystem": "System",
     "languageFollowsSystem": "Follows your system: {{language}}",
-    "languageThisDevice": "Applies to this device"
+    "languageThisDevice": "Applies to this device",
+    "resetToast": {
+      "title": "Appearance reset",
+      "body": "Quiet is back and custom CSS is off. Your own theme and CSS are kept."
+    },
+    "themes": {
+      "label": "Palette",
+      "create": "Create theme",
+      "about": {
+        "quiet": "The default: cool graphite, tuned for light and dark.",
+        "paper": "Warmer paper and charcoal.",
+        "contrast": "Darker text, stronger lines and brighter metadata.",
+        "graphite": "Neutral greys, with a deeper dark for OLED screens.",
+        "custom": "Your own colors. rein keeps every text color readable."
+      },
+      "names": {
+        "quiet": "Quiet",
+        "paper": "Paper",
+        "contrast": "High contrast",
+        "graphite": "Graphite",
+        "custom": "My theme"
+      }
+    },
+    "safeMode": {
+      "on": "Safe mode: your theme and custom CSS are off in this window. Open rein without ?safe-mode to bring them back."
+    },
+    "editor": {
+      "title": "Your theme",
+      "lead": "Pick four colors for each mode. rein works out the rest and adjusts metadata, links and status colors so they stay readable.",
+      "name": "Name",
+      "mode": "Mode to edit",
+      "seeds": {
+        "page": "Page",
+        "sidebar": "Sidebar",
+        "text": "Text",
+        "accent": "Accent"
+      },
+      "hexLabel": "{{name}} as hex",
+      "preview": {
+        "thread": "Fix flaky auth test",
+        "other": "Bump dependencies",
+        "title": "Fix flaky auth test",
+        "meta": "atlas · Claude Code · 4 min",
+        "code": "cargo test -p auth",
+        "link": "Needs approval",
+        "button": "Approve"
+      },
+      "contrast": "Text on the page: {{ratio}}:1",
+      "lowContrast": "Text on the page is {{ratio}}:1, below 4.5:1. Pick a darker text or a lighter page to keep it readable.",
+      "unreadable": {
+        "message": "{{where}}, some text stays under 4.5:1 even after rein adjusts it. {{advice}}{{accent}}",
+        "light": "In light mode",
+        "dark": "In dark mode",
+        "both": "In both modes",
+        "advice": "Bring the page and sidebar closer in lightness and further from the text.",
+        "accent": " Another accent may help."
+      },
+      "export": "Export JSON",
+      "import": "Import JSON",
+      "importFailed": "Couldn’t import the theme",
+      "importProblems": {
+        "notJson": "The file is not JSON.",
+        "notTheme": "The file is not a rein theme. It needs a format of rein.theme and four hex colors for light and dark.",
+        "newer": "The theme was made by a newer rein. Update rein to import it."
+      },
+      "imported": "Imported {{name}}",
+      "reset": "Start again from Quiet"
+    },
+    "css": {
+      "title": "Custom CSS",
+      "phone": "Custom CSS is available in the desktop and web apps. On the phone, a broken style sheet could leave no way back.",
+      "lead": "Styles applied after the theme, on this device only. Target data- attributes such as [data-slot=\"button\"]; class names change between releases.",
+      "toggle": "Use custom CSS",
+      "on": "Applied on this device",
+      "off": "Off",
+      "label": "Style sheet",
+      "help": "Loading from elsewhere is blocked: @import, image-set() and url() other than data: or #id.",
+      "problems": {
+        "tooLong": "The style sheet is too long. Keep it under 32,000 characters.",
+        "import": "@import is blocked: a style sheet may not load other files.",
+        "url": "url() may only point at data: or #id: a style sheet may not load from elsewhere.",
+        "imageSet": "image-set() and src() are blocked: a style sheet may not load from elsewhere."
+      },
+      "apply": "Apply",
+      "risks": "Custom CSS can hide buttons, make text unreadable or cover the window, and a rein update can change what your selectors match.",
+      "recover": "If it breaks the window, press",
+      "recoverUrl": "to switch back to Quiet with custom CSS off, or open rein with"
+    },
+    "machineColors": {
+      "title": "Computer colors",
+      "lead": "Give each computer a color. It is saved on that computer, so every device shows it next to its threads and folders.",
+      "empty": "Connect a computer to give it a color.",
+      "offline": "This computer is not connected.",
+      "tint": "Tint the title bar",
+      "tintHint": "While a thread is open, the title bar takes a trace of its computer’s color. On this device only.",
+      "update": "Update rein on {{name}} to give it a color.",
+      "checking": "Waiting for {{name}} to answer.",
+      "none": "No color",
+      "pickLabel": "Color for {{name}}",
+      "names": {
+        "graphite": "Graphite",
+        "teal": "Teal",
+        "moss": "Moss",
+        "violet": "Violet",
+        "rose": "Rose",
+        "copper": "Copper"
+      }
+    }
   },
   "notifications": {
     "title": "Notifications",

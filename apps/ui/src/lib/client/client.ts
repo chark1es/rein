@@ -5,6 +5,7 @@ import type {
   Event,
   HarnessUpdateEvent,
   HostUpdateEvent,
+  MachineAppearance,
   ProtoErrorCode,
   ResponseBody,
   SelfUpdate,
@@ -97,7 +98,11 @@ const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_side_chat",
 ]);
 
-type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
+type ResponseOfRest<T extends ClientRequest["type"]> = T extends "set_machine_appearance"
+  ? Extract<ResponseBody, { type: "machine_appearance" }>
+  : ResponseOfOthers<T>;
+
+type ResponseOfOthers<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
   : T extends "subscribe"
     ? Extract<ResponseBody, { type: "subscribed" }>
@@ -858,6 +863,9 @@ export class ReinClient {
    */
   private heldAvailable: { version: string | null } | undefined;
   private holdingAvailable = false;
+  private readonly appearanceListeners = new Set<(appearance: MachineAppearance) => void>();
+  /** A colour push held for the ready, like `heldAvailable` (ADR-150). */
+  private heldAppearance: MachineAppearance | undefined;
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -1014,6 +1022,8 @@ export class ReinClient {
   /** Whether the daemon reads `rein.json` (`hello.project_config`, ADR-147). */
   private projectConfigSupported = false;
   private promptEnhancementSupported = false;
+  /** Whether the daemon stores a computer colour (ADR-150). */
+  private machineAppearanceSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1172,6 +1182,15 @@ export class ReinClient {
     return () => this.availableListeners.delete(listener);
   }
 
+  /**
+   * This connection's computer changed its colour after its hello
+   * (ADR-150). An older daemon never sends it.
+   */
+  onMachineAppearance(listener: (appearance: MachineAppearance) => void): () => void {
+    this.appearanceListeners.add(listener);
+    return () => this.appearanceListeners.delete(listener);
+  }
+
   /** Subscribes to ephemeral terminal exit notices. */
   onTerminalEvent(listener: (notice: TerminalExitNotice) => void): () => void {
     this.terminalListeners.add(listener);
@@ -1324,6 +1343,11 @@ export class ReinClient {
     }
     if (PROJECT_CONFIG_REQUESTS.has(body.type) && !this.projectConfigSupported) {
       throw new ReinRequestError(clientProto("unsupported", "projectConfigUnsupported"));
+    }
+    // Checked after the handshake, so a colour picked while a slow hello was
+    // still on its way never reaches a daemon that cannot store it.
+    if (body.type === "set_machine_appearance" && !this.machineAppearanceSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "machineAppearanceUnsupported"));
     }
     for (;;) {
       try {
@@ -1535,6 +1559,7 @@ export class ReinClient {
       // Pushes from here on belong to this hello's ready, until it is sent.
       this.holdingAvailable = true;
       this.heldAvailable = undefined;
+      this.heldAppearance = undefined;
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
@@ -1547,6 +1572,7 @@ export class ReinClient {
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.projectConfigSupported = hello.project_config ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;
@@ -1662,13 +1688,18 @@ export class ReinClient {
         resumedFrom: journalChanged ? null : resumedFrom,
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
+        // An older daemon keeps no colour, and cannot be given one.
+        machineAppearance: hello.machine_appearance ?? false,
+        appearance: this.heldAppearance ?? hello.appearance ?? { color: null },
       };
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
+      this.heldAppearance = undefined;
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
+      this.heldAppearance = undefined;
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // A refused credential or a daemon that does not speak this protocol
       // will refuse again: wait for the person instead of retrying.
@@ -1916,6 +1947,17 @@ export class ReinClient {
         return;
       }
       for (const listener of this.availableListeners) listener(frame.available_version);
+      return;
+    }
+
+    // This computer's colour changed after its hello (ADR-150); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "machine_appearance") {
+      if (this.holdingAvailable) {
+        this.heldAppearance = frame.appearance;
+        return;
+      }
+      for (const listener of this.appearanceListeners) listener(frame.appearance);
       return;
     }
 

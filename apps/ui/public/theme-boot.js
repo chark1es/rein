@@ -1,4 +1,5 @@
-// Applies the saved light/dark theme before the first paint, so a reader
+// Applies the saved light/dark theme, and the theme and custom CSS
+// (ADR-150), before the first paint, so a reader
 // whose theme differs from the system's never sees the other one flash while
 // the app's script loads. index.html loads it as a blocking script in <head>;
 // it is a file, not inline, because the app's CSP allows only 'self' scripts.
@@ -30,11 +31,66 @@
     root.classList.toggle("dark", dark);
     root.classList.toggle("light", !dark);
     root.dataset.theme = dark ? "dark" : "light";
-    // The page colour (tokens.css --bg), in hex because not every browser
-    // reads oklch in a theme-color meta. The hosted build's light/dark pair
-    // comes later in <head>; `applyTheme` sets those once the app runs.
+    // The theme and custom CSS (ADR-150), as src/lib/theme/appearance.ts
+    // last put them on the page, unless the URL asks for safe mode.
+    let record = null;
+    const safe = new URLSearchParams(window.location.search).get("safe-mode");
+    if (safe === null || safe === "0" || safe === "false") {
+      try {
+        const parsed = JSON.parse(
+          window.localStorage.getItem(`${namespace}rein.themeBoot`) ?? "null",
+        );
+        if (parsed && parsed.v === 1) record = parsed;
+      } catch {
+        // No copy, or an unreadable one: Quiet stands.
+      }
+    }
+    if (record && typeof record.css === "string" && record.css) {
+      const style = document.createElement("style");
+      style.id = "rein-palette";
+      style.textContent = record.css;
+      document.head.appendChild(style);
+    }
+    // Custom CSS only when it passed the app's current rules
+    // (CUSTOM_CSS_RULES in src/lib/theme/customCss.ts): a sheet saved under
+    // older rules waits for the app to check it again.
+    if (
+      record &&
+      record.cssRules === 3 &&
+      typeof record.customCss === "string" &&
+      record.customCss
+    ) {
+      // Last in <body>, after every app sheet, as the app keeps it.
+      const css = record.customCss;
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => {
+          // The app ran first (module scripts run before this event) and
+          // decided what is on the page: a sheet it took away stays away.
+          if (root.dataset.paletteRev) return;
+          if (document.getElementById("rein-custom-css")) return;
+          const style = document.createElement("style");
+          style.id = "rein-custom-css";
+          style.textContent = css;
+          document.body.appendChild(style);
+        },
+        { once: true },
+      );
+    }
+    // The page colour (tokens.css --bg, or the theme's), in hex because not
+    // every browser reads oklch in a theme-color meta. The hosted build's
+    // light/dark pair comes later in <head>; `applyTheme` sets those once the
+    // app runs.
+    const hex = (value) => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+    const color = dark
+      ? hex(record?.color?.dark)
+        ? record.color.dark
+        : "#131416"
+      : hex(record?.color?.light)
+        ? record.color.light
+        : "#fdfdfe";
     for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
-      meta.setAttribute("content", dark ? "#131416" : "#fdfdfe");
+      meta.setAttribute("content", color);
     }
   } catch {
     // Never block the app over a theme.
