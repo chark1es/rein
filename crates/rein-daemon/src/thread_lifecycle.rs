@@ -97,6 +97,31 @@ impl ThreadLifecycleSettingsStore {
         }
         let mut value = self.value.write().await;
         let settings = with_filled_options(settings, Some(&value));
+        self.store(&mut value, settings).await
+    }
+
+    /// Turns the Thread groups switch on or off (ADR-145) and leaves every
+    /// other setting as it is stored, under the same write lock, so a device
+    /// that read another computer's settings can never copy them here.
+    pub async fn set_thread_groups(
+        &self,
+        enabled: bool,
+    ) -> Result<ThreadLifecycleSettings, String> {
+        let mut value = self.value.write().await;
+        let settings = ThreadLifecycleSettings {
+            thread_groups: Some(enabled),
+            ..value.clone()
+        };
+        self.store(&mut value, settings).await
+    }
+
+    /// Saves `settings` over `value` (whose write lock the caller holds) and
+    /// announces a change of the Thread groups switch.
+    async fn store(
+        &self,
+        value: &mut ThreadLifecycleSettings,
+        settings: ThreadLifecycleSettings,
+    ) -> Result<ThreadLifecycleSettings, String> {
         let groups_changed = settings.thread_groups != value.thread_groups;
         if let Some(path) = &self.path {
             let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;

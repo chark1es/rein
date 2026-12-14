@@ -33,6 +33,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SetThreadGroup { .. }
             | ClientRequest::RenameThreadGroup { .. }
             | ClientRequest::UngroupThreads { .. }
+            | ClientRequest::SetThreadGroupsEnabled { .. }
     )
 }
 
@@ -161,18 +162,34 @@ pub(super) async fn handle(
             );
             Ok(ResponseBody::ThreadGroupChanged { threads })
         }
-        ClientRequest::UngroupThreads { group_id } => {
+        ClientRequest::UngroupThreads {
+            group_id,
+            joined_before,
+        } => {
             let threads = manager
-                .ungroup_threads(&group_id)
+                .ungroup_threads(&group_id, joined_before)
                 .await
                 .map_err(ManagerError::into_proto)?;
             conn.audit(
                 "threads.group_ungrouped",
                 Some("thread_group"),
                 Some(&group_id),
-                serde_json::json!({ "threads": threads }),
+                serde_json::json!({ "threads": threads, "joined_before": joined_before }),
             );
             Ok(ResponseBody::ThreadGroupChanged { threads })
+        }
+        ClientRequest::SetThreadGroupsEnabled { enabled } => {
+            let settings = manager
+                .set_thread_groups_enabled(enabled)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            conn.audit(
+                "threads.groups_switch_changed",
+                Some("setting"),
+                Some("thread_groups"),
+                serde_json::json!({ "enabled": enabled }),
+            );
+            Ok(ResponseBody::ThreadLifecycleSettings { settings })
         }
         other => Err(crate::server::not_implemented(&other)),
     }

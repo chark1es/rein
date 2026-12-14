@@ -52,7 +52,7 @@ async fn groups_are_refused_while_the_switch_is_off() {
         .await
         .expect_err("off refuses");
     assert!(matches!(error, ManagerError::Refused { .. }), "{error:?}");
-    assert!(manager.ungroup_threads("g1").await.is_err());
+    assert!(manager.ungroup_threads("g1", None).await.is_err());
     assert!(
         manager
             .rename_thread_group(group("g1", "Beta", 1))
@@ -167,7 +167,10 @@ async fn rename_moves_only_forward_and_ungroup_empties_the_group() {
         Some("Other")
     );
 
-    assert_eq!(manager.ungroup_threads("g1").await.expect("ungroup"), 2);
+    assert_eq!(
+        manager.ungroup_threads("g1", None).await.expect("ungroup"),
+        2
+    );
     let summary = manager
         .thread_summary(&first.thread_id)
         .await
@@ -181,6 +184,96 @@ async fn rename_moves_only_forward_and_ungroup_empties_the_group() {
             .group
             .is_some()
     );
+    manager.shutdown().await;
+}
+
+/// A late ungroup (sent when an offline computer came back) carries the
+/// newest join time the device saw: an older member leaves, one that joined
+/// the group after it stays.
+#[tokio::test]
+async fn a_late_ungroup_leaves_members_that_joined_after_its_cutoff() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_groups");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    groups_on(&manager, true).await;
+    let older = finished(&manager, &host, workspace.path(), "Older").await;
+    let newer = finished(&manager, &host, workspace.path(), "Newer").await;
+    let seen = manager
+        .set_thread_group(&older.thread_id, Some(group("g1", "Beta", 0)))
+        .await
+        .expect("join")
+        .group
+        .expect("in the group")
+        .joined_at;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let later = manager
+        .set_thread_group(&newer.thread_id, Some(group("g1", "Beta", 0)))
+        .await
+        .expect("join")
+        .group
+        .expect("in the group")
+        .joined_at;
+    assert!(later > seen, "the second member joined later");
+
+    assert_eq!(
+        manager
+            .ungroup_threads("g1", Some(seen))
+            .await
+            .expect("ungroup"),
+        1
+    );
+    let left = |id: &ThreadId| {
+        let manager = &manager;
+        let id = id.clone();
+        async move {
+            manager
+                .thread_summary(&id)
+                .await
+                .expect("summary")
+                .group
+                .map(|group| group.id)
+        }
+    };
+    assert_eq!(left(&older.thread_id).await, None, "the older member left");
+    assert_eq!(
+        left(&newer.thread_id).await.as_deref(),
+        Some("g1"),
+        "the newer member stays"
+    );
+    manager.shutdown().await;
+}
+
+/// The Labs switch changes only itself: another device's stale copy of the
+/// lifecycle settings never reaches this computer through it.
+#[tokio::test]
+async fn the_groups_switch_changes_nothing_else() {
+    let host = HostId::new("host_groups");
+    let manager = open_test_manager(FakeHarness::new(), host).await;
+    let own = ThreadLifecycleSettings {
+        auto_settle_after_days: Some(3),
+        settle_on_merge: false,
+        keep_pull_requests: true,
+        continue_after_restart: false,
+        thread_groups: Some(false),
+        ..ThreadLifecycleSettings::default()
+    };
+    manager
+        .set_thread_lifecycle_settings(own.clone())
+        .await
+        .expect("save");
+    let saved = manager
+        .set_thread_groups_enabled(true)
+        .await
+        .expect("switch");
+    assert_eq!(
+        saved,
+        ThreadLifecycleSettings {
+            thread_groups: Some(true),
+            ..own.clone()
+        }
+    );
+    assert!(manager.thread_groups_enabled().await);
+    assert_eq!(manager.thread_lifecycle_settings().await, saved);
     manager.shutdown().await;
 }
 

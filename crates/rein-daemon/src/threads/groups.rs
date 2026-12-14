@@ -89,6 +89,19 @@ impl ThreadManager {
         self.inner.lifecycle_settings_store().thread_groups().await
     }
 
+    /// Turns this machine's Thread groups switch on or off, and nothing else
+    /// (ADR-145). Answers with the saved settings.
+    pub async fn set_thread_groups_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<rein_protocol::ThreadLifecycleSettings, ManagerError> {
+        self.inner
+            .lifecycle_settings_store()
+            .set_thread_groups(enabled)
+            .await
+            .map_err(ManagerError::InvalidRequest)
+    }
+
     async fn require_thread_groups(&self) -> Result<(), ManagerError> {
         if self.thread_groups_enabled().await {
             return Ok(());
@@ -158,9 +171,23 @@ impl ThreadManager {
 
     /// Takes every thread on this computer out of a group. Answers with how
     /// many left it.
-    pub async fn ungroup_threads(&self, group_id: &str) -> Result<u32, ManagerError> {
+    ///
+    /// With `joined_before`, only threads that joined at or before it leave:
+    /// an ungroup a device could not deliver at once (the computer was
+    /// offline) never takes out a thread that joined the group after it.
+    /// Each thread's join time is checked under its own lock.
+    pub async fn ungroup_threads(
+        &self,
+        group_id: &str,
+        joined_before: Option<DateTime<Utc>>,
+    ) -> Result<u32, ManagerError> {
         self.require_thread_groups().await?;
-        self.update_group_members(group_id, |_| Some(None)).await
+        self.update_group_members(group_id, |current| {
+            joined_before
+                .is_none_or(|cutoff| current.joined_at <= cutoff)
+                .then_some(None)
+        })
+        .await
     }
 
     /// Applies `change` to every open thread in group `group_id`: `None`

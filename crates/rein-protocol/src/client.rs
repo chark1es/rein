@@ -585,6 +585,22 @@ pub enum ClientRequest {
     UngroupThreads {
         /// The group to dissolve here.
         group_id: String,
+        /// Only threads that joined the group at or before this time leave
+        /// it (a join time this computer set). A device that delivers an
+        /// ungroup late, after the computer was offline, sends the newest
+        /// join time it saw, so a thread that joined since stays. Absent:
+        /// every thread here leaves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        joined_before: Option<DateTime<Utc>>,
+    },
+    /// Turn this machine's Thread groups switch on or off (ADR-145), leaving
+    /// every other lifecycle setting as stored. Answered with the saved
+    /// [`crate::ResponseBody::ThreadLifecycleSettings`]. Needs
+    /// `hello.thread_groups`.
+    SetThreadGroupsEnabled {
+        /// New value.
+        enabled: bool,
     },
     /// Record that the person opened a thread; this clears `unread`.
     VisitThread {
@@ -2889,6 +2905,7 @@ impl ClientRequest {
             | Self::SetGuestSettings { .. }
             | Self::SetAgentAlertSettings { .. }
             | Self::SetThreadLifecycleSettings { .. }
+            | Self::SetThreadGroupsEnabled { .. }
             | Self::SetProjectSettings { .. }
             | Self::CreateSchedule { .. }
             | Self::UpdateSchedule { .. }
@@ -3512,6 +3529,10 @@ mod tests {
                 ClientRequest::SetThreadLifecycleSettings {
                     settings: crate::ThreadLifecycleSettings::default(),
                 },
+                Admin,
+            ),
+            (
+                ClientRequest::SetThreadGroupsEnabled { enabled: true },
                 Admin,
             ),
             (ClientRequest::McpRemove { name: "x".into() }, Admin),

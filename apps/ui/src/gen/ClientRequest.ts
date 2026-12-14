@@ -512,7 +512,19 @@ group: ThreadGroup, } | { "type": "ungroup_threads",
 /**
  * The group to dissolve here.
  */
-group_id: string, } | { "type": "visit_thread", 
+group_id: string, 
+/**
+ * Only threads that joined the group at or before this time leave
+ * it (a join time this computer set). A device that delivers an
+ * ungroup late, after the computer was offline, sends the newest
+ * join time it saw, so a thread that joined since stays. Absent:
+ * every thread here leaves.
+ */
+joined_before?: string, } | { "type": "set_thread_groups_enabled", 
+/**
+ * New value.
+ */
+enabled: boolean, } | { "type": "visit_thread", 
 /**
  * Thread that was opened.
  */
