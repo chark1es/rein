@@ -13,10 +13,13 @@ All notable changes to rein are recorded here. The format follows
   and asks you before a tool that changes things, a link or a message to the thread, showing the
   exact arguments. Your computer looks the app up in its own thread history, so a device can't
   point it at another server, and an app stops for good once its server is given another endpoint
-  or replaced. Turn a server's apps off in Settings → MCP; open apps close at once, even after a
-  rename. See [docs/mcp.md](docs/mcp.md#mcp-apps).
+  (a new value for one of its variables or headers counts) or replaced. A rename keeps it. For a
+  shared server, the computer that owns it does the checking. A shared server never takes the name
+  of one you set up yourself. Turn a server's apps off in Settings → MCP; open apps close at once,
+  even after a rename. See [docs/mcp.md](docs/mcp.md#mcp-apps).
 - **Math in replies.** Formulas like `$E = mc^2$` and `$$…$$` are typeset; prices such as
-  "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text, and copying keeps
+  "$5 and $10", links (bare URLs too) and citations like `\[1\]` stay text (`$A[i][j]$` is still
+  math), and copying keeps
   the TeX exactly as written and the paragraph breaks. A `math` fence works inside lists and
   quotes too. Turn it off in Settings → Appearance to see the TeX as written. It loads only
   when a reply has math.

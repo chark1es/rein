@@ -292,7 +292,9 @@ path to the caller is gone, that tunnel's pending cards are withdrawn through
    sockets first and ranks the relay last, so a relay-only pair still connects. B's harnesses then
    see `server__tool` like any other server, and B's `ListServers` shows it with `runs_on` set to
    the owner. If the name is already taken on B (a local server or another peer's), it is
-   registered as `<name>-<owner host>`.
+   registered as `<name>-<owner host>` (numbered after that). A share never takes a name from a
+   server configured on B: if one is added under a shared server's name, the share moves to a free
+   alias the next time its grant changes, and withdrawing it never stops the local server.
 4. **Teardown.** `Unshare`, removing the server on A, revoking B's device or machine (the peer
    disappears from A's directory, which also revokes its key and closes live sessions), a dropped
    connection, or the owner leaving B's directory all call `McpHub::unregister_remote`.
@@ -332,16 +334,19 @@ on the desktop, the phone and the web app, and through the relay
   a harness cannot call them.
 - **The daemon resolves the app.** Every app request names only the thread and the tool call. The
   daemon finds that call in its own journal and takes the server and `ui://` resource from it, never
-  from the client. The server must still be the same upstream. A local server is matched by its
-  registry id and the generation of its endpoint (a digest of the command, arguments, directory or
-  URL and which secrets it sends). A rename keeps the app. An edit or an import that gives it
-  another endpoint, or a server removed and added again under the same name, is another server. A
-  shared one is matched by the computer it comes from and the owner's generation, which the owner
-  sends with each grant, so an owner that shares another server under the same name stops the old
-  apps. A rotated secret value keeps the generation. A replaced server and a server whose apps are
-  off under the name it has now are both refused as a `conflict`, which the app shows as a quiet
-  line with nothing to retry. A call that showed no app, or a thread the computer does not have,
-  is refused.
+  from the client. The server must still be the same upstream. Each server has an upstream
+  *revision*: an opaque id saved with it. The revision changes when its command, arguments,
+  directory, URL, variable or header names, or one of their values changes, and when it is
+  removed and added again. It stays across a rename, a change of tags or switches, and sync moving
+  its values to other storage keys. An app is bound to the revision that ran its call. Every
+  request the app makes (its document, its resource, a tool lookup, a tool call) carries that
+  revision, and the computer that runs the server refuses it if it now runs another one. For a
+  shared server that computer is the owner: the revision travels with each request over the
+  tunnel. The other computer's copy of the grants is not trusted for this. Secret values are
+  compared only when the server is saved, and are never hashed or sent. A replaced server and a
+  server whose apps are off under the name it has now are both refused as a `conflict`, which the
+  app shows as a quiet line with nothing to retry. A call that showed no app, or a thread the
+  computer does not have, is refused.
 - **The daemon reads the view.** `ReadAppDocument` fetches that resource from the server, only when
   one of that server's tools declares it and the server answers with that exact URI in the
   `text/html;profile=mcp-app` type (plain HTML or another resource is refused), at most 5 MiB, in

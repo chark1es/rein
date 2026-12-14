@@ -10983,7 +10983,8 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
 
 ### Review round 2 (2026-12-14)
 
-- **An app is bound to an upstream generation, not only a server id.** A local identity is
+- **An app is bound to an upstream generation, not only a server id.** (Replaced in review round
+  3 by a persisted revision the owner checks; see below.) A local identity is
   `<registry id>#<generation>`, where the generation is a digest of the id and the stored endpoint
   (command, arguments, directory or URL, and which secrets it sends; never a secret's value). An
   edit or an import that replaces the endpoint keeps the registry id but changes the generation,
@@ -10999,6 +11000,48 @@ written. Settings → Appearance → **Math in replies** turns it off on this de
 - **Late answers are dropped.** Each document load has an `AbortController` that turning apps off
   or closing aborts, and no further part is asked for. A tool lookup that resolves after the frame
   stopped raises no approval and runs nothing (`AppToolGate.live`).
+
+### Review round 3 (2026-12-14): one persisted revision, checked by the owner
+
+The round-2 generation was a digest computed from the stored endpoint, secret storage keys
+included, published to peers and compared on the caller's side. That design broke three ways. Sync
+writes values under new keys on every write, a rename included, so a rename changed the digest. A
+new value for a variable or header (which can point a stdio server elsewhere) did not change it.
+And a peer could act on its own stale copy of the grants. It is replaced by:
+
+- **`ServerRecord.revision`**: an opaque id (`rev_` + UUID v7) persisted in `mcp_servers.revision`.
+  Rows from before it get one at migration. `registry::next_revision` keeps it only when the
+  server keeps its id and endpoint (command, arguments, directory or URL, and the same variable or
+  header names, wherever their values are stored) and no value changed. Otherwise it is new. The
+  hub compares the values it is given with the stored ones when it writes the record (`write_server`,
+  and sync's `apply_record`). Values are never hashed, stored with the revision or sent. A rename
+  and sync's new storage keys keep the revision. Remove-and-add is another id.
+- **The upstream that serves a request checks it.** Every `UpstreamManager` entry is built with
+  the revision it runs and is never changed in place. An app's document read, resource read, tool
+  lookup (`tools_at`) and tool call (`ToolCallContext.app_revision`) carry the journaled revision.
+  The entry that would serve the request refuses any other revision with the JSON-RPC code
+  `APP_GONE_CODE` (-32051), mapped to the typed `HubError::AppGone`. A request checked against an
+  entry runs on that entry, so a check never passes for one upstream while another serves.
+  An app is journaled with the revision of the entry that ran the call (`call_tool_at`), not the
+  one in the registry afterwards.
+- **For a shared server the owner decides.** The grant carries the owner's `revision` (the wire
+  field replaces round 2's `generation`). The other computer binds
+  `remote:<owner>/<name there>#<revision>` and sends `reinRevision` with every app request:
+  `tools/list`, `tools/call`, `resources/read` and `rein/readAppDocument`. The owner checks it
+  against the upstream it runs and refuses a mismatch with the same code. The other computer's copy
+  of the grants is only a quick early refusal. An owner from before revisions ignores the parameter.
+- **Grant changes are published only after the change is committed and the new upstream runs**
+  (`write_server`, `synced_committed`, `remove_record`). A peer that reads the instant it hears
+  reads the new revision.
+- **A share never takes a local server's name.** `register_shared` refuses a name a local server
+  holds, and `unregister_remote` never stops a local upstream. When a grant is bound again and a
+  server here took its alias since, the share moves to a free alias (`<name>-<owner host>`,
+  numbered after that). A withdrawal removes only that peer's own binding. A local server always
+  wins the name on reload.
+- **Math: reference links need a definition.** `[text][label]`, `[label][]` and `[label]` are
+  protected only when the message defines the label (case and spacing aside). The block splitter
+  keeps a message whole when it has definitions. So `$A[i][j]$` is math, and a defined label
+  stays as written.
 - **The hosted web app has an MCP App loader** (`/app/mcp-app-frame.html`): the same CSP sandbox,
   with a header policy wide enough for the app's declared one (`https:`/`wss:`). HTML previews keep
   the narrow loader.
