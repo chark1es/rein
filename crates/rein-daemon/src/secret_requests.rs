@@ -166,6 +166,9 @@ struct Delivered {
 #[derive(Default)]
 pub struct DeliveredValues {
     values: RwLock<Vec<Delivered>>,
+    /// When a secret value of each scope (`None`: every scope) last stopped
+    /// being masked, because its file was gone.
+    dropped: RwLock<HashMap<Option<ThreadId>, SystemTime>>,
 }
 
 impl DeliveredValues {
@@ -242,7 +245,37 @@ impl DeliveredValues {
 
     /// Stops tracking `path`: its file is gone.
     fn forget(&self, path: &Path) {
-        self.write().retain(|delivered| delivered.path != path);
+        let mut dropped = Vec::new();
+        self.write().retain(|delivered| {
+            let keep = delivered.path != path;
+            if !keep && delivered.value.is_some() {
+                dropped.push(delivered.scope.clone());
+            }
+            keep
+        });
+        if !dropped.is_empty() {
+            let now = SystemTime::now();
+            let mut at = self
+                .dropped
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for scope in dropped {
+                at.insert(scope, now);
+            }
+        }
+    }
+
+    /// When a secret value masked in `scope` last stopped being masked, if
+    /// one ever did in this daemon's life. Text written before then may hold
+    /// it, so a copy of that text made now is not known to be clean.
+    pub fn dropped_in(&self, scope: &ThreadId) -> Option<SystemTime> {
+        let dropped = self
+            .dropped
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = dropped.get(&Some(scope.clone())).copied();
+        let any = dropped.get(&None).copied();
+        own.max(any)
     }
 
     /// Reads again every secret file that could not be read before, so its
@@ -717,6 +750,18 @@ impl SecretRequests {
             if remove_quietly(&path) {
                 self.delivered.forget(&path);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+impl SecretRequests {
+    /// Test hook: every delivered file is due now, as it is a day after its
+    /// delivery, so the next sweep deletes it.
+    pub(crate) fn expire_now_for_test(&self) {
+        let now = SystemTime::now();
+        for delivered in self.delivered.write().iter_mut() {
+            delivered.expires_at = now;
         }
     }
 }

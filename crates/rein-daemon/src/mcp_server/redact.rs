@@ -100,6 +100,28 @@ impl Redactor {
         values
     }
 
+    /// Whether `scope`'s thread family has a value masked now (ADR-151): a
+    /// secret delivered to it, or a 1Password value a process holds.
+    pub fn masks(&self, scope: &ThreadId) -> bool {
+        !rein_mcp::references::live_values().is_empty()
+            || self
+                .delivered
+                .get()
+                .is_some_and(|delivered| !delivered.values_in(scope).is_empty())
+    }
+
+    /// When a value `scope`'s family masked last stopped being masked (a
+    /// secret file gone, a 1Password process ended), if one ever did in this
+    /// daemon's life. A copy of text written before then, made now, could
+    /// keep that value (ADR-157).
+    pub fn mask_dropped_at(&self, scope: &ThreadId) -> Option<std::time::SystemTime> {
+        let delivered = self
+            .delivered
+            .get()
+            .and_then(|delivered| delivered.dropped_in(scope));
+        delivered.max(rein_mcp::references::live_values().last_release())
+    }
+
     fn carry(&self) -> std::sync::MutexGuard<'_, HashMap<(ThreadId, String), String>> {
         self.carry
             .lock()

@@ -386,6 +386,12 @@ pub struct NativeTranscriptEntry {
     /// When the harness wrote it, when it said.
     #[serde(default)]
     pub at: Option<DateTime<Utc>>,
+    /// Left out because it may hold a secret this computer no longer masks
+    /// (ADR-157). `item` is then an empty message under the entry's id: a
+    /// client shows that the entry is hidden and why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub withheld: bool,
 }
 
 /// What a harness's own subagent did, read from the harness's own record of

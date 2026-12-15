@@ -190,21 +190,31 @@ impl TranscriptTail {
     /// entries changed since (`partial`), or all of them when `after` is not
     /// a cursor of this file.
     pub fn answer(&self, after: Option<u64>) -> NativeSubagentTranscript {
+        self.answer_touched(after).0
+    }
+
+    /// [`Self::answer`], with the offset of the line that last changed each
+    /// entry, in the same order: what a scrubbed copy of an entry is kept
+    /// against, so a copy older than the entry is known to be older.
+    pub fn answer_touched(&self, after: Option<u64>) -> (NativeSubagentTranscript, Vec<u64>) {
         let since = after.filter(|after| (self.start..=self.offset).contains(after));
-        let entries = self
+        let (entries, touched) = self
             .entries
             .iter()
             .filter(|(_, touched)| since.is_none_or(|since| *touched > since))
-            .map(|(entry, _)| entry.clone())
-            .collect();
-        NativeSubagentTranscript {
-            task_id: self.task_id.clone(),
-            entries,
-            found: true,
-            truncated: self.truncated,
-            cursor: self.offset,
-            partial: since.is_some(),
-        }
+            .map(|(entry, touched)| (entry.clone(), *touched))
+            .unzip();
+        (
+            NativeSubagentTranscript {
+                task_id: self.task_id.clone(),
+                entries,
+                found: true,
+                truncated: self.truncated,
+                cursor: self.offset,
+                partial: since.is_some(),
+            },
+            touched,
+        )
     }
 
     /// One line of Claude's subagent transcript, through the same parser the
@@ -236,6 +246,7 @@ impl TranscriptTail {
                         attachments: Vec::new(),
                     },
                     at,
+                    withheld: false,
                 },
                 end,
             ));
@@ -274,6 +285,7 @@ impl TranscriptTail {
                                 attachments: Vec::new(),
                             },
                             at,
+                            withheld: false,
                         },
                         end,
                     ));
@@ -312,7 +324,14 @@ impl TranscriptTail {
             .as_i64()
             .and_then(DateTime::<Utc>::from_timestamp_millis);
         if let Some(item) = codex_item(&payload["item"], started, completed) {
-            self.entries.push((NativeTranscriptEntry { item, at }, end));
+            self.entries.push((
+                NativeTranscriptEntry {
+                    item,
+                    at,
+                    withheld: false,
+                },
+                end,
+            ));
         }
     }
 }
@@ -431,6 +450,7 @@ fn upsert_tool(
                     tool_call,
                 },
                 at,
+                withheld: false,
             },
             end,
         )),

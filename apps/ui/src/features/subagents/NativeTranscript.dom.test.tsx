@@ -160,6 +160,44 @@ describe("a harness subagent's transcript (ADR-156)", () => {
     expect(screen.queryByTestId("native-transcript")).toBeNull();
   });
 
+  it("says an entry is hidden when the daemon withheld it (GPT P0 r5)", async () => {
+    seed([native({ task_id: "w1", title: "Deploy" })]);
+    request.mockResolvedValue({
+      type: "native_subagent_transcript",
+      transcript: {
+        task_id: "w1",
+        found: true,
+        truncated: false,
+        entries: [
+          {
+            item: {
+              kind: "message",
+              item_id: "m1",
+              role: "assistant",
+              text: "the key is [redacted]",
+              attachments: [],
+            },
+            at: null,
+          },
+          {
+            item: { kind: "message", item_id: "t2", role: "assistant", text: "", attachments: [] },
+            at: null,
+            withheld: true,
+          },
+        ],
+        cursor: 10,
+        partial: false,
+      },
+    });
+    render(<SubagentsPanel thread={thread} />);
+    fireEvent.click(screen.getByRole("button", { name: /Open transcript/ }));
+    const body = await screen.findByTestId("native-transcript");
+    await waitFor(() => expect(body.textContent).toContain("the key is [redacted]"));
+    expect(
+      screen.getByText("Hidden: this step may hold a secret that is no longer masked."),
+    ).toBeTruthy();
+  });
+
   it("says so when the harness no longer has the record", async () => {
     seed([
       native({

@@ -1217,6 +1217,26 @@ async fn ws_request(
     answer.expect("an answer")
 }
 
+/// One read of a harness subagent's transcript over the client protocol.
+async fn read_transcript(
+    daemon: &TestDaemon,
+    thread_id: &ThreadId,
+    task_id: &str,
+    after: Option<u64>,
+) -> rein_protocol::NativeSubagentTranscript {
+    let body = rein_protocol::ClientRequest::Subagent {
+        request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
+            thread_id: thread_id.clone(),
+            task_id: task_id.into(),
+            after,
+        },
+    };
+    match ws_request(daemon, body).await.expect("read") {
+        rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => transcript,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A transcript is read only for a subagent the thread's journal records,
 /// and where to look comes from that record, never from the request.
 #[tokio::test]
@@ -1295,11 +1315,14 @@ async fn the_transcript_endpoint_reads_only_a_recorded_subagent() {
 /// A harness's own subagent transcript is read from the harness's file, not
 /// from the journal, so it is scrubbed on its way out like the thread's own
 /// events (ADR-151): on the read that opens the file and on one that carries
-/// on from it.
+/// on from it. Once the family had a secret it is only ever shown from a
+/// scrubbed copy (ADR-157, GPT P0 r5): after the 1Password process that held
+/// the value ends, and after a restart, what was read is still scrubbed and
+/// what was not is withheld.
 #[tokio::test]
 async fn a_native_transcript_never_shows_a_masked_value() {
     let secret = ["tx", &"Q7w".repeat(9)].concat();
-    let _held = rein_mcp::references::live_values()
+    let held = rein_mcp::references::live_values()
         .hold(vec![zeroize::Zeroizing::new(secret.clone())])
         .expect("held");
     let recorded = rein_protocol::NativeSubagent {
@@ -1335,13 +1358,13 @@ async fn a_native_transcript_never_shows_a_masked_value() {
     let dir = tempfile::tempdir().expect("tempdir");
     let homes = tempfile::tempdir().expect("homes");
     let claude_home = homes.path().join("claude");
-    let mut daemon = boot_in_with(
+    let catalog = Arc::new(catalog);
+    let daemon = boot_in_with(
         dir.path().to_path_buf(),
-        Arc::new(catalog),
+        Arc::clone(&catalog),
         Some((claude_home.clone(), homes.path().join("codex"))),
     )
     .await;
-    daemon._dir = Some(dir);
     let workspace = tempfile::tempdir().expect("workspace");
     let parent = create_parent(&daemon, workspace.path()).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1364,13 +1387,16 @@ async fn a_native_transcript_never_shows_a_masked_value() {
         .join("subagents");
     std::fs::create_dir_all(&folder).expect("folder");
     let file = folder.join("agent-agent_secret.jsonl");
+    // Written now, while the daemon runs; a moment ahead, so the copy made
+    // at the read is of text written after anything that stopped being
+    // masked before it.
     let line = |kind: &str, content: Value| {
         json!({
             "type": kind,
             "agentId": "agent_secret",
             "isSidechain": true,
             "message": {"role": kind, "id": format!("msg_{kind}"), "content": content},
-            "timestamp": "2026-12-14T00:12:04.020Z",
+            "timestamp": (chrono::Utc::now() + chrono::TimeDelta::seconds(1)).to_rfc3339(),
         })
         .to_string()
     };
@@ -1387,22 +1413,7 @@ async fn a_native_transcript_never_shows_a_masked_value() {
         ),
     )
     .expect("transcript");
-    let read = |after: Option<u64>| {
-        let body = rein_protocol::ClientRequest::Subagent {
-            request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
-                thread_id: parent.clone(),
-                task_id: "agent_secret".into(),
-                after,
-            },
-        };
-        let daemon = &daemon;
-        async move {
-            match ws_request(daemon, body).await.expect("read") {
-                rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => transcript,
-                other => panic!("{other:?}"),
-            }
-        }
-    };
+    let read = |after: Option<u64>| read_transcript(&daemon, &parent, "agent_secret", after);
     let first = read(None).await;
     assert!(first.found, "{first:?}");
     assert!(!first.entries.is_empty(), "{first:?}");
@@ -1434,6 +1445,55 @@ async fn a_native_transcript_never_shows_a_masked_value() {
     assert!(!next.entries.is_empty(), "{next:?}");
     let shown = serde_json::to_string(&next).expect("json");
     assert!(!shown.contains(&secret), "the next read showed it: {shown}");
+
+    // The harness writes once more, and the process holding the value ends
+    // before anyone reads it.
+    let mut more = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .expect("append");
+    writeln!(
+        more,
+        "{}",
+        json!({
+            "type": "assistant",
+            "agentId": "agent_secret",
+            "isSidechain": true,
+            "message": {"role": "assistant", "id": "msg_last", "content": [{"type": "tool_use",
+                        "id": "toolu_2", "name": "Bash",
+                        "input": {"command": format!("verify --key {secret}")}}]},
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    )
+    .expect("write");
+    drop(more);
+    drop(held);
+    let check = |transcript: &rein_protocol::NativeSubagentTranscript, when: &str| {
+        let shown = serde_json::to_string(transcript).expect("json");
+        assert!(!shown.contains(&secret), "{when}: {shown}");
+        assert!(
+            shown.contains("[redacted]"),
+            "{when}, the kept copy: {shown}"
+        );
+        assert!(
+            transcript.entries.iter().any(|entry| entry.withheld),
+            "{when}, the entry read only after: {shown}"
+        );
+    };
+    check(&read(None).await, "after the process ended");
+
+    // And after a restart.
+    daemon.stop().await;
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        catalog,
+        Some((claude_home.clone(), homes.path().join("codex"))),
+    )
+    .await;
+    check(
+        &read_transcript(&daemon, &parent, "agent_secret", None).await,
+        "after a restart",
+    );
     daemon.stop().await;
 }
 

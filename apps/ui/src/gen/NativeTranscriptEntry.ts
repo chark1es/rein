@@ -13,4 +13,10 @@ item: Item,
 /**
  * When the harness wrote it, when it said.
  */
-at: string | null, };
+at: string | null, 
+/**
+ * Left out because it may hold a secret this computer no longer masks
+ * (ADR-157). `item` is then an empty message under the entry's id: a
+ * client shows that the entry is hidden and why.
+ */
+withheld?: boolean, };

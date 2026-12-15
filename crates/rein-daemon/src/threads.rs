@@ -1125,6 +1125,12 @@ struct Inner {
     /// so a thread family's root is found without locking another record
     /// (ADR-151: secret values are scoped to the family root).
     family_parents: std::sync::Mutex<HashMap<ThreadId, ThreadId>>,
+    /// Thread families already recorded as having had a value masked
+    /// (ADR-157), so the journal is written once per family per run.
+    secret_families: std::sync::Mutex<HashSet<ThreadId>>,
+    /// When this manager opened. A value masked before then is not known
+    /// now, so a copy of text written before it cannot be shown clean.
+    opened_at: std::time::SystemTime,
     /// Client start id → the thread it created, for every thread that has one.
     ///
     /// Filled from the journal at restore and by each create, so a start a
@@ -6129,6 +6135,8 @@ impl ThreadManager {
             threads: Mutex::new(HashMap::new()),
             session_processes: std::sync::Mutex::new(HashMap::new()),
             family_parents: std::sync::Mutex::new(HashMap::new()),
+            secret_families: std::sync::Mutex::new(HashSet::new()),
+            opened_at: std::time::SystemTime::now(),
             start_index: std::sync::Mutex::new(HashMap::new()),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -6372,6 +6380,124 @@ impl ThreadManager {
             }
             Err(_) => value,
         }
+    }
+
+    /// A harness subagent's transcript, read raw from the harness's own
+    /// record, as it may be shown (ADR-157). `touched` is the offset of the
+    /// line that last changed each entry, in order.
+    ///
+    /// In a thread family that never had a value masked, the entries are
+    /// shown as written. Otherwise an entry is shown only from a scrubbed
+    /// copy: one made now, while the family's mask is live and covers
+    /// everything written since the entry began (no masked value stopped
+    /// being masked since, and this daemon was running), is kept in the
+    /// journal and shown; one kept earlier is shown after the mask is gone,
+    /// across restarts too; and an entry with no such copy is withheld,
+    /// never shown raw. A family this journal cannot tell about counts as
+    /// one that had a secret. No secret value is stored.
+    pub async fn scrubbed_native_transcript(
+        &self,
+        thread_id: &ThreadId,
+        mut transcript: rein_protocol::NativeSubagentTranscript,
+        touched: &[u64],
+    ) -> rein_protocol::NativeSubagentTranscript {
+        let Some(redactor) = self.inner.redactor.get() else {
+            return transcript;
+        };
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            transcript.entries.clear();
+            return transcript;
+        };
+        let scope = {
+            let record = handle.lock().await;
+            self.inner.family_root(
+                &record.meta.thread_id,
+                record.meta.parent_thread_id.as_ref(),
+            )
+        };
+        let live = redactor.masks(&scope);
+        if live {
+            self.inner.note_secret_family(&scope).await;
+        }
+        let family = self.inner.journal.secret_family(&scope).await.unwrap_or(
+            crate::journal::SecretFamilyRecord {
+                marked: true,
+                tracked_since: None,
+            },
+        );
+        // Not known to be clean: the family had a value masked, or the entry
+        // is older than this journal's record of families (or undated).
+        let unknown = |entry: &rein_protocol::NativeTranscriptEntry| {
+            live || family.marked
+                || match (entry.at, family.tracked_since) {
+                    (Some(at), Some(since)) => at < since,
+                    _ => true,
+                }
+        };
+        if !transcript.entries.iter().any(unknown) {
+            return transcript;
+        }
+        let task_id = transcript.task_id.clone();
+        let mut kept: HashMap<String, crate::journal::ScrubbedTranscriptEntry> = match self
+            .inner
+            .journal
+            .scrubbed_transcript(thread_id, &task_id)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.item_id.clone(), row))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "could not read a transcript's scrubbed copies");
+                HashMap::new()
+            }
+        };
+        // A copy made now is clean for text written after the last value the
+        // family masked stopped being masked, and after this daemon started.
+        let cutoff: DateTime<Utc> = redactor
+            .mask_dropped_at(&scope)
+            .map_or(self.inner.opened_at, |dropped| {
+                dropped.max(self.inner.opened_at)
+            })
+            .into();
+        let mut made = Vec::new();
+        for (entry, touched) in transcript.entries.iter_mut().zip(touched.iter().copied()) {
+            if !unknown(entry) {
+                continue;
+            }
+            let item_id = native_entry_id(&entry.item).to_owned();
+            let copy = kept.get(&item_id).filter(|copy| copy.touched >= touched);
+            if let Some(copy) = copy {
+                *entry = copy.entry.clone();
+                continue;
+            }
+            if live && entry.at.is_some_and(|at| at > cutoff) {
+                let scrubbed = redactor.redact_family_value(&scope, entry.clone());
+                made.push(crate::journal::ScrubbedTranscriptEntry {
+                    item_id: item_id.clone(),
+                    touched,
+                    entry: scrubbed.clone(),
+                });
+                *entry = scrubbed;
+                continue;
+            }
+            // An older clean copy is still clean; the rest is withheld.
+            *entry = match kept.remove(&item_id) {
+                Some(copy) => copy.entry,
+                None => withheld_native_entry(entry),
+            };
+        }
+        if let Err(error) = self
+            .inner
+            .journal
+            .keep_scrubbed_transcript(thread_id, &task_id, &made)
+            .await
+        {
+            // Shown scrubbed now; with no copy kept, a later read withholds.
+            tracing::warn!(%error, "could not keep a transcript's scrubbed copies");
+        }
+        transcript
     }
 
     /// Every one of the harness's own subagents `thread_id` has run, the
@@ -15756,6 +15882,25 @@ impl Inner {
     /// this one scope, however deep the subagents go (ADR-151).
     /// `value` scrubbed of the secret values `record`'s thread family must
     /// not show, by the rule its events are scrubbed with (ADR-151).
+    /// Records that `family` had a value masked (ADR-157): from now on a
+    /// harness subagent's transcript in it is served only from scrubbed
+    /// copies. Written once per family per run.
+    async fn note_secret_family(&self, family: &ThreadId) {
+        let new = self
+            .secret_families
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(family.clone());
+        if new && let Err(error) = self.journal.mark_secret_family(family).await {
+            // Not remembered: the next emit tries again.
+            self.secret_families
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(family);
+            tracing::warn!(%error, "could not record that a thread family had a secret");
+        }
+    }
+
     fn redact_exported<T>(&self, record: &ThreadRecord, value: T) -> T
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
@@ -16122,6 +16267,9 @@ impl Inner {
                 record.meta.parent_thread_id.as_ref(),
             );
             redactor.redact_transcript(&scope, &mut wire);
+            if redactor.masks(&scope) {
+                self.note_secret_family(&scope).await;
+            }
         }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
@@ -24772,6 +24920,36 @@ fn queue_update(thread_id: &ThreadId, record: &ThreadRecord, seq: u64) -> QueueU
 }
 
 /// The harness input for one queued message.
+/// The item id of a harness subagent's transcript entry.
+fn native_entry_id(item: &Item) -> &str {
+    match item {
+        Item::Message { item_id, .. }
+        | Item::ToolCall { item_id, .. }
+        | Item::Delegated { item_id, .. } => item_id,
+    }
+}
+
+/// `entry` withheld (ADR-157): its id, kind of speaker and time, nothing it
+/// said or ran.
+fn withheld_native_entry(
+    entry: &rein_protocol::NativeTranscriptEntry,
+) -> rein_protocol::NativeTranscriptEntry {
+    let role = match &entry.item {
+        Item::Message { role, .. } => *role,
+        _ => MessageRole::Assistant,
+    };
+    rein_protocol::NativeTranscriptEntry {
+        item: Item::Message {
+            item_id: native_entry_id(&entry.item).to_owned(),
+            role,
+            text: String::new(),
+            attachments: Vec::new(),
+        },
+        at: entry.at,
+        withheld: true,
+    }
+}
+
 fn queued_input(message: &QueuedMessage) -> UserInput {
     UserInput {
         text: message.text.clone(),

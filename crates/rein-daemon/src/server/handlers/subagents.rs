@@ -211,18 +211,18 @@ async fn native_transcript(
     };
     let read = tokio::task::spawn_blocking(move || {
         let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        tail.advance().map(|()| tail.answer(after))
+        tail.advance().map(|()| tail.answer_touched(after))
     })
     .await;
     match read {
-        // Read straight from the harness's own record, so it is scrubbed here
-        // like the thread's own events (ADR-151), whether this read opened
-        // the file or carried on from a cached one.
-        Ok(Ok(transcript)) => Ok(ResponseBody::NativeSubagentTranscript {
+        // Read straight from the harness's own record, so it is shown only
+        // as a scrubbed copy when its thread family had a secret (ADR-157),
+        // whether this read opened the file or carried on from a cached one.
+        Ok(Ok((transcript, touched))) => Ok(ResponseBody::NativeSubagentTranscript {
             transcript: conn
                 .state
                 .manager
-                .redact_for_thread(&thread_id, transcript)
+                .scrubbed_native_transcript(&thread_id, transcript, &touched)
                 .await,
         }),
         Ok(Err(error)) => {

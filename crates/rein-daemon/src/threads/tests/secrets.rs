@@ -1065,3 +1065,230 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
     assert!(!replayed.contains(&secret), "the replay showed it");
     manager.shutdown().await;
 }
+
+/// A Claude subagent transcript file under `home` for task `agent_tx` of
+/// session `sess-tx`, and how to append a line to it written at `at`.
+struct TranscriptFile {
+    home: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl TranscriptFile {
+    fn new(home: &std::path::Path) -> Self {
+        let folder = home
+            .join("projects")
+            .join("some-project")
+            .join("sess-tx")
+            .join("subagents");
+        std::fs::create_dir_all(&folder).expect("folder");
+        Self {
+            home: home.to_path_buf(),
+            path: folder.join("agent-agent_tx.jsonl"),
+        }
+    }
+
+    /// Appends one assistant line saying `text`, written at `at`.
+    fn say(&self, n: usize, text: &str, at: DateTime<Utc>) {
+        self.line(n, serde_json::json!([{"type": "text", "text": text}]), at);
+    }
+
+    /// Appends one assistant line running `command`, written at `at`.
+    fn run(&self, n: usize, command: &str, at: DateTime<Utc>) {
+        self.line(
+            n,
+            serde_json::json!([{"type": "tool_use", "id": format!("toolu_{n}"),
+                                "name": "Bash", "input": {"command": command}}]),
+            at,
+        );
+    }
+
+    fn line(&self, n: usize, content: serde_json::Value, at: DateTime<Utc>) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "type": "assistant",
+            "agentId": "agent_tx",
+            "isSidechain": true,
+            "message": {"role": "assistant", "id": format!("msg_{n}"), "content": content},
+            "timestamp": at.to_rfc3339(),
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .expect("transcript");
+        writeln!(file, "{line}").expect("write");
+    }
+
+    /// Reads it the way the transcript endpoint does: the harness's own
+    /// file, then the manager's scrubbed answer.
+    async fn read(
+        &self,
+        manager: &ThreadManager,
+        thread: &ThreadId,
+    ) -> rein_protocol::NativeSubagentTranscript {
+        let mut tail = rein_harness::native_transcript::TranscriptTail::open(
+            &self.home,
+            &rein_harness::native_transcript::TranscriptLookup {
+                harness: HarnessKind::ClaudeCode,
+                task_id: "agent_tx",
+                session_id: Some("sess-tx"),
+                workspace: None,
+                started_at: None,
+            },
+        )
+        .expect("the file");
+        tail.advance().expect("read");
+        let (transcript, touched) = tail.answer_touched(None);
+        manager
+            .scrubbed_native_transcript(thread, transcript, &touched)
+            .await
+    }
+}
+
+/// What a transcript answer shows, as one string.
+fn shown(transcript: &rein_protocol::NativeSubagentTranscript) -> String {
+    serde_json::to_string(transcript).expect("json")
+}
+
+/// GPT P0 r5: a harness subagent's transcript is only ever served from a
+/// scrubbed copy once its family had a secret. What was read while the
+/// family's mask was live stays scrubbed after the mask is gone (the secret
+/// file expired and was deleted, or the 1Password process ended) and after
+/// a restart; what was never read while it was live is withheld, never
+/// shown raw.
+#[tokio::test]
+async fn a_transcript_stays_scrubbed_after_its_mask_is_gone() {
+    for case in ["file", "process"] {
+        let secret = ["tx", case, &"K9v".repeat(9)].concat();
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let data = tempfile::tempdir().expect("data");
+        let homes = tempfile::tempdir().expect("homes");
+        let host = HostId::new("host_test");
+        let journal_path = data.path().join("journal.db");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+                .await;
+        let service = SecretRequests::open(data.path()).expect("service");
+        let redactor = Arc::new(crate::mcp_server::Redactor::new());
+        redactor.set_delivered(service.delivered());
+        manager.set_redactor(Arc::clone(&redactor));
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "deploy it"))
+            .await
+            .expect("create");
+        let thread = created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        // The family's mask: a secret file delivered to it, or a value a
+        // 1Password process holds.
+        let mut held = None;
+        if case == "file" {
+            let _answer = service.register(
+                &thread,
+                None,
+                thread.clone(),
+                "sr_tx",
+                &[rein_protocol::SecretRequestField {
+                    name: "token".into(),
+                    label: "Token".into(),
+                    placeholder: None,
+                    secret: true,
+                }],
+            );
+            service
+                .answer(
+                    &thread,
+                    "sr_tx",
+                    rein_protocol::SecretAnswer::Save {
+                        values: rein_protocol::SecretValues(
+                            [("token".to_owned(), secret.clone())].into_iter().collect(),
+                        ),
+                    },
+                )
+                .expect("delivered");
+        } else {
+            held = rein_mcp::references::live_values()
+                .hold(vec![zeroize::Zeroizing::new(secret.clone())]);
+            assert!(held.is_some());
+        }
+        assert!(redactor.masks(&thread));
+
+        // Read while the mask is live: scrubbed, and the copy is kept.
+        let file = TranscriptFile::new(homes.path());
+        let soon = Utc::now() + chrono::TimeDelta::seconds(1);
+        file.say(1, &format!("the key is {secret}"), soon);
+        let first = file.read(&manager, &thread).await;
+        assert!(!shown(&first).contains(&secret), "{case}: {first:?}");
+        assert!(shown(&first).contains("[redacted]"), "{case}: {first:?}");
+        // Written while the mask is live, but never read before it goes.
+        file.run(2, &format!("deploy --key {secret}"), Utc::now());
+
+        // The mask goes.
+        if case == "file" {
+            service.expire_now_for_test();
+            service.sweep();
+        } else {
+            drop(held.take());
+        }
+        let after = file.read(&manager, &thread).await;
+        let text = shown(&after);
+        assert!(
+            !text.contains(&secret),
+            "{case}: shown after the mask: {text}"
+        );
+        assert!(text.contains("[redacted]"), "{case}: the kept copy: {text}");
+        assert_eq!(after.entries.len(), 2, "{case}: {after:?}");
+        assert!(after.entries[1].withheld, "{case}: {after:?}");
+        manager.shutdown().await;
+        drop(manager);
+        drop(journal);
+
+        // And after a restart.
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        let restarted = SecretRequests::open(data.path()).expect("service");
+        let redactor = Arc::new(crate::mcp_server::Redactor::new());
+        redactor.set_delivered(restarted.delivered());
+        manager.set_redactor(redactor);
+        let again = file.read(&manager, &thread).await;
+        let text = shown(&again);
+        assert!(
+            !text.contains(&secret),
+            "{case}: shown after a restart: {text}"
+        );
+        assert!(text.contains("[redacted]"), "{case}: {text}");
+        assert!(again.entries[1].withheld, "{case}: {again:?}");
+        manager.shutdown().await;
+    }
+}
+
+/// A family that never had a secret is shown as written.
+#[tokio::test]
+async fn a_transcript_of_a_family_with_no_secret_is_shown_as_written() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "explore"))
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let file = TranscriptFile::new(homes.path());
+    let text = "nothing secret here, just the plan";
+    file.say(1, text, Utc::now() + chrono::TimeDelta::seconds(1));
+    let read = file.read(&manager, &created.thread_id).await;
+    if rein_mcp::references::live_values().is_empty() {
+        assert!(shown(&read).contains(text), "{read:?}");
+        assert!(!read.entries[0].withheld);
+    }
+    manager.shutdown().await;
+}

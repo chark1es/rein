@@ -68,6 +68,8 @@ pub const MIN_LIVE_LEN: usize = 8;
 pub struct LiveValues {
     held: Mutex<HashMap<u64, Vec<Zeroizing<String>>>>,
     next: std::sync::atomic::AtomicU64,
+    /// When a set of values last stopped being held.
+    released: Mutex<Option<std::time::SystemTime>>,
 }
 
 /// The process-wide set of held 1Password values.
@@ -89,7 +91,14 @@ struct GuardSlot {
 
 impl Drop for GuardSlot {
     fn drop(&mut self) {
-        self.owner.held().remove(&self.id);
+        if self.owner.held().remove(&self.id).is_some() {
+            *self
+                .owner
+                .released
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(std::time::SystemTime::now());
+        }
     }
 }
 
@@ -158,6 +167,16 @@ impl LiveValues {
     /// Whether no value is held.
     pub fn is_empty(&self) -> bool {
         self.held().is_empty()
+    }
+
+    /// When a set of values last stopped being held (its process ended), if
+    /// one ever did. Text written before then may hold a value that is no
+    /// longer masked, so a copy of it made now is not known to be clean.
+    pub fn last_release(&self) -> Option<std::time::SystemTime> {
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Every held value, longest first.

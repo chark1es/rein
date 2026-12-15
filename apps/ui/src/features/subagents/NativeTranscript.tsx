@@ -11,7 +11,16 @@ import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import { useNow } from "./subagentStore";
 
 function Entry({ entry, scope }: { entry: NativeTranscriptEntry; scope: string }) {
+  const { t } = useTranslation("thread");
   const item = entry.item;
+  // Left out by the daemon: it may hold a secret no longer masked (ADR-157).
+  if (entry.withheld) {
+    return (
+      <p className="q-faint" style={{ fontSize: 12 }} data-transcript-entry="withheld">
+        {t("subagents.transcript.withheld")}
+      </p>
+    );
+  }
   switch (item.kind) {
     case "message":
       if (item.role === "user") {
@@ -144,5 +153,5 @@ export function NativeTranscript({
 }
 
 function isPrompt(entry: NativeTranscriptEntry): boolean {
-  return entry.item.kind === "message" && entry.item.role === "user";
+  return !entry.withheld && entry.item.kind === "message" && entry.item.role === "user";
 }

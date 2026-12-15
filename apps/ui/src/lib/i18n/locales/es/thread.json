@@ -472,6 +472,7 @@
       "failed": "No se pudo leer la transcripción",
       "starting": "El subagente todavía no ha escrito nada.",
       "missing": "El arnés ya no tiene la transcripción de este subagente.",
+      "withheld": "Oculto: este paso puede contener un secreto que ya no se enmascara.",
       "truncated": "Se omiten los pasos más antiguos.",
       "empty": "Nada todavía.",
       "unsupported": "OpenCode todavía no comparte con rein las transcripciones de sus subagentes. La fila conserva su tarea, progreso e informe."
