@@ -184,6 +184,7 @@ mod tests {
             setup_client: client,
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
             browser_connection: 0,
+            devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
         };
         (connection, rx)
     }

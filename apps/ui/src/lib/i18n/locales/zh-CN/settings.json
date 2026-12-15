@@ -1486,7 +1486,14 @@
     "browserAgentHint": "让这台电脑上的智能体可以在 rein 桌面应用内置浏览器的标签页中打开、读取、点击和输入，标签页显示在其线程旁边。每个智能体只能使用自己打开的标签页，这些标签页不保留 Cookie 或存储。",
     "browserAgentNote": "智能体使用的是为这台电脑打开了“浏览器”标签页的 rein 桌面应用（macOS 或 Windows）中的浏览器。在智能体的标签页中输入前，请先接管；智能体会等你交还后再继续。关闭此项会立即收回这些工具。",
     "browserAgentReach": "智能体打开的页面仍可通过指向桌面电脑自身网络的站点名称访问该网络；在 Windows 上，还可通过页面内的框架访问。",
-    "browserAgentUpdate": "请在这台电脑上更新 rein，让其智能体可以使用浏览器。"
+    "browserAgentUpdate": "请在这台电脑上更新 rein，让其智能体可以使用浏览器。",
+    "devices": "设备",
+    "devicesSwitch": "模拟器和 Android 手机",
+    "devicesHint": "在线程的“设备”标签页中查看并操作这台电脑的设备。需要这台电脑上有 adb、Android 模拟器或 Xcode。",
+    "deviceAgents": "智能体可以使用设备",
+    "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出设备、截图、轻触、滑动和输入的工具。",
+    "devicesOffNote": "关闭后会停止所有设备画面，也不再运行任何设备工具。设备本身会继续运行。",
+    "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。"
   },
   "access": {
     "title": "共享与访问",

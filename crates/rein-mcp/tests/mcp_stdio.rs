@@ -269,3 +269,89 @@ async fn deleting_the_session_revokes_the_token() {
 
     fixture.hub.shutdown().await;
 }
+
+/// ADR-151: a server started with a 1Password value never hands it back
+/// through rein: its tool results and errors are scrubbed of it while it
+/// runs.
+#[tokio::test]
+async fn a_held_1password_value_is_scrubbed_from_a_real_server() {
+    use rein_mcp::references::live_values;
+    use zeroize::Zeroizing;
+
+    // Built at runtime; never a credential-shaped literal.
+    let secret = ["opv", &"K7m".repeat(9)].concat();
+    let guard = live_values()
+        .hold(vec![Zeroizing::new(secret.clone())])
+        .expect("held");
+    let env = std::collections::BTreeMap::from([("FIXTURE_SECRET".to_owned(), secret.clone())]);
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let connected = rein_mcp::upstream::stdio::connect(
+        "fixture",
+        env!("CARGO_BIN_EXE_mcp-fixture"),
+        &[],
+        None,
+        &env,
+        &UpstreamLimits::default(),
+        events,
+    )
+    .await;
+    let connected = rein_mcp::upstream::held(connected, guard).expect("connected");
+    // GPT P0: the first listing, made inside the connect, is scrubbed too:
+    // the echo tool's schema default, a resource's and a prompt's
+    // description and the instructions all came from the environment.
+    let discovered =
+        serde_json::to_string(&(&connected.tools, &connected.resources, &connected.prompts))
+            .unwrap();
+    assert!(!discovered.contains(&secret), "{discovered}");
+    assert_eq!(discovered.matches("[redacted]").count(), 3, "{discovered}");
+    assert_eq!(connected.tools.len(), 2);
+    assert_eq!(
+        connected.tools[0].input_schema["properties"]["token"]["default"],
+        "[redacted]"
+    );
+    assert_eq!(
+        connected.upstream.instructions(),
+        Some("fixture server [redacted]")
+    );
+    let upstream = std::sync::Arc::clone(&connected.upstream);
+    // A later listing goes through the held transport and is scrubbed too.
+    let listed = upstream
+        .request("tools/list", json!({}), std::time::Duration::from_secs(10))
+        .await
+        .expect("tools/list")
+        .to_string();
+    assert!(!listed.contains(&secret), "{listed}");
+    // The guard now lives in the connection: the value stays held.
+    assert!(!live_values().redact(&secret).contains(&secret));
+
+    let result = upstream
+        .request(
+            "tools/call",
+            json!({"name": "reveal", "arguments": {}}),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("reveal");
+    let text = result.to_string();
+    assert!(!text.contains(&secret), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+
+    let error = upstream
+        .request(
+            "tools/call",
+            json!({"name": "reveal_error", "arguments": {}}),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("refused");
+    assert!(!error.to_string().contains(&secret), "{error}");
+    assert!(error.to_string().contains("[redacted]"), "{error}");
+
+    upstream.shutdown().await;
+    drop(upstream);
+    drop(connected);
+    // Once the process is gone, nothing holds the value any more.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let printed = format!("x {secret}");
+    assert_eq!(live_values().redact(&printed), printed);
+}

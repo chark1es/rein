@@ -122,6 +122,10 @@ is an encrypted file (`mcp-secrets`, ChaCha20-Poly1305 with a `0600` sibling key
 protocol views nor `Debug` output nor status messages include values. A secret is deleted when it
 is removed from a server or the server itself is removed.
 
+A value can also be a 1Password reference such as `op://Private/GitHub/token`. The reference is
+what is stored; the daemon reads the value with `op` only when the server starts or connects, and
+keeps it in memory ([secrets.md](secrets.md), ADR-151).
+
 Values leave a machine only end-to-end encrypted, and only to the account's own computers you
 confirmed (sync, below); rein-connect stores ciphertext it has no key for. ADR-037's "secrets never
 leave the machine" now reads that way.

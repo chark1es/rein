@@ -1507,7 +1507,14 @@
     "browserAgentHint": "Give this computer's agents tools to open, read, click and type in tabs of the rein desktop app's built-in browser, beside their thread. Each agent uses only tabs it opened, and its tabs keep no cookies or storage.",
     "browserAgentNote": "Agents reach the browser of a rein desktop app (macOS or Windows) that has its Browser tab open for this computer. Take control of an agent's tab before you type in it; the agent waits until you give it back. Turning this off takes the tools away at once.",
     "browserAgentReach": "Pages an agent opens can still reach the desktop's own network through site names that point at it, and on Windows through frames inside a page.",
-    "browserAgentUpdate": "Update rein on this computer to let its agents use the browser."
+    "browserAgentUpdate": "Update rein on this computer to let its agents use the browser.",
+    "devices": "Devices",
+    "devicesSwitch": "Simulators, emulators and Android phones",
+    "devicesHint": "Watch and drive this computer's devices from a thread's Device tab. Needs adb, the Android Emulator or Xcode here.",
+    "deviceAgents": "Agents can use devices",
+    "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
+    "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
+    "devicesNotAdmin": "Only a device with admin access can change these."
   },
   "access": {
     "title": "Sharing & access",

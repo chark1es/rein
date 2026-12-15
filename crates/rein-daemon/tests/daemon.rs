@@ -424,6 +424,8 @@ impl Client {
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::BrowserCall { .. }
                 | ServerFrame::BrowserAgentChanged { .. }
+                | ServerFrame::DeviceStreamEnded { .. }
+                | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }

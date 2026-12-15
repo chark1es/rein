@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
+import { DevicesLabsGroup } from "@/features/devices/DevicesLabsGroup";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
 import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
 import { errorWords } from "@/lib/client/errors";
@@ -90,6 +91,7 @@ export function GuestSettingsForm() {
       </div>
       <MemoryLabsGroup />
       <BrowserAgentSetting />
+      <DevicesLabsGroup />
       <div className="q-group">
         <h2>{t("labs.git")}</h2>
         <div className="q-field">

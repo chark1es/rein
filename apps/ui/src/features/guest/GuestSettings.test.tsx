@@ -3,16 +3,29 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+const { request, client } = vi.hoisted(() => {
+  const request = vi.fn();
+  // One client, as the app keeps: a computer without the device hub, so
+  // Labs shows no Devices group (ADR-153).
+  return {
+    request,
+    client: {
+      request,
+      devices: null,
+      onDevicesChanged: () => () => undefined,
+      devicesSwitches: null,
+      onDevicesSwitchesChanged: () => () => undefined,
+      onSessionEnd: () => () => undefined,
+      onBrowserAgentChanged: () => () => undefined,
+      // The agent browser switch reads its setting again on every reconnect.
+      onReady: () => () => undefined,
+    },
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({
-    request,
-    onBrowserAgentChanged: () => () => undefined,
-    // The agent browser switch reads its setting again on every reconnect.
-    onReady: () => () => undefined,
-  }),
   // The agent browser switch (ADR-148) follows the client in front.
+  getClient: () => client,
   onClientChange: () => () => undefined,
   getState: () => ({ localHostId: "atlas" }),
   pushToast: vi.fn(),

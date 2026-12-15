@@ -2,6 +2,7 @@
 import type { AccountLimitsReport } from "./AccountLimitsReport";
 import type { BrowserAgentSettings } from "./BrowserAgentSettings";
 import type { BrowserOp } from "./BrowserOp";
+import type { DeviceStreamEnd } from "./DeviceStreamEnd";
 import type { Event } from "./Event";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupEvent } from "./HarnessSetupEvent";
@@ -140,4 +141,25 @@ stream_id: number,
 /**
  * Why.
  */
-reason: TunnelCloseReason, };
+reason: TunnelCloseReason, } | { "kind": "devices_enabled", 
+/**
+ * Whether it is on.
+ */
+enabled: boolean, 
+/**
+ * Settings → Labs → **Agents can use devices**.
+ */
+agent_tools: boolean, 
+/**
+ * The change's number, as in
+ * [`crate::devices::DevicesSettingsView::revision`].
+ */
+revision: number, } | { "kind": "device_stream_ended", 
+/**
+ * The watch's stream id.
+ */
+stream_id: number, 
+/**
+ * Why.
+ */
+reason: DeviceStreamEnd, };

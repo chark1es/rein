@@ -1,0 +1,275 @@
+/*
+ * The Device tab (ADR-153). Loaded with the tab, not with the app.
+ * The screen sits on the recessed ground like the Preview's page: a hairline
+ * and a 12 px radius, no drawn bezel.
+ */
+.q-dev {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.q-dev-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.q-dev-bar .grow {
+  flex: 1;
+}
+.q-dev-pick {
+  min-width: 0;
+  max-width: 60%;
+  gap: 6px;
+}
+.q-dev-pick-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-dev-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fg-3);
+}
+.q-dev-dot.on {
+  background: var(--ok-dot);
+}
+.q-dev-keys {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.q-dev-opt {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.q-dev-opt-t {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-dev-opt-s {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+}
+.q-dev-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: var(--bg-sunk);
+}
+.q-dev-screen {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+}
+.q-dev-screen img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  -webkit-user-drag: none;
+}
+.q-dev-screen.live img {
+  cursor: pointer;
+}
+/* The link dropped: the last still stays, dimmed, until the new watch draws. */
+.q-dev-screen.stale img {
+  opacity: 0.45;
+}
+.q-dev-screen:focus-visible img {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.q-dev-wait {
+  flex: 1;
+  min-height: 0;
+  width: min(240px, 70%);
+  max-height: 480px;
+  display: flex;
+}
+.q-dev-wait > * {
+  flex: 1;
+}
+.q-dev-hint {
+  flex: none;
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-3);
+  text-align: center;
+  max-width: 42ch;
+}
+.q-dev-note {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 36ch;
+  text-align: center;
+}
+.q-dev-note p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-dev-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+  font-feature-settings: "tnum";
+}
+.q-dev-meta-t {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-dev-err {
+  flex: none;
+  margin: 0;
+  padding: 0 12px 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+}
+.q-dev-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 24px 20px;
+  max-width: 440px;
+}
+.q-dev-setup h3 {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-dev-setup p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-dev-tools {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  width: 100%;
+}
+.q-dev-tool {
+  display: flex;
+  gap: 10px;
+  padding: 10px 0;
+}
+.q-dev-tool + .q-dev-tool {
+  border-top: 1px solid var(--line);
+}
+.q-dev-tool-gl {
+  flex: none;
+  padding-top: 2px;
+  color: var(--fg-3);
+}
+.q-dev-tool-gl.ok {
+  color: var(--ok);
+}
+.q-dev-tool-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.q-dev-tool-t {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg);
+}
+.q-dev-tool-st {
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-dev-tool-s {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg-2);
+}
+.q-dev-loading {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.q-dev-problems {
+  flex: none;
+  margin: 0 12px 10px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-dev-problems summary {
+  cursor: pointer;
+  line-height: 24px;
+}
+.q-dev-problems ul {
+  margin: 4px 0 0;
+  padding: 0 0 0 16px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.q-dev.phone .q-dev-bar {
+  height: 48px;
+  padding: 0 12px;
+}
+.q-dev.phone .q-ibtn {
+  width: 40px;
+  height: 40px;
+}
+.q-dev.phone .q-dev-stage {
+  min-height: 420px;
+}

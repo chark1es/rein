@@ -1,4 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
+import {
+  emulatorConfirmed,
+  loadDevicesSettings,
+  openDevicesPanel,
+  refreshDevices,
+  resetDevicesStore,
+} from "@/features/devices/devicesStore";
 import { draftForEnvelope } from "@/features/notifications/logic";
 import { NOTIFICATION_DEFAULTS } from "@/features/notifications/settings";
 import type {
@@ -10,8 +18,8 @@ import type {
   ThreadFilter,
   Topic,
 } from "@/gen";
-
 import { setLocalePreference } from "@/lib/i18n";
+import { BinaryKind, encodeBinaryFrame } from "./binary";
 import {
   APP_RESUMED_EVENT,
   CREDENTIALS_CHANGED_EVENT,
@@ -530,6 +538,331 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("refuses device requests from a daemon without the device hub and follows its Devices switch (ADR-153)", async () => {
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type !== "hello") return false;
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              ...extra,
+            });
+            return true;
+          }),
+      );
+    const older = helloWith({});
+    older.client.start();
+    const error = await older.client
+      .request({ type: "devices", request: { type: "list" } })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("devicesUnsupported");
+    expect(older.client.devices).toBeNull();
+    expect((older.transports[0]?.sent ?? []).map((f) => f.body.type)).not.toContain("devices");
+    older.client.stop();
+
+    const current = helloWith({ devices: false });
+    const heard: (boolean | null)[] = [];
+    current.client.onDevicesChanged((enabled) => heard.push(enabled));
+    current.client.start();
+    await settle();
+    expect(current.client.devices).toBe(false);
+    current.transports[0]?.frame({
+      kind: "devices_enabled",
+      enabled: true,
+      agent_tools: false,
+      revision: 1,
+    });
+    expect(current.client.devices).toBe(true);
+    expect(heard).toEqual([false, true]);
+    const ended: number[] = [];
+    current.client.onDeviceStreamEnded(({ streamId }) => ended.push(streamId));
+    current.transports[0]?.frame({
+      kind: "device_stream_ended",
+      stream_id: 3,
+      reason: { kind: "turned_off" },
+    });
+    expect(ended).toEqual([3]);
+    current.client.stop();
+  });
+
+  it("never lets an older switch answer, push or listing undo a newer switch (ADR-153)", async () => {
+    let answerList: ((body: ResponseBody) => void) | null = null;
+    let settingsRevision = 0;
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              devices: true,
+            });
+            return true;
+          }
+          if (frame.body.type !== "devices") return false;
+          if (frame.body.request.type === "list") {
+            // Held, like a listing waiting on a stalled adb.
+            answerList = reply;
+            return true;
+          }
+          if (frame.body.request.type === "settings") {
+            reply({
+              type: "devices_settings",
+              settings: {
+                enabled: true,
+                agent_tools: true,
+                revision: settingsRevision,
+                control: true,
+                editable: true,
+              },
+            });
+            return true;
+          }
+          return false;
+        }),
+    );
+    client.start();
+    await settle();
+    resetDevicesStore(client);
+    // The switches are read while a listing is still under way.
+    const listing = refreshDevices(client);
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: true, agent_tools: true });
+
+    // Devices is turned off (here by another device) during the listing,
+    // and the listing that started before it ends later, saying it was on.
+    transports[0]?.frame({
+      kind: "devices_enabled",
+      enabled: false,
+      agent_tools: true,
+      revision: 2,
+    });
+    expect(client.devices).toBe(false);
+    (answerList as unknown as (body: ResponseBody) => void)({
+      type: "devices",
+      view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+    });
+    await listing;
+    expect(client.devices).toBe(false);
+
+    // A read answered before that push, arriving after it, is older too.
+    settingsRevision = 1;
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: false, revision: 2 });
+
+    // A new session starts the numbering again.
+    transports[0]?.drop();
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.devicesSwitches).toBeNull();
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: true, revision: 1 });
+    client.stop();
+  });
+
+  it("watches a device again on the next connection, also after a drop during setup, and holds an early still (ADR-153)", async () => {
+    vi.useFakeTimers();
+    const createUrl = URL.createObjectURL;
+    const revokeUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:still");
+    URL.revokeObjectURL = vi.fn();
+    try {
+      let nextStream = 0;
+      /** While false, watch requests get no answer, as if the link dropped first. */
+      let answerWatch = true;
+      /** A still sent on the stream about to be named, ahead of the answer. */
+      let earlyStill = false;
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                devices: true,
+              });
+              return true;
+            }
+            if (frame.body.type !== "devices") return false;
+            if (frame.body.request.type === "watch") {
+              if (!answerWatch) return true;
+              nextStream += 1;
+              if (earlyStill) transports.at(-1)?.handlers?.onBinary?.(stillOn(nextStream, 1));
+              reply({ type: "device_watch", stream_id: nextStream });
+              return true;
+            }
+            reply({ type: "ack" });
+            return true;
+          }),
+      );
+      const stillOn = (streamId: number, seq: number) =>
+        encodeBinaryFrame({
+          kind: BinaryKind.DeviceFrame,
+          streamId,
+          seq,
+          payload: new Uint8Array([0xff, 0xd8]),
+        }).buffer as ArrayBuffer;
+      const watches = (index: number) =>
+        (transports[index]?.sent ?? []).filter(
+          (frame) => frame.body.type === "devices" && frame.body.request.type === "watch",
+        ).length;
+      client.start();
+      await vi.advanceTimersByTimeAsync(5);
+      const states: DeviceStream[] = [];
+      const watching = watchDevice(client, "emulator-5554", (state) => states.push(state));
+      await vi.advanceTimersByTimeAsync(5);
+      transports[0]?.handlers?.onBinary?.(stillOn(1, 1));
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+
+      // The link drops with the watch live: the next connection watches
+      // again, once, and its stills show.
+      transports[0]?.drop();
+      expect(states.at(-1)?.status).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(1)).toBe(1);
+      transports[1]?.handlers?.onBinary?.(stillOn(2, 1));
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+
+      // It drops again while the watch is still on its way.
+      answerWatch = false;
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(2)).toBe(1);
+      transports[2]?.drop();
+      answerWatch = true;
+      earlyStill = true;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(3)).toBe(1);
+      expect(states.some((state) => state.status === "error")).toBe(false);
+      // The first still came before the answer that named its stream, and
+      // is shown rather than dropped.
+      expect(states.at(-1)).toMatchObject({ status: "live", seq: 1 });
+      watching.stop();
+      client.stop();
+    } finally {
+      URL.createObjectURL = createUrl;
+      URL.revokeObjectURL = revokeUrl;
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds an emulator's watch back after a drop until a listing begun on the new connection is in (ADR-153)", async () => {
+    vi.useFakeTimers();
+    const createUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:still");
+    try {
+      /** While set, a listing waits for it. */
+      let holdList: Promise<void> | null = null;
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                devices: true,
+              });
+              return true;
+            }
+            if (frame.body.type !== "devices") return false;
+            const request = frame.body.request.type;
+            if (request === "list") {
+              const answer = () =>
+                reply({
+                  type: "devices",
+                  view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+                });
+              if (holdList) void holdList.then(answer);
+              else answer();
+              return true;
+            }
+            reply(request === "watch" ? { type: "device_watch", stream_id: 1 } : { type: "ack" });
+            return true;
+          }),
+      );
+      const watches = (index: number) =>
+        (transports[index]?.sent ?? []).filter(
+          (frame) => frame.body.type === "devices" && frame.body.request.type === "watch",
+        ).length;
+      const emulator = { kind: "emulator" } as const;
+      client.start();
+      await vi.advanceTimersByTimeAsync(5);
+      resetDevicesStore(client);
+      // Only a listing with the Device tab open confirms.
+      const closePanel = openDevicesPanel(client);
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      await refreshDevices(client);
+      expect(emulatorConfirmed(client, emulator)).toBe(true);
+      const watching = watchDevice(
+        client,
+        "emulator-5554",
+        () => undefined,
+        () => emulatorConfirmed(client, emulator),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+      expect(watches(0)).toBe(1);
+
+      // A listing is under way when the link drops: it began on the old
+      // connection, so it confirms nothing.
+      let release: () => void = () => undefined;
+      holdList = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const before = refreshDevices(client);
+      transports[0]?.drop();
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      await before;
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      // The next handshake does not watch the cached serial.
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(1)).toBe(0);
+      // A listing on the new connection confirms it, and the watch goes out.
+      const after = refreshDevices(client);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      release();
+      holdList = null;
+      await after;
+      expect(emulatorConfirmed(client, emulator)).toBe(true);
+      watching.resume();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(watches(1)).toBe(1);
+      watching.stop();
+      closePanel();
+      client.stop();
+    } finally {
+      URL.createObjectURL = createUrl;
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps drafts on the client when the daemon predates prompt enhancement", async () => {
     const { client, transports } = harness();
     client.start();
@@ -862,6 +1195,45 @@ describe("ReinClient", () => {
     );
     const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
     expect(sent).not.toContain("set_machine_appearance");
+    client.stop();
+  });
+
+  it("never sends a secret answer to a daemon without secret cards (ADR-151)", async () => {
+    const hellos: Reply[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello") return false;
+          hellos.push(reply);
+          return true;
+        }),
+    );
+    client.start();
+    const queued = client
+      .request({
+        type: "answer_secret_request",
+        thread_id: "th_1",
+        request_id: "sr_1",
+        answer: { type: "decline" },
+      })
+      .catch((caught: unknown) => caught);
+    await settle();
+    // An older daemon: its hello says nothing about secrets.
+    hellos[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.6.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+    });
+    const error = await queued;
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("secretsUnsupported");
+    const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    expect(sent).not.toContain("answer_secret_request");
     client.stop();
   });
 

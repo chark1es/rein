@@ -40,6 +40,7 @@ the calling thread and accept no thread id:
 | `list_forge_pull_requests` | Open, mine or review-requested PRs in the workspace repository. |
 | `memory_search`, `memory_get`, `memory_list`, `memory_context` | Read rein's memory in the thread's own scopes: personal, its project, the thread (and its parents), this machine. Listed only while Settings → Labs → Memory is on ([memory.md](memory.md)). |
 | `memory_remember`, `memory_update`, `memory_forget`, `memory_feedback` | Save, correct, archive or rate a memory. Update, forget and feedback take the `revision` the agent read; a parent thread's notes can be read but not changed. Personal notes and changes to the person's own or pinned notes become suggestions they review (ADR-088). |
+| `request_secret` | Asks the person for one or more values in a private card in the thread and waits; answers with owner-only file paths, never the values ([secrets.md](secrets.md), ADR-151). Not offered to outside agents. |
 
 `link_pull_request` names a repository only when the workspace has more than one forge remote;
 otherwise it uses the one remote. A failed forge read is reported as exactly that, never cached as

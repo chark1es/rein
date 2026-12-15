@@ -268,7 +268,8 @@
     "resize": "Resize panel",
     "sideChat": "Side chat",
     "maximize": "Maximize panel",
-    "restore": "Restore panel"
+    "restore": "Restore panel",
+    "device": "Device"
   },
   "changes": {
     "compare": "Compare",
