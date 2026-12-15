@@ -67,6 +67,7 @@
       "notPermitted": "此设备配对时没有终端权限，而打开服务器需要该权限。请重新配对并授予终端权限。",
       "discoveryOff": "这台电脑已关闭服务器发现（REIN_PORT_DISCOVERY=0）。",
       "unsupportedOs": "rein 无法在这台电脑的操作系统上列出监听端口。"
-    }
+    },
+    "https": "此链接是 https://localhost:{{port}}。另一台电脑的 localhost 在这里只能通过 http 打开，请改为打开 http://localhost:{{port}}。"
   }
 }

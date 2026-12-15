@@ -1,0 +1,240 @@
+/*
+ * The Browser tab (ADR-148). Loaded with the tab, not with the app.
+ * The page itself is the desktop shell's webview, placed over .q-bw-page.
+ */
+.q-bw {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* Tabs: quiet text tabs; the one in front sits on a fill. */
+.q-bw-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.q-bw-tabs::-webkit-scrollbar {
+  display: none;
+}
+.q-bw-tab {
+  flex: 0 1 168px;
+  min-width: 72px;
+  display: flex;
+  align-items: center;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  transition: background var(--duration-micro);
+}
+.q-bw-tab.on {
+  background: var(--fill-2);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-bw-tab:not(.on):hover {
+    background: var(--hover);
+  }
+}
+.q-bw-tab-b {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 4px 0 9px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  text-align: left;
+  border-radius: 6px;
+}
+.q-bw-tab-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-bw-tab-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 3px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--fg-3);
+  opacity: 0;
+}
+.q-bw-tab.on .q-bw-tab-x,
+.q-bw-tab:hover .q-bw-tab-x,
+.q-bw-tab-x:focus-visible {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .q-bw-tab-x:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+@media (hover: none) {
+  .q-bw-tab-x {
+    opacity: 1;
+  }
+}
+.q-bw-new {
+  flex: none;
+}
+
+/* The bar: history, the address and the page's tools. */
+.q-bw-bar {
+  gap: 2px;
+  padding: 0 8px;
+}
+.q-bw-addr {
+  flex: 1;
+  min-width: 80px;
+  margin: 0 4px;
+}
+.q-bw-addr-in {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--duration-micro);
+}
+.q-bw-addr-in::placeholder {
+  color: var(--fg-3);
+}
+.q-bw-addr-in:focus-visible {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus);
+}
+.q-bw-addr-in.bad {
+  border-color: var(--danger);
+}
+.q-bw-bar .q-ibtn.on {
+  background: var(--accent-soft);
+  color: var(--accent-tx);
+}
+.q-bw-loading {
+  opacity: 0.55;
+}
+
+/* One quiet line under the bar: picking, an agent's tab, a notice. */
+.q-bw-line {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  margin: 0;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-bw-line.bad {
+  color: var(--danger);
+}
+.q-bw-line .grow {
+  flex: 1;
+  min-width: 0;
+}
+.q-bw-line .q-btn {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.q-bw-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+/* Where the shell places the page; a preset leaves the panel's ground around it. */
+.q-bw-page {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #fff;
+}
+.q-bw-page.preset {
+  background: var(--bg-sunk);
+}
+.q-bw-demo {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  background: #fff;
+}
+.q-bw-page.preset .q-bw-demo {
+  right: auto;
+  bottom: auto;
+}
+
+.q-bw-state {
+  padding: 24px 16px;
+}
+.q-bw-state-t {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-bw .q-bw-state p {
+  margin: 0 0 12px;
+  max-width: 46ch;
+}
+.q-bw-servers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.q-bw .q-bw-servers .q-bw-servers-h {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-bw-servers .q-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.q-bw-vp {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.q-bw-vp-s {
+  font-size: 11px;
+  color: var(--fg-3);
+  font-feature-settings: "tnum";
+}

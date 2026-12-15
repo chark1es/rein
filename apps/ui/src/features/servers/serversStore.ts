@@ -78,6 +78,11 @@ function stateOf(client: ReinClient, threadId: string): ServersState {
   return states.get(client)?.get(threadId) ?? LOADING;
 }
 
+/** Where `client`'s list for `threadId` stands (loading until a watch answers). */
+export function serversStatus(client: ReinClient, threadId: string): ServersState {
+  return stateOf(client, threadId);
+}
+
 /** The last list `client` reported for `threadId`, if it has one. */
 export function latestServers(client: ReinClient, threadId: string): LocalServersView | null {
   const state = states.get(client)?.get(threadId);

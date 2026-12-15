@@ -201,6 +201,26 @@ pub enum ServerFrame {
         /// The new list.
         view: crate::local_servers::LocalServersView,
     },
+    /// An agent's browser call for the desktop app hosting agents' tabs on
+    /// this connection (ADR-148). Answer it with `browser` `reply` and the
+    /// same `call_id`. Not replayed: a call waits only for the connection it
+    /// was sent to.
+    BrowserCall {
+        /// The call's id, unique on the daemon.
+        #[ts(type = "number")]
+        call_id: u64,
+        /// The thread whose agent called.
+        thread_id: crate::ids::ThreadId,
+        /// What to do.
+        op: crate::browser::BrowserOp,
+    },
+    /// The computer's agent browser setting changed (ADR-148), sent to every
+    /// connection that read it or hosts tabs, so a desktop app offers or
+    /// stops hosting when another device turns it on or off.
+    BrowserAgentChanged {
+        /// The new setting.
+        settings: crate::browser::BrowserAgentSettings,
+    },
     /// A tunnel this connection opened closed (ADR-158). Its stream id is
     /// not reused on the connection.
     TunnelClosed {
@@ -457,6 +477,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// Whether the daemon answers `Browser` requests: the agent browser
+        /// setting and hosting agents' tabs (ADR-148). An older daemon omits
+        /// it (`false`); a client then says the computer needs an update.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        browser_agent: bool,
         /// This machine's Labs → **Devices** switch, from a daemon that
         /// answers `Devices` requests and sends `device_frame` binary frames
         /// (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
@@ -1683,6 +1709,14 @@ pub enum ResponseBody {
     PreviewTunnelSettings {
         /// The setting.
         settings: crate::local_servers::PreviewTunnelSettings,
+        /// Whether this connection may change it.
+        #[serde(default = "editable_by_default")]
+        editable: bool,
+    },
+    /// The agent browser setting (ADR-148).
+    BrowserSettings {
+        /// The setting.
+        settings: crate::browser::BrowserAgentSettings,
         /// Whether this connection may change it.
         #[serde(default = "editable_by_default")]
         editable: bool,

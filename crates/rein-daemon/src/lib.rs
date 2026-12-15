@@ -40,6 +40,7 @@ pub mod acp_agents;
 pub mod alerts;
 pub mod auth;
 pub mod blobs;
+pub mod browser_agent;
 pub mod chats;
 pub mod cli;
 pub(crate) mod coalesce;
