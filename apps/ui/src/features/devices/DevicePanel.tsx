@@ -8,8 +8,14 @@
  *
  * The device shown is the one picked, or else the first running one, and
  * then it stays: a later listing never moves the view to another device. An
- * AVD keeps its place when it starts as an emulator serial (and back). A
+ * AVD keeps its place when it starts as an emulator serial (and back), and
+ * an emulator serial another AVD took over is not the picked device. A
  * device that goes away leaves the picker asking for a new choice.
+ *
+ * Input goes only to a screen that is live. While the link is down, or the
+ * watch has not drawn its first still on the new connection, the last still
+ * stays on screen, dimmed, and taps, swipes and typing are dropped: the
+ * device may show something else by now.
  */
 
 import "./devices.css";
@@ -99,9 +105,12 @@ export function pickedOf(device: DeviceSummary): Picked {
 
 /**
  * The device to show. With nothing picked yet, the first running one (or the
- * first listed). With a pick, that device, also under its other id when its
- * AVD started or stopped; if it is gone, nothing, and `lost`, so the view
- * asks instead of switching to some other device, such as a person's phone.
+ * first listed). With a pick, that device. An emulator is known by its AVD,
+ * not its serial: a serial is reused when one emulator stops and another
+ * starts, so the picked AVD is followed to whatever id it has now (and a
+ * serial now reporting another AVD is not it). If it is gone, nothing, and
+ * `lost`, so the view asks instead of switching to some other device, such
+ * as a person's phone.
  */
 export function pickDevice(
   devices: DeviceSummary[],
@@ -113,9 +122,16 @@ export function pickDevice(
       lost: false,
     };
   }
-  const same =
-    devices.find((device) => device.id === picked.id) ??
-    (picked.avd ? devices.find((device) => avdOf(device) === picked.avd) : undefined);
+  let same: DeviceSummary | undefined;
+  if (picked.avd) {
+    const avd = devices.filter((device) => avdOf(device) === picked.avd);
+    same =
+      avd.find((device) => device.id === picked.id) ??
+      avd.find((device) => device.state === "running") ??
+      avd[0];
+  } else {
+    same = devices.find((device) => device.id === picked.id);
+  }
   return same ? { device: same, lost: false } : { device: null, lost: true };
 }
 
@@ -236,24 +252,43 @@ function Screen({
   client,
   device,
   canDrive,
+  paused,
   variant,
   onError,
 }: {
   client: ReinClient;
   device: DeviceSummary;
   canDrive: boolean;
+  /** Wait to watch: the list may name this serial for another device by now. */
+  paused: boolean;
   variant: Variant;
   onError: (error: ProtoError | null) => void;
 }) {
   const { t } = useTranslation("devices");
-  const stream = useDeviceStream(client, device.id);
+  const stream = useDeviceStream(client, paused ? null : device.id);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const press = useRef<{ x: number; y: number; at: number; id: number } | null>(null);
   const typed = useRef("");
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const interactive = canDrive && device.accepts_input;
+  // Only a screen this connection's watch has drawn takes input.
+  const live = stream.status === "live";
+  const canType = canDrive && device.accepts_input;
+  const interactive = canType && live;
+  const liveRef = useRef(live);
+  liveRef.current = live;
+
+  // The screen went stale: a press under way and typing not yet sent are
+  // for a screen that may be gone, so they are dropped, not sent later.
+  useEffect(() => {
+    if (live) return;
+    press.current = null;
+    if (flushTimer.current) clearTimeout(flushTimer.current);
+    flushTimer.current = null;
+    typed.current = "";
+  }, [live]);
 
   const send = (input: DeviceInput) => {
+    if (!liveRef.current) return;
     void sendDeviceInput(client, device.id, input).then(onError);
   };
 
@@ -332,7 +367,10 @@ function Screen({
     }
   };
 
-  const hint = interactive
+  // `viewOnlyAndroid` is a fallback: today a running Android device takes
+  // input, but a daemon may report one that does not, and Android's words
+  // are not the Simulator's.
+  const hint = canType
     ? variant === "phone"
       ? t("screen.hintPhone")
       : t("screen.hint")
@@ -358,7 +396,8 @@ function Screen({
         </div>
       ) : stream.url ? (
         <div
-          className={cn("q-dev-screen", interactive && "live")}
+          className={cn("q-dev-screen", interactive && "live", !live && "stale")}
+          aria-busy={!live || undefined}
           tabIndex={interactive ? 0 : -1}
           role="img"
           aria-roledescription={t("screen.role")}
@@ -392,7 +431,7 @@ function Screen({
           <Skeleton shape="block" width="100%" height="100%" style={{ borderRadius: 12 }} />
         </LoadingState>
       )}
-      <p className="q-dev-hint">{hint}</p>
+      <p className="q-dev-hint">{stream.url && !live ? t("stream.connecting") : hint}</p>
     </div>
   );
 }
@@ -482,12 +521,11 @@ export function DevicePanel({
   const devices = view?.devices ?? [];
   const { device, lost } = useMemo(() => pickDevice(devices, picked), [devices, picked]);
   // Pin what is shown, so a later listing never moves the view, and follow
-  // an emulator to the AVD it reports once it booted.
+  // an AVD to the id it has now.
   useEffect(() => {
     if (!device) return;
-    const avd = avdOf(device);
-    if (picked?.id === device.id && (avd === null || picked.avd === avd)) return;
-    setPicked({ ...pickedOf(device), avd: avd ?? picked?.avd ?? null });
+    if (picked?.id === device.id && picked.avd === avdOf(device)) return;
+    setPicked(pickedOf(device));
   }, [device, picked]);
   // A message about one device's input does not follow the picker.
   // biome-ignore lint/correctness/useExhaustiveDependencies: clears on a new device only.
@@ -620,7 +658,7 @@ export function DevicePanel({
           </button>
         ) : null}
         <span className="grow" />
-        {device.state === "running" && device.accepts_input ? (
+        {canDrive && device.state === "running" && device.accepts_input ? (
           <span className="q-dev-keys">
             <KeyButton
               label={t("keys.back")}
@@ -667,6 +705,7 @@ export function DevicePanel({
           client={client}
           device={device}
           canDrive={canDrive}
+          paused={device.kind === "emulator" && !state.current}
           variant={variant}
           onError={setInputError}
         />

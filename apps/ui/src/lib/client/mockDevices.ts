@@ -14,6 +14,7 @@ import type {
   DeviceInput,
   DeviceSummary,
   DevicesRequest,
+  DevicesSettingsView,
   DevicesView,
   ProtoError,
   ResponseBody,
@@ -62,6 +63,8 @@ function canDraw(): boolean {
 
 export class MockDevices {
   enabled: boolean;
+  private agentTools = false;
+  private revision = 0;
   private readonly noTools: boolean;
   private readonly devices: DeviceSummary[];
   private readonly screens = new Map<string, Screen>();
@@ -142,7 +145,6 @@ export class MockDevices {
     const tool = (found: boolean) => (found ? "found" : "missing");
     return {
       enabled: this.enabled,
-      agent_tools: false,
       tools: this.enabled
         ? [
             { tool: "adb", state: tool(!this.noTools) },
@@ -152,6 +154,15 @@ export class MockDevices {
         : [],
       devices: this.enabled ? this.devices.map((device) => ({ ...device })) : [],
       problems: [],
+      control: this.control,
+    };
+  }
+
+  private settings(): DevicesSettingsView {
+    return {
+      enabled: this.enabled,
+      agent_tools: this.agentTools,
+      revision: this.revision,
       control: this.control,
       editable: true,
     };
@@ -167,13 +178,22 @@ export class MockDevices {
   }
 
   handle(request: DevicesRequest, call: Callbacks): void {
+    if (request.type === "settings") {
+      call.ok({ type: "devices_settings", settings: this.settings() });
+      return;
+    }
     if (request.type === "set_settings") {
-      if (request.enabled !== undefined) {
-        this.enabled = request.enabled;
-        if (!this.enabled) this.endAll(call);
-        call.transient({ kind: "devices_enabled", enabled: this.enabled });
-      }
-      call.ok({ type: "devices", view: this.view() });
+      if (request.enabled !== undefined) this.enabled = request.enabled;
+      if (request.agent_tools !== undefined) this.agentTools = request.agent_tools;
+      this.revision += 1;
+      if (!this.enabled) this.endAll(call);
+      call.transient({
+        kind: "devices_enabled",
+        enabled: this.enabled,
+        agent_tools: this.agentTools,
+        revision: this.revision,
+      });
+      call.ok({ type: "devices_settings", settings: this.settings() });
       return;
     }
     if (request.type === "list") {

@@ -83,6 +83,9 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** The Labs → Devices switches and the daemon's number for the change that set them (ADR-153). */
+export type DevicesSwitches = { enabled: boolean; agent_tools: boolean; revision: number };
+
 /** Requests only a daemon that reports `hello.devices` understands (ADR-153). */
 const DEVICE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["devices"]);
 /** Requests only a daemon that reports `hello.project_config` understands (ADR-147). */
@@ -870,6 +873,9 @@ export class ReinClient {
   /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
   private devicesNow: boolean | null = null;
   private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
+  /** Both Labs → Devices switches and the change that set them, once heard this session. */
+  private devicesSwitchesNow: DevicesSwitches | null = null;
+  private readonly devicesSwitchesListeners = new Set<(switches: DevicesSwitches | null) => void>();
   private readonly deviceStreamEndListeners = new Set<
     (ended: { streamId: number; reason: DeviceStreamEnd }) => void
   >();
@@ -1247,6 +1253,34 @@ export class ReinClient {
     if (this.devicesNow === enabled) return;
     this.devicesNow = enabled;
     for (const listener of [...this.devicesListeners]) listener(enabled);
+  }
+
+  /**
+   * Both Labs → Devices switches with the daemon's number for the change
+   * that set them, or `null` until this session heard them (ADR-153).
+   */
+  get devicesSwitches(): DevicesSwitches | null {
+    return this.devicesSwitchesNow;
+  }
+
+  /** The switches changed, or a new session forgot them. */
+  onDevicesSwitchesChanged(listener: (switches: DevicesSwitches | null) => void): () => void {
+    this.devicesSwitchesListeners.add(listener);
+    return () => this.devicesSwitchesListeners.delete(listener);
+  }
+
+  /**
+   * Records switches this client read, saved or was pushed, unless it has
+   * already heard a later change: answers and pushes can arrive out of
+   * order, and the older one must not win. Returns whether it applied.
+   */
+  noteDevicesSwitches(next: DevicesSwitches): boolean {
+    const now = this.devicesSwitchesNow;
+    if (now && next.revision < now.revision) return false;
+    this.devicesSwitchesNow = next;
+    this.noteDevicesEnabled(next.enabled);
+    for (const listener of [...this.devicesSwitchesListeners]) listener(next);
+    return true;
   }
 
   /** A device screen this client watched stopped coming (ADR-153). */
@@ -1714,6 +1748,12 @@ export class ReinClient {
       this.projectConfigSupported = hello.project_config ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
       this.localServersSupported = hello.local_servers ?? false;
+      // A new session (perhaps a restarted daemon, whose numbering starts
+      // again) is read afresh.
+      if (this.devicesSwitchesNow) {
+        this.devicesSwitchesNow = null;
+        for (const listener of [...this.devicesSwitchesListeners]) listener(null);
+      }
       this.noteDevicesEnabled(hello.devices ?? null);
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
@@ -2110,7 +2150,11 @@ export class ReinClient {
     // Labs → Devices was turned on or off on this computer, and a device
     // screen this client watched ended (ADR-153); neither is replayed.
     if (frame.kind === "devices_enabled") {
-      this.noteDevicesEnabled(frame.enabled);
+      this.noteDevicesSwitches({
+        enabled: frame.enabled,
+        agent_tools: frame.agent_tools,
+        revision: frame.revision,
+      });
       return;
     }
     if (frame.kind === "device_stream_ended") {

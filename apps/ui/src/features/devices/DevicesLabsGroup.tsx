@@ -3,18 +3,20 @@
  * shows its simulators, emulators and Android phones in a thread's Device
  * tab; Agents can use devices lists the `device_*` tools to the agents rein
  * runs there.
+ *
+ * The switches are read on their own, never through a device listing, so a
+ * stalled `adb` cannot leave them unusable.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import type { ProtoError } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import {
-  refreshDevices,
   setDevicesSettings,
-  useDevices,
   useDevicesEnabled,
+  useDevicesSettings,
   useFrontClient,
 } from "./devicesStore";
 
@@ -22,14 +24,9 @@ export function DevicesLabsGroup() {
   const { t } = useTranslation("settings");
   const client = useFrontClient();
   const enabled = useDevicesEnabled(client);
-  // Read once here: the page does not need the device list to stay current.
-  const { view } = useDevices(client, false);
+  const { switches, editable, error: readError } = useDevicesSettings(client);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ProtoError | null>(null);
-
-  useEffect(() => {
-    if (enabled !== null) void refreshDevices(client);
-  }, [client, enabled]);
 
   const save = async (settings: { enabled?: boolean; agent_tools?: boolean }) => {
     setSaving(true);
@@ -38,8 +35,9 @@ export function DevicesLabsGroup() {
   };
 
   if (enabled === null) return null;
-  const editable = view?.editable ?? false;
-  const agentTools = view?.agent_tools ?? false;
+  const canEdit = editable === true && switches !== null;
+  const agentTools = switches?.agent_tools ?? false;
+  const shown = error ?? (switches === null ? readError : null);
   return (
     <div className="q-group">
       <h2>{t("labs.devices")}</h2>
@@ -52,7 +50,7 @@ export function DevicesLabsGroup() {
           <Switch
             checked={enabled}
             aria-label={t("labs.devicesSwitch")}
-            disabled={saving || !view || !editable}
+            disabled={saving || !canEdit}
             onCheckedChange={() => void save({ enabled: !enabled })}
           />
         </div>
@@ -66,18 +64,18 @@ export function DevicesLabsGroup() {
           <Switch
             checked={enabled && agentTools}
             aria-label={t("labs.deviceAgents")}
-            disabled={saving || !view || !editable || !enabled}
+            disabled={saving || !canEdit || !enabled}
             onCheckedChange={() => void save({ agent_tools: !agentTools })}
           />
         </div>
       </div>
-      {error ? (
+      {shown ? (
         <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
-          {errorWords(error).message}
+          {errorWords(shown).message}
         </p>
       ) : null}
       <p className="q-field-note">
-        {view && !editable ? t("labs.devicesNotAdmin") : t("labs.devicesOffNote")}
+        {editable === false ? t("labs.devicesNotAdmin") : t("labs.devicesOffNote")}
       </p>
     </div>
   );

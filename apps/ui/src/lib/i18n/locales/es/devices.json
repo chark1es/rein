@@ -91,7 +91,7 @@
   "booting": "{{name}} se está iniciando. Puede tardar un minuto.",
   "unauthorized": "Permite la depuración USB en el teléfono y aparecerá aquí.",
   "offline": "adb ve este dispositivo pero no puede comunicarse con él. Vuelve a conectarlo y comprueba de nuevo.",
-  "noControl": "Ver y controlar dispositivos necesita acceso al terminal. Vuelve a emparejar este dispositivo con acceso al terminal para usarlos.",
+  "noControl": "Ver y controlar dispositivos necesita acceso al terminal. Para usarlos, vuelve a emparejar esta app con el ordenador e incluye el acceso al terminal.",
   "problems_one": "{{count, number}} problema al buscar dispositivos",
   "problems_many": "{{count, number}} problemas al buscar dispositivos",
   "problems_other": "{{count, number}} problemas al buscar dispositivos"

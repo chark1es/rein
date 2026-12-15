@@ -18,7 +18,6 @@ await ensureNamespaces(PANE_NAMESPACES.devicePanel);
 
 const RUNNING: DevicesView = {
   enabled: true,
-  agent_tools: false,
   tools: [
     { tool: "adb", state: "found" },
     { tool: "emulator", state: "found" },
@@ -46,7 +45,6 @@ const RUNNING: DevicesView = {
   ],
   problems: [],
   control: true,
-  editable: true,
 };
 
 const fake = vi.hoisted(() => {
@@ -56,6 +54,10 @@ const fake = vi.hoisted(() => {
     view: null as DevicesView | null,
     /** How long a listing takes, in ms. */
     listDelay: 0,
+    /** While set, listings wait for it. */
+    listHold: null as Promise<void> | null,
+    sessionEnd: new Set<() => void>(),
+    ready: new Set<() => void>(),
     requests: [] as Body[],
     sent: [] as Uint8Array[],
     binary: new Set<(data: ArrayBuffer) => void>(),
@@ -67,8 +69,14 @@ const fake = vi.hoisted(() => {
     },
     onDevicesChanged: () => () => undefined,
     noteDevicesEnabled: () => undefined,
-    onSessionEnd: () => () => undefined,
-    onReady: () => () => undefined,
+    onSessionEnd(listener: () => void) {
+      state.sessionEnd.add(listener);
+      return () => state.sessionEnd.delete(listener);
+    },
+    onReady(listener: () => void) {
+      state.ready.add(listener);
+      return () => state.ready.delete(listener);
+    },
     onBinary(listener: (data: ArrayBuffer) => void) {
       state.binary.add(listener);
       return () => state.binary.delete(listener);
@@ -85,6 +93,7 @@ const fake = vi.hoisted(() => {
       switch (body.request.type) {
         case "list": {
           const view = state.view;
+          if (state.listHold) return state.listHold.then(() => ({ type: "devices", view }));
           if (state.listDelay === 0) return Promise.resolve({ type: "devices", view });
           return new Promise((resolve) =>
             setTimeout(() => resolve({ type: "devices", view }), state.listDelay),
@@ -128,6 +137,9 @@ beforeEach(() => {
   fake.devices = true;
   fake.view = RUNNING;
   fake.listDelay = 0;
+  fake.listHold = null;
+  fake.sessionEnd.clear();
+  fake.ready.clear();
   fake.requests = [];
   fake.sent = [];
   resetDevicesStore(client);
@@ -180,6 +192,22 @@ describe("pickDevice", () => {
     ];
     const tablet = { id: "avd:Tablet", avd: "Tablet", name: "Tablet" };
     expect(pickDevice(booted, tablet).device?.id).toBe("emulator-5556");
+  });
+
+  it("never takes an emulator serial another AVD now uses for the picked one", () => {
+    const pixel = { id: "emulator-5554", avd: "Pixel_8", name: "Pixel 8" };
+    const reused: DeviceSummary[] = [
+      { ...(RUNNING.devices[0] as DeviceSummary), name: "Tablet", avd: "Tablet" },
+      {
+        ...(RUNNING.devices[1] as DeviceSummary),
+        id: "avd:Pixel_8",
+        name: "Pixel 8",
+        avd: "Pixel_8",
+      },
+    ];
+    expect(pickDevice(reused, pixel).device?.id).toBe("avd:Pixel_8");
+    // Not listed at all: lost, not the serial's new owner.
+    expect(pickDevice(reused.slice(0, 1), pixel)).toEqual({ device: null, lost: true });
   });
 
   it("calls a computer with neither adb nor simctl empty-handed", () => {
@@ -303,9 +331,10 @@ describe("DevicePanel", () => {
   it("shows a device paired without terminal access no screen and no controls that drive", async () => {
     fake.view = { ...RUNNING, control: false };
     await render();
-    const home = container.querySelector('button[aria-label="Home"]') as HTMLButtonElement;
-    expect(home.getAttribute("aria-disabled")).toBe("true");
-    act(() => home.click());
+    // No dead keys beside a note that says it can't drive.
+    for (const key of ["Back", "Home", "Recents", "Rotate", "Start", "Stop"]) {
+      expect(container.querySelector(`button[aria-label="${key}"]`)).toBeNull();
+    }
     expect(fake.requests.some((r) => r.request.type === "input")).toBe(false);
     // Watching a screen needs terminal access too: nothing is asked for.
     expect(fake.requests.some((r) => r.request.type === "watch")).toBe(false);
@@ -459,6 +488,165 @@ describe("DevicePanel", () => {
       });
       await flush();
       expect(fake.requests.at(-1)?.request).toEqual({ type: "watch", device_id: "emulator-5554" });
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("drops taps and typing while the link is down, and takes them again once the new watch draws", async () => {
+    await render();
+    still(1);
+    const screen = () => container.querySelector(".q-dev-screen") as HTMLElement;
+    const image = () => container.querySelector(".q-dev-screen img") as HTMLImageElement;
+    const tap = () => {
+      image().getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 100, height: 200 }) as DOMRect;
+      act(() => {
+        screen().dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, clientX: 50, clientY: 50, button: 0 }),
+        );
+        screen().dispatchEvent(
+          new PointerEvent("pointerup", { bubbles: true, clientX: 50, clientY: 50, button: 0 }),
+        );
+      });
+    };
+    const inputs = () => fake.requests.filter((r) => r.request.type === "input");
+
+    vi.useFakeTimers();
+    try {
+      // Typing waits a moment for more; the link drops before it goes.
+      act(() => {
+        screen().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "a" }));
+      });
+      // A press starts on the old screen and ends after the drop.
+      image().getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 100, height: 200 }) as DOMRect;
+      act(() => {
+        screen().dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, clientX: 10, clientY: 10, button: 0 }),
+        );
+      });
+      act(() => {
+        for (const listener of fake.sessionEnd) listener();
+      });
+      act(() => {
+        screen().dispatchEvent(
+          new PointerEvent("pointerup", { bubbles: true, clientX: 10, clientY: 10, button: 0 }),
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    // The old still stays, dimmed, and nothing reaches the device.
+    expect(screen().classList.contains("stale")).toBe(true);
+    expect(container.textContent).toContain("Connecting to the screen");
+    tap();
+    expect(inputs()).toEqual([]);
+
+    // The next connection watches again: still nothing until its first still.
+    act(() => {
+      for (const listener of fake.ready) listener();
+    });
+    await flush();
+    expect(fake.requests.filter((r) => r.request.type === "watch")).toHaveLength(2);
+    tap();
+    expect(inputs()).toEqual([]);
+    still(1);
+    expect(screen().classList.contains("stale")).toBe(false);
+    tap();
+    expect(inputs().map((r) => r.request.input)).toEqual([{ type: "tap", x: 0.5, y: 0.25 }]);
+  });
+
+  it("keeps showing its first choice when a later listing puts another device first", async () => {
+    const phone: DeviceSummary = {
+      id: "R58M123ABC",
+      name: "Galaxy S23",
+      platform: "android",
+      kind: "physical",
+      state: "running",
+      os_version: "14",
+      accepts_input: true,
+    };
+    const pixel = { ...(RUNNING.devices[0] as DeviceSummary), avd: "Pixel_8" };
+    fake.view = { ...RUNNING, devices: [phone, pixel] };
+    await render();
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Galaxy S23");
+    fake.view = { ...RUNNING, devices: [pixel, phone] };
+    await act(async () => {
+      await refreshDevices(client);
+    });
+    await flush();
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Galaxy S23");
+    expect(
+      fake.requests.filter((r) => r.request.type === "watch").map((r) => r.request.device_id),
+    ).toEqual(["R58M123ABC"]);
+  });
+
+  it("does not follow an emulator serial to the AVD that took it over", async () => {
+    const pixel: DeviceSummary = { ...(RUNNING.devices[0] as DeviceSummary), avd: "Pixel_8" };
+    const pixelOff: DeviceSummary = {
+      ...(RUNNING.devices[1] as DeviceSummary),
+      id: "avd:Pixel_8",
+      name: "Pixel 8 API 35",
+      avd: "Pixel_8",
+    };
+    const tablet: DeviceSummary = { ...pixel, name: "Tablet", avd: "Tablet" };
+    fake.view = { ...RUNNING, devices: [pixel] };
+    await render();
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Pixel 8 API 35");
+    fake.view = { ...RUNNING, devices: [tablet, pixelOff] };
+    await act(async () => {
+      await refreshDevices(client);
+    });
+    await flush();
+    expect(container.querySelector(".q-dev-pick-t")?.textContent).toBe("Pixel 8 API 35");
+    expect(container.textContent).toContain("Pixel 8 API 35 is off.");
+  });
+
+  it("lists again before it watches an emulator once the page shows again", async () => {
+    const pixel: DeviceSummary = { ...(RUNNING.devices[0] as DeviceSummary), avd: "Pixel_8" };
+    fake.view = { ...RUNNING, devices: [pixel] };
+    await render();
+    still(1);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      // Meanwhile Pixel stopped and Tablet started on the same serial.
+      fake.view = {
+        ...RUNNING,
+        devices: [
+          { ...pixel, name: "Tablet", avd: "Tablet" },
+          {
+            ...(RUNNING.devices[1] as DeviceSummary),
+            id: "avd:Pixel_8",
+            name: "Pixel 8 API 35",
+            avd: "Pixel_8",
+          },
+        ],
+      };
+      let release: () => void = () => undefined;
+      fake.listHold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const watchesBefore = fake.requests.filter((r) => r.request.type === "watch").length;
+      visibility.mockReturnValue("visible");
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+      // Not watched on the old list: the serial may be someone else's now.
+      expect(fake.requests.filter((r) => r.request.type === "watch")).toHaveLength(watchesBefore);
+      fake.listHold = null;
+      release();
+      await flush();
+      await flush();
+      expect(container.textContent).toContain("Pixel 8 API 35 is off.");
+      expect(fake.requests.filter((r) => r.request.type === "watch")).toHaveLength(watchesBefore);
     } finally {
       visibility.mockRestore();
     }

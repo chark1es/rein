@@ -91,7 +91,7 @@
   "booting": "{{name}} is starting. This can take a minute.",
   "unauthorized": "Allow USB debugging on the phone, then it shows here.",
   "offline": "adb can see this device but can't talk to it. Reconnect it, then check again.",
-  "noControl": "Watching and driving devices needs terminal access. Pair this device again with terminal access to use them.",
+  "noControl": "Watching and driving devices needs terminal access. To use them, pair this app with the computer again and include terminal access.",
   "problems_one": "{{count, number}} problem while looking for devices",
   "problems_other": "{{count, number}} problems while looking for devices"
 }

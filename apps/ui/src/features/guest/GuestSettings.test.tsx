@@ -7,7 +7,16 @@ const { request, client } = vi.hoisted(() => {
   const request = vi.fn();
   // One client, as the app keeps: a computer without the device hub, so
   // Labs shows no Devices group (ADR-153).
-  return { request, client: { request, devices: null, onDevicesChanged: () => () => undefined } };
+  return {
+    request,
+    client: {
+      request,
+      devices: null,
+      onDevicesChanged: () => () => undefined,
+      devicesSwitches: null,
+      onDevicesSwitchesChanged: () => () => undefined,
+    },
+  };
 });
 
 vi.mock("@/lib/store/appStore", () => ({

@@ -104,6 +104,10 @@
 .q-dev-screen.live img {
   cursor: pointer;
 }
+/* The link dropped: the last still stays, dimmed, until the new watch draws. */
+.q-dev-screen.stale img {
+  opacity: 0.45;
+}
 .q-dev-screen:focus-visible img {
   outline: 2px solid var(--focus);
   outline-offset: 2px;

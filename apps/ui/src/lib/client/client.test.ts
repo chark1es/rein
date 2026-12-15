@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
+import {
+  loadDevicesSettings,
+  refreshDevices,
+  resetDevicesStore,
+} from "@/features/devices/devicesStore";
 import { draftForEnvelope } from "@/features/notifications/logic";
 import { NOTIFICATION_DEFAULTS } from "@/features/notifications/settings";
 import type {
@@ -568,7 +573,12 @@ describe("ReinClient", () => {
     current.client.start();
     await settle();
     expect(current.client.devices).toBe(false);
-    current.transports[0]?.frame({ kind: "devices_enabled", enabled: true });
+    current.transports[0]?.frame({
+      kind: "devices_enabled",
+      enabled: true,
+      agent_tools: false,
+      revision: 1,
+    });
     expect(current.client.devices).toBe(true);
     expect(heard).toEqual([false, true]);
     const ended: number[] = [];
@@ -580,6 +590,87 @@ describe("ReinClient", () => {
     });
     expect(ended).toEqual([3]);
     current.client.stop();
+  });
+
+  it("never lets an older switch answer, push or listing undo a newer switch (ADR-153)", async () => {
+    let answerList: ((body: ResponseBody) => void) | null = null;
+    let settingsRevision = 0;
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              devices: true,
+            });
+            return true;
+          }
+          if (frame.body.type !== "devices") return false;
+          if (frame.body.request.type === "list") {
+            // Held, like a listing waiting on a stalled adb.
+            answerList = reply;
+            return true;
+          }
+          if (frame.body.request.type === "settings") {
+            reply({
+              type: "devices_settings",
+              settings: {
+                enabled: true,
+                agent_tools: true,
+                revision: settingsRevision,
+                control: true,
+                editable: true,
+              },
+            });
+            return true;
+          }
+          return false;
+        }),
+    );
+    client.start();
+    await settle();
+    resetDevicesStore(client);
+    // The switches are read while a listing is still under way.
+    const listing = refreshDevices(client);
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: true, agent_tools: true });
+
+    // Devices is turned off (here by another device) during the listing,
+    // and the listing that started before it ends later, saying it was on.
+    transports[0]?.frame({
+      kind: "devices_enabled",
+      enabled: false,
+      agent_tools: true,
+      revision: 2,
+    });
+    expect(client.devices).toBe(false);
+    (answerList as unknown as (body: ResponseBody) => void)({
+      type: "devices",
+      view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+    });
+    await listing;
+    expect(client.devices).toBe(false);
+
+    // A read answered before that push, arriving after it, is older too.
+    settingsRevision = 1;
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: false, revision: 2 });
+
+    // A new session starts the numbering again.
+    transports[0]?.drop();
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.devicesSwitches).toBeNull();
+    await loadDevicesSettings(client);
+    expect(client.devicesSwitches).toMatchObject({ enabled: true, revision: 1 });
+    client.stop();
   });
 
   it("watches a device again on the next connection, also after a drop during setup, and holds an early still (ADR-153)", async () => {
