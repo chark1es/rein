@@ -5,11 +5,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { LocalServersView, ThreadSummary } from "@/gen";
+import { openLocalLink } from "@/lib/browserLinks";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { emitLocalServersFrame } from "@/lib/client/frames";
 import { ensureNamespaces } from "@/lib/i18n";
-import { openLocalLink } from "@/lib/browserLinks";
 import { closePreview, getState, navigate, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
 import {

@@ -757,17 +757,13 @@ export function formWatch(win: any): void {
       // A form this cannot read is left unnoted.
     }
   };
-  win.addEventListener(
-    "submit",
-    (event: any) => note(event.target, event.submitter || null),
-    true,
-  );
+  win.addEventListener("submit", (event: any) => note(event.target, event.submitter || null), true);
   const proto = win.HTMLFormElement && win.HTMLFormElement.prototype;
   const submit = proto && proto.submit;
   if (typeof submit === "function") {
     proto.submit = function (this: any) {
       note(this, null);
-      return submit.apply(this, arguments as any);
+      return submit.call(this);
     };
   }
 }

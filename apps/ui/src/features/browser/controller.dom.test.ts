@@ -191,7 +191,9 @@ function fakeBridge(
     call: async (tab, method, args) => {
       calls.call.push({ tab, method, args });
       // A page that sent no form answers `formSent` with no method.
-      return options.page?.(method, args) ?? (method === "formSent" ? { method: null } : { ok: true });
+      return (
+        options.page?.(method, args) ?? (method === "formSent" ? { method: null } : { ok: true })
+      );
     },
     screenshot: options.screenshot ?? (async () => new Blob([])),
     close: async (tab) => {
