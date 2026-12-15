@@ -4649,11 +4649,12 @@ impl ThreadRecord {
         let claim = self.meta.claimed.remove(position);
         if is_goal_control(&claim.message) {
             // A command for the harness's own goal goes back to its slot,
-            // never to the queue (ADR-144). One the harness may have taken
-            // or turned away is sent again at the next turn boundary.
+            // never to the queue (ADR-144). One the harness never got (its
+            // session failed to start), may have taken or turned away is
+            // sent again at the next turn boundary.
             if matches!(
                 claim.state,
-                QueuedClaimState::Sending | QueuedClaimState::Refused
+                QueuedClaimState::Claimed | QueuedClaimState::Sending | QueuedClaimState::Refused
             ) {
                 self.restore_goal_control(claim.message, true);
             }
@@ -13024,6 +13025,11 @@ impl ThreadManager {
             {
                 record.meta.goal = Some(moved);
             }
+            // A command for the old harness's own goal (a waiting `/goal
+            // clear`) belongs to the session that goes: the new harness would
+            // take it as the person's request. It is retired in this same
+            // write, so a restart cannot bring it back.
+            record.meta.goal_controls.clear();
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,

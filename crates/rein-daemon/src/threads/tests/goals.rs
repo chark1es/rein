@@ -2554,3 +2554,265 @@ async fn restart_continue_runs_a_waiting_clear_first() {
     assert!(waiting_controls(&reopened, &thread_id).await.is_empty());
     reopened.shutdown().await;
 }
+
+/// GPT P1 (round 6): a harness switch retires the old harness's waiting
+/// goal commands. Clear Claude's stopped goal while a later message's
+/// resume is armed, cancel that resume, then move the thread to Codex: the
+/// next send gives Codex only the person's request, never `/goal clear`.
+#[tokio::test]
+async fn a_harness_switch_retires_a_waiting_clear() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let reset_at = Utc::now() + chrono::Duration::hours(2);
+    let (claude, claude_prompts) = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "ship it".into(),
+                },
+            },
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Paused {
+                    reason: Some("needs an API key".into()),
+                },
+            },
+            text("stuck"),
+            completed(TurnStatus::Completed),
+        ],
+        vec![
+            text("halfway"),
+            HarnessEvent::LimitHit {
+                reset_at: Some(reset_at),
+                auto_resume: true,
+            },
+            completed(TurnStatus::TokenLimit),
+        ],
+    ])
+    .with_sent_prompts();
+    let codex = FakeHarness::with_session_scripts(vec![reply("It is sunny.")])
+        .with_kind(HarnessKind::Codex);
+    let manager = ThreadManager::open(
+        Arc::new(SqliteJournal::in_memory().await.expect("journal")) as Arc<dyn Journal>,
+        Arc::new(StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex))),
+        host.clone(),
+        ThreadManagerOptions {
+            tick_interval: Duration::from_secs(3600),
+            ..ThreadManagerOptions::default()
+        },
+        None,
+    )
+    .await
+    .expect("manager");
+    let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+    manager.set_meter(Arc::clone(&meter));
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host, workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Harness))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&thread_id, "A long task".into(), Vec::new())
+        .await
+        .expect("send A");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::TokenLimit);
+    assert!(armed(&meter, &thread_id).await, "the limit armed");
+    manager
+        .thread_goal(&thread_id, GoalCommand::Clear, Some(GoalDriver::Harness))
+        .await
+        .expect("clear");
+    assert_eq!(
+        waiting_controls(&manager, &thread_id).await,
+        ["/goal clear"]
+    );
+    manager
+        .cancel_resume(&thread_id)
+        .await
+        .expect("cancel the resume");
+    assert!(!armed(&meter, &thread_id).await);
+
+    manager
+        .switch_thread_harness(&thread_id, super::switch_request(HarnessKind::Codex))
+        .await
+        .expect("switch");
+    assert!(
+        waiting_controls(&manager, &thread_id).await.is_empty(),
+        "Claude's clear outlived the switch"
+    );
+    manager
+        .send_message(&thread_id, "what's the weather?".into(), Vec::new())
+        .await
+        .expect("send");
+    // The request each Codex turn opened with, in order. Codex's fake
+    // answers at session start, so the journaled request is what it got.
+    let mut requests = Vec::new();
+    loop {
+        let wire = next_event(&mut events).await;
+        match wire.event {
+            Event::ItemCompleted {
+                item:
+                    Item::Message {
+                        role: MessageRole::User,
+                        text,
+                        ..
+                    },
+                ..
+            } => requests.push(text),
+            Event::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let_spawned_resumes_run().await;
+    assert_eq!(
+        requests,
+        ["what's the weather?"],
+        "Codex was given Claude's clear as the request"
+    );
+    assert!(!manager.turn_in_flight(&thread_id).await);
+    assert!(queued_texts(&manager, &thread_id).await.is_empty());
+    assert!(
+        !claude_prompts
+            .get()
+            .iter()
+            .any(|prompt| prompt == "/goal clear")
+    );
+    manager.shutdown().await;
+}
+
+/// GPT P1 (round 6): a waiting clear whose session never started goes back
+/// to its slot. Continue starts the clear first; the agent fails to start,
+/// so Claude never heard it. Nothing runs Continue on its own past it, and
+/// the person's retry sends `/goal clear` and then Continue's prompt.
+#[tokio::test]
+async fn a_clear_whose_session_failed_to_start_runs_before_continue() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let harness = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "ship it".into(),
+                },
+            },
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Paused {
+                    reason: Some("needs an API key".into()),
+                },
+            },
+            text("stuck"),
+            completed(TurnStatus::Completed),
+        ],
+        // The long task runs until the restart cuts it short.
+        vec![text("working on A")],
+    ]);
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Harness))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&thread_id, "A long task".into(), Vec::new())
+        .await
+        .expect("send A");
+    wait_for_prompts(&prompts, 3).await;
+    wait_for_accepted(&manager, &thread_id).await;
+    manager
+        .thread_goal(&thread_id, GoalCommand::Clear, Some(GoalDriver::Harness))
+        .await
+        .expect("clear");
+    assert_eq!(
+        waiting_controls(&manager, &thread_id).await,
+        ["/goal clear"]
+    );
+    manager.shutdown().await;
+    drop(manager);
+
+    // The first startup after the restart fails; the retry's succeeds.
+    let (harness, prompts) = FakeHarness::with_session_scripts(vec![
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Cleared,
+            },
+            completed(TurnStatus::Completed),
+        ],
+        reply("carried on"),
+    ])
+    .with_start_failure_once("the agent did not start")
+    .with_sent_prompts();
+    let reopened = open_test_manager_with_journal(harness, host, Arc::clone(&journal)).await;
+    let cut = {
+        let handle = reopened.inner.handle(&thread_id).await.expect("thread");
+        let record = handle.lock().await;
+        record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .expect("the restart marked the turn")
+            .turn_id
+            .clone()
+    };
+    let mut events = reopened.subscribe();
+    reopened
+        .continue_thread(&thread_id, &cut)
+        .await
+        .expect("continue");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    let_spawned_resumes_run().await;
+    assert!(
+        prompts.get().is_empty(),
+        "Continue ran past the clear: {:?}",
+        prompts.get()
+    );
+    assert!(!reopened.turn_in_flight(&thread_id).await);
+    assert_eq!(
+        waiting_controls(&reopened, &thread_id).await,
+        ["/goal clear"],
+        "the failed startup dropped the clear Claude never heard"
+    );
+
+    // The person retries Continue's row.
+    let row = reopened
+        .thread_queue(&thread_id, 0)
+        .await
+        .expect("queue")
+        .queued
+        .first()
+        .expect("Continue's prompt waits in the queue")
+        .message_id
+        .clone();
+    reopened
+        .queue_message(&thread_id, &row, QueueAction::SendNow { turn_id: None })
+        .await
+        .expect("send now");
+    for _ in 0..2 {
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    }
+    let sent = prompts.get();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "/goal clear", "{sent:?}");
+    assert!(sent[1].contains(RESTART_CONTINUE_PROMPT), "{sent:?}");
+    assert!(waiting_controls(&reopened, &thread_id).await.is_empty());
+    reopened.shutdown().await;
+}
