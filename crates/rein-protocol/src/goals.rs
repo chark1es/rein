@@ -183,7 +183,10 @@ mod tests {
         assert_eq!(GoalCommand::parse("  /goal edit "), Some(GoalCommand::Show));
         assert_eq!(GoalCommand::parse("/goal CLEAR"), Some(GoalCommand::Clear));
         assert_eq!(GoalCommand::parse("/goal pause"), Some(GoalCommand::Pause));
-        assert_eq!(GoalCommand::parse("/goal resume"), Some(GoalCommand::Resume));
+        assert_eq!(
+            GoalCommand::parse("/goal resume"),
+            Some(GoalCommand::Resume)
+        );
         assert_eq!(
             GoalCommand::parse("/goal all tests in\npackages/api pass"),
             Some(GoalCommand::Set {

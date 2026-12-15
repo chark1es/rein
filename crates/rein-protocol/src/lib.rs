@@ -85,10 +85,6 @@ pub use blob::{
     MessageImageUnavailable, UploadState, UploadTicket,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
-pub use goals::{
-    GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
-    ThreadGoal,
-};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
     DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,
@@ -115,6 +111,10 @@ pub use fs::{
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
     GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS,
+};
+pub use goals::{
+    GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
+    ThreadGoal,
 };
 pub use guest::{
     GUEST_CHUNK_BYTES, GUEST_COOKIE, GUEST_LINK_TTL_HOURS, GUEST_MAX_EXCHANGE_BYTES,

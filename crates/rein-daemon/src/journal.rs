@@ -420,6 +420,7 @@ impl ThreadMeta {
             side_chat_of: None,
             restart: RestartRecord::default(),
             group: None,
+            goal: None,
         }
     }
 
@@ -5645,6 +5646,7 @@ mod tests {
             side_chat_of: None,
             restart: Default::default(),
             group: None,
+            goal: None,
         }
     }
 
@@ -6719,6 +6721,7 @@ mod tests {
                         usage: Usage::default(),
                         status: rein_protocol::TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::ItemCompleted {
                         thread_id: thread_id.clone(),
@@ -6846,6 +6849,7 @@ mod tests {
                         usage: Usage::default(),
                         status: rein_protocol::TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -8400,6 +8404,7 @@ mod tests {
                         usage: Usage::default(),
                         status: rein_protocol::TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::TurnStarted {
                         harness: None,
@@ -8413,6 +8418,7 @@ mod tests {
                         usage: Usage::default(),
                         status: rein_protocol::TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -8564,6 +8570,7 @@ mod tests {
                         usage: usage.clone(),
                         status: rein_protocol::TurnStatus::Interrupted,
                         changes: Some(changes.clone()),
+                        goal_continues: false,
                     },
                 ],
             )

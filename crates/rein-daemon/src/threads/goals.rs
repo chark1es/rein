@@ -63,7 +63,8 @@ impl ThreadManager {
             GoalCommand::Show => unreachable!("answered above"),
             GoalCommand::Set { objective } => {
                 let driver = driver.ok_or_else(no_goals)?;
-                let objective = goals::check_objective(&objective).map_err(ManagerError::InvalidRequest)?;
+                let objective =
+                    goals::check_objective(&objective).map_err(ManagerError::InvalidRequest)?;
                 let prompt = match driver {
                     GoalDriver::Harness => format!("/goal {objective}"),
                     GoalDriver::Rein => goals::start_prompt(&objective),
@@ -79,11 +80,12 @@ impl ThreadManager {
                 };
                 // Claude's own goal is cleared in Claude too, or its Stop
                 // hook would keep checking it.
-                let delivery = if goal.driver == GoalDriver::Harness && goal.status != GoalStatus::Met {
-                    Delivery::Send("/goal clear".into())
-                } else {
-                    Delivery::None
-                };
+                let delivery =
+                    if goal.driver == GoalDriver::Harness && goal.status != GoalStatus::Met {
+                        Delivery::Send("/goal clear".into())
+                    } else {
+                        Delivery::None
+                    };
                 (None, delivery)
             }
             GoalCommand::Pause => {
@@ -95,7 +97,12 @@ impl ThreadManager {
                     return Ok(current);
                 }
                 (
-                    Some(goals::halted(goal, GoalStatus::Paused, GoalHalt::Paused, now)),
+                    Some(goals::halted(
+                        goal,
+                        GoalStatus::Paused,
+                        GoalHalt::Paused,
+                        now,
+                    )),
                     Delivery::None,
                 )
             }

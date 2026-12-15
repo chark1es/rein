@@ -84,7 +84,12 @@ pub fn new_goal(objective: String, driver: GoalDriver, now: DateTime<Utc>) -> Th
 }
 
 /// `goal` halted for `halt`.
-pub fn halted(goal: &ThreadGoal, status: GoalStatus, halt: GoalHalt, now: DateTime<Utc>) -> ThreadGoal {
+pub fn halted(
+    goal: &ThreadGoal,
+    status: GoalStatus,
+    halt: GoalHalt,
+    now: DateTime<Utc>,
+) -> ThreadGoal {
     ThreadGoal {
         status,
         halt: Some(halt),
@@ -148,9 +153,7 @@ pub fn verdict(reply: &str) -> Option<Verdict> {
             .trim()
             .trim_matches(|c: char| c == '*' || c == '`')
             .trim();
-        return Some(Verdict::Blocked(
-            (!reason.is_empty()).then(|| clip(reason)),
-        ));
+        return Some(Verdict::Blocked((!reason.is_empty()).then(|| clip(reason))));
     }
     None
 }
@@ -182,7 +185,11 @@ pub struct AfterTurn {
 /// `None` when the turn does not touch the goal: no goal, or one that is not
 /// active. Every turn that ends while a goal is active counts toward it,
 /// including a person's own message in the middle of the work.
-pub fn after_turn(goal: &ThreadGoal, outcome: &TurnOutcome<'_>, now: DateTime<Utc>) -> Option<AfterTurn> {
+pub fn after_turn(
+    goal: &ThreadGoal,
+    outcome: &TurnOutcome<'_>,
+    now: DateTime<Utc>,
+) -> Option<AfterTurn> {
     if !goal.is_active() {
         return None;
     }
@@ -232,22 +239,30 @@ pub fn after_turn(goal: &ThreadGoal, outcome: &TurnOutcome<'_>, now: DateTime<Ut
                         note: reason,
                         ..halted(&counted, GoalStatus::Stopped, GoalHalt::Blocked, now)
                     }),
-                    None if counted.turns >= counted.turn_cap.unwrap_or(GOAL_TURN_CAP) => {
-                        done(halted(&counted, GoalStatus::Stopped, GoalHalt::TurnCap, now))
-                    }
+                    None if counted.turns >= counted.turn_cap.unwrap_or(GOAL_TURN_CAP) => done(
+                        halted(&counted, GoalStatus::Stopped, GoalHalt::TurnCap, now),
+                    ),
                     None => AfterTurn {
                         next_prompt: Some(continue_prompt(&counted)),
                         goal: counted,
                     },
                 },
                 // Stopping pauses a goal rein drives (as Codex's does).
-                TurnStatus::Interrupted => {
-                    done(halted(&counted, GoalStatus::Paused, GoalHalt::Interrupted, now))
+                TurnStatus::Interrupted => done(halted(
+                    &counted,
+                    GoalStatus::Paused,
+                    GoalHalt::Interrupted,
+                    now,
+                )),
+                TurnStatus::Failed => {
+                    done(halted(&counted, GoalStatus::Paused, GoalHalt::Failed, now))
                 }
-                TurnStatus::Failed => done(halted(&counted, GoalStatus::Paused, GoalHalt::Failed, now)),
-                TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
-                    done(halted(&counted, GoalStatus::Paused, GoalHalt::UsageLimit, now))
-                }
+                TurnStatus::TokenLimit | TurnStatus::TurnLimit => done(halted(
+                    &counted,
+                    GoalStatus::Paused,
+                    GoalHalt::UsageLimit,
+                    now,
+                )),
             })
         }
     }
@@ -282,7 +297,9 @@ pub fn after_report(
             Some(Some(ThreadGoal {
                 status: GoalStatus::Active,
                 halt: None,
-                note: reason.map(|reason| clip(&reason)).or_else(|| goal.note.clone()),
+                note: reason
+                    .map(|reason| clip(&reason))
+                    .or_else(|| goal.note.clone()),
                 updated_at: now,
                 ..goal.clone()
             }))
@@ -345,8 +362,14 @@ mod tests {
             driver_for(HarnessKind::ClaudeCode, false),
             Some(GoalDriver::Rein)
         );
-        assert_eq!(driver_for(HarnessKind::Codex, false), Some(GoalDriver::Rein));
-        assert_eq!(driver_for(HarnessKind::Opencode, true), Some(GoalDriver::Rein));
+        assert_eq!(
+            driver_for(HarnessKind::Codex, false),
+            Some(GoalDriver::Rein)
+        );
+        assert_eq!(
+            driver_for(HarnessKind::Opencode, true),
+            Some(GoalDriver::Rein)
+        );
         assert_eq!(driver_for(HarnessKind::Acp, true), None);
         assert_eq!(driver_for(HarnessKind::Antigravity, true), None);
         assert!(support(GoalDriver::Rein).pause);
@@ -361,7 +384,10 @@ mod tests {
             verdict("I need the key.\nGOAL BLOCKED: the API key is missing"),
             Some(Verdict::Blocked(Some("the API key is missing".into())))
         );
-        assert_eq!(verdict("I will end with GOAL MET when done.\nStill going."), None);
+        assert_eq!(
+            verdict("I will end with GOAL MET when done.\nStill going."),
+            None
+        );
         assert_eq!(verdict(""), None);
         assert_eq!(verdict("GOAL METRICS"), None);
     }
@@ -373,10 +399,18 @@ mod tests {
         assert_eq!(next.goal.status, GoalStatus::Active);
         assert_eq!(next.goal.turns, 1);
         assert!(next.next_prompt.unwrap().contains("turn 2 of 20"));
-        let met = after_turn(&next.goal, &outcome(TurnStatus::Completed, "ok\nGOAL MET"), at()).unwrap();
+        let met = after_turn(
+            &next.goal,
+            &outcome(TurnStatus::Completed, "ok\nGOAL MET"),
+            at(),
+        )
+        .unwrap();
         assert_eq!(met.goal.status, GoalStatus::Met);
         assert_eq!(met.next_prompt, None);
-        assert_eq!(after_turn(&met.goal, &outcome(TurnStatus::Completed, "x"), at()), None);
+        assert_eq!(
+            after_turn(&met.goal, &outcome(TurnStatus::Completed, "x"), at()),
+            None
+        );
     }
 
     #[test]
@@ -404,7 +438,10 @@ mod tests {
         assert_eq!(paused.goal.status, GoalStatus::Paused);
         assert_eq!(paused.goal.halt, Some(GoalHalt::Interrupted));
         let claude = new_goal("ship".into(), GoalDriver::Harness, at());
-        assert_eq!(after_turn(&claude, &outcome(TurnStatus::Interrupted, ""), at()), None);
+        assert_eq!(
+            after_turn(&claude, &outcome(TurnStatus::Interrupted, ""), at()),
+            None
+        );
     }
 
     #[test]
@@ -468,7 +505,10 @@ mod tests {
         );
         // A goal rein drives is not touched by the CLI's reports.
         let rein = new_goal("ship".into(), GoalDriver::Rein, at());
-        assert_eq!(after_report(Some(&rein), NativeGoalReport::Cleared, at()), None);
+        assert_eq!(
+            after_report(Some(&rein), NativeGoalReport::Cleared, at()),
+            None
+        );
     }
 
     #[test]

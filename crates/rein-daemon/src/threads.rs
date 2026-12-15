@@ -23131,6 +23131,7 @@ mod restore_probe_tests {
 #[cfg(test)]
 mod tests {
     mod extras;
+    mod goals;
     mod groups;
     mod lifecycle;
     mod restart_resume;
@@ -51418,6 +51419,7 @@ mod tests {
                         usage: usage.clone(),
                         status: TurnStatus::Interrupted,
                         changes: Some(changes.clone()),
+                        goal_continues: false,
                     },
                 ],
             )
@@ -52172,6 +52174,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Failed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::TurnStarted {
                         harness: None,
@@ -52185,6 +52188,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -52332,6 +52336,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::TurnStarted {
                         harness: None,
@@ -52345,6 +52350,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -53899,6 +53905,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -54023,6 +54030,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     // B never started; C is a later message with a prompt of
                     // its own, which must not inherit B's.
@@ -54049,6 +54057,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -55107,6 +55116,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
