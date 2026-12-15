@@ -928,7 +928,10 @@ impl AgentAlertService {
                 }
             }
             Event::TurnCompleted {
-                thread_id, status, ..
+                thread_id,
+                status,
+                goal_continues,
+                ..
             } => {
                 let limit_stop = {
                     let mut published = self.published.lock().await;
@@ -955,6 +958,11 @@ impl AgentAlertService {
                 let Some(state) = completion_alert(status) else {
                     return;
                 };
+                // A turn toward a goal that goes on is not the end of the
+                // work: the goal's last turn says it (ADR-144).
+                if goal_continues && state == AgentAlertState::Completed {
+                    return;
+                }
                 // A turn that ended into a wait (a watched PR, a background
                 // task, a wake-up, a subagent's card still shown here) did
                 // not finish the work: say nothing now, and say it once the
@@ -1342,6 +1350,7 @@ mod tests {
             waits: Vec::new(),
             title_generating: false,
             suggested_prompt: None,
+            goal: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
@@ -1403,6 +1412,7 @@ mod tests {
             usage: rein_protocol::Usage::default(),
             status,
             changes: None,
+            goal_continues: false,
         }
     }
 
@@ -1605,6 +1615,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_goal_turn_that_goes_on_says_nothing_until_the_goal_ends() {
+        let recorder = Arc::new(Recorder::default());
+        let service = observing_service(Arc::clone(&recorder));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, turn_started("turn_1")).await;
+        let Event::TurnCompleted {
+            thread_id,
+            turn_id,
+            usage,
+            status,
+            changes,
+            ..
+        } = completion(TurnStatus::Completed)
+        else {
+            unreachable!()
+        };
+        observe(
+            &service,
+            Event::TurnCompleted {
+                thread_id,
+                turn_id,
+                usage,
+                status,
+                changes,
+                goal_continues: true,
+            },
+        )
+        .await;
+        observe(&service, turn_started("turn_2")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+
+        let sent = recorder.sent.lock().await;
+        let states: Vec<AgentAlertState> = sent.iter().map(|activity| activity.state).collect();
+        // The Live Update stays Working across the goal's turns; only the
+        // goal's last turn says it finished (ADR-144).
+        assert_eq!(
+            states
+                .iter()
+                .filter(|state| **state != AgentAlertState::Working)
+                .collect::<Vec<_>>(),
+            vec![&AgentAlertState::Completed],
+            "a goal's intermediate turn alerted as finished (ADR-144)"
+        );
+        assert_eq!(states.last(), Some(&AgentAlertState::Completed));
+    }
+
+    #[tokio::test]
     async fn a_later_turn_publishes_working_again() {
         let recorder = Arc::new(Recorder::default());
         let service = observing_service(Arc::clone(&recorder));
@@ -1779,6 +1837,7 @@ mod tests {
                 usage: rein_protocol::Usage::default(),
                 status: TurnStatus::Completed,
                 changes: None,
+                goal_continues: false,
             },
         )
         .await;

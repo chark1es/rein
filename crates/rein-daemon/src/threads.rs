@@ -594,6 +594,7 @@ impl Drop for WorktreeRollback {
 }
 
 mod extras;
+mod goals;
 mod groups;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -816,6 +817,21 @@ struct SendWork {
     /// stale "continue". It goes ahead of a queue left by the restart, which
     /// was waiting for the turn it continues.
     restart_of: Option<TurnId>,
+    /// This send is a goal's prompt (ADR-144): the goal is stored with it in
+    /// the append that accepts it, so a refused send leaves the goal as it
+    /// was.
+    goal: Option<GoalDispatch>,
+}
+
+/// The goal a goal prompt carries into its send (ADR-144).
+#[derive(Clone, Debug)]
+struct GoalDispatch {
+    /// The thread's goal once the prompt is accepted.
+    goal: Option<rein_protocol::ThreadGoal>,
+    /// Sent only while the thread is idle with nothing queued and still
+    /// pursues this same goal: a held goal's next turn, which a turn that
+    /// started meanwhile already drives.
+    only_when_idle: bool,
 }
 
 /// A thread's running turn and its armed auto-resume, read together.
@@ -1345,6 +1361,13 @@ struct Inner {
     /// must then be released before the event that followed it.
     #[cfg(test)]
     held_release_pause: std::sync::Mutex<Option<Arc<HeldReleasePause>>>,
+    /// Pauses a write the harness accepted once its acceptance is recorded
+    /// and the turn's held output released.
+    ///
+    /// Test-only: the pump can settle the turn in that window, and nothing
+    /// the write does after it may decide what that settlement reads.
+    #[cfg(test)]
+    accepted_pause: std::sync::Mutex<Option<Arc<AcceptedPause>>>,
     /// Signalled whenever a claim refuses a prompt a pause now owns.
     ///
     /// Test-only: a test that must observe the refusal without a wall-clock
@@ -1947,6 +1970,24 @@ struct ThreadRecord {
     /// starts, on a rewind and on a harness switch. Published on the summary
     /// but never journalled (see `journal::stored_event_json`).
     suggested_prompt: Option<rein_protocol::SuggestedPrompt>,
+    /// A turn a `/goal` command is stopping to start the goal's own turn: it
+    /// neither counts toward the goal nor pauses it (ADR-144). Memory only.
+    goal_skip_turn: Option<TurnId>,
+    /// The goal waits with the thread (ADR-144, ADR-078): its last turn ended
+    /// while the thread waited on something, so nothing was counted or
+    /// started. The next turn that starts ends the hold; a wait that is
+    /// released with no turn lets the tick start the goal's next one. Memory
+    /// only: a restart ends the waits it describes.
+    goal_held: bool,
+    /// When a held goal's thread stopped waiting with nothing running.
+    goal_released_at: Option<DateTime<Utc>>,
+    /// The tick sent a held goal's next turn and its answer is not in yet:
+    /// the hold stays (the thread reads as working) but is not sent twice.
+    goal_resuming: bool,
+    /// Restored with an active goal rein drives and nothing to continue it:
+    /// the first tick decides whether it waits with its thread or pauses,
+    /// once the waits a restart keeps are attached (ADR-144).
+    goal_restart_check: bool,
     /// The person's own words in the last message the harness took (a
     /// turn's prompt or a steer), when it carried attachments; `None` after
     /// one without. A suggestion that repeats them is not offered: taking it
@@ -2036,6 +2077,12 @@ struct ActiveTurn {
     /// provider behind it. Its output is shown here, and its result does not
     /// settle this turn.
     provider_inside: bool,
+    /// The last assistant message this turn ended, so the goal's verdict
+    /// line can be read after the text moved to its item (ADR-144).
+    last_reply: String,
+    /// The harness reported an error during this turn. The error is its own
+    /// commit, before the turn ends, so the goal reads it here (ADR-144).
+    failed: bool,
 }
 
 impl ActiveTurn {
@@ -2052,6 +2099,7 @@ impl ActiveTurn {
             return None;
         }
         self.messages_ended += 1;
+        self.last_reply.clone_from(&self.text);
         let next = format!(
             "{}_{}",
             assistant_item_id(&self.turn_id),
@@ -2089,6 +2137,18 @@ struct StartSnapshot {
     transport_report: Option<TransportReport>,
     branch: Option<String>,
     restart: crate::journal::RestartRecord,
+    goal: Option<rein_protocol::ThreadGoal>,
+    goal_controls: Vec<StoredQueuedMessage>,
+}
+
+/// A command for the harness's own goal started as the thread's next turn
+/// (ADR-144): the turn's dispatch, the item its prompt is journaled under,
+/// and the wire events that open it.
+struct GoalControlTurn {
+    dispatch: Arc<TurnDispatch>,
+    turn_id: TurnId,
+    item_id: String,
+    wire: Vec<Event>,
 }
 
 /// The thread's harness session, or the fact that one is being started.
@@ -2244,6 +2304,24 @@ const MAX_RESTART_CHAIN: u32 = 3;
 /// A continuation for a turn the thread has already moved past.
 const RESTART_CONTINUE_SUPERSEDED: &str =
     "another turn started since the restart; nothing was sent";
+
+/// A held goal's next turn when another turn already drives it (ADR-144).
+const GOAL_ALREADY_ON: &str = "the goal already went on; nothing was sent";
+
+/// Whether a held goal's next turn is still due: the thread is idle with
+/// nothing queued and still pursues the same goal (ADR-144).
+fn held_goal_still_due(record: &ThreadRecord, dispatch: &GoalDispatch) -> bool {
+    let current = record.meta.goal.as_ref();
+    record.active.is_none()
+        && record.meta.queued.is_empty()
+        && !record.closed
+        && !record.state.is_settled()
+        && current.is_some_and(|goal| {
+            goal.is_active()
+                && goal.driver == rein_protocol::GoalDriver::Rein
+                && Some(&goal.id) == dispatch.goal.as_ref().map(|goal| &goal.id)
+        })
+}
 
 /// The client message id a continuation is sent under, one per cut-short
 /// turn: its receipt is what makes every ask after the first a no-op.
@@ -2478,6 +2556,18 @@ struct HeldReleasePause {
     /// Signalled once the pump has read an event while output is held.
     read: tokio::sync::Notify,
     /// The test's permission to apply it.
+    resume: tokio::sync::Notify,
+}
+
+/// A test's hold on an accepted write, after its held output is released.
+#[cfg(test)]
+#[derive(Default)]
+struct AcceptedPause {
+    /// The prompt whose write is held; any other write passes.
+    prompt: String,
+    /// Signalled once that write reached the window.
+    released: tokio::sync::Notify,
+    /// The test's permission to go on.
     resume: tokio::sync::Notify,
 }
 
@@ -3930,6 +4020,7 @@ impl ThreadRecord {
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
             suggested_prompt: self.suggested_prompt.clone().map(Box::new),
+            goal: self.meta.goal.clone().map(Box::new),
             previous_harnesses: self.meta.previous_harnesses.clone(),
             side_chat_of: self.meta.side_chat_of.clone(),
             pull_request: self.pull_request.clone(),
@@ -4314,9 +4405,162 @@ impl ThreadRecord {
             applied_limit_reset: None,
             provider: false,
             provider_inside: false,
+            last_reply: String::new(),
+            failed: false,
         });
         self.last_turn_id = Some(turn_id);
+        // The turn that starts now drives a held goal on (ADR-144).
+        self.goal_held = false;
+        self.goal_resuming = false;
+        self.goal_released_at = None;
         dispatch
+    }
+
+    /// Whether rein pursues the thread's goal itself: active, on rein's loop.
+    fn goal_pursued(&self) -> bool {
+        self.meta
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.is_active() && goal.driver == rein_protocol::GoalDriver::Rein)
+    }
+
+    /// Whether a held goal's next turn is still to come with nothing running
+    /// or queued (ADR-144): the thread reads as working through that gap.
+    fn goal_resume_pending(&self) -> bool {
+        self.goal_held
+            && self.goal_pursued()
+            && self.active.is_none()
+            && self.meta.queued.is_empty()
+    }
+
+    /// Ends a goal's hold, and anything the tick had on the way for it. The
+    /// next tick publishes the thread as it is now.
+    fn end_goal_hold(&mut self) {
+        self.goal_held = false;
+        self.goal_resuming = false;
+        self.goal_released_at = None;
+        self.quiet_since_epoch = None;
+    }
+
+    /// Whether a command for the harness's own goal (a `/goal clear`) waits
+    /// to run as the thread's next turn (ADR-144). One this settlement just
+    /// put back after a refused write waits for the next turn boundary.
+    fn goal_control_waits(&self) -> bool {
+        self.meta
+            .goal_controls
+            .first()
+            .is_some_and(|control| !self.held_promotions.contains(&control.message.message_id))
+    }
+
+    /// The dispatch gate for commands to the harness's own goal (ADR-144).
+    ///
+    /// Every path that starts a turn on an idle thread asks this first: an
+    /// ordinary send, Send now, a settlement's promotion, the usage-limit
+    /// resume at its reset or through Resume now, restart Continue, a goal's
+    /// prompt and the goal tick. When a command waits in the thread's
+    /// [`ThreadMeta::goal_controls`] slot, the oldest one becomes this turn
+    /// and the caller's own work waits in the queue right behind it, so the
+    /// harness hears every command before anything rein starts after it. The
+    /// slot is not the queue: no queue edit can move one past it.
+    ///
+    /// The command is claimed like any promotion, in the append the caller
+    /// writes next: a restart before the adapter takes it puts it back in
+    /// the slot.
+    fn start_goal_control(&mut self, now: DateTime<Utc>) -> Option<GoalControlTurn> {
+        if !self.goal_control_waits() {
+            return None;
+        }
+        let control = self.meta.goal_controls.remove(0);
+        let dispatch = self.begin_turn_for_work(
+            now,
+            queued_input(&control.message),
+            control.ceiling,
+            control.grant.clone(),
+        );
+        // Rein's own next step, as a promotion is: a detached write turns
+        // its claim back into the command rather than writing it twice.
+        if let Some(active) = self.active.as_mut() {
+            active.promoted = true;
+        }
+        let turn_id = dispatch.turn_id.clone();
+        self.meta.claimed.push(QueuedClaim {
+            message: control.clone(),
+            index: 0,
+            turn_id: turn_id.clone(),
+            state: QueuedClaimState::Claimed,
+            promoted: true,
+            from_queue: true,
+        });
+        // The command keeps the goal id it was written for, so the
+        // harness's answer is matched to that goal.
+        let item_id = promoted_item_id(&turn_id, &control);
+        dispatch.set_prompt_item_id(item_id.clone());
+        let opener = stored_item_event(&self.meta.thread_id, &turn_id, &control);
+        let started = Event::TurnStarted {
+            thread_id: self.meta.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            started_at: now,
+            harness: Some(self.meta.harness),
+        };
+        Some(GoalControlTurn {
+            dispatch,
+            turn_id,
+            item_id,
+            wire: vec![opener, started],
+        })
+    }
+
+    /// Puts a command for the harness's own goal back at the front of its
+    /// slot (ADR-144), from a claim whose turn never delivered it, or may
+    /// have. The command is idempotent, so one whose delivery is unknown is
+    /// sent again rather than shown as a row: the harness must hear it
+    /// before anything that follows. `hold` keeps it out of the promotion
+    /// the same settlement makes.
+    fn restore_goal_control(&mut self, mut control: StoredQueuedMessage, hold: bool) {
+        control.message.delivery_unknown = false;
+        if hold {
+            self.held_promotions
+                .push(control.message.message_id.clone());
+        }
+        self.meta.goal_controls.insert(0, control);
+    }
+
+    /// Removes every prompt rein queued for a goal (ADR-144): a pause, a
+    /// clear or a new goal makes them obsolete. Answers whether any went.
+    fn drop_goal_prompts(&mut self) -> bool {
+        let before = self.meta.queued.len();
+        self.meta.queued.retain(|entry| {
+            entry
+                .item_id
+                .as_deref()
+                .and_then(crate::goals::goal_of_item)
+                .is_none()
+        });
+        before != self.meta.queued.len()
+    }
+
+    /// Removes goal prompts that no longer belong to the thread's active
+    /// goal, so a promotion never delivers one (ADR-144). Answers whether any
+    /// went.
+    fn drop_stale_goal_prompts(&mut self) -> bool {
+        let current = self
+            .meta
+            .goal
+            .as_ref()
+            .filter(|goal| goal.is_active())
+            .and_then(|goal| goal.id.clone());
+        let before = self.meta.queued.len();
+        self.meta.queued.retain(|entry| {
+            match entry
+                .item_id
+                .as_deref()
+                .and_then(crate::goals::goal_of_item)
+            {
+                Some(goal_id) => current.as_deref() == Some(goal_id),
+                None => true,
+            }
+        });
+        before != self.meta.queued.len()
     }
 
     /// Records that the queue's contents or order changed.
@@ -4422,6 +4666,19 @@ impl ThreadRecord {
         // promotion path is covered even if its turn flag were missed.
         let promoted_from_queue = self.meta.claimed[position].from_queue;
         let claim = self.meta.claimed.remove(position);
+        if is_goal_control(&claim.message) {
+            // A command for the harness's own goal goes back to its slot,
+            // never to the queue (ADR-144). One the harness never got (its
+            // session failed to start), may have taken or turned away is
+            // sent again at the next turn boundary.
+            if matches!(
+                claim.state,
+                QueuedClaimState::Claimed | QueuedClaimState::Sending | QueuedClaimState::Refused
+            ) {
+                self.restore_goal_control(claim.message, true);
+            }
+            return false;
+        }
         match claim.state {
             QueuedClaimState::Sending if promoted_from_queue => {
                 let index = (claim.index as usize).min(self.meta.queued.len());
@@ -4471,6 +4728,11 @@ impl ThreadRecord {
                 || in_flight.contains(&claim.message.message.message_id)
             {
                 self.meta.claimed.push(claim);
+                continue;
+            }
+            if is_goal_control(&claim.message) {
+                // Back to its slot (ADR-144): the queue never holds one.
+                self.restore_goal_control(claim.message, false);
                 continue;
             }
             let mut message = claim.message;
@@ -4562,10 +4824,14 @@ impl ThreadRecord {
                     continue;
                 }
                 if claim.state == QueuedClaimState::Sending {
-                    let mut message = claim.message;
-                    message.message.delivery_unknown = true;
-                    let index = (claim.index as usize).min(self.meta.queued.len());
-                    self.meta.queued.insert(index, message);
+                    if is_goal_control(&claim.message) {
+                        self.restore_goal_control(claim.message, false);
+                    } else {
+                        let mut message = claim.message;
+                        message.message.delivery_unknown = true;
+                        let index = (claim.index as usize).min(self.meta.queued.len());
+                        self.meta.queued.insert(index, message);
+                    }
                 }
                 // A `delivered` claim already has its transcript row, so
                 // nothing goes back to the queue. No build parks an accepted
@@ -4574,6 +4840,17 @@ impl ThreadRecord {
                 // acceptance), so this arm is defensive.
                 self.meta.parked = None;
                 restored = true;
+                continue;
+            }
+            // A command for the harness's own goal that may not have reached
+            // it goes back to its slot, ahead of whatever starts next
+            // (ADR-144). It is idempotent, so a maybe-delivered one is sent
+            // again rather than shown as a row.
+            if is_goal_control(&claim.message) {
+                if claim.state != QueuedClaimState::Delivered {
+                    self.restore_goal_control(claim.message, false);
+                    restored = true;
+                }
                 continue;
             }
             let index = (claim.index as usize).min(self.meta.queued.len());
@@ -4631,6 +4908,8 @@ impl ThreadRecord {
             transport_report: self.transport_report.take(),
             branch: self.branch.clone(),
             restart: self.meta.restart.clone(),
+            goal: self.meta.goal.clone(),
+            goal_controls: self.meta.goal_controls.clone(),
         }
     }
 
@@ -4651,6 +4930,8 @@ impl ThreadRecord {
         self.transport_report = snapshot.transport_report;
         self.branch = snapshot.branch;
         self.meta.restart = snapshot.restart;
+        self.meta.goal = snapshot.goal;
+        self.meta.goal_controls = snapshot.goal_controls;
     }
 
     /// Allocates the next session generation for a startup.
@@ -5825,6 +6106,8 @@ impl ThreadManager {
             deliver_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             held_release_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            accepted_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             fire_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -7466,6 +7749,8 @@ impl ThreadManager {
             side_chat_of: None,
             restart: Default::default(),
             group: None,
+            goal: None,
+            goal_controls: Vec::new(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -7527,6 +7812,11 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
+            goal_held: false,
+            goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -7727,6 +8017,8 @@ impl ThreadManager {
             side_chat_of: None,
             restart: Default::default(),
             group: None,
+            goal: None,
+            goal_controls: Vec::new(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -7827,6 +8119,11 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
+            goal_held: false,
+            goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -8127,6 +8424,8 @@ impl ThreadManager {
             side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
             restart: Default::default(),
             group: None,
+            goal: None,
+            goal_controls: Vec::new(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -8325,6 +8624,7 @@ impl ThreadManager {
                         note: changes.note.clone(),
                         complete: changes.complete,
                     }),
+                    goal_continues: false,
                 },
             ));
         }
@@ -8393,6 +8693,11 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
+            goal_held: false,
+            goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -9380,6 +9685,7 @@ impl ThreadManager {
             hold_attachments,
             client_message_id,
             restart_of,
+            goal,
         } = work;
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
@@ -9793,6 +10099,12 @@ impl ThreadManager {
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
+        if let Some(dispatch) = goal.as_ref()
+            && dispatch.only_when_idle
+            && !held_goal_still_due(&record, dispatch)
+        {
+            return Err(ManagerError::Conflict(GOAL_ALREADY_ON.into()));
+        }
         if let Some(active_turn_id) = record.active.as_ref().map(|active| active.turn_id.clone()) {
             // A turn is running: the message waits its turn, and the thread
             // stays Working. `MessageReceived` records the user activity. Any
@@ -9823,13 +10135,28 @@ impl ThreadManager {
             };
             let previous_queue = record.meta.queued.clone();
             let previous_state = record.state.clone();
-            record.meta.queued.push(StoredQueuedMessage {
+            let previous_goal = record.meta.goal.clone();
+            let row = StoredQueuedMessage {
                 message: queued.clone(),
                 ceiling,
                 grant,
                 item_id,
                 automatic,
-            });
+            };
+            match goal.as_ref() {
+                // A goal's prompt replaces any earlier goal prompt and goes
+                // ahead of the queue: the command stops the running turn next,
+                // and this prompt is what starts then (ADR-144).
+                // A command to the harness's own goal still waiting (a
+                // `/goal clear`) is not in the queue: the settlement's gate
+                // runs it before this prompt.
+                Some(dispatch) => {
+                    record.meta.goal = dispatch.goal.clone();
+                    record.drop_goal_prompts();
+                    record.meta.queued.insert(0, row);
+                }
+                None => record.meta.queued.push(row),
+            }
             record.note_queue_change();
             domain.push(ThreadEvent::MessageReceived { source, at: now });
             if released {
@@ -9850,6 +10177,12 @@ impl ThreadManager {
                 record.resume_at = previous_resume_at;
                 record.limit = previous_limit;
                 record.meta.parked = previous_parked;
+                record.meta.goal = previous_goal;
+            } else if goal.is_some() {
+                // The turn the goal's command stops next neither counts toward
+                // the goal nor pauses it. Noted only now that the goal is
+                // durable, so a refused send leaves no stale skip behind.
+                record.goal_skip_turn = Some(active_turn_id.clone());
             }
             drop(record);
             let (_, seq) = emitted?;
@@ -9905,10 +10238,17 @@ impl ThreadManager {
                     automatic,
                     hold_attachments,
                     client_message_id: client_message_id.clone(),
+                    goal,
                     ..SendWork::default()
                 },
             ))
             .await;
+        }
+        if let Some(dispatch) = goal.as_ref()
+            && dispatch.only_when_idle
+            && !held_goal_still_due(&record, dispatch)
+        {
+            return Err(ManagerError::Conflict(GOAL_ALREADY_ON.into()));
         }
 
         // A continuation needs the record to still name the turn it
@@ -9936,12 +10276,21 @@ impl ThreadManager {
         // resend, so it never starts automatically: this send starts instead
         // and the uncertain row stays for them. A continuation is the
         // exception: that queue was waiting for the very turn it continues.
-        if continuation.is_none()
-            && record
-                .meta
-                .queued
-                .first()
-                .is_some_and(|front| !front.message.delivery_unknown)
+        // A goal's prompt goes ahead of that queue too (ADR-144).
+        //
+        // Ahead of all of it, the dispatch gate: a command for the harness's
+        // own goal still waiting (a `/goal clear`) starts now, and this send
+        // waits right behind it, at the front for a continuation or a goal's
+        // prompt and at the back for anything else (ADR-144).
+        let control_waits = record.goal_control_waits();
+        if control_waits
+            || (continuation.is_none()
+                && goal.is_none()
+                && record
+                    .meta
+                    .queued
+                    .first()
+                    .is_some_and(|front| !front.message.delivery_unknown))
         {
             let snapshot = record.start_snapshot();
             let queued = QueuedMessage {
@@ -9952,43 +10301,92 @@ impl ThreadManager {
                 steerable: false,
                 delivery_unknown: false,
             };
-            record.meta.queued.push(StoredQueuedMessage {
+            let row = StoredQueuedMessage {
                 message: queued.clone(),
                 ceiling,
                 grant,
                 item_id,
                 automatic,
-            });
-            let front = record.meta.queued.remove(0);
-            record.note_queue_change();
-            // The queue row is gone in this same append, so the claim written
-            // here is the only durable copy of the prompt until the adapter
-            // takes it. Without it a daemon that stopped in that window would
-            // lose the message with no queue row and no delivery record.
-            let claimed_message = front.clone();
-            let dispatch = record.begin_turn_for_work(
-                now,
-                queued_input(&front.message),
-                front.ceiling,
-                front.grant.clone(),
-            );
-            // The queue's own message becomes this turn, exactly as a
-            // settlement's promotion does: it is the daemon moving work it
-            // already held, not the new send that happened to arrive. Every
-            // promotion path must say so, or a detach would write the same text
-            // again on a replacement session.
-            if let Some(active) = record.active.as_mut() {
-                active.promoted = true;
+            };
+            let previous_handoff = record.meta.handoff_pending;
+            match (goal.as_ref(), continuation) {
+                // The goal and its prompt, in this same append, behind only
+                // the command the gate starts (ADR-144).
+                (Some(dispatch), _) => {
+                    record.meta.goal = dispatch.goal.clone();
+                    record.drop_goal_prompts();
+                    record.meta.queued.insert(0, row);
+                }
+                // The continuation goes next, ahead of the queue it was
+                // waiting for. A harness that cannot resume gets the
+                // thread's history with the turn that starts now (ADR-117).
+                (None, Some((_, native))) => {
+                    if !native {
+                        record.meta.handoff_pending = true;
+                    }
+                    record.meta.queued.insert(0, row);
+                }
+                (None, None) => record.meta.queued.push(row),
             }
-            let turn_id = dispatch.turn_id.clone();
-            record.meta.claimed.push(QueuedClaim {
-                message: claimed_message,
-                index: 0,
-                turn_id: turn_id.clone(),
-                state: QueuedClaimState::Claimed,
-                promoted: true,
-                from_queue: true,
-            });
+            record.note_queue_change();
+            let (dispatch, turn_id, item_id, opener) = match record.start_goal_control(now) {
+                Some(control) => (
+                    control.dispatch,
+                    control.turn_id,
+                    control.item_id,
+                    control.wire,
+                ),
+                None => {
+                    let front = record.meta.queued.remove(0);
+                    // The queue row is gone in this same append, so the claim
+                    // written here is the only durable copy of the prompt
+                    // until the adapter takes it. Without it a daemon that
+                    // stopped in that window would lose the message with no
+                    // queue row and no delivery record.
+                    let claimed_message = front.clone();
+                    let dispatch = record.begin_turn_for_work(
+                        now,
+                        queued_input(&front.message),
+                        front.ceiling,
+                        front.grant.clone(),
+                    );
+                    // The queue's own message becomes this turn, exactly as a
+                    // settlement's promotion does: it is the daemon moving
+                    // work it already held, not the new send that happened to
+                    // arrive. Every promotion path must say so, or a detach
+                    // would write the same text again on a replacement
+                    // session.
+                    if let Some(active) = record.active.as_mut() {
+                        active.promoted = true;
+                    }
+                    let turn_id = dispatch.turn_id.clone();
+                    record.meta.claimed.push(QueuedClaim {
+                        message: claimed_message,
+                        index: 0,
+                        turn_id: turn_id.clone(),
+                        state: QueuedClaimState::Claimed,
+                        promoted: true,
+                        from_queue: true,
+                    });
+                    // The promoted prompt is not the provider's until the
+                    // adapter takes it: the row and its "undelivered" marker
+                    // are one commit, so a write that fails leaves the
+                    // message out of the next handoff instead of reading back
+                    // as a request that already happened.
+                    let item_id = promoted_item_id(&turn_id, &front);
+                    dispatch.set_prompt_item_id(item_id.clone());
+                    let opener = vec![
+                        stored_item_event(thread_id, &turn_id, &front),
+                        Event::TurnStarted {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            started_at: now,
+                            harness: Some(record.meta.harness),
+                        },
+                    ];
+                    (dispatch, turn_id, item_id, opener)
+                }
+            };
             let mut domain = Vec::new();
             // The queue's oldest message becomes this turn, so a resume armed
             // for the pause has nothing left to deliver.
@@ -10000,21 +10398,7 @@ impl ThreadManager {
                 ThreadEvent::TurnQueued { at: now },
                 ThreadEvent::TurnStarted { at: now },
             ]);
-            let wire = vec![
-                stored_item_event(thread_id, &turn_id, &front),
-                Event::TurnStarted {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    started_at: now,
-                    harness: Some(record.meta.harness),
-                },
-            ];
-            // The promoted prompt is not the provider's until the adapter takes
-            // it: the row and its "undelivered" marker are one commit, so a
-            // write that fails leaves the message out of the next handoff
-            // instead of reading back as a request that already happened.
-            let item_id = promoted_item_id(&turn_id, &front);
-            dispatch.set_prompt_item_id(item_id.clone());
+            let wire = opener;
             record.next_receipt = receipt(&turn_id, Some(&queued.message_id));
             let (_, seq) = match self
                 .inner
@@ -10027,6 +10411,7 @@ impl ThreadManager {
                     // queue: drop the new turn and message, so the send can be
                     // retried without a phantom active turn.
                     record.restore_start(snapshot);
+                    record.meta.handoff_pending = previous_handoff;
                     return Err(error);
                 }
             };
@@ -10054,6 +10439,13 @@ impl ThreadManager {
         // already held from the selection above.
 
         let snapshot = record.start_snapshot();
+        // A goal's prompt starts with its goal, in this same append; the
+        // snapshot puts both back if the append is refused (ADR-144).
+        if let Some(dispatch) = goal.as_ref() {
+            record.meta.goal = dispatch.goal.clone();
+            record.drop_goal_prompts();
+            record.note_queue_change();
+        }
         // The turn's own prompt keeps a delivery claim even though this send
         // never waited in the queue: the adapter call and the turn start are
         // two steps, and a daemon that stops between them must still know the
@@ -10821,33 +11213,59 @@ impl ThreadManager {
             return Ok(queue_update(thread_id, &record, seq));
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
-        let promoted = record.meta.queued.remove(0);
-        record.note_queue_change();
-        let claimed_message = promoted.clone();
-        let dispatch = record.begin_turn_for_work(
-            now,
-            queued_input(&promoted.message),
-            promoted.ceiling,
-            promoted.grant.clone(),
-        );
-        // Send now promotes a message that already waited in the queue, so the
-        // turn is the daemon's own next step like any other promotion: a
-        // detached write must turn its claim into the visible row rather than
-        // send the same text again on a replacement session.
-        if let Some(active) = record.active.as_mut() {
-            active.promoted = true;
-        }
-        let turn_id = dispatch.turn_id.clone();
-        // Removing the row and recording its delivery claim are one append: a
-        // daemon that stopped before the adapter took the text finds it here.
-        record.meta.claimed.push(QueuedClaim {
-            message: claimed_message,
-            index: 0,
-            turn_id: turn_id.clone(),
-            state: QueuedClaimState::Claimed,
-            promoted: true,
-            from_queue: true,
-        });
+        // The dispatch gate (ADR-144): a command for the harness's own goal
+        // still waiting starts first, and this message, now at the front of
+        // the queue, runs right after it.
+        let (dispatch, item_id, wire) = match record.start_goal_control(now) {
+            Some(control) => (control.dispatch, control.item_id, control.wire),
+            None => {
+                let promoted = record.meta.queued.remove(0);
+                record.note_queue_change();
+                let claimed_message = promoted.clone();
+                let dispatch = record.begin_turn_for_work(
+                    now,
+                    queued_input(&promoted.message),
+                    promoted.ceiling,
+                    promoted.grant.clone(),
+                );
+                // Send now promotes a message that already waited in the
+                // queue, so the turn is the daemon's own next step like any
+                // other promotion: a detached write must turn its claim into
+                // the visible row rather than send the same text again on a
+                // replacement session.
+                if let Some(active) = record.active.as_mut() {
+                    active.promoted = true;
+                }
+                let turn_id = dispatch.turn_id.clone();
+                // Removing the row and recording its delivery claim are one
+                // append: a daemon that stopped before the adapter took the
+                // text finds it here.
+                record.meta.claimed.push(QueuedClaim {
+                    message: claimed_message,
+                    index: 0,
+                    turn_id: turn_id.clone(),
+                    state: QueuedClaimState::Claimed,
+                    promoted: true,
+                    from_queue: true,
+                });
+                let wire = vec![
+                    stored_item_event(thread_id, &turn_id, &promoted),
+                    Event::TurnStarted {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        started_at: now,
+                        harness: Some(record.meta.harness),
+                    },
+                ];
+                // Same rule as a Send: a prompt the adapter has not taken is
+                // marked undelivered in the same commit that journals it, so
+                // a failed write cannot put it into a later handoff as
+                // something that already ran.
+                let item_id = promoted_item_id(&turn_id, &promoted);
+                dispatch.set_prompt_item_id(item_id.clone());
+                (dispatch, item_id, wire)
+            }
+        };
         let mut domain = Vec::new();
         let released = self
             .inner
@@ -10856,20 +11274,6 @@ impl ThreadManager {
             ThreadEvent::TurnQueued { at: now },
             ThreadEvent::TurnStarted { at: now },
         ]);
-        let wire = vec![
-            stored_item_event(thread_id, &turn_id, &promoted),
-            Event::TurnStarted {
-                thread_id: thread_id.clone(),
-                turn_id: turn_id.clone(),
-                started_at: now,
-                harness: Some(record.meta.harness),
-            },
-        ];
-        // Same rule as a Send: a prompt the adapter has not taken is marked
-        // undelivered in the same commit that journals it, so a failed write
-        // cannot put it into a later handoff as something that already ran.
-        let item_id = promoted_item_id(&turn_id, &promoted);
-        dispatch.set_prompt_item_id(item_id.clone());
         let (_, seq) = match self
             .inner
             .emit_sent(&mut record, domain, wire, &item_id)
@@ -11402,8 +11806,17 @@ impl ThreadManager {
             .link_facts
             .get()
             .is_some_and(|source| source.is_watched(thread_id));
-        let released = handle.lock().await.waits.release();
-        if !released && !watched {
+        let (released, goal_paused) = {
+            let mut record = handle.lock().await;
+            let released = record.waits.release();
+            // A goal rein drives would start its next turn once the wait
+            // ends: the person's Stop pauses it (ADR-144).
+            let goal_paused = self
+                .pause_goal_for_person(&mut record, rein_protocol::GoalHalt::Interrupted)
+                .await?;
+            (released, goal_paused)
+        };
+        if !released && !watched && !goal_paused {
             return Err(ManagerError::Conflict(format!(
                 "thread {thread_id} has no running turn and nothing to stop waiting for"
             )));
@@ -11888,10 +12301,24 @@ impl ThreadManager {
             if legacy {
                 domain.push(ThreadEvent::Visited { at: now });
             }
+            // A goal rein drives is paused with the settle, in the same
+            // write: a settled thread is put away, and the goal's next turn
+            // would bring it back as a paid run (ADR-144).
+            let previous_goal = record.meta.goal.clone();
+            if let Some(paused) =
+                self.inner
+                    .goal_paused_by_person(&record, rein_protocol::GoalHalt::Paused, now)
+            {
+                record.meta.goal = Some(paused);
+                if record.drop_goal_prompts() {
+                    record.note_queue_change();
+                }
+            }
             let (summary, _) = match self.inner.emit(&mut record, domain, Vec::new()).await {
                 Ok(emitted) => emitted,
                 Err(error) => {
                     // Nothing was stored, so the cancelled rows come back.
+                    record.meta.goal = previous_goal;
                     if record.meta.queued.len() != previous_queue.len() {
                         record.meta.queued = previous_queue;
                         record.note_queue_change();
@@ -11899,6 +12326,7 @@ impl ThreadManager {
                     return Err(error);
                 }
             };
+            record.end_goal_hold();
             // Still under the record lock a watch start takes, so a watch
             // started after this settle is refused rather than ended later.
             self.inner.end_watches(thread_id);
@@ -12607,6 +13035,22 @@ impl ThreadManager {
             record.meta.context = None;
             // The old harness's prediction is not the new one's (ADR-143).
             record.suggested_prompt = None;
+            // The goal's driver went with the old session (Claude Code's own
+            // goal lives in it): rein drives it from here, and an active one
+            // pauses for the person to resume on the new harness (ADR-144).
+            if let Some(moved) = record
+                .meta
+                .goal
+                .as_ref()
+                .and_then(|goal| crate::goals::after_switch(goal, now))
+            {
+                record.meta.goal = Some(moved);
+            }
+            // A command for the old harness's own goal (a waiting `/goal
+            // clear`) belongs to the session that goes: the new harness would
+            // take it as the person's request. It is retired in this same
+            // write, so a restart cannot bring it back.
+            record.meta.goal_controls.clear();
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,
@@ -12633,6 +13077,8 @@ impl ThreadManager {
                     return Err(error);
                 }
             };
+            // Nothing the old harness's goal waited for starts a turn now.
+            record.end_goal_hold();
             let generation = match &record.session {
                 SessionSlot::Live { generation, .. } => Some(*generation),
                 SessionSlot::None | SessionSlot::Starting(_) => None,
@@ -13810,6 +14256,18 @@ impl ThreadManager {
                 // no longer explains a wait.
                 record.meta.parked = None;
                 record.limit = None;
+            }
+            // A goal rein drives was waiting for that resume; with it gone
+            // nothing goes on with the goal, so it pauses (ADR-144).
+            let goal_paused = was_paused
+                && !release_pending
+                && self
+                    .inner
+                    .pause_goal_for_cancelled_resume(record, self.now());
+            if goal_paused && !record.state.usage_paused() {
+                if let Err(error) = self.inner.emit(record, Vec::new(), Vec::new()).await {
+                    tracing::error!(%error, "could not record the goal a cancelled resume paused");
+                }
             }
             // A pause shown or kept under a raised hand (ADR-151): either
             // way the cancellation must reach it, or the last answer brings
@@ -15321,6 +15779,21 @@ impl Inner {
         }
     }
 
+    /// Waits after an accepted write released its turn's held output, when a
+    /// test installed a hold for its prompt.
+    #[cfg(test)]
+    async fn pause_accepted(&self, prompt: &str) {
+        let pause = self
+            .accepted_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(pause) = pause.filter(|pause| pause.prompt == prompt) {
+            pause.released.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+
     /// Waits after the pump read an event while a promoted turn's write is
     /// held, when a test installed one.
     #[cfg(test)]
@@ -15818,6 +16291,11 @@ impl Inner {
                 waits: crate::thread_waits::ThreadWaits::default(),
                 title_generating: false,
                 suggested_prompt: None,
+                goal_skip_turn: None,
+                goal_held: false,
+                goal_released_at: None,
+                goal_resuming: false,
+                goal_restart_check: false,
                 attachment_prompt: None,
                 queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
@@ -15977,6 +16455,7 @@ impl Inner {
                         usage: Usage::default(),
                         status: TurnStatus::Interrupted,
                         changes: None,
+                        goal_continues: false,
                     });
                     record.last_turn_id = Some(turn_id);
                 }
@@ -16020,6 +16499,8 @@ impl Inner {
                     applied_limit_reset: None,
                     provider: false,
                     provider_inside: false,
+                    last_reply: String::new(),
+                    failed: false,
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -16031,6 +16512,10 @@ impl Inner {
                 // restart still finds the message.
                 tracing::warn!(%error, "could not save a recovered steer claim");
             }
+
+            // An active goal rein drives is looked at again on the first
+            // tick, once the waits a restart keeps are attached (ADR-144).
+            record.goal_restart_check = record.goal_pursued();
 
             record.last_signature = Some(record.signature(&self.options.settings, self.now()));
             self.threads.lock().await.insert(
@@ -16189,6 +16674,7 @@ impl Inner {
             usage,
             status,
             changes,
+            goal_continues: false,
         });
 
         // Promote the next queued message under this same lock: a Send that
@@ -16256,6 +16742,14 @@ impl Inner {
         if !ours {
             return Ok(());
         }
+        // Worked out before the snapshot takes the active turn (ADR-144).
+        let goal_step = self.goal_after_turn(record, turn_id, domain, now);
+        let settling_control = record.active.as_ref().is_some_and(|active| {
+            active
+                .dispatch
+                .prompt_item_id()
+                .is_some_and(|item_id| crate::goals::is_control_item(&item_id))
+        });
         let snapshot = record.start_snapshot();
         // The pause, if any, was holding that turn's prompt. A settled turn has
         // nothing left for a schedule to deliver, and the row must not restore
@@ -16263,6 +16757,16 @@ impl Inner {
         record.meta.parked = None;
         let mut attempt_domain = domain.to_vec();
         let mut attempt_wire = wire.to_vec();
+        // The goal's next turn is queued here, so the promotion below starts
+        // it in this same append and the thread never reads as finished
+        // between two of its turns (ADR-144).
+        let goal_held = goal_step.as_ref().is_some_and(|step| step.held);
+        let goal_goes_on = goal_step.is_some_and(|step| self.apply_goal_step(record, step, now));
+        // A goal prompt queued for a goal that was replaced, paused or
+        // cleared is never promoted (ADR-144).
+        if record.drop_stale_goal_prompts() {
+            record.note_queue_change();
+        }
         // The user item a promotion in this same append journaled, when there is
         // one. Its "undelivered" marker must land with the row.
         let mut pending_item: Option<String> = None;
@@ -16273,7 +16777,15 @@ impl Inner {
         // itself restored after a refusal is held the same way for this one
         // promotion: it was just turned away, so running it again on our own
         // would repeat the failure.
-        let promotable = (!record.closed && record.scheduled_limit.is_none())
+        let gate_open = !record.closed && record.scheduled_limit.is_none();
+        // The dispatch gate (ADR-144): a command for the harness's own goal
+        // still waiting runs before anything in the queue. One this
+        // settlement put back after a refused write holds the queue too, so
+        // nothing reaches the harness ahead of it; the next turn boundary
+        // sends it.
+        let control_next = gate_open && record.goal_control_waits();
+        let control_held = !record.meta.goal_controls.is_empty() && !control_next;
+        let promotable = (gate_open && !control_next && !control_held)
             .then(|| {
                 record.meta.queued.iter().position(|entry| {
                     !entry.message.delivery_unknown
@@ -16281,7 +16793,30 @@ impl Inner {
                 })
             })
             .flatten();
-        if let Some(position) = promotable {
+        let starts_next = control_next || promotable.is_some();
+        // A command's turn that leads straight into the work behind it (the
+        // replacing goal's prompt, the resume, a message) is not the end of
+        // anything: it is as intermediate as a goal's own turn (ADR-144).
+        if (goal_goes_on || settling_control) && starts_next {
+            for event in &mut attempt_wire {
+                if let Event::TurnCompleted {
+                    turn_id: completed,
+                    goal_continues,
+                    ..
+                } = event
+                    && completed == turn_id
+                {
+                    *goal_continues = true;
+                }
+            }
+        }
+        let promoted = starts_next;
+        if control_next && let Some(control) = record.start_goal_control(now) {
+            attempt_domain.push(ThreadEvent::TurnQueued { at: now });
+            attempt_domain.push(ThreadEvent::TurnStarted { at: now });
+            pending_item = Some(control.item_id);
+            attempt_wire.extend(control.wire);
+        } else if let Some(position) = promotable {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
             let claimed_message = promoted.clone();
@@ -16347,6 +16882,17 @@ impl Inner {
                 // The restored rows are durable now, so the hold that kept this
                 // settlement from promoting them is spent.
                 record.held_promotions.clear();
+                // The turn a `/goal` command stopped is settled for good; its
+                // skip is spent only now, so a refused append that is retried
+                // still skips it (ADR-144).
+                if record.goal_skip_turn.as_ref() == Some(turn_id) {
+                    record.goal_skip_turn = None;
+                }
+                // The goal waits with the thread until a turn drives it on.
+                if goal_held && !promoted {
+                    record.goal_held = true;
+                    record.goal_released_at = None;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -18756,19 +19302,13 @@ impl Inner {
                 // calls the person's prompt undelivered. The handoff would then
                 // contain the reply without the request that produced it.
                 dispatch.accept_write(attempt);
+                // It also ends a promoted claim, before the turn's held
+                // completion is released.
                 self.record_accepted_write(&handle, &dispatch, attempt)
                     .await;
-                // Record the acceptance before the claim is cleared, so a crash
-                // in between shows "may have been delivered" rather than
-                // queuing the text for a second run.
+                #[cfg(test)]
+                self.pause_accepted(&dispatch.original_text()).await;
                 let mut record = handle.lock().await;
-                if record.mark_promoted_claim(&turn_id, QueuedClaimState::Delivered) {
-                    self.save_claim_change(&mut record, "a delivered promoted prompt")
-                        .await;
-                    record.clear_promoted_claim(&turn_id);
-                    self.save_claim_change(&mut record, "a cleared promoted claim")
-                        .await;
-                }
                 // The accepted prompt carried the rewind's handoff, so a later
                 // turn resumes the new session instead of sending it again. A
                 // prompt that did not carry it must not clear a handoff a newer
@@ -19029,6 +19569,10 @@ impl Inner {
     /// hand the reply over without the request that produced it. Both writes
     /// only change state the journal owns, so retrying them is safe; the retry
     /// ends when they land or the turn stops being the one this write owns.
+    ///
+    /// A promoted prompt's claim ends here too, after the acceptance is
+    /// recorded and before anything is released (see
+    /// [`Self::deliver_promoted_claim`]).
     async fn record_accepted_write(
         &self,
         handle: &ThreadHandle,
@@ -19044,6 +19588,9 @@ impl Inner {
                 // set for it. A pump whose stream already ended may be parked
                 // on this write, though, and nothing else will wake it, so the
                 // wait is still released: the Stop is then what settles it.
+                // The harness took the prompt all the same, so its claim
+                // ends before that settlement can read it.
+                self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_settled();
                 return;
             }
@@ -19057,6 +19604,7 @@ impl Inner {
                 accepted
             };
             if cleared {
+                self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_durable(attempt);
                 dispatch.note_write_settled();
                 return;
@@ -19067,6 +19615,28 @@ impl Inner {
             // Stop still ends the turn).
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(ACCEPTED_WRITE_RETRY_MAX);
+        }
+    }
+
+    /// Ends the claim of a promoted prompt the harness accepted: `delivered`,
+    /// then cleared, so a restart never sends it again.
+    ///
+    /// This runs before the write's durable mark releases the turn's held
+    /// completion. Marked after it, the pump could settle the turn first and
+    /// read the claim as still `sending`: a delivered queue message would come
+    /// back as a **May have been delivered** row, and a delivered `/goal clear`
+    /// would go back to the goal-control slot, held out of that settlement's
+    /// promotion, leaving everything queued behind it waiting on an idle
+    /// thread (ADR-144). A turn that already settled has no claim left, so
+    /// this does nothing then.
+    async fn deliver_promoted_claim(&self, handle: &ThreadHandle, turn_id: &TurnId) {
+        let mut record = handle.lock().await;
+        if record.mark_promoted_claim(turn_id, QueuedClaimState::Delivered) {
+            self.save_claim_change(&mut record, "a delivered promoted prompt")
+                .await;
+            record.clear_promoted_claim(turn_id);
+            self.save_claim_change(&mut record, "a cleared promoted claim")
+                .await;
         }
     }
 
@@ -19689,6 +20259,16 @@ impl Inner {
                 }
                 continue;
             }
+            // The harness's own goal changed (ADR-144): a thread fact, kept
+            // on its row, not a turn event.
+            if let HarnessEvent::Goal { report } = event {
+                if self.apply_goal_report(&mut record, report)
+                    && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+                {
+                    tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to record a goal change");
+                }
+                continue;
+            }
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
                     match record.active.as_mut() {
@@ -20005,8 +20585,9 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. } | HarnessEvent::PromptSuggestion { .. } => {
-                }
+                HarnessEvent::CommandsAdvertised { .. }
+                | HarnessEvent::PromptSuggestion { .. }
+                | HarnessEvent::Goal { .. } => {}
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again
@@ -20737,7 +21318,8 @@ impl Inner {
                             "dropped a late error from a detached session"
                         );
                     } else {
-                        if record.active.is_some() {
+                        if let Some(active) = record.active.as_mut() {
+                            active.failed = true;
                             domain.push(ThreadEvent::FailureRaised { at: now });
                         }
                         wire.push(Event::Error {
@@ -22191,21 +22773,6 @@ impl Inner {
         let now = self.now();
         record.clear_pause();
         record.limit = None;
-        let dispatch = record.begin_turn_for_work(
-            now,
-            UserInput {
-                text: prompt.clone(),
-                attachments: Vec::new(),
-            },
-            ceiling,
-            grant,
-        );
-        let turn_id = dispatch.turn_id.clone();
-        // Named as a resume, so the turn reads as rein's continuation of the
-        // paused one rather than a message the person sent (ADR-152). The
-        // dispatch names the same item for its undelivered marker.
-        let item_id = resume_item_id(&turn_id);
-        dispatch.set_prompt_item_id(item_id.clone());
         let domain = vec![
             ThreadEvent::MessageReceived {
                 source: rein_core::MessageSource::Automatic,
@@ -22214,25 +22781,69 @@ impl Inner {
             ThreadEvent::TurnQueued { at: now },
             ThreadEvent::TurnStarted { at: now },
         ];
-        let wire = vec![
-            Event::ItemCompleted {
-                thread_id: record.meta.thread_id.clone(),
-                turn_id: turn_id.clone(),
-                item: Item::Message {
-                    item_id: item_id.clone(),
-                    role: MessageRole::User,
+        // The dispatch gate (ADR-144): a command for the harness's own goal
+        // still waiting (a `/goal clear`) goes first, because the harness must
+        // hear it before this paid continuation runs. It starts now, and the
+        // resume prompt waits right behind it, ahead of everything the pause
+        // held.
+        let (_dispatch, item_id, wire) = if let Some(control) = record.start_goal_control(now) {
+            record.meta.queued.insert(
+                0,
+                StoredQueuedMessage {
+                    message: QueuedMessage {
+                        message_id: QueuedMessageId::new_uuid_v7(),
+                        text: prompt.clone(),
+                        attachments: Vec::new(),
+                        queued_at: now,
+                        steerable: false,
+                        delivery_unknown: false,
+                    },
+                    ceiling,
+                    grant,
+                    item_id: None,
+                    automatic: true,
+                },
+            );
+            record.note_queue_change();
+            (control.dispatch, control.item_id, control.wire)
+        } else {
+            let dispatch = record.begin_turn_for_work(
+                now,
+                UserInput {
                     text: prompt.clone(),
                     attachments: Vec::new(),
                 },
-                at: None,
-            },
-            Event::TurnStarted {
-                thread_id: record.meta.thread_id.clone(),
-                turn_id: turn_id.clone(),
-                started_at: now,
-                harness: Some(record.meta.harness),
-            },
-        ];
+                ceiling,
+                grant,
+            );
+            let turn_id = dispatch.turn_id.clone();
+            // Named as a resume, so the turn reads as rein's continuation of
+            // the paused one rather than a message the person sent
+            // (ADR-152). The dispatch names the same item for its
+            // undelivered marker.
+            let item_id = resume_item_id(&turn_id);
+            dispatch.set_prompt_item_id(item_id.clone());
+            let wire = vec![
+                Event::ItemCompleted {
+                    thread_id: record.meta.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item: Item::Message {
+                        item_id: item_id.clone(),
+                        role: MessageRole::User,
+                        text: prompt.clone(),
+                        attachments: Vec::new(),
+                    },
+                    at: None,
+                },
+                Event::TurnStarted {
+                    thread_id: record.meta.thread_id.clone(),
+                    turn_id,
+                    started_at: now,
+                    harness: Some(record.meta.harness),
+                },
+            ];
+            (dispatch, item_id, wire)
+        };
         if let Err(error) = self.emit_sent(&mut record, domain, wire, &item_id).await {
             // The turn is begun and its pause is gone; the prompt still needs
             // an owner. The ledger records the failure so the schedule can be
@@ -22884,6 +23495,34 @@ impl Inner {
     /// work on the record, and the working children the tick counted. Returns
     /// whether the thread was just released.
     fn compose_waits(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        let (waits, watched) = self.gather_waits(record, now);
+        // A settled thread waits on nothing: the person said it is done, and
+        // its watches are ending.
+        let settled = record.state.is_settled();
+        let waits = if settled { Vec::new() } else { waits };
+        // A held goal's next turn on the way keeps the thread working, so
+        // the wait's end never reads as finished before it (ADR-144).
+        let held = !settled && (watched || !waits.is_empty() || record.goal_resume_pending());
+        record.waits.publish(waits);
+        record.state.set_background_work(held, now) && !held
+    }
+
+    /// Whether the thread waits on something now (ADR-078), read fresh from
+    /// every source, plus a card a subagent shows here: what holds a goal
+    /// (ADR-144).
+    fn thread_waits_now(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        let (waits, watched) = self.gather_waits(record, now);
+        let cards = record.open_waits();
+        watched || !waits.is_empty() || cards.shown_question || cards.shown_approval
+    }
+
+    /// The thread's waits from every source, and whether a pull request
+    /// watch holds it.
+    fn gather_waits(
+        &self,
+        record: &mut ThreadRecord,
+        now: DateTime<Utc>,
+    ) -> (Vec<rein_protocol::ThreadWait>, bool) {
         let thread_id = record.meta.thread_id.clone();
         let live = match &record.session {
             SessionSlot::Live { generation, .. } => Some(*generation),
@@ -22910,15 +23549,7 @@ impl Inner {
         if children > 0 {
             waits.push(rein_protocol::ThreadWait::Subagents { count: children });
         }
-        // A settled thread waits on nothing: the person said it is done, and
-        // its watches are ending.
-        let settled = record.state.is_settled();
-        if settled {
-            waits.clear();
-        }
-        let held = !settled && (watched || !waits.is_empty());
-        record.waits.publish(waits);
-        record.state.set_background_work(held, now) && !held
+        (waits, watched)
     }
 
     /// Works out which threads wait on their own (a watch, a mark, the
@@ -23109,13 +23740,26 @@ impl Inner {
         // only; the first tick checks everything.
         let slow_lane = self.ticks.fetch_add(1, Ordering::Relaxed) % QUIET_RECHECK_TICKS == 0;
         let epoch = self.quiet_epoch.load(Ordering::SeqCst);
+        // Held goals whose threads stopped waiting with nothing running
+        // (ADR-144): each gets its next turn once this pass is done.
+        let mut goals_due: Vec<ThreadId> = Vec::new();
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
+                self.spawn_held_goal_resumes(goals_due);
                 return;
             }
             let mut record = handle.lock().await;
             let now = self.now();
+            if std::mem::take(&mut record.goal_restart_check)
+                && self.settle_goal_after_restart(&mut record, now)
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not record a goal a restart halted");
+            }
+            if self.held_goal_due(&mut record, now) {
+                goals_due.push(record.meta.thread_id.clone());
+            }
             if !after_restart && !slow_lane && record.is_quiet(now, epoch) {
                 #[cfg(test)]
                 self.quiet_skips.fetch_add(1, Ordering::Relaxed);
@@ -23163,6 +23807,7 @@ impl Inner {
         for thread_id in settled {
             self.fire_settle_hooks(&thread_id, false).await;
         }
+        self.spawn_held_goal_resumes(goals_due);
 
         self.sweep_settlement_if_due().await;
         self.compact_journal_if_due().await;
@@ -23495,6 +24140,15 @@ fn queued_input(message: &QueuedMessage) -> UserInput {
         text: message.text.clone(),
         attachments: harness_refs(&message.attachments),
     }
+}
+
+/// Whether a stored message is a command for the harness's own goal
+/// (ADR-144), which lives in the thread's goal-control slot.
+fn is_goal_control(stored: &StoredQueuedMessage) -> bool {
+    stored
+        .item_id
+        .as_deref()
+        .is_some_and(crate::goals::is_control_item)
 }
 
 /// The item id a message promoted from the queue is journaled under.
@@ -23832,6 +24486,7 @@ mod restore_probe_tests {
 #[cfg(test)]
 mod tests {
     mod extras;
+    mod goals;
     mod groups;
     mod lifecycle;
     mod restart_resume;
@@ -24821,6 +25476,17 @@ mod tests {
             wire: &[Event],
             item_id: &str,
         ) -> Result<Vec<u64>, crate::journal::JournalError> {
+            // A settlement that promotes the next prompt is written here.
+            if self.fail_next_settlements.load(Ordering::SeqCst) > 0
+                && domain
+                    .iter()
+                    .any(|event| matches!(event, ThreadEvent::TurnCompleted { .. }))
+            {
+                self.fail_next_settlements.fetch_sub(1, Ordering::SeqCst);
+                return Err(crate::journal::JournalError::Io(std::io::Error::other(
+                    "injected settlement write failure",
+                )));
+            }
             if self.fail_next_appends.load(Ordering::SeqCst) > 0 {
                 self.fail_next_appends.fetch_sub(1, Ordering::SeqCst);
                 return Err(crate::journal::JournalError::Io(std::io::Error::other(
@@ -52184,6 +52850,7 @@ mod tests {
                         usage: usage.clone(),
                         status: TurnStatus::Interrupted,
                         changes: Some(changes.clone()),
+                        goal_continues: false,
                     },
                 ],
             )
@@ -52938,6 +53605,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Failed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::TurnStarted {
                         harness: None,
@@ -52951,6 +53619,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -53098,6 +53767,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::TurnStarted {
                         harness: None,
@@ -53111,6 +53781,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -54665,6 +55336,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -54789,6 +55461,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                     // B never started; C is a later message with a prompt of
                     // its own, which must not inherit B's.
@@ -54815,6 +55488,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )
@@ -55873,6 +56547,7 @@ mod tests {
                         usage: Usage::default(),
                         status: TurnStatus::Completed,
                         changes: None,
+                        goal_continues: false,
                     },
                 ],
             )

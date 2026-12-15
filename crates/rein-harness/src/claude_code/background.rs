@@ -102,6 +102,21 @@ impl BackgroundTracker {
         }
     }
 
+    /// Records a reply the CLI wrote itself to one of rein's prompts without
+    /// echoing the prompt: `/goal` and `/goal clear` answer that way
+    /// (ADR-144). With no turn open, it is the oldest waiting prompt's turn,
+    /// not a turn Claude started by itself; with no prompt waiting it is
+    /// ordinary root output.
+    pub(crate) fn answered_without_echo(&mut self, now: DateTime<Utc>) -> Vec<HarnessEvent> {
+        if self.turn.is_none() && self.unstarted_prompts > 0 {
+            self.unstarted_prompts -= 1;
+            self.turn = Some(TurnOwner::Rein);
+            self.prompt_turns = self.prompt_turns.saturating_add(1);
+            return Vec::new();
+        }
+        self.root_output(now)
+    }
+
     /// Prompts rein wrote that Claude has not taken up yet.
     pub(crate) fn queued_prompts(&self) -> u32 {
         self.unstarted_prompts

@@ -1,3 +1,4 @@
+import { isGoalPromptItem } from "@/features/goals/goalItems";
 import type { ThreadSummary } from "@/gen";
 import type { ThreadLog } from "@/lib/store/projection";
 
@@ -18,7 +19,10 @@ export function sentPrompts(log: ThreadLog | undefined | null): string[] {
   };
   for (const turn of log.turns) {
     for (const item of turn.items) {
-      if (item.kind === "message" && item.role === "user") add(item.text);
+      // A prompt rein wrote for a goal (ADR-144) is not the person's to recall.
+      if (item.kind === "message" && item.role === "user" && !isGoalPromptItem(item.itemId)) {
+        add(item.text);
+      }
     }
   }
   // A just-sent message is still pending until the daemon echoes it back.

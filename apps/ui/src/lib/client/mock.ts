@@ -27,6 +27,7 @@ import type {
   DirectoryListing,
   Event,
   FsTurnChanges,
+  GoalSupport,
   HarnessKind,
   HarnessModel,
   HarnessModelCatalog,
@@ -85,6 +86,7 @@ import type {
   TerminalInfo,
   TerminalShell,
   TextGenerationSettings,
+  ThreadGoal,
   ThreadLifecycleSettings,
   ThreadOrderKey,
   ThreadSection,
@@ -1126,7 +1128,7 @@ function buildThreads(scenario: string): Map<string, MockThread> {
         }
       : thread;
     map.set(thread.thread_id, {
-      summary: withMockSuggestion(summary),
+      summary: withMockGoal(withMockSuggestion(summary)),
       events: historyFor(summary),
       wire: [],
     });
@@ -1198,6 +1200,34 @@ const MOCK_FOLLOW_UPS = [
   "Commit this and open a pull request",
   "Add a test for the edge case you mentioned",
 ];
+
+/**
+ * The demo's goals (ADR-144): the Codex thread retrying the relay works
+ * toward one that rein drives, three turns in.
+ */
+function withMockGoal(thread: ThreadSummary): ThreadSummary {
+  if (thread.thread_id !== "thr_b") return thread;
+  const setAt = new Date(Date.now() - 40 * 60_000).toISOString();
+  return {
+    ...thread,
+    goal: {
+      objective: "Relay retries survive a dropped connection and every relay test passes",
+      status: "active",
+      driver: "rein",
+      turns: 3,
+      turn_cap: 20,
+      set_at: setAt,
+      updated_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+    },
+  };
+}
+
+/** Who would drive a goal on a harness, as the daemon decides it (ADR-144). */
+function mockGoalSupport(harness: HarnessKind): GoalSupport | null {
+  if (harness === "claude_code") return { driver: "harness", pause: false };
+  if (harness === "codex" || harness === "opencode") return { driver: "rein", pause: true };
+  return null;
+}
 
 /** A finished Claude Code or Codex thread's suggested next prompt, as a daemon would offer it. */
 function withMockSuggestion(thread: ThreadSummary): ThreadSummary {
@@ -3379,6 +3409,82 @@ class MockDaemon {
         if (body.enabled !== groupsBefore) {
           this.handlers.onMessage(wire({ kind: "thread_groups_changed", enabled: body.enabled }));
         }
+        return;
+      }
+      case "thread_goal": {
+        const entry = this.threads.get(body.thread_id);
+        if (!entry) {
+          this.err(
+            frame.id,
+            "not_found",
+            "That thread is no longer open.",
+            "Reload the thread list.",
+          );
+          return;
+        }
+        const support = mockGoalSupport(entry.summary.harness);
+        const current = entry.summary.goal ?? null;
+        const now = new Date().toISOString();
+        const command = body.command;
+        let next: ThreadGoal | null = current;
+        if (command.kind === "set") {
+          if (!support) {
+            this.err(
+              frame.id,
+              "conflict",
+              "This thread's harness has no goals.",
+              "/goal works with Claude Code, Codex and OpenCode.",
+            );
+            return;
+          }
+          next = {
+            objective: command.objective.trim(),
+            status: "active",
+            driver: support.driver,
+            turns: 0,
+            ...(support.driver === "rein" ? { turn_cap: 20 } : {}),
+            set_at: now,
+            updated_at: now,
+          };
+        } else if (command.kind === "clear") {
+          next = null;
+        } else if (command.kind === "pause" || command.kind === "resume") {
+          if (!current) {
+            this.err(
+              frame.id,
+              "conflict",
+              "This thread has no goal.",
+              "Set one with /goal <what done looks like>.",
+            );
+            return;
+          }
+          if (current.driver !== "rein") {
+            this.err(
+              frame.id,
+              "conflict",
+              "Claude Code's own /goal cannot be paused or resumed.",
+              "Send /goal clear to remove it, or send a message to go on with it.",
+            );
+            return;
+          }
+          const { halt: _halt, ...rest } = current;
+          next =
+            command.kind === "pause"
+              ? { ...rest, status: "paused", halt: "paused", updated_at: now }
+              : { ...rest, status: "active", turns: 0, updated_at: now };
+        }
+        if (command.kind !== "show") {
+          const { goal: _old, ...rest } = entry.summary;
+          entry.summary = next ? { ...rest, goal: next } : rest;
+          this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
+        }
+        this.ok(frame.id, { type: "thread_goal", goal: next });
+        return;
+      }
+      case "list_harness_commands": {
+        const thread = body.thread_id ? this.threads.get(body.thread_id)?.summary : undefined;
+        const goals = mockGoalSupport(thread?.harness ?? body.harness);
+        this.ok(frame.id, { type: "harness_commands", commands: [], ...(goals ? { goals } : {}) });
         return;
       }
       case "set_thread_group": {

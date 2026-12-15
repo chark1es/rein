@@ -214,6 +214,10 @@ pub struct ClaudeStreamParser {
     last_assistant_uuid: Option<String>,
     limit_seen: bool,
     error_seen: bool,
+    /// The goal Claude's own `/goal` pursues, as its last report named it:
+    /// only Stop hook feedback for this objective is the goal's check
+    /// (ADR-144).
+    goal_objective: Option<String>,
     /// Background work and the open-turn gate (ADR-078).
     background: super::background::BackgroundTracker,
     /// The counters of the model request streaming now, as last reported.
@@ -305,6 +309,21 @@ impl Default for ClaudeStreamParser {
 }
 
 impl ClaudeStreamParser {
+    /// Remembers which objective Claude's own `/goal` pursues now, so a Stop
+    /// hook's feedback is read as the goal's check only when it names it.
+    fn note_goal_report(&mut self, report: &crate::NativeGoalReport) {
+        match report {
+            crate::NativeGoalReport::Set { objective }
+            | crate::NativeGoalReport::Active { objective } => {
+                self.goal_objective = Some(objective.clone());
+            }
+            crate::NativeGoalReport::Cleared | crate::NativeGoalReport::Dropped { .. } => {
+                self.goal_objective = None;
+            }
+            crate::NativeGoalReport::NotMet { .. } | crate::NativeGoalReport::Paused { .. } => {}
+        }
+    }
+
     /// Creates a parser with no session state.
     pub fn new() -> Self {
         Self {
@@ -321,6 +340,7 @@ impl ClaudeStreamParser {
             last_assistant_uuid: None,
             limit_seen: false,
             error_seen: false,
+            goal_objective: None,
             background: super::background::BackgroundTracker::default(),
             request_usage: None,
             request_message_id: None,
@@ -407,7 +427,28 @@ impl ClaudeStreamParser {
         {
             self.background.note_prompt_echo();
         }
-        let mut events = if root_output {
+        // `/goal` answers rein's prompt with a reply of its own and no echo of
+        // the prompt, so that reply opens the prompt's turn (ADR-144).
+        let goal_reply = match &frame {
+            Frame::Assistant(frame) => {
+                frame.parent_tool_use_id.is_none()
+                    && frame.message.model.as_deref() == Some("<synthetic>")
+                    && super::goal::from_reply(
+                        &frame
+                            .message
+                            .content
+                            .iter()
+                            .filter_map(block_text)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                    .is_some()
+            }
+            _ => false,
+        };
+        let mut events = if goal_reply {
+            self.background.answered_without_echo(Utc::now())
+        } else if root_output {
             self.background.root_output(Utc::now())
         } else {
             Vec::new()
@@ -505,6 +546,12 @@ impl ClaudeStreamParser {
             }
             "compact_boundary" => {
                 events.extend(self.on_compaction(frame.compact_metadata.as_ref()));
+            }
+            "informational" => {
+                if let Some(report) = frame.content.as_deref().and_then(super::goal::from_system) {
+                    self.note_goal_report(&report);
+                    events.push(HarnessEvent::Goal { report });
+                }
             }
             "permission_denied" => {
                 let tool_name = frame.tool_name.unwrap_or_else(|| "tool".into());
@@ -665,6 +712,13 @@ impl ClaudeStreamParser {
                 .join("\n");
             let text = text.trim();
             if text.is_empty() {
+                return events;
+            }
+            // `/goal` answers with a synthetic reply too; it is the goal
+            // changing, not an error (ADR-144).
+            if let Some(report) = super::goal::from_reply(text) {
+                self.note_goal_report(&report);
+                events.push(HarnessEvent::Goal { report });
                 return events;
             }
             if let Some(signal) = limit::detect_limit(text, Utc::now()) {
@@ -838,6 +892,20 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
 
+        // The goal's Stop hook found it unmet and keeps the agent working
+        // (ADR-144).
+        if frame.is_synthetic && !frame.is_replay {
+            let text = match &frame.message.content {
+                Value::String(text) => text.clone(),
+                Value::Array(blocks) => blocks.iter().filter_map(block_text).collect(),
+                _ => String::new(),
+            };
+            if let Some(report) =
+                super::goal::from_hook_feedback(&text, self.goal_objective.as_deref())
+            {
+                return vec![HarnessEvent::Goal { report }];
+            }
+        }
         let blocks = match frame.message.content {
             Value::Array(blocks) => blocks,
             Value::Null => return Vec::new(),
@@ -1180,6 +1248,9 @@ struct SystemFrame {
     tool_use_id: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    /// On `informational`: the line the CLI shows.
+    #[serde(default)]
+    content: Option<String>,
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
@@ -1251,6 +1322,10 @@ struct UserFrame {
     /// Set on the CLI's echo of a user frame rein wrote.
     #[serde(default, rename = "isReplay")]
     is_replay: bool,
+    /// Set on a message the CLI wrote itself, such as a Stop hook's
+    /// feedback.
+    #[serde(default, rename = "isSynthetic")]
+    is_synthetic: bool,
 }
 
 /// Whether a replayed user frame is a control request's local command output
@@ -1753,6 +1828,96 @@ mod tests {
         let events =
             parser.push_line(r#"{"type":"prompt_suggestion","suggestion":"run the tests"}"#);
         assert!(suggestions(&events).is_empty());
+    }
+
+    #[test]
+    fn a_goal_reply_is_a_goal_change_not_an_error() {
+        let mut parser = ClaudeStreamParser::new();
+        // An earlier prompt was echoed, so this session echoes prompts; the
+        // `/goal` prompt that follows is answered without an echo, and its
+        // reply must still be that prompt's turn, not one Claude started.
+        parser.note_prompt_sent();
+        parser.push_line(
+            r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}"#,
+        );
+        parser.push_line(r#"{"type":"result","subtype":"success","is_error":false}"#);
+        parser.note_prompt_sent();
+        let started = parser.prompt_turns_started();
+        let events = parser.push_line(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Goal set: all tests pass"}]},"parent_tool_use_id":null}"#,
+        );
+        assert_eq!(parser.prompt_turns_started(), started + 1);
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Goal {
+                report: crate::NativeGoalReport::Set {
+                    objective: "all tests pass".into()
+                }
+            }]
+        );
+        let events = parser.push_line(
+            r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"Stop hook feedback:\n[all tests pass]: one test fails"},"parent_tool_use_id":null}"#,
+        );
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Goal {
+                report: crate::NativeGoalReport::NotMet {
+                    objective: "all tests pass".into(),
+                    reason: Some("one test fails".into())
+                }
+            }]
+        );
+        // A project's own Stop hook (a lint gate) is not the goal's check.
+        let events = parser.push_line(
+            r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"Stop hook feedback:\nlint failed in src/a.rs"},"parent_tool_use_id":null}"#,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Goal { .. })),
+            "another Stop hook read as the goal: {events:?}"
+        );
+        let events = parser.push_line(
+            r#"{"type":"system","subtype":"informational","content":"Goal cleared after an unrecoverable error (billing)"}"#,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Goal {
+                report: crate::NativeGoalReport::Dropped { .. }
+            }]
+        ));
+        // Any other synthetic reply is still the CLI's error report.
+        let events = parser.push_line(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 500"}]},"parent_tool_use_id":null}"#,
+        );
+        assert!(matches!(events.as_slice(), [HarnessEvent::Error { .. }]));
+    }
+
+    /// GPT P1 (ADR-144): Claude's usage-limit result is an error result, so
+    /// the parser reports the limit and then a failed turn. The daemon's goal
+    /// handles the armed limit before the failure (see the daemon's
+    /// `a_claude_goal_waits_out_a_limit_the_parser_reports_as_a_failed_turn`).
+    #[test]
+    fn a_usage_limit_result_is_a_limit_then_a_failed_turn() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|4102444800"}"#,
+        );
+        let shape: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::LimitHit {
+                    auto_resume: true, ..
+                } => Some("limit"),
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                } => Some("failed"),
+                HarnessEvent::LimitHit { .. } | HarnessEvent::TurnCompleted { .. } => Some("other"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shape, ["limit", "failed"]);
     }
 
     #[test]

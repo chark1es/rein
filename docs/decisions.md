@@ -10939,6 +10939,197 @@ per device; on a phone it names the button instead of Tab and Escape.
   turning the switch on reaches it without a restart.
 - The mock client offers demo suggestions after finished Claude Code and Codex turns.
 
+## ADR-144: `/goal` keeps the agent working until a goal is met; Claude Code pursues it itself, rein drives the rest
+
+**Status:** Accepted
+
+T3 Code's composer takes `/goal <criteria>`: the agent keeps working across turns until the goal is
+met, `/goal` shows it, `/goal clear` removes it, and Codex and OpenCode can pause and resume it.
+People asked for the same in rein, on the harnesses that can support it.
+
+### Decision
+
+**The daemon owns a thread's goal.** `ThreadMeta::goal` (`ThreadGoal`: objective, status `active`,
+`paused`, `met` or `stopped`, why it halted, the turns run toward it and their cap, the latest
+note) is saved with the thread's row (`goal_json`), so it survives a restart, and published as
+`ThreadSummary::goal`. A new `thread_goal` request applies `show`, `set`, `clear`, `pause` and
+`resume` at once, never queued, with T3's interruption rule: a new goal or a resume stops the
+running turn first; a clear or a pause stops it only while the goal is the work under way. The
+turn a command stops neither counts toward the goal nor pauses it; that skip is spent only once
+its settlement is durable, so a refused append that is retried still skips it. A fork does not
+copy the goal.
+
+**A goal and its prompt are one write.** Each goal has an id, new on every set and resume. Its
+prompt goes through the ordinary send path with the goal attached (`SendWork::goal`), so the
+append that accepts the prompt also stores the goal, and a refused send leaves the goal as it was.
+While a turn runs, the prompt is queued *ahead* of anything waiting, and the command then stops
+the running turn: the goal's prompt is what starts next, not the person's queued message. Every
+prompt rein writes for a goal is journaled as `item_goal_<goal id>_<id>`: a pause, a clear or a
+new goal drops the ones still queued, and a promotion never delivers one whose goal is no longer
+the active one. A pause or a clear also cancels a usage-limit resume armed for the goal, the way
+the person's Cancel does (ledger first, under the record lock), so neither the timer nor a
+restart starts a paid turn for it; cancelling that resume by hand pauses an active goal rein
+drives with the limit as its reason.
+
+**Two drivers.**
+
+- **Harness: Claude Code's own `/goal`.** Claude Code 2.1.3xx has `/goal`: a Stop hook asks a
+  model whether the goal is met each time the agent would stop, and keeps the turn going while it
+  is not. When the CLI lists `/goal` among its built-ins (the `--safe-mode` probe of ADR-119),
+  rein sends `/goal <criteria>` (or `/goal clear`) as the prompt and follows what the CLI reports
+  in its transcript: a synthetic `Goal set:`/`Goal cleared:`/`Goal paused:` reply, a Stop hook's
+  `Stop hook feedback:` message (the goal is not met yet, with the reason) and an informational
+  `Goal cleared after an unrecoverable error` line, read into `HarnessEvent::Goal`. A turn that
+  ends normally with a reply after the agent worked, while nothing holds the thread (below), meets
+  the goal; a stopped turn keeps it (as T3 does on Claude). Only feedback prefixed with the
+  goal's own `[<objective>]: ` is its check (T3's rule), so a project's own Stop hook is an
+  ordinary message, and a late check never takes back a met goal. Claude's usage limit arrives as
+  a limit and then a failed turn: with the resume armed, the goal waits for it and the resumed
+  turn counts. Whether the CLI has `/goal` comes from its built-in list alone
+  (`Harness::list_command_set`), never from a project command named `goal`, and the menu and
+  dispatch read the same answer. Claude's goal cannot be paused, so pause and resume are refused
+  with a hint.
+- **Rein: Codex, OpenCode, and a Claude Code without `/goal`.** rein prompts the agent with the
+  goal and the rule for saying it is done: end the reply with a line that says only `GOAL MET`, or
+  `GOAL BLOCKED: <what it needs>`. After each turn that ends normally, the settlement that records
+  it also queues the next prompt and promotes it in the same append, so the thread never reads as
+  finished between two goal turns. Only the last non-empty line counts, so quoting the rule does
+  not end the goal. A message the person queued runs first and counts as a goal turn. The loop
+  stops when the agent says met or blocked, or at 20 turns (`GOAL_TURN_CAP`; resuming starts the
+  count again). A verdict line inside a code block or inline code is an example and does not
+  count. Stopping a turn pauses the goal (as Codex does); a failed turn, a turn that did nothing
+  and one that raised a failure while ending normally pause it; and a usage limit pauses it
+  unless an automatic resume is armed: then the resumed turn goes on with the goal and counts
+  toward it. Every reply is redacted as the transcript is (ADR-151) before a note is read from it,
+  and so is every report Claude's goal sends, so a goal never stores a secret card's value.
+
+**A goal waits with its thread.** While the thread waits on something (ADR-078: a watched pull
+request, a `background_wait` task, a wake-up, a subagent or its card, Claude's background work),
+a turn that ends counts nothing, starts nothing and never meets the goal; the waits are read fresh
+at settlement, not from the last summary. The turn the wait wakes then drives the goal. A wait
+that ends with no turn (a mark that expires) lets the tick start the goal's next turn once the
+thread has stayed released for five seconds with nothing running or queued; a turn that started
+meanwhile refuses that send, so the loop never runs twice.
+
+**A restart is not the person stopping the goal.** A turn a shutdown ends does not touch the goal
+(`record.closed`); a crash never did. The turn is marked for Continue (ADR-117), and the
+continuation counts once, with the count kept. An active goal rein drives that a restart leaves
+with nothing to continue it (no cut-short turn, nothing queued or running, no usage-limit pause)
+is paused as "rein restarted", and resuming it keeps its count.
+
+**Native Codex and OpenCode goals are a follow-up.** The person decided on 2026-12-14 that this
+change keeps rein's own loop for Codex and OpenCode. Codex's `thread/goal/*` and
+OpenCode 2.2.5+'s goal both start their continuation turns by themselves. rein's Codex and
+OpenCode adapters do not attribute a turn the harness started on its own (only Claude Code reports
+one, ADR-078), so those turns would land outside any rein turn: unsettled, unmetered, and
+invisible to stop. Driving the loop from the daemon gives the same behaviour (pause, resume,
+stopping pauses) with a turn cap and a clear stop on every harness. Using their native goals is a
+follow-up once those adapters report provider-started turns.
+
+**Notifications follow the goal, not each turn.** `Event::TurnCompleted` carries
+`goal_continues` when the next goal turn started in the same step. The phone alert publisher says
+nothing for such a turn, and the clients' "finished" notification never fires because the thread
+stays working. The goal's last turn (met, blocked, capped) alerts as usual.
+
+**A reply Claude writes without echoing the prompt is that prompt's turn.** `/goal` and `/goal
+clear` are answered with a synthetic reply and no echo of the prompt. In a session that echoes
+prompts, the background tracker took such a reply for a turn Claude started by itself, and the
+prompt's own turn never settled; a goal reply now opens the oldest waiting prompt's turn.
+
+**The composer.** `list_harness_commands` answers `goals` (`GoalSupport`: driver and whether pause
+works) for a harness that takes goals in an open thread (not a new thread, a subagent or a side
+chat); the menu then lists rein's `/goal` with rein's own actions, and never a harness's `/goal`
+row, and sending `/goal …` calls `thread_goal` instead of messaging the agent. The lookup asks the
+thread's own computer under its local id. A thread that already has a goal sends its controls
+straight there; a lookup that fails keeps the draft and says so, and never sends a control as
+words. An older daemon sends no `goals`, so `/goal` stays hidden and a new goal goes as an
+ordinary message (Claude Code still runs it). The goal send is guarded like any send: one at a
+time, and only the draft that was sent is cleared. A goal shows as one line at the top of the
+composer: its state, the objective, the turns for a rein goal, Pause or Resume where they apply,
+and Clear.
+
+### Consequences
+
+- A rein-driven goal's prompts stay in the thread, so the person can see exactly what rein asked,
+  but as rein's: one quiet line with the prompt's first sentence and the rest behind a toggle,
+  with no Edit from here, and left out of prompt recall.
+- After a daemon restart an active goal stays active while a cut-short turn can be continued.
+  The first tick after the restart (once kept pull request watches and wake-ups are attached)
+  holds a goal whose thread still waits on one, as before the restart; only a goal with nothing
+  left to continue it pauses as "rein restarted".
+- The mock client gives the demo's Codex thread an active goal and answers `thread_goal`.
+
+**Round 2 fixes.**
+
+- *Clearing Claude's own goal.* `/goal clear` is a command to the harness, not a goal prompt: it
+  is queued under `item_goalctl_<goal>_<id>`, which the obsolete-prompt sweep never drops, ahead
+  of the person's queue, and a later goal command goes behind it. Claude hears the clear once.
+- *Stop and Settle.* With no turn running, the person's Stop (ending a wait) and Settle pause an
+  active goal rein drives (as "you stopped the turn" and "you paused it"), in a durable write, and
+  end its hold; the tick's resume also refuses a settled thread. A paid turn never starts after
+  either.
+- *The gap before a held goal's next turn.* The hold lasts until that turn starts (or its send is
+  refused), and while it lasts the thread reads as working, so neither the client nor the phone
+  hears "finished" between a wait ending and the goal going on.
+- *Resumes that are not the goal's.* `/goal pause` and `/goal clear` cancel a usage-limit resume
+  only while the goal is active; a met, paused or stopped goal has no claim on a resume a later
+  message armed.
+- *Harness switch.* The goal's driver goes with the old session. In the switch's own write, a goal
+  that is not met moves to rein's loop, and an active one pauses ("you switched harness",
+  `GoalHalt::HarnessSwitched`); Resume pursues it on the new harness and is refused where the new
+  harness takes no goals. Its hold ends.
+- *Errors.* An error the harness reports mid-turn is its own commit, so the turn records it; the
+  turn that then ends normally pauses the goal as failed instead of going on.
+- *The composer.* A `/goal` lookup that answers "no goals" falls back to an ordinary send of the
+  words and the draft revision read at the press, so words typed meanwhile stay. While a turn
+  runs, the send button names the goal action and says when it stops the running turn; the
+  queue or steer chord never stops a turn and says how to send it instead.
+- *Transcript and chip.* rein's line says what the prompt is ("Goal set", "Goal · turn 4 of 20",
+  "Goal cleared") with the prompt behind Show prompt, so the turn number fits a phone. While one
+  of the goal's turns runs, the chip names it ("turn 4 of 20") instead of counting finished turns.
+
+**Round 3 fixes: every goal control is matched to its goal id.**
+
+- *One halt path.* `/goal pause`, a clear rein sends nothing for, and the person's Stop with no
+  turn running all go through one halt under the record lock: the goal changes, its queued
+  prompts go, and a usage-limit resume that is the goal's is cancelled (ledger first, then the
+  record). The resume is the goal's only while that goal, by id, is the thread's and active. A
+  Stop after a Codex goal hit a limit therefore leaves nothing to fire at the reset or after a
+  restart. Settle keeps its own cancel, which ends every resume.
+- *Clearing a goal Claude no longer pursues.* No `/goal clear` is sent for a goal Claude dropped
+  after an error, or for a met one. For a goal Claude still holds but that isn't the work under
+  way (Claude paused it for the person), the clear is queued ahead of the queue without the
+  ordinary send, which would release and cancel a resume a later message armed. Claude hears it
+  before the next turn. Only an idle thread with nothing armed sends it at once.
+- *Claude's answers belong to the command they answer.* A native goal report counts only for the
+  goal named by the running turn's prompt. A `/goal clear` (`item_goalctl_<goal>_…`) answers for
+  its own goal, or for none once it's cleared, and a goal's own prompt answers only while that
+  goal is the thread's. A "Goal cleared" or "No goal set" for a goal a newer one replaced never
+  erases the newer one or drops its queued prompt.
+
+**Round 4 fix: a waiting `/goal clear` goes before anything rein starts.** A clear queued while a
+later message's usage-limit resume is armed runs first when that resume fires (at the reset or
+through Resume now): the clear starts as the queue's message and the resume prompt waits right
+behind it, ahead of what the pause held. A new goal set on an idle thread with a clear waiting
+starts the clear and queues its own prompt right after it, so stopping either turn never sends the
+old clear after the new goal.
+
+**Round 5: native controls slot.** Round 4's queue-front rule held only while the clear happened to
+be first: Move Up, Send now or restart Continue could still put work ahead of it. A command for
+Claude's own goal now waits in its own slot on the thread record (`goal_controls`, journaled with
+the row), never in the queue, so no queue edit can move, drop or send it. One dispatch gate
+(`ThreadRecord::start_goal_control`) is asked first by every path that starts a turn: an ordinary
+send, Send now, a settlement's promotion, the usage-limit resume at its reset or through Resume now,
+restart Continue, a goal's prompt and the goal tick. When a command waits, it becomes the turn and
+the caller's own work waits in the queue right behind it. On an idle thread with nothing armed, the
+clear starts at once. A usage-limit resume armed for a later message stays armed, and when it fires
+the clear runs first. The command keeps its goal id, so Claude's answer is still matched to it. A
+claim for one goes back to the slot, never the queue. It is idempotent, so one that may have
+reached Claude is sent again rather than shown as a row. A command's turn never counts toward a goal.
+When it leads straight into the work behind it (a new goal's prompt, the resume, a message), its
+`TurnCompleted` carries `goal_continues`, so the phone says nothing until the real finish. The
+round-4 special cases are gone.
+
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 
 **Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.

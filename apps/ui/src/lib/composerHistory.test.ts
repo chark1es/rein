@@ -208,3 +208,16 @@ describe("draftPrompts", () => {
     expect(draftPrompts(threads, logs, "other", "/code/api")).toEqual([]);
   });
 });
+
+describe("goal prompts (ADR-144)", () => {
+  it("are rein's, so prompt recall never offers them", () => {
+    const goalPrompt: TurnItem = {
+      ...message("user", "Continue working toward the goal (turn 2 of 20): ship"),
+      itemId: "item_goal_0190abc_0190def",
+    };
+    const prompts = sentPrompts(
+      log([turn("t1", [message("user", "fix the parser")]), turn("t2", [goalPrompt])]),
+    );
+    expect(prompts).toEqual(["fix the parser"]);
+  });
+});

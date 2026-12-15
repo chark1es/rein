@@ -4,6 +4,7 @@ import {
   AtSignIcon,
   CheckIcon,
   CornerDownRightIcon,
+  GoalIcon,
   ListEndIcon,
   PaperclipIcon,
   PlusIcon,
@@ -25,6 +26,14 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
+import { cachedGoalSupport, loadHarnessCommandList } from "@/features/composer/menuSources";
+import { GoalChip } from "@/features/goals/GoalChip";
+import {
+  goalActionLabel,
+  goalStopsTurn,
+  parseGoalCommand,
+  sendAsGoal,
+} from "@/features/goals/goals";
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
@@ -133,6 +142,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const box = useComposerBox(() => readThreadDraft(summary.host, summary.thread_id));
   const text = box.text;
   const [sending, setSending] = useState(false);
+  /**
+   * A `/goal …` send waiting for its computer (ADR-144). A ref, so a second
+   * Enter pressed before the re-render that disables the box is refused too.
+   */
+  const goalSending = useRef(false);
   /**
    * The queued message open for editing, with the text it replaced.
    *
@@ -529,31 +543,22 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * the last (T3's "Send and go to next", ADR-110).
    */
   const submit = async (opposite = false, next = false) => {
-    if (!typable || sending || attachments.blockedReason || !sendable) return;
+    if (!typable || sending || goalSending.current || attachments.blockedReason || !sendable) {
+      return;
+    }
     if (editing) {
       await saveEdit();
       return;
     }
-    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
-    if (attachments.attachments.length === 0 && references.length === 0) {
-      const side = await sendAsSideChat(summary, text, threadExtras);
-      if (side === "asked") update("");
-      if (side !== "none") return;
-    }
-    editor.closeMenu(false);
-    // Send exactly what is on screen, and remember the revision it was loaded
-    // or written under. A newer draft written elsewhere while this send waits
-    // must not be cleared. Chips go along as plain lines after the text, read
-    // once the file check is done (below).
+    // What this press sends, read once, before anything waits: a `/goal`
+    // lookup can take a moment, and a send that falls back to an ordinary
+    // message must send and clear exactly this draft, never words typed
+    // meanwhile. Send exactly what is on screen, under the revision it was
+    // loaded or written under.
     const typed = text;
-    const refsKey = referencesKey("thread", summary.host, summary.thread_id);
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
-    // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
-    // the files sent are the ones captured here, and they leave this tray even
-    // if the pane shows another thread by the time the daemon answers.
-    const { prepareSubmit, discard: discardSent } = attachments;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -562,6 +567,69 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = box.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = box.history.current.index;
+    // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
+    // It is guarded like any send: one at a time, and only the draft that was
+    // sent is cleared, so words typed while the computer answers stay.
+    const goalCommand =
+      attachments.attachments.length === 0 && references.length === 0
+        ? parseGoalCommand(text)
+        : null;
+    if (goalCommand !== null) {
+      // The queue or steer chord never stops a turn: a goal command that
+      // would is sent with the button or Enter, which say so.
+      // A computer that said goals don't work sends the words as a message.
+      if (
+        running &&
+        opposite &&
+        goalStopsTurn(goalCommand, summary.goal) &&
+        (summary.goal != null || cachedGoalSupport(commandTarget) !== false)
+      ) {
+        pushToast({ variant: "info", title: t("goal.send.noQueue") });
+        return;
+      }
+      editor.closeMenu(false);
+      flushDrafts();
+      goalSending.current = true;
+      setSending(true);
+      let goal: Awaited<ReturnType<typeof sendAsGoal>>;
+      try {
+        goal = await sendAsGoal(
+          summary,
+          typed,
+          async () => (await loadHarnessCommandList(commandTarget)).goals,
+        );
+      } finally {
+        goalSending.current = false;
+        setSending(false);
+      }
+      if (goal === "done") {
+        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+        const stillShowing =
+          shownThread.current.host === submittedHost &&
+          shownThread.current.threadId === submittedThread;
+        if (cleared && stillShowing) {
+          revision.current = null;
+          box.show("");
+          requestAnimationFrame(autosize);
+        }
+      }
+      if (goal !== "none") return;
+    }
+    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
+    if (attachments.attachments.length === 0 && references.length === 0) {
+      const side = await sendAsSideChat(summary, typed, threadExtras);
+      if (side === "asked") update("");
+      if (side !== "none") return;
+    }
+    editor.closeMenu(false);
+    // A newer draft written elsewhere while this send waits must not be
+    // cleared (`submitted`, above). Chips go along as plain lines after the
+    // text, read once the file check is done (below).
+    const refsKey = referencesKey("thread", submittedHost, submittedThread);
+    // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
+    // the files sent are the ones captured here, and they leave this tray even
+    // if the pane shows another thread by the time the daemon answers.
+    const { prepareSubmit, discard: discardSent } = attachments;
     // Planned now, while this thread still sits where the person saw it.
     // Phones never advance (ADR-110): the thread stays open after the send.
     const advance = next ? planSendAndNext(submittedThread) : null;
@@ -946,6 +1014,25 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     />
   );
 
+  // A `/goal …` in the box is sent to the goal, not queued or steered
+  // (ADR-144): the button says what it does, and whether it stops the running
+  // turn. Where the computer said goals don't work, the words go as a message.
+  const boxGoal =
+    !editing && attachments.attachments.length === 0 && references.length === 0
+      ? parseGoalCommand(text)
+      : null;
+  const goalAction =
+    boxGoal !== null && (summary.goal != null || cachedGoalSupport(commandTarget) !== false)
+      ? {
+          label: goalActionLabel(boxGoal),
+          stops: running && goalStopsTurn(boxGoal, summary.goal),
+        }
+      : null;
+  const goalTitle = goalAction
+    ? goalAction.stops
+      ? t("goal.send.stopsTurn", { action: goalAction.label })
+      : t("goal.send.plain", { action: goalAction.label })
+    : null;
   const sendButton = (
     <button
       type="button"
@@ -958,17 +1045,22 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           : (attachments.blockedReason ??
             (attachments.attachments.length > 0 ? attachReason : null) ??
             disabledReason ??
+            goalTitle ??
             (defaultAction === "steer"
               ? t("send.steerTitle")
               : running
                 ? t("send.queueTitle")
                 : t("send.sendTitle")))
       }
-      aria-label={editing ? t("send.saveLabel") : t("send.sendLabel")}
-      data-action={editing ? "save" : defaultAction}
+      aria-label={
+        editing ? t("send.saveLabel") : goalAction ? (goalTitle ?? "") : t("send.sendLabel")
+      }
+      data-action={editing ? "save" : goalAction ? "goal" : defaultAction}
     >
       {editing ? (
         <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
+      ) : goalAction ? (
+        <GoalIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : defaultAction === "steer" ? (
         <CornerDownRightIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : running ? (
@@ -978,6 +1070,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       )}
     </button>
   );
+
+  const goalChip = summary.goal ? (
+    <GoalChip
+      threadId={summary.thread_id}
+      goal={summary.goal}
+      disabled={!writable}
+      running={running}
+    />
+  ) : null;
 
   const editBar = editing ? (
     <div className="q-edit-bar">
@@ -1012,6 +1113,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+        {goalChip}
         {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
         <div className="q-ph-comp">
           <button
@@ -1070,6 +1172,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+
+        {goalChip}
 
         {editBar}
 

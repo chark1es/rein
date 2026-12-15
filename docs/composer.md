@@ -71,6 +71,48 @@ While either menu is open its arrows and accept keys belong to it; prompt histor
 
 `/btw <question>` and `/side <question>`, sent from a thread's composer, ask the question in a side chat instead of the thread, and **Ask a side question** in the `/` menu opens the same dialog ([thread-extras.md](thread-extras.md#side-chats)).
 
+## Goals
+
+With Claude Code, Codex and OpenCode, send `/goal <criteria>` (for example, `/goal all tests in
+packages/api pass`) and the agent keeps working across turns until the goal is met (ADR-144).
+`/goal` lists in the `/` menu only where it works, and only on a computer new enough to run it.
+
+- `/goal` alone shows the goal; `/goal clear` removes it.
+- With Codex and OpenCode, rein runs the turns: after each reply it starts the next one, until
+  the agent ends a reply with `GOAL MET`, or with `GOAL BLOCKED:` and what it needs, or 20 turns
+  pass. `/goal pause` and `/goal resume` work, stopping a turn pauses the goal, and resuming
+  starts the turn count again. A usage limit with an automatic resume keeps the goal going once
+  the limit resets; without one, the goal pauses.
+- With Claude Code, its own `/goal` does the work: Claude keeps the turn going until its own check
+  says the goal is met. Stopping ends the turn but keeps the goal for your next message, and the
+  goal cannot be paused (clear it instead).
+- A new goal or `/goal resume` sent while the agent works stops the running turn and starts the
+  goal's own; `/goal clear` and `/goal pause` stop it only while it is working on the goal.
+- While a thread has a goal, a line at the top of the composer shows it: active, paused, met or
+  stopped (with why), the turns so far for Codex and OpenCode, and Pause or Resume and Clear.
+- A thread working through a goal does not say "finished" after each turn; you hear once, when
+  the goal is met or the work stops.
+- A goal waits with its thread. While the thread waits on CI, a background task, a wake-up or a
+  subagent, the goal uses no turns and is never marked met; when the wait ends, the work goes on
+  by itself.
+- The prompts rein writes for a goal show in the thread as rein's, on one line ("Goal set",
+  "Goal · turn 4 of 20"): open one to read the whole prompt. They are not yours, so they have no Edit from here and Up doesn't recall them.
+- A restart doesn't pause a goal: Continue picks up the cut-short turn and the count goes on, and
+  a goal waiting on a pull request or a wake-up keeps waiting. If nothing was left to continue,
+  the goal pauses with "rein restarted" and Resume keeps its count.
+- Stopping a thread that waits, or settling it, pauses its goal, so no turn starts by itself
+  afterwards. Moving the thread to another harness pauses the goal too; Resume picks it up there.
+- While the agent works, sending `/goal …` doesn't queue: the send button says what the command
+  does and whether it stops the running turn, and the queue or steer shortcut never stops it.
+- `/goal clear` on Claude Code reaches Claude even while it works, before anything you queued.
+- `/goal pause`, `/goal clear` and stopping a goal that waits out a usage limit also cancel its
+  automatic resume, and cancelling that resume yourself pauses the goal. A resume a later message
+  armed isn't the goal's, so clearing an old goal leaves it alone.
+- Clearing a Claude Code goal that Claude already dropped sends Claude nothing. Claude's answer
+  to an older `/goal clear` never removes a goal you set after it.
+- If rein can't reach the thread's computer to check, your `/goal …` stays in the box with a
+  message; it is never sent to the agent as words.
+
 ## Threads, projects, models and pull requests
 
 The `@` menu also lists, after the files, other threads (most recent first), this host's projects and, once a word is typed, the models the host's harnesses listed. Every word typed must appear in a thread's title or folder, a project's name or path, or a model's name or id, so typing a path never fills the list with loosely matching titles; while those match, the files are cut to the first twelve so they stay in view. A project inserts its folder as a mention (`@/code/billing`) and a model its id.

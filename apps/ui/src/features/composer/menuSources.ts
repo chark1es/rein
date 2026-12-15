@@ -5,17 +5,19 @@
  * instant, and concurrent opens share one request.
  */
 import { useEffect, useState } from "react";
-
+import { goalCommandRow } from "@/features/goals/goals";
 import type {
   ClientRequest,
   ForgePrSummary,
+  GoalSupport,
   HarnessCommand,
   HarnessKind,
   HostId,
   ResponseBody,
 } from "@/gen";
 import { setBounded } from "@/lib/boundedMap";
-import { getClient } from "@/lib/store/appStore";
+import { i18n } from "@/lib/i18n";
+import { getClient, threadTarget } from "@/lib/store/appStore";
 
 const COMMANDS_TTL_MS = 30_000;
 const PULLS_TTL_MS = 60_000;
@@ -31,7 +33,10 @@ export type CommandTarget = {
 
 type Cached<T> = { at: number; value: T } | { at: number; pending: Promise<T> };
 
-const commandCache = new Map<string, Cached<HarnessCommand[]>>();
+/** What one `list_harness_commands` answered: the rows and goal support (ADR-144). */
+export type HarnessCommandList = { commands: HarnessCommand[]; goals: GoalSupport | null };
+
+const commandCache = new Map<string, Cached<HarnessCommandList>>();
 const pullCache = new Map<string, Cached<ForgePrSummary[]>>();
 
 /** Harness command lists and pull request lists kept, per cache. */
@@ -79,30 +84,62 @@ function cachedValue<T>(cache: Map<string, Cached<T>>, key: string): T | null {
  * nothing: the menu never makes commands up.
  */
 export async function loadHarnessCommands(target: CommandTarget): Promise<HarnessCommand[]> {
+  return (await loadHarnessCommandList(target)).commands;
+}
+
+/**
+ * The harness's commands and whether it takes `/goal` here. A daemon from
+ * before goals answers no `goals`, so `/goal` stays hidden (ADR-144).
+ *
+ * A thread's list comes from the thread's own computer, under the id that
+ * computer knows it by: a thread on another computer is not on the one in
+ * front. A computer that cannot be reached throws, so a caller can tell "no
+ * goals here" from "could not ask".
+ */
+export async function loadHarnessCommandList(target: CommandTarget): Promise<HarnessCommandList> {
   return readCached(commandCache, commandKey(target), COMMANDS_TTL_MS, async () => {
-    const response = await getClient().request({
+    const owner = target.threadId ? threadTarget(target.threadId) : null;
+    const client = owner ? owner.client : getClient();
+    if (!client) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    const response = await client.request({
       type: "list_harness_commands",
       host: target.host,
       harness: target.harness,
       ...(target.agentId ? { agent_id: target.agentId } : {}),
       ...(target.workspace ? { workspace_path: target.workspace } : {}),
-      ...(target.threadId ? { thread_id: target.threadId } : {}),
+      ...(owner ? { thread_id: owner.threadId } : {}),
     });
-    return response.type === "harness_commands" ? response.commands : [];
+    return response.type === "harness_commands"
+      ? { commands: response.commands, goals: response.goals ?? null }
+      : { commands: [], goals: null };
   });
 }
 
+/**
+ * Whether the computer said goals work for `target`, from the list already
+ * read (ADR-144): `true` or `false`, or `null` when no list is cached yet.
+ */
+export function cachedGoalSupport(target: CommandTarget): boolean | null {
+  const list = cachedValue(commandCache, commandKey(target));
+  return list ? list.goals !== null : null;
+}
+
 export type SourceState<T> = { items: T; loading: boolean };
+
+/** A command list's rows: the harness's own, and rein's (`/goal`, ADR-144). */
+export type CommandRows = { harness: HarnessCommand[]; rein: HarnessCommand[] };
+
+const NO_ROWS: CommandRows = { harness: [], rein: [] };
 
 /** The harness's commands while `enabled` (the `/` menu is open). */
 export function useHarnessCommands(
   target: CommandTarget | null,
   enabled: boolean,
-): SourceState<HarnessCommand[]> {
+): SourceState<HarnessCommand[]> & { rein: HarnessCommand[] } {
   const key = target ? commandKey(target) : null;
-  const [state, setState] = useState<{ key: string | null; items: HarnessCommand[] }>(() => ({
+  const [state, setState] = useState<{ key: string | null; rows: CommandRows }>(() => ({
     key,
-    items: key ? (cachedValue(commandCache, key) ?? []) : [],
+    rows: key ? commandRows(cachedValue(commandCache, key), target) : NO_ROWS,
   }));
   const [loading, setLoading] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `target`.
@@ -110,14 +147,14 @@ export function useHarnessCommands(
     if (!enabled || !target || !key) return;
     let live = true;
     const cached = cachedValue(commandCache, key);
-    if (cached) setState({ key, items: cached });
+    if (cached) setState({ key, rows: commandRows(cached, target) });
     setLoading(cached === null);
-    loadHarnessCommands(target)
-      .then((items) => {
-        if (live) setState({ key, items });
+    loadHarnessCommandList(target)
+      .then((list) => {
+        if (live) setState({ key, rows: commandRows(list, target) });
       })
       .catch(() => {
-        if (live) setState({ key, items: [] });
+        if (live) setState({ key, rows: NO_ROWS });
       })
       .finally(() => {
         if (live) setLoading(false);
@@ -126,7 +163,25 @@ export function useHarnessCommands(
       live = false;
     };
   }, [enabled, key]);
-  return { items: state.key === key ? state.items : [], loading: enabled && loading };
+  const rows = state.key === key ? state.rows : NO_ROWS;
+  return { items: rows.harness, rein: rows.rein, loading: enabled && loading };
+}
+
+/**
+ * The rows a list shows (ADR-144). rein's `/goal` is offered only in an open
+ * thread whose computer says goals work there: a new thread has nothing to
+ * set it on, and sending it there would reach the agent as words. A
+ * harness's own `/goal` row (an older computer's, or a project command named
+ * `goal`) is never listed: choosing it would not set rein's goal.
+ */
+export function commandRows(
+  list: HarnessCommandList | null,
+  target: CommandTarget | null,
+): CommandRows {
+  if (!list) return NO_ROWS;
+  const harness = list.commands.filter((command) => command.invocation !== "/goal");
+  const rein = list.goals && target?.threadId ? [goalCommandRow()] : [];
+  return { harness, rein };
 }
 
 /** A forge request, typed by its reply tag (as `ForgeApi` reads them). */
