@@ -3072,6 +3072,11 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Status, model and time: on a phone this moves under the title (phone.css). */
+.q-sub-row-meta {
+  font-size: 12px;
+  white-space: nowrap;
+}
 /* A subagent waiting on the person reads as the one to look at (ADR-155). */
 .q-sub-row.q-sub-row-wait {
   background: var(--accent-soft);
@@ -7408,6 +7413,12 @@ dl.q-tool-io-in {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* A plan or a question previews as text in the body font. */
+.q-ph-ask-cmd.q-ph-ask-text {
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 20px;
 }
 .q-ph-ask-f {
   display: flex;

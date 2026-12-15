@@ -36,6 +36,41 @@ export function AskerLine({
   );
 }
 
+/** Whether a hand is prose (a plan or a question) rather than a command or a path. */
+function plainHand(approval: ApprovalItem): boolean {
+  return approval.approvalKind === "plan" || approval.approvalKind === "question";
+}
+
+/**
+ * A plan's Markdown as one line of plain text: headings, list markers,
+ * emphasis and code ticks dropped, each line or step after a " · ".
+ */
+export function planPreview(markdown: string): string {
+  return markdown
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*#{1,6}\s+/, "")
+        .replace(/^\s*>\s?/, "")
+        .replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "")
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/(\*\*|\*|`)(\S(?:.*?\S)?)\1/g, "$2")
+        .replace(/`/g, "")
+        .trim(),
+    )
+    .filter((line) => line.length > 0 && !/^(?:-{3,}|\*{3,}|_{3,}|```.*)$/.test(line))
+    .join(" · ");
+}
+
+/** The one line the phone's approval summary previews. */
+export function approvalPreview(approval: ApprovalItem): string {
+  if (approval.approvalKind === "question" && (approval.questions?.length ?? 0) > 0) {
+    return (approval.questions ?? []).map((question) => question.question).join(" · ");
+  }
+  const text = approvalPromptText(approval);
+  return approval.approvalKind === "plan" ? planPreview(text) : text;
+}
+
 /** Compact approval summary for the phone dock; opens the review sheet. */
 export function PhoneApprovalSummary({
   thread,
@@ -68,10 +103,9 @@ export function PhoneApprovalSummary({
         </span>
       </div>
       {asker !== undefined ? <AskerLine asker={asker} unreachable={unreachable} /> : null}
-      <div className="q-ph-ask-cmd">
-        {approval.approvalKind === "question" && (approval.questions?.length ?? 0) > 0
-          ? approval.questions?.map((question) => question.question).join("\n")
-          : approvalPromptText(approval)}
+      {/* A command keeps the code font; a plan or a question reads as text. */}
+      <div className={plainHand(approval) ? "q-ph-ask-cmd q-ph-ask-text" : "q-ph-ask-cmd"}>
+        {approvalPreview(approval)}
       </div>
       <div className="q-ph-ask-f">
         <button type="button" className="q-btn secondary sm" onClick={onReview}>

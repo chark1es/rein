@@ -92,10 +92,7 @@ function Line({
       ) : (
         label
       )}
-      <span
-        className={cn("q-num", status === "waiting" ? "q-accent" : "q-faint")}
-        style={{ fontSize: 12, whiteSpace: "nowrap" }}
-      >
+      <span className={cn("q-num q-sub-row-meta", status === "waiting" ? "q-accent" : "q-faint")}>
         {[statusLabel, meta, elapsed].filter(Boolean).join(" · ")}
       </span>
       <button

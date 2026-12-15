@@ -187,11 +187,10 @@ function PhoneSubagent({
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
       {/* The desktop's actions for each state: open, stop, follow up. */}
-      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+      <div className="q-ph-sa-acts">
         <button
           type="button"
           className="q-btn secondary sm"
-          style={{ flex: 1 }}
           disabled={!view.child_thread_id}
           data-phone-subagent-open
           onClick={() => {
@@ -204,7 +203,6 @@ function PhoneSubagent({
           <button
             type="button"
             className="q-btn ghost sm"
-            style={{ flex: 1 }}
             disabled={cancelling === stopKey}
             data-phone-subagent-stop
             onClick={() => {
@@ -216,7 +214,7 @@ function PhoneSubagent({
           </button>
         )}
         {waiting ? (
-          <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
+          <button type="button" className="q-btn primary sm" onClick={onReview}>
             {t("approval.phone.review")}
           </button>
         ) : null}
@@ -273,20 +271,14 @@ function PhoneNativeSubagent({
       status={`${rowStatusLabel(row)}${detail}`}
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
-      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
-        <button
-          type="button"
-          className="q-btn secondary sm"
-          style={{ flex: 1 }}
-          onClick={onTranscript}
-        >
+      <div className="q-ph-sa-acts">
+        <button type="button" className="q-btn secondary sm" onClick={onTranscript}>
           {t("subagents.transcript.open")}
         </button>
         {row.active ? (
           <button
             type="button"
             className="q-btn ghost sm"
-            style={{ flex: 1 }}
             data-phone-subagent-stop
             onClick={() => {
               if (row.via) void stopNestedSubagent(row);
@@ -297,7 +289,7 @@ function PhoneNativeSubagent({
           </button>
         ) : null}
         {waiting ? (
-          <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
+          <button type="button" className="q-btn primary sm" onClick={onReview}>
             {t("approval.phone.review")}
           </button>
         ) : null}

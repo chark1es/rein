@@ -158,4 +158,30 @@ describe("the phone draft", () => {
       /mask-image: linear-gradient\(to right, #000 calc\(100% - 28px\), transparent\)/,
     );
   });
+
+  it("wraps a subagent row's actions in the phone sheet instead of running past the row", () => {
+    // Checked in a browser at 360 px in English and Spanish (FIX-R2 item 9):
+    // three buttons on one line overflowed a nested row's clipped group.
+    const css = code(phone);
+    const group = rule(css, ".q-ph-sa-acts");
+    expect(group).toMatch(/flex-wrap: wrap/);
+    expect(rule(css, ".q-ph-sa-acts > .q-btn")).toMatch(/flex: 1 1 auto/);
+    const sheet = readFileSync(
+      new URL("../components/panel/PhonePanelSheet.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(sheet).not.toMatch(/display: "flex", gap: 10, marginTop: 10/);
+    expect(sheet.match(/className="q-ph-sa-acts"/g)?.length).toBe(2);
+  });
+
+  it("puts a delegated line's meta under its title so the title is not cut", () => {
+    // FIX-R2 item 11: "Delegated F…" because status, model and time took the row.
+    const css = code(phone);
+    expect(rule(css, ".q-sub-row")).toMatch(/display: grid/);
+    expect(rule(css, ".q-sub-row")).toMatch(/height: auto/);
+    const meta = rule(css, ".q-sub-row > .q-sub-row-meta");
+    expect(meta).toMatch(/grid-row: 2/);
+    expect(meta).toMatch(/text-overflow: ellipsis/);
+    expect(rule(css, ".q-sub-row > .t")).toMatch(/grid-row: 1/);
+  });
 });
