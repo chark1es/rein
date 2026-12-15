@@ -13,6 +13,7 @@ import {
   forgetNamedIdentity,
   HIDDEN_TICK_MS,
   IDLE_TICK_MS,
+  keptNamedIdentity,
   kindForEndpoint,
   normalizeSecureUrl,
   noSecurePathClose,
@@ -340,6 +341,26 @@ describe("a computer added over SSH (ADR-142)", () => {
     expect(renewed).not.toBe(box);
     expect(await ensureNamedIdentity("rein.ssh.identity.alias")).toBe(alias);
     expect(await ensureDeviceIdentity()).toBe(own);
+  });
+
+  it("hands a new key to its ledger before keeping it, and keeps none the ledger refused", async () => {
+    const seen: { identity: string; kept: string | null }[] = [];
+    const made = await ensureNamedIdentity("rein.ssh.identity.ledgered", async (identity) => {
+      seen.push({ identity, kept: await secrets.getSecret("rein.ssh.identity.ledgered") });
+    });
+    // Written down first: nothing was kept, so nothing could be used, yet.
+    expect(seen).toEqual([{ identity: made, kept: null }]);
+    // A kept key is not new: the ledger is not asked again.
+    await ensureNamedIdentity("rein.ssh.identity.ledgered", async () => {
+      throw new Error("not asked");
+    });
+
+    await expect(
+      ensureNamedIdentity("rein.ssh.identity.refused", async () => {
+        throw new Error("the ledger could not be written");
+      }),
+    ).rejects.toThrow("the ledger could not be written");
+    expect(await keptNamedIdentity("rein.ssh.identity.refused")).toBeNull();
   });
 
   it("dials with the computer's own key, read on every attempt", async () => {

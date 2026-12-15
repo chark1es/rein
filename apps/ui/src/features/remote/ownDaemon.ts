@@ -21,7 +21,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { isDemoMode } from "@/features/demo/demoMode";
 import type { ReinClient } from "@/lib/client/client";
-import { isLoopbackConnector } from "@/lib/client/config";
+import { isLoopbackConnector, isMockConnector } from "@/lib/client/config";
 import { tauriInternals } from "@/lib/platform/tauri";
 import { clientFor, connectedMachines, getState, sliceFor, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
@@ -73,19 +73,28 @@ export function resetOwnDaemonForTests(): void {
   notify();
 }
 
+/** The connected client of this device's own way in, if any. */
+function localWayIn(): ReinClient | null {
+  if (!connectedMachines(getState()).includes(LOCAL_MACHINE)) return null;
+  return clientFor(LOCAL_MACHINE);
+}
+
 /** The connected client of this device's own way in, if it is the local connector's. */
 function connectorClient(): ReinClient | null {
-  if (!connectedMachines(getState()).includes(LOCAL_MACHINE)) return null;
-  const client = clientFor(LOCAL_MACHINE);
+  const client = localWayIn();
   return client !== null && isLoopbackConnector(client) ? client : null;
 }
 
 /**
  * The client of the daemon this desktop runs, or null unless that is
  * proven: the local connector's client, whose hello named the journal the
- * shell reported. Every "this computer" request goes to it alone.
+ * shell reported. Every "this computer" request goes to it alone. The demo's
+ * and the dev mock's own mock daemon reaches no computer, so it is theirs by
+ * construction.
  */
 export function ownDaemonClient(): ReinClient | null {
+  const wayIn = localWayIn();
+  if (wayIn !== null && isMockConnector(wayIn)) return wayIn;
   if (!shellOverride && (shellKind() !== "desktop" || isDemoMode())) return null;
   const client = connectorClient();
   if (!client) return null;

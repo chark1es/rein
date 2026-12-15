@@ -140,6 +140,7 @@ vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.makeClient("local", fake.answerFor("local")),
   // Only the desktop's own way in is the loopback connector's (ADR-142).
   isLoopbackConnector: (client: { name?: string }) => client.name === "local",
+  isMockConnector: () => false,
   readBootConfig: () => ({
     remote: false,
     secure: false,

@@ -9,7 +9,8 @@
  * needs a password), `progress` (an add that stays on copying), `added`
  * (one computer already added, for Settings → Hosts), `refused` (one added
  * that refused this app), `older` (an older reind is there), `busy` (that
- * older reind is running a turn, so the add stops before restarting it).
+ * older reind is running a turn, so the add stops before restarting it),
+ * `locked` (one added whose keys this app cannot read: Remove stops).
  */
 import { MOCK_ALLOWED } from "@/lib/client/config";
 import {
@@ -76,7 +77,8 @@ export function installMockSshShell(): void {
   installed = true;
   let trusted = name !== "hostkey";
   const progress = new Set<(event: { target: string; stage: SshStage }) => void>();
-  const computers: SshComputer[] = name === "added" || name === "refused" ? [DEMO_COMPUTER] : [];
+  const computers: SshComputer[] =
+    name === "added" || name === "refused" || name === "locked" ? [DEMO_COMPUTER] : [];
   const older = name === "older" || name === "busy";
   // The demo's key ledger: what a real shell keeps in its config folder.
   const ledger = new Map<string, string[]>();
@@ -147,6 +149,9 @@ export function installMockSshShell(): void {
       if (index >= 0) computers.splice(index, 1);
     },
     async keys(id) {
+      if (name === "locked") {
+        throw { kind: "keys_unreadable", detail: "The keychain is locked." };
+      }
       return [...(ledger.get(id) ?? [])];
     },
     async recordKey(id, key) {

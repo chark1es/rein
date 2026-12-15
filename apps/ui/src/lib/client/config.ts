@@ -279,7 +279,7 @@ export function createMachineClient(machineId: string): ReinClient {
  */
 export function createLocalClient(config: BootConfig = readBootConfig()): ReinClient {
   if (isDemoMode()) {
-    return new ReinClient({
+    const client = new ReinClient({
       url: DEFAULT_WS_URL,
       token: "mock",
       transportLabel: "mock",
@@ -287,6 +287,8 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
       requestTimeoutMs: 10_000,
       reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
     });
+    mockConnectors.add(client);
+    return client;
   }
 
   if (MOCK_ALLOWED && config.mock) {
@@ -309,7 +311,9 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
             ? { baseMs: 120, maxMs: 120, jitter: 0, maxAttempts: 8 }
             : { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
     };
-    return new ReinClient(options);
+    const client = new ReinClient(options);
+    mockConnectors.add(client);
+    return client;
   }
 
   if (config.localSecure) {
@@ -337,6 +341,18 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
 
 /** Clients `createLocalClient` made for a daemon token over loopback. */
 const loopbackConnectors = new WeakSet<ReinClient>();
+
+/** Clients `createLocalClient` made on the mock daemon (demo mode, `?mock=1`). */
+const mockConnectors = new WeakSet<ReinClient>();
+
+/**
+ * Whether `client` is the local connector's mock daemon: demo mode or the
+ * dev mock, which reaches no computer at all, so its "This computer" is
+ * the demo's own by construction (ADR-142).
+ */
+export function isMockConnector(client: ReinClient): boolean {
+  return mockConnectors.has(client);
+}
 
 /**
  * Whether `client` is the local connector's: a daemon token sent over a

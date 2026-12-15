@@ -155,6 +155,12 @@ describe("This computer is the desktop's own daemon, proven (ADR-142)", () => {
     expect(own.request).not.toHaveBeenCalled();
   });
 
+  it("counts the dev mock's own daemon, which reaches no computer, without asking the shell", async () => {
+    setOwnDaemonShellForTests(async () => ({ journal_id: null }));
+    const mock = wayIn({ mock: true }, "jrn_mock");
+    expect(ownDaemonClient()).toBe(mock.client as ReinClient);
+  });
+
   it("reaches the proven own daemon behind the SSH computer, and names its own host", async () => {
     const own = wayIn({ token: "t" }, OWN_JOURNAL);
     const front = sshInFront();
