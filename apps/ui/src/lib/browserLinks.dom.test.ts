@@ -28,7 +28,7 @@ describe("a localhost link without the built-in browser", () => {
     // The list opens the link's server at the link's own page, once.
     expect(takeServerLink("t1", 3000)).toBeNull();
     expect(takeServerLink("t2", 5173)).toBeNull();
-    expect(takeServerLink("t1", 5173)).toEqual({ route: "/settings?tab=2#top" });
+    expect(takeServerLink("t1", 5173)).toEqual({ route: "/settings?tab=2#top", secure: false });
     expect(takeServerLink("t1", 5173)).toBeNull();
   });
 
@@ -44,7 +44,8 @@ describe("a localhost link without the built-in browser", () => {
   });
 
   it("reads a link's port and page", () => {
-    expect(serverLink("http://127.0.0.1:8000")).toEqual({ port: 8000, route: "" });
-    expect(serverLink("https://localhost/a")).toEqual({ port: 443, route: "/a" });
+    expect(serverLink("http://127.0.0.1:8000")).toEqual({ port: 8000, route: "", secure: false });
+    // The scheme goes with it: another computer's HTTPS is never opened as HTTP.
+    expect(serverLink("https://localhost/a")).toEqual({ port: 443, route: "/a", secure: true });
   });
 });

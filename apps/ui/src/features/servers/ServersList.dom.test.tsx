@@ -9,7 +9,8 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { emitLocalServersFrame } from "@/lib/client/frames";
 import { ensureNamespaces } from "@/lib/i18n";
-import { closePreview, getState, openPreview, useApp } from "@/lib/store/appStore";
+import { openLocalLink } from "@/lib/browserLinks";
+import { closePreview, getState, navigate, openPreview, useApp } from "@/lib/store/appStore";
 import { PreviewPanel } from "../preview/PreviewPanel";
 import {
   GONE_GRACE_MS,
@@ -513,5 +514,99 @@ describe("PreviewPanel with nothing open", () => {
     expect(phone.textContent).not.toContain("in Files");
     const panel = render(<PreviewPanel thread={thread} path={null} />);
     expect(panel.textContent).toContain("Choose an HTML file in Files");
+  });
+});
+
+describe("a localhost link clicked in a thread, in the Preview tab", () => {
+  const thread = { thread_id: "t1", workspace_path: "/w", host: "h" } as ThreadSummary;
+  const frame = (container: HTMLElement) =>
+    container.querySelector("iframe")?.getAttribute("src") ?? null;
+
+  beforeEach(() => {
+    act(() => navigate({ kind: "thread", threadId: "t1" }));
+    client.answers = true;
+  });
+
+  it("opens the link's page while the server list is already showing", async () => {
+    const container = render(<Live thread={thread} />);
+    await settle();
+    expect(container.textContent).toContain("localhost:5173");
+    expect(frame(container)).toBeNull();
+    act(() => {
+      openLocalLink("http://localhost:5173/settings?tab=2#top");
+    });
+    await settle();
+    expect(frame(container)).toBe("http://localhost:5173/settings?tab=2#top");
+    // Another link: the list shows again and opens that page too.
+    act(() => {
+      openLocalLink("http://localhost:5173/other");
+    });
+    await settle();
+    expect(frame(container)).toBe("http://localhost:5173/other");
+  });
+
+  it("opens the link's page when the list mounts after the click", async () => {
+    openLocalLink("http://localhost:5173/settings");
+    const container = render(<Live thread={thread} />);
+    await settle();
+    expect(frame(container)).toBe("http://localhost:5173/settings");
+  });
+
+  it("opens an HTTPS link over HTTPS on the same computer", async () => {
+    const container = render(<Live thread={thread} />);
+    await settle();
+    act(() => {
+      openLocalLink("https://localhost:5173/a");
+    });
+    await settle();
+    expect(frame(container)).toBe("https://localhost:5173/a");
+  });
+
+  it("says another computer's HTTPS link can't open over the tunnel, and opens nothing", async () => {
+    client.sameComputer = false;
+    shell.present = true;
+    const container = render(<Live thread={thread} />);
+    await settle();
+    act(() => {
+      openLocalLink("https://localhost:5173/a");
+    });
+    await settle();
+    expect(frame(container)).toBeNull();
+    expect(getState().ui.preview).toBeNull();
+    expect(shell.listens).toBe(0);
+    expect(container.querySelector("[role='alert']")?.textContent).toContain(
+      "https://localhost:5173",
+    );
+  });
+
+  it("keeps a route that looks like another site's address on the server", async () => {
+    const container = render(<Live thread={thread} />);
+    await settle();
+    for (const [link, page] of [
+      ["http://localhost:5173//evil.example/login", "http://localhost:5173//evil.example/login"],
+      ["http://localhost:5173/\\evil.example/x", "http://localhost:5173//evil.example/x"],
+      [
+        "http://localhost:5173/%2F%2Fevil.example/login",
+        "http://localhost:5173/%2F%2Fevil.example/login",
+      ],
+    ] as const) {
+      act(() => {
+        openLocalLink(link);
+      });
+      await settle();
+      expect(frame(container)).toBe(page);
+      expect(new URL(frame(container) ?? "").host).toBe("localhost:5173");
+    }
+    // A stored route never names another origin either.
+    act(() =>
+      openPreview("localhost:5173", "t1", {
+        port: 5173,
+        url: "http://localhost:5173/",
+        via: "local",
+        route: "//evil.example/login",
+      }),
+    );
+    await settle();
+    expect(new URL(frame(container) ?? "").host).toBe("localhost:5173");
   });
 });
