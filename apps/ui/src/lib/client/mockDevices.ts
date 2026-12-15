@@ -5,6 +5,9 @@
  *
  * `?scenario=devices` turns Labs → Devices on; `?scenario=devices-setup`
  * turns it on with none of the tools installed, the tab's setup state.
+ * Added to `devices`: `devices-phone` plugs in an Android phone,
+ * `devices-unplug` plugs one in and unplugs it a few seconds after the first
+ * listing, and `devices-viewonly` is a device paired without terminal access.
  */
 
 import type {
@@ -69,11 +72,20 @@ export class MockDevices {
 
   /** The console port the next started AVD gets, as the emulator numbers them. */
   private nextPort = 5556;
+  /** This device may watch and drive (paired with terminal access). */
+  private readonly control: boolean;
+  /** When the plugged-in phone is unplugged, once the first listing set it. */
+  private unplugAt: number | null = null;
+  private readonly unplug: boolean;
 
   constructor(scenario: string) {
     const tokens = scenario.split(",");
     this.noTools = tokens.includes("devices-setup");
-    this.enabled = this.noTools || tokens.includes("devices");
+    this.enabled =
+      this.noTools || tokens.some((token) => token === "devices" || token.startsWith("devices-"));
+    this.control = !tokens.includes("devices-viewonly");
+    this.unplug = tokens.includes("devices-unplug");
+    const phone = this.unplug || tokens.includes("devices-phone");
     this.devices = this.noTools
       ? []
       : [
@@ -97,6 +109,19 @@ export class MockDevices {
             accepts_input: false,
             avd: "Pixel_Tablet_API_34",
           },
+          ...(phone
+            ? [
+                {
+                  id: "R58M123ABCD",
+                  name: "Galaxy S23",
+                  platform: "android",
+                  kind: "physical",
+                  state: "running",
+                  os_version: "14",
+                  accepts_input: true,
+                } satisfies DeviceSummary,
+              ]
+            : []),
           {
             id: "6F1A2C3D-4B5E-4F60-8A7B-9C0D1E2F3A4B",
             name: "iPhone 16 Pro",
@@ -127,7 +152,7 @@ export class MockDevices {
         : [],
       devices: this.enabled ? this.devices.map((device) => ({ ...device })) : [],
       problems: [],
-      control: true,
+      control: this.control,
       editable: true,
     };
   }
@@ -152,6 +177,14 @@ export class MockDevices {
       return;
     }
     if (request.type === "list") {
+      if (this.unplug) {
+        this.unplugAt ??= Date.now() + 5000;
+        if (Date.now() >= this.unplugAt) {
+          const index = this.devices.findIndex((device) => device.kind === "physical");
+          const [phone] = index >= 0 ? this.devices.splice(index, 1) : [];
+          if (phone) this.endFor(phone.id, call);
+        }
+      }
       call.ok({ type: "devices", view: this.view() });
       return;
     }
@@ -165,6 +198,14 @@ export class MockDevices {
         "forbidden",
         "Devices is turned off on this computer",
         "Turn it on in Settings → Labs → Devices",
+      );
+      return;
+    }
+    if (!this.control) {
+      call.err(
+        "forbidden",
+        "This device needs the terminal scope for that",
+        "Pair it again with terminal access",
       );
       return;
     }
