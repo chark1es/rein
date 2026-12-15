@@ -386,6 +386,29 @@ mod tests {
         }
     }
 
+    /// Listens on the port a dial just picked, as `ssh -L` or a master
+    /// would. `runner::free_port` found it with a probe socket it has closed,
+    /// but a process another test spawns at that moment inherits a copy of
+    /// that socket from its fork until its exec closes it, so the port can
+    /// read busy for a fraction of a millisecond. A real `ssh` binds long
+    /// after (and redials if it cannot); the fakes bind at once, so they
+    /// wait the moment out instead of failing the dial.
+    fn listen_on(port: u16) -> TcpListener {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return listener,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("port {port} stayed busy: {error}"),
+            }
+        }
+    }
+
     /// A fake `ssh -N -L`: forwards nothing, but a tiny daemon answers
     /// `/healthz` on the port it was given until the fake exits.
     fn fake_forward(dir: &std::path::Path, exit_after_secs: u32) -> std::path::PathBuf {
@@ -443,7 +466,7 @@ mod tests {
         let forward = Forward::start(
             0,
             Box::new(move |port| {
-                let socket = TcpListener::bind(("127.0.0.1", port)).unwrap();
+                let socket = listen_on(port);
                 started.lock().unwrap().push(daemon(socket));
                 Ok(direct(&ssh))
             }),
@@ -548,7 +571,7 @@ mod tests {
                     // as it keeps it, independent of the mux client.
                     let mut master = master_port.lock().unwrap();
                     if master.is_none() {
-                        let socket = TcpListener::bind(("127.0.0.1", port)).unwrap();
+                        let socket = listen_on(port);
                         *master = Some((port, daemon(socket)));
                     }
                     Ok(ForwardCommand {
