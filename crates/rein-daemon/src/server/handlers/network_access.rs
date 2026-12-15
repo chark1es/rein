@@ -12,6 +12,10 @@ use tokio::task::JoinHandle;
 use crate::network_access::NetworkAccessSnapshot;
 use crate::server::Connection;
 
+/// How long a device that revoked itself keeps its sessions, so the answer
+/// to its revoke reaches it before they end.
+const SELF_REVOKE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
     matches!(
@@ -102,8 +106,23 @@ pub(super) async fn handle(
             // A key also signed in through rein-connect keeps that grant: its
             // sessions stay when that grant allows everything they could do,
             // and restart with what is left otherwise.
+            //
+            // A device revoking itself (Remove on a computer added over SSH,
+            // ADR-142) hears the answer that says the removal is saved
+            // before its own sessions end, so a revocation that worked is
+            // never reported as one that could not be confirmed. The
+            // registry already refuses it everything meanwhile.
             if let Some(service) = &conn.state.secure {
-                crate::remote::settle_grants(service, &conn.state.devices, before);
+                if conn.origin.device_key == Some(bytes) {
+                    let service = std::sync::Arc::clone(service);
+                    let devices = std::sync::Arc::clone(&conn.state.devices);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SELF_REVOKE_GRACE).await;
+                        crate::remote::settle_grants(&service, &devices, before);
+                    });
+                } else {
+                    crate::remote::settle_grants(service, &conn.state.devices, before);
+                }
             }
             conn.audit(
                 "pairing.direct_revoked",

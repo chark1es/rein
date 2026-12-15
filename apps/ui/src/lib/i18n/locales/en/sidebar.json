@@ -481,7 +481,8 @@
       "memory": "Memory",
       "voice": "Voice",
       "secrets": "Secrets",
-      "projects": "Projects"
+      "projects": "Projects",
+      "capture": "Window capture"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",

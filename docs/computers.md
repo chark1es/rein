@@ -81,6 +81,76 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+## Adding a computer over SSH
+
+The desktop app can add a computer you already reach with `ssh` (ADR-142). Open **Settings →
+Hosts → Add host**, then **Over SSH**, and type `user@host` or an alias from your SSH config. The
+phone and the web app don't offer this.
+
+- **Your own SSH.** rein runs the system `ssh` with your config, keys and agent. It never asks for
+  or keeps a password, and never forwards your agent. A computer that would ask for a password or
+  a passphrase says **Signing in needs you**: add your key with `ssh-copy-id`. For a computer
+  behind 2FA, turn on `ControlMaster` in `~/.ssh/config` and open an SSH session to it in a
+  terminal first; rein reuses that connection, and stops using it when you remove the computer.
+  Windows' built-in OpenSSH can't share a connection this way, so from a Windows desktop a
+  computer that asks for a code each time can't be added over SSH: use a key the computer accepts
+  without a code (with `ssh-agent` holding its passphrase), or pair it another way under **Add
+  host** (sign it in to your account, or a pairing code).
+- **Host keys.** The first time, rein shows the computer's key fingerprint and the command that
+  prints it on the computer (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, or the `rsa` or
+  `ecdsa` file for those key types). Compare them before you choose **Trust and continue**. rein
+  keeps keys you trusted in its own file and never adds one by itself; your own `known_hosts` is
+  read exactly as your config says. A key that changed is refused: if you reinstalled the
+  computer, remove its old key from your `known_hosts`.
+- **Test connection** checks that SSH signs in, that the computer runs Linux (x86_64, or ARM64
+  with glibc 2.35 or newer) or macOS, and which of `claude`, `codex` and `opencode` its login
+  shell finds. On Linux with systemd it also says whether rein keeps running while you're signed
+  out: if not, rein stops when the tunnel closes (this computer sleeps or quits), along with any
+  agent running there. Run `loginctl enable-linger` on that computer to keep it running. A harness rein runs
+  there must be on the login shell's `PATH`; check with
+  `ssh user@host "sh -lc 'command -v claude codex opencode'"`.
+- **Installing rein there.** If the computer already has reind as new as the newest release (or
+  newer), rein keeps it. A reind older than 2.7.0 can't pair over SSH: rein installs a newer one,
+  or, when it can't download one, asks you to update reind on that computer. If an older reind
+  is running there, rein replaces and restarts it only while no turn is running there, as
+  `reind update` does; if one is (or reind doesn't say), rein leaves it as it is and asks you to
+  add the computer again when the turn has finished. reind on that computer checks this itself,
+  again right before it restarts, and finds a service you set up on another port or data folder.
+  It restarts that service as you set it up, never rewriting it: its port, data folder and
+  anything else you set stay as they were (when the service runs reind from another path, the
+  new reind is put there too). Otherwise this app downloads the release,
+  checks its signature exactly as `reind update` does, copies it to `~/.rein/bin` and checks it
+  again there. It never
+  installs a binary that isn't signed, so a development build of the app can only add computers
+  that already have reind. reind then runs as your user's service (or in the background where
+  there is no service manager), or the one already running is used.
+- **The tunnel.** rein pairs over an SSH tunnel to the computer's own loopback port, which this
+  app keeps open while it runs: network access on that computer stays off, the pairing works only
+  through that tunnel (never over its LAN listener, if that is on), and the tunnel listens on
+  `127.0.0.1` here only. **Add** says the computer is added only once this app has paired with
+  it; if the computer refuses, it says so and nothing is left half-added. After sleep or a network change it reconnects by itself; **Reconnect**
+  in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
+  its threads in the one inbox.
+- **Pair again** shows when the computer refused this app (you revoked it there, or the first
+  pairing didn't finish); the row says so instead of "Connecting". It pairs with a new key and
+  then revokes the one it replaced on that computer. If a different rein answers there now
+  (its data folder was reset, or another rein service took the port), Pair again says so and
+  changes nothing: remove the computer, then add it again. This app uses keys of its own for each
+  computer added over SSH, so **Remove** revokes every key it paired with that computer there
+  (another alias of the same computer stays paired), closes the tunnel and forgets it here, its
+  saved threads included; rein stays installed there. A computer that is also signed in to your
+  account shows and connects once, as the one added over SSH. Settings → Hosts → This computer
+  is always about the desktop you're on, even while a computer added over SSH is in front. If the computer can't be reached, remove this app from its paired
+  devices under Settings → Hosts → This computer on that computer. This app remembers every key
+  it paired there until that computer confirms the revoke, so adding it again later revokes any
+  key a Remove couldn't. If your keychain is locked or won't let rein read a key, **Remove** and
+  **Pair again** stop and change nothing: unlock it and try again.
+- **This computer** shows only once rein has checked that the connection is to the desktop
+  you're on. It never shows for a computer you paired on your network or one added over SSH. If
+  you reset rein's data folder while the app runs, it shows again once rein reconnects.
+- **Demo mode** starts no SSH tunnel: computers you added over SSH stay closed until you leave the
+  demo.
+
 ## Naming a computer
 
 A computer goes by its host name until you name it (ADR-141). To rename it, use the pencil on its

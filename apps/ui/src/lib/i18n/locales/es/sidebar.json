@@ -496,7 +496,8 @@
       "memory": "Memoria",
       "voice": "Voz",
       "secrets": "Secretos",
-      "projects": "Proyectos"
+      "projects": "Proyectos",
+      "capture": "Captura de ventanas"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",

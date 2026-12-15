@@ -108,6 +108,7 @@ import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
+import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import {
   getState,
@@ -1038,7 +1039,11 @@ function SettingsSidebar() {
     if (route.kind === "placeholder" && route.path !== path) goLibrary(path);
   };
 
-  const allSections = SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported);
+  const allSections = SETTINGS_SECTIONS.filter(
+    (item) =>
+      (item.key !== "memory" || memorySupported) &&
+      (item.key !== "capture" || windowCaptureOffered()),
+  );
   const visibleSections = needle
     ? allSections.filter((item) => {
         const label = t(`settingsNav.sections.${item.key}`).toLowerCase();

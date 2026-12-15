@@ -27,6 +27,11 @@ export type PendingAdd = {
    * person's choice to start outside it (ADR-145).
    */
   continueInto: ContinueInto;
+  /**
+   * The Add project opening this add belongs to (`bindPendingAdd`). Only
+   * that opening's close continues it; any other opening drops it.
+   */
+  opening?: number;
 };
 
 /** Opens the new thread's draft in the project an add named. */
@@ -52,6 +57,18 @@ export function beginAddThenThread(continueInto: ContinueInto): void {
 /** The add waiting to continue into a new thread, if any. */
 export function pendingAdd(): PendingAdd | null {
   return pending;
+}
+
+/**
+ * Add project opened as `opening`: an add begun for a new thread and not yet
+ * bound belongs to it. One already bound to an earlier opening is over (that
+ * opening closed), so it is dropped: a later, separate add never continues
+ * into a new thread.
+ */
+export function bindPendingAdd(opening: number): void {
+  if (!pending) return;
+  if (pending.opening === undefined) pending.opening = opening;
+  else if (pending.opening !== opening) pending = null;
 }
 
 /** The pending add finished with `project` on `machine` while the dialog showed it. */

@@ -2238,6 +2238,16 @@ pub(crate) fn machine_hosts(hosts: &HostInventory) -> Vec<MachineHostInput> {
         .collect()
 }
 
+/// Arms a direct pairing's secret: an SSH pairing (ADR-142) pairs only over
+/// loopback, where its forward ends; any other pairs from any listener.
+fn arm_direct_secret(service: &SecureService, psk: [u8; TOKEN_LEN], loopback_only: bool) {
+    if loopback_only {
+        service.set_loopback_psk(psk);
+    } else {
+        service.set_psk(psk);
+    }
+}
+
 /// Watches `<data_dir>/direct-pairing.json` and arms the one-time PSK.
 ///
 /// The CLI writes the file; the daemon applies it within a couple of seconds.
@@ -2278,7 +2288,7 @@ async fn watch_direct_pairing(
                                 // and the UI take turns instead of deadlocking
                                 // on whichever armed first.
                                 devices.arm_direct(pairing.scopes.clone());
-                                service.set_psk(psk);
+                                arm_direct_secret(&service, psk, pairing.loopback_only);
                                 applied = Some(pairing.psk.clone());
                                 tracing::info!(
                                     label = ?pairing.label,
@@ -2300,7 +2310,7 @@ async fn watch_direct_pairing(
                             // Arm the scopes first: the device that pairs with
                             // this secret is recorded with exactly these.
                             devices.arm_direct(pairing.scopes.clone());
-                            service.set_psk(psk);
+                            arm_direct_secret(&service, psk, pairing.loopback_only);
                             applied = Some(pairing.psk.clone());
                             tracing::info!(
                                 label = ?pairing.label,

@@ -205,6 +205,21 @@ export type RemoteTransportConfig = {
    * session then adds new paths and withdraws stale ones.
    */
   watchPaths?: ((listener: () => void) => () => void) | null;
+  /**
+   * A one-time pairing secret still waiting for its first handshake: a
+   * computer the desktop added over SSH (ADR-142) pairs this way, through
+   * its forward, the first time. Read on every attempt; `null` once paired.
+   */
+  pendingPsk?: (() => Promise<string | null>) | null;
+  /** Called once a handshake that used `pendingPsk` succeeded. */
+  onPaired?: (() => void) | null;
+  /**
+   * The device identity this machine knows this device by, when it is not
+   * the device's own: each computer added over SSH (ADR-142) has one of its
+   * own, so removing one revokes only that key, and a removed computer can be
+   * added again with a fresh one. Read on every attempt.
+   */
+  identity?: (() => Promise<string>) | null;
 };
 
 export type SecureTransportOptions = {
@@ -686,6 +701,9 @@ export class SecureTransport implements Transport {
 
   private pinned: PairingPin | null = null;
 
+  /** Whether this attempt presents a remote machine's one-time secret. */
+  private pairingWithPsk = false;
+
   /**
    * Waits for Connect's verdict beside the dial: a machine switched off on
    * another device while this one was closed is left as soon as that is
@@ -811,10 +829,12 @@ export class SecureTransport implements Transport {
 
     this.sessionKey = remote.sessionKey ?? SESSION_KEY;
     const session = this.freshSession ? null : await readJson<StoredSession>(this.sessionKey);
+    const psk = (await remote.pendingPsk?.()) ?? undefined;
+    this.pairingWithPsk = psk !== undefined;
     return {
-      identity: await ensureDeviceIdentity(),
+      identity: remote.identity ? await remote.identity() : await ensureDeviceIdentity(),
       daemonPublic: remote.daemonPublic,
-      psk: undefined,
+      psk,
       sessionId: session?.sessionId ?? "00".repeat(16),
       resumeToken: session?.resumeToken ?? undefined,
       paths,
@@ -1548,6 +1568,10 @@ export class SecureTransport implements Transport {
       void writeJson(PIN_KEY, this.pinned);
       forgetSecret(PENDING_KEY);
     }
+    if (this.pairingWithPsk) {
+      this.pairingWithPsk = false;
+      this.options.remote?.onPaired?.();
+    }
     if (!this.openedOnce) {
       this.openedOnce = true;
       const handlers = this.handlers;
@@ -1790,6 +1814,48 @@ export function ensureDeviceIdentity(): Promise<string> {
     const identity = generate_identity();
     await setSecret(IDENTITY_KEY, identity);
     return identity;
+  });
+}
+
+/**
+ * An identity kept under `key`, apart from the device's own: a computer added
+ * over SSH knows this device by one of its own (ADR-142). Made on first use.
+ *
+ * A kept identity that cannot be read throws, never reads as none. A new one
+ * goes to `beforeFirstUse` before it is kept or returned, so a caller can
+ * write it down durably first (the SSH key ledger); when that throws, the new
+ * identity is dropped unused and the error goes to the caller.
+ */
+export function ensureNamedIdentity(
+  key: string,
+  beforeFirstUse?: (identity: string) => Promise<void>,
+): Promise<string> {
+  if (key === IDENTITY_KEY) return ensureDeviceIdentity();
+  return withIdentityLock(async () => {
+    const existing = await getSecretStrict(key);
+    if (existing) return existing;
+    await loadTransportWasm();
+    const identity = generate_identity();
+    await beforeFirstUse?.(identity);
+    await setSecret(key, identity);
+    return identity;
+  });
+}
+
+/**
+ * The identity kept under `key` now, or null when none was ever kept; never
+ * makes one. Throws when the store cannot answer, so "unreadable" is never
+ * taken for "none".
+ */
+export function keptNamedIdentity(key: string): Promise<string | null> {
+  return withIdentityLock(() => getSecretStrict(key));
+}
+
+/** Forgets an identity {@link ensureNamedIdentity} made; the next use makes a new one. */
+export function forgetNamedIdentity(key: string): Promise<void> {
+  if (key === IDENTITY_KEY) return Promise.resolve();
+  return withIdentityLock(async () => {
+    await deleteSecret(key);
   });
 }
 

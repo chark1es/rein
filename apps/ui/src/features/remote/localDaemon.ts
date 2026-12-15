@@ -2,13 +2,23 @@ import { isDemoMode } from "@/features/demo/demoMode";
 import { setLocalComputerMachine } from "@/features/remote/connect";
 import { shellKind } from "@/features/remote/remoteStore";
 import { readBootConfig } from "@/lib/client/config";
-import { currentConnectionReady, onConnectionReady } from "@/lib/store/appStore";
+import { currentConnectionReady, getState, onConnectionReady } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 
-/** Whether this app talks to its own computer's daemon over loopback. */
+/**
+ * Whether this app talks to its own computer's daemon over loopback, and that
+ * connection is the one in front. Bringing a computer added over SSH to the
+ * front clears the account's active machine (ADR-142), so the boot config
+ * alone would call it local: what is in front decides, every time it is
+ * asked, through focus changes and reconnects. Only this device's own
+ * daemon may approve its sign-in by itself or be reported as this computer.
+ */
 export function attachedToLocalDaemon(): boolean {
   if (shellKind() !== "desktop" || isDemoMode()) return false;
   const config = readBootConfig();
-  return !config.mock && !config.remote && !config.secure;
+  if (config.mock || config.remote || config.secure) return false;
+  const focus = getState().focus;
+  return focus === null || focus === LOCAL_MACHINE;
 }
 
 /**

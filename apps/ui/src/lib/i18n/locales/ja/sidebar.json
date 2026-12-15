@@ -466,7 +466,8 @@
       "memory": "メモリ",
       "voice": "音声",
       "secrets": "シークレット",
-      "projects": "プロジェクト"
+      "projects": "プロジェクト",
+      "capture": "ウィンドウのキャプチャ"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

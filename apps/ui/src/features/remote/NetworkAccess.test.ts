@@ -9,22 +9,17 @@ const host = vi.hoisted(() => ({
   status: "online" as string,
   transport: "direct" as string,
   active: null as object | null,
+  proven: true,
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
-  useApp: (
-    selector: (state: {
-      connection: { status: string; transport: string };
-      hosts: Record<string, { name: string }>;
-      localHostId: string | null;
-    }) => unknown,
-  ) =>
-    selector({
-      connection: { status: host.status, transport: host.transport },
-      hosts: {},
-      localHostId: null,
-    }),
+// This desktop's own daemon, proven (ADR-142); `ownDaemon.dom.test.tsx`
+// covers the proof itself. `null` while it is not proven.
+vi.mock("./ownDaemon", () => ({
+  ownDaemonClient: () => (host.proven ? { request } : null),
+  useOwnDaemon: () =>
+    host.proven
+      ? { client: { request }, transport: host.transport, status: host.status, hostName: null }
+      : null,
 }));
 
 vi.mock("./remoteStore", () => ({
@@ -75,6 +70,7 @@ beforeEach(() => {
   host.status = "online";
   host.transport = "direct";
   host.active = null;
+  host.proven = true;
 });
 
 describe("network access settings", () => {
@@ -95,6 +91,11 @@ describe("network access settings", () => {
     expect(networkAccessVisible("tailscale", false, "desktop")).toBe(false);
     expect(networkAccessVisible("direct", true, "desktop")).toBe(false);
     expect(networkAccessVisible("direct", false, "mobile")).toBe(false);
+  });
+
+  it("disappears while this desktop's own daemon is not proven", () => {
+    host.proven = false;
+    expect(renderToStaticMarkup(createElement(NetworkAccessSettings))).toBe("");
   });
 
   it("disappears when this app drives another machine", () => {

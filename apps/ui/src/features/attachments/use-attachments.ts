@@ -458,11 +458,12 @@ export function replaceAttachmentFile(
 }
 
 /**
- * Adds files to a tray from outside its composer (the browser's picked
- * element or screenshot, ADR-148), mounted or not, as a pick or a paste
- * would. `client` is the computer the files are for, bound when the capture
- * started, never whichever is in front once it ends. Returns the new chips'
- * item keys; files past the tray's limit are left out.
+ * Adds files to a tray from outside its composer (a window capture,
+ * ADR-154, or the browser's picked element or screenshot, ADR-148), mounted
+ * or not, as a pick or a paste would. `client` is the computer the files are
+ * for, bound when the capture started, never whichever is in front once it
+ * ends. Returns the new chips' item keys; files past the tray's limit are
+ * left out.
  */
 export function addAttachmentFiles(
   trayKey: string,

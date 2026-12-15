@@ -287,7 +287,8 @@
     "resetTitleUnset": "重置为默认值",
     "recordingLabel": "正在为 {{command}} 录制快捷键",
     "changeLabel": "修改 {{command}} 的快捷键，当前为 {{shortcut}}",
-    "pressKeys": "请按键…"
+    "pressKeys": "请按键…",
+    "windowCapture": "窗口截取在所有应用中使用此快捷键。请另选一个。"
   },
   "threads": {
     "newThreads": "新对话",
@@ -1716,5 +1717,76 @@
       "none": "不检出"
     },
     "withdraw": "撤销批准"
+  },
+  "capture": {
+    "title": "窗口截取",
+    "lead": "在任意应用中按下快捷键，即可把该窗口的画面连同应用名称和窗口标题一起附加到草稿中。",
+    "desktopOnly": "窗口截取是 rein 桌面应用的功能。请在电脑上打开 rein 使用。",
+    "x11": "窗口截取需要 Wayland 会话，不支持 X11 桌面。",
+    "unsupported": "这台电脑无法截取窗口。",
+    "groups": {
+      "capture": "截取",
+      "permissions": "权限",
+      "privacy": "截取会分享什么"
+    },
+    "enable": "截取窗口",
+    "enableHint": "默认关闭，开启后才生效。截取后 rein 会切到前台，画面已在草稿中。",
+    "appText": "包含应用文本",
+    "appTextHint": "同时附加应用提供给辅助功能的文本。并非所有应用都提供，响应过慢的应用会被跳过。",
+    "appTextWayland": "Wayland 不允许应用读取其他窗口的文本，因此只附加画面。",
+    "portalLabel": "把窗口截取到 rein",
+    "shortcut": {
+      "label": "快捷键",
+      "hint": "rein 运行时在任意应用中都可使用。",
+      "portal": "桌面会在第一次使用时请你确认，并可能允许你修改。每次截取都会打开它的窗口选择器。",
+      "portalUnavailable": "你的桌面不允许应用添加快捷键。请在桌面的键盘设置中添加一个运行以下命令的快捷键：",
+      "taken": "其他应用已在使用此快捷键，请另选一个。",
+      "change": "更改窗口截取快捷键，当前为 {{shortcut}}",
+      "recording": "按下新的窗口截取快捷键",
+      "inApp": "rein 中的“{{command}}”已在使用此快捷键。",
+      "problems": {
+        "malformed": "请用 Cmd 或 Ctrl 加上 Shift 或 Alt，再加一个键。",
+        "unsupported_key": "请使用字母、数字或 F1–F12。",
+        "needs_second_modifier": "请加上 Shift 或 Alt：Cmd 或 Ctrl 加单个键是留给应用的。",
+        "system_screenshot": "macOS 用此快捷键截屏。"
+      },
+      "declined": "你的桌面没有绑定此快捷键。请在桌面的键盘设置中允许它，或在那里添加一个运行以下命令的快捷键：",
+      "stuck": "rein 无法释放之前的快捷键。它现在不起作用，但在你重启 rein 之前，这些按键可能仍被占用。",
+      "altGr": "在带有 AltGr 的键盘上，Ctrl+Alt 就是 AltGr，因此此快捷键可能会阻止你输入某个字符。如果是这样，请选择不含 Alt 的快捷键。",
+      "pending": "正在等待桌面确认此快捷键。确认前它不会起作用。",
+      "boundByDesktop": "由你的桌面设置。每次截取都会打开它的窗口选择器。",
+      "clash": "你的桌面设置了 {{trigger}}，而 rein 的“{{command}}”也使用它。在此期间该命令无法使用，请在桌面的键盘设置中更换快捷键。",
+      "unverified": "你的桌面设置了 {{trigger}}。rein 无法判断它对应哪些按键，因此无法与自己的快捷键核对。"
+    },
+    "permissions": {
+      "screen_recording": {
+        "label": "屏幕录制",
+        "granted": "已允许，rein 可以截取窗口。",
+        "needed": "截取窗口需要此权限。"
+      },
+      "accessibility": {
+        "label": "辅助功能",
+        "granted": "已允许，rein 可以读取应用文本。",
+        "needed": "仅读取应用文本时需要。"
+      },
+      "allowed": "已允许",
+      "ask": "允许…",
+      "openSettings": "打开系统设置",
+      "macosNote": "macOS 只会询问一次。如果你拒绝了，请在“系统设置 → 隐私与安全性”中为 rein 开启。macOS 可能会要求你退出并重新打开 rein。",
+      "windows": "Windows 截取窗口无需任何权限。",
+      "wayland": "每次截取都通过桌面的截图选择器进行，由你在其中选择窗口。"
+    },
+    "errors": {
+      "load": "无法读取窗口截取设置。",
+      "save": "无法保存窗口截取设置。",
+      "request": "macOS 没有响应，请改为打开系统设置。",
+      "open": "无法打开系统设置。",
+      "saveOff": "无法保存窗口截取设置。它现在已关闭，但 rein 重新启动后可能会重新打开。"
+    },
+    "privacy": {
+      "upload": "和你附加的任何文件一样，截取一加入草稿就会上传到草稿所在的电脑，在你发送之前。",
+      "appText": "应用文本是应用提供给辅助功能工具的内容：标签、按钮、输入框，以及文档中显示在屏幕上的部分。它可能包含图片中看不到的文本，例如页面上屏幕外的链接。密码字段永远不会被读取。",
+      "wayland": "图片显示什么由桌面的选择器决定：一个窗口、一个区域或整个屏幕。GNOME 还会在你的“图片”文件夹中保留每张截图的副本。"
+    }
   }
 }

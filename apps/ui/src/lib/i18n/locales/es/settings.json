@@ -287,7 +287,8 @@
     "resetTitleUnset": "Restablecer al valor predeterminado",
     "recordingLabel": "Grabando un atajo para {{command}}",
     "changeLabel": "Cambiar el atajo de {{command}}, ahora {{shortcut}}",
-    "pressKeys": "Pulsa las teclas…"
+    "pressKeys": "Pulsa las teclas…",
+    "windowCapture": "La captura de ventanas usa este atajo en todas las apps. Elige otro."
   },
   "threads": {
     "newThreads": "Hilos nuevos",
@@ -1766,5 +1767,76 @@
       "none": "Ninguno"
     },
     "withdraw": "Retirar aprobación"
+  },
+  "capture": {
+    "title": "Captura de ventanas",
+    "lead": "Pulsa un atajo en cualquier aplicación para adjuntar a tu borrador una imagen de su ventana, con el nombre de la aplicación y el título de la ventana.",
+    "desktopOnly": "La captura de ventanas forma parte de la aplicación de escritorio de rein. Abre rein en tu ordenador para usarla.",
+    "x11": "La captura de ventanas necesita una sesión Wayland. Los escritorios X11 no son compatibles.",
+    "unsupported": "Este ordenador no puede capturar ventanas.",
+    "groups": {
+      "capture": "Captura",
+      "permissions": "Permisos",
+      "privacy": "Qué comparte una captura"
+    },
+    "enable": "Capturar ventanas",
+    "enableHint": "Desactivada hasta que la actives. rein pasa al frente con la imagen en tu borrador.",
+    "appText": "Incluir el texto de la aplicación",
+    "appTextHint": "Adjunta también el texto que la aplicación comparte con las herramientas de accesibilidad. No todas lo comparten, y las que tardan demasiado se omiten.",
+    "appTextWayland": "Wayland no deja que las aplicaciones lean el texto de otras ventanas, así que solo se adjunta la imagen.",
+    "portalLabel": "Capturar una ventana en rein",
+    "shortcut": {
+      "label": "Atajo",
+      "hint": "Funciona en cualquier aplicación mientras rein está abierto.",
+      "portal": "Tu escritorio te pedirá confirmarlo la primera vez y quizá te deje cambiarlo. Cada captura abre su selector de ventanas.",
+      "portalUnavailable": "Tu escritorio no deja que las aplicaciones añadan atajos. Añade uno en los ajustes de teclado del escritorio que ejecute:",
+      "taken": "Otra aplicación ya usa este atajo. Elige otro.",
+      "change": "Cambiar el atajo de captura de ventanas, ahora {{shortcut}}",
+      "recording": "Pulsa el nuevo atajo de captura de ventanas",
+      "inApp": "«{{command}}» ya usa este atajo en rein.",
+      "problems": {
+        "malformed": "Usa Cmd o Ctrl con Shift o Alt y una tecla.",
+        "unsupported_key": "Usa una letra, un número o F1–F12.",
+        "needs_second_modifier": "Añade Shift o Alt: Cmd o Ctrl con una sola tecla es de las aplicaciones.",
+        "system_screenshot": "macOS usa este atajo para las capturas de pantalla."
+      },
+      "declined": "Tu escritorio no asignó este atajo. Permítelo en los ajustes de teclado de tu escritorio o añade allí un atajo que ejecute:",
+      "stuck": "rein no pudo liberar un atajo anterior. Ya no hace nada, pero sus teclas pueden seguir ocupadas hasta que reinicies rein.",
+      "altGr": "En teclados con AltGr, Ctrl+Alt es AltGr, así que este atajo puede impedir escribir algún carácter. Si pasa, elige uno sin Alt.",
+      "pending": "Esperando a que tu escritorio confirme el atajo. Hasta entonces no hace nada.",
+      "boundByDesktop": "Lo configuró tu escritorio. Cada captura abre su selector de ventanas.",
+      "clash": "Tu escritorio configuró {{trigger}}, que rein usa para «{{command}}». Ese comando no funcionará mientras tanto, así que cambia el atajo en la configuración de teclado de tu escritorio.",
+      "unverified": "Tu escritorio configuró {{trigger}}. rein no puede saber qué teclas son, así que no puede compararlas con sus propios atajos."
+    },
+    "permissions": {
+      "screen_recording": {
+        "label": "Grabación de pantalla",
+        "granted": "Permitido. rein puede capturar ventanas.",
+        "needed": "Necesario para capturar ventanas."
+      },
+      "accessibility": {
+        "label": "Accesibilidad",
+        "granted": "Permitido. rein puede leer el texto de las aplicaciones.",
+        "needed": "Solo necesario para el texto de la aplicación."
+      },
+      "allowed": "Permitido",
+      "ask": "Permitir…",
+      "openSettings": "Abrir Ajustes del Sistema",
+      "macosNote": "macOS solo pregunta una vez. Si dijiste que no, activa rein en Ajustes del Sistema → Privacidad y seguridad. Puede que macOS te pida salir de rein y volver a abrirlo.",
+      "windows": "Windows no necesita ningún permiso para capturar ventanas.",
+      "wayland": "Cada captura pasa por el selector de capturas de tu escritorio, donde eliges la ventana."
+    },
+    "errors": {
+      "load": "No se pudieron leer los ajustes de captura de ventanas.",
+      "save": "No se pudieron guardar los ajustes de captura de ventanas.",
+      "request": "macOS no respondió. Abre los Ajustes del Sistema.",
+      "open": "No se pudieron abrir los Ajustes del Sistema.",
+      "saveOff": "No se pudieron guardar los ajustes de captura. Ahora está desactivada, pero podría volver a activarse al reiniciar rein."
+    },
+    "privacy": {
+      "upload": "Como cualquier archivo que adjuntas, una captura se sube al ordenador de tu borrador en cuanto se añade al borrador, antes de enviar.",
+      "appText": "El texto de la app es lo que la app comparte con las herramientas de accesibilidad: etiquetas, botones, campos y la parte de un documento que está en pantalla. Puede incluir texto que la imagen no muestra, como enlaces de una página fuera de la pantalla. Los campos de contraseña nunca se leen.",
+      "wayland": "El selector de tu escritorio decide qué muestra la imagen: una ventana, un área o toda la pantalla. GNOME además guarda su propia copia de cada captura en tu carpeta Imágenes."
+    }
   }
 }

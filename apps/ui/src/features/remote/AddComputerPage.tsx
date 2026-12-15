@@ -5,6 +5,7 @@ import {
   KeyRoundIcon,
   LoaderIcon,
   ScanLineIcon,
+  TerminalSquareIcon,
 } from "lucide-react";
 import { type FormEvent, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -14,6 +15,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { ADD_SSH_ROUTE } from "@/features/ssh/routes";
 import type { MachineSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { DEFAULT_WS_URL } from "@/lib/client/config";
@@ -32,6 +34,7 @@ import {
   scannerAvailable,
   scanQrCode,
 } from "@/lib/platform/scanner";
+import { sshAvailable } from "@/lib/platform/sshShell";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -950,6 +953,33 @@ function ScanSection({ scan }: { scan: Scan }) {
 }
 
 // ---------------------------------------------------------------------------
+// Over SSH (desktop only, ADR-142)
+// ---------------------------------------------------------------------------
+
+function SshSection() {
+  const { t } = useTranslation(["pairing"]);
+  return (
+    <section className="q-ac-sec" aria-labelledby="add-ssh">
+      <div className="q-ac-gh">
+        <h2 id="add-ssh">{t("add.ssh.heading")}</h2>
+      </div>
+      <div className="q-ph-group">
+        <button type="button" className="q-ph-li q-ac-row" onClick={() => navigate(ADD_SSH_ROUTE)}>
+          <span className="q-ac-glyph" aria-hidden>
+            <TerminalSquareIcon className="q-icon s20" strokeWidth={1.5} />
+          </span>
+          <span className="grow">
+            {t("add.ssh.action")}
+            <span className="s block">{t("add.ssh.hint")}</span>
+          </span>
+          <ChevronRightIcon className="q-icon q-ac-chev" strokeWidth={1.5} aria-hidden />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Link or code
 // ---------------------------------------------------------------------------
 
@@ -1162,6 +1192,7 @@ export function AddComputerPage() {
       <div className="q-ph-body">
         <div className="q-ac-body">
           <ConnectSection scan={scan} pasteRef={pasteRef} />
+          {sshAvailable() ? <SshSection /> : null}
           {scannerAvailable() ? <ScanSection scan={scan} /> : null}
           <PasteSection inputRef={pasteRef} />
           {DEV_CONNECT ? <AdvancedSection /> : null}

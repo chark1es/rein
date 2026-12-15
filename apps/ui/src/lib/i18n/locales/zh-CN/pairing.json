@@ -148,6 +148,11 @@
       "tokenPlaceholder": "64 位十六进制 token",
       "connect": "连接",
       "saving": "正在保存配对…"
+    },
+    "ssh": {
+      "heading": "通过 SSH",
+      "action": "通过 SSH 添加",
+      "hint": "一台你能用 ssh 连接的电脑。rein 会在那里安装自身，并通过隧道连接。"
     }
   },
   "approve": {

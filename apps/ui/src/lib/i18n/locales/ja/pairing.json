@@ -148,6 +148,11 @@
       "tokenPlaceholder": "64 文字の 16 進トークン",
       "connect": "接続",
       "saving": "ペアリングを保存しています…"
+    },
+    "ssh": {
+      "heading": "SSH 経由",
+      "action": "SSH で追加",
+      "hint": "ssh で接続できるコンピューター。rein はそこに自身をインストールし、トンネル経由で接続します。"
     }
   },
   "approve": {

@@ -64,6 +64,7 @@ vi.mock("@/lib/store/appStore", () => ({
   openNewChat: mock.openNewChat,
   openAddProject: mock.openAddProject,
   closeNewThreadChooser: mock.closeNewThreadChooser,
+  getState: () => mock.state,
 }));
 
 vi.mock("@/hooks/use-inbox-input", async () => {

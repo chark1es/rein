@@ -36,6 +36,27 @@ pub async fn daemon_endpoints(
     Ok(endpoints)
 }
 
+/// What this shell knows of the daemon it runs on this computer.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OwnDaemon {
+    /// The id that daemon's journal was created with, as its hello reports
+    /// it; `None` when it could not be read.
+    pub journal_id: Option<String>,
+}
+
+/// The daemon this desktop runs, by the one thing only it shows: its journal
+/// id, read from its own data folder. The app counts a connection as "this
+/// computer" only when that connection's hello names the same id (ADR-142),
+/// so a direct pairing or an SSH computer is never mistaken for it. `seen` is
+/// the id the view met on its local connection; another one cached here is
+/// read again.
+#[tauri::command]
+pub async fn own_daemon(app: AppHandle, seen: Option<String>) -> OwnDaemon {
+    OwnDaemon {
+        journal_id: daemon::local_journal_id(&app, seen).await,
+    }
+}
+
 /// Opens an http(s) or mailto link in the user's default application.
 ///
 /// The allowlist is deliberate: the view must not be able to launch arbitrary
