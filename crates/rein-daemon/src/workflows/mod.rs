@@ -72,7 +72,7 @@ use crate::threads::Clock;
 use definition::{Action, ConditionOp};
 #[cfg(test)]
 use store::TriggerRow;
-use store::{AnswerError, RunRow, ScheduleSlot, StepOutcome, StepRow, Store};
+use store::{AnswerError, PendingStop, RunRow, ScheduleSlot, StepOutcome, StepRow, Store};
 use template::{Context, Mode, StepValues};
 
 /// The definitions folder inside the data directory.
@@ -348,6 +348,9 @@ impl WorkflowService {
             }),
         };
         service.reload().await;
+        // Before anything can admit a run: a stop the last shutdown cut
+        // short keeps its slot until the turn has ended.
+        service.arm_pending_stops().await;
         Ok(service)
     }
 
@@ -1061,8 +1064,120 @@ impl WorkflowService {
     // Drivers and admission
     // ------------------------------------------------------------------
 
+    /// Finishes every stop a restart, or Workflows being off, left pending,
+    /// each holding its workflow's slot until the turn has ended.
+    async fn arm_pending_stops(&self) {
+        match self.inner.store.pending_stops().await {
+            Ok(stops) => {
+                for stop in stops {
+                    self.spawn_stopper(stop);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read the workflow turns still being stopped");
+            }
+        }
+    }
+
+    /// Keeps the turns of cancelled runs from being continued after a
+    /// restart (ADR-117). The daemon calls this before it continues the
+    /// turns the restart cut short: the run was cancelled, so its turn is
+    /// over even though the restart interrupted its stop. Any auto-resume
+    /// the turn armed is cancelled too.
+    pub async fn hold_cancelled_turns(&self) {
+        let stops = match self.inner.store.pending_stops().await {
+            Ok(stops) => stops,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the workflow turns still being stopped");
+                return;
+            }
+        };
+        for stop in stops {
+            let thread_id = ThreadId::new(stop.thread_id);
+            if !self.inner.agents.exists(&thread_id).await {
+                continue;
+            }
+            if let Err(error) = self.inner.agents.forget_restart(&thread_id).await {
+                tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
+            }
+            if let Err(error) = self.inner.agents.stop(&thread_id).await {
+                tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn could not be stopped");
+            }
+        }
+    }
+
+    /// Finishes stopping a cancelled run's agent turn whose driver is gone.
+    /// Like a driver, it holds the workflow's slot until the turn has ended,
+    /// then forgets the stop and admits the next run.
+    fn spawn_stopper(&self, stop: PendingStop) {
+        if self.closed() {
+            return;
+        }
+        let mut drivers = lock(&self.inner.drivers);
+        if drivers.contains_key(&stop.run_id) {
+            return;
+        }
+        let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
+        let (cancel, cancel_rx) = watch::channel(false);
+        let service = self.clone();
+        let task = {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let thread_id = ThreadId::new(stop.thread_id.clone());
+                let agents = &service.inner.agents;
+                let settled = if agents.exists(&thread_id).await {
+                    // Forgotten before the stop is cleared, so the daemon's
+                    // continuation never finds the mark once the slot is free.
+                    if let Err(error) = agents.forget_restart(&thread_id).await {
+                        tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
+                    }
+                    service
+                        .halt_agent(&stop.run_id, &stop.workflow, &thread_id, &cancel_rx)
+                        .await
+                } else {
+                    true
+                };
+                // Forgotten while the slot is still held, so a second read
+                // of the pending stops cannot arm it again. A daemon that is
+                // stopping keeps it saved.
+                if settled && let Err(error) = service.inner.store.clear_stop(&stop.run_id).await {
+                    tracing::warn!(%error, run = %stop.run_id, "could not forget a finished workflow stop");
+                }
+                {
+                    let mut drivers = lock(&service.inner.drivers);
+                    if drivers
+                        .get(&stop.run_id)
+                        .is_some_and(|driver| driver.generation == generation)
+                    {
+                        drivers.remove(&stop.run_id);
+                    }
+                }
+                if settled {
+                    service.prune_and_pump(&stop.workflow).await;
+                }
+            })
+        };
+        drivers.insert(
+            stop.run_id,
+            Driver {
+                generation,
+                workflow: stop.workflow,
+                cancel,
+                wake: Arc::new(Notify::new()),
+                shell_cancel: Arc::new(AtomicBool::new(false)),
+                task: Some(task),
+            },
+        );
+    }
+
     /// Starts every held or interrupted run's driver and fills free slots.
     async fn resume_all(&self) {
+        {
+            // Under the admission lock, so no run is admitted beside a turn
+            // that is still being stopped.
+            let _admission = self.inner.admit.lock().await;
+            self.arm_pending_stops().await;
+        }
         let runs = match self.inner.store.active_runs().await {
             Ok(runs) => runs,
             Err(error) => {
@@ -1129,6 +1244,13 @@ impl WorkflowService {
             let shell_cancel = Arc::clone(&shell_cancel);
             tokio::spawn(async move {
                 let end = service.drive(&run_id, cancel_rx, wake, shell_cancel).await;
+                // A cancelled step's turn has ended by now. Forgotten while
+                // the slot is still held, so nothing arms it again.
+                if matches!(end, DriveEnd::Ended(_))
+                    && let Err(error) = service.inner.store.clear_stop(&run_id).await
+                {
+                    tracing::warn!(%error, run = %run_id, "could not forget a finished workflow stop");
+                }
                 {
                     let mut drivers = lock(&service.inner.drivers);
                     if drivers
@@ -1362,7 +1484,8 @@ impl WorkflowService {
     /// why it is still stopping. `false` when the daemon is stopping.
     async fn halt_agent(
         &self,
-        run: &RunRow,
+        run_id: &WorkflowRunId,
+        workflow: &str,
         thread_id: &ThreadId,
         cancel: &watch::Receiver<bool>,
     ) -> bool {
@@ -1379,14 +1502,14 @@ impl WorkflowService {
                 None => return false,
                 Some(true) => {
                     if noted {
-                        self.note(run, None).await;
+                        self.note(run_id, workflow, None).await;
                     }
                     return true;
                 }
                 Some(false) => {
                     let detail = match stopped {
                         Err(error) => {
-                            tracing::warn!(%error, run = %run.run_id, "a workflow agent turn could not be stopped");
+                            tracing::warn!(%error, run = %run_id, "a workflow agent turn could not be stopped");
                             format!(
                                 "Stopping the agent's turn failed: {error}. rein keeps trying, and the next run starts once the turn ends."
                             )
@@ -1394,7 +1517,7 @@ impl WorkflowService {
                         Ok(()) => "The agent's turn has not stopped yet. The next run starts once it ends."
                             .to_owned(),
                     };
-                    self.note(run, Some(detail)).await;
+                    self.note(run_id, workflow, Some(detail)).await;
                     noted = true;
                 }
             }
@@ -1403,10 +1526,10 @@ impl WorkflowService {
 
     /// Replaces a run's detail while its agent turn is stopping; `None`
     /// puts back what the run's status says on its own.
-    async fn note(&self, run: &RunRow, detail: Option<String>) {
+    async fn note(&self, run_id: &WorkflowRunId, workflow: &str, detail: Option<String>) {
         let detail = match detail {
             Some(detail) => Some(detail),
-            None => match self.inner.store.run(&run.run_id).await {
+            None => match self.inner.store.run(run_id).await {
                 Ok(Some(row)) if row.status == WorkflowRunStatus::Cancelled => {
                     Some(CANCELLED.to_owned())
                 }
@@ -1416,17 +1539,17 @@ impl WorkflowService {
         match self
             .inner
             .store
-            .set_detail(&run.run_id, detail.as_deref(), self.now())
+            .set_detail(run_id, detail.as_deref(), self.now())
             .await
         {
             Ok(()) => self.emit(
                 WorkflowChangeReason::Run,
-                Some(&run.workflow),
-                Some(&run.run_id),
+                Some(workflow),
+                Some(run_id),
                 None,
             ),
             Err(error) => {
-                tracing::warn!(%error, run = %run.run_id, "could not note why a workflow run is still stopping");
+                tracing::warn!(%error, run = %run_id, "could not note why a workflow run is still stopping");
             }
         }
     }
@@ -1733,7 +1856,9 @@ impl WorkflowService {
                     if Self::cancelled(&cancel, &shell_cancel) {
                         // A resumed step's thread may already be working.
                         if self.inner.agents.exists(&thread_id).await
-                            && !self.halt_agent(&run, &thread_id, &cancel).await
+                            && !self
+                                .halt_agent(run_id, &run.workflow, &thread_id, &cancel)
+                                .await
                         {
                             return DriveEnd::Held;
                         }
@@ -1760,7 +1885,9 @@ impl WorkflowService {
                         .wait(&thread_id, cancel.clone(), agent.timeout)
                         .await;
                     if matches!(end, AgentEnd::TimedOut | AgentEnd::Cancelled)
-                        && !self.halt_agent(&run, &thread_id, &cancel).await
+                        && !self
+                            .halt_agent(run_id, &run.workflow, &thread_id, &cancel)
+                            .await
                     {
                         return DriveEnd::Held;
                     }
@@ -2254,11 +2381,21 @@ impl WorkflowService {
 
     /// Reopens over the same store, as a restarted daemon would (tests).
     pub async fn restarted_for_tests(&self, data_dir: &Path) -> Self {
+        self.restarted_with_agents_for_tests(data_dir, Arc::clone(&self.inner.agents))
+            .await
+    }
+
+    /// [`Self::restarted_for_tests`] over a restarted thread manager (tests).
+    pub async fn restarted_with_agents_for_tests(
+        &self,
+        data_dir: &Path,
+        agents: Arc<dyn AgentHost>,
+    ) -> Self {
         self.drop_drivers_for_tests();
         Self::with_store(
             data_dir,
             self.inner.store.clone(),
-            Arc::clone(&self.inner.agents),
+            agents,
             Arc::clone(&self.inner.clock),
         )
         .await

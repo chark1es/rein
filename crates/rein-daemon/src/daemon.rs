@@ -1823,10 +1823,14 @@ impl BoundDaemon {
         };
         // Turns the last stop or crash cut short continue now that every
         // service a session needs is up (ADR-117). In the background: a
-        // session start must never hold the listener back.
+        // session start must never hold the listener back. A cancelled
+        // workflow run's turn is not continued: its stop was cut short, not
+        // its work (ADR-152).
         {
             let manager = Arc::clone(&manager);
+            let workflows = Arc::clone(&state.workflows);
             tokio::spawn(async move {
+                workflows.hold_cancelled_turns().await;
                 manager.continue_restarted_threads().await;
             });
         }

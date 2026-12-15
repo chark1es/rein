@@ -53,6 +53,12 @@ pub trait AgentHost: Send + Sync {
     /// Asks the thread's turn to stop, if one is running. An error means the
     /// stop did not reach the harness and the turn may still be running.
     async fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
+    /// Makes sure nothing continues the step's turn after a restart
+    /// (ADR-117): the run was cancelled, so its turn is over even if the
+    /// restart cut its stop short.
+    async fn forget_restart(&self, _thread_id: &ThreadId) -> Result<(), String> {
+        Ok(())
+    }
     /// Waits at most `patience` for the thread to have no turn running.
     /// `Some(true)` once it has none, `Some(false)` when it still runs, and
     /// `None` when the run's driver went away (the daemon is stopping).
@@ -328,6 +334,19 @@ impl AgentHost for ManagerAgentHost {
             }
         }
         Ok(())
+    }
+
+    /// Drops the restart mark only when it names the step's own turn; a
+    /// turn the person started on the thread keeps its continuation.
+    async fn forget_restart(&self, thread_id: &ThreadId) -> Result<(), String> {
+        let Some(lineage) = self.lineage(thread_id).await? else {
+            return Ok(());
+        };
+        self.manager
+            .drop_restart_mark(thread_id, &lineage.tail)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     async fn settle(

@@ -71,6 +71,11 @@ CREATE TABLE IF NOT EXISTS workflow_triggers (
     anchor TEXT,
     next_at TEXT
 );
+CREATE TABLE IF NOT EXISTS workflow_stops (
+    run_id TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    thread_id TEXT NOT NULL
+);
 "#;
 
 const ACTIVE: &str = "('queued', 'running', 'waiting')";
@@ -92,6 +97,18 @@ impl From<sqlx::Error> for StoreError {
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+/// A cancelled run's agent turn that is still being stopped. Its run is
+/// terminal, but it keeps the workflow's slot until the turn has ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingStop {
+    /// The cancelled run.
+    pub run_id: WorkflowRunId,
+    /// Its workflow, whose slot the stop holds.
+    pub workflow: String,
+    /// The step's thread.
+    pub thread_id: String,
+}
 
 /// One run as stored.
 #[derive(Clone, Debug, PartialEq)]
@@ -798,6 +815,18 @@ impl Store {
             return Ok(None);
         };
         let status: String = row.try_get("status")?;
+        // A running agent step's turn must still be stopped after the run is
+        // terminal. Saved in the same write, so a restart that cuts the stop
+        // short finds it and neither continues the turn nor hands the slot on.
+        sqlx::query(
+            "INSERT OR REPLACE INTO workflow_stops (run_id, workflow, thread_id)
+             SELECT r.run_id, r.workflow, s.thread_id FROM workflow_runs r
+             JOIN workflow_steps s ON s.run_id = r.run_id AND s.step_index = r.step_index
+             WHERE r.run_id = ? AND s.kind = 'agent' AND s.status = 'running' AND s.thread_id IS NOT NULL",
+        )
+        .bind(&run_id.0)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE workflow_steps SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('running', 'waiting')",
         )
@@ -816,6 +845,31 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(WorkflowRunStatus::parse(&status))
+    }
+
+    /// Cancelled runs whose agent turn has not been seen to stop yet.
+    pub async fn pending_stops(&self) -> Result<Vec<PendingStop>> {
+        let rows = sqlx::query("SELECT run_id, workflow, thread_id FROM workflow_stops")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(PendingStop {
+                    run_id: WorkflowRunId(row.try_get("run_id")?),
+                    workflow: row.try_get("workflow")?,
+                    thread_id: row.try_get("thread_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Forgets a run's pending stop once its turn has ended.
+    pub async fn clear_stop(&self, run_id: &WorkflowRunId) -> Result<()> {
+        sqlx::query("DELETE FROM workflow_stops WHERE run_id = ?")
+            .bind(&run_id.0)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
     }
 
     /// Marks a run's running step interrupted and fails the run.

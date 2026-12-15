@@ -11770,6 +11770,36 @@ impl ThreadManager {
         }
     }
 
+    /// Forgets that a restart cut `turn_id` short, so nothing continues it
+    /// (ADR-117): a cancelled workflow step's turn whose stop the restart
+    /// interrupted (ADR-152). `Ok(false)` when the mark names another turn,
+    /// or none.
+    pub async fn drop_restart_mark(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<bool, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        if record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_none_or(|mark| &mark.turn_id != turn_id)
+        {
+            return Ok(false);
+        }
+        let before = record.meta.restart.interrupted.take();
+        match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                record.meta.restart.interrupted = before;
+                Err(error)
+            }
+        }
+    }
+
     /// The person's **Continue** for a turn a restart cut short (ADR-117).
     ///
     /// Works whatever kept rein from continuing it on its own: an opt-out,

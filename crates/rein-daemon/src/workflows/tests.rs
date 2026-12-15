@@ -1399,27 +1399,48 @@ impl Managed {
         harness: rein_harness::FakeHarness,
         meter: Option<Arc<rein_meter::MeterHub>>,
     ) -> Self {
-        use rein_protocol::HostId;
+        let journal = crate::journal::SqliteJournal::in_memory()
+            .await
+            .expect("journal");
+        Self::on_journal(harness, meter, Arc::new(journal)).await
+    }
 
-        use super::ManagerAgentHost;
+    /// A thread manager over `journal`, as a (re)started daemon opens it.
+    async fn manager(
+        harness: rein_harness::FakeHarness,
+        journal: Arc<dyn crate::journal::Journal>,
+    ) -> Arc<crate::threads::ThreadManager> {
         use crate::harnesses::StaticHarnessCatalog;
-        use crate::journal::SqliteJournal;
         use crate::threads::{ThreadManager, ThreadManagerOptions};
 
         let mut catalog = StaticHarnessCatalog::new();
         catalog.register(Arc::new(harness));
-        let host = HostId::new("host_workflow_test");
-        let manager = Arc::new(
+        Arc::new(
             ThreadManager::open(
-                Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+                journal,
                 Arc::new(catalog),
-                host.clone(),
+                Self::host(),
                 ThreadManagerOptions::default(),
                 None,
             )
             .await
             .expect("manager"),
-        );
+        )
+    }
+
+    fn host() -> rein_protocol::HostId {
+        rein_protocol::HostId::new("host_workflow_test")
+    }
+
+    async fn on_journal(
+        harness: rein_harness::FakeHarness,
+        meter: Option<Arc<rein_meter::MeterHub>>,
+        journal: Arc<dyn crate::journal::Journal>,
+    ) -> Self {
+        use super::ManagerAgentHost;
+
+        let host = Self::host();
+        let manager = Self::manager(harness, journal).await;
         if let Some(meter) = meter {
             manager.set_meter(meter);
         }
@@ -1668,5 +1689,102 @@ async fn cancelling_a_step_paused_at_a_limit_disarms_its_resume_and_frees_the_sl
             .expect("thread")
             .resume_armed,
         "the thread still shows an auto-resume"
+    );
+}
+
+/// A restart while a cancelled step's turn ignores its stop, in a provider
+/// session the harness can resume. The stop is saved with the cancel, so the
+/// restarted daemon neither continues that turn (ADR-117) nor, with a limit of
+/// one, starts the queued run until the stop has settled.
+#[tokio::test]
+async fn a_restart_during_a_stop_never_continues_the_cancelled_turn() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::HarnessKind;
+
+    use super::ManagerAgentHost;
+    use crate::journal::{Journal, SqliteJournal};
+
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, interrupts) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_ignored_interrupt()
+        .with_interrupt_count();
+    let (harness, _completion) = harness.with_completion_gate();
+    let managed = Managed::on_journal(harness, None, Arc::clone(&journal)).await;
+    let (manager, service) = (&managed.manager, &managed.service);
+
+    let first = managed.start().await;
+    let thread = managed.running_thread(&first).await;
+    let second = managed.start().await;
+    service.cancel(&first).await.expect("cancel");
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+        while interrupts.get() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the stop never reached the harness");
+    assert!(manager.thread_is_busy(&thread).await);
+
+    // The daemon stops while the turn ignores its stop: the workflow drivers
+    // go first, then the thread manager cuts the turn short.
+    service.drop_drivers_for_tests();
+    manager.shutdown().await;
+
+    // The next start: the turn ran in a session that can be resumed, so the
+    // thread manager alone would continue it.
+    let (harness, _continued) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let manager = Managed::manager(harness, Arc::clone(&journal)).await;
+    let mark = manager
+        .get_thread(&thread, 0)
+        .await
+        .expect("thread")
+        .summary
+        .restart_interrupted
+        .expect("the restart marked the turn");
+    assert!(mark.native_resume, "the turn's session can be resumed");
+    let restarted = service
+        .restarted_with_agents_for_tests(
+            managed._dir.path(),
+            Arc::new(ManagerAgentHost::new(Arc::clone(&manager), Managed::host())),
+        )
+        .await;
+    restarted.start();
+    // In the daemon's order: cancelled turns are held, then the rest continue.
+    restarted.hold_cancelled_turns().await;
+    assert_eq!(
+        manager.continue_restarted_threads().await,
+        0,
+        "the cancelled step's turn was continued after the restart"
+    );
+
+    wait_for(&restarted, &second, "the queued run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert!(
+        !manager.thread_is_busy(&thread).await,
+        "the cancelled step's turn runs beside the next run"
+    );
+    assert!(
+        manager
+            .get_thread(&thread, 0)
+            .await
+            .expect("thread")
+            .summary
+            .restart_interrupted
+            .is_none(),
+        "the thread still offers to continue the cancelled turn"
+    );
+    assert!(
+        restarted
+            .store_for_tests()
+            .pending_stops()
+            .await
+            .expect("read stops")
+            .is_empty(),
+        "the settled stop is still saved"
     );
 }
