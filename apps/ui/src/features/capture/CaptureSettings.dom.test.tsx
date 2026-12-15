@@ -4,6 +4,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ensureNamespaces } from "@/lib/i18n";
+import {
+  applyRebind,
+  globalShortcut,
+  resetAllBindings,
+  setGlobalShortcut,
+} from "@/lib/keybindings";
 import type { CaptureStatus, WindowCaptureBridge } from "@/lib/platform/windowCapture";
 
 await ensureNamespaces(["settings", "commands"]);
@@ -32,7 +38,20 @@ function status(patch: Partial<CaptureStatus> = {}): CaptureStatus {
 
 function fakeBridge(initial: CaptureStatus) {
   let current = initial;
+  const statusListeners = new Set<() => void>();
   const bridge = {
+    /** Changes what the shell reports and tells the page, as the portal does. */
+    shellSays(next: CaptureStatus) {
+      current = next;
+      for (const listener of statusListeners) listener();
+    },
+    replaceStatus(next: CaptureStatus) {
+      current = next;
+    },
+    onStatus: vi.fn(async (listener: () => void) => {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    }),
     status: vi.fn(async () => current),
     set: vi.fn(async (settings: CaptureStatus["settings"]) => {
       current = { ...current, settings };
@@ -57,6 +76,8 @@ function fakeBridge(initial: CaptureStatus) {
 afterEach(() => {
   cleanup();
   shell.bridge = null;
+  resetAllBindings();
+  setGlobalShortcut(null);
 });
 
 describe("Settings → Window capture", () => {
@@ -153,5 +174,89 @@ describe("Settings → Window capture", () => {
       );
     }
     expect(screen.queryByText("Permissions")).toBeNull();
+  });
+  it("follows the portal's answer as it arrives, and says what the desktop bound", async () => {
+    const wayland = status({
+      platform: "wayland",
+      registrar: "portal",
+      settings: { ...status().settings, enabled: true },
+      screen_recording: "not_needed",
+      accessibility: "not_needed",
+    });
+    const bridge = fakeBridge(wayland);
+    render(<CaptureSettings />);
+    expect(await screen.findByText(/asks you to confirm it the first time/)).toBeTruthy();
+    act(() => bridge.shellSays({ ...wayland, bound_trigger: "Ctrl+Shift+Alt+C" }));
+    expect(
+      await screen.findByText(
+        "Your desktop bound it as Ctrl+Shift+Alt+C. Each capture opens its window picker.",
+      ),
+    ).toBeTruthy();
+    act(() => bridge.shellSays({ ...wayland, shortcut_error: "declined" }));
+    expect(await screen.findByText(/Your desktop didn't bind this shortcut/)).toBeTruthy();
+    expect(screen.getByText("rein --capture-window")).toBeTruthy();
+  });
+
+  it("says a failed save may not last, and shows what the shell runs with", async () => {
+    const on = status({ settings: { ...status().settings, enabled: true } });
+    const bridge = fakeBridge(on);
+    bridge.set.mockImplementationOnce(async () => {
+      // Turning off applied in the shell although the save failed.
+      bridge.replaceStatus({ ...on, settings: { ...on.settings, enabled: false } });
+      throw "save_failed";
+    });
+    render(<CaptureSettings />);
+    const toggle = await screen.findByRole("switch", { name: "Capture windows" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Couldn't save the window capture settings. It's off now, but it may come back on when rein restarts.",
+    );
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+  });
+
+  it("will not turn capture on while a rein command uses its shortcut", async () => {
+    // The person moved Toggle theme onto the capture chord earlier.
+    expect(applyRebind("theme.toggle", "mod+shift+alt+c")).toEqual({ ok: true });
+    const bridge = fakeBridge(status());
+    render(<CaptureSettings />);
+    fireEvent.click(await screen.findByRole("switch", { name: "Capture windows" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/already uses this shortcut/);
+    expect(bridge.set).not.toHaveBeenCalled();
+  });
+
+  it("reserves the chord in rein's shortcuts only while capture is on", async () => {
+    const bridge = fakeBridge(status({ settings: { ...status().settings, enabled: true } }));
+    render(<CaptureSettings />);
+    await waitFor(() => expect(globalShortcut()).toBe("mod+shift+alt+c"));
+    fireEvent.click(await screen.findByRole("switch", { name: "Capture windows" }));
+    await waitFor(() => expect(bridge.set).toHaveBeenCalled());
+    await waitFor(() => expect(globalShortcut()).toBeNull());
+  });
+
+  it("says files upload when added, what app text holds, and Windows' AltGr clash", async () => {
+    fakeBridge(
+      status({ platform: "windows", screen_recording: "not_needed", accessibility: "not_needed" }),
+    );
+    render(<CaptureSettings />);
+    expect(
+      await screen.findByText(/as soon as it's added to the draft, before you send/),
+    ).toBeTruthy();
+    expect(screen.getByText(/Password fields are never read/)).toBeTruthy();
+    expect(screen.getByText(/Ctrl\+Alt is AltGr/)).toBeTruthy();
+  });
+
+  it("says on Wayland that the desktop's picker decides what the picture shows", async () => {
+    fakeBridge(
+      status({
+        platform: "wayland",
+        registrar: "portal",
+        screen_recording: "not_needed",
+        accessibility: "not_needed",
+      }),
+    );
+    render(<CaptureSettings />);
+    expect(await screen.findByText(/picker decides what the picture shows/)).toBeTruthy();
+    expect(screen.getByText(/Pictures folder/)).toBeTruthy();
   });
 });

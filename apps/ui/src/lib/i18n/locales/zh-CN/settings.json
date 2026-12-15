@@ -287,7 +287,8 @@
     "resetTitleUnset": "重置为默认值",
     "recordingLabel": "正在为 {{command}} 录制快捷键",
     "changeLabel": "修改 {{command}} 的快捷键，当前为 {{shortcut}}",
-    "pressKeys": "请按键…"
+    "pressKeys": "请按键…",
+    "windowCapture": "窗口截取在所有应用中使用此快捷键。请另选一个。"
   },
   "threads": {
     "newThreads": "新对话",
@@ -1707,7 +1708,8 @@
     "unsupported": "这台电脑无法截取窗口。",
     "groups": {
       "capture": "截取",
-      "permissions": "权限"
+      "permissions": "权限",
+      "privacy": "截取会分享什么"
     },
     "enable": "截取窗口",
     "enableHint": "默认关闭，开启后才生效。截取后 rein 会切到前台，画面已在草稿中。",
@@ -1729,7 +1731,11 @@
         "unsupported_key": "请使用字母、数字或 F1–F12。",
         "needs_second_modifier": "请加上 Shift 或 Alt：Cmd 或 Ctrl 加单个键是留给应用的。",
         "system_screenshot": "macOS 用此快捷键截屏。"
-      }
+      },
+      "declined": "你的桌面没有绑定此快捷键。请在桌面的键盘设置中允许它，或在那里添加一个运行以下命令的快捷键：",
+      "stuck": "rein 无法释放之前的快捷键。它现在不起作用，但其按键会一直被占用，直到 rein 重新启动。",
+      "boundAs": "你的桌面将其绑定为 {{trigger}}。每次截取都会打开它的窗口选择器。",
+      "altGr": "在带有 AltGr 的键盘上，Ctrl+Alt 就是 AltGr，因此此快捷键可能会阻止你输入某个字符。如果是这样，请选择不含 Alt 的快捷键。"
     },
     "permissions": {
       "screen_recording": {
@@ -1753,7 +1759,13 @@
       "load": "无法读取窗口截取设置。",
       "save": "无法保存窗口截取设置。",
       "request": "macOS 没有响应，请改为打开系统设置。",
-      "open": "无法打开系统设置。"
+      "open": "无法打开系统设置。",
+      "saveOff": "无法保存窗口截取设置。它现在已关闭，但 rein 重新启动后可能会重新打开。"
+    },
+    "privacy": {
+      "upload": "和你附加的任何文件一样，截取一加入草稿就会上传到草稿所在的电脑，在你发送之前。",
+      "appText": "应用文本是应用提供给辅助功能工具的内容：标签、按钮、输入框，以及文档中显示在屏幕上的部分。它可能包含图片中看不到的文本，例如页面上屏幕外的链接。密码字段永远不会被读取。",
+      "wayland": "图片显示什么由桌面的选择器决定：一个窗口、一个区域或整个屏幕。GNOME 还会在你的“图片”文件夹中保留每张截图的副本。"
     }
   }
 }

@@ -4,9 +4,14 @@
  * `started` binds the capture to the draft on screen and the computer in
  * front (`target.ts`). `ready` takes the picture and any app text from the
  * shell and adds them to that draft's tray, uploading to that computer, but
- * only if it is still connected and in front; otherwise nothing is added and
- * a toast says why. A capture that started with no draft on screen opens the
- * project chooser and goes to the draft the person opens from it.
+ * only if it is still online, the same connection and in front; otherwise
+ * nothing is added and a toast says why. A capture that started with no
+ * draft on screen opens the project chooser and goes to the draft the
+ * person picks there, and nowhere else.
+ *
+ * Capture fails closed: a `ready` this view never saw start, a draft still
+ * opening, a chooser closed without a pick, and capture turned off
+ * (`revoked`) all attach nothing and say why.
  */
 
 import { addAttachmentFiles } from "@/features/attachments/use-attachments";
@@ -25,11 +30,13 @@ import {
   type BoundCapture,
   bindCaptureTarget,
   type CaptureSlot,
-  nextCaptureSlot,
+  type DraftWaitEnd,
+  endDraftWaits,
   stillBound,
+  waitForChosenDraft,
 } from "./target";
 
-/** How long a capture waits for the person to open a draft for it. */
+/** How long a capture waits for the person to pick a project for it. */
 export const NEW_DRAFT_WAIT_MS = 2 * 60 * 1000;
 
 /** What a capture was bound to when it started. */
@@ -37,6 +44,10 @@ export type Started = { slot: CaptureSlot | null; bound: BoundCapture | null };
 
 /** Captures that started and have not finished, by id. */
 const started = new Map<number, Started>();
+/** Moves each time capture is turned off: a capture from before it attaches nothing. */
+let captureEpoch = 0;
+/** Moves each time app text is turned off: text taken before it is dropped. */
+let textEpoch = 0;
 
 function openCaptureSettings(): void {
   navigate({ kind: "placeholder", surface: "settings", path: "/settings/capture" });
@@ -67,8 +78,20 @@ function notAttached(description: string): void {
   });
 }
 
+function waitEnded(end: DraftWaitEnd): string {
+  switch (end) {
+    case "dismissed":
+      return i18n.t("shell:capture.dismissed");
+    case "timeout":
+      return i18n.t("shell:capture.noDraft");
+    case "turned_off":
+      return i18n.t("shell:capture.turnedOff");
+  }
+}
+
 /** A note on the app text, when it was asked for and not included. */
-function textNote(result: CaptureResult): string | undefined {
+function textNote(result: CaptureResult, textDropped: boolean): string | undefined {
+  if (textDropped) return i18n.t("shell:capture.textTurnedOff");
   switch (result.app_text.state) {
     case "not_permitted":
       return i18n.t("shell:capture.textNotPermitted");
@@ -89,52 +112,61 @@ export function onCaptureStarted(id: number, binding: Started | null = null): vo
   started.set(id, { slot, bound: bindCaptureTarget(slot) });
 }
 
-/** Where a capture with no draft on screen goes: the draft opened next. */
-async function draftForCapture(): Promise<Started | null> {
-  const waiting = nextCaptureSlot(NEW_DRAFT_WAIT_MS);
-  openNewThread();
-  pushToast({ variant: "info", title: i18n.t("shell:capture.pickProject") });
-  const slot = await waiting;
-  return slot ? { slot, bound: bindCaptureTarget(slot) } : null;
-}
-
 /** Takes the finished capture `id` from the shell and adds it to its draft. */
 export async function onCaptureReady(id: number, bridge: WindowCaptureBridge): Promise<void> {
-  // A `started` this view missed (it was still loading) binds now.
-  let entry = started.get(id) ?? {
-    slot: activeCaptureSlot(),
-    bound: bindCaptureTarget(),
-  };
+  const entry = started.get(id);
   started.delete(id);
+  // A capture this view never saw start (it was still loading) has no draft
+  // or computer it can be sure of.
+  if (!entry) {
+    notAttached(i18n.t("shell:capture.missedStart"));
+    return;
+  }
+  const allowed = captureEpoch;
+  const epoch = textEpoch;
+  const turnedOff = () => {
+    if (allowed === captureEpoch) return false;
+    notAttached(i18n.t("shell:capture.turnedOff"));
+    return true;
+  };
   const result = await bridge.take(id);
   if (!result) return;
-  const image = await bridge.image(id);
-  if (!entry.slot || !entry.bound) {
-    const opened = await draftForCapture();
-    if (!opened) {
-      notAttached(i18n.t("shell:capture.noDraft"));
+  const image = await bridge.image(id).catch(() => null);
+  if (!image || turnedOff()) return;
+  let target = entry;
+  if (!target.slot || !target.bound) {
+    const waited = await waitForChosenDraft(() => {
+      openNewThread();
+      pushToast({ variant: "info", title: i18n.t("shell:capture.pickProject") });
+    }, NEW_DRAFT_WAIT_MS);
+    if ("ended" in waited) {
+      notAttached(waitEnded(waited.ended));
       return;
     }
-    entry = opened;
+    target = { slot: waited.slot, bound: bindCaptureTarget(waited.slot) };
   }
-  const { slot, bound } = entry;
+  const { slot, bound } = target;
   if (!slot || !bound) return;
   if (!slot.enabled) {
-    notAttached(slot.reason ?? i18n.t("shell:capture.noDraft"));
+    notAttached(slot.reason ?? i18n.t("shell:capture.draftNotReady"));
     return;
   }
   if (!stillBound(bound)) {
     notAttached(i18n.t("shell:capture.computerChanged"));
     return;
   }
-  const files = captureFiles(result, image);
+  if (turnedOff()) return;
+  // App text turned off since the capture was taken goes no further.
+  const textDropped = epoch !== textEpoch && result.app_text.state === "included";
+  const kept: CaptureResult = textDropped ? { ...result, app_text: { state: "off" } } : result;
+  const files = captureFiles(kept, image);
   const wanted = files.text ? [files.image, files.text] : [files.image];
   const added = addAttachmentFiles(bound.trayKey, wanted, bound.client);
   if (added.length < wanted.length) {
     notAttached(i18n.t("shell:capture.trayFull"));
     if (added.length === 0) return;
   }
-  const note = textNote(result);
+  const note = textNote(result, textDropped);
   pushToast({
     variant: "success",
     title: result.app_name
@@ -142,6 +174,23 @@ export async function onCaptureReady(id: number, bridge: WindowCaptureBridge): P
       : i18n.t("shell:capture.attached"),
     ...(note ? { description: note } : {}),
   });
+}
+
+/**
+ * The person took consent back. Turning capture off ends every capture the
+ * view holds, attaching nothing; turning app text off drops text not yet
+ * attached.
+ */
+export function onCaptureRevoked(capture: boolean, text: boolean): void {
+  if (text || capture) textEpoch += 1;
+  if (!capture) return;
+  captureEpoch += 1;
+  // Captures waiting on the chooser say so themselves as their wait ends;
+  // one the shell was still taking is dropped there and said here.
+  const running = started.size;
+  started.clear();
+  endDraftWaits("turned_off");
+  if (running > 0) notAttached(i18n.t("shell:capture.turnedOff"));
 }
 
 /** Handles one shell event. */
@@ -157,9 +206,15 @@ export async function handleCaptureEvent(
     case "ready":
       await onCaptureReady(event.id, bridge);
       return;
-    case "failed":
-      started.delete(event.id);
+    case "failed": {
+      const known = started.delete(event.id);
+      // Turning capture off already said so (`revoked`).
+      if (event.error === "turned_off" && !known) return;
       reportFailure(event.error);
+      return;
+    }
+    case "revoked":
+      onCaptureRevoked(event.capture, event.text);
       return;
   }
 }
@@ -167,4 +222,6 @@ export async function handleCaptureEvent(
 /** Forgets every capture in flight; for tests. */
 export function resetCaptureFlow(): void {
   started.clear();
+  captureEpoch = 0;
+  textEpoch = 0;
 }

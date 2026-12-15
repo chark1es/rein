@@ -134,7 +134,11 @@ export function ShortcutsDialog() {
                     {t("shortcutsDialog.captureWindow")}
                   </dt>
                   <dd className="m-0 shrink-0">
-                    <KeyCaps value={chordKeys(captureShortcut).join(" ")} />
+                    {captureShortcut.desktop ? (
+                      <span className="text-sm text-fg-2">{captureShortcut.desktop}</span>
+                    ) : (
+                      <KeyCaps value={chordKeys(captureShortcut.chord).join(" ")} />
+                    )}
                   </dd>
                 </div>
               </dl>

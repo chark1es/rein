@@ -996,7 +996,7 @@ function ShortcutRow({
           <div className="s">
             {t("shortcuts.defaultTaken", {
               shortcut: chordText(taken.binding),
-              command: commandName(taken.by),
+              command: taken.by === "windowCapture" ? t("capture.title") : commandName(taken.by),
             })}
           </div>
         ) : null}

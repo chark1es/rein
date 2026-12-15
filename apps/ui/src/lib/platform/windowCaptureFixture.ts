@@ -7,6 +7,10 @@
  * - `mac`: macOS, off, Screen Recording and Accessibility not yet allowed;
  * - `mac-on`: macOS, on, both allowed, app text on;
  * - `windows`, `wayland`, `x11`: those platforms, off;
+ * - `wayland-on`: Wayland, on, the desktop bound the shortcut;
+ *
+ * The macOS kinds show ⌘ keycaps only where `navigator.platform` says Mac;
+ * the screenshot script sets it for them.
  *
  * Adding `&captureshot=1` fires one demo capture shortly after the app
  * listens: a picture of a terminal window drawn here, with its app text.
@@ -39,11 +43,11 @@ const DEMO_LINES = [
 ];
 
 function initialStatus(kind: string): CaptureStatus {
-  const on = kind === "mac-on";
+  const on = kind === "mac-on" || kind === "wayland-on";
   const platform: CapturePlatform =
     kind === "windows"
       ? "windows"
-      : kind === "wayland"
+      : kind === "wayland" || kind === "wayland-on"
         ? "wayland"
         : kind === "x11"
           ? "x11"
@@ -52,10 +56,15 @@ function initialStatus(kind: string): CaptureStatus {
   return {
     platform,
     supported: platform !== "x11",
-    settings: { enabled: on, include_app_text: on, shortcut: DEFAULT_CAPTURE_SHORTCUT },
+    settings: {
+      enabled: on,
+      include_app_text: on && platform !== "wayland",
+      shortcut: DEFAULT_CAPTURE_SHORTCUT,
+    },
     registrar:
       mac || platform === "windows" ? "system" : platform === "wayland" ? "portal" : "none",
     shortcut_error: null,
+    bound_trigger: kind === "wayland-on" ? "Ctrl+Shift+Alt+C" : null,
     screen_recording: mac ? (on ? "granted" : "denied") : "not_needed",
     accessibility: mac ? (on ? "granted" : "denied") : "not_needed",
   };
@@ -149,5 +158,6 @@ export function fixtureBridge(kind: string): WindowCaptureBridge {
       if (wantsShot && listeners.size === 1) setTimeout(() => void fire(), 1500);
       return () => listeners.delete(listener);
     },
+    onStatus: async () => () => undefined,
   };
 }

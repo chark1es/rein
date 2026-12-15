@@ -13,7 +13,15 @@
 import { useEffect } from "react";
 
 import type { ReinClient } from "@/lib/client/client";
-import { clientFor, frontMachine, getClient } from "@/lib/store/appStore";
+import {
+  type AppState,
+  clientFor,
+  frontMachine,
+  getClient,
+  getState,
+  sliceFor,
+  store,
+} from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 
 /** A composer that can take a capture. */
@@ -23,6 +31,17 @@ export type CaptureSlot = {
   enabled: boolean;
   /** Why not, in words, when `enabled` is false. */
   reason: string | null;
+  /**
+   * The New thread draft only: the selection it shows (the store's
+   * `newThreadPreset`), so a capture waiting on the chooser can tell its
+   * draft from any other. Absent for a thread's composer.
+   */
+  selection?: object | null;
+  /**
+   * The draft shows its selection's own computer and folder (not the
+   * placeholder its first render has). Absent means ready.
+   */
+  ready?: boolean;
 };
 
 /** A capture bound to its draft and computer when it started. */
@@ -60,18 +79,28 @@ export function activeCaptureSlot(): CaptureSlot | null {
 
 /**
  * Registers this composer's tray while `active`: the draft a capture goes to.
- * `enabled` and `reason` say whether it can take files now.
+ * `enabled` and `reason` say whether it can take files now; New thread also
+ * names its `selection` and whether it is `ready` (see `CaptureSlot`).
  */
 export function useCaptureSlot(
   trayKey: string,
   active: boolean,
   enabled: boolean,
   reason: string | null,
+  draft: { selection: object | null; ready: boolean } | null = null,
 ): void {
+  const selection = draft?.selection;
+  const ready = draft?.ready;
   useEffect(() => {
     if (!active) return;
-    return registerCaptureSlot({ trayKey, enabled, reason });
-  }, [trayKey, active, enabled, reason]);
+    return registerCaptureSlot({
+      trayKey,
+      enabled,
+      reason,
+      ...(selection !== undefined ? { selection } : {}),
+      ...(ready !== undefined ? { ready } : {}),
+    });
+  }, [trayKey, active, enabled, reason, selection, ready]);
 }
 
 /**
@@ -84,35 +113,96 @@ export function bindCaptureTarget(slot = activeCaptureSlot()): BoundCapture | nu
   return { trayKey: slot.trayKey, machine: frontMachine(), client: getClient() };
 }
 
-/** Whether the bound computer is still connected, the same client, and in front. */
+/** Whether the bound computer is still online, the same client, and in front. */
 export function stillBound(bound: BoundCapture): boolean {
-  return clientFor(bound.machine) === bound.client && frontMachine() === bound.machine;
+  return (
+    clientFor(bound.machine) === bound.client &&
+    frontMachine() === bound.machine &&
+    sliceFor(bound.machine)?.connection.status === "online"
+  );
 }
 
+/** Why a capture waiting on the chooser attaches nothing. */
+export type DraftWaitEnd = "dismissed" | "timeout" | "turned_off";
+
+export type DraftWait = { slot: CaptureSlot } | { ended: DraftWaitEnd };
+
+/** Waits in progress, to end them all when capture is turned off. */
+const waits = new Set<(end: DraftWaitEnd) => void>();
+
 /**
- * Resolves with the first slot registered after this call, or null after
- * `timeoutMs`: the draft the person opens for a capture that found none.
+ * Opens the project chooser for a capture that found no draft on screen,
+ * and waits for the draft the person picks there: that exact selection's
+ * slot, once it shows that selection's computer and folder and can take
+ * files. Any other slot (the draft's first, disabled render, a thread's
+ * composer, another draft) is ignored.
+ *
+ * The wait ends with nothing when the chooser closes without a pick
+ * (Escape), when the picked draft is closed or replaced before it is ready,
+ * after `timeoutMs`, or when capture is turned off (`endDraftWaits`).
+ * "Add project…" from the chooser keeps waiting: it continues into the
+ * new project's draft.
  */
-export function nextCaptureSlot(timeoutMs: number): Promise<CaptureSlot | null> {
-  const since = nextId;
+export function waitForChosenDraft(
+  open: () => void,
+  timeoutMs: number,
+  state: () => AppState = getState,
+): Promise<DraftWait> {
   return new Promise((resolve) => {
-    const check = () => {
-      const latest = registrations.at(-1);
-      if (!latest || latest.id <= since) return;
-      done(latest.slot);
-    };
-    const timer = setTimeout(() => done(null), timeoutMs);
-    function done(slot: CaptureSlot | null) {
+    const before = state().ui.newThreadPreset;
+    let chosen: object | null = null;
+    let settled = false;
+    const finish = (result: DraftWait) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      listeners.delete(check);
-      resolve(slot);
-    }
-    listeners.add(check);
+      unsubscribe();
+      listeners.delete(checkSlots);
+      waits.delete(end);
+      resolve(result);
+    };
+    const end = (why: DraftWaitEnd) => finish({ ended: why });
+    const checkSlots = () => {
+      if (chosen === null) return;
+      for (const registration of [...registrations].reverse()) {
+        const { slot } = registration;
+        if (slot.selection === chosen && slot.ready === true && slot.enabled) {
+          finish({ slot });
+          return;
+        }
+      }
+    };
+    const checkStore = () => {
+      const { ui } = state();
+      if (chosen === null) {
+        if (ui.newThreadOpen && ui.newThreadPreset && ui.newThreadPreset !== before) {
+          chosen = ui.newThreadPreset;
+          checkSlots();
+          return;
+        }
+        if (!ui.newThreadChooserOpen && !ui.addProjectOpen) end("dismissed");
+        return;
+      }
+      // The picked draft closed, or another selection replaced it.
+      if (!ui.newThreadOpen || ui.newThreadPreset !== chosen) end("dismissed");
+    };
+    const timer = setTimeout(() => end("timeout"), timeoutMs);
+    const unsubscribe = store.subscribe(checkStore);
+    listeners.add(checkSlots);
+    waits.add(end);
+    open();
+    checkStore();
   });
+}
+
+/** Ends every capture waiting on the chooser, attaching nothing. */
+export function endDraftWaits(why: DraftWaitEnd): void {
+  for (const end of [...waits]) end(why);
 }
 
 /** Clears every registration; for tests. */
 export function resetCaptureSlots(): void {
   registrations = [];
   listeners.clear();
+  endDraftWaits("dismissed");
 }

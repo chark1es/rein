@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { bindingFor } from "@/lib/keybindings";
+import {
+  applyRebind,
+  bindingFor,
+  defaultTakenBy,
+  resetAllBindings,
+  resetBinding,
+  setGlobalShortcut,
+} from "@/lib/keybindings";
 import { DEFAULT_CAPTURE_SHORTCUT } from "@/lib/platform/windowCapture";
 
 import { checkCaptureShortcut } from "./shortcut";
@@ -38,5 +45,39 @@ describe("checkCaptureShortcut", () => {
       problem: "in_app",
       command: "composer.modelPicker",
     });
+  });
+});
+
+describe("the capture chord in rein's own shortcuts", () => {
+  afterEach(() => {
+    resetAllBindings();
+    setGlobalShortcut(null);
+  });
+
+  it("refuses to rebind a command onto the capture chord while capture is on", () => {
+    setGlobalShortcut("mod+shift+alt+c");
+    expect(applyRebind("theme.toggle", "mod+shift+alt+c")).toEqual({
+      ok: false,
+      code: "windowCapture",
+    });
+    setGlobalShortcut(null);
+    expect(applyRebind("theme.toggle", "mod+shift+alt+c")).toEqual({ ok: true });
+  });
+
+  it("never resets a command onto the capture chord", () => {
+    // The model picker moves off Cmd/Ctrl+Alt+M; capture takes that chord.
+    expect(applyRebind("composer.modelPicker", "mod+alt+j")).toEqual({ ok: true });
+    expect(checkCaptureShortcut("mod+alt+m", false)).toEqual({ ok: true });
+    setGlobalShortcut("mod+alt+m");
+    // Reset: the picker does not land on the chord the OS now takes first.
+    resetBinding("composer.modelPicker");
+    expect(bindingFor("composer.modelPicker")).not.toBe("mod+alt+m");
+    expect(defaultTakenBy("composer.modelPicker")).toEqual({
+      binding: "mod+alt+m",
+      by: "windowCapture",
+    });
+    // Capture off: the default comes back.
+    setGlobalShortcut(null);
+    expect(bindingFor("composer.modelPicker")).toBe("mod+alt+m");
   });
 });

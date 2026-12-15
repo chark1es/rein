@@ -711,6 +711,29 @@ function commit(next: Partial<Record<CommandId, string>>): void {
   for (const listener of listeners) listener();
 }
 
+/**
+ * The desktop's window capture shortcut while capture is on (ADR-154). A
+ * global shortcut takes its keys before rein's window sees them, so no
+ * command may be bound to it: a rebind onto it is refused, and Reset moves
+ * a command whose default it is to its next fallback.
+ */
+let globalChord: string | null = null;
+
+/** Sets (or clears) the chord the window capture shortcut holds. */
+export function setGlobalShortcut(binding: string | null): void {
+  const chord = binding ? parseChord(binding) : null;
+  const next = chord ? formatChord(chord) : null;
+  if (next === globalChord) return;
+  globalChord = next;
+  version += 1;
+  for (const listener of listeners) listener();
+}
+
+/** The chord the window capture shortcut holds, or null. */
+export function globalShortcut(): string | null {
+  return globalChord;
+}
+
 /** The other command whose saved binding is `binding`, if any. */
 function savedOnOther(binding: string, id: CommandId): CommandId | null {
   for (const [other, saved] of Object.entries(overrides)) {
@@ -740,20 +763,24 @@ export function bindingFor(id: CommandId): string {
 export function bindingAfterReset(id: CommandId): string {
   const spec = commandSpec(id);
   for (const candidate of [defaultBinding(spec), ...(spec.fallbacks ?? [])]) {
-    if (!savedOnOther(candidate, id)) return candidate;
+    if (!savedOnOther(candidate, id) && candidate !== globalChord) return candidate;
   }
   return "";
 }
 
+/** What holds a command's default: another command, or window capture. */
+export type DefaultHolder = CommandId | "windowCapture";
+
 /**
  * When `id` is off its default because a binding saved on another command
- * uses it: that default and the command holding it.
+ * (or the window capture shortcut) uses it: that default and its holder.
  */
-export function defaultTakenBy(id: CommandId): { binding: string; by: CommandId } | null {
+export function defaultTakenBy(id: CommandId): { binding: string; by: DefaultHolder } | null {
   if (overrides[id] !== undefined) return null;
   const binding = defaultBinding(commandSpec(id));
   const by = savedOnOther(binding, id);
-  return by ? { binding, by } : null;
+  if (by) return { binding, by };
+  return binding === globalChord ? { binding, by: "windowCapture" } : null;
 }
 
 export function isCustomized(id: CommandId): boolean {
@@ -770,7 +797,7 @@ export function commandForBinding(binding: string, except?: CommandId): CommandI
 
 export type ApplyRebindResult =
   | { ok: true }
-  | { ok: false; code: "needsModifier" | "browserReserved" }
+  | { ok: false; code: "needsModifier" | "browserReserved" | "windowCapture" }
   | { ok: false; code: "alreadyUsed"; taken: CommandId };
 
 export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
@@ -786,6 +813,7 @@ export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
   if (isHostedWeb() && BROWSER_DENIED.has(normalized)) {
     return { ok: false, code: "browserReserved" };
   }
+  if (normalized === globalChord) return { ok: false, code: "windowCapture" };
   const taken = commandForBinding(normalized, id);
   if (taken) {
     return { ok: false, code: "alreadyUsed", taken };

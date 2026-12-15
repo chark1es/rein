@@ -17,7 +17,12 @@ export type CapturePlatform = "macos" | "windows" | "wayland" | "x11";
 export type CapturePermission = "granted" | "denied" | "not_needed";
 export type CapturePermissionKind = "screen_recording" | "accessibility";
 export type ShortcutRegistrar = "system" | "portal" | "none";
-export type ShortcutError = "taken" | "portal_unavailable";
+/**
+ * Why the shortcut is not active although capture is on: another app holds
+ * it (`taken`), the desktop has no portal (`portal_unavailable`) or did not
+ * bind it (`declined`), or an older shortcut could not be released (`stuck`).
+ */
+export type ShortcutError = "taken" | "portal_unavailable" | "declined" | "stuck";
 /** Why the shell refused a shortcut (settings.rs `ShortcutProblem`). */
 export type ShortcutProblem =
   | "malformed"
@@ -38,6 +43,8 @@ export type CaptureStatus = {
   settings: CaptureSettings;
   registrar: ShortcutRegistrar;
   shortcut_error: ShortcutError | null;
+  /** Wayland: how the desktop describes the shortcut it bound. */
+  bound_trigger?: string | null;
   screen_recording: CapturePermission;
   accessibility: CapturePermission;
 };
@@ -48,12 +55,16 @@ export type CaptureError =
   | "screen_permission"
   | "cancelled"
   | "unsupported"
-  | "failed";
+  | "failed"
+  /** Capture was turned off while this one ran. */
+  | "turned_off";
 
 export type CaptureEvent =
   | { phase: "started"; id: number }
   | { phase: "ready"; id: number }
-  | { phase: "failed"; id: number; error: CaptureError };
+  | { phase: "failed"; id: number; error: CaptureError }
+  /** Consent taken back: `capture` ends every capture, `text` drops app text. */
+  | { phase: "revoked"; capture: boolean; text: boolean };
 
 export type AppTextOutcome =
   | { state: "off" }
@@ -71,19 +82,26 @@ export type CaptureResult = {
 
 export type WindowCaptureBridge = {
   status(): Promise<CaptureStatus>;
-  /** Saves and re-registers; rejects with a `ShortcutProblem` for a bad chord. */
+  /**
+   * Saves and re-registers; rejects with a `ShortcutProblem` for a bad chord
+   * and with `"save_failed"` when the choices could not be written (turning
+   * something off still applies; read `status` again).
+   */
   set(settings: CaptureSettings, label: string): Promise<CaptureStatus>;
   request(kind: CapturePermissionKind): Promise<CaptureStatus>;
   openSettings(kind: CapturePermissionKind): Promise<void>;
   take(id: number): Promise<CaptureResult | null>;
   image(id: number): Promise<ArrayBuffer>;
   listen(listener: (event: CaptureEvent) => void): Promise<() => void>;
+  /** Calls `listener` when the status changed on its own (the portal answered). */
+  onStatus(listener: () => void): Promise<() => void>;
 };
 
 /** The default chord, as the shell has it (settings.rs `DEFAULT_SHORTCUT`). */
 export const DEFAULT_CAPTURE_SHORTCUT = "mod+shift+alt+c";
 
 export const CAPTURE_EVENT = "rein://window-capture";
+export const CAPTURE_STATUS_EVENT = "rein://window-capture-status";
 
 const SHORTCUT_PROBLEMS: readonly ShortcutProblem[] = [
   "malformed",
@@ -135,5 +153,6 @@ export async function windowCaptureBridge(): Promise<WindowCaptureBridge | null>
     take: (id) => shell.invoke<CaptureResult | null>("window_capture_take", { id }),
     image: (id) => shell.invoke<ArrayBuffer>("window_capture_image", { id }),
     listen: (listener) => listenOnShell<CaptureEvent>(CAPTURE_EVENT, listener),
+    onStatus: (listener) => listenOnShell<unknown>(CAPTURE_STATUS_EVENT, () => listener()),
   };
 }

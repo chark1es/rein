@@ -113,7 +113,10 @@ All notable changes to rein are recorded here. The format follows
   Wayland Linux each capture goes through your desktop's window picker and the shortcut through
   its GlobalShortcuts portal (or a desktop shortcut that runs `rein --capture-window`). X11 is not
   supported. A capture only ever goes to the draft and computer that were in front when you
-  pressed the shortcut (ADR-154).
+  pressed the shortcut, or, with no draft on screen, to the project you pick in the chooser; when
+  rein can't be sure of the window, the draft, the computer or your consent, it attaches nothing
+  and says why. App text skips password fields and reads only what documents show, and turning
+  capture off drops captures still on their way (ADR-154).
 
 ### Changed
 

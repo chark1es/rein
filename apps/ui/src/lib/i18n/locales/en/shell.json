@@ -691,9 +691,9 @@
     "attached": "Window attached",
     "attachedFrom": "{{app}} window attached",
     "textNotPermitted": "App text needs Accessibility permission, so only the picture was attached.",
-    "textUnavailable": "This app shared no text, so only the picture was attached.",
+    "textUnavailable": "No app text could be read from that window, so only the picture was attached.",
     "notAttached": "Capture not attached",
-    "noDraft": "No draft was opened for it.",
+    "noDraft": "No project was picked in time.",
     "computerChanged": "The computer it was for changed or disconnected.",
     "trayFull": "The draft already has as many attachments as it can take.",
     "pickProject": "Pick a project for the captured window",
@@ -703,7 +703,13 @@
       "no_window": "No window was in front to capture.",
       "screen_permission": "rein needs Screen Recording permission to capture windows.",
       "unsupported": "This computer can't capture windows.",
-      "failed": "The window couldn't be captured."
-    }
+      "failed": "The window couldn't be captured.",
+      "turned_off": "Window capture was turned off, so nothing was attached."
+    },
+    "dismissed": "The project chooser closed without a pick.",
+    "turnedOff": "Window capture was turned off.",
+    "missedStart": "rein wasn't ready when the capture started, so it can't tell which draft it was for.",
+    "draftNotReady": "The draft was still opening. Try again.",
+    "textTurnedOff": "App text was turned off, so only the picture was attached."
   }
 }

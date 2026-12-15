@@ -11,6 +11,7 @@ import { useEffect } from "react";
 
 import { type CaptureEvent, windowCaptureBridge } from "@/lib/platform/windowCapture";
 
+import { reserveCaptureChord } from "./shortcut";
 import { activeCaptureSlot, bindCaptureTarget } from "./target";
 
 type Flow = typeof import("./flow");
@@ -25,8 +26,21 @@ export function useWindowCapture(): void {
       flow ??= import("./flow");
       return flow;
     };
+    let stopStatus: (() => void) | null = null;
     void windowCaptureBridge().then(async (bridge) => {
       if (!bridge || cancelled) return;
+      // The capture chord is reserved in the keybinding registry while on.
+      const reserve = () =>
+        void bridge
+          .status()
+          .then((status) => {
+            if (!cancelled) reserveCaptureChord(status);
+          })
+          .catch(() => undefined);
+      reserve();
+      const unlistenStatus = await bridge.onStatus(reserve);
+      if (cancelled) unlistenStatus();
+      else stopStatus = unlistenStatus;
       const unlisten = await bridge.listen((event: CaptureEvent) => {
         // Bound here, synchronously, not once the flow's chunk has loaded.
         const slot = event.phase === "started" ? activeCaptureSlot() : null;
@@ -41,6 +55,7 @@ export function useWindowCapture(): void {
     return () => {
       cancelled = true;
       stop?.();
+      stopStatus?.();
     };
   }, []);
 }

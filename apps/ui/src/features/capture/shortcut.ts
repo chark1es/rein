@@ -7,8 +7,13 @@
  * rein's window sees them.
  */
 
-import { type CommandId, commandForBinding, parseChord } from "@/lib/keybindings";
-import type { ShortcutProblem } from "@/lib/platform/windowCapture";
+import {
+  type CommandId,
+  commandForBinding,
+  parseChord,
+  setGlobalShortcut,
+} from "@/lib/keybindings";
+import type { CaptureStatus, ShortcutProblem } from "@/lib/platform/windowCapture";
 
 export type CaptureShortcutCheck =
   | { ok: true }
@@ -30,4 +35,12 @@ export function checkCaptureShortcut(binding: string, apple: boolean): CaptureSh
   const command = commandForBinding(binding);
   if (command) return { ok: false, problem: "in_app", command };
   return { ok: true };
+}
+
+/**
+ * Keeps the keybinding registry's reserved chord in step with the shell:
+ * while capture is on, no command may be rebound or reset onto its chord.
+ */
+export function reserveCaptureChord(status: CaptureStatus | null | undefined): void {
+  setGlobalShortcut(status?.supported && status.settings.enabled ? status.settings.shortcut : null);
 }

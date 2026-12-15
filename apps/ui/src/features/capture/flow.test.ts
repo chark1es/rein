@@ -2,10 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CaptureResult, WindowCaptureBridge } from "@/lib/platform/windowCapture";
 
-/** Which computer is in front, and each connected computer's client. */
+/** Which computer is in front, each connected computer's client, and the store's UI. */
 const world = vi.hoisted(() => ({
   front: "mac-a",
   clients: new Map<string, object>(),
+  online: new Set<string>(),
+  ui: {
+    newThreadOpen: false,
+    newThreadChooserOpen: false,
+    addProjectOpen: false,
+    newThreadPreset: null as object | null,
+  },
+  storeListeners: new Set<() => void>(),
 }));
 
 const store = vi.hoisted(() => ({
@@ -24,6 +32,16 @@ vi.mock("@/lib/store/appStore", () => ({
   frontMachine: () => world.front,
   getClient: () => world.clients.get(world.front),
   clientFor: (key: string | null) => world.clients.get(key ?? world.front) ?? null,
+  sliceFor: (key: string) => ({
+    connection: { status: world.online.has(key) ? "online" : "offline" },
+  }),
+  getState: () => ({ ui: world.ui }),
+  store: {
+    subscribe: (listener: () => void) => {
+      world.storeListeners.add(listener);
+      return () => world.storeListeners.delete(listener);
+    },
+  },
   pushToast: store.pushToast,
   navigate: store.navigate,
   openNewThread: store.openNewThread,
@@ -60,12 +78,28 @@ function addedFiles(): File[] {
   return (tray.addAttachmentFiles.mock.calls[0]?.[1] ?? []) as File[];
 }
 
+/** The store changed: its subscribers hear it. */
+function changed(patch: Partial<typeof world.ui>): void {
+  Object.assign(world.ui, patch);
+  for (const listener of [...world.storeListeners]) listener();
+}
+
 beforeEach(() => {
   world.front = "mac-a";
   world.clients = new Map([
     ["mac-a", { name: "client-a" }],
     ["mac-b", { name: "client-b" }],
   ]);
+  world.online = new Set(["mac-a", "mac-b"]);
+  world.ui = {
+    newThreadOpen: false,
+    newThreadChooserOpen: false,
+    addProjectOpen: false,
+    newThreadPreset: null,
+  };
+  world.storeListeners.clear();
+  // The store's openNewThread() with no target opens the chooser.
+  store.openNewThread.mockImplementation(() => changed({ newThreadChooserOpen: true }));
 });
 
 afterEach(() => {
@@ -149,18 +183,145 @@ describe("window capture flow", () => {
     expect(tray.addAttachmentFiles.mock.calls[0]?.[0]).toBe("tray-early");
   });
 
-  it("opens a draft when none was on screen and attaches to the one opened", async () => {
+  it("adds nothing when the computer went offline on the same connection", async () => {
+    registerCaptureSlot({ trayKey: "tray-a", enabled: true, reason: null });
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    world.online.delete("mac-a");
+    await handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+    expect(store.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: "The computer it was for changed or disconnected.",
+      }),
+    );
+  });
+
+  it("adds nothing for a capture this view never saw start", async () => {
+    registerCaptureSlot({ trayKey: "tray-a", enabled: true, reason: null });
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    expect(shell.take).not.toHaveBeenCalled();
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+    expect(store.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Capture not attached" }),
+    );
+  });
+
+  it("opens the chooser and attaches to the draft picked there, once it can take files", async () => {
     const shell = bridge();
     await handleCaptureEvent({ phase: "started", id: 7 }, shell);
     const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
     await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
-    // The person picks a project; its draft's composer registers.
+    // The person picks a project on Mac B; its draft opens there.
+    const picked = { host: "host-b", workspace: "~/site" };
     world.front = "mac-b";
-    registerCaptureSlot({ trayKey: "tray-new", enabled: true, reason: null });
+    changed({ newThreadOpen: true, newThreadChooserOpen: false, newThreadPreset: picked });
+    // Its first render has no host yet, then it shows the project.
+    registerCaptureSlot({
+      trayKey: "tray-blank",
+      enabled: false,
+      reason: "Pick a host first.",
+      selection: picked,
+      ready: false,
+    });
+    registerCaptureSlot({
+      trayKey: "tray-new",
+      enabled: true,
+      reason: null,
+      selection: picked,
+      ready: true,
+    });
     await ready;
+    expect(tray.addAttachmentFiles).toHaveBeenCalledTimes(1);
     const [trayKey, , client] = tray.addAttachmentFiles.mock.calls[0] ?? [];
     expect(trayKey).toBe("tray-new");
     expect(client).toBe(world.clients.get("mac-b"));
+  });
+
+  it("keeps waiting through Add project… and takes the draft it continues into", async () => {
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
+    changed({ newThreadChooserOpen: false, addProjectOpen: true });
+    const added = { host: "host-a", workspace: "~/new" };
+    changed({ addProjectOpen: false, newThreadOpen: true, newThreadPreset: added });
+    registerCaptureSlot({
+      trayKey: "tray-added",
+      enabled: true,
+      reason: null,
+      selection: added,
+      ready: true,
+    });
+    await ready;
+    expect(tray.addAttachmentFiles.mock.calls[0]?.[0]).toBe("tray-added");
+  });
+
+  it("attaches nothing when the chooser closes without a pick", async () => {
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
+    changed({ newThreadChooserOpen: false });
+    await ready;
+    // A draft opened later is not the one this capture waited for.
+    const later = { host: "host-a", workspace: "~/private" };
+    changed({ newThreadOpen: true, newThreadPreset: later });
+    registerCaptureSlot({
+      trayKey: "tray-later",
+      enabled: true,
+      reason: null,
+      selection: later,
+      ready: true,
+    });
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+    expect(store.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: "The project chooser closed without a pick." }),
+    );
+  });
+
+  it("drops app text turned off after the capture was taken", async () => {
+    const shell = bridge({
+      app_text: { state: "included", text: "secret", truncated: false, timed_out: false },
+    });
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
+    await handleCaptureEvent({ phase: "revoked", capture: false, text: true }, shell);
+    const picked = { host: "host-a", workspace: "~/site" };
+    changed({ newThreadOpen: true, newThreadChooserOpen: false, newThreadPreset: picked });
+    registerCaptureSlot({
+      trayKey: "tray-new",
+      enabled: true,
+      reason: null,
+      selection: picked,
+      ready: true,
+    });
+    await ready;
+    expect(addedFiles().map((file) => file.name)).toEqual(["Terminal – build.png"]);
+    expect(store.pushToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        variant: "success",
+        description: "App text was turned off, so only the picture was attached.",
+      }),
+    );
+  });
+
+  it("says once that a running capture was dropped when capture is turned off", async () => {
+    registerCaptureSlot({ trayKey: "tray-a", enabled: true, reason: null });
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    await handleCaptureEvent({ phase: "revoked", capture: true, text: false }, shell);
+    // The shell drops it and says so; the view already did.
+    await handleCaptureEvent({ phase: "failed", id: 7, error: "turned_off" }, shell);
+    await handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
+    expect(store.pushToast).toHaveBeenCalledTimes(2);
+    expect(store.pushToast.mock.calls.map((call) => call[0].description)).toEqual([
+      "Window capture was turned off.",
+      "rein wasn't ready when the capture started, so it can't tell which draft it was for.",
+    ]);
   });
 
   it("gives up when no draft is opened in time", async () => {
@@ -172,7 +333,10 @@ describe("window capture flow", () => {
     await ready;
     expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
     expect(store.pushToast).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Capture not attached" }),
+      expect.objectContaining({
+        title: "Capture not attached",
+        description: "No project was picked in time.",
+      }),
     );
   });
 

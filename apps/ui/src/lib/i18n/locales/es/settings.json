@@ -287,7 +287,8 @@
     "resetTitleUnset": "Restablecer al valor predeterminado",
     "recordingLabel": "Grabando un atajo para {{command}}",
     "changeLabel": "Cambiar el atajo de {{command}}, ahora {{shortcut}}",
-    "pressKeys": "Pulsa las teclas…"
+    "pressKeys": "Pulsa las teclas…",
+    "windowCapture": "La captura de ventanas usa este atajo en todas las apps. Elige otro."
   },
   "threads": {
     "newThreads": "Hilos nuevos",
@@ -1757,7 +1758,8 @@
     "unsupported": "Este ordenador no puede capturar ventanas.",
     "groups": {
       "capture": "Captura",
-      "permissions": "Permisos"
+      "permissions": "Permisos",
+      "privacy": "Qué comparte una captura"
     },
     "enable": "Capturar ventanas",
     "enableHint": "Desactivada hasta que la actives. rein pasa al frente con la imagen en tu borrador.",
@@ -1779,7 +1781,11 @@
         "unsupported_key": "Usa una letra, un número o F1–F12.",
         "needs_second_modifier": "Añade Shift o Alt: Cmd o Ctrl con una sola tecla es de las aplicaciones.",
         "system_screenshot": "macOS usa este atajo para las capturas de pantalla."
-      }
+      },
+      "declined": "Tu escritorio no asignó este atajo. Permítelo en los ajustes de teclado de tu escritorio o añade allí un atajo que ejecute:",
+      "stuck": "rein no pudo liberar el atajo anterior. Ya no hace nada, pero sus teclas siguen ocupadas hasta que reinicies rein.",
+      "boundAs": "Tu escritorio lo asignó como {{trigger}}. Cada captura abre su selector de ventanas.",
+      "altGr": "En teclados con AltGr, Ctrl+Alt es AltGr, así que este atajo puede impedir escribir algún carácter. Si pasa, elige uno sin Alt."
     },
     "permissions": {
       "screen_recording": {
@@ -1803,7 +1809,13 @@
       "load": "No se pudieron leer los ajustes de captura de ventanas.",
       "save": "No se pudieron guardar los ajustes de captura de ventanas.",
       "request": "macOS no respondió. Abre los Ajustes del Sistema.",
-      "open": "No se pudieron abrir los Ajustes del Sistema."
+      "open": "No se pudieron abrir los Ajustes del Sistema.",
+      "saveOff": "No se pudieron guardar los ajustes de captura. Ahora está desactivada, pero podría volver a activarse al reiniciar rein."
+    },
+    "privacy": {
+      "upload": "Como cualquier archivo que adjuntas, una captura se sube al ordenador de tu borrador en cuanto se añade al borrador, antes de enviar.",
+      "appText": "El texto de la app es lo que la app comparte con las herramientas de accesibilidad: etiquetas, botones, campos y la parte de un documento que está en pantalla. Puede incluir texto que la imagen no muestra, como enlaces de una página fuera de la pantalla. Los campos de contraseña nunca se leen.",
+      "wayland": "El selector de tu escritorio decide qué muestra la imagen: una ventana, un área o toda la pantalla. GNOME además guarda su propia copia de cada captura en tu carpeta Imágenes."
     }
   }
 }

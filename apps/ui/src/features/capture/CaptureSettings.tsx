@@ -24,7 +24,7 @@ import {
 } from "@/lib/platform/windowCapture";
 import { setUi } from "@/lib/store/appStore";
 
-import { type CaptureShortcutCheck, checkCaptureShortcut } from "./shortcut";
+import { type CaptureShortcutCheck, checkCaptureShortcut, reserveCaptureChord } from "./shortcut";
 
 const DANGER = { color: "var(--danger)" } as const;
 
@@ -90,16 +90,25 @@ function ShortcutField({
   }, [recording, onSave]);
 
   const enabled = status.settings.enabled;
+  const shortcutError = enabled ? status.shortcut_error : null;
+  // On Windows, Ctrl+Alt is AltGr on many layouts.
+  const altGr = status.platform === "windows" && binding.split("+").includes("alt");
   const hint =
     error ??
     (recording
       ? t("shortcuts.pressNew")
-      : enabled && status.shortcut_error === "taken"
+      : shortcutError === "taken"
         ? t("capture.shortcut.taken")
-        : status.registrar === "portal"
-          ? t("capture.shortcut.portal")
-          : t("capture.shortcut.hint"));
-  const alarming = error !== null || (enabled && status.shortcut_error === "taken");
+        : shortcutError === "stuck"
+          ? t("capture.shortcut.stuck")
+          : enabled && status.bound_trigger
+            ? t("capture.shortcut.boundAs", { trigger: status.bound_trigger })
+            : status.registrar === "portal"
+              ? t("capture.shortcut.portal")
+              : altGr
+                ? `${t("capture.shortcut.hint")} ${t("capture.shortcut.altGr")}`
+                : t("capture.shortcut.hint"));
+  const alarming = error !== null || shortcutError === "taken" || shortcutError === "stuck";
 
   return (
     <div className="q-field">
@@ -265,40 +274,70 @@ export function CaptureSettings() {
     };
   }, [t]);
 
-  // Coming back from System Settings: read the permissions again.
+  // Coming back from System Settings: read the permissions again. The
+  // portal's answer arrives on its own: read the status when it does.
   useEffect(() => {
     if (!bridge) return;
-    const refresh = () => {
-      if (document.visibilityState === "hidden") return;
+    let cancelled = false;
+    let stop: (() => void) | null = null;
+    const read = () =>
       void bridge
         .status()
-        .then(setStatus)
+        .then((next) => {
+          if (!cancelled) setStatus(next);
+        })
         .catch(() => undefined);
+    const refresh = () => {
+      if (document.visibilityState !== "hidden") read();
     };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
+    void bridge.onStatus(read).then((unlisten) => {
+      if (cancelled) unlisten();
+      else stop = unlisten;
+    });
     return () => {
+      cancelled = true;
+      stop?.();
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [bridge]);
 
+  // While capture is on, no rein command may take its chord.
+  useEffect(() => {
+    if (status) reserveCaptureChord(status);
+  }, [status]);
+
   const save = useCallback(
     async (patch: Partial<Settings>): Promise<string | null> => {
       if (!bridge || !status) return null;
       setError(null);
+      const next = { ...status.settings, ...patch };
+      // A rein command on the chord would stop working once it is global.
+      if (next.enabled && !status.settings.enabled) {
+        const check = checkCaptureShortcut(next.shortcut, isApplePlatform);
+        if (!check.ok) {
+          setError(problemText(check));
+          return null;
+        }
+      }
       try {
-        setStatus(
-          await bridge.set(
-            { ...status.settings, ...patch },
-            i18n.t("settings:capture.portalLabel"),
-          ),
-        );
+        setStatus(await bridge.set(next, i18n.t("settings:capture.portalLabel")));
         return null;
       } catch (cause) {
         const problem = shortcutProblemOf(cause);
         if (problem) return i18n.t(`settings:capture.shortcut.problems.${problem}`);
-        setError(t("capture.errors.save"));
+        // Turning something off applies even when the save failed; show
+        // what the shell runs with now.
+        const turningOff =
+          (status.settings.enabled && !next.enabled) ||
+          (status.settings.include_app_text && !next.include_app_text);
+        setError(t(turningOff ? "capture.errors.saveOff" : "capture.errors.save"));
+        void bridge
+          .status()
+          .then(setStatus)
+          .catch(() => undefined);
         return null;
       }
     },
@@ -367,9 +406,15 @@ export function CaptureSettings() {
           </div>
         </div>
         <ShortcutField status={status} onSave={saveShortcut} />
-        {settings.enabled && status.shortcut_error === "portal_unavailable" ? (
+        {settings.enabled &&
+        (status.shortcut_error === "portal_unavailable" || status.shortcut_error === "declined") ? (
           <p className="desc" role="note">
-            {t("capture.shortcut.portalUnavailable")} <code>{CAPTURE_COMMAND}</code>
+            {t(
+              status.shortcut_error === "declined"
+                ? "capture.shortcut.declined"
+                : "capture.shortcut.portalUnavailable",
+            )}{" "}
+            <code>{CAPTURE_COMMAND}</code>
           </p>
         ) : null}
         <div className="q-field">
@@ -395,6 +440,15 @@ export function CaptureSettings() {
             {error}
           </p>
         ) : null}
+      </div>
+      <div className="q-group">
+        <h2>{t("capture.groups.privacy")}</h2>
+        <p className="desc">{t("capture.privacy.upload")}</p>
+        {status.platform === "wayland" ? (
+          <p className="desc">{t("capture.privacy.wayland")}</p>
+        ) : (
+          <p className="desc">{t("capture.privacy.appText")}</p>
+        )}
       </div>
       <PermissionsGroup status={status} bridge={bridge} onStatus={setStatus} />
     </div>
