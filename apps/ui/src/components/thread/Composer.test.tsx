@@ -3381,7 +3381,9 @@ describe("Thread goals (ADR-144)", () => {
     unmount();
     renderComposer({
       harness: "claude_code",
-      goal: { ...activeGoal, driver: "harness", turns: 0, turn_cap: undefined },
+      goal: (({ turn_cap: _cap, ...rest }) => ({ ...rest, driver: "harness" as const, turns: 0 }))(
+        activeGoal,
+      ),
     });
     const claude = screen.getByRole("region", { name: "Goal" });
     expect(within(claude).queryByRole("button", { name: "Pause the goal" })).toBeNull();
