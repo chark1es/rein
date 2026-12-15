@@ -71,6 +71,24 @@ pub fn goal_of_item(item_id: &str) -> Option<&str> {
         .map(|(goal_id, _)| goal_id)
 }
 
+const GOAL_CONTROL_PREFIX: &str = "item_goalctl_";
+
+/// The transcript id of a command rein sends to the harness's own goal
+/// feature for the goal `goal_id` (Claude Code's `/goal clear`). Unlike a
+/// goal's prompt, it is never obsolete: the harness must hear it whatever
+/// the thread's goal is by the time it runs.
+pub fn control_item_id(goal_id: &str) -> String {
+    format!(
+        "{GOAL_CONTROL_PREFIX}{goal_id}_{}",
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// Whether `item_id` names a command for the harness's own goal feature.
+pub fn is_control_item(item_id: &str) -> bool {
+    item_id.starts_with(GOAL_CONTROL_PREFIX)
+}
+
 /// Who would drive a goal on `harness`, or `None` when it has no goals.
 /// `native` is whether the harness lists its own `/goal` command.
 pub fn driver_for(harness: HarnessKind, native: bool) -> Option<GoalDriver> {
@@ -154,6 +172,27 @@ pub fn resumed(goal: &ThreadGoal, now: DateTime<Utc>) -> ThreadGoal {
         updated_at: now,
         ..goal.clone()
     }
+}
+
+/// `goal` once its thread moved to another harness, or `None` when nothing
+/// changes (a met goal is a record). The old harness's session, and any goal
+/// it kept, is gone, so rein drives the goal from here: an active one is
+/// paused for the person to resume on the new harness.
+pub fn after_switch(goal: &ThreadGoal, now: DateTime<Utc>) -> Option<ThreadGoal> {
+    if goal.status == GoalStatus::Met {
+        return None;
+    }
+    let moved = ThreadGoal {
+        driver: GoalDriver::Rein,
+        turn_cap: Some(goal.turn_cap.unwrap_or(GOAL_TURN_CAP)),
+        updated_at: now,
+        ..goal.clone()
+    };
+    Some(if goal.is_active() {
+        halted(&moved, GoalStatus::Paused, GoalHalt::HarnessSwitched, now)
+    } else {
+        moved
+    })
 }
 
 /// The prompt that starts rein's loop on a goal.

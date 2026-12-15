@@ -1974,6 +1974,13 @@ struct ThreadRecord {
     goal_held: bool,
     /// When a held goal's thread stopped waiting with nothing running.
     goal_released_at: Option<DateTime<Utc>>,
+    /// The tick sent a held goal's next turn and its answer is not in yet:
+    /// the hold stays (the thread reads as working) but is not sent twice.
+    goal_resuming: bool,
+    /// Restored with an active goal rein drives and nothing to continue it:
+    /// the first tick decides whether it waits with its thread or pauses,
+    /// once the waits a restart keeps are attached (ADR-144).
+    goal_restart_check: bool,
     /// The person's own words in the last message the harness took (a
     /// turn's prompt or a steer), when it carried attachments; `None` after
     /// one without. A suggestion that repeats them is not offered: taking it
@@ -2066,6 +2073,9 @@ struct ActiveTurn {
     /// The last assistant message this turn ended, so the goal's verdict
     /// line can be read after the text moved to its item (ADR-144).
     last_reply: String,
+    /// The harness reported an error during this turn. The error is its own
+    /// commit, before the turn ends, so the goal reads it here (ADR-144).
+    failed: bool,
 }
 
 impl ActiveTurn {
@@ -2287,6 +2297,7 @@ fn held_goal_still_due(record: &ThreadRecord, dispatch: &GoalDispatch) -> bool {
     record.active.is_none()
         && record.meta.queued.is_empty()
         && !record.closed
+        && !record.state.is_settled()
         && current.is_some_and(|goal| {
             goal.is_active()
                 && goal.driver == rein_protocol::GoalDriver::Rein
@@ -4365,12 +4376,40 @@ impl ThreadRecord {
             provider: false,
             provider_inside: false,
             last_reply: String::new(),
+            failed: false,
         });
         self.last_turn_id = Some(turn_id);
         // The turn that starts now drives a held goal on (ADR-144).
         self.goal_held = false;
+        self.goal_resuming = false;
         self.goal_released_at = None;
         dispatch
+    }
+
+    /// Whether rein pursues the thread's goal itself: active, on rein's loop.
+    fn goal_pursued(&self) -> bool {
+        self.meta
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.is_active() && goal.driver == rein_protocol::GoalDriver::Rein)
+    }
+
+    /// Whether a held goal's next turn is still to come with nothing running
+    /// or queued (ADR-144): the thread reads as working through that gap.
+    fn goal_resume_pending(&self) -> bool {
+        self.goal_held
+            && self.goal_pursued()
+            && self.active.is_none()
+            && self.meta.queued.is_empty()
+    }
+
+    /// Ends a goal's hold, and anything the tick had on the way for it. The
+    /// next tick publishes the thread as it is now.
+    fn end_goal_hold(&mut self) {
+        self.goal_held = false;
+        self.goal_resuming = false;
+        self.goal_released_at = None;
+        self.quiet_since_epoch = None;
     }
 
     /// Removes every prompt rein queued for a goal (ADR-144): a pause, a
@@ -7625,6 +7664,8 @@ impl ThreadManager {
             goal_skip_turn: None,
             goal_held: false,
             goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -7929,6 +7970,8 @@ impl ThreadManager {
             goal_skip_turn: None,
             goal_held: false,
             goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -8500,6 +8543,8 @@ impl ThreadManager {
             goal_skip_turn: None,
             goal_held: false,
             goal_released_at: None,
+            goal_resuming: false,
+            goal_restart_check: false,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -9952,7 +9997,21 @@ impl ThreadManager {
                 Some(dispatch) => {
                     record.meta.goal = dispatch.goal.clone();
                     record.drop_goal_prompts();
-                    record.meta.queued.insert(0, row);
+                    // Behind a command to the harness's own goal still
+                    // waiting (a `/goal clear`): that one is for the goal
+                    // this command replaces, so it goes first.
+                    let at = record
+                        .meta
+                        .queued
+                        .iter()
+                        .take_while(|entry| {
+                            entry
+                                .item_id
+                                .as_deref()
+                                .is_some_and(crate::goals::is_control_item)
+                        })
+                        .count();
+                    record.meta.queued.insert(at, row);
                 }
                 None => record.meta.queued.push(row),
             }
@@ -11550,8 +11609,17 @@ impl ThreadManager {
             .link_facts
             .get()
             .is_some_and(|source| source.is_watched(thread_id));
-        let released = handle.lock().await.waits.release();
-        if !released && !watched {
+        let (released, goal_paused) = {
+            let mut record = handle.lock().await;
+            let released = record.waits.release();
+            // A goal rein drives would start its next turn once the wait
+            // ends: the person's Stop pauses it (ADR-144).
+            let goal_paused = self
+                .pause_goal_for_person(&mut record, rein_protocol::GoalHalt::Interrupted)
+                .await?;
+            (released, goal_paused)
+        };
+        if !released && !watched && !goal_paused {
             return Err(ManagerError::Conflict(format!(
                 "thread {thread_id} has no running turn and nothing to stop waiting for"
             )));
@@ -12036,10 +12104,24 @@ impl ThreadManager {
             if legacy {
                 domain.push(ThreadEvent::Visited { at: now });
             }
+            // A goal rein drives is paused with the settle, in the same
+            // write: a settled thread is put away, and the goal's next turn
+            // would bring it back as a paid run (ADR-144).
+            let previous_goal = record.meta.goal.clone();
+            if let Some(paused) =
+                self.inner
+                    .goal_paused_by_person(&record, rein_protocol::GoalHalt::Paused, now)
+            {
+                record.meta.goal = Some(paused);
+                if record.drop_goal_prompts() {
+                    record.note_queue_change();
+                }
+            }
             let (summary, _) = match self.inner.emit(&mut record, domain, Vec::new()).await {
                 Ok(emitted) => emitted,
                 Err(error) => {
                     // Nothing was stored, so the cancelled rows come back.
+                    record.meta.goal = previous_goal;
                     if record.meta.queued.len() != previous_queue.len() {
                         record.meta.queued = previous_queue;
                         record.note_queue_change();
@@ -12047,6 +12129,7 @@ impl ThreadManager {
                     return Err(error);
                 }
             };
+            record.end_goal_hold();
             // Still under the record lock a watch start takes, so a watch
             // started after this settle is refused rather than ended later.
             self.inner.end_watches(thread_id);
@@ -12755,6 +12838,17 @@ impl ThreadManager {
             record.meta.context = None;
             // The old harness's prediction is not the new one's (ADR-143).
             record.suggested_prompt = None;
+            // The goal's driver went with the old session (Claude Code's own
+            // goal lives in it): rein drives it from here, and an active one
+            // pauses for the person to resume on the new harness (ADR-144).
+            if let Some(moved) = record
+                .meta
+                .goal
+                .as_ref()
+                .and_then(|goal| crate::goals::after_switch(goal, now))
+            {
+                record.meta.goal = Some(moved);
+            }
             let domain = vec![ThreadEvent::HarnessSwitched {
                 from,
                 to: plan.harness,
@@ -12781,6 +12875,8 @@ impl ThreadManager {
                     return Err(error);
                 }
             };
+            // Nothing the old harness's goal waited for starts a turn now.
+            record.end_goal_hold();
             let generation = match &record.session {
                 SessionSlot::Live { generation, .. } => Some(*generation),
                 SessionSlot::None | SessionSlot::Starting(_) => None,
@@ -15981,6 +16077,8 @@ impl Inner {
                 goal_skip_turn: None,
                 goal_held: false,
                 goal_released_at: None,
+                goal_resuming: false,
+                goal_restart_check: false,
                 attachment_prompt: None,
                 queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
@@ -16185,6 +16283,7 @@ impl Inner {
                     provider: false,
                     provider_inside: false,
                     last_reply: String::new(),
+                    failed: false,
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -16197,14 +16296,9 @@ impl Inner {
                 tracing::warn!(%error, "could not save a recovered steer claim");
             }
 
-            // An active goal with nothing left to continue it is paused, not
-            // left reading active over an idle thread (ADR-144).
-            let now = self.now();
-            if self.halt_goal_after_restart(&mut record, now)
-                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
-            {
-                tracing::warn!(%error, "could not record a goal a restart halted");
-            }
+            // An active goal rein drives is looked at again on the first
+            // tick, once the waits a restart keeps are attached (ADR-144).
+            record.goal_restart_check = record.goal_pursued();
 
             record.last_signature = Some(record.signature(&self.options.settings, self.now()));
             self.threads.lock().await.insert(
@@ -20960,7 +21054,8 @@ impl Inner {
                             "dropped a late error from a detached session"
                         );
                     } else {
-                        if record.active.is_some() {
+                        if let Some(active) = record.active.as_mut() {
+                            active.failed = true;
                             domain.push(ThreadEvent::FailureRaised { at: now });
                         }
                         wire.push(Event::Error {
@@ -23112,7 +23207,9 @@ impl Inner {
         // its watches are ending.
         let settled = record.state.is_settled();
         let waits = if settled { Vec::new() } else { waits };
-        let held = !settled && (watched || !waits.is_empty());
+        // A held goal's next turn on the way keeps the thread working, so
+        // the wait's end never reads as finished before it (ADR-144).
+        let held = !settled && (watched || !waits.is_empty() || record.goal_resume_pending());
         record.waits.publish(waits);
         record.state.set_background_work(held, now) && !held
     }
@@ -23361,6 +23458,12 @@ impl Inner {
             }
             let mut record = handle.lock().await;
             let now = self.now();
+            if std::mem::take(&mut record.goal_restart_check)
+                && self.settle_goal_after_restart(&mut record, now)
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not record a goal a restart halted");
+            }
             if self.held_goal_due(&mut record, now) {
                 goals_due.push(record.meta.thread_id.clone());
             }

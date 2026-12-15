@@ -66,6 +66,9 @@ pub enum GoalHalt {
     /// rein restarted while the goal was active and nothing was left to
     /// continue it. Resuming keeps its turn count.
     Restarted,
+    /// The person moved the thread to another harness while the goal was
+    /// active. Resuming pursues it on the new one.
+    HarnessSwitched,
 }
 
 /// A thread's goal as its summary carries it (ADR-144).
