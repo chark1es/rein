@@ -203,7 +203,7 @@ mod tests {
             (moved.remote_port, moved.daemon_key.as_str()),
             (48123, added.daemon_key.as_str())
         );
-        assert_eq!(of(&moved), [paired.clone()]);
+        assert_eq!(of(&moved), std::slice::from_ref(&paired));
 
         // Another daemon answers there now: refused, so nothing it holds
         // drops out of `keys`, revoke and Remove.
