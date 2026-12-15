@@ -166,6 +166,8 @@
       "closeDialog": "ダイアログを閉じる、または戻る",
       "acceptSuggestion": "候補のプロンプトを使う",
       "dismissSuggestion": "候補のプロンプトを閉じる"
-    }
+    },
+    "everywhere": "どのアプリでも",
+    "captureWindow": "ウィンドウをキャプチャ"
   }
 }

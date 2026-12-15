@@ -166,6 +166,8 @@
       "closeDialog": "Close a dialog or go back",
       "acceptSuggestion": "Use the suggested prompt",
       "dismissSuggestion": "Dismiss the suggested prompt"
-    }
+    },
+    "everywhere": "In any app",
+    "captureWindow": "Capture a window"
   }
 }

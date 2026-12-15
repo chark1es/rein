@@ -24,6 +24,7 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import { useCaptureSlot } from "@/features/capture/target";
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
@@ -398,6 +399,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const consumedRestore = useRef<number | null>(null);
   const newThreadOpen = useApp((state) => state.ui.newThreadOpen);
   useAttachShortcut(attachments.openPicker, !newThreadOpen);
+  // A window capture (ADR-154) goes to this draft unless New thread is open.
+  useCaptureSlot(
+    threadTrayKey(summary.host, summary.thread_id),
+    !newThreadOpen,
+    writable,
+    attachReason,
+  );
 
   const autosize = () => {
     const element = ref.current;

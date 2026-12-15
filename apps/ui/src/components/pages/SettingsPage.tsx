@@ -17,6 +17,7 @@ import {
   MachineColorsSection,
   ThemePicker,
 } from "@/features/appearance/AppearanceSettings";
+import { CaptureSettings } from "@/features/capture/CaptureSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
@@ -1124,6 +1125,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   notifications: NotificationsForm,
   chat: ChatForm,
   voice: VoiceSettings,
+  capture: CaptureSettings,
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,

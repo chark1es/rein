@@ -667,5 +667,24 @@
     "failed_pin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドをピン留めしました",
     "failed_unpin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドのピン留めを外しました",
     "failedOn_other": "{{computer}} の {{count, number}} 件のスレッドは変わりませんでした。"
+  },
+  "capture": {
+    "attached": "ウィンドウを添付しました",
+    "attachedFrom": "{{app}} のウィンドウを添付しました",
+    "textNotPermitted": "アプリのテキストにはアクセシビリティの権限が必要なため、画像だけを添付しました。",
+    "textUnavailable": "このアプリはテキストを公開していないため、画像だけを添付しました。",
+    "notAttached": "キャプチャは添付されませんでした",
+    "noDraft": "添付先の下書きが開かれませんでした。",
+    "computerChanged": "添付先のコンピュータが切り替わったか、接続が切れました。",
+    "trayFull": "下書きの添付ファイルが上限に達しています。",
+    "pickProject": "キャプチャしたウィンドウのプロジェクトを選んでください",
+    "openSettings": "設定",
+    "errors": {
+      "own_window": "キャプチャしたいウィンドウに切り替えてから、ショートカットを押してください。",
+      "no_window": "前面にキャプチャできるウィンドウがありません。",
+      "screen_permission": "ウィンドウをキャプチャするには、rein に画面収録の権限が必要です。",
+      "unsupported": "このコンピュータではウィンドウをキャプチャできません。",
+      "failed": "ウィンドウをキャプチャできませんでした。"
+    }
   }
 }

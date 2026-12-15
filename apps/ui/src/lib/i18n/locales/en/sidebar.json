@@ -480,7 +480,8 @@
       "access": "Sharing & access",
       "memory": "Memory",
       "voice": "Voice",
-      "projects": "Projects"
+      "projects": "Projects",
+      "capture": "Window capture"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",

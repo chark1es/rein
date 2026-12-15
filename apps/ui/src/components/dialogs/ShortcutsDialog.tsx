@@ -9,8 +9,9 @@ import {
 } from "@/components/ui/dialog";
 import { ENTER, ESC, KeyCaps, SHIFT, ShortcutCaps } from "@/components/ui/kbd";
 
+import { useCaptureShortcut } from "@/features/capture/useCaptureShortcut";
 import { commandGroupName, commandName } from "@/lib/keybindingLabels";
-import { COMMAND_GROUPS, COMMANDS } from "@/lib/keybindings";
+import { COMMAND_GROUPS, COMMANDS, chordKeys } from "@/lib/keybindings";
 import { closeShortcuts, navigate, useApp } from "@/lib/store/appStore";
 
 type TypingKey =
@@ -47,6 +48,8 @@ const TYPING: Array<[TypingKey, string[]]> = [
 export function ShortcutsDialog() {
   const open = useApp((state) => state.ui.shortcutsOpen);
   const { t } = useTranslation(["commands", "settings"]);
+  // The desktop app's one global shortcut (ADR-154), while capture is on.
+  const captureShortcut = useCaptureShortcut(open);
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : closeShortcuts())}>
@@ -120,6 +123,23 @@ export function ShortcutsDialog() {
               })}
             </dl>
           </section>
+          {captureShortcut ? (
+            <section className="flex flex-col gap-1">
+              <h3 className="m-0 text-xs font-medium text-muted-foreground">
+                {t("shortcutsDialog.everywhere")}
+              </h3>
+              <dl className="m-0 divide-y divide-border">
+                <div className="flex h-8 items-center justify-between gap-2">
+                  <dt className="truncate text-sm text-fg-2">
+                    {t("shortcutsDialog.captureWindow")}
+                  </dt>
+                  <dd className="m-0 shrink-0">
+                    <KeyCaps value={chordKeys(captureShortcut).join(" ")} />
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          ) : null}
         </DialogBody>
       </DialogContent>
     </Dialog>

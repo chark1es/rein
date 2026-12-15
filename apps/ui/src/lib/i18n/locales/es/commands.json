@@ -166,6 +166,8 @@
       "closeDialog": "Cerrar un diálogo o volver",
       "acceptSuggestion": "Usar la indicación sugerida",
       "dismissSuggestion": "Descartar la indicación sugerida"
-    }
+    },
+    "everywhere": "En cualquier aplicación",
+    "captureWindow": "Capturar una ventana"
   }
 }

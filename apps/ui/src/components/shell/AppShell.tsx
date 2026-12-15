@@ -44,6 +44,7 @@ import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
+import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
@@ -130,6 +131,8 @@ export function AppShell() {
   // Closing the desktop window only hides or minimizes it; Ctrl+Q quits on
   // Windows and Linux, where there is no app menu to carry it.
   useDesktopQuitShortcut();
+  // The desktop shell's window captures land in the draft on screen (ADR-154).
+  useWindowCapture();
   useUnreadTabTitle();
   // A fresh desktop install opens the Welcome page once (ADR-116).
   useFirstRunWelcome();

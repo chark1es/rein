@@ -667,5 +667,24 @@
     "failed_pin_other": "{{count, number}} 个对话中有 {{done, number}} 个已置顶",
     "failed_unpin_other": "{{count, number}} 个对话中有 {{done, number}} 个已取消置顶",
     "failedOn_other": "{{computer}} 上有 {{count, number}} 个对话没有变化。"
+  },
+  "capture": {
+    "attached": "已附加窗口",
+    "attachedFrom": "已附加 {{app}} 窗口",
+    "textNotPermitted": "读取应用文本需要辅助功能权限，因此只附加了画面。",
+    "textUnavailable": "该应用没有提供文本，因此只附加了画面。",
+    "notAttached": "截取未附加",
+    "noDraft": "没有为它打开草稿。",
+    "computerChanged": "它所属的电脑已切换或断开连接。",
+    "trayFull": "草稿的附件已达上限。",
+    "pickProject": "为截取的窗口选择一个项目",
+    "openSettings": "设置",
+    "errors": {
+      "own_window": "请先切换到要截取的窗口，再按快捷键。",
+      "no_window": "前台没有可截取的窗口。",
+      "screen_permission": "rein 需要屏幕录制权限才能截取窗口。",
+      "unsupported": "这台电脑无法截取窗口。",
+      "failed": "无法截取该窗口。"
+    }
   }
 }

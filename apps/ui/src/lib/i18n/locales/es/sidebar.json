@@ -495,7 +495,8 @@
       "access": "Compartir y acceso",
       "memory": "Memoria",
       "voice": "Voz",
-      "projects": "Proyectos"
+      "projects": "Proyectos",
+      "capture": "Captura de ventanas"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",

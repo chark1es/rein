@@ -38,6 +38,7 @@ import {
   useAttachmentDrafts,
   useAttachShortcut,
 } from "@/features/attachments/use-attachments";
+import { useCaptureSlot } from "@/features/capture/target";
 import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
 import {
   probeAcpAgent,
@@ -763,6 +764,13 @@ export function NewThreadView() {
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
+  // A window capture (ADR-154) goes to this draft while it is open.
+  useCaptureSlot(
+    newThreadTrayKey(boundHost, workspace),
+    open,
+    !offline && Boolean(boundHost),
+    offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
+  );
   // Files dragged onto the draft attach, as in a thread's composer.
   const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
 

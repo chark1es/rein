@@ -1723,5 +1723,62 @@
       "none": "None"
     },
     "withdraw": "Withdraw approval"
+  },
+  "capture": {
+    "title": "Window capture",
+    "lead": "Press a shortcut in any app to attach a picture of its window to your draft, with the app's name and the window's title.",
+    "desktopOnly": "Window capture is part of the rein desktop app. Open rein on your computer to use it.",
+    "x11": "Window capture needs a Wayland session. X11 desktops aren't supported.",
+    "unsupported": "This computer can't capture windows.",
+    "groups": {
+      "capture": "Capture",
+      "permissions": "Permissions"
+    },
+    "enable": "Capture windows",
+    "enableHint": "Off until you turn it on. rein comes to the front with the picture in your draft.",
+    "appText": "Include app text",
+    "appTextHint": "Also attach the text the app shares with accessibility tools. Not every app shares it, and a slow app is skipped.",
+    "appTextWayland": "Wayland doesn't let apps read other windows' text, so only the picture is attached.",
+    "portalLabel": "Capture a window into rein",
+    "shortcut": {
+      "label": "Shortcut",
+      "hint": "Works in any app while rein is running.",
+      "portal": "Your desktop asks you to confirm it the first time and may let you change it. Each capture opens its window picker.",
+      "portalUnavailable": "Your desktop doesn't let apps add shortcuts. Add one in your desktop's keyboard settings that runs:",
+      "taken": "Another app already uses this shortcut. Choose another.",
+      "change": "Change the window capture shortcut, now {{shortcut}}",
+      "recording": "Press the new window capture shortcut",
+      "inApp": "{{command}} already uses this shortcut in rein.",
+      "problems": {
+        "malformed": "Use Cmd or Ctrl with Shift or Alt and one key.",
+        "unsupported_key": "Use a letter, a number or F1–F12.",
+        "needs_second_modifier": "Add Shift or Alt: Cmd or Ctrl with one key belongs to apps.",
+        "system_screenshot": "macOS uses this shortcut for screenshots."
+      }
+    },
+    "permissions": {
+      "screen_recording": {
+        "label": "Screen Recording",
+        "granted": "Allowed. rein can capture windows.",
+        "needed": "Needed to capture windows."
+      },
+      "accessibility": {
+        "label": "Accessibility",
+        "granted": "Allowed. rein can read app text.",
+        "needed": "Needed only for app text."
+      },
+      "allowed": "Allowed",
+      "ask": "Allow…",
+      "openSettings": "Open System Settings",
+      "macosNote": "macOS asks only once. If you said no, turn rein on in System Settings → Privacy & Security. macOS may ask you to quit and reopen rein.",
+      "windows": "Windows needs no permission to capture windows.",
+      "wayland": "Each capture goes through your desktop's screenshot picker, where you choose the window."
+    },
+    "errors": {
+      "load": "Couldn't read the window capture settings.",
+      "save": "Couldn't save the window capture settings.",
+      "request": "macOS didn't answer. Open System Settings instead.",
+      "open": "Couldn't open System Settings."
+    }
   }
 }
