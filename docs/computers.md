@@ -115,7 +115,10 @@ phone and the web app don't offer this.
   is running there, rein replaces and restarts it only while no turn is running there, as
   `reind update` does; if one is (or reind doesn't say), rein leaves it as it is and asks you to
   add the computer again when the turn has finished. reind on that computer checks this itself,
-  again right before it restarts, and finds a service you set up on another port. Otherwise this app downloads the release,
+  again right before it restarts, and finds a service you set up on another port or data folder.
+  It restarts that service as you set it up, never rewriting it: its port, data folder and
+  anything else you set stay as they were (when the service runs reind from another path, the
+  new reind is put there too). Otherwise this app downloads the release,
   checks its signature exactly as `reind update` does, copies it to `~/.rein/bin` and checks it
   again there. It never
   installs a binary that isn't signed, so a development build of the app can only add computers
@@ -130,7 +133,9 @@ phone and the web app don't offer this.
   its threads in the one inbox.
 - **Pair again** shows when the computer refused this app (you revoked it there, or the first
   pairing didn't finish); the row says so instead of "Connecting". It pairs with a new key and
-  then revokes the one it replaced on that computer. This app uses keys of its own for each
+  then revokes the one it replaced on that computer. If a different rein answers there now
+  (its data folder was reset, or another rein service took the port), Pair again says so and
+  changes nothing: remove the computer, then add it again. This app uses keys of its own for each
   computer added over SSH, so **Remove** revokes every key it paired with that computer there
   (another alias of the same computer stays paired), closes the tunnel and forgets it here, its
   saved threads included; rein stays installed there. A computer that is also signed in to your
@@ -141,7 +146,10 @@ phone and the web app don't offer this.
   key a Remove couldn't. If your keychain is locked or won't let rein read a key, **Remove** and
   **Pair again** stop and change nothing: unlock it and try again.
 - **This computer** shows only once rein has checked that the connection is to the desktop
-  you're on. It never shows for a computer you paired on your network or one added over SSH.
+  you're on. It never shows for a computer you paired on your network or one added over SSH. If
+  you reset rein's data folder while the app runs, it shows again once rein reconnects.
+- **Demo mode** starts no SSH tunnel: computers you added over SSH stay closed until you leave the
+  demo.
 
 ## Naming a computer
 

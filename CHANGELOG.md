@@ -17,8 +17,9 @@ All notable changes to rein are recorded here. The format follows
   paired with the computer and closes the tunnel; a key it couldn't revoke is remembered and
   revoked when you add the computer again.
   It says when rein would stop while you're signed out of the computer (`loginctl
-  enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. Linux and
-  macOS computers. See docs/computers.md (ADR-142).
+  enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. A rein
+  service you set up there on another port or data folder is restarted as you set it up, and
+  demo mode opens no tunnel. Linux and macOS computers. See docs/computers.md (ADR-142).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it

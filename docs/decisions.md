@@ -10710,11 +10710,18 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
 5. **Start it, on the host, in one step.** The desktop makes one SSH call: `reind pair --ssh
    --upgrade`, run by the reind it chose (the staged release with `--install-to
    ~/.rein/bin/reind`, or one already there). reind on the host resolves the daemon that would
-   restart the way `reind update` does (`UpdateTarget`: the registered unit, plist or task and
-   its own bind, a custom `--bind` included; with no service, the command's bind), and the
-   pairing is minted for that endpoint. A daemon at least as new answers and is left alone. A
-   stopped one is started (`reind service install`, or `nohup reind serve` where no service
-   manager runs). An older one is restarted only while it is idle, by the rule `reind update`
+   restart the way `reind update` does (`UpdateTarget`: the registered unit, plist or task, with
+   its own bind and data folder from its arguments or environment; with no service, the
+   command's own). A daemon at least as new answers and is left alone. A registered service is
+   never rewritten: the new reind is also put at the path its unit, plist or task runs (one
+   rename through a copy beside it, when that is another file), and only `reind service
+   restart` runs, so a custom `--bind`, `REIN_BIND`, data folder or anything else the person set
+   there stays as it was; a stopped launch agent that will not restart as it is falls back to
+   `service install`. With no service, a stopped daemon is started (`reind service install`, or
+   `nohup reind serve` where no service manager runs). After a start or restart the service is
+   resolved again, so the pairing waits for and is minted on the endpoint, and written to the
+   data folder, that the daemon now runs with, under that daemon's own key, never the SSH
+   login's defaults. An older one is restarted only while it is idle, by the rule `reind update`
    uses (`state_refusal`): a turn in flight, a health answer that does not say, an active service
    that does not answer, or a service that cannot be verified is busy. The daemon is probed
    before the staged release moves into place and probed again right before the start or
@@ -10739,8 +10746,11 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
    gives the person the whole account there; with no `--scope` it grants the safe default, as
    `pair --direct` does. It lives two minutes.
 7. **The tunnel is the shell's.** Each computer gets an `ssh -N -L 127.0.0.1:<port>:<daemon>`
-   process, bound to this computer's loopback only and with `ExitOnForwardFailure=yes`, started
-   with the app and stopped when the computer is removed or the app quits. It opts out of
+   process, bound to this computer's loopback only and with `ExitOnForwardFailure=yes`, stopped
+   when the computer is removed or the app quits. The shell starts none on its own: the normal
+   session asks for them (`ssh_forwards_run`) once the view knows it is not the demo, and demo
+   mode or the dev mock stops every one (`ssh_forwards_stop`), so no `ssh` reaches the person's
+   hosts behind a demo. It opts out of
    multiplexing (`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`): with the person's
    `ControlMaster auto` and `ControlPersist`, `ssh -N` would hand its forward to a background
    master and exit, the supervisor would redial onto new ports, and the forwards would outlive
@@ -10767,7 +10777,10 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
    add that fails there leaves nothing behind. **Pair again** is offered only on a computer that
    refused this device (its connection stopped on `unauthorized`, `forbidden` or `unsupported`
    while the tunnel is up; the row says so instead of "Connecting"). It mints a new pairing with
-   a fresh key and a fresh session; a new daemon key starts a new session.
+   a fresh key and a fresh session. A daemon whose Noise key is not the one the computer was
+   added with is a different rein (a second service, or a reset data folder): Pair again refuses
+   it (`daemon_changed`, "remove the computer, then add it again") and changes nothing, because
+   taking its key would put the first daemon's keys on the ledger out of reach.
 
    **Every key a computer may trust is on a ledger** (`ssh-keys.json` in the shell's config
    folder, `ssh/ledger.rs`). A new key's public half is written there, durably (a synced file,
@@ -10792,8 +10805,10 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
    the local connector's (the daemon token over a loopback WebSocket, never a pairing, so a
    pinned LAN pairing that is this device's way in never counts), and its hello's journal id
    (ADR-094) must be the one the desktop shell reads from the daemon it runs (`own_daemon`,
-   through `reind journal-id`, which opens the journal read-only). Otherwise, or while either
-   side cannot say, the controls hide and nothing is sent. The host name the QR and its warning
+   through `reind journal-id`, which opens the journal read-only). The shell keeps that id once
+   read and reads it again when the view met another one, so a data folder reset while the app
+   runs is proven at the next hello. Otherwise, or while either side cannot say, the controls
+   hide and nothing is sent. The host name the QR and its warning
    show comes from that same connection's hello. Demo mode and the dev mock never reach the
    native SSH bridge: there `sshShell()` is the mock or nothing, so no real computer is listed,
    dialed or forgotten. A computer that is also on the account (its daemon's hello names the same
@@ -10824,7 +10839,13 @@ remote link and kept armed; and an end-to-end test revokes a device's own key ov
 gets the answer, keeps another device's pairing, refuses the revoked key and pairs a fresh one.
 The host-side upgrade runs against a fake host that answers each probe in turn: an active service
 that does not answer, a daemon that turns busy between the binary's move and the restart, a
-service on a custom bind and one that cannot be verified. The ledger's tests cover a corrupt or
+service on a custom bind and one that cannot be verified; and end to end, through `pair --ssh`'s
+own flow, against a unit read by the real service code with a custom `REIN_BIND` and its own data
+folder: an idle upgrade restarts it as registered (the unit unchanged), the final health check
+answers on the custom port, and the offer is written to the service's folder under its daemon's
+key, for an upgrade and for a current daemon alike. The shell's forward set is tested with a
+saved computer and a fake `ssh`: a demo start spawns none, normal then demo kills them, demo then
+normal starts them once. The ledger's tests cover a corrupt or
 unreadable file (an error, never empty, never overwritten); the app's cover a locked keychain
 (Remove keeps the row and sends nothing), a first hello that timed out after the host took the
 key followed by Add and Remove (both keys revoked), a pinned LAN pairing labelled local with an
