@@ -1602,3 +1602,233 @@ impl Inner {
         self.persist_id(id.as_str()).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harnesses::HarnessCatalog;
+
+    /// This computer's own sign-ins, live until revoked.
+    #[derive(Default)]
+    struct Grants(std::sync::Mutex<std::collections::HashSet<String>>);
+
+    impl Grants {
+        fn allow(&self, family: &str) {
+            self.0.lock().expect("grants").insert(family.to_owned());
+        }
+
+        fn revoke(&self, family: &str) {
+            self.0.lock().expect("grants").remove(family);
+        }
+    }
+
+    impl crate::threads::GrantAuthority for Grants {
+        fn family_is_live(&self, family: &str) -> bool {
+            self.0.lock().expect("grants").contains(family)
+        }
+    }
+
+    fn studio() -> HostId {
+        HostId::new("host_studio")
+    }
+
+    /// The parent's computer, with its own sign-ins behind `grants`.
+    async fn parent_computer(grants: &Arc<Grants>) -> super::super::SubagentManager {
+        let catalog: Arc<dyn HarnessCatalog> =
+            Arc::new(crate::harnesses::StaticHarnessCatalog::new());
+        let threads = Arc::new(
+            crate::threads::ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::in_memory()
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::clone(&catalog),
+                HostId::new("host_laptop"),
+                crate::threads::ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("threads"),
+        );
+        threads.set_grant_authority(Arc::clone(grants) as Arc<dyn crate::threads::GrantAuthority>);
+        let data = std::env::temp_dir();
+        super::super::SubagentManager::in_memory(
+            threads,
+            catalog,
+            data,
+            super::super::SubagentOptions::default(),
+        )
+        .await
+        .expect("subagents")
+    }
+
+    /// A child this computer sent to Studio under `family`, running there.
+    async fn sent(manager: &super::super::SubagentManager, family: &str) -> SubagentId {
+        let id = SubagentId::new_uuid_v7();
+        let view = SubagentView {
+            subagent_id: id.clone(),
+            parent_thread_id: rein_protocol::ThreadId::new("th_parent"),
+            child_thread_id: None,
+            task: "reply".into(),
+            harness: HarnessKind::ClaudeCode,
+            host: studio(),
+            model: "default".into(),
+            isolation: rein_protocol::SubagentIsolation::Shared,
+            workspace_path: String::new(),
+            branch: None,
+            depth: 1,
+            state: SubagentState::Running,
+            agent_state: AgentState::Thinking,
+            progress: SubagentProgress::default(),
+            budget: Default::default(),
+            context: Default::default(),
+            credential: SubagentCredential {
+                label: "Studio's sign-in".into(),
+                shared_with_parent: false,
+            },
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            result: None,
+            remote: Some(SubagentRemote {
+                machine_id: None,
+                machine_name: "Studio".into(),
+                reachable: true,
+                last_seen: None,
+                native_subagents: Vec::new(),
+                subagents: Vec::new(),
+            }),
+            nested: None,
+        };
+        manager.inner.records.lock().await.insert(
+            id.as_str().to_owned(),
+            Record {
+                view,
+                created: std::time::Instant::now(),
+                turns_started: 0,
+                turns_completed: 0,
+                cancel_requested: false,
+                budget_error: None,
+                last_error: None,
+                finalizing: false,
+                repo: None,
+                worktree: None,
+                paused: Duration::ZERO,
+                paused_since: None,
+                origin: None,
+                stop_owed: false,
+                token_base: 0,
+                run_since: None,
+                run_grant: None,
+                sent_family: Some(family.to_owned()),
+                run_from: None,
+            },
+        );
+        id
+    }
+
+    fn asked(id: &SubagentId, family: &str) -> super::super::wire::RemoteConfirm {
+        super::super::wire::RemoteConfirm {
+            subagent_id: id.clone(),
+            grant_ref: super::super::wire::grant_ref(family),
+        }
+    }
+
+    async fn edit(
+        manager: &super::super::SubagentManager,
+        id: &SubagentId,
+        change: impl FnOnce(&mut Record),
+    ) {
+        let mut records = manager.inner.records.lock().await;
+        change(records.get_mut(id.as_str()).expect("record"));
+    }
+
+    /// Opus P1 r4: the parent's computer answers yes only for its own child
+    /// on that computer, still running, under exactly the grant asked about,
+    /// which its own store holds live right now.
+    #[tokio::test]
+    async fn the_parents_computer_confirms_only_a_live_run_under_its_grant() {
+        let grants = Arc::new(Grants::default());
+        grants.allow("family-a");
+        let manager = parent_computer(&grants).await;
+        let inner = &manager.inner;
+        let id = sent(&manager, "family-a").await;
+
+        // Yes: Studio, this child, its grant, live here.
+        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        // Another computer asking about it.
+        assert!(
+            !inner
+                .confirm_for_peer(&HostId::new("host_nas"), &asked(&id, "family-a"))
+                .await
+        );
+        // A grant it was not sent under, and a child it never sent.
+        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-b")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&SubagentId::new_uuid_v7(), "family-a"))
+                .await
+        );
+        // Stopped here (even before Studio heard).
+        edit(&manager, &id, |record| record.cancel_requested = true).await;
+        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        edit(&manager, &id, |record| record.cancel_requested = false).await;
+        // Its run ended.
+        edit(&manager, &id, |record| {
+            record.view.state = SubagentState::Completed;
+        })
+        .await;
+        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        edit(&manager, &id, |record| {
+            record.view.state = SubagentState::Running;
+        })
+        .await;
+        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        // A follow-up re-sent it under another grant: the old one's reference
+        // no longer confirms anything, the new one does.
+        grants.allow("family-c");
+        edit(&manager, &id, |record| {
+            record.sent_family = Some("family-c".into());
+        })
+        .await;
+        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-c")).await);
+        // Revoked here: no, asked afresh every time.
+        grants.revoke("family-c");
+        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-c")).await);
+    }
+
+    /// The `confirm_grant` request, as Studio sends it over the link, is
+    /// answered with the same decision.
+    #[tokio::test]
+    async fn a_confirm_grant_frame_is_answered_with_the_decision() {
+        let grants = Arc::new(Grants::default());
+        grants.allow("family-a");
+        let manager = parent_computer(&grants).await;
+        let id = sent(&manager, "family-a").await;
+        let ask = |grant: &str| {
+            wire::parse(&wire::request(
+                7,
+                "confirm_grant",
+                serde_json::to_value(asked(&id, grant)).expect("params"),
+            ))
+            .expect("a request")
+        };
+        let answer = |reply: Option<String>| -> Value {
+            match wire::parse(&reply.expect("an answer")).expect("a frame") {
+                Incoming::Response { id, outcome } => {
+                    assert_eq!(id, 7);
+                    outcome.expect("answered")
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut waiting = HashMap::new();
+        let yes = handle(&manager.inner, &studio(), &mut waiting, ask("family-a")).await;
+        assert_eq!(answer(yes), json!({ "allowed": true }));
+        grants.revoke("family-a");
+        let no = handle(&manager.inner, &studio(), &mut waiting, ask("family-a")).await;
+        assert_eq!(answer(no), json!({ "allowed": false }));
+    }
+}
