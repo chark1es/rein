@@ -11611,6 +11611,150 @@ make the app change colour as the person moves between threads.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
 
+## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
+
+**Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
+
+**Problem.** An agent building a mobile app can run it, but nobody can see it: the emulator or
+Simulator runs on the computer, and from the desk's other screen, the phone or the hosted web app
+there was no way to look at it, tap through it, or let the agent check its own work. T3 Code
+streams iOS Simulators, Android Emulators and physical Android devices in a right-panel **Device**
+tab and gives agents `device_*` tools. rein needed the same in its own terms: the Rust daemon owns
+the tools, one typed protocol carries everything over the existing (possibly relayed) encrypted
+connection, and the clients are views.
+
+### Decision
+
+**The daemon owns a device hub** (`crates/rein-daemon/src/devices`). It finds `adb` (on `PATH`
+first, then `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the usual SDK folder; inside WSL also the
+Windows `adb.exe`, on `PATH` or under each Windows user's SDK folder), the Android Emulator (the
+SDK's `emulator/` first, since an `emulator` on `PATH` is often the old stub) and, on macOS,
+`xcrun`, again on every listing, so a tool installed while the daemon runs is found without a
+restart. It lists Android devices with `adb devices -l` (plus `getprop` for the model, OS version
+and whether an emulator finished booting, and `emu avd name` to match a running emulator to its
+AVD), AVDs that can start with `emulator -list-avds`, and iOS Simulators with
+`xcrun simctl list -j devices`. Each parser is pure and tested with fixtures. The view reports each
+tool as found, missing or not on this OS, and the tools' own words when a listing fails.
+
+**Every command is an argument vector, never a shell string.** `adb shell` is the one place a shell
+runs: `adb` joins the words after `shell` and the device's `sh` parses them, so each word is quoted
+for that shell (`android_shell_word`, the rule T3 uses). Text for `input text` must be printable
+ASCII (that is all `input text` types), spaces become `%s`, and a new line is a separate
+`KEYCODE_ENTER`. A device id must look like an `adb` serial or a UDID (no leading dash, no spaces)
+and must be named by a listing before any input, watch or stop reaches it; an AVD must be one the
+emulator itself lists. Tests drive the hub against a fake `adb` and `emulator` on `PATH` and check
+the exact argv each call received.
+
+**The screen is JPEG stills, not video.** T3 runs `scrcpy-server` plus `ffmpeg` for Android and a
+native helper (`serve-sim`) for iOS. rein streams stills instead: Android's `adb exec-out
+screencap` raw framebuffer (much faster for the phone than a PNG, with `-p` as the fallback for a
+pixel format the reader does not know) and `xcrun simctl io <udid> screenshot --type=jpeg`, scaled
+to at most 1280 px on the long side and encoded as a JPEG under 400 KB. One capture loop runs per
+watched device, shared by every connection that watches it. Captures start at most four times a
+second, whatever wakes the loop (an input takes the next still soon, but never sooner than that);
+a capture is skipped while every watcher already has a still waiting for room. Nothing is sent for
+an unchanged screen: the fingerprint is a hash of every byte of the scaled still, since a sample at
+a fixed stride can miss a colour channel entirely. A device whose raw screenshot the reader refuses
+gets `-p` PNGs for the rest of that loop rather than both on every capture. The loop stops as soon
+as its last watcher leaves. Stills travel as a new binary kind,
+`device_frame` (9), on the stream id `DevicesRequest::Watch` returned. **The client says when it has
+drawn a still** by sending an empty `device_frame` with that seq; the daemon keeps at most two
+stills in flight per watch and then sends only the newest, so a slow link or a hidden window drops
+stills rather than queueing them. A stream that ends (Labs turned off, the device gone, captures
+failing three times) sends `device_stream_ended` with the reason. Video (H.264 through
+`screenrecord` or scrcpy, decoded with WebCodecs) can replace the stills later behind the same
+request; stills need no new dependency on the computer and decode everywhere the app runs.
+
+**A watch's reply comes before its first still.** The forwarder that sends a watch's stills waits
+until the `DeviceWatch` reply naming its stream is queued on the connection, so a viewer that joins
+a running loop gets its first still after it knows the stream id (a client also holds a still for an
+unnamed stream until the answer comes). Credit counts only stills actually sent: an acknowledgement
+past the last one sent, or one that carries a payload, is ignored. A watch whose client never draws
+its first still within 30 seconds (its request timed out, so it will never unwatch) ends. The client
+watches again once, at the next handshake, when the connection that held a watch ends, also if it
+ended while the watch was being set up, and unwatches while its page is hidden. **Input waits for a
+live screen**: from the moment a connection ends until the new watch shows its first still, the
+last still stays on screen, dimmed, and taps, swipes and typing are dropped, with a press under way
+and typing not yet sent; over a relay the device may show something else by then. A phone's tool
+bar keys stay (a phone is known by its serial, and Home is Home on any screen); an emulator's wait
+for its identity, below.
+
+**Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
+Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
+through `adb shell input` and `settings`. Rotate is for emulators only: it turns auto-rotate off,
+which a person's own phone would keep. Each device has one input queue in the daemon, shared by
+every client and agent: an input joins it when its request arrives and runs after the ones before
+it, so typed text, a pause, more text and Enter land in that order. The switches an input needs
+(Devices; for an agent also Agents can use devices) are checked again before each command it runs,
+so turning one off stops the rest of a multi-line paste and everything still queued. The same holds
+for everything that waits on a tool first: the switches are read again after a listing (which can
+take seconds) and before each command of a start, stop, screenshot or PNG retry, a listing runs no
+further tool once Devices goes off (and comes back empty), and an agent's screenshot finished after
+its access ended is withheld. Positions are fractions of the screen as drawn, mapped to
+device pixels with the newest still's size, so a client never needs the device's resolution. iOS
+input needs an XCTest runner build on the Mac (what T3's `agent-device` does), so iOS Simulators are
+view-only here and the view says so.
+
+**It is Labs, per computer, off by default.** `device-tools.json` in the data folder holds
+**Devices** and **Agents can use devices**; `devices.json` is the paired-device registry and is not
+touched. While Devices is off nothing is listed and no tool runs;
+turning it off ends every stream. `hello.devices` reports the switch (absent from an older daemon,
+whose clients show no Device tab and refuse a `devices` request with "update this computer"), and
+`devices_enabled` pushes a change on the `hosts` topic. **The switches never ride on a listing**:
+`settings` reads them and `set_settings` saves them, both answered at once without running a tool,
+so a stalled `adb` cannot hold the Settings page or make a save time out after it took effect.
+Every answer and push carries the daemon's number for the change (`revision`, counted from the
+daemon's start); a client keeps the highest it heard in a session, so an answer that left before a
+newer push, or a listing that started before a change, never undoes it. Listing needs the `view` scope; watching
+needs `terminal`, like reading a terminal's output, since a screen can show the person's own USB
+phone; start, stop and input need `terminal`, like a shell; the switches need `admin`. The Device
+tab shows a device without terminal access the list but no screen. Start, stop and the
+switches are written to the remote audit trail.
+
+**The Device tab is a lazy pane.** `DevicePanel` and its `devices` namespace load through
+`lazyPane` and `PANE_NAMESPACES.devicePanel` when the tab first opens; the right panel shows the
+tab while the computer's switch is on (with tighter tab gaps, so five labels fit the default
+400 px panel), and the phone's panel sheet gets a Device segment on the same terms. The tab lists
+again four seconds after each listing finishes while open and visible, and never while closed; one
+listing runs per client at a time and every caller shares its answer. The device shown is pinned
+once chosen, the first running one included. An emulator is known by its AVD, not its serial:
+`DeviceSummary.avd` names it, so `avd:<name>` follows to the serial it starts as and back, and a
+serial that now reports another AVD is not the picked device (serials are reused). A device that
+goes away makes the picker ask instead of falling back to another one (a person's phone, say).
+**An emulator is targeted only once its identity is confirmed.** Each client keeps one "identity
+confirmed" state per computer and session. Hiding or showing the page, closing the Device tab, the
+connection ending and another computer coming to the front invalidate it, since the cached list may
+name a serial another AVD has taken meanwhile. Only a listing that began after the invalidation and
+succeeded confirms it again; a failed one, or one already under way, does not (a refresh asks for a
+new listing instead of sharing one begun before). Until then the emulator is not watched (the watch
+checks at the moment it would ask, so a handshake that arrives before the view re-renders does not
+watch the cached serial), and screen input, Back, Home, Recents, Rotate and Stop are off and are
+checked again when sent. This replaces the earlier choice to keep an emulator's keys live through a
+reconnect. Start is not gated: it names the AVD, not a serial. Click taps, drag swipes,
+and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
+
+**Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its
+size), `device_tap`, `device_swipe` and `device_type`. Positions are pixels of the newest screenshot
+of that device taken by the same thread. They are listed only while both switches are on, the harness's
+rein-tools switch is on, and the session belongs to a thread on this computer, so an agent reaches
+the devices beside its own thread and never another computer's.
+
+### Not done
+
+- SSH device hosts, Simlock pools, Expo cloud simulators, the 3D view and the tools drawer (dark
+  mode, text size, location, permissions, push notifications).
+- iOS input, video streaming, and pairing an Android phone over Wi-Fi from the UI (`adb pair`
+  still works from a terminal).
+
+### Consequences
+
+- A computer with `adb` shows its emulators and phones, and with Xcode its Simulators, beside any
+  of its threads, on every device, including the hosted web app.
+- A still costs the computer a screenshot and a JPEG encode a few times a second per watched
+  device, and the link at most about 1.6 MB/s while the screen changes, less on a slow link.
+- Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
+  are listed in the pull request; this box has no Android SDK.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

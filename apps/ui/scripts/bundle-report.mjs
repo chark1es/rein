@@ -226,6 +226,7 @@ const lazyNamespaces = new Set(
         "welcome",
         "issues",
         "preview",
+        "devices",
       ],
 );
 const bootModules = new Map(startupModules);

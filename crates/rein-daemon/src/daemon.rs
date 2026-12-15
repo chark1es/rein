@@ -950,6 +950,21 @@ impl DaemonBuilder {
         outside.set_memory(Arc::clone(&memory));
         memory.start();
 
+        // Simulators, emulators and Android phones (ADR-153): a Labs
+        // feature, off by default. Its agent tools are listed only while
+        // both of its switches are on.
+        let device_hub = crate::devices::DeviceService::new(
+            &self.config.data_dir,
+            crate::devices::toolchain::ToolEnv::from_process(),
+            crate::devices::Timing::default(),
+        );
+        mcp.hub()
+            .register_provider(Arc::new(crate::devices::tools::DeviceToolsProvider::new(
+                Arc::clone(&device_hub),
+                Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )));
+
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
         let subagents = Arc::new(
@@ -1115,6 +1130,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            device_hub,
         })
     }
 }
@@ -1174,6 +1190,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Simulators, emulators and Android phones (ADR-153).
+    device_hub: Arc<crate::devices::DeviceService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
 }
@@ -1511,6 +1529,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),
             local_servers: {
                 let service = crate::local_servers::LocalServerService::new(

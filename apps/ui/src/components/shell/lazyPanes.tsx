@@ -155,6 +155,7 @@ export const PANE_NAMESPACES = {
   welcome: ["welcome", "settings", "dialogs"],
   rightPanel: ["ide", "preview", "dialogs"],
   previewPanel: ["preview", "ide"],
+  devicePanel: ["devices"],
   threadPane: [
     "composer",
     "dialogs",
@@ -249,6 +250,10 @@ const rightPanel = lazyPane(
 const previewPanel = lazyPane(
   () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
   PANE_NAMESPACES.previewPanel,
+);
+const devicePanel = lazyPane(
+  () => import("@/features/devices/DevicePanel").then((module) => module?.DevicePanel),
+  PANE_NAMESPACES.devicePanel,
 );
 const threadPane = lazyPane(
   () => import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
@@ -1011,6 +1016,44 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
       {(attempt) => (
         <Suspense key={attempt} fallback={frame(<PageArriving />)}>
           <previewPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/** The Device tab arriving: its tool bar over a screen-shaped block. */
+function DeviceArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState
+      label={t("loading")}
+      className="flex min-h-0 flex-1 flex-col"
+      bodyClassName="flex min-h-0 flex-1 flex-col"
+    >
+      <div className="flex h-11 items-center px-3">
+        <Skeleton width={120} height={12} />
+      </div>
+      <div className="flex flex-1 items-center justify-center p-4">
+        <Skeleton shape="block" width={200} height={400} style={{ borderRadius: 12 }} />
+      </div>
+    </LoadingState>
+  );
+}
+
+/**
+ * The Device tab (ADR-153): its code and its strings load when the tab
+ * first opens, and a failed load stays inside the tab.
+ */
+export function DevicePanel(props: ComponentProps<typeof devicePanel.current>) {
+  return (
+    <PaneLoadBoundary
+      retry={devicePanel.retry}
+      failed={(retry, retrying) => <LoadFailed retry={retry} retrying={retrying} />}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={<DeviceArriving />}>
+          <devicePanel.current {...props} />
         </Suspense>
       )}
     </PaneLoadBoundary>

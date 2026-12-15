@@ -164,6 +164,8 @@ pub struct AppState {
     pub uptime: Arc<crate::uptime::UptimeTracker>,
     /// Dev servers threads started, and the preview tunnel setting (ADR-158).
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
+    /// Simulators, emulators and Android phones (ADR-153).
+    pub device_hub: Arc<crate::devices::DeviceService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1146,6 +1148,8 @@ struct Connection {
     /// The preview tunnels this connection opened and the thread whose
     /// dev servers it follows (ADR-158).
     local_servers: Arc<crate::local_servers::ConnectionServers>,
+    /// The device screens this connection watches (ADR-153).
+    devices: Arc<crate::devices::ConnectionDevices>,
 }
 
 impl Connection {
@@ -1629,6 +1633,7 @@ where
         thread_watch: Arc::default(),
         setup_client,
         local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+        devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1678,6 +1683,9 @@ where
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
+    // Ends this connection's device watches, and with the last watcher a
+    // device's capture loop (ADR-153).
+    connection.devices.close();
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection
@@ -1882,6 +1890,22 @@ impl Connection {
             return None;
         }
 
+        // Device tools can take seconds (ADR-153); answer from their own task.
+        if handlers::devices::defers_reply(&body) {
+            handlers::devices::spawn_deferred(
+                id,
+                body,
+                handlers::devices::Deferred {
+                    state: self.state.clone(),
+                    origin: self.origin.clone(),
+                    watches: Arc::clone(&self.devices),
+                    tx: self.tx.clone(),
+                    frame_limit: self.frame_limit(),
+                },
+            );
+            return None;
+        }
+
         // Adding a skills.sh package runs the skills CLI, which downloads;
         // answer it from its own task so this socket keeps serving frames.
         if let Some(host) = handlers::skills::defers_reply(&body) {
@@ -2063,6 +2087,7 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
+                            devices: Some(self.state.device_hub.settings().enabled),
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
@@ -3176,12 +3201,19 @@ impl Connection {
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error))),
                 }
             }
+            // A client says it drew a device still (ADR-153): an empty
+            // `device_frame` whose seq is the newest still it drew. Stream ids
+            // are this connection's own.
+            BinaryKind::DeviceFrame if frame.payload.is_empty() => {
+                self.devices.ack(frame.stream_id, frame.seq);
+                None
+            }
             other => Some(Outbound::Text(binary_error_frame(
                 seq,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input, blob_chunk, tunnel_data and tunnel_ack; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data, tunnel_ack and an empty device_frame; output is daemon-to-client",
                 ),
             ))),
         }
@@ -4404,6 +4436,7 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
         };
         (connection, rx)
     }

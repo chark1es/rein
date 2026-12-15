@@ -263,7 +263,8 @@
     "resize": "调整面板大小",
     "sideChat": "旁聊",
     "maximize": "最大化面板",
-    "restore": "还原面板"
+    "restore": "还原面板",
+    "device": "设备"
   },
   "changes": {
     "compare": "比较",
