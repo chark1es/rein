@@ -124,12 +124,25 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   the children that computer started.
 - **Sign-ins.** When the parent's turn runs for an outside agent's sign-in, the
   parent's computer checks the sign-in is still live right before it sends a
-  spawn or follow-up, and sends nothing when it was revoked. Only the
-  sign-in's client travels. The other computer cannot check it again, so it
-  honours it for that run alone: a resume after a usage limit, or anything
-  else that would start later under it, is refused there, and a run that
-  stops at a usage limit ends as failed saying so. Continue it with a
-  follow-up.
+  spawn or follow-up, and sends nothing when it was revoked.
+  - *What travels:* the sign-in's client and a scrambled reference to it,
+    never the sign-in itself.
+  - *Before any work starts there:* the other computer asks this one, over
+    the live link, whether the sign-in still stands, every time. That covers
+    the child's first message, each later one, and any helper it starts.
+  - *A revoke:* revoking the sign-in here (in Settings, or by turning outside
+    agents off) means the next such question gets "no", so nothing more starts
+    there. Work already running may finish, as it does on this computer.
+  - *A dropped link:* if the link is down, or this computer does not answer
+    within 5 seconds, the work is refused there even when the sign-in is still
+    live. The child ends failed, saying the sign-in could not be confirmed;
+    send it a follow-up once the link is back.
+  - *No chains:* a child working under this sign-in on another computer cannot
+    send work on to a third computer. It can still start helpers on its own
+    computer.
+  - *One run only:* the sign-in covers the run it was sent with. A resume
+    after a usage limit, or a restart of that computer, does not continue it
+    there. The run ends as failed saying why; continue it with a follow-up.
 - **Naming a computer or project.** An exact host id, machine id, project id
   or path wins; a name is used only when one computer or project has it, and
   a shared name is refused with the ids to choose from. This computer's own
@@ -171,7 +184,9 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   retries with backoff, and every reconnection asks for the whole state again,
   so either daemon restarting ends in the same state as an unbroken link. A
   restart of the child's computer ends the child there as failed (its harness
-  session is gone), and the parent learns it on reconnect.
+  session is gone), even when its harness could resume it: a run another
+  computer asked for is never continued after a restart. The parent learns it
+  on reconnect, and a follow-up carries on.
 
 Failure modes of a request naming another computer:
 

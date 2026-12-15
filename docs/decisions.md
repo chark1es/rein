@@ -12190,26 +12190,46 @@ open_peer_grant`) and closes it when the run's turn ends. Work that would start 
 meets the closed family at delivery and is refused like a revoked grant's; a run paused on a usage
 limit ends as failed with that reason instead of waiting for a resume that cannot come.
 
-**A revoke on the parent's computer reaches the target before anything more is admitted.** With
-the client id the parent sends an opaque `grant_ref` (a hash of the token family, so the family
-itself still never leaves). When a grant family is revoked on the parent's computer (Settings,
-`/oauth/revoke`, turning outside agents off), its daemon sends `revoke` with the refs of the
-revoked grants to every computer with a child whose current run was sent under one, on that
-computer's ordered peer link, and waits up to 5 s for each to answer. The target applies `revoke`
-in its read loop, before it reads the next request: it closes every `peer:` family it vouched
-under those refs and remembers the refs as revoked. A run whose prompt has not been written yet
-meets the closed family at `grant_admit` and is refused; a turn already admitted may finish, the
-same rule as locally. Because the refs are remembered, a spawn or follow-up under a revoked grant
-is refused whichever order the two requests ran in. The parent records which grant each remote run
-was sent under before it checks the grant the last time, so a revoke either is seen by that check
-or finds the record and is sent.
+**Work under a vouched grant is admitted only on a fresh confirmation from the parent's computer.**
+With the client id the parent sends an opaque `grant_ref` (a hash of the token family, so the
+family itself still never leaves), and it records in memory which family each remote child's
+current run was sent under. On the target, every prompt write under a `peer:` family first asks the
+parent's computer `confirm_grant {subagent_id, grant_ref}`. That covers the first write of each
+run, a steer into a running turn, any later turn under that grant, and a helper the child starts
+there. The question goes over a session the parent's computer opened, and only while that session
+has a live transport path (`SessionLiveness::attached`), not merely a logical session that may wait
+two minutes to resume. The parent answers from its own grant store. It says yes only if the child
+is one it sent there, has not ended or been stopped, had its current run sent under exactly that
+grant, and the grant is live now (`grant_allows`). Each of these means no: no live path, no answer
+within 5 s, an error, a computer that left the account, and an older computer that sent no
+`grant_ref`. A no closes the family on the target, so nothing later under it runs either. A turn
+already admitted may finish, the same rule as locally. Every admission asks again and a yes is
+never cached, so a reconnect needs a fresh confirmation, and a revoke on the parent's computer is
+heard at the next write. The confirmation is the point that orders the two: a revoke that
+completes on the parent before it answers is refused, and one after it counts as after admission.
 
-**A grant vouched over a link expires with the link.** If the link is down when the grant is
-revoked, the target cannot hear of it, so it never relies on hearing: every `peer:` family a peer
-session vouched for closes when that session ends, and a closed session vouches for nothing more.
-A child whose prompt was not yet written when its link dropped is refused, and continuing it takes
-a follow-up over a new link, which the parent checks again. The other choice, asking the parent
-before each admission, would make every child's first write wait on the network.
+This replaces round 2's revoke push (a `revoke` frame from the parent, refs remembered on the
+target, families closed when the session ended). The push could not cover a link that was down
+when the grant was revoked, a session waiting out its resume grace, or a chain of computers. It
+also ran a network call while the outside-agent admission gate was held. Asking at admission
+closes all of these at once. The cost is one round trip before each grant-bound write, and a
+refusal when the parent's computer cannot be reached, which then needs a follow-up from there.
+
+**No chains.** A child running on one computer for another under a vouched grant cannot delegate
+to a third computer: a spawn or a follow-up to another computer under a `peer:` grant is refused
+with a message. Helpers on its own computer are still allowed, and are confirmed like the child.
+So the parent's confirmation always covers every computer the grant's work runs on.
+
+**A family belongs to the run that vouched for it.** Only the run that a peer's spawn or follow-up
+vouched for owns its `peer:` family and closes it when its turn ends. A local helper's run inherits
+the family as its grant but never adopts it, so a helper finishing, or being followed up, does not
+close its parent's grant.
+
+**A peer's run is never continued after a restart.** A child thread with a subagent id and no
+parent here (a run another computer asked for) leaves no restart mark. So neither rein nor the
+person's Continue resumes it, whatever its harness could do. Its record is folded into failed with
+the reason, any resume a usage limit armed is cancelled, and the parent's computer sees that on its
+next `watch`. Continuing it takes a follow-up from the parent, which vouches and confirms anew.
 
 **The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
 agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
@@ -12337,9 +12357,12 @@ parent; what has not loaded yet is left out.
   its own threads. No computer can yet set a lower limit for other computers' children.
 - Grant-bound work on another computer stops at the end of the run it was sent with; continuing it
   takes a follow-up from the parent, whose daemon checks the grant again.
-- A dropped link refuses grant-bound work there that was not yet admitted, even when the grant is
-  still live; the parent's follow-up starts it again. An older computer that sends no `grant_ref`
-  is covered by the link rule only.
+- Every grant-bound write on another computer waits for one round trip to the parent's computer,
+  and is refused when that computer cannot be reached in 5 s, even when the grant is still live;
+  the parent's follow-up starts it again. An older computer that sends no `grant_ref`, or does not
+  answer `confirm_grant`, has its grant-bound work refused: both computers need this version.
+- Grant-bound work does not chain: a child under another computer's grant delegates only to
+  helpers on its own computer.
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
