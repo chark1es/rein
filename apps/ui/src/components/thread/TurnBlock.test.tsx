@@ -418,7 +418,10 @@ describe("Goal prompts (ADR-144)", () => {
           onEditFromHere={() => {}}
         />,
       );
-    const set = row("item_goal_0190abc_0190def", "Goal: ship it\n\nKeep working until this goal is fully met.");
+    const set = row(
+      "item_goal_0190abc_0190def",
+      "Goal: ship it\n\nKeep working until this goal is fully met.",
+    );
     expect(set).toContain("Goal set");
     expect(set).not.toContain("Goal: ship it");
     const cleared = row("item_goalctl_0190abc_0190def", "/goal clear");

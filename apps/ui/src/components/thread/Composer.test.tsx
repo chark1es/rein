@@ -3497,7 +3497,9 @@ describe("Thread goals (ADR-144)", () => {
     const input = textarea();
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
     typeInto(input, "/goal ship it");
-    const send = screen.getByRole("button", { name: "Set the goal: stops the running turn (Enter)" });
+    const send = screen.getByRole("button", {
+      name: "Set the goal: stops the running turn (Enter)",
+    });
     expect(send.dataset.action).toBe("goal");
     expect(send.getAttribute("title")).toBe("Set the goal: stops the running turn (Enter)");
 

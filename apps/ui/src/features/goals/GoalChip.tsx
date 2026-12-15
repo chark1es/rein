@@ -47,7 +47,10 @@ export function GoalChip({
   const turns =
     goal.driver === "rein" && goal.turn_cap != null && goal.status !== "met"
       ? running && goal.status === "active"
-        ? t("goal.turnRunning", { turn: Math.min(goal.turns + 1, goal.turn_cap), cap: goal.turn_cap })
+        ? t("goal.turnRunning", {
+            turn: Math.min(goal.turns + 1, goal.turn_cap),
+            cap: goal.turn_cap,
+          })
         : t("goal.turns", { turns: goal.turns, cap: goal.turn_cap })
       : null;
   const detail = [halt, goal.note].filter(Boolean).join(" · ");
