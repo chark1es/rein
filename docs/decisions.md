@@ -11114,6 +11114,22 @@ behind it, ahead of what the pause held. A new goal set on an idle thread with a
 starts the clear and queues its own prompt right after it, so stopping either turn never sends the
 old clear after the new goal.
 
+**Round 5: native controls slot.** Round 4's queue-front rule held only while the clear happened to
+be first: Move Up, Send now or restart Continue could still put work ahead of it. A command for
+Claude's own goal now waits in its own slot on the thread record (`goal_controls`, journaled with
+the row), never in the queue, so no queue edit can move, drop or send it. One dispatch gate
+(`ThreadRecord::start_goal_control`) is asked first by every path that starts a turn: an ordinary
+send, Send now, a settlement's promotion, the usage-limit resume at its reset or through Resume now,
+restart Continue, a goal's prompt and the goal tick. When a command waits, it becomes the turn and
+the caller's own work waits in the queue right behind it. On an idle thread with nothing armed, the
+clear starts at once. A usage-limit resume armed for a later message stays armed, and when it fires
+the clear runs first. The command keeps its goal id, so Claude's answer is still matched to it. A
+claim for one goes back to the slot, never the queue. It is idempotent, so one that may have
+reached Claude is sent again rather than shown as a row. A command's turn never counts toward a goal.
+When it leads straight into the work behind it (a new goal's prompt, the resume, a message), its
+`TurnCompleted` carries `goal_continues`, so the phone says nothing until the real finish. The
+round-4 special cases are gone.
+
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 
 **Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.

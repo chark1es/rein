@@ -2236,7 +2236,10 @@ async fn limited_with_a_waiting_clear(
         .await
         .expect("clear");
     assert_eq!(goal(&setup.manager, &setup.thread_id).await, None);
-    assert!(armed(&meter, &setup.thread_id).await, "the message's resume");
+    assert!(
+        armed(&meter, &setup.thread_id).await,
+        "the message's resume"
+    );
     assert_eq!(
         waiting_controls(&setup.manager, &setup.thread_id).await,
         ["/goal clear"]
@@ -2328,7 +2331,11 @@ async fn a_moved_follow_up_and_a_new_goal_never_run_ahead_of_a_waiting_clear() {
             .objective,
         "ship v2"
     );
-    assert!(waiting_controls(&setup.manager, &setup.thread_id).await.is_empty());
+    assert!(
+        waiting_controls(&setup.manager, &setup.thread_id)
+            .await
+            .is_empty()
+    );
     setup.manager.shutdown().await;
 }
 
@@ -2378,7 +2385,11 @@ async fn send_now_runs_a_waiting_clear_first() {
         "Send now ran ahead of the waiting clear"
     );
     assert!(!armed(&meter, &setup.thread_id).await);
-    assert!(waiting_controls(&setup.manager, &setup.thread_id).await.is_empty());
+    assert!(
+        waiting_controls(&setup.manager, &setup.thread_id)
+            .await
+            .is_empty()
+    );
     setup.manager.shutdown().await;
 }
 
@@ -2425,10 +2436,7 @@ async fn a_clear_that_leads_into_a_new_goal_is_not_a_finish() {
             completions.push((status, goal_continues));
         }
     }
-    assert_eq!(
-        prompts.get()[before..],
-        ["/goal clear", "/goal ship v2"]
-    );
+    assert_eq!(prompts.get()[before..], ["/goal clear", "/goal ship v2"]);
     assert_eq!(
         completions,
         [
@@ -2493,7 +2501,10 @@ async fn restart_continue_runs_a_waiting_clear_first() {
         .thread_goal(&thread_id, GoalCommand::Clear, Some(GoalDriver::Harness))
         .await
         .expect("clear");
-    assert_eq!(waiting_controls(&manager, &thread_id).await, ["/goal clear"]);
+    assert_eq!(
+        waiting_controls(&manager, &thread_id).await,
+        ["/goal clear"]
+    );
     manager.shutdown().await;
     drop(manager);
 
@@ -2535,7 +2546,10 @@ async fn restart_continue_runs_a_waiting_clear_first() {
     }
     let sent = prompts.get();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[0], "/goal clear", "Continue ran ahead of the waiting clear");
+    assert_eq!(
+        sent[0], "/goal clear",
+        "Continue ran ahead of the waiting clear"
+    );
     assert!(sent[1].contains(RESTART_CONTINUE_PROMPT), "{sent:?}");
     assert!(waiting_controls(&reopened, &thread_id).await.is_empty());
     reopened.shutdown().await;
