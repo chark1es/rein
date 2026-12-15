@@ -503,7 +503,8 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
   /**
    * How the page last sent a form to `url`, from the note `formWatch` keeps
    * (`null`: no form went there lately, so it was a link, a redirect or
-   * history). A form's address is compared without its hash.
+   * history). A form's address is compared without its hash. Each note
+   * answers once: a later link to the same address is a link.
    */
   const formSent = (args: any) => {
     let wanted = "";
@@ -514,11 +515,16 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     }
     const log = win.__reinForms;
     if (!log || typeof log.length !== "number") return { method: null };
+    // Submits whose handlers have all run since are decided now.
+    if (typeof log.settle === "function") log.settle();
     const now = Date.now();
     for (let i = log.length - 1; i >= 0; i -= 1) {
       const sent = log[i];
-      if (!sent || now - Number(sent.at) > 15000) continue;
-      if (String(sent.url).split("#")[0] === wanted) return { method: String(sent.method) };
+      if (!sent || !sent.url || now - Number(sent.at) > 15000) continue;
+      if (String(sent.url).split("#")[0] === wanted) {
+        log.splice(i, 1);
+        return { method: String(sent.method) };
+      }
     }
     return { method: null };
   };
@@ -729,7 +735,10 @@ export function lockScript(nonce: string, words: string): string {
  * refuses a navigation, so only a plain GET is sent again.
  *
  * It sees a submit (a button, Enter, `requestSubmit`) and `form.submit()`,
- * which fires no event. Like `pageRuntime` it must stay self-contained.
+ * which fires no event. A submit is decided only once the page's own
+ * handlers have all run: one may cancel it (nothing was sent) or change its
+ * action or method, so the note keeps what the form finally sent. Like
+ * `pageRuntime` it must stay self-contained.
  */
 export function formWatch(win: any): void {
   if (win.__reinForms) return;
@@ -739,7 +748,8 @@ export function formWatch(win: any): void {
   } catch {
     return;
   }
-  const note = (form: any, submitter: any) => {
+  /** Where `form` sends now and how, or null for a dialog or an unreadable form. */
+  const read = (form: any, submitter: any) => {
     try {
       const own = (name: string) =>
         submitter && submitter.hasAttribute && submitter.hasAttribute(name)
@@ -748,21 +758,57 @@ export function formWatch(win: any): void {
       const method = String(own("formmethod") || form.getAttribute("method") || "get")
         .trim()
         .toLowerCase();
-      if (method === "dialog") return;
+      if (method === "dialog") return null;
       const action = own("formaction") || form.getAttribute("action") || "";
       const url = String(new win.URL(action, win.document.baseURI).href);
-      log.push({ method: method === "post" ? "post" : "get", url, at: Date.now() });
-      if (log.length > 16) log.shift();
+      return { method: method === "post" ? "post" : "get", url };
     } catch {
-      // A form this cannot read is left unnoted.
+      return null;
     }
   };
-  win.addEventListener("submit", (event: any) => note(event.target, event.submitter || null), true);
+  const keep = (entry: any) => {
+    log.push(entry);
+    if (log.length > 16) log.shift();
+  };
+  /** Decides every submit whose event has finished: cancelled ones were never sent. */
+  const settle = () => {
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const entry = log[i];
+      if (!entry || !entry.event) continue;
+      const sent = entry.event.defaultPrevented ? null : read(entry.form, entry.submitter);
+      if (!sent) {
+        log.splice(i, 1);
+        continue;
+      }
+      entry.method = sent.method;
+      entry.url = sent.url;
+      entry.event = null;
+      entry.form = null;
+      entry.submitter = null;
+    }
+  };
+  try {
+    Object.defineProperty(log, "settle", { value: settle });
+  } catch {
+    return;
+  }
+  // Heard first, decided after: the event's dispatch (every handler, in every
+  // phase) ends before the next task.
+  win.addEventListener(
+    "submit",
+    (event: any) => {
+      keep({ event, form: event.target, submitter: event.submitter || null, at: Date.now() });
+      win.setTimeout(settle, 0);
+    },
+    true,
+  );
   const proto = win.HTMLFormElement && win.HTMLFormElement.prototype;
   const submit = proto && proto.submit;
   if (typeof submit === "function") {
+    // `form.submit()` fires no event and cannot be cancelled: it sends now.
     proto.submit = function (this: any) {
-      note(this, null);
+      const sent = read(this, null);
+      if (sent) keep({ method: sent.method, url: sent.url, at: Date.now() });
       return submit.call(this);
     };
   }

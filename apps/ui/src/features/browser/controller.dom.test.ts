@@ -92,7 +92,7 @@ import {
   setStage,
   takeControl,
 } from "./controller";
-import { FORM_WATCH_SCRIPT } from "./pageRuntime";
+import { FORM_WATCH_SCRIPT, type PageMethod, pageCall } from "./pageRuntime";
 import { findTab, getTabs, resetTabs } from "./tabs";
 
 type Calls = {
@@ -680,6 +680,46 @@ describe("a page's own navigation", () => {
     expect(calls.navigate).toEqual([{ tab: opened.tabId, url: "http://127.0.0.1:54002/" }]);
   });
 
+  it("with the real page script, routes a link after a cancelled POST and keeps a changed POST", async () => {
+    servers.view = view([5173, 3000]);
+    servers.forwards.set(3000, 54002);
+    // The page as the shell runs it: the document-start note and the runtime.
+    // biome-ignore lint/security/noGlobalEval: the test runs the exact text the shell sends into a page.
+    const evaluate = globalThis.eval as (source: string) => unknown;
+    evaluate(FORM_WATCH_SCRIPT);
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { bridge, calls, emit } = fakeBridge({
+      page: (method, args) => evaluate(pageCall(method as PageMethod, args)),
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    document.body.innerHTML = `
+      <form id="spa" method="POST" action="http://localhost:3000/login"><button id="a">A</button></form>
+      <form id="moved" method="POST" action="/old"><button id="b">B</button></form>`;
+    // A single-page app cancels its form's send; then a link goes to the same address.
+    document.getElementById("spa")?.addEventListener("submit", (event) => event.preventDefault());
+    (document.getElementById("a") as HTMLButtonElement).click();
+    const blocked = (url: string) =>
+      emit({ kind: "blocked", tab: opened.tabId, url, reason: "not_forwarded", top: true });
+    blocked("http://localhost:3000/login");
+    await settle();
+    expect(calls.navigate).toEqual([{ tab: opened.tabId, url: "http://127.0.0.1:54002/login" }]);
+    // A handler moves a POST to the server: it is not sent again as a GET.
+    const moved = document.getElementById("moved") as HTMLFormElement;
+    moved.addEventListener("submit", () => {
+      moved.action = "http://localhost:3000/session";
+    });
+    (document.getElementById("b") as HTMLButtonElement).click();
+    blocked("http://localhost:3000/session");
+    await settle();
+    expect(calls.navigate).toHaveLength(1);
+    expect(findTab(getTabs(), opened.tabId)?.problem).toEqual({ kind: "form", port: 3000 });
+    quiet.mockRestore();
+    document.body.innerHTML = "";
+  });
+
   it("sends nothing again when the page cannot say how it got there", async () => {
     servers.view = view([5173, 3000]);
     const { bridge, calls, emit } = fakeBridge({
@@ -717,6 +757,34 @@ describe("a page's own navigation", () => {
     await settle();
     expect(getTabs().tabs).toHaveLength(3);
     expect(getTabs().tabs[2]).toMatchObject({ owner: "person", url: "https://example.net/" });
+  });
+
+  it("opens no tab for a form a person's page sent to a new window with POST", async () => {
+    // The page sent its sign-in form to a new window once; a later window
+    // the page opens on the same address is a link.
+    let posted = true;
+    const { bridge, emit } = fakeBridge({
+      page: (method, args) => {
+        if (method !== "formSent") return { ok: true };
+        if (posted && (args as { url: string }).url === "https://example.net/login") {
+          posted = false;
+          return { method: "post" };
+        }
+        return { method: null };
+      },
+    });
+    setBrowserBridgeForTests(bridge);
+    const mine = openTab("t1", "example.com");
+    if (!mine.ok) throw new Error("open");
+    await settle();
+    emit({ kind: "new_window", tab: mine.tabId, url: "https://example.net/login" });
+    await settle();
+    // Opened again by its URL it would arrive as a GET without its body.
+    expect(getTabs().tabs).toHaveLength(1);
+    emit({ kind: "new_window", tab: mine.tabId, url: "https://example.net/login" });
+    await settle();
+    expect(getTabs().tabs).toHaveLength(2);
+    expect(getTabs().tabs[1]).toMatchObject({ url: "https://example.net/login" });
   });
 
   it("goes Back through a live forward after the one the page used retired", async () => {

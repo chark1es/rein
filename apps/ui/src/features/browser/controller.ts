@@ -609,8 +609,7 @@ function onShellEvent(event: TabEvent): void {
       // the app's room with tabs nobody answers for. The agent opens tabs
       // itself (`browser_open`).
       if (tab.owner === "agent") return;
-      // A person's link that asks for a new window opens a tab beside its page.
-      openTab(tab.threadId, shownFor(tab, event.url), { machine: tab.machine });
+      void openPopup(tab, event.url);
       return;
     case "blocked":
       void onBlocked(tab, event);
@@ -654,6 +653,18 @@ async function sentPlainly(tabId: string, url: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * A person's link that asks for a new window opens a tab beside its page.
+ * The shell opens it again by its URL, a GET, so a form sent to a new window
+ * with another method (a POST) opens nothing rather than arrive without its
+ * body.
+ */
+async function openPopup(tab: BrowserTab, url: string): Promise<void> {
+  if (!(await sentPlainly(tab.id, url))) return;
+  if (!findTab(getTabs(), tab.id)) return;
+  openTab(tab.threadId, shownFor(tab, url), { machine: tab.machine });
 }
 
 async function onBlocked(tab: BrowserTab, event: Extract<TabEvent, { kind: "blocked" }>) {

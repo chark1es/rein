@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FORM_WATCH_SCRIPT,
   lockRuntime,
@@ -278,22 +278,70 @@ describe("the note of the forms a page sends", () => {
   const install = () => (globalThis.eval as (source: string) => unknown)(FORM_WATCH_SCRIPT);
   const here = (path: string) => new URL(path, window.location.href).href;
 
+  // jsdom cannot navigate, and says so for every form a test sends.
+  let quiet: { mockRestore: () => void } | null = null;
+  beforeEach(() => {
+    const report = console.error.bind(console);
+    quiet = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      if (String(args[0]).startsWith("Not implemented")) return;
+      report(...args);
+    });
+  });
+  afterEach(() => {
+    quiet?.mockRestore();
+  });
+
   it("tells a form's POST from a link, so only a GET is sent again", () => {
     install();
     document.body.innerHTML = `
       <form id="in" method="POST" action="/login"><button id="go">Go</button></form>
       <form id="find" action="/search"><input name="q"></form>`;
-    const signIn = document.getElementById("in") as HTMLFormElement;
-    signIn.addEventListener("submit", (event) => event.preventDefault());
     (document.getElementById("go") as HTMLButtonElement).click();
-    expect(run("formSent", { url: here("/login") })).toEqual({ method: "post" });
     expect(run("formSent", { url: `${here("/login")}#top` })).toEqual({ method: "post" });
     // A GET form, and an address no form went to (a link, a redirect).
-    const find = document.getElementById("find") as HTMLFormElement;
-    find.addEventListener("submit", (event) => event.preventDefault());
-    find.requestSubmit();
+    (document.getElementById("find") as HTMLFormElement).requestSubmit();
     expect(run("formSent", { url: here("/search") })).toEqual({ method: "get" });
     expect(run("formSent", { url: here("/elsewhere") })).toEqual({ method: null });
+  });
+
+  it("answers once for each form sent, so a later link to the same address is a link", () => {
+    install();
+    document.body.innerHTML = `<form id="in" method="POST" action="/login"><button id="go">Go</button></form>`;
+    (document.getElementById("go") as HTMLButtonElement).click();
+    expect(run("formSent", { url: here("/login") })).toEqual({ method: "post" });
+    expect(run("formSent", { url: here("/login") })).toEqual({ method: null });
+  });
+
+  it("notes nothing for a form the page's own handler cancelled", () => {
+    install();
+    document.body.innerHTML = `<form id="in" method="POST" action="/login"><button id="go">Go</button></form>`;
+    // A single-page app sends the form itself and cancels the browser's send.
+    const form = document.getElementById("in") as HTMLFormElement;
+    form.addEventListener("submit", (event) => event.preventDefault());
+    (document.getElementById("go") as HTMLButtonElement).click();
+    // A later link to the same address is a link, not a form.
+    expect(run("formSent", { url: here("/login") })).toEqual({ method: null });
+  });
+
+  it("notes where a form finally went when the page's handler changed it", () => {
+    install();
+    document.body.innerHTML = `
+      <form id="in" method="POST" action="/a"><button id="go">Go</button></form>
+      <form id="find" action="/search"><button id="look">Look</button></form>`;
+    const signIn = document.getElementById("in") as HTMLFormElement;
+    signIn.addEventListener("submit", () => {
+      signIn.action = "/b";
+    });
+    (document.getElementById("go") as HTMLButtonElement).click();
+    expect(run("formSent", { url: here("/a") })).toEqual({ method: null });
+    expect(run("formSent", { url: here("/b") })).toEqual({ method: "post" });
+    // A handler that turns a GET form into a POST.
+    const find = document.getElementById("find") as HTMLFormElement;
+    find.addEventListener("submit", () => {
+      find.method = "post";
+    });
+    (document.getElementById("look") as HTMLButtonElement).click();
+    expect(run("formSent", { url: here("/search") })).toEqual({ method: "post" });
   });
 
   it("notes a button's own method and a script's form.submit()", () => {
@@ -301,7 +349,6 @@ describe("the note of the forms a page sends", () => {
     document.body.innerHTML = `
       <form id="f" action="/a"><button id="b" formmethod="post" formaction="/b">B</button></form>`;
     const form = document.getElementById("f") as HTMLFormElement;
-    form.addEventListener("submit", (event) => event.preventDefault());
     (document.getElementById("b") as HTMLButtonElement).click();
     expect(run("formSent", { url: here("/b") })).toEqual({ method: "post" });
     form.method = "post";
