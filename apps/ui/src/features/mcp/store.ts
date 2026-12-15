@@ -29,7 +29,7 @@ import type {
   ResponseBody,
 } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
-import { i18n } from "@/lib/i18n";
+import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 import { MCP_HARNESSES } from "./status";
@@ -392,6 +392,42 @@ export async function setMcpEnabled(
     pushToast({
       title: i18n.t(enabled ? "shell:mcp.turnOnFailed" : "shell:mcp.turnOffFailed", { name }),
       description: joinSentences([proto.message, i18n.t("shell:mcp.switchBack"), proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending[key];
+    set({ pending });
+  }
+}
+
+/**
+ * Turns one server's MCP Apps on or off on this computer (ADR-149). The
+ * switch flips at once and goes back if the daemon refuses.
+ */
+export async function setMcpAppsEnabled(name: string, enabled: boolean): Promise<boolean> {
+  const current = state.servers.find((server) => server.name === name);
+  if (!current) return false;
+  const key = `${name}:apps`;
+  set({
+    servers: replaceServer({ ...current, apps_enabled: enabled }),
+    pending: { ...state.pending, [key]: true },
+  });
+  try {
+    const response = await send({ type: "set_apps_enabled", name, enabled });
+    if (response.type !== "mcp_server") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the updated server.`);
+    }
+    set({ servers: replaceServer(response.server), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    set({ servers: replaceServer({ ...current, apps_enabled: current.apps_enabled }) });
+    pushToast({
+      title: await translateNamespace("library", "mcp.apps.failed", { name }),
+      description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
     return false;
@@ -772,6 +808,18 @@ export function applyMcpEvent(event: Event): void {
     // removed servers.
     if (event.status.state !== "syncing") {
       void loadMcpServers({ force: true });
+    }
+    return;
+  }
+  if (event.type === "mcp_apps_changed") {
+    // Another client of this computer (a phone, another window) turned a
+    // server's apps on or off (ADR-149): the switch shows it, so its next
+    // click sends the opposite. Events come only from the computer in front
+    // (`ensureMcpEvents`), whose list this is; a server it does not list
+    // yet brings its switch when the list is read.
+    const server = state.servers.find((entry) => entry.name === event.server);
+    if (server && server.apps_enabled !== event.enabled) {
+      set({ servers: replaceServer({ ...server, apps_enabled: event.enabled }) });
     }
     return;
   }

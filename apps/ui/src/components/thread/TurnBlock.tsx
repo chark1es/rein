@@ -17,6 +17,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
+import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
 import { SecretCard } from "@/features/secrets/SecretCard";
 import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
@@ -74,7 +75,7 @@ function AssistantMessage({
   return (
     <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
       <MessageThreadContext.Provider value={thread}>
-        <Markdown text={text} interceptHtmlLinks streaming={streaming} />
+        <Markdown text={text} interceptHtmlLinks streaming={streaming} math />
       </MessageThreadContext.Provider>
       {streaming ? null : (
         <div className="q-msg-foot">
@@ -485,13 +486,32 @@ function TurnBlockView({
         reveal={revealedTool}
       />,
     );
+    // An MCP App shows under its run of calls, outside the fold (ADR-149).
+    for (const item of group) pushApp(item);
+  };
+  const pushApp = (item: ToolItem) => {
+    if (!item.toolCall.mcp_app) return;
+    content.push(
+      <McpAppSlot
+        key={`app:${item.toolCall.tool_call_id}`}
+        threadId={threadId}
+        toolCall={item.toolCall}
+      />,
+    );
   };
   // Hidden calls leave the agent's messages next to each other; the live line
   // still names the tool that is running (lib/toolCallMode.ts).
   const visible = new Set<TurnItem>(visibleTurnItems(turn.items, toolCallMode, turn.status));
   for (const item of turn.items) {
     const revealed = item.kind === "tool" && item.toolCall.tool_call_id === revealedTool;
-    if (!visible.has(item) && !revealed) continue;
+    if (!visible.has(item) && !revealed) {
+      // A hidden call's app still shows: it is part of the reply.
+      if (item.kind === "tool" && item.toolCall.mcp_app) {
+        flushTools();
+        pushApp(item);
+      }
+      continue;
+    }
     if (item.kind === "tool") {
       toolGroup.push(item);
       continue;

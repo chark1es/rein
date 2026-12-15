@@ -77,7 +77,7 @@ export function MarkdownFile({
   }
   return (
     <div className="q-pv-md q-scroll">
-      <Markdown text={state.text} />
+      <Markdown text={state.text} math />
     </div>
   );
 }

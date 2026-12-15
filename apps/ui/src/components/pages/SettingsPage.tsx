@@ -123,6 +123,7 @@ import {
   shortcutText,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
+import { setMathRendering, useMathRendering } from "@/lib/math/detect";
 import { desktopShellBridge, QUIT_BINDING, type ShellSettings } from "@/lib/platform/desktopShell";
 import { deviceAlertsShell } from "@/lib/platform/push";
 import { secretShell } from "@/lib/platform/secrets";
@@ -547,6 +548,7 @@ function AppearanceForm() {
   const { t } = useTranslation(["settings", "common"]);
   const theme = useApp((state) => state.ui.theme);
   const terminalMatches = useTerminalMatchesApp();
+  const renderMath = useMathRendering();
   return (
     <div className="q-form">
       <h1>{t("appearance.title")}</h1>
@@ -596,6 +598,15 @@ function AppearanceForm() {
               label={t("appearance.terminalToggle")}
               onChange={setTerminalMatchesApp}
             />
+          </div>
+        </div>
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("appearance.math")}</div>
+            <div className="s">{t("appearance.mathHint")}</div>
+          </div>
+          <div className="ctl">
+            <Toggle checked={renderMath} label={t("appearance.math")} onChange={setMathRendering} />
           </div>
         </div>
       </div>

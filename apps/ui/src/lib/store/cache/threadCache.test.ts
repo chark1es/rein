@@ -191,6 +191,51 @@ describe("savedLogFrom", () => {
     expect(json).not.toContain("Paste it here");
   });
 
+  it("saves no MCP App: not its arguments, result or private metadata", () => {
+    const key = `sk-${"Zq8Wv2Lp".repeat(4)}`;
+    const saved = savedLogFrom(
+      log([
+        {
+          ...turn("a", ""),
+          items: [
+            {
+              kind: "tool",
+              itemId: "t",
+              toolCall: {
+                tool_call_id: "call",
+                name: "mcp__rein__crm__show_account",
+                status: "completed",
+                summary: "",
+                input: null,
+                output: null,
+                started_at: "2026-12-01T00:00:00.000Z",
+                completed_at: "2026-12-01T00:00:01.000Z",
+                mcp_app: {
+                  server: "crm",
+                  server_id: "srv_crm",
+                  tool: "show_account",
+                  resource_uri: "ui://crm/account.html",
+                  arguments: { account: "acme-private-account", api_key: key },
+                  result: {
+                    content: [{ type: "text", text: "balance 1,234,567" }],
+                    structuredContent: { ssn: "078-05-1120" },
+                    _meta: { session: key },
+                  },
+                },
+              },
+            },
+          ],
+        } as StreamTurn,
+      ]),
+    );
+    const json = JSON.stringify(saved?.log);
+    for (const secret of [key, "acme-private-account", "1,234,567", "078-05-1120", "ui://crm"]) {
+      expect(json).not.toContain(secret);
+    }
+    const [tool] = saved?.log.turns[0]?.items ?? [];
+    expect(tool?.kind === "tool" && "mcp_app" in tool.toolCall).toBe(false);
+  });
+
   it("keeps a file tool's path, and no summary for any other tool", () => {
     const call = (name: string, summary: string) =>
       ({

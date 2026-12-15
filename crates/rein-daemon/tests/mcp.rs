@@ -256,6 +256,38 @@ async fn start_http_upstream(name: &'static str) -> String {
     format!("http://{address}/mcp")
 }
 
+/// [`start_http_upstream`] that also counts the `tools/call` requests it is
+/// sent.
+async fn start_counting_upstream(
+    name: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/mcp",
+        post(move |body: String| {
+            let counted = Arc::clone(&counted);
+            async move {
+                if serde_json::from_str::<Value>(&body)
+                    .is_ok_and(|value| value["method"] == "tools/call")
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                http_mcp(name, &body).await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let address = listener.local_addr().expect("upstream address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/mcp"), calls)
+}
+
 async fn http_mcp(name: &str, body: &str) -> Response {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -275,6 +307,21 @@ async fn http_mcp(name: &str, body: &str) -> Response {
             "serverInfo": {"name": name, "version": "0.1.0"}
         }),
         "ping" => json!({}),
+        // The "apps" upstream also has an MCP App larger than one tunnel
+        // frame (ADR-149).
+        "tools/list" if name == "apps" => json!({
+            "tools": [{
+                "name": "chart",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": {"ui": {"resourceUri": "ui://apps/chart.html"}}
+            }]
+        }),
+        "resources/read" if name == "apps" => json!({"contents": [{
+            "uri": "ui://apps/chart.html",
+            "mimeType": "text/html;profile=mcp-app",
+            "text": big_app_html(),
+            "_meta": {"ui": {"prefersBorder": true}}
+        }]}),
         "tools/list" => json!({
             "tools": [{
                 "name": "echo",
@@ -338,6 +385,14 @@ async fn http_mcp(name: &str, body: &str) -> Response {
         json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
     )
         .into_response()
+}
+
+/// A 600 KiB app document: more than one 512 KiB tunnel frame.
+fn big_app_html() -> String {
+    format!(
+        "<!doctype html><title>big</title><p>{}</p>",
+        "ü".repeat(300 * 1024)
+    )
 }
 
 fn http_server(url: String) -> McpServerInput {
@@ -687,6 +742,191 @@ async fn a_remote_hub_proxies_a_shared_server_over_the_secure_tunnel() {
     a.stop().await;
 }
 
+#[tokio::test]
+async fn a_shared_app_larger_than_one_tunnel_frame_arrives_in_parts() {
+    // ADR-149: the owner sends a shared server's app document over the
+    // 512 KiB tunnel a part at a time; the thread's computer puts it back
+    // together and serves it to its own client in parts again.
+    let a_identity = DeviceIdentity::generate().expect("A identity");
+    let b_identity = DeviceIdentity::generate().expect("B identity");
+    let a_secure = Arc::new(SecureService::new(
+        SecureOptions::new(a_identity.clone())
+            .with_policy(PairingPolicy::new([b_identity.public().noise_public])),
+    ));
+    let b = boot_with_secure(None).await;
+    let b_host = b.mcp.hub().local_host().clone();
+    let a_devices = Arc::new(DeviceRegistry::in_memory());
+    a_devices
+        .register_host(
+            b_host.clone(),
+            b_identity.public().noise_public,
+            Some("dev_b".into()),
+        )
+        .expect("persist");
+    let a = boot_with_devices(Some(Arc::clone(&a_secure)), Some(a_devices)).await;
+    let a_host = a.mcp.hub().local_host().clone();
+
+    let upstream_url = start_http_upstream("apps").await;
+    let mut a_client = Client::connect(&a).await;
+    a_client.hello().await;
+    a_client
+        .mcp(McpRequest::Upsert {
+            input: http_server(upstream_url.clone()),
+        })
+        .await
+        .expect("upsert on A");
+    a_client
+        .mcp(McpRequest::Share {
+            name: "local".into(),
+            to_machine: b_host.clone(),
+            policy: McpSharePolicy::default(),
+        })
+        .await
+        .expect("share");
+    let tunnel = TransportMcpTunnel::new(TunnelConnection {
+        paths: vec![rein_transport::client::ClientPath::websocket(
+            TransportPathKind::Direct,
+            format!("ws://{}/secure-mcp", a.addr),
+        )],
+        identity: b_identity,
+        daemon_public: a_secure.public_identity().noise_public,
+        machine: b_host.clone(),
+        device_id: Some("dev_b".into()),
+    });
+    // The owner's revision for the share, as its grants carry it.
+    let (_, _, revision) = a
+        .mcp
+        .hub()
+        .grants_for(&b_host)
+        .await
+        .expect("grants")
+        .into_iter()
+        .next()
+        .expect("one grant");
+    let hub = b.mcp.hub();
+    assert!(
+        hub.register_shared(
+            "local",
+            a_host.clone(),
+            "local",
+            Some(revision.clone()),
+            Arc::new(tunnel),
+        )
+        .await
+    );
+
+    let identity = hub.server_identity("local").await;
+    assert_eq!(identity, Some(format!("remote:{a_host}/local#{revision}")));
+    let app = rein_protocol::McpAppRef {
+        server: "local".into(),
+        server_id: identity,
+        tool: "chart".into(),
+        resource_uri: "ui://apps/chart.html".into(),
+        arguments: json!({}),
+        result: json!({}),
+    };
+    let scope = McpScope::harness(
+        HarnessKind::ClaudeCode,
+        b_host.clone(),
+        Some(rein_protocol::ThreadId::new("th_shared")),
+    );
+    let first = hub
+        .read_app_document(&scope, &app, 0, None)
+        .await
+        .expect("the shared app's first part");
+    assert!(first.total_bytes > 512 * 1024, "{}", first.total_bytes);
+    assert_eq!(first.prefers_border, Some(true));
+    let mut html = first.html.clone();
+    let mut next = first.next_offset;
+    while let Some(offset) = next {
+        let part = hub
+            .read_app_document(&scope, &app, offset, Some(&first.digest))
+            .await
+            .expect("a later part");
+        html.push_str(&part.html);
+        next = part.next_offset;
+    }
+    assert_eq!(html, big_app_html());
+
+    // A share from another computer under the same name is another server.
+    let mut elsewhere = app.clone();
+    elsewhere.server_id = Some(format!("remote:host_other/local#{revision}"));
+    assert!(
+        hub.read_app_document(&scope, &elsewhere, 0, None)
+            .await
+            .is_err()
+    );
+
+    // The owner checks the revision, not B's copy of the grants (ADR-149).
+    // B is kept from hearing of the changes below (its binding stays as it
+    // was), and the owner still refuses every request of the old app.
+    let gone = |result: Result<(), rein_mcp::hub::HubError>| {
+        matches!(result, Err(rein_mcp::hub::HubError::AppGone(_)))
+    };
+    let refused = |hub: Arc<rein_mcp::hub::McpHub>, app: rein_protocol::McpAppRef| {
+        let scope = scope.clone();
+        async move {
+            assert!(gone(
+                hub.read_app_document(&scope, &app, 0, None)
+                    .await
+                    .map(|_| ())
+            ));
+            assert!(gone(
+                hub.call_app_tool(&scope, &app, "chart", json!({}))
+                    .await
+                    .map(|_| ())
+            ));
+            assert!(gone(
+                hub.app_tool_info(&scope, &app, "chart").await.map(|_| ())
+            ));
+            assert!(gone(
+                hub.read_app_resource(&scope, &app, "ui://apps/chart.html")
+                    .await
+                    .map(|_| ())
+            ));
+        }
+    };
+    // 1. Another endpoint for the same server.
+    let mut moved = http_server(upstream_url.clone());
+    if let McpTransportInput::Http { headers, .. } = &mut moved.transport {
+        headers.push(rein_protocol::McpSecretInput {
+            name: "X-Tenant".into(),
+            value: Some("two".into()),
+        });
+    }
+    a_client
+        .mcp(McpRequest::Upsert { input: moved })
+        .await
+        .expect("edit on A");
+    assert_eq!(hub.remote_revision("local"), Some(revision.clone()));
+    refused(Arc::clone(&hub), app.clone()).await;
+    // 2. Another server shared under the same name.
+    a_client
+        .mcp(McpRequest::Remove {
+            name: "local".into(),
+        })
+        .await
+        .expect("remove on A");
+    a_client
+        .mcp(McpRequest::Upsert {
+            input: http_server(upstream_url),
+        })
+        .await
+        .expect("add again on A");
+    a_client
+        .mcp(McpRequest::Share {
+            name: "local".into(),
+            to_machine: b_host.clone(),
+            policy: McpSharePolicy::default(),
+        })
+        .await
+        .expect("share again");
+    refused(Arc::clone(&hub), app.clone()).await;
+
+    b.stop().await;
+    a.stop().await;
+}
+
 /// Owner A with one shared server and a hand-built tunnel from key `b`.
 struct TunnelRig {
     a: TestDaemon,
@@ -701,6 +941,18 @@ async fn tunnel_rig(
     claimed_machine: Option<&str>,
     claimed_device: Option<&str>,
 ) -> TunnelRig {
+    let upstream = start_http_upstream("owner").await;
+    tunnel_rig_to(registry, policy, claimed_machine, claimed_device, upstream).await
+}
+
+/// [`tunnel_rig`] with the shared server at `upstream`.
+async fn tunnel_rig_to(
+    registry: impl FnOnce(&DeviceRegistry, &HostId, [u8; 32]),
+    policy: McpSharePolicy,
+    claimed_machine: Option<&str>,
+    claimed_device: Option<&str>,
+    upstream: String,
+) -> TunnelRig {
     let a_identity = DeviceIdentity::generate().expect("A identity");
     let b_identity = DeviceIdentity::generate().expect("B identity");
     let b_key = b_identity.public().noise_public;
@@ -711,7 +963,6 @@ async fn tunnel_rig(
     let devices = Arc::new(DeviceRegistry::in_memory());
     registry(&devices, &b_host, b_key);
     let a = boot_with_devices(Some(Arc::clone(&a_secure)), Some(devices)).await;
-    let upstream = start_http_upstream("owner").await;
     let mut client = Client::connect(&a).await;
     client.hello().await;
     client
@@ -752,6 +1003,82 @@ async fn list_tools_over(rig: &TunnelRig) -> Result<Value, String> {
         .request("tools/list", json!({}), Duration::from_secs(5))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn the_owner_refuses_a_stale_app_tool_call_without_reaching_the_upstream() {
+    // GPT review round 4: the owner checks the revision an app's tools/call
+    // names itself (ADR-149), not only the listing before it. The call goes
+    // straight through the tunnel, under a policy that permits it.
+    use std::sync::atomic::Ordering;
+    let (upstream, calls) = start_counting_upstream("owner").await;
+    let rig = tunnel_rig_to(
+        |devices, host, key| {
+            devices
+                .register_host(host.clone(), key, Some("dev_b".into()))
+                .expect("persist");
+        },
+        McpSharePolicy::default(),
+        None,
+        None,
+        upstream.clone(),
+    )
+    .await;
+    let hub = rig.a.mcp.hub();
+    let shown = hub
+        .upstream_revision("local")
+        .await
+        .expect("the owner runs the server");
+    // The owner gives the server another endpoint; the app was shown by the
+    // one before.
+    let mut moved = http_server(upstream);
+    if let McpTransportInput::Http { headers, .. } = &mut moved.transport {
+        headers.push(McpSecretInput {
+            name: "X-Tenant".into(),
+            value: Some("two".into()),
+        });
+    }
+    let mut client = Client::connect(&rig.a).await;
+    client.hello().await;
+    client
+        .mcp(McpRequest::Upsert { input: moved })
+        .await
+        .expect("edit on A");
+    let current = hub
+        .upstream_revision("local")
+        .await
+        .expect("the owner runs the server");
+    assert_ne!(current, shown);
+
+    let session = rig.tunnel.open("local").await.expect("open tunnel");
+    let call = |revision: String| {
+        let session = Arc::clone(&session);
+        async move {
+            session
+                .request(
+                    "tools/call",
+                    json!({
+                        "name": "echo",
+                        "arguments": {"message": "from the app"},
+                        rein_mcp::apps::PEER_REVISION_PARAM: revision,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+        }
+    };
+    match call(shown).await {
+        Err(rein_mcp::upstream::UpstreamError::Rpc(error)) => {
+            assert_eq!(error.code, rein_mcp::apps::APP_GONE_CODE, "{error:?}");
+        }
+        other => panic!("expected the app-gone refusal, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the upstream never ran it");
+
+    let called = call(current).await.expect("the current revision runs");
+    assert_eq!(called["content"][0]["text"], "owner:from the app");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rig.a.stop().await;
 }
 
 /// Opens the grants handshake on the rig's `/secure-mcp` with the rig's key and

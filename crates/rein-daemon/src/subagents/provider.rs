@@ -502,6 +502,7 @@ fn result_with(structured: Value, text: String, is_error: bool) -> CallToolResul
         content: vec![Content::text(text)],
         structured_content: Some(structured),
         is_error,
+        meta: None,
     }
 }
 

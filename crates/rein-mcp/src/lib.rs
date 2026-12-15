@@ -30,6 +30,7 @@
 
 #![deny(missing_docs)]
 
+pub mod apps;
 pub mod hub;
 pub mod import;
 pub mod jsonrpc;

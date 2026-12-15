@@ -356,6 +356,15 @@ pub struct McpServerView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sync: Option<crate::mcp_sync::McpServerSync>,
+    /// Whether this server's MCP Apps render in threads on this computer
+    /// (ADR-149). Older daemons omit it (clients read a missing value as
+    /// on); they have no apps.
+    #[serde(default = "apps_enabled_default")]
+    pub apps_enabled: bool,
+}
+
+fn apps_enabled_default() -> bool {
+    true
 }
 
 /// Request body for adding or updating an MCP server.
@@ -739,6 +748,186 @@ pub enum McpRequest {
         /// Level to grant, when approving.
         level: Option<OutsideAgentLevel>,
     },
+    /// Turn MCP Apps on or off for one server on this computer (ADR-149).
+    /// With apps off its tools still run; their `ui://` views are not shown.
+    SetAppsEnabled {
+        /// Server name.
+        name: String,
+        /// New value.
+        enabled: bool,
+    },
+    /// Read one MCP App's document (ADR-149), a part at a time.
+    ///
+    /// The app is the one the journaled tool call `tool_call_id` of
+    /// `thread_id` rendered: the daemon takes its server and `ui://` resource
+    /// from that record, never from the client. The daemon fetches the
+    /// document, so an app renders the same through the relay. A document
+    /// larger than one transport frame comes in parts: ask again from
+    /// `next_offset` with the `digest` the first part gave until
+    /// `next_offset` is `None`.
+    ReadAppDocument {
+        /// Thread whose tool call rendered the app; its MCP scope applies.
+        thread_id: ThreadId,
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// Byte offset of the part to read; `0` fetches the document.
+        #[serde(default)]
+        #[ts(type = "number")]
+        offset: u64,
+        /// The first part's digest; a later part is refused if the document
+        /// changed in between.
+        #[serde(default)]
+        #[ts(optional)]
+        digest: Option<String>,
+    },
+    /// What an app may do with one of its server's tools (ADR-149).
+    GetAppTool {
+        /// Thread whose tool call rendered the app.
+        thread_id: ThreadId,
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// Unqualified tool name on the app's own server.
+        tool: String,
+    },
+    /// An app calls one of its own server's tools (ADR-149).
+    ///
+    /// Only tools of the app's server (taken from the journal) that the
+    /// thread may use, and whose visibility lets apps call them, run. The
+    /// client asks the person before a tool that is not read-only.
+    CallAppTool {
+        /// Thread whose tool call rendered the app.
+        thread_id: ThreadId,
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// Unqualified tool name on the app's own server.
+        tool: String,
+        /// JSON arguments.
+        #[ts(type = "unknown")]
+        arguments: Value,
+    },
+    /// An app reads one of its own server's `ui://` resources (ADR-149).
+    ReadAppResource {
+        /// Thread whose tool call rendered the app.
+        thread_id: ThreadId,
+        /// The journaled tool call that carries the app.
+        tool_call_id: String,
+        /// A `ui://` resource URI on the app's own server.
+        uri: String,
+    },
+}
+
+/// An MCP App a tool call rendered (ADR-149).
+///
+/// The hub sees every call a harness makes through it; when the tool
+/// declares a `ui://` view (`_meta.ui.resourceUri`) the daemon attaches this
+/// to the call, so the thread can show the app under it. The document is
+/// read on demand with [`McpRequest::ReadAppDocument`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpAppRef {
+    /// Server namespace.
+    pub server: String,
+    /// The server's identity when the call ran: its registry id, or the
+    /// sharing computer and name for a shared server. App requests are refused
+    /// once a server of that name is a different one (removed and re-added,
+    /// or replaced by another computer's share).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub server_id: Option<String>,
+    /// Tool name inside the server.
+    pub tool: String,
+    /// The `ui://` resource the tool declares.
+    pub resource_uri: String,
+    /// The arguments the agent called the tool with.
+    #[ts(type = "unknown")]
+    pub arguments: Value,
+    /// The tool's result (`CallToolResult` JSON), bounded in size; the app
+    /// gets it as `ui/notifications/tool-result`.
+    #[ts(type = "unknown")]
+    pub result: Value,
+}
+
+/// The origins an app's document declares it needs (MCP Apps `_meta.ui.csp`).
+///
+/// Every entry is a scheme-qualified origin (`https://api.example.com`,
+/// optionally `https://*.example.com`); anything else was dropped by the
+/// daemon. Empty lists mean "none": the app gets no network.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpAppCsp {
+    /// Origins the app may `fetch`/`XMLHttpRequest`/WebSocket.
+    #[serde(default)]
+    pub connect_domains: Vec<String>,
+    /// Origins the app may load scripts, styles, images, fonts and media from.
+    #[serde(default)]
+    pub resource_domains: Vec<String>,
+    /// Origins the app may embed in its own frames.
+    #[serde(default)]
+    pub frame_domains: Vec<String>,
+    /// Origins the app may use as its document base.
+    #[serde(default)]
+    pub base_uri_domains: Vec<String>,
+}
+
+/// Device features an app asks for (MCP Apps `_meta.ui.permissions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpAppPermissions {
+    /// Camera.
+    #[serde(default)]
+    pub camera: bool,
+    /// Microphone.
+    #[serde(default)]
+    pub microphone: bool,
+    /// Location.
+    #[serde(default)]
+    pub geolocation: bool,
+    /// Writing to the clipboard.
+    #[serde(default)]
+    pub clipboard_write: bool,
+}
+
+/// One part of an app's document (ADR-149).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpAppDocument {
+    /// The `ui://` resource.
+    pub resource_uri: String,
+    /// This part of the HTML, cut on a character boundary.
+    pub html: String,
+    /// Byte offset of this part in the document.
+    #[ts(type = "number")]
+    pub offset: u64,
+    /// Where the next part starts; `None` on the last part.
+    #[ts(type = "number | null")]
+    pub next_offset: Option<u64>,
+    /// The whole document's size in bytes.
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    /// Names this version of the document; send it back for later parts.
+    pub digest: String,
+    /// The origins the document declares.
+    pub csp: McpAppCsp,
+    /// The device features it asks for.
+    pub permissions: McpAppPermissions,
+    /// Whether the app asked to be drawn with a border.
+    #[serde(default)]
+    #[ts(optional)]
+    pub prefers_border: Option<bool>,
+    /// The full MCP `Tool` definition (name, `inputSchema`, ...) of the call
+    /// that rendered the app, on the first part only, for the app's
+    /// `hostContext.toolInfo`. `None` when the server no longer lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown")]
+    pub tool: Option<Value>,
+}
+
+/// What an app may do with one of its server's tools (ADR-149).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpAppToolInfo {
+    /// The thread may use the tool and the server lets apps call it.
+    pub callable: bool,
+    /// The server annotated the tool read-only; anything else needs the
+    /// person's yes in the client first.
+    pub read_only: bool,
+    /// The tool's title, for the question.
+    pub title: Option<String>,
 }
 
 #[cfg(test)]

@@ -86,6 +86,14 @@ function shellInternals(): TauriInternals | null {
  */
 export const PREVIEW_LOADER_PATH = "/preview-frame.html";
 
+/**
+ * The same loader for MCP Apps (ADR-149). The relay serves it with the same
+ * sandbox but a header policy wide enough that the app's own declared policy,
+ * written into its document, decides (a declared WebSocket feed, frame or
+ * blob image works as it does in the shells). HTML previews never use it.
+ */
+export const MCP_APP_LOADER_PATH = "/mcp-app-frame.html";
+
 /** True when the app runs inside a Tauri shell. */
 export function hasPreviewOrigin(): boolean {
   return shellInternals() !== null;
@@ -97,11 +105,19 @@ export function hasPreviewOrigin(): boolean {
  * Returns `null` in the browser build (or when the shell refuses), which makes
  * the caller fall back to `srcdoc`.
  */
-export async function preparePreviewFrame(html: string): Promise<PreparedFrame | null> {
+export async function preparePreviewFrame(
+  html: string,
+  kind: "preview" | "mcp-app" = "preview",
+): Promise<PreparedFrame | null> {
   const internals = shellInternals();
   if (!internals) return null;
   try {
-    const prepared = await internals.invoke<PreparedFrame>("preview_prepare", { html });
+    // An MCP App's document carries its own declared policy; the shell serves
+    // it under a header policy wide enough for that one to decide (ADR-149).
+    const prepared = await internals.invoke<PreparedFrame>(
+      "preview_prepare",
+      kind === "preview" ? { html } : { html, kind },
+    );
     if (!prepared || typeof prepared.url !== "string") return null;
     return { url: prepared.url };
   } catch {
