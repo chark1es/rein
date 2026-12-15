@@ -229,9 +229,6 @@ impl Harness for ClaudeCodeHarness {
                 Vec::new()
             }
         };
-        // Only the CLI's own list says it has `/goal`: a project command file
-        // named `goal` on an older CLI is not the goal feature (ADR-144).
-        let native_goal = crate::commands::has_native_goal(&builtin);
         let config = crate::commands::user_home().and_then(|home| {
             crate::homes::harness_home(HarnessKind::ClaudeCode, &home)
                 .ok()
@@ -241,13 +238,10 @@ impl Harness for ClaudeCodeHarness {
         let files = tokio::task::spawn_blocking(move || crate::commands::claude_files(&roots))
             .await
             .unwrap_or_default();
-        // Project files first, then the person's own, then the CLI's.
-        let mut lists = files;
-        lists.push(builtin);
-        Ok(crate::commands::CommandSet {
-            commands: crate::commands::merge(lists),
-            native_goal,
-        })
+        // Project files first, then the person's own, then the CLI's. Only
+        // the CLI's own list says it has `/goal`: a project command file named
+        // `goal` on an older CLI is not the goal feature (ADR-144).
+        Ok(crate::commands::command_set(files, builtin))
     }
 
     async fn read_account_limits(

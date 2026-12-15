@@ -8,6 +8,12 @@ import type { GoalStatus } from "./GoalStatus";
  */
 export type ThreadGoal = { 
 /**
+ * This goal's identity: a new one each time a goal is set or resumed,
+ * so a prompt rein queued for an earlier one is never delivered for it.
+ * An older daemon's goal has none.
+ */
+id?: string, 
+/**
  * What "done" means, in the person's words.
  */
 objective: string, 
