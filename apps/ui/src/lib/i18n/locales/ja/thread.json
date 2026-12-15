@@ -121,7 +121,11 @@
     "goalPrompt": {
       "by": "rein",
       "show": "プロンプトを表示",
-      "hide": "プロンプトを隠す"
+      "hide": "プロンプトを隠す",
+      "set": "ゴールを設定",
+      "turn": "ゴール · {{turn}}/{{cap}} ターン目",
+      "cleared": "ゴールを解除",
+      "other": "ゴール"
     }
   },
   "rewind": {

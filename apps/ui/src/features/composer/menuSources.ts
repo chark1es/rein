@@ -115,6 +115,15 @@ export async function loadHarnessCommandList(target: CommandTarget): Promise<Har
   });
 }
 
+/**
+ * Whether the computer said goals work for `target`, from the list already
+ * read (ADR-144): `true` or `false`, or `null` when no list is cached yet.
+ */
+export function cachedGoalSupport(target: CommandTarget): boolean | null {
+  const list = cachedValue(commandCache, commandKey(target));
+  return list ? list.goals !== null : null;
+}
+
 export type SourceState<T> = { items: T; loading: boolean };
 
 /** A command list's rows: the harness's own, and rein's (`/goal`, ADR-144). */

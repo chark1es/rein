@@ -278,7 +278,8 @@
       "turn_cap": "已达到轮数上限",
       "blocked": "需要你处理",
       "harness_error": "执行器放弃了它",
-      "restarted": "rein 已重启"
+      "restarted": "rein 已重启",
+      "harness_switched": "你切换了执行器"
     },
     "turns": "{{turns}}/{{cap}} 轮",
     "pause": "暂停目标",
@@ -292,6 +293,14 @@
       "argument": "<完成的标准>"
     },
     "lookupFailed": "无法确认这台电脑是否支持目标。你的消息仍在输入框中。",
-    "unsupported": "这个会话不支持目标。"
+    "unsupported": "这个会话不支持目标。",
+    "turnRunning": "第 {{turn}}/{{cap}} 轮",
+    "send": {
+      "set": "设定目标",
+      "show": "显示目标",
+      "plain": "{{action}}（Enter）",
+      "stopsTurn": "{{action}}：会停止正在运行的回合（Enter）",
+      "noQueue": "目标命令不能排队或引导。按 Enter 立即发送；这会停止正在运行的回合。"
+    }
   }
 }

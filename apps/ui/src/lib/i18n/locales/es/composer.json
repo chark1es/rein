@@ -282,7 +282,8 @@
       "turn_cap": "Límite de turnos alcanzado",
       "blocked": "Te necesita",
       "harness_error": "El harness lo abandonó",
-      "restarted": "rein se reinició"
+      "restarted": "rein se reinició",
+      "harness_switched": "Cambiaste de harness"
     },
     "turns": "{{turns}}/{{cap}} turnos",
     "pause": "Pausar el objetivo",
@@ -296,6 +297,14 @@
       "argument": "<cómo se ve terminado>"
     },
     "lookupFailed": "No se pudo comprobar los objetivos en este equipo. Tu mensaje sigue en el cuadro.",
-    "unsupported": "Los objetivos no funcionan en este hilo."
+    "unsupported": "Los objetivos no funcionan en este hilo.",
+    "turnRunning": "turno {{turn}} de {{cap}}",
+    "send": {
+      "set": "Fijar el objetivo",
+      "show": "Mostrar el objetivo",
+      "plain": "{{action}} (Enter)",
+      "stopsTurn": "{{action}}: detiene el turno en curso (Enter)",
+      "noQueue": "Un comando de objetivo no se puede poner en cola ni dirigir. Pulsa Enter para enviarlo ahora; detendrá el turno en curso."
+    }
   }
 }

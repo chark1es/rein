@@ -302,7 +302,7 @@ impl ThreadManager {
         let Some(paused) = self.inner.goal_paused_by_person(record, halt, now) else {
             return Ok(false);
         };
-        let previous_goal = std::mem::replace(&mut record.meta.goal, Some(paused));
+        let previous_goal = record.meta.goal.replace(paused);
         let previous_queue = record.meta.queued.clone();
         if record.drop_goal_prompts() {
             record.note_queue_change();

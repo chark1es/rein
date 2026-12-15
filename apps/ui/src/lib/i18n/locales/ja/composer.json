@@ -278,7 +278,8 @@
       "turn_cap": "ターン数の上限に達しました",
       "blocked": "対応が必要です",
       "harness_error": "ハーネスが破棄しました",
-      "restarted": "rein が再起動しました"
+      "restarted": "rein が再起動しました",
+      "harness_switched": "ハーネスを切り替えました"
     },
     "turns": "{{turns}}/{{cap}} ターン",
     "pause": "ゴールを一時停止",
@@ -292,6 +293,14 @@
       "argument": "<完了の基準>"
     },
     "lookupFailed": "このコンピューターで目標を確認できませんでした。メッセージは入力欄に残っています。",
-    "unsupported": "このスレッドでは目標を使えません。"
+    "unsupported": "このスレッドでは目標を使えません。",
+    "turnRunning": "{{turn}}/{{cap}} ターン目",
+    "send": {
+      "set": "ゴールを設定",
+      "show": "ゴールを表示",
+      "plain": "{{action}}（Enter）",
+      "stopsTurn": "{{action}}：実行中のターンを停止します（Enter）",
+      "noQueue": "ゴールのコマンドはキューに入れたりステアしたりできません。今すぐ送るには Enter を押してください。実行中のターンは停止します。"
+    }
   }
 }

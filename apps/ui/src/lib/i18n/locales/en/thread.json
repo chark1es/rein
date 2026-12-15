@@ -121,7 +121,11 @@
     "goalPrompt": {
       "by": "rein",
       "show": "Show prompt",
-      "hide": "Hide prompt"
+      "hide": "Hide prompt",
+      "set": "Goal set",
+      "turn": "Goal · turn {{turn}} of {{cap}}",
+      "cleared": "Goal cleared",
+      "other": "Goal"
     }
   },
   "rewind": {

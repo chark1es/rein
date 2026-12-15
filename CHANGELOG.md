@@ -15,7 +15,9 @@ All notable changes to rein are recorded here. The format follows
   the composer shows the goal with Pause, Resume and Clear, the goal survives a restart, and you
   are notified once when it is met or stops, not after every turn. A goal waits while the thread
   waits on CI, a background task or a subagent, and uses no turns until then. The prompts rein
-  writes for it show as rein's, on one line. A restart doesn't pause it. Claude Code's reply to
+  writes for it show as rein's, on one line, with the turn number. A restart doesn't pause it,
+  and Stop, Settle or a harness switch pauses it so no turn starts by itself. While the agent
+  works, the send button says that `/goal` stops the running turn. Claude Code's reply to
   `/goal` no longer shows as an error. See [docs/composer.md](docs/composer.md#goals) (ADR-144).
 - **Add a computer over SSH from the desktop app.** In Settings → Hosts → Add host → **Over
   SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a

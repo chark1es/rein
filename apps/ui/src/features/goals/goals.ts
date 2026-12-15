@@ -47,6 +47,40 @@ export function parseGoalCommand(text: string): GoalCommand | null {
   }
 }
 
+/**
+ * Whether `command` stops a running turn (T3 Code's rule, as the daemon
+ * applies it): a new goal or a resume always does; a clear or a pause only
+ * while the goal is the work under way; showing never does.
+ */
+export function goalStopsTurn(command: GoalCommand, goal: ThreadGoal | null | undefined): boolean {
+  switch (command.kind) {
+    case "set":
+    case "resume":
+      return true;
+    case "clear":
+    case "pause":
+      return goal?.status === "active";
+    case "show":
+      return false;
+  }
+}
+
+/** What sending `command` does, in a few words, for the send button. */
+export function goalActionLabel(command: GoalCommand): string {
+  switch (command.kind) {
+    case "set":
+      return i18n.t("composer:goal.send.set");
+    case "show":
+      return i18n.t("composer:goal.send.show");
+    case "pause":
+      return i18n.t("composer:goal.pause");
+    case "resume":
+      return i18n.t("composer:goal.resume");
+    case "clear":
+      return i18n.t("composer:goal.clear");
+  }
+}
+
 /** The `/goal` row the `/` menu lists where goals work. Choosing it inserts `/goal`. */
 export function goalCommandRow(): HarnessCommand {
   return {

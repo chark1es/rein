@@ -16,11 +16,14 @@ export function GoalChip({
   threadId,
   goal,
   disabled = false,
+  running = false,
 }: {
   threadId: ThreadId;
   goal: ThreadGoal;
   /** The composer cannot reach the computer now. */
   disabled?: boolean;
+  /** A turn runs on the thread now: for an active goal, it is one of the goal's. */
+  running?: boolean;
 }) {
   const { t } = useTranslation("composer");
   const [busy, setBusy] = useState(false);
@@ -38,9 +41,14 @@ export function GoalChip({
   const why = goal.halt === "paused" ? null : halt;
   const pausable = goalCanPause(goal);
   const needsYou = goal.status === "stopped";
+  // While one of the goal's turns runs, the chip names it ("turn 4 of 20"),
+  // so it agrees with that turn's line in the thread; otherwise it counts
+  // the turns finished.
   const turns =
     goal.driver === "rein" && goal.turn_cap != null && goal.status !== "met"
-      ? t("goal.turns", { turns: goal.turns, cap: goal.turn_cap })
+      ? running && goal.status === "active"
+        ? t("goal.turnRunning", { turn: Math.min(goal.turns + 1, goal.turn_cap), cap: goal.turn_cap })
+        : t("goal.turns", { turns: goal.turns, cap: goal.turn_cap })
       : null;
   const detail = [halt, goal.note].filter(Boolean).join(" · ");
   const off = disabled || busy;

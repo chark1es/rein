@@ -3447,6 +3447,101 @@ describe("Thread goals (ADR-144)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("sends an old computer's /goal as a message and keeps words typed during the lookup", async () => {
+    // GPT P0 (round 2): the fallback send clears only the draft it sent.
+    let answerList: (value: unknown) => void = () => {};
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      if (request.type === "list_harness_commands") {
+        return new Promise((resolve) => {
+          answerList = resolve;
+        });
+      }
+      throw new Error(`unexpected ${request.type}`);
+    });
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "/goal ship it");
+    fireEvent.keyDown(input, { key: "Enter" });
+    // The person goes on typing while the computer is asked.
+    typeInto(input, "then tidy the docs");
+    await act(async () => {
+      answerList({ type: "harness_commands", commands: [] });
+    });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toBe("/goal ship it");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("then tidy the docs");
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("then tidy the docs");
+  });
+
+  it("labels /goal while a turn runs, and the queue chord never stops the turn", async () => {
+    // GPT P1 (round 2): the button says it sets the goal and stops the turn;
+    // the opposite chord sends nothing.
+    const requests = answerGoals({ driver: "rein", pause: true });
+    mock.state.queues = {
+      ...mock.state.queues,
+      [THREAD]: { queued: [], total: 0, revision: 1 },
+    };
+    renderComposer({
+      harness: "codex",
+      agent_state: "thinking",
+      active_turn_id: "turn_running",
+      steer: true,
+      queued_count: 0,
+      queue_revision: 0,
+    });
+    const input = textarea();
+    expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
+    typeInto(input, "/goal ship it");
+    const send = screen.getByRole("button", { name: "Set the goal: stops the running turn (Enter)" });
+    expect(send.dataset.action).toBe("goal");
+    expect(send.getAttribute("title")).toBe("Set the goal: stops the running turn (Enter)");
+
+    // The other chord (queue or steer) never interrupts.
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requests.some((request) => request.type === "thread_goal")).toBe(false);
+    expect(mock.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title:
+          "A goal command can't be queued or steered. Press Enter to send it now; it stops the running turn.",
+      }),
+    );
+    expect(input.value).toBe("/goal ship it");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+
+    // The button does what it says.
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(requests).toContainEqual(
+        expect.objectContaining({
+          type: "thread_goal",
+          command: { kind: "set", objective: "ship it" },
+        }),
+      ),
+    );
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("names the running goal turn on the chip while one runs", () => {
+    answerGoals({ driver: "rein", pause: true });
+    renderComposer({
+      harness: "codex",
+      goal: activeGoal,
+      agent_state: "thinking",
+      active_turn_id: "turn_running",
+    });
+    const chip = screen.getByRole("region", { name: "Goal" });
+    expect(chip.textContent).toContain("turn 4 of 20");
+    expect(chip.textContent).not.toContain("3/20 turns");
+  });
+
   it("offers Resume on a stopped goal and says why, and no pause on Claude Code's own goal", () => {
     answerGoals({ driver: "rein", pause: true });
     const { unmount } = renderComposer({

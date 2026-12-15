@@ -121,7 +121,11 @@
     "goalPrompt": {
       "by": "rein",
       "show": "Mostrar instrucción",
-      "hide": "Ocultar instrucción"
+      "hide": "Ocultar instrucción",
+      "set": "Objetivo fijado",
+      "turn": "Objetivo · turno {{turn}} de {{cap}}",
+      "cleared": "Objetivo quitado",
+      "other": "Objetivo"
     }
   },
   "rewind": {

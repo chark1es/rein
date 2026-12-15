@@ -3,4 +3,4 @@
 /**
  * Why a goal is paused or stopped.
  */
-export type GoalHalt = "paused" | "interrupted" | "failed" | "usage_limit" | "turn_cap" | "blocked" | "harness_error" | "restarted";
+export type GoalHalt = "paused" | "interrupted" | "failed" | "usage_limit" | "turn_cap" | "blocked" | "harness_error" | "restarted" | "harness_switched";

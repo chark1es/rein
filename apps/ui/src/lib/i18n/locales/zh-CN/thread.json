@@ -121,7 +121,11 @@
     "goalPrompt": {
       "by": "rein",
       "show": "显示提示",
-      "hide": "隐藏提示"
+      "hide": "隐藏提示",
+      "set": "已设定目标",
+      "turn": "目标 · 第 {{turn}}/{{cap}} 轮",
+      "cleared": "已清除目标",
+      "other": "目标"
     }
   },
   "rewind": {

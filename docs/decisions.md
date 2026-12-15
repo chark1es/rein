@@ -11053,9 +11053,40 @@ and Clear.
 - A rein-driven goal's prompts stay in the thread, so the person can see exactly what rein asked,
   but as rein's: one quiet line with the prompt's first sentence and the rest behind a toggle,
   with no Edit from here, and left out of prompt recall.
-- After a daemon restart an active goal stays active while a cut-short turn can be continued;
-  otherwise it pauses as "rein restarted".
+- After a daemon restart an active goal stays active while a cut-short turn can be continued.
+  The first tick after the restart (once kept pull request watches and wake-ups are attached)
+  holds a goal whose thread still waits on one, as before the restart; only a goal with nothing
+  left to continue it pauses as "rein restarted".
 - The mock client gives the demo's Codex thread an active goal and answers `thread_goal`.
+
+**Round 2 fixes.**
+
+- *Clearing Claude's own goal.* `/goal clear` is a command to the harness, not a goal prompt: it
+  is queued under `item_goalctl_<goal>_<id>`, which the obsolete-prompt sweep never drops, ahead
+  of the person's queue, and a later goal command goes behind it. Claude hears the clear once.
+- *Stop and Settle.* With no turn running, the person's Stop (ending a wait) and Settle pause an
+  active goal rein drives (as "you stopped the turn" and "you paused it"), in a durable write, and
+  end its hold; the tick's resume also refuses a settled thread. A paid turn never starts after
+  either.
+- *The gap before a held goal's next turn.* The hold lasts until that turn starts (or its send is
+  refused), and while it lasts the thread reads as working, so neither the client nor the phone
+  hears "finished" between a wait ending and the goal going on.
+- *Resumes that are not the goal's.* `/goal pause` and `/goal clear` cancel a usage-limit resume
+  only while the goal is active; a met, paused or stopped goal has no claim on a resume a later
+  message armed.
+- *Harness switch.* The goal's driver goes with the old session. In the switch's own write, a goal
+  that is not met moves to rein's loop, and an active one pauses ("you switched harness",
+  `GoalHalt::HarnessSwitched`); Resume pursues it on the new harness and is refused where the new
+  harness takes no goals. Its hold ends.
+- *Errors.* An error the harness reports mid-turn is its own commit, so the turn records it; the
+  turn that then ends normally pauses the goal as failed instead of going on.
+- *The composer.* A `/goal` lookup that answers "no goals" falls back to an ordinary send of the
+  words and the draft revision read at the press, so words typed meanwhile stay. While a turn
+  runs, the send button names the goal action and says when it stops the running turn; the
+  queue or steer chord never stops a turn and says how to send it instead.
+- *Transcript and chip.* rein's line says what the prompt is ("Goal set", "Goal · turn 4 of 20",
+  "Goal cleared") with the prompt behind Show prompt, so the turn number fits a phone. While one
+  of the goal's turns runs, the chip names it ("turn 4 of 20") instead of counting finished turns.
 
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 

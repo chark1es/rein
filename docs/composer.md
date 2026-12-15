@@ -95,10 +95,16 @@ packages/api pass`) and the agent keeps working across turns until the goal is m
 - A goal waits with its thread. While the thread waits on CI, a background task, a wake-up or a
   subagent, the goal uses no turns and is never marked met; when the wait ends, the work goes on
   by itself.
-- The prompts rein writes for a goal show in the thread as rein's, on one line: open one to read
-  the whole prompt. They are not yours, so they have no Edit from here and Up doesn't recall them.
-- A restart doesn't pause a goal: Continue picks up the cut-short turn and the count goes on. If
-  nothing was left to continue, the goal pauses with "rein restarted" and Resume keeps its count.
+- The prompts rein writes for a goal show in the thread as rein's, on one line ("Goal set",
+  "Goal · turn 4 of 20"): open one to read the whole prompt. They are not yours, so they have no Edit from here and Up doesn't recall them.
+- A restart doesn't pause a goal: Continue picks up the cut-short turn and the count goes on, and
+  a goal waiting on a pull request or a wake-up keeps waiting. If nothing was left to continue,
+  the goal pauses with "rein restarted" and Resume keeps its count.
+- Stopping a thread that waits, or settling it, pauses its goal, so no turn starts by itself
+  afterwards. Moving the thread to another harness pauses the goal too; Resume picks it up there.
+- While the agent works, sending `/goal …` doesn't queue: the send button says what the command
+  does and whether it stops the running turn, and the queue or steer shortcut never stops it.
+- `/goal clear` on Claude Code reaches Claude even while it works, before anything you queued.
 - `/goal pause` and `/goal clear` also cancel an automatic resume waiting out a usage limit, and
   cancelling that resume yourself pauses the goal.
 - If rein can't reach the thread's computer to check, your `/goal …` stays in the box with a
