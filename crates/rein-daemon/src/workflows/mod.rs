@@ -1126,6 +1126,11 @@ impl WorkflowService {
         if drivers.contains_key(&stop.run_id) {
             return;
         }
+        // Held before the task runs, so a daemon that opens Workflows before
+        // its ticker never fires the cancelled turn's resume (ADR-152).
+        self.inner
+            .agents
+            .hold_resumes(&ThreadId::new(stop.thread_id.clone()));
         let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
         let (cancel, cancel_rx) = watch::channel(false);
         let service = self.clone();
@@ -1151,6 +1156,9 @@ impl WorkflowService {
                 // stopping keeps it saved.
                 if settled && let Err(error) = service.inner.store.clear_stop(&stop.run_id).await {
                     tracing::warn!(%error, run = %stop.run_id, "could not forget a finished workflow stop");
+                }
+                if settled {
+                    agents.release_resumes(&thread_id);
                 }
                 {
                     let mut drivers = lock(&service.inner.drivers);
@@ -1500,6 +1508,9 @@ impl WorkflowService {
     ) -> bool {
         let mut cancel = cancel.clone();
         let mut noted = false;
+        // No resume continues the turn while it is being stopped, even one a
+        // resync retry restores; the stop cancels it instead (ADR-152).
+        self.inner.agents.hold_resumes(thread_id);
         loop {
             let stopped = self.inner.agents.stop(thread_id).await;
             match self
@@ -1510,6 +1521,7 @@ impl WorkflowService {
             {
                 None => return false,
                 Some(true) => {
+                    self.inner.agents.release_resumes(thread_id);
                     if noted {
                         self.note(run_id, workflow, None).await;
                     }

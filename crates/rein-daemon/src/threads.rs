@@ -1189,6 +1189,10 @@ struct Inner {
     /// name it), so the resync is retried on the next ticks until both reads
     /// succeed instead of leaving every restored pause `Unnamed` forever.
     resync_pending: AtomicBool,
+    /// Threads whose auto-resume must not be delivered: a cancelled workflow
+    /// run's saved stop names them (ADR-152). A fire leaves their attempt
+    /// unclaimed, so whoever holds the thread cancels it instead.
+    held_resumes: std::sync::Mutex<HashSet<String>>,
     /// When the failed startup resync may be retried, and how long to wait.
     ///
     /// A ledger read that keeps failing must not clear every thread's cached
@@ -5624,6 +5628,7 @@ impl ThreadManager {
             title_settled: tokio::sync::Notify::new(),
             last_schedule_check: std::sync::Mutex::new(None),
             resync_pending: AtomicBool::new(false),
+            held_resumes: std::sync::Mutex::new(HashSet::new()),
             resync_retry: std::sync::Mutex::new(ResyncRetry::default()),
             clock,
             append_pause: std::sync::Mutex::new(None),
@@ -6411,6 +6416,10 @@ impl ThreadManager {
     /// armed while still running is not settled as interrupted on restore),
     /// so a caller waiting on that turn to end (a workflow stop, ADR-152)
     /// asks this instead of waiting for an event that never comes.
+    ///
+    /// Never "over" while the startup read of the auto-resume schedules has
+    /// not landed: a record left unarmed by a failed read may still have a
+    /// resume in the ledger, which the ticker's retry would restore.
     pub async fn turn_is_over(&self, thread_id: &ThreadId, turn_id: &TurnId) -> Option<bool> {
         let handle = self.inner.handle(thread_id).await.ok()?;
         let record = handle.lock().await;
@@ -6420,7 +6429,42 @@ impl ThreadManager {
             .interrupted
             .as_ref()
             .is_some_and(|mark| &mark.turn_id == turn_id);
-        Some(record.active.is_none() && !record.auto_resume_armed() && !marked)
+        Some(
+            self.resume_schedules_known()
+                && record.active.is_none()
+                && !record.auto_resume_armed()
+                && !marked,
+        )
+    }
+
+    /// Whether every thread's armed auto-resume is known: the startup read
+    /// of the ledger's schedules has landed, or there is no ledger. After a
+    /// failed read, a thread that shows no resume may still have one, until
+    /// the ticker's retry restores it.
+    pub fn resume_schedules_known(&self) -> bool {
+        !self.inner.resync_pending.load(Ordering::Relaxed)
+    }
+
+    /// Keeps every auto-resume on `thread_id` from being delivered until
+    /// [`Self::release_resumes`]: a cancelled workflow run's saved stop names
+    /// the thread, and a resume restored by a resync retry must not continue
+    /// that work before the stop cancels it (ADR-152). A due fire leaves the
+    /// attempt armed and unclaimed.
+    pub fn hold_resumes(&self, thread_id: &ThreadId) {
+        self.inner
+            .held_resumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(thread_id.as_str().to_owned());
+    }
+
+    /// Lets `thread_id`'s auto-resumes be delivered again.
+    pub fn release_resumes(&self, thread_id: &ThreadId) {
+        self.inner
+            .held_resumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(thread_id.as_str());
     }
 
     /// Stops `turn_id` if it is the thread's running turn. `Ok(false)` when
@@ -6768,7 +6812,7 @@ impl ThreadManager {
     }
 
     /// Runs one placement tick now (tests outside this module).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn tick_now(&self) {
         self.inner.tick().await;
     }
@@ -21284,6 +21328,7 @@ impl Inner {
         enum Claim {
             Closed,
             Active,
+            Held,
             Unnamed,
             Stale,
             Claimed,
@@ -21292,6 +21337,16 @@ impl Inner {
             let record = handle.lock().await;
             if record.closed {
                 Claim::Closed
+            } else if self
+                .held_resumes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(thread_id.as_str())
+            {
+                // A cancelled workflow run's saved stop names this thread
+                // (ADR-152): the resume would continue cancelled work. The
+                // attempt stays armed and unclaimed for the stop to cancel.
+                Claim::Held
             } else if record.active.is_some() && !record.parks_active_turn() {
                 // The only active turn a fire may release is the pending one
                 // this pause parks. Anything else (a manual Send's startup, or
@@ -21330,6 +21385,14 @@ impl Inner {
                 tracing::debug!(
                     thread_id = %thread_id,
                     "auto-resume due while the thread is active; waiting"
+                );
+                return Ok(None);
+            }
+            Claim::Held => {
+                tracing::debug!(
+                    thread_id = %thread_id,
+                    schedule = %schedule.schedule_id,
+                    "a cancelled workflow run holds this thread; not delivering its resume"
                 );
                 return Ok(None);
             }

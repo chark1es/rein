@@ -59,6 +59,12 @@ pub trait AgentHost: Send + Sync {
     async fn forget_restart(&self, _thread_id: &ThreadId) -> Result<(), String> {
         Ok(())
     }
+    /// Keeps any auto-resume on the thread from being delivered while a
+    /// cancelled run's stop names it (ADR-152), until [`Self::release_resumes`].
+    fn hold_resumes(&self, _thread_id: &ThreadId) {}
+    /// Lets the thread's auto-resumes be delivered again once the stop has
+    /// settled.
+    fn release_resumes(&self, _thread_id: &ThreadId) {}
     /// Waits at most `patience` for the thread to have no turn running.
     /// `Some(true)` once it has none, `Some(false)` when it still runs, and
     /// `None` when the run's driver went away (the daemon is stopping).
@@ -349,6 +355,14 @@ impl AgentHost for ManagerAgentHost {
             .map_err(|error| error.to_string())
     }
 
+    fn hold_resumes(&self, thread_id: &ThreadId) {
+        self.manager.hold_resumes(thread_id);
+    }
+
+    fn release_resumes(&self, thread_id: &ThreadId) {
+        self.manager.release_resumes(thread_id);
+    }
+
     async fn settle(
         &self,
         thread_id: &ThreadId,
@@ -359,9 +373,14 @@ impl AgentHost for ManagerAgentHost {
         let deadline = tokio::time::Instant::now() + patience;
         let mut seen = Seen::default();
         loop {
+            // A failed startup read of the auto-resume schedules can leave
+            // the turn's resume unseen until the ticker's retry restores it,
+            // so nothing counts as settled until that read has landed.
+            let known = self.manager.resume_schedules_known();
             match self.progress(thread_id, &mut seen).await {
-                Ok(None | Some(Progress::Ended(..))) => return Some(true),
-                Ok(Some(Progress::Working)) => {
+                Ok(None) => return Some(true),
+                Ok(Some(Progress::Ended(..))) if known => return Some(true),
+                Ok(Some(Progress::Ended(..) | Progress::Working)) => {
                     // A crash can leave the step's turn without its completion
                     // (it armed a pause while still running), so no event will
                     // ever end it. Once nothing runs, resumes or continues it,
@@ -380,7 +399,7 @@ impl AgentHost for ManagerAgentHost {
                         .manager
                         .thread_turn_state(thread_id)
                         .await
-                        .is_none_or(|state| state.active.is_none() && !state.resume_armed)
+                        .is_none_or(|state| known && state.active.is_none() && !state.resume_armed)
                     {
                         return Some(true);
                     }

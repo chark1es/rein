@@ -2033,3 +2033,97 @@ async fn a_crash_during_a_stop_at_a_limit_never_holds_the_slot() {
         "the cancelled step's resume is still armed"
     );
 }
+
+/// The turns started on `thread`, in its journal.
+async fn started_turns(manager: &crate::threads::ThreadManager, thread: &ThreadId) -> usize {
+    manager
+        .get_thread(thread, 0)
+        .await
+        .expect("thread")
+        .events
+        .iter()
+        .filter(|event| matches!(event.event, rein_protocol::Event::TurnStarted { .. }))
+        .count()
+}
+
+/// The crash above, then the restarted daemon's first read of the
+/// auto-resume schedules fails: the step's thread comes back without its
+/// pause while the ledger still holds the resume, already overdue. In the
+/// daemon's own startup order, the stop does not settle on the thread that
+/// shows no resume. The ticker's retry restores the resume, the stop's hold
+/// keeps it from firing, and the stop cancels it before the queued run
+/// starts, so nothing reaches the cancelled thread.
+#[tokio::test]
+async fn a_failed_schedule_read_after_a_crash_never_fires_the_cancelled_resume() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::{HarnessKind, ResumeState};
+
+    let stopped = StoppedAtLimit::new().await;
+    let second = stopped.managed.start().await;
+    let step_turns = started_turns(&stopped.managed.manager, &stopped.thread).await;
+    // The crash: the workflow drivers vanish and the thread manager is never
+    // shut down.
+    stopped.managed.service.drop_drivers_for_tests();
+
+    let (harness, _continued) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    stopped.meter.store().fail_next_schedule_reads_for_tests(1);
+    let (manager, restarted) = stopped
+        .reopen(harness, Some(Arc::new(Ahead(chrono::Duration::hours(2)))))
+        .await;
+    assert!(
+        !manager.resume_schedules_known(),
+        "the startup read of the schedules did not fail"
+    );
+    assert!(
+        !manager
+            .thread_turn_state(&stopped.thread)
+            .await
+            .expect("thread")
+            .resume_armed,
+        "the failed read restored the pause"
+    );
+    // The daemon's order: Workflows opens (arming its stops), the ticker
+    // starts once cancelled turns are held, then runs and continuations.
+    restarted.start_ticker_after_held_turns(&manager).await;
+    restarted.start();
+    manager.continue_restarted_threads().await;
+
+    let started = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let detail = restarted.run(&second).await.expect("read run");
+            if detail.steps[0].thread_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the queued run never started");
+    // The queued run waited for the stop to really settle: by the time it
+    // started, the cancelled step's resume was cancelled in the ledger.
+    let schedules = stopped.meter.schedules().await.expect("read schedules");
+    assert!(
+        schedules
+            .iter()
+            .all(|schedule| schedule.state == ResumeState::Cancelled),
+        "the queued run started while the cancelled step's resume was live: {schedules:#?}"
+    );
+    // More ticks pass; nothing ever reached the cancelled thread.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        started_turns(&manager, &stopped.thread).await,
+        step_turns,
+        "the cancelled step's resume ran on its thread"
+    );
+    assert!(
+        restarted
+            .store_for_tests()
+            .pending_stops()
+            .await
+            .expect("read stops")
+            .is_empty(),
+        "the settled stop is still saved"
+    );
+}
