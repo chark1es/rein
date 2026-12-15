@@ -7,6 +7,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Add a computer over SSH from the desktop app.** In Settings → Hosts → Add host → **Over
+  SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a
+  password), shows a new computer's key fingerprint before trusting it, and **Test connection**
+  says which harnesses its login shell is missing. It then installs a signed reind there (or
+  keeps a newer one), starts it (an older one is replaced and restarted only while no turn runs
+  there), and connects through an SSH tunnel the app keeps open and reconnects after sleep.
+  **Pair again** shows when the computer refused this app. **Remove** revokes every key this app
+  paired with the computer and closes the tunnel; a key it couldn't revoke is remembered and
+  revoked when you add the computer again.
+  It says when rein would stop while you're signed out of the computer (`loginctl
+  enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. A rein
+  service you set up there on another port or data folder is restarted as you set it up, and
+  demo mode opens no tunnel. Linux and macOS computers. See docs/computers.md (ADR-142).
 - **A real browser beside the thread.** The desktop app on macOS and Windows has a **Browser** tab in
   the right panel: tabs, an address bar, back, forward and reload, and Phone, Tablet and Desktop
   viewports. `localhost` means the thread's computer, so a dev server on another computer opens

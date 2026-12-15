@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
-}));
+// This desktop's own daemon, proven (ADR-142); `ownDaemon.dom.test.tsx`
+// covers the proof itself.
+vi.mock("./ownDaemon", () => ({ ownDaemonClient: () => ({ request }) }));
 
 import type { PairScope } from "@/gen";
 

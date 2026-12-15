@@ -926,7 +926,11 @@ async fn ws_handler(
 /// handshake (ADR-010) and is bound to the logical session named in the packet
 /// header. The decrypted application frames then flow through the same
 /// [`handle_socket`] loop as plain WebSocket traffic.
-async fn secure_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+async fn secure_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ws: WebSocketUpgrade,
+) -> Response {
     let Some(service) = state.secure.clone() else {
         return (
             StatusCode::NOT_FOUND,
@@ -936,9 +940,16 @@ async fn secure_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> 
         )
             .into_response();
     };
+    // An SSH pairing's secret pairs only a peer on loopback, where the SSH
+    // forward ends (ADR-142); a LAN or tailnet peer is refused it.
+    let origin = if peer_is_loopback(peer) {
+        rein_transport::server::LinkOrigin::Loopback
+    } else {
+        rein_transport::server::LinkOrigin::Remote
+    };
     ws.on_upgrade(move |socket| async move {
         let link = Box::new(WsLink { socket });
-        match service.accept(link).await {
+        match service.accept_from(link, origin).await {
             Ok(AcceptOutcome::New(handle)) => {
                 if refuse_peer_daemon(&state, &handle.device) {
                     handle.into_parts().0.close();

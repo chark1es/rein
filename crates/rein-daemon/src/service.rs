@@ -249,6 +249,10 @@ pub enum RegisteredTarget {
         binary: PathBuf,
         /// Health endpoint the service's daemon listens on.
         health: SocketAddr,
+        /// Data directory the service's daemon runs with (`--data-dir` or
+        /// `REIN_DATA_DIR`), when the service names one; `None` means the
+        /// daemon's own default.
+        data_dir: Option<PathBuf>,
     },
     /// A service exists, but its executable or endpoint could not be verified.
     Unverified {
@@ -1306,19 +1310,39 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    flag_argument(arguments, "--bind")
+}
+
+/// The value after `--data-dir` or `--data-dir=` in an argument list, the
+/// last one winning.
+pub fn data_dir_argument<I, S>(arguments: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    flag_argument(arguments, "--data-dir").map(PathBuf::from)
+}
+
+/// The value after `flag` or `flag=` in an argument list, the last one winning.
+fn flag_argument<I, S>(arguments: I, flag: &str) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut arguments = arguments.into_iter();
-    let mut bind = None;
+    let joined = format!("{flag}=");
+    let mut found = None;
     while let Some(argument) = arguments.next() {
         let argument = argument.as_ref();
-        if argument == "--bind" {
+        if argument == flag {
             if let Some(value) = arguments.next() {
-                bind = Some(value.as_ref().to_owned());
+                found = Some(value.as_ref().to_owned());
             }
-        } else if let Some(value) = argument.strip_prefix("--bind=") {
-            bind = Some(value.to_owned());
+        } else if let Some(value) = argument.strip_prefix(&joined) {
+            found = Some(value.to_owned());
         }
     }
-    bind
+    found
 }
 
 /// The daemon's compiled default health endpoint.
@@ -1514,7 +1538,8 @@ pub(crate) fn systemd_target_from(
     };
     let unit_dir = fragment.parent().unwrap_or(home);
     let mut bind = bind_argument(argv.iter().skip(1));
-    if bind.is_none() {
+    let mut data_dir = data_dir_argument(argv.iter().skip(1));
+    if bind.is_none() || data_dir.is_none() {
         // Ask the manager first: its Environment= includes runtime drop-ins,
         // which are not among the files read from the config directories. The
         // unit files are a fallback only when systemctl cannot answer both
@@ -1527,24 +1552,28 @@ pub(crate) fn systemd_target_from(
             Ok(output) if output.success => Some(output),
             _ => None,
         };
-        match manager_environment.zip(manager_files) {
-            Some((environment, files)) => {
-                match parse_systemd_manager_environment(
-                    &environment.text(),
-                    &files.text(),
-                    home,
-                    unit_dir,
-                ) {
-                    Ok(variables) => {
-                        bind = bind_in(variables);
-                    }
-                    Err(reason) => return RegisteredTarget::Unverified { reason },
+        let variables = match manager_environment.zip(manager_files) {
+            Some((environment, files)) => parse_systemd_manager_environment(
+                &environment.text(),
+                &files.text(),
+                home,
+                unit_dir,
+            ),
+            None => text.effective_environment(home, unit_dir),
+        };
+        match variables {
+            Ok(variables) => {
+                if data_dir.is_none() {
+                    data_dir = data_dir_in(&variables);
+                }
+                if bind.is_none() {
+                    bind = bind_in(variables);
                 }
             }
-            None => match text.bind(home, unit_dir) {
-                Ok(from_unit) => bind = from_unit,
-                Err(reason) => return RegisteredTarget::Unverified { reason },
-            },
+            // The endpoint must be known. A bind named on the command line
+            // still is; the data directory is then the daemon's default.
+            Err(reason) if bind.is_none() => return RegisteredTarget::Unverified { reason },
+            Err(_) => {}
         }
     }
     if bind.is_none() {
@@ -1555,6 +1584,11 @@ pub(crate) fn systemd_target_from(
                 let text = output.text();
                 bind = parse_show_environment(&text, "REIN_BIND")
                     .or_else(|| parse_show_environment(&text, &legacy_env("REIN_BIND")));
+                if data_dir.is_none() {
+                    data_dir = parse_show_environment(&text, "REIN_DATA_DIR")
+                        .or_else(|| parse_show_environment(&text, &legacy_env("REIN_DATA_DIR")))
+                        .map(PathBuf::from);
+                }
             }
             _ => {
                 return RegisteredTarget::Unverified {
@@ -1569,6 +1603,7 @@ pub(crate) fn systemd_target_from(
         Ok(health) => RegisteredTarget::Runs {
             binary: PathBuf::from(program),
             health,
+            data_dir,
         },
         Err(reason) => RegisteredTarget::Unverified { reason },
     }
@@ -2115,10 +2150,13 @@ pub(crate) fn launchd_target_from(path: &Path) -> RegisteredTarget {
     // over the daemon's compiled default.
     let bind =
         bind_argument(arguments.iter().skip(1)).or_else(|| bind_in(launchd_environment(&plist)));
+    let data_dir = data_dir_argument(arguments.iter().skip(1))
+        .or_else(|| data_dir_in(&launchd_environment(&plist)));
     match health_endpoint_for(bind.as_deref(), "the launch agent") {
         Ok(health) => RegisteredTarget::Runs {
             binary: PathBuf::from(program),
             health,
+            data_dir,
         },
         Err(reason) => RegisteredTarget::Unverified { reason },
     }
@@ -2528,8 +2566,13 @@ where
             Err(reason) => return RegisteredTarget::Unverified { reason },
         }
     }
+    let data_dir = data_dir_argument(action.arguments.split_whitespace());
     match health_endpoint_for(bind.as_deref(), "the scheduled task") {
-        Ok(health) => RegisteredTarget::Runs { binary, health },
+        Ok(health) => RegisteredTarget::Runs {
+            binary,
+            health,
+            data_dir,
+        },
         Err(reason) => RegisteredTarget::Unverified { reason },
     }
 }
@@ -4596,7 +4639,7 @@ mod tests {
         );
 
         match systemd_target_from(&fragment, Path::new("/home/a"), &run) {
-            RegisteredTarget::Runs { binary, health } => {
+            RegisteredTarget::Runs { binary, health, .. } => {
                 assert_eq!(binary, PathBuf::from("/opt/reind/reind"));
                 assert_eq!(health, "127.0.0.1:48001".parse::<SocketAddr>().unwrap());
             }
@@ -4678,7 +4721,7 @@ mod tests {
             Err("no manager"),
         );
         match systemd_target_from(&fragment, Path::new("/home/a"), &run) {
-            RegisteredTarget::Runs { binary, health } => {
+            RegisteredTarget::Runs { binary, health, .. } => {
                 assert_eq!(binary, PathBuf::from("/opt/other/reind"));
                 assert_eq!(health, "127.0.0.1:48005".parse::<SocketAddr>().unwrap());
             }
@@ -5722,12 +5765,49 @@ mod tests {
         )
         .unwrap();
         match launchd_target_from(&plist) {
-            RegisteredTarget::Runs { binary, health } => {
+            RegisteredTarget::Runs { binary, health, .. } => {
                 assert_eq!(binary, PathBuf::from("/opt/reind/reind"));
                 assert_eq!(health, "127.0.0.1:48007".parse::<SocketAddr>().unwrap());
             }
             other => panic!("expected a resolved service, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_launch_agent_names_the_data_folder_its_daemon_runs_with() {
+        // `pair --ssh` writes the offer where the running daemon watches
+        // (ADR-142): its `--data-dir`, else its REIN_DATA_DIR.
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("dev.rein.reind.plist");
+        let write = |arguments: &str| {
+            std::fs::write(
+                &plist,
+                format!(
+                    "<dict>\n\
+                     <key>ProgramArguments</key>\n<array>\n\
+                     <string>/opt/reind/reind</string>\n\
+                     <string>serve</string>\n{arguments}\
+                     </array>\n\
+                     <key>EnvironmentVariables</key>\n<dict>\n\
+                     <key>REIN_DATA_DIR</key>\n<string>/srv/rein-env</string>\n\
+                     </dict>\n</dict>\n"
+                ),
+            )
+            .unwrap();
+        };
+        let data_dir = || match launchd_target_from(&plist) {
+            RegisteredTarget::Runs { data_dir, .. } => data_dir,
+            other => panic!("expected a resolved service, got {other:?}"),
+        };
+        write("");
+        assert_eq!(data_dir(), Some(PathBuf::from("/srv/rein-env")));
+        write("<string>--data-dir</string>\n<string>/srv/rein-arg</string>\n");
+        assert_eq!(data_dir(), Some(PathBuf::from("/srv/rein-arg")));
+        assert_eq!(
+            data_dir_argument(["serve", "--data-dir=/a", "--data-dir", "/b"]),
+            Some(PathBuf::from("/b")),
+            "the last one wins, as for --bind"
+        );
     }
 
     #[test]
@@ -5765,7 +5845,7 @@ mod tests {
             arguments: "-NoProfile -Command $b = 'C:\\rein\\reind.exe'; & $b serve".to_owned(),
         };
         match windows_target_from_action(&launcher, || Ok(Some("127.0.0.1:48016".to_owned()))) {
-            RegisteredTarget::Runs { binary, health } => {
+            RegisteredTarget::Runs { binary, health, .. } => {
                 assert_eq!(binary, PathBuf::from(r"C:\rein\reind.exe"));
                 assert_eq!(health, "127.0.0.1:48016".parse::<SocketAddr>().unwrap());
             }

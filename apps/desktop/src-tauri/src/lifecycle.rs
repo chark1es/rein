@@ -548,6 +548,27 @@ pub fn cached_or_launch(
     )
 }
 
+/// [`cached_or_launch`] for a value the view checks against one it met: a
+/// cached value other than `seen` may be stale (the daemon's data folder was
+/// reset while the app ran, so its journal has a new id), so it is dropped and
+/// read again. The view asks once per value it meets, so this reads at most
+/// once for each.
+pub fn cached_or_launch_seen(
+    cache: &Mutex<Option<String>>,
+    gate: &SpawnGate,
+    quitting: &Quitting,
+    seen: Option<&str>,
+    launch: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(seen) = seen {
+        let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        if cached.as_deref().is_some_and(|value| value != seen) {
+            *cached = None;
+        }
+    }
+    cached_or_launch(cache, gate, quitting, launch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +838,40 @@ mod tests {
             Some("token")
         );
         assert_eq!(launches.get(), 1);
+    }
+
+    #[test]
+    fn a_journal_id_the_view_did_not_meet_is_read_again() {
+        let quitting = Quitting::default();
+        let gate = SpawnGate::default();
+        let cache = Mutex::new(None);
+        let on_disk = std::cell::RefCell::new("jrn_first".to_owned());
+        let launches = std::cell::Cell::new(0);
+        let read = || {
+            launches.set(launches.get() + 1);
+            Some(on_disk.borrow().clone())
+        };
+        let ask = |seen| cached_or_launch_seen(&cache, &gate, &quitting, seen, read);
+
+        assert_eq!(ask(Some("jrn_first")).as_deref(), Some("jrn_first"));
+        assert_eq!(ask(Some("jrn_first")).as_deref(), Some("jrn_first"));
+        assert_eq!(launches.get(), 1, "kept once read");
+
+        // The daemon's data folder was reset: its hello names a new journal.
+        *on_disk.borrow_mut() = "jrn_second".to_owned();
+        assert_eq!(
+            ask(Some("jrn_second")).as_deref(),
+            Some("jrn_second"),
+            "This computer comes back without a restart"
+        );
+        assert_eq!(launches.get(), 2);
+
+        // Another daemon's journal (a forward on loopback) reads again, and
+        // still does not match.
+        assert_eq!(ask(Some("jrn_other")).as_deref(), Some("jrn_second"));
+        assert_eq!(launches.get(), 3);
+        assert_eq!(ask(None).as_deref(), Some("jrn_second"));
+        assert_eq!(launches.get(), 3, "nothing met, nothing read");
     }
 
     #[test]

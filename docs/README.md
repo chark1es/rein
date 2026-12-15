@@ -25,7 +25,8 @@ in the [root README](../README.md).
 ## Using rein
 
 - [computers.md](computers.md): every computer on your account connected at once, one inbox,
-  each computer's state, asleep laptops, and removing a computer on this device.
+  each computer's state, asleep laptops, adding a computer over SSH, and removing a computer on
+  this device.
 - [load-warnings.md](load-warnings.md): the notice when a computer runs low on memory or disk
   space or is overloaded, stopping the agents using the most, hiding it, and OOM protection.
 - [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,
