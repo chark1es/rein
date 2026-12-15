@@ -147,7 +147,7 @@
   gap: 8px;
   min-height: 36px;
   margin: 0;
-  padding: 4px 8px 4px 16px;
+  padding: 4px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--bg-sunk);
   font-size: 12px;
