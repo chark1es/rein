@@ -1000,6 +1000,7 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
             header: None,
             question: asked.clone(),
             options: vec![rein_protocol::ApprovalQuestionOption {
+                id: None,
                 label: secret.clone(),
                 description: Some(format!("the {secret} one")),
             }],

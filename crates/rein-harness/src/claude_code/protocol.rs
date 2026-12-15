@@ -1414,8 +1414,9 @@ fn option_id(question: &str, index: usize) -> String {
     format!("{question}.o{}", index + 1)
 }
 
-/// The suggestion of `question` an answer names by its button's id, if it
-/// does: the answer Claude gets is the suggestion's own text.
+/// The suggestion of `question` an answer names by its id (`q1.o1`, the
+/// card's pick and a single question's button alike), if it does: the
+/// answer Claude gets is the suggestion's own text.
 pub(crate) fn picked_option<'a>(
     question: &'a rein_protocol::ApprovalQuestion,
     answer: &str,
@@ -1454,6 +1455,7 @@ pub(crate) fn ask_questions_keyed(input: &Value) -> Vec<(String, rein_protocol::
                                 .iter()
                                 .filter_map(|option| {
                                     Some(rein_protocol::ApprovalQuestionOption {
+                                        id: None,
                                         label: text(option.get("label"))?,
                                         description: text(option.get("description")),
                                     })
@@ -1481,6 +1483,9 @@ pub(crate) fn ask_questions_keyed(input: &Value) -> Vec<(String, rein_protocol::
                 .enumerate()
                 .map(|(index, (key, mut question))| {
                     question.id = question_id(index);
+                    for (at, option) in question.options.iter_mut().enumerate() {
+                        option.id = Some(option_id(&question.id, at));
+                    }
                     (key, question)
                 })
                 .collect()

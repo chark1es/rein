@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
-import type { ApprovalQuestion } from "@/gen";
+import type { ApprovalQuestion, ApprovalQuestionOption } from "@/gen";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 /**
@@ -29,6 +29,16 @@ export function approvalQuestions(approval: ApprovalItem): {
   };
 }
 
+/**
+ * What a picked suggestion is sent as: its opaque id (`q1.o1`) when the
+ * adapter gave one, so a label masked on the card still answers with the
+ * agent's own text (the adapter maps it back); its label otherwise.
+ */
+export function optionKey(option: ApprovalQuestionOption): string {
+  return option.id ?? option.label;
+}
+
+/** The suggestions picked (by {@link optionKey}) and the words typed. */
 type Answer = { picked: string[]; text: string };
 
 /** How Claude Code joins a multiple choice into one answer (not shown text). */
@@ -38,7 +48,8 @@ const ANSWER_SEPARATOR = ", ";
 export type QuestionDraft = {
   questions: ApprovalQuestion[];
   answers: Answer[];
-  pick: (index: number, label: string) => void;
+  /** Picks or unpicks the suggestion with this {@link optionKey}. */
+  pick: (index: number, key: string) => void;
   write: (index: number, text: string) => void;
   /** Every question has an answer. */
   complete: boolean;
@@ -47,7 +58,7 @@ export type QuestionDraft = {
    * answer for structured questions, plain text otherwise. `null` while a
    * question is still open.
    */
-  optionId: (override?: { index: number; label: string }) => string | null;
+  optionId: (override?: { index: number; key: string }) => string | null;
   /** A lone single-choice question: a button answers it at once. */
   oneTap: boolean;
 };
@@ -68,19 +79,19 @@ export function useQuestionDraft(approval: ApprovalItem): QuestionDraft {
     questions.map(() => ({ picked: [], text: "" })),
   );
   const at = (index: number): Answer => answers[index] ?? { picked: [], text: "" };
-  const pick = (index: number, label: string) => {
+  const pick = (index: number, key: string) => {
     setAnswers((current) => {
       const next = questions.map((_, i) => current[i] ?? { picked: [], text: "" });
       const answer = next[index];
       if (!answer) return current;
       const multi = questions[index]?.multi_select ?? false;
       const picked = multi
-        ? answer.picked.includes(label)
-          ? answer.picked.filter((value) => value !== label)
-          : [...answer.picked, label]
-        : answer.picked[0] === label
+        ? answer.picked.includes(key)
+          ? answer.picked.filter((value) => value !== key)
+          : [...answer.picked, key]
+        : answer.picked[0] === key
           ? []
-          : [label];
+          : [key];
       // Picking a suggestion replaces typed words for a single choice.
       next[index] = { picked, text: multi ? answer.text : "" };
       return next;
@@ -96,12 +107,12 @@ export function useQuestionDraft(approval: ApprovalItem): QuestionDraft {
       return next;
     });
   };
-  const resolved = (override?: { index: number; label: string }) =>
+  const resolved = (override?: { index: number; key: string }) =>
     questions.map((question, index) =>
-      override?.index === index ? override.label : answerOf(question, at(index)),
+      override?.index === index ? override.key : answerOf(question, at(index)),
     );
   const complete = resolved().every((answer) => answer !== null);
-  const optionId = (override?: { index: number; label: string }) => {
+  const optionId = (override?: { index: number; key: string }) => {
     const all = resolved(override);
     if (all.some((answer) => answer === null)) return null;
     if (!structured) {

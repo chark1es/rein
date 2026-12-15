@@ -5,7 +5,7 @@ import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { Markdown } from "./Markdown";
-import type { QuestionDraft } from "./questionDraft";
+import { optionKey, type QuestionDraft } from "./questionDraft";
 
 /**
  * Each question with its suggestions and a field for the person's own words.
@@ -37,10 +37,11 @@ export function QuestionFields({
             {question.options.length > 0 ? (
               <div className="q-ask-q-opts">
                 {question.options.map((option) => {
-                  const picked = answer.picked.includes(option.label);
+                  const key = optionKey(option);
+                  const picked = answer.picked.includes(key);
                   return (
                     <button
-                      key={option.label}
+                      key={key}
                       type="button"
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={picked}
@@ -48,11 +49,11 @@ export function QuestionFields({
                       title={option.description ?? undefined}
                       onClick={() => {
                         if (draft.oneTap) {
-                          const optionId = draft.optionId({ index, label: option.label });
+                          const optionId = draft.optionId({ index, key });
                           if (optionId !== null) onSend(optionId);
                           return;
                         }
-                        draft.pick(index, option.label);
+                        draft.pick(index, key);
                       }}
                     >
                       <span className="l">{option.label}</span>

@@ -535,8 +535,12 @@ pub struct ApprovalOption {
 ///
 /// A [`ApprovalKind::Question`] hand may carry several. The answer goes back
 /// as the approval's `option_id`: a JSON object from each question's
-/// [`Self::id`] to the chosen label or the person's own words. A plain string
-/// answers every question with the same text.
+/// [`Self::id`] to the picked suggestion's [`ApprovalQuestionOption::id`]
+/// (its label when it has no id), or the person's own words; an array for a
+/// multiple choice. A plain string answers every question with the same
+/// text. Both ids are opaque (`q1`, `q1.o1`): the adapter maps them back to
+/// the agent's own text privately, so a masked question or label still
+/// answers correctly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ApprovalQuestion {
     /// The key the answer is sent back under.
@@ -557,7 +561,13 @@ pub struct ApprovalQuestion {
 /// One suggested answer to an [`ApprovalQuestion`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ApprovalQuestionOption {
-    /// The answer as sent back.
+    /// The opaque id an answer names this suggestion by (`q1.o1`), when the
+    /// adapter gave one. The label may be masked where it is shown; the
+    /// adapter maps the id back to the agent's own label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    /// The suggestion as shown, and the answer sent back when it has no id.
     pub label: String,
     /// What picking it means, when the agent said.
     #[serde(default)]

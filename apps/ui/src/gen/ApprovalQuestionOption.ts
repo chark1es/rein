@@ -5,7 +5,13 @@
  */
 export type ApprovalQuestionOption = { 
 /**
- * The answer as sent back.
+ * The opaque id an answer names this suggestion by (`q1.o1`), when the
+ * adapter gave one. The label may be masked where it is shown; the
+ * adapter maps the id back to the agent's own label.
+ */
+id?: string, 
+/**
+ * The suggestion as shown, and the answer sent back when it has no id.
  */
 label: string, 
 /**

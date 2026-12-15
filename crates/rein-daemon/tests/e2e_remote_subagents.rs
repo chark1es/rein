@@ -82,10 +82,12 @@ fn color_question() -> ApprovalQuestion {
         question: "Which color?".into(),
         options: vec![
             ApprovalQuestionOption {
+                id: None,
                 label: "Red".into(),
                 description: None,
             },
             ApprovalQuestionOption {
+                id: None,
                 label: "Blue".into(),
                 description: None,
             },

@@ -58612,6 +58612,7 @@ mod tests {
             header: Some("Color".into()),
             question: "Which color?".into(),
             options: vec![rein_protocol::ApprovalQuestionOption {
+                id: None,
                 label: "Red".into(),
                 description: None,
             }],

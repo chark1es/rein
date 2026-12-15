@@ -7,8 +7,12 @@ import type { ApprovalQuestionOption } from "./ApprovalQuestionOption";
  *
  * A [`ApprovalKind::Question`] hand may carry several. The answer goes back
  * as the approval's `option_id`: a JSON object from each question's
- * [`Self::id`] to the chosen label or the person's own words. A plain string
- * answers every question with the same text.
+ * [`Self::id`] to the picked suggestion's [`ApprovalQuestionOption::id`]
+ * (its label when it has no id), or the person's own words; an array for a
+ * multiple choice. A plain string answers every question with the same
+ * text. Both ids are opaque (`q1`, `q1.o1`): the adapter maps them back to
+ * the agent's own text privately, so a masked question or label still
+ * answers correctly.
  */
 export type ApprovalQuestion = { 
 /**

@@ -9,6 +9,7 @@ import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
 import { ApprovalCard } from "./ApprovalCard";
+import { PhoneApprovalSheet } from "./PhoneApproval";
 
 const respondApproval = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@/lib/store/appStore", async (original) => ({
@@ -153,6 +154,95 @@ describe("ApprovalCard answers (ADR-156)", () => {
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
     expect(respondApproval).toHaveBeenCalledWith(thread.thread_id, "q3", "deny", undefined);
+  });
+
+  it("names a picked suggestion by its id, so a masked label still answers (Opus P2 r5)", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q5",
+      approvalId: "q5",
+      approvalKind: "question",
+      prompt: "Which key?\nWhich files?",
+      options: [],
+      questions: [
+        {
+          id: "q1",
+          header: null,
+          question: "Which key?",
+          options: [
+            { id: "q1.o1", label: "[redacted]", description: null },
+            { id: "q1.o2", label: "none", description: null },
+          ],
+          multi_select: false,
+        },
+        {
+          id: "q2",
+          header: null,
+          question: "Which files?",
+          options: [
+            { id: "q2.o1", label: "[redacted].txt", description: null },
+            { id: "q2.o2", label: "b.txt", description: null },
+          ],
+          multi_select: true,
+        },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "[redacted]" }));
+    fireEvent.click(screen.getByRole("button", { name: "[redacted].txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "b.txt" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Answer to: Which files?" }), {
+      target: { value: "c.txt" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q5",
+      "approve",
+      JSON.stringify({ q1: "q1.o1", q2: ["q2.o1", "q2.o2", "c.txt"] }),
+    );
+  });
+
+  it("answers by id from the phone sheet too, with one tap on a lone question", () => {
+    const approval: ApprovalItem = {
+      kind: "approval",
+      itemId: "approval:q6",
+      approvalId: "q6",
+      approvalKind: "question",
+      prompt: "Which key?",
+      options: [
+        { id: "q1.o1", label: "[redacted]" },
+        { id: "q1.o2", label: "none" },
+      ],
+      questions: [
+        {
+          id: "q1",
+          header: null,
+          question: "Which key?",
+          options: [
+            { id: "q1.o1", label: "[redacted]", description: null },
+            { id: "q1.o2", label: "none", description: null },
+          ],
+          multi_select: false,
+        },
+      ],
+    };
+    seed(approval);
+    render(
+      <PhoneApprovalSheet
+        thread={thread}
+        hostName="atlas"
+        approval={approval}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "[redacted]" }));
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q6",
+      "approve",
+      JSON.stringify({ q1: "q1.o1" }),
+    );
   });
 
   it("answers a question without structure in plain text (Codex)", () => {

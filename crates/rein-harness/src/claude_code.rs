@@ -1479,7 +1479,11 @@ fn permission_answer(
 /// The `answers` map `AskUserQuestion` takes back: each question's text to
 /// the person's answer. The card sends a JSON object from each question's id
 /// to its answer (an array for a multiple choice, joined as Claude Code joins
-/// it); plain text answers every question. `None` when nothing was answered.
+/// it); plain text answers every question. A picked suggestion is named by
+/// its id (`q1.o1`) and becomes Claude's own label, as a suggestion's label
+/// may be masked on the card; anything else (the person's own words, or a
+/// label an older card sent) goes as it is. `None` when nothing was
+/// answered.
 fn question_answers(input: &serde_json::Value, answer: Option<&str>) -> Option<serde_json::Value> {
     let answer = answer?;
     // The card names each question by its place (`q1`, `q2`); Claude reads
@@ -1495,12 +1499,19 @@ fn question_answers(input: &serde_json::Value, answer: Option<&str>) -> Option<s
     match serde_json::from_str::<serde_json::Value>(answer) {
         Ok(serde_json::Value::Object(given)) => {
             for (key, question) in &questions {
+                // Claude's label for a suggestion the card names by id.
+                let label = |part: &str| {
+                    let part = part.trim();
+                    protocol::picked_option(question, part)
+                        .unwrap_or(part)
+                        .to_owned()
+                };
                 let text = match given.get(&question.id) {
-                    Some(serde_json::Value::String(text)) => text.trim().to_owned(),
+                    Some(serde_json::Value::String(text)) => label(text),
                     Some(serde_json::Value::Array(parts)) => parts
                         .iter()
                         .filter_map(serde_json::Value::as_str)
-                        .map(str::trim)
+                        .map(label)
                         .filter(|part| !part.is_empty())
                         .collect::<Vec<_>>()
                         .join(", "),
@@ -2786,6 +2797,71 @@ done
         assert_eq!(
             answer["response"]["response"]["updatedInput"]["answers"],
             json!({ "Which key?": "sk-live-123" })
+        );
+    }
+
+    /// Opus P2 r5: the card names a picked suggestion by its id, so a label
+    /// masked on the card still reaches Claude as its own text, for a single
+    /// and a multiple choice. Older cards keep working: a label, the
+    /// person's own words, and a bare button id.
+    #[test]
+    fn a_masked_suggestion_is_answered_by_its_id() {
+        let input = json!({ "questions": [
+            { "question": "Which key?", "options": [{ "label": "sk-live-123" }, { "label": "none" }] },
+            { "question": "Which files?", "multiSelect": true,
+              "options": [{ "label": "a-sk-live-123.txt" }, { "label": "b.txt" }] }
+        ]});
+        // The ids the card is given.
+        let questions = protocol::ask_questions_keyed(&input);
+        let ids: Vec<Vec<Option<String>>> = questions
+            .iter()
+            .map(|(_, question)| {
+                question
+                    .options
+                    .iter()
+                    .map(|option| option.id.clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                vec![Some("q1.o1".to_owned()), Some("q1.o2".to_owned())],
+                vec![Some("q2.o1".to_owned()), Some("q2.o2".to_owned())],
+            ]
+        );
+        let answers = |option_id: &str| {
+            permission_answer(
+                "q",
+                ApprovalDecision::Approve,
+                &ask("AskUserQuestion", input.clone(), Some(option_id)),
+            )["response"]["response"]["updatedInput"]["answers"]
+                .clone()
+        };
+        // Picked by id, with the person's own words alongside in a multiple
+        // choice.
+        assert_eq!(
+            answers(r#"{"q1":"q1.o1","q2":["q2.o1","q2.o2","c.txt"]}"#),
+            json!({ "Which key?": "sk-live-123", "Which files?": "a-sk-live-123.txt, b.txt, c.txt" })
+        );
+        // An older card's labels and the person's own words go as they are.
+        assert_eq!(
+            answers(r#"{"q1":"none","q2":["b.txt"]}"#),
+            json!({ "Which key?": "none", "Which files?": "b.txt" })
+        );
+        assert_eq!(
+            answers(r#"{"q1":"[redacted]","q2":"my own"}"#),
+            json!({ "Which key?": "[redacted]", "Which files?": "my own" })
+        );
+        // Another question's id names nothing here.
+        assert_eq!(
+            answers(r#"{"q1":"q2.o1","q2":"q2.o2"}"#),
+            json!({ "Which key?": "q2.o1", "Which files?": "b.txt" })
+        );
+        // Plain text answers every question.
+        assert_eq!(
+            answers("later"),
+            json!({ "Which key?": "later", "Which files?": "later" })
         );
     }
 
