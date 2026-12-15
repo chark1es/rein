@@ -2234,6 +2234,20 @@ pub enum ClientRequest {
         #[ts(optional)]
         thread_id: Option<ThreadId>,
     },
+    /// Show, set, clear, pause or resume a thread's goal (ADR-144).
+    ///
+    /// Answered with [`crate::ResponseBody::ThreadGoal`]. Applies at once,
+    /// never queued: a new goal or a resume stops the running turn first, and
+    /// a clear or a pause stops it only while the goal is the work under way.
+    /// Refused for a harness without goals, and a pause or resume for a goal
+    /// the harness pursues itself (Claude Code). A daemon that answers
+    /// `goals` on [`crate::ResponseBody::HarnessCommands`] takes it.
+    ThreadGoal {
+        /// Thread.
+        thread_id: ThreadId,
+        /// What to do.
+        command: crate::GoalCommand,
+    },
     /// Update one harness CLI and stream its output as events.
     ///
     /// Refused while that harness has an active turn. The command runs with no
@@ -3022,7 +3036,8 @@ impl ClientRequest {
             | Self::SendGuestRequest { .. }
             | Self::DismissGuestRequest { .. }
             | Self::ImportSessions { .. }
-            | Self::ListHarnessCommands { .. } => Approve,
+            | Self::ListHarnessCommands { .. }
+            | Self::ThreadGoal { .. } => Approve,
             Self::TerminalOpen { .. }
             | Self::TerminalAttach { .. }
             | Self::TerminalList { .. }

@@ -1668,6 +1668,18 @@ pub enum ResponseBody {
     HarnessCommands {
         /// Every entry, without duplicates by invocation.
         commands: Vec<crate::HarnessCommand>,
+        /// Whether this harness takes `/goal` here, and how (ADR-144).
+        /// `None` from a daemon without goals or for a harness without them,
+        /// so a client hides `/goal`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        goals: Option<crate::GoalSupport>,
+    },
+    /// Answer to [`crate::ClientRequest::ThreadGoal`] (ADR-144).
+    ThreadGoal {
+        /// The thread's goal after the command; `None` when it has none.
+        #[serde(default)]
+        goal: Option<crate::ThreadGoal>,
     },
     /// Answer to `SetComputerName` (ADR-141): the name the computer goes by
     /// now.
@@ -2003,6 +2015,12 @@ pub enum Event {
         #[serde(default)]
         #[ts(optional)]
         changes: Option<crate::fs::FsTurnChanges>,
+        /// The thread's goal goes on after this turn (ADR-144): rein started
+        /// the next turn toward it in the same step, so the work is not
+        /// finished and nothing should say it is. An older daemon omits it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        goal_continues: bool,
     },
     /// An earlier prompt was edited: the named message and everything after it
     /// are no longer part of the thread.

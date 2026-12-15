@@ -263,5 +263,46 @@
     "useTitle": "Use the suggested prompt (Tab)",
     "announce": "Suggested next prompt: {{text}}. Press Tab to use it, or Escape to dismiss it.",
     "announcePhone": "Suggested next prompt: {{text}}. Tap Use suggestion to fill it in."
+  },
+  "goal": {
+    "label": "Goal",
+    "state": {
+      "active": "Goal",
+      "paused": "Goal paused",
+      "met": "Goal met",
+      "stopped": "Goal stopped"
+    },
+    "halt": {
+      "paused": "You paused it",
+      "interrupted": "You stopped the turn",
+      "failed": "A turn failed",
+      "usage_limit": "Usage limit reached",
+      "turn_cap": "Turn limit reached",
+      "blocked": "Needs you",
+      "harness_error": "The harness dropped it",
+      "restarted": "rein restarted",
+      "harness_switched": "You switched harness"
+    },
+    "turns": "{{turns}}/{{cap}} turns",
+    "pause": "Pause the goal",
+    "resume": "Resume the goal",
+    "clear": "Clear the goal",
+    "failed": "The goal did not change",
+    "none": "This thread has no goal",
+    "describe": "{{state}}: {{objective}}",
+    "command": {
+      "hint": "Keep working until a goal is met",
+      "argument": "<what done looks like>"
+    },
+    "lookupFailed": "Couldn't check goals on this computer. Your message is still in the box.",
+    "unsupported": "Goals don't work in this thread.",
+    "turnRunning": "turn {{turn}} of {{cap}}",
+    "send": {
+      "set": "Set the goal",
+      "show": "Show the goal",
+      "plain": "{{action}} (Enter)",
+      "stopsTurn": "{{action}}: stops the running turn (Enter)",
+      "noQueue": "A goal command can't be queued or steered. Press Enter to send it now; it stops the running turn."
+    }
   }
 }

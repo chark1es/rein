@@ -811,19 +811,19 @@ async fn a_legacy_journal_migrates_to_stored_settlement_once() {
 
 /// Link facts a test can change while the manager runs.
 #[derive(Default)]
-struct TestLinks {
+pub(super) struct TestLinks {
     watched: std::sync::Mutex<HashSet<String>>,
 }
 
 impl TestLinks {
-    fn watch(&self, thread_id: &ThreadId) {
+    pub(super) fn watch(&self, thread_id: &ThreadId) {
         self.watched
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(thread_id.as_str().to_owned());
     }
 
-    fn unwatch(&self, thread_id: &ThreadId) {
+    pub(super) fn unwatch(&self, thread_id: &ThreadId) {
         self.watched
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

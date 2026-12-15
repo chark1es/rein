@@ -9,7 +9,10 @@ use crate::server::Connection;
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::ListHarnessCommands { .. })
+    matches!(
+        request,
+        ClientRequest::ListHarnessCommands { .. } | ClientRequest::ThreadGoal { .. }
+    )
 }
 
 /// Lists what a harness offers: what the thread's session advertised, then
@@ -52,16 +55,56 @@ pub(super) async fn handle(
                 .or_else(|| manager.latest_advertised_commands(harness, agent_id.as_deref()));
             // A configured agent's commands exist only in its sessions.
             let listed = if harness == HarnessKind::Acp {
-                Vec::new()
+                rein_harness::commands::CommandSet::default()
             } else {
                 conn.state
                     .harness_commands
-                    .list(harness, workspace.as_deref().and_then(workspace_dir))
+                    .list_set(harness, workspace.as_deref().and_then(workspace_dir))
                     .await
             };
-            Ok(ResponseBody::HarnessCommands {
-                commands: crate::harness_commands::combine(advertised, listed),
-            })
+            // `/goal` is rein's command where goals work (ADR-144), and only
+            // in a thread a person works in: a new thread has nothing to set
+            // it on yet, and subagents and side chats answer to their thread.
+            // The harness's own entry (or a project file named `goal`) is
+            // dropped so the menu lists it once.
+            let goals = meta
+                .as_ref()
+                .filter(|meta| crate::goals::takes_goals(meta))
+                .and_then(|_| crate::goals::driver_for(harness, listed.native_goal))
+                .map(crate::goals::support);
+            let mut commands = crate::harness_commands::combine(advertised, listed.commands);
+            if goals.is_some() {
+                commands.retain(|command| command.invocation != "/goal");
+            }
+            Ok(ResponseBody::HarnessCommands { commands, goals })
+        }
+        ClientRequest::ThreadGoal { thread_id, command } => {
+            let manager = &conn.state.manager;
+            let meta = manager.thread_meta(&thread_id).await.ok_or_else(|| {
+                ProtoError::plain(ProtoErrorCode::NotFound, "No such thread on this computer")
+            })?;
+            // Who would pursue a goal set now: Claude Code's own `/goal` when
+            // its CLI has one, otherwise rein (ADR-144). The same read the
+            // menu used answers it, so the two never disagree; only a new goal
+            // needs to ask.
+            let driver = match &command {
+                rein_protocol::GoalCommand::Set { .. } => {
+                    let native = meta.harness == HarnessKind::ClaudeCode
+                        && conn
+                            .state
+                            .harness_commands
+                            .list_set(meta.harness, workspace_dir(&meta.workspace_path))
+                            .await
+                            .native_goal;
+                    crate::goals::driver_for(meta.harness, native)
+                }
+                _ => crate::goals::driver_for(meta.harness, false),
+            };
+            manager
+                .thread_goal(&thread_id, command, driver)
+                .await
+                .map(|goal| ResponseBody::ThreadGoal { goal })
+                .map_err(crate::threads::ManagerError::into_proto)
         }
         other => Err(crate::server::not_implemented(&other)),
     }

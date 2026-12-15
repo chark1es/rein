@@ -251,7 +251,13 @@ status: TurnStatus,
  * The stream renders its change-set card from this; older journals
  * simply omit it and the card falls back to the Changes panel.
  */
-changes?: FsTurnChanges, } | { "type": "thread_rewound", 
+changes?: FsTurnChanges, 
+/**
+ * The thread's goal goes on after this turn (ADR-144): rein started
+ * the next turn toward it in the same step, so the work is not
+ * finished and nothing should say it is. An older daemon omits it.
+ */
+goal_continues?: boolean, } | { "type": "thread_rewound", 
 /**
  * Thread.
  */

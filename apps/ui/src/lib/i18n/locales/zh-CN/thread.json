@@ -117,7 +117,16 @@
       "offAfter": "自动恢复已关闭。请在 {{time}}后手动恢复。"
     },
     "moved": "已从 {{from}} 移动到 {{to}}",
-    "movedDetail": "文件保留在 {{from}}。此后的轮次在 {{to}} 中运行。"
+    "movedDetail": "文件保留在 {{from}}。此后的轮次在 {{to}} 中运行。",
+    "goalPrompt": {
+      "by": "rein",
+      "show": "显示提示",
+      "hide": "隐藏提示",
+      "set": "已设定目标",
+      "turn": "目标 · 第 {{turn}}/{{cap}} 轮",
+      "cleared": "已清除目标",
+      "other": "目标"
+    }
   },
   "rewind": {
     "notLoaded": "对话尚未加载。",

@@ -117,7 +117,16 @@
       "offAfter": "La reanudación automática está desactivada. Reanuda a mano dentro de {{time}}."
     },
     "moved": "Movido de {{from}} a {{to}}",
-    "movedDetail": "Los archivos se quedaron en {{from}}. Los turnos desde aquí se ejecutan en {{to}}."
+    "movedDetail": "Los archivos se quedaron en {{from}}. Los turnos desde aquí se ejecutan en {{to}}.",
+    "goalPrompt": {
+      "by": "rein",
+      "show": "Mostrar instrucción",
+      "hide": "Ocultar instrucción",
+      "set": "Objetivo fijado",
+      "turn": "Objetivo · turno {{turn}} de {{cap}}",
+      "cleared": "Objetivo quitado",
+      "other": "Objetivo"
+    }
   },
   "rewind": {
     "notLoaded": "El hilo aún no se ha cargado.",

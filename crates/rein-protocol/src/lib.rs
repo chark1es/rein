@@ -41,6 +41,7 @@ pub mod devices;
 pub mod forge;
 mod fs;
 mod git_actions;
+mod goals;
 mod guest;
 mod harness;
 mod harness_setup;
@@ -123,6 +124,10 @@ pub use fs::{
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,
     GitSettings, GitTarget, GitThreadStatus, MAX_GIT_PATHS,
+};
+pub use goals::{
+    GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
+    ThreadGoal,
 };
 pub use guest::{
     GUEST_CHUNK_BYTES, GUEST_COOKIE, GUEST_LINK_TTL_HOURS, GUEST_MAX_EXCHANGE_BYTES,

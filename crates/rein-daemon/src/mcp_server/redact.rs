@@ -267,6 +267,15 @@ impl Redactor {
         }
     }
 
+    /// `text` as a transcript in `scope` shows it (ADR-151): every secret
+    /// value delivered to that thread family and every 1Password value a
+    /// running process holds, removed. For thread facts that quote the
+    /// agent's words outside the transcript, such as a goal's note.
+    pub fn redact_transcript_text(&self, scope: &ThreadId, text: &str) -> String {
+        let values = self.transcript_values(scope);
+        redact_with(&values, text).into_owned()
+    }
+
     /// Removes every credential-shaped value from `value`.
     pub fn redact(&self, value: &str) -> String {
         let mut output = self.redact_delivered(value).into_owned();

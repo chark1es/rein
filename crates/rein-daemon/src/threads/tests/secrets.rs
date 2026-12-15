@@ -106,6 +106,7 @@ async fn end_turn(manager: &ThreadManager, thread_id: &ThreadId) {
                 usage: Usage::default(),
                 status: TurnStatus::Completed,
                 changes: None,
+                goal_continues: false,
             }],
         )
         .await
@@ -487,6 +488,7 @@ async fn a_pause_under_a_shown_card_comes_back_with_the_last_answer() {
                         usage: Usage::default(),
                         status: TurnStatus::Failed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::UsageLimitHit {
                         thread_id: parent.clone(),
@@ -819,6 +821,7 @@ async fn cancelling_auto_resume_under_a_shown_card_holds_after_the_answer() {
                         usage: Usage::default(),
                         status: TurnStatus::Failed,
                         changes: None,
+                        goal_continues: false,
                     },
                     Event::UsageLimitHit {
                         thread_id: parent.clone(),

@@ -6,16 +6,18 @@ import {
   ClockIcon,
   CornerDownLeftIcon,
   GitForkIcon,
+  GoalIcon,
   MoreHorizontalIcon,
   PauseIcon,
   PencilLineIcon,
 } from "lucide-react";
-import { memo, type ReactNode, useMemo } from "react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
+import { goalPromptKind, isGoalPromptItem } from "@/features/goals/goalItems";
 import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
 import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
@@ -113,6 +115,45 @@ function TurnMenu({
   );
 }
 
+/**
+ * A prompt rein wrote to keep the agent on the thread's goal (ADR-144). It
+ * is rein's, not the person's: one quiet line that says what it is ("Goal
+ * set", "Goal · turn 3 of 20"), so the turn number fits a phone's width, with
+ * the prompt itself behind a toggle and no Edit from here, since the person
+ * never wrote it.
+ */
+function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
+  const { t } = useTranslation("thread");
+  const [open, setOpen] = useState(false);
+  const prompt = goalPromptKind(item.text);
+  const label =
+    prompt.kind === "turn"
+      ? t("turn.goalPrompt.turn", { turn: prompt.turn, cap: prompt.cap })
+      : t(`turn.goalPrompt.${prompt.kind}`);
+  const more = item.text.trim();
+  return (
+    <div className="q-turn q-goal-prompt" data-find-item={item.itemId}>
+      <div className="q-goal-prompt-line">
+        <GoalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        <span className="who">{t("turn.goalPrompt.by")}</span>
+        <span className="what">{label}</span>
+        {more ? (
+          <button
+            type="button"
+            className="q-btn ghost q-goal-prompt-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? t("turn.goalPrompt.hide") : t("turn.goalPrompt.show")}
+          </button>
+        ) : null}
+        <span className="when">{absoluteTime(at)}</span>
+      </div>
+      {open && more ? <div className="q-goal-prompt-more">{more}</div> : null}
+    </div>
+  );
+}
+
 function UserMessage({
   item,
   at,
@@ -127,6 +168,7 @@ function UserMessage({
   fork?: TurnFork | undefined;
 }) {
   const { t } = useTranslation("thread");
+  if (isGoalPromptItem(item.itemId)) return <GoalPromptRow item={item} at={at} />;
   return (
     <div className="q-turn q-you-msg">
       {item.text ? (

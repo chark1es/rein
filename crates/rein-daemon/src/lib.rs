@@ -53,6 +53,7 @@ pub mod forge;
 pub mod fs;
 pub mod git_actions;
 pub mod git_settings;
+pub mod goals;
 pub mod guest;
 pub mod handoff;
 pub mod harness_commands;

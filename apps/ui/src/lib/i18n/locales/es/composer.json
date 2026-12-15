@@ -265,5 +265,46 @@
     "useTitle": "Usar la indicación sugerida (Tab)",
     "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla.",
     "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia para escribirla."
+  },
+  "goal": {
+    "label": "Objetivo",
+    "state": {
+      "active": "Objetivo",
+      "paused": "Objetivo en pausa",
+      "met": "Objetivo cumplido",
+      "stopped": "Objetivo detenido"
+    },
+    "halt": {
+      "paused": "Lo pausaste",
+      "interrupted": "Detuviste el turno",
+      "failed": "Falló un turno",
+      "usage_limit": "Límite de uso alcanzado",
+      "turn_cap": "Límite de turnos alcanzado",
+      "blocked": "Te necesita",
+      "harness_error": "El harness lo abandonó",
+      "restarted": "rein se reinició",
+      "harness_switched": "Cambiaste de harness"
+    },
+    "turns": "{{turns}}/{{cap}} turnos",
+    "pause": "Pausar el objetivo",
+    "resume": "Reanudar el objetivo",
+    "clear": "Quitar el objetivo",
+    "failed": "El objetivo no cambió",
+    "none": "Este hilo no tiene objetivo",
+    "describe": "{{state}}: {{objective}}",
+    "command": {
+      "hint": "Seguir trabajando hasta cumplir un objetivo",
+      "argument": "<cómo se ve terminado>"
+    },
+    "lookupFailed": "No se pudo comprobar los objetivos en este equipo. Tu mensaje sigue en el cuadro.",
+    "unsupported": "Los objetivos no funcionan en este hilo.",
+    "turnRunning": "turno {{turn}} de {{cap}}",
+    "send": {
+      "set": "Fijar el objetivo",
+      "show": "Mostrar el objetivo",
+      "plain": "{{action}} (Enter)",
+      "stopsTurn": "{{action}}: detiene el turno en curso (Enter)",
+      "noQueue": "Un comando de objetivo no se puede poner en cola ni dirigir. Pulsa Enter para enviarlo ahora; detendrá el turno en curso."
+    }
   }
 }

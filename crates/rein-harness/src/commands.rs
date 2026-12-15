@@ -24,6 +24,37 @@ use std::path::{Path, PathBuf};
 use rein_protocol::{HarnessCommand, HarnessCommandKind};
 use serde_json::Value;
 
+/// What a harness lists for the `/` menu, and whether its own CLI has the
+/// `/goal` command (ADR-144).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandSet {
+    /// Every command and skill, without duplicates by invocation.
+    pub commands: Vec<HarnessCommand>,
+    /// Whether the CLI's built-in commands (not a project or personal
+    /// command file) include `/goal`.
+    pub native_goal: bool,
+}
+
+/// Whether a CLI's built-in command list has its own `/goal`.
+fn has_native_goal(builtin: &[HarnessCommand]) -> bool {
+    builtin
+        .iter()
+        .any(|command| command.invocation == "/goal" && command.kind == HarnessCommandKind::Command)
+}
+
+/// The menu for a CLI with built-in commands and command files: the files
+/// first (project, then personal), then the built-ins, one entry per
+/// invocation. Whether the CLI has `/goal` is read from `builtin` alone.
+pub fn command_set(files: Vec<Vec<HarnessCommand>>, builtin: Vec<HarnessCommand>) -> CommandSet {
+    let native_goal = has_native_goal(&builtin);
+    let mut lists = files;
+    lists.push(builtin);
+    CommandSet {
+        commands: merge(lists),
+        native_goal,
+    }
+}
+
 /// Most entries read from one folder, so a huge tree cannot stall a read.
 const MAX_ENTRIES_PER_ROOT: usize = 400;
 /// How much of a `SKILL.md` or command file is read for its frontmatter.
@@ -423,6 +454,31 @@ pub fn acp_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(invocation: &str) -> HarnessCommand {
+        HarnessCommand {
+            name: invocation[1..].to_owned(),
+            kind: HarnessCommandKind::Command,
+            invocation: invocation.to_owned(),
+            description: None,
+            argument_hint: None,
+        }
+    }
+
+    /// GPT P1 (ADR-144): on an older Claude Code without `/goal`, a project
+    /// command file named `goal` is listed but is not the CLI's goal feature.
+    #[test]
+    fn only_the_clis_own_list_says_it_has_goal() {
+        let older = command_set(
+            vec![vec![entry("/goal")]],
+            vec![entry("/compact"), entry("/clear")],
+        );
+        assert!(!older.native_goal);
+        assert!(older.commands.iter().any(|c| c.invocation == "/goal"));
+        let newer = command_set(Vec::new(), vec![entry("/compact"), entry("/goal")]);
+        assert!(newer.native_goal);
+    }
+
     use serde_json::json;
 
     #[test]

@@ -126,6 +126,24 @@ describe("the / menu", () => {
     expect(rows[0]?.pick).toEqual({ type: "insert", text: "$release-notes" });
   });
 
+  it("lists rein's /goal with rein's actions, not under the harness's commands (ADR-144)", () => {
+    const rows = composerRows(
+      slash(""),
+      sources({
+        actions: [action],
+        reinCommands: [command("goal", "command")],
+        harnessCommands: [command("compact", "command")],
+      }),
+      labels,
+    );
+    expect(rows.map(({ row }) => [row.group, row.kind === "file" ? row.path : row.label])).toEqual([
+      ["rein", "/goal"],
+      ["rein", "Open changes"],
+      ["Claude Code commands", "/compact"],
+    ]);
+    expect(rows[0]?.pick).toEqual({ type: "insert", text: "/goal" });
+  });
+
   it("lists nothing the harness did not report", () => {
     expect(composerRows(slash(""), sources(), labels)).toEqual([]);
   });

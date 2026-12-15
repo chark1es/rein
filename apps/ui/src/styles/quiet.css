@@ -1705,6 +1705,118 @@ body {
     justify-content: center;
   }
 }
+/* The thread's goal (ADR-144): one line at the top of the composer. */
+.q-goal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: -4px 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-goal > .q-icon {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-goal > .q-icon.ok {
+  color: var(--ok);
+}
+.q-goal .st {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-goal .st.you {
+  color: var(--accent-tx);
+}
+.q-goal .obj {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-goal .why,
+.q-goal .turns {
+  flex: none;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-goal .turns {
+  font-variant-numeric: tabular-nums;
+}
+.q-goal[data-status="paused"] .obj,
+.q-goal[data-status="met"] .obj {
+  color: var(--fg-3);
+}
+.q-goal-btn {
+  width: 24px;
+  height: 24px;
+}
+.q-ph-composer .q-goal {
+  margin: 0;
+  padding: 0 4px 6px 8px;
+}
+/* At phone width a halted goal keeps the objective readable: its reason
+   matters more than the turn count. */
+.q-ph-composer .q-goal:not([data-status="active"]) .turns {
+  display: none;
+}
+/* A prompt rein wrote for the thread's goal (ADR-144): rein's, not the
+   person's, so one quiet line instead of a bubble. */
+.q-goal-prompt {
+  min-width: 0;
+}
+.q-goal-prompt-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
+.q-goal-prompt-line > .q-icon {
+  flex: none;
+}
+.q-goal-prompt-line .who {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .what {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .when {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.q-goal-prompt-toggle {
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+.q-goal-prompt-more {
+  margin: 4px 0 0 7px;
+  padding-left: 13px;
+  border-left: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
+
 .q-edit-bar {
   display: flex;
   align-items: center;

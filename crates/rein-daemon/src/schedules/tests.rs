@@ -2657,6 +2657,8 @@ fn idle_thread_meta(
         side_chat_of: None,
         restart: Default::default(),
         group: None,
+        goal: None,
+        goal_controls: Vec::new(),
     }
 }
 

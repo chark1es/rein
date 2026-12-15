@@ -565,52 +565,58 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
           ? Extract<ResponseBody, { type: "project_action_runs" }>
           : T extends "list_harness_commands"
             ? Extract<ResponseBody, { type: "harness_commands" }>
-            : T extends "list_worktrees"
-              ? Extract<ResponseBody, { type: "worktrees" }>
-              : T extends "clear_worktrees"
-                ? Extract<ResponseBody, { type: "worktrees_cleared" }>
-                : T extends "switch_thread_harness"
-                  ? Extract<ResponseBody, { type: "thread_switched" }>
-                  : T extends "get_worktree_settings" | "set_worktree_settings"
-                    ? Extract<ResponseBody, { type: "worktree_settings" }>
-                    : T extends "rewind_plan"
-                      ? Extract<ResponseBody, { type: "rewind_plan" }>
-                      : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
-                        ? Extract<ResponseBody, { type: "rewind_settings" }>
-                        : T extends "get_git_settings" | "set_git_fork_prs_enabled"
-                          ? Extract<ResponseBody, { type: "git_settings" }>
-                          : T extends "get_account_limits_settings" | "set_account_limits_settings"
-                            ? Extract<ResponseBody, { type: "account_limits_settings" }>
+            : T extends "thread_goal"
+              ? Extract<ResponseBody, { type: "thread_goal" }>
+              : T extends "list_worktrees"
+                ? Extract<ResponseBody, { type: "worktrees" }>
+                : T extends "clear_worktrees"
+                  ? Extract<ResponseBody, { type: "worktrees_cleared" }>
+                  : T extends "switch_thread_harness"
+                    ? Extract<ResponseBody, { type: "thread_switched" }>
+                    : T extends "get_worktree_settings" | "set_worktree_settings"
+                      ? Extract<ResponseBody, { type: "worktree_settings" }>
+                      : T extends "rewind_plan"
+                        ? Extract<ResponseBody, { type: "rewind_plan" }>
+                        : T extends "get_rewind_settings" | "set_rewind_settings_enabled"
+                          ? Extract<ResponseBody, { type: "rewind_settings" }>
+                          : T extends "get_git_settings" | "set_git_fork_prs_enabled"
+                            ? Extract<ResponseBody, { type: "git_settings" }>
                             : T extends
-                                  | "get_usage_prices"
-                                  | "set_usage_prices"
-                                  | "set_hidden_usage_models"
-                              ? Extract<ResponseBody, { type: "usage_prices" }>
-                              : T extends "set_usage_model_merges"
-                                ? Extract<ResponseBody, { type: "usage_model_merges" }>
-                                : T extends "get_agent_alert_settings" | "set_agent_alert_settings"
-                                  ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                  | "get_account_limits_settings"
+                                  | "set_account_limits_settings"
+                              ? Extract<ResponseBody, { type: "account_limits_settings" }>
+                              : T extends
+                                    | "get_usage_prices"
+                                    | "set_usage_prices"
+                                    | "set_hidden_usage_models"
+                                ? Extract<ResponseBody, { type: "usage_prices" }>
+                                : T extends "set_usage_model_merges"
+                                  ? Extract<ResponseBody, { type: "usage_model_merges" }>
                                   : T extends
-                                        | "get_thread_lifecycle_settings"
-                                        | "set_thread_lifecycle_settings"
-                                        | "set_thread_groups_enabled"
-                                    ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
-                                    : T extends "terminal_shells"
-                                      ? Extract<ResponseBody, { type: "terminal_shells" }>
-                                      : T extends "get_relay_status"
-                                        ? Extract<ResponseBody, { type: "relay_status" }>
-                                        : T extends "start_connect_sign_in"
-                                          ? Extract<ResponseBody, { type: "connect_sign_in" }>
-                                          : T extends
-                                                | "prepare_host_update"
-                                                | "commit_host_update"
-                                                | "cancel_host_update"
-                                            ? Extract<ResponseBody, { type: "host_update" }>
-                                            : T extends "enhance_prompt"
-                                              ? Extract<ResponseBody, { type: "prompt_enhanced" }>
-                                              : T extends "set_computer_name"
-                                                ? Extract<ResponseBody, { type: "computer_name" }>
-                                                : ResponseOfRest<T>;
+                                        | "get_agent_alert_settings"
+                                        | "set_agent_alert_settings"
+                                    ? Extract<ResponseBody, { type: "agent_alert_settings" }>
+                                    : T extends
+                                          | "get_thread_lifecycle_settings"
+                                          | "set_thread_lifecycle_settings"
+                                          | "set_thread_groups_enabled"
+                                      ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
+                                      : T extends "terminal_shells"
+                                        ? Extract<ResponseBody, { type: "terminal_shells" }>
+                                        : T extends "get_relay_status"
+                                          ? Extract<ResponseBody, { type: "relay_status" }>
+                                          : T extends "start_connect_sign_in"
+                                            ? Extract<ResponseBody, { type: "connect_sign_in" }>
+                                            : T extends
+                                                  | "prepare_host_update"
+                                                  | "commit_host_update"
+                                                  | "cancel_host_update"
+                                              ? Extract<ResponseBody, { type: "host_update" }>
+                                              : T extends "enhance_prompt"
+                                                ? Extract<ResponseBody, { type: "prompt_enhanced" }>
+                                                : T extends "set_computer_name"
+                                                  ? Extract<ResponseBody, { type: "computer_name" }>
+                                                  : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current

@@ -593,6 +593,7 @@ mod tests {
             usage: Usage::default(),
             status,
             changes: None,
+            goal_continues: false,
         }
     }
 

@@ -53,6 +53,7 @@ import type { GitCommitResult } from "./GitCommitResult";
 import type { GitPushResult } from "./GitPushResult";
 import type { GitSettings } from "./GitSettings";
 import type { GitThreadStatus } from "./GitThreadStatus";
+import type { GoalSupport } from "./GoalSupport";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
 import type { HarnessCommand } from "./HarnessCommand";
@@ -143,6 +144,7 @@ import type { TerminalShell } from "./TerminalShell";
 import type { TextGenerationSettings } from "./TextGenerationSettings";
 import type { TextGenerator } from "./TextGenerator";
 import type { TextGeneratorTestReport } from "./TextGeneratorTestReport";
+import type { ThreadGoal } from "./ThreadGoal";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadIssue } from "./ThreadIssue";
 import type { ThreadLifecycleSettings } from "./ThreadLifecycleSettings";
@@ -1451,7 +1453,17 @@ models: Array<string>, } | { "type": "harness_commands",
 /**
  * Every entry, without duplicates by invocation.
  */
-commands: Array<HarnessCommand>, } | { "type": "computer_name", 
+commands: Array<HarnessCommand>, 
+/**
+ * Whether this harness takes `/goal` here, and how (ADR-144).
+ * `None` from a daemon without goals or for a harness without them,
+ * so a client hides `/goal`.
+ */
+goals?: GoalSupport, } | { "type": "thread_goal", 
+/**
+ * The thread's goal after the command; `None` when it has none.
+ */
+goal: ThreadGoal | null, } | { "type": "computer_name", 
 /**
  * The name every device shows: the one a person gave it, or else its
  * host name.

@@ -358,6 +358,78 @@ describe("TurnBlock", () => {
   });
 });
 
+describe("Goal prompts (ADR-144)", () => {
+  it("show as rein's, on one line, with no Edit from here", () => {
+    const markup = renderToStaticMarkup(
+      <TurnBlock
+        turn={{
+          ...userOnlyTurn("completed"),
+          items: [
+            {
+              kind: "message",
+              itemId: "item_goal_0190abc_0190def",
+              role: "user",
+              text: "Continue working toward the goal (turn 3 of 20): ship it\n\nEnd your reply with GOAL MET.",
+              attachments: [],
+              streaming: false,
+            },
+            {
+              kind: "message",
+              itemId: "item_reply",
+              role: "assistant",
+              text: "Fixed the retry.",
+              attachments: [],
+              streaming: false,
+            },
+          ],
+        }}
+        turns={[]}
+        threadId="thread_1"
+        summary={summary}
+        onReply={() => {}}
+        onEditFromHere={() => {}}
+      />,
+    );
+    expect(markup).toContain("q-goal-prompt");
+    // Opus P2 (round 2): the line says what it is, so the turn number fits
+    // a phone; the prompt itself waits behind the toggle.
+    expect(markup).toContain("Goal · turn 3 of 20");
+    expect(markup).not.toContain("Continue working toward the goal");
+    expect(markup).not.toContain("q-bubble");
+    expect(markup).not.toContain("Edit from here");
+    expect(markup).not.toContain("End your reply with GOAL MET.");
+    expect(markup).toContain("Show prompt");
+  });
+
+  it("names the first prompt and a clear sent to the harness's own goal", () => {
+    const row = (itemId: string, text: string) =>
+      renderToStaticMarkup(
+        <TurnBlock
+          turn={{
+            ...userOnlyTurn("completed"),
+            items: [
+              { kind: "message", itemId, role: "user", text, attachments: [], streaming: false },
+            ],
+          }}
+          turns={[]}
+          threadId="thread_1"
+          summary={summary}
+          onReply={() => {}}
+          onEditFromHere={() => {}}
+        />,
+      );
+    const set = row(
+      "item_goal_0190abc_0190def",
+      "Goal: ship it\n\nKeep working until this goal is fully met.",
+    );
+    expect(set).toContain("Goal set");
+    expect(set).not.toContain("Goal: ship it");
+    const cleared = row("item_goalctl_0190abc_0190def", "/goal clear");
+    expect(cleared).toContain("q-goal-prompt");
+    expect(cleared).toContain("Goal cleared");
+  });
+});
+
 describe("Edit from here", () => {
   it("sits under a sent message and names the message it would rewind", () => {
     const onEdit = vi.fn();

@@ -86,6 +86,7 @@ use crate::{
 };
 
 mod background;
+mod goal;
 mod limit;
 pub(crate) mod process;
 mod protocol;
@@ -232,6 +233,14 @@ impl Harness for ClaudeCodeHarness {
         install: &HarnessInstall,
         workspace: Option<&std::path::Path>,
     ) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
+        Ok(self.list_command_set(install, workspace).await?.commands)
+    }
+
+    async fn list_command_set(
+        &self,
+        install: &HarnessInstall,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<crate::commands::CommandSet, HarnessError> {
         // Built-ins from the CLI; a failed read still lists the files.
         let builtin = match crate::models::probe_claude_commands(&install.path, SCRUBBED_ENV).await
         {
@@ -250,10 +259,10 @@ impl Harness for ClaudeCodeHarness {
         let files = tokio::task::spawn_blocking(move || crate::commands::claude_files(&roots))
             .await
             .unwrap_or_default();
-        // Project files first, then the person's own, then the CLI's.
-        let mut lists = files;
-        lists.push(builtin);
-        Ok(crate::commands::merge(lists))
+        // Project files first, then the person's own, then the CLI's. Only
+        // the CLI's own list says it has `/goal`: a project command file named
+        // `goal` on an older CLI is not the goal feature (ADR-144).
+        Ok(crate::commands::command_set(files, builtin))
     }
 
     async fn read_account_limits(
