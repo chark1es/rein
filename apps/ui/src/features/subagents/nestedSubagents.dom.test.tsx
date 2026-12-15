@@ -202,7 +202,7 @@ describe("the subagents of a child on another computer", () => {
     await waitFor(() => expect(subagentStore.getState().cancelling).toBeNull());
   });
 
-  it("read as stopped once the child's run ended", () => {
+  it("keep a background task working after the child answered, until it is reported stopped", () => {
     const ended = remoteWithNested({
       state: "completed",
       agent_state: "done",
@@ -210,7 +210,8 @@ describe("the subagents of a child on another computer", () => {
     });
     const remote = ended.remote;
     if (!remote) throw new Error("a remote child");
-    // Its rein subagent finished; its harness's own was left "running".
+    // Its rein subagent finished; its harness's own still runs in the
+    // background, after the child returned its answer.
     remote.subagents = (remote.subagents ?? []).map((child) => ({
       ...child,
       state: "completed",
@@ -218,10 +219,23 @@ describe("the subagents of a child on another computer", () => {
       finished_at: new Date().toISOString(),
     }));
     seed(ended);
+    const { unmount } = render(<SubagentsPanel thread={thread} />);
+    const row = () =>
+      document.querySelector('[data-subagent-row="nested:sa_remote:native:agent_1"]');
+    expect(row()?.textContent).toContain("Running");
+    expect(row()?.textContent).not.toContain("Stopped");
+    unmount();
+
+    // Its computer reports it stopped once it ends.
+    remote.native_subagents = (remote.native_subagents ?? []).map((native) => ({
+      ...native,
+      status: "stopped",
+      finished_at: new Date().toISOString(),
+    }));
+    seed(ended);
     render(<SubagentsPanel thread={thread} />);
     fireEvent.click(screen.getByRole("button", { name: /Finished · 3/ }));
-    const row = document.querySelector('[data-subagent-row="nested:sa_remote:native:agent_1"]');
-    expect(row?.textContent).toContain("Stopped");
+    expect(row()?.textContent).toContain("Stopped");
   });
 
   it("are named on the parent's card when they ask", () => {

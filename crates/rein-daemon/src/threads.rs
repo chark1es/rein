@@ -3359,6 +3359,18 @@ pub trait PeerGrantConfirmer: Send + Sync {
     async fn confirm(&self, family: &str) -> bool;
 }
 
+/// Whether a hand on a child's thread stays when the child's own run ends: a
+/// remote subagent's (its follow resolves it, ADR-157) or one a harness
+/// subagent of the child raised while that subagent still runs (ADR-156),
+/// such as a background Agent that keeps working after the child answered.
+fn outlives_its_child(record: &ThreadRecord, pending: &PendingApproval) -> bool {
+    pending.remote.is_some()
+        || pending
+            .native_subagent
+            .as_ref()
+            .is_some_and(|task| record.native_live.contains_key(task))
+}
+
 /// The parent's id for a hand another computer's subagent raised. It is
 /// derived from that computer's id, so resyncing after a dropped link finds
 /// the card it already raised instead of raising a second one.
@@ -7373,19 +7385,23 @@ impl ThreadManager {
     ) -> Result<(), ManagerError> {
         // A hand a subagent of the child on another computer raised stays,
         // with its copies, while that subagent waits: its follow takes it down
-        // (ADR-157). The person can still answer it from the root.
-        let remote_cues: std::collections::HashSet<String> =
-            match self.inner.handle(child_thread_id).await {
-                Ok(child) => child
-                    .lock()
-                    .await
+        // (ADR-157). So does one a harness subagent of the child raised while
+        // it still runs (a background Agent outlives the child's answer): it
+        // comes down when that subagent ends or the session is torn down. The
+        // person can still answer either from the root.
+        let kept: std::collections::HashSet<String> = match self.inner.handle(child_thread_id).await
+        {
+            Ok(child) => {
+                let record = child.lock().await;
+                record
                     .pending_approvals
                     .iter()
-                    .filter(|(_, pending)| pending.remote.is_some())
+                    .filter(|(_, pending)| outlives_its_child(&record, pending))
                     .map(|(approval_id, _)| approval_id.clone())
-                    .collect(),
-                Err(_) => std::collections::HashSet::new(),
-            };
+                    .collect()
+            }
+            Err(_) => std::collections::HashSet::new(),
+        };
         let parent = self.inner.handle(parent_thread_id).await?;
         {
             let mut record = parent.lock().await;
@@ -7395,7 +7411,7 @@ impl ThreadManager {
                 .filter(|(_, pending)| {
                     pending.forward.as_ref().is_some_and(|forward| {
                         &forward.thread_id == child_thread_id
-                            && !remote_cues.contains(&forward.approval_id)
+                            && !kept.contains(&forward.approval_id)
                     })
                 })
                 .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
@@ -7436,7 +7452,7 @@ impl ThreadManager {
         let pending: Vec<(String, ApprovalKind)> = record
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| !pending.mirror && pending.remote.is_none())
+            .filter(|(_, pending)| !pending.mirror && !outlives_its_child(&record, pending))
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         if pending.is_empty() {

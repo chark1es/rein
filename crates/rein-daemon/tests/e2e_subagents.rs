@@ -862,6 +862,104 @@ fn catalog_with_child(child: FakeHarness) -> Arc<StaticHarnessCatalog> {
     Arc::new(catalog)
 }
 
+/// A child's harness raises a hand for a background task it started, then
+/// returns its answer while that task keeps working. The hand stays on the
+/// root's card after the child finished, and the root's answer reaches the
+/// task: a finished child keeps its live tasks' approval routes.
+#[tokio::test]
+async fn a_background_tasks_hand_outlives_its_childs_answer() {
+    let background = rein_protocol::NativeSubagent {
+        task_id: "agent_bg".into(),
+        tool_call_id: None,
+        title: "Watch the build".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: true,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::Codex),
+        session_id: None,
+    };
+    let (child, answers) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(background),
+        },
+        HarnessEvent::ApprovalRequested {
+            approval_id: "bg1".into(),
+            kind: ApprovalKind::Command,
+            prompt: "run the watcher's command".into(),
+            options: Vec::<ApprovalOption>::new(),
+            native_subagent: Some("agent_bg".into()),
+            questions: Vec::new(),
+        },
+        HarnessEvent::TextDelta {
+            text: "started the watcher".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])
+    .with_kind(HarnessKind::Codex)
+    .with_approval_answers();
+    let repo = git_repo();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let view = daemon
+        .subagents
+        .spawn(rein_protocol::SpawnSubagentRequest {
+            parent_thread: parent.clone(),
+            task: "start a watcher".into(),
+            harness: Some(HarnessKind::Codex),
+            host: None,
+            workspace: None,
+            model: None,
+            reasoning_effort: None,
+            fast: None,
+            isolation: rein_protocol::SubagentIsolation::Shared,
+            context: Default::default(),
+            budget: Default::default(),
+        })
+        .await
+        .expect("spawn");
+    let id = view.subagent_id.clone();
+    let card = wait_for_parent_approval(&daemon.manager, &parent, &id).await;
+    let done = daemon
+        .subagents
+        .wait(&id, Duration::from_secs(10))
+        .await
+        .expect("the child's answer");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    daemon
+        .manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("the root answers the background task");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !answers
+        .get()
+        .iter()
+        .any(|(approval_id, _, _)| approval_id == "bg1")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never reached the background task: {:?}",
+            answers.get()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    daemon.stop().await;
+}
+
 fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarness {
     let first = vec![
         HarnessEvent::Usage {

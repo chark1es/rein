@@ -180,11 +180,11 @@ export function nestedRows(view: SubagentView): SubagentRow[] {
   const remote = view.remote ?? view.nested;
   if (!remote) return [];
   const own = `sa:${view.subagent_id}`;
-  const ended = isTerminalState(view.state);
   const natives = (remote.native_subagents ?? []).map((subagent): SubagentRow => {
-    let status = nativeStatus(subagent, undefined);
-    // Its session ended with the child's run: a row left working is stopped.
-    if (ended && isActiveStatus(status)) status = "stopped";
+    // As reported: a background task can keep working (and asking) after the
+    // child returned its answer. Its computer reports it stopped when it ends
+    // or the child's session is torn down.
+    const status = nativeStatus(subagent, undefined);
     return {
       key: `nested:${view.subagent_id}:native:${subagent.task_id}`,
       title: subagent.title,
@@ -206,15 +206,6 @@ export function nestedRows(view: SubagentView): SubagentRow[] {
     return { ...row, depth: Math.max(1, view.depth) + 1, parentKey: own, via: view };
   });
   return [...natives, ...children];
-}
-
-function isTerminalState(state: SubagentView["state"]): boolean {
-  return (
-    state === "completed" ||
-    state === "failed" ||
-    state === "cancelled" ||
-    state === "budget_exceeded"
-  );
 }
 
 /** The id a nested row is stopped by through its child: a task id or a subagent id. */

@@ -114,8 +114,11 @@ fn explorer() -> NativeSubagent {
     }
 }
 
-fn catalog(name: &str) -> Arc<StaticHarnessCatalog> {
+fn catalog(name: &str, extra: Vec<FakeHarness>) -> Arc<StaticHarnessCatalog> {
     let mut catalog = StaticHarnessCatalog::new();
+    for harness in extra {
+        catalog.register(Arc::new(harness));
+    }
     if name == "Studio" {
         // Studio never runs a parent: its Claude child starts a harness
         // subagent of its own, which asks a structured question.
@@ -152,6 +155,16 @@ fn catalog(name: &str) -> Arc<StaticHarnessCatalog> {
 }
 
 async fn boot(name: &str, dir: std::path::PathBuf, identity: DeviceIdentity) -> TestDaemon {
+    boot_with(name, dir, identity, Vec::new()).await
+}
+
+/// [`boot`] with `extra` harnesses besides the usual ones.
+async fn boot_with(
+    name: &str,
+    dir: std::path::PathBuf,
+    identity: DeviceIdentity,
+    extra: Vec<FakeHarness>,
+) -> TestDaemon {
     let secure = Arc::new(SecureService::new(SecureOptions::new(identity.clone())));
     let config = Config {
         data_dir: dir.clone(),
@@ -171,7 +184,7 @@ async fn boot(name: &str, dir: std::path::PathBuf, identity: DeviceIdentity) -> 
     let host = HostId::new(format!("host_{}", name.to_lowercase()));
     let daemon = DaemonBuilder::new(config)
         .without_title_agents()
-        .with_catalog(catalog(name))
+        .with_catalog(catalog(name, extra))
         .with_lifecycle(options)
         .with_secure(secure)
         .with_local_host(host.clone(), name)
@@ -219,12 +232,20 @@ async fn boot(name: &str, dir: std::path::PathBuf, identity: DeviceIdentity) -> 
 
 /// Two computers of one account: each knows the other as a peer.
 async fn pair() -> (TestDaemon, TestDaemon, tempfile::TempDir, tempfile::TempDir) {
+    pair_with(Vec::new()).await
+}
+
+/// [`pair`] with `extra` harnesses on Studio.
+async fn pair_with(
+    extra: Vec<FakeHarness>,
+) -> (TestDaemon, TestDaemon, tempfile::TempDir, tempfile::TempDir) {
     let a_dir = tempfile::tempdir().expect("a dir");
     let b_dir = tempfile::tempdir().expect("b dir");
-    let a = boot(
+    let a = boot_with(
         "Studio",
         a_dir.path().to_path_buf(),
         DeviceIdentity::generate().expect("identity"),
+        extra,
     )
     .await;
     let b = boot(
@@ -578,6 +599,96 @@ async fn a_child_runs_on_another_computer_and_reports_back() {
         .expect_err("a missing harness");
     assert!(error.to_string().starts_with("Studio: "), "{error}");
     assert!(error.to_string().contains("not installed"), "{error}");
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A child's harness can return its answer while a background Agent it
+/// started keeps working. That Agent's later hand still asks on the root's
+/// card, and the root's answer reaches it: the link and its approval route
+/// stay up until the task ends or the child's session is torn down.
+#[tokio::test]
+async fn a_background_task_asks_from_the_root_after_its_remote_child_answered() {
+    let background = NativeSubagent {
+        task_id: "agent_bg".into(),
+        title: "Watch the build".into(),
+        status: NativeSubagentStatus::Running,
+        background: true,
+        ..explorer()
+    };
+    let (fake, injector) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(background),
+        },
+        HarnessEvent::TextDelta {
+            text: "started the watcher".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: rein_protocol::TurnStatus::Completed,
+            usage: Default::default(),
+        },
+    ])
+    .with_kind(HarnessKind::Antigravity)
+    .with_event_injector();
+    let (fake, answers) = fake.with_approval_answers();
+    let (a, b, _a_dir, _b_dir) = pair_with(vec![fake]).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Antigravity,
+            "start a watcher",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    // The child returned its answer; its background task still runs.
+    let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
+        view.is_terminal()
+            && view.remote.as_ref().is_some_and(|remote| {
+                remote
+                    .native_subagents
+                    .iter()
+                    .any(|native| native.task_id == "agent_bg")
+            })
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    // Then the background task asks.
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "bg1".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the remote command".into(),
+        options: Vec::<ApprovalOption>::new(),
+        native_subagent: Some("agent_bg".into()),
+        questions: Vec::new(),
+    });
+    let card = wait_for_parent_card(&b.manager, &parent, &id).await;
+    b.manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer the background task from the root");
+    wait_resolved(&a.manager, &child, None).await;
+    wait_resolved(&b.manager, &parent, Some(&card)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !answers
+        .get()
+        .iter()
+        .any(|(approval_id, _, _)| approval_id == "bg1")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never reached the background task: {:?}",
+            answers.get()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     a.stop().await;
     b.stop().await;

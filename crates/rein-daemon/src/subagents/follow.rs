@@ -231,13 +231,18 @@ fn needs_following(record: &Record) -> bool {
         && (!record.view.is_terminal() || record.stop_owed || descendants_active(&record.view))
 }
 
-/// Whether a rein subagent the remote child started is still running. Its
-/// harness's own subagents end with its session, so they do not count once
-/// the child finished.
+/// Whether something the remote child started still runs: a rein subagent,
+/// or one of its harness's own subagents. A background Agent keeps working
+/// (and asking) after the child returned its answer, until it ends or the
+/// child's session is torn down, which that computer reports as stopped.
 fn descendants_active(view: &SubagentView) -> bool {
-    view.remote
-        .as_ref()
-        .is_some_and(|remote| remote.subagents.iter().any(|nested| !nested.is_terminal()))
+    view.remote.as_ref().is_some_and(|remote| {
+        remote.subagents.iter().any(|nested| !nested.is_terminal())
+            || remote
+                .native_subagents
+                .iter()
+                .any(|native| !native.status.is_terminal())
+    })
 }
 
 impl Inner {
