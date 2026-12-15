@@ -1020,15 +1020,21 @@ fn run_token(app: &AppHandle, deadline: Instant) -> Option<String> {
 /// daemon's hello reports (ADR-094): the app counts a connection as this
 /// computer's own daemon only when its hello names the same id (ADR-142).
 /// Read through `reind journal-id` under the spawn gate, like the token, and
-/// kept once read; `None` while there is no journal, or it cannot be read.
-pub async fn local_journal_id(app: &AppHandle) -> Option<String> {
+/// kept once read; read again when the view met another id (`seen`), as after
+/// the daemon's data folder was reset. `None` while there is no journal, or it
+/// cannot be read.
+pub async fn local_journal_id(app: &AppHandle, seen: Option<String>) -> Option<String> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
         let quitting = handle.state::<Quitting>();
-        lifecycle::cached_or_launch(&state.local_journal, &state.spawn_gate, &quitting, || {
-            run_journal_id(&handle, Instant::now() + TOKEN_TIMEOUT)
-        })
+        lifecycle::cached_or_launch_seen(
+            &state.local_journal,
+            &state.spawn_gate,
+            &quitting,
+            seen.as_deref(),
+            || run_journal_id(&handle, Instant::now() + TOKEN_TIMEOUT),
+        )
     })
     .await
     .ok()

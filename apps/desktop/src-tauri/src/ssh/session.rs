@@ -152,6 +152,7 @@ mod tests {
 
     #[test]
     fn a_demo_start_spawns_no_ssh_for_a_saved_computer() {
+        let _ports = crate::ssh::forward::hold_test_ports();
         let dir = tempfile::tempdir().unwrap();
         let (_ssh, log) = fake_ssh(dir.path());
         // The shell started with a saved computer, and the view said demo.
@@ -164,6 +165,7 @@ mod tests {
 
     #[test]
     fn normal_then_demo_stops_the_forwards() {
+        let _ports = crate::ssh::forward::hold_test_ports();
         let dir = tempfile::tempdir().unwrap();
         let (ssh, log) = fake_ssh(dir.path());
         let computers = [saved("c1"), saved("c2")];
@@ -186,6 +188,7 @@ mod tests {
 
     #[test]
     fn demo_then_normal_starts_them_once() {
+        let _ports = crate::ssh::forward::hold_test_ports();
         let dir = tempfile::tempdir().unwrap();
         let (ssh, log) = fake_ssh(dir.path());
         let computers = [saved("c1")];

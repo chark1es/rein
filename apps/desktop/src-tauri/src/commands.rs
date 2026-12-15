@@ -47,11 +47,13 @@ pub struct OwnDaemon {
 /// The daemon this desktop runs, by the one thing only it shows: its journal
 /// id, read from its own data folder. The app counts a connection as "this
 /// computer" only when that connection's hello names the same id (ADR-142),
-/// so a direct pairing or an SSH computer is never mistaken for it.
+/// so a direct pairing or an SSH computer is never mistaken for it. `seen` is
+/// the id the view met on its local connection; another one cached here is
+/// read again.
 #[tauri::command]
-pub async fn own_daemon(app: AppHandle) -> OwnDaemon {
+pub async fn own_daemon(app: AppHandle, seen: Option<String>) -> OwnDaemon {
     OwnDaemon {
-        journal_id: daemon::local_journal_id(&app).await,
+        journal_id: daemon::local_journal_id(&app, seen).await,
     }
 }
 

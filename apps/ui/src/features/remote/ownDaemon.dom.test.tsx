@@ -155,6 +155,27 @@ describe("This computer is the desktop's own daemon, proven (ADR-142)", () => {
     expect(own.request).not.toHaveBeenCalled();
   });
 
+  it("comes back after the daemon's data folder was reset, without a restart", async () => {
+    // The desktop shell's cache: kept once read, read again only for an id
+    // the page met that it does not hold.
+    let onDisk = OWN_JOURNAL;
+    let cached: string | null = null;
+    setOwnDaemonShellForTests(async (seen) => {
+      if (cached === null || (seen !== undefined && seen !== cached)) cached = onDisk;
+      return { journal_id: cached };
+    });
+    const own = wayIn({ token: "t" }, OWN_JOURNAL);
+    await proveOwnDaemon();
+    expect(ownDaemonClient()).toBe(own.client as ReinClient);
+
+    // Reset: the same daemon reconnects with a new journal.
+    onDisk = "jrn_reset";
+    vi.spyOn(own.client, "cursor").mockReturnValue({ journalId: "jrn_reset", seq: 0 });
+    expect(ownDaemonClient()).toBeNull();
+    await proveOwnDaemon();
+    expect(ownDaemonClient()).toBe(own.client as ReinClient);
+  });
+
   it("counts the dev mock's own daemon, which reaches no computer, without asking the shell", async () => {
     setOwnDaemonShellForTests(async () => ({ journal_id: null }));
     const mock = wayIn({ mock: true }, "jrn_mock");

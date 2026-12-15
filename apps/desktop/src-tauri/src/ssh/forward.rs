@@ -358,6 +358,18 @@ fn run_forward(
     }
 }
 
+/// Held by every test that runs forwards: their health checks dial out from
+/// ephemeral ports, which can land on the port another test just picked.
+#[cfg(all(test, unix))]
+pub(crate) static TEST_PORTS: Mutex<()> = Mutex::new(());
+
+#[cfg(all(test, unix))]
+pub(crate) fn hold_test_ports() -> std::sync::MutexGuard<'static, ()> {
+    TEST_PORTS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -416,6 +428,7 @@ mod tests {
 
     #[test]
     fn a_forward_comes_up_drops_and_is_dialed_again_until_stopped() {
+        let _ports = hold_test_ports();
         let dir = tempfile::tempdir().unwrap();
         // The fake `ssh` stays up a second, then drops as a lost link does.
         let ssh = fake_forward(dir.path(), 1);
@@ -474,6 +487,7 @@ mod tests {
 
     #[test]
     fn a_forward_that_never_reaches_a_daemon_waits_and_stops_on_request() {
+        let _ports = hold_test_ports();
         let dir = tempfile::tempdir().unwrap();
         let ssh = fake_forward(dir.path(), 0);
         let (events, received) = mpsc::channel();
@@ -502,6 +516,7 @@ mod tests {
 
     #[test]
     fn a_forward_through_a_master_holds_its_session_and_cancels_its_forward_on_stop() {
+        let _ports = hold_test_ports();
         // The person's live master took the forward, so the port keeps
         // answering whatever the mux client does. The fake mux client is
         // `cat`: it exits at once unless its standard input is held open, as

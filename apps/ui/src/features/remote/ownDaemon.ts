@@ -28,8 +28,12 @@ import { LOCAL_MACHINE } from "@/lib/store/machines";
 
 import { shellKind } from "./remoteStore";
 
-/** Asks the desktop shell which journal its own daemon keeps. */
-export type OwnDaemonShell = () => Promise<{ journal_id: string | null }>;
+/**
+ * Asks the desktop shell which journal its own daemon keeps. `seen` is the id
+ * the local connection's hello named: a shell that kept another one reads it
+ * again (the daemon's data folder was reset while the app ran).
+ */
+export type OwnDaemonShell = (seen: string) => Promise<{ journal_id: string | null }>;
 
 let shellOverride: OwnDaemonShell | null = null;
 
@@ -44,7 +48,7 @@ function ownDaemonShell(): OwnDaemonShell | null {
   if (shellKind() !== "desktop" || isDemoMode()) return null;
   const shell = tauriInternals();
   if (!shell) return null;
-  return () => shell.invoke<{ journal_id: string | null }>("own_daemon");
+  return (seen) => shell.invoke<{ journal_id: string | null }>("own_daemon", { seen });
 }
 
 /** The journal id the shell reported, or `undefined` until it answered. */
@@ -119,7 +123,7 @@ export function proveOwnDaemon(): Promise<void> {
   askedFor.add(journalId);
   const run = (async () => {
     try {
-      const answer = await shell();
+      const answer = await shell(journalId);
       proven = typeof answer?.journal_id === "string" ? answer.journal_id : null;
     } catch {
       proven ??= null;
