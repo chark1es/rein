@@ -10,7 +10,7 @@
  * `reply`.
  *
  * A call is acted on only during a hosting session: after the computer
- * accepted this app's offer, and until the connection drops, another
+ * accepted this app's offer, and until the connection ends, another
  * computer comes to the front, or the setting turns off. Any other call is
  * answered with a refusal and never touches a tab.
  *
@@ -142,13 +142,15 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
   };
 
   const offReady = client.onReady(() => void offer());
-  const offStatus = client.onStatus((snapshot) => {
-    // The computer forgets a host when its connection drops; so does this.
-    // The next hello offers again.
-    if (snapshot.status === "offline" || snapshot.status === "connecting") {
-      turn += 1;
-      stopHosting();
-    }
+  // The computer forgets a host when its connection ends (`forget` in
+  // `browser_agent.rs`); so does this, the moment the client says the
+  // connection is gone, whatever the status shows next (a normal socket loss
+  // reads `degraded`, then `online`). A `degraded` path that keeps its
+  // session is not an end: the computer still holds this host and its tabs.
+  // The next hello offers again.
+  const offSession = client.onSessionEnd(() => {
+    turn += 1;
+    stopHosting();
   });
   const offSetting = client.onBrowserAgentChanged((settings) => {
     if (!settings.agent_access) {
@@ -189,7 +191,7 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
     const wasHosting = accepted;
     stopHosting();
     offReady();
-    offStatus();
+    offSession();
     offSetting();
     offCall();
     offTabs();

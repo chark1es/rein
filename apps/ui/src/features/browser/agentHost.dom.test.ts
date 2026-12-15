@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAgentSettings, BrowserCallResult, ClientRequest } from "@/gen";
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
-import type { ConnectionSnapshot } from "@/lib/client/types";
+import { BrowserDaemon } from "@/test/browserDaemon";
 
 /** The computer in front (its client) and who hears when another comes forward. */
 const app = vi.hoisted(() => ({
@@ -47,7 +47,7 @@ function fakeClient(on: { value: boolean }) {
   const sent: Browser[] = [];
   const replies: { callId: number; result: BrowserCallResult }[] = [];
   const ready = new Set<() => void>();
-  const status = new Set<(snapshot: ConnectionSnapshot) => void>();
+  const sessionEnd = new Set<() => void>();
   const changed = new Set<(settings: BrowserAgentSettings) => void>();
   const calls = new Set<(call: BrowserCall) => void>();
   /** Answers to `host` held until the test lets them go. */
@@ -74,9 +74,9 @@ function fakeClient(on: { value: boolean }) {
       ready.add(listener);
       return () => ready.delete(listener);
     },
-    onStatus: (listener: (snapshot: ConnectionSnapshot) => void) => {
-      status.add(listener);
-      return () => status.delete(listener);
+    onSessionEnd: (listener: () => void) => {
+      sessionEnd.add(listener);
+      return () => sessionEnd.delete(listener);
     },
     onBrowserAgentChanged: (listener: (settings: BrowserAgentSettings) => void) => {
       changed.add(listener);
@@ -102,9 +102,6 @@ function fakeClient(on: { value: boolean }) {
     },
     ready: () => {
       for (const listener of [...ready]) listener();
-    },
-    status: (value: ConnectionSnapshot["status"]) => {
-      for (const listener of [...status]) listener({ status: value } as ConnectionSnapshot);
     },
     changed: (settings: BrowserAgentSettings) => {
       for (const listener of [...changed]) listener(settings);
@@ -229,23 +226,6 @@ describe("hosting agents' tabs", () => {
     expect(opened).toHaveLength(1);
   });
 
-  it("stops acting when the connection drops, until the next hello is accepted", async () => {
-    const { bridge, opened } = nativeBridge();
-    setBrowserBridgeForTests(bridge);
-    const computer = fakeClient({ value: true });
-    stop = hostForTests(computer.client, "box");
-    await settle();
-    computer.status("offline");
-    computer.call(OPEN);
-    await settle();
-    expect(opened).toEqual([]);
-    computer.ready();
-    await settle();
-    computer.call({ ...OPEN, callId: 10 });
-    await settle();
-    expect(opened).toHaveLength(1);
-  });
-
   it("hears nothing from a computer that is no longer in front", async () => {
     const { bridge, opened } = nativeBridge();
     setBrowserBridgeForTests(bridge);
@@ -270,32 +250,6 @@ describe("hosting agents' tabs", () => {
     second.call(OPEN);
     await settle();
     expect(opened).toHaveLength(1);
-  });
-
-  it("closes a session's agent tabs when it ends, so reconnects never fill the app", async () => {
-    const { bridge, opened, closed } = nativeBridge({ loads: true });
-    setBrowserBridgeForTests(bridge);
-    const computer = fakeClient({ value: true });
-    // The person's own tab stays through every reconnect.
-    const mine = openTab("t1", "example.com", { machine: "box" });
-    if (!mine.ok) throw new Error("open");
-    stop = hostForTests(computer.client, "box");
-    await settle();
-    for (let i = 0; i < 14; i += 1) {
-      computer.call({ ...OPEN, callId: 100 + i });
-      await settle();
-      expect(computer.replies.at(-1)).toEqual({
-        callId: 100 + i,
-        result: expect.objectContaining({ result: "ok" }),
-      });
-      // The connection drops; the computer forgets this host's tabs.
-      computer.status("offline");
-      computer.ready();
-      await settle();
-    }
-    expect(getTabs().tabs.map((tab) => tab.id)).toEqual([mine.tabId]);
-    // Every agent's page the shell opened was closed again.
-    for (const tab of opened.filter((tab) => tab !== mine.tabId)) expect(closed).toContain(tab);
   });
 
   it("closes an agent's tab whose page is still opening when the session ends", async () => {
@@ -335,5 +289,110 @@ describe("hosting agents' tabs", () => {
     closeTab(tab.id);
     await settle();
     expect(computer.sent.at(-1)).toEqual({ type: "tab_closed", tab: tab.id });
+  });
+});
+
+describe("hosting over a real connection", () => {
+  const OPEN_OP = { op: "open", url: "example.com" } as const;
+  let client: ReinClient | null = null;
+
+  afterEach(() => {
+    client?.stop();
+    client = null;
+  });
+
+  /** A real client of `daemon`, hosting once the computer accepted. */
+  const hosting = async (daemon: BrowserDaemon) => {
+    client = daemon.client();
+    const statuses: string[] = [];
+    client.onStatus((snapshot) => statuses.push(snapshot.status));
+    client.start();
+    stop = hostForTests(client, "box");
+    await vi.waitFor(() => expect(daemon.host()).toBeDefined());
+    return statuses;
+  };
+
+  /** The socket drops; the client reconnects by itself and offers again. */
+  const dropAndRehost = async (daemon: BrowserDaemon) => {
+    const before = daemon.live();
+    before?.drop();
+    await vi.waitFor(() => {
+      const host = daemon.host();
+      expect(host && host !== before && !host.closed).toBe(true);
+    });
+  };
+
+  it("stops acting when the socket drops, until the next connection's offer is accepted", async () => {
+    const { bridge, opened } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    await hosting(daemon);
+    const before = daemon.live();
+    // The next connection's offer waits for the computer's answer.
+    daemon.holdHosts = true;
+    before?.drop();
+    await vi.waitFor(() => {
+      const socket = daemon.live();
+      expect(socket && socket !== before).toBe(true);
+      expect(daemon.sent.some((sent) => sent.socket === socket && sent.request.type === "host"))
+        .toBe(true);
+    });
+    // A call on the new connection before the computer took this app as its
+    // host again touches nothing.
+    daemon.live()?.frame({ kind: "browser_call", call_id: 99, thread_id: "t1", op: OPEN_OP });
+    await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(99));
+    expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "err", code: "failed" });
+    expect(opened).toEqual([]);
+    // Accepted: calls are acted on again.
+    daemon.releaseHosts();
+    await vi.waitFor(() => expect(daemon.host()).toBeDefined());
+    const callId = daemon.call("t1", OPEN_OP);
+    await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(callId));
+    expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "ok" });
+    expect(opened).toHaveLength(1);
+  });
+
+  it("closes a session's agent tabs when its socket drops, so automatic reconnects never fill the app", async () => {
+    const { bridge, opened, closed } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    // The person's own tab stays through every reconnect.
+    const mine = openTab("t1", "example.com", { machine: "box" });
+    if (!mine.ok) throw new Error("open");
+    const statuses = await hosting(daemon);
+    for (let i = 0; i < 12; i += 1) {
+      const callId = daemon.call("t1", OPEN_OP);
+      await vi.waitFor(() =>
+        expect(daemon.replies.at(-1)?.callId).toBe(callId),
+      );
+      expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "ok" });
+      await dropAndRehost(daemon);
+    }
+    // The real client never reads `offline` on such a drop: it goes
+    // `degraded`, then `online`, and ends the session in between.
+    expect(statuses).not.toContain("offline");
+    expect(statuses).toContain("degraded");
+    expect(getTabs().tabs.map((tab) => tab.id)).toEqual([mine.tabId]);
+    for (const tab of opened.filter((tab) => tab !== mine.tabId)) expect(closed).toContain(tab);
+  });
+
+  it("keeps the agent's tabs while a degraded path keeps the session", async () => {
+    const { bridge } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    const statuses = await hosting(daemon);
+    const callId = daemon.call("t1", OPEN_OP);
+    await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(callId));
+    const tab = (daemon.replies.at(-1)?.result as { tab?: string }).tab;
+    // Every path is down for a moment; the encrypted session stays.
+    daemon.live()?.status("degraded");
+    daemon.live()?.status("online");
+    await settle();
+    expect(statuses).toContain("degraded");
+    expect(getTabs().tabs.map((open) => open.id)).toEqual([tab]);
+    // The computer still holds this host and its tab: the agent goes on using it.
+    const snapshot = daemon.call("t1", { op: "snapshot", tab: tab ?? "" });
+    await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(snapshot));
+    expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "ok", tab });
   });
 });
