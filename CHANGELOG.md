@@ -13,8 +13,10 @@ All notable changes to rein are recorded here. The format follows
   up to 20, until the agent says the goal is met or what blocks it. `/goal` shows the goal,
   `/goal clear` removes it, and Codex and OpenCode goals can be paused and resumed. A line above
   the composer shows the goal with Pause, Resume and Clear, the goal survives a restart, and you
-  are notified once when it is met or stops, not after every turn. Claude Code's reply to `/goal`
-  no longer shows as an error. See [docs/composer.md](docs/composer.md#goals) (ADR-144).
+  are notified once when it is met or stops, not after every turn. A goal waits while the thread
+  waits on CI, a background task or a subagent, and uses no turns until then. The prompts rein
+  writes for it show as rein's, on one line. A restart doesn't pause it. Claude Code's reply to
+  `/goal` no longer shows as an error. See [docs/composer.md](docs/composer.md#goals) (ADR-144).
 - **Add a computer over SSH from the desktop app.** In Settings → Hosts → Add host → **Over
   SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a
   password), shows a new computer's key fingerprint before trusting it, and **Test connection**

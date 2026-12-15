@@ -92,6 +92,17 @@ packages/api pass`) and the agent keeps working across turns until the goal is m
   stopped (with why), the turns so far for Codex and OpenCode, and Pause or Resume and Clear.
 - A thread working through a goal does not say "finished" after each turn; you hear once, when
   the goal is met or the work stops.
+- A goal waits with its thread. While the thread waits on CI, a background task, a wake-up or a
+  subagent, the goal uses no turns and is never marked met; when the wait ends, the work goes on
+  by itself.
+- The prompts rein writes for a goal show in the thread as rein's, on one line: open one to read
+  the whole prompt. They are not yours, so they have no Edit from here and Up doesn't recall them.
+- A restart doesn't pause a goal: Continue picks up the cut-short turn and the count goes on. If
+  nothing was left to continue, the goal pauses with "rein restarted" and Resume keeps its count.
+- `/goal pause` and `/goal clear` also cancel an automatic resume waiting out a usage limit, and
+  cancelling that resume yourself pauses the goal.
+- If rein can't reach the thread's computer to check, your `/goal …` stays in the box with a
+  message; it is never sent to the agent as words.
 
 ## Threads, projects, models and pull requests
 

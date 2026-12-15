@@ -10955,7 +10955,21 @@ note) is saved with the thread's row (`goal_json`), so it survives a restart, an
 `ThreadSummary::goal`. A new `thread_goal` request applies `show`, `set`, `clear`, `pause` and
 `resume` at once, never queued, with T3's interruption rule: a new goal or a resume stops the
 running turn first; a clear or a pause stops it only while the goal is the work under way. The
-turn a command stops neither counts toward the goal nor pauses it. A fork does not copy the goal.
+turn a command stops neither counts toward the goal nor pauses it; that skip is spent only once
+its settlement is durable, so a refused append that is retried still skips it. A fork does not
+copy the goal.
+
+**A goal and its prompt are one write.** Each goal has an id, new on every set and resume. Its
+prompt goes through the ordinary send path with the goal attached (`SendWork::goal`), so the
+append that accepts the prompt also stores the goal, and a refused send leaves the goal as it was.
+While a turn runs, the prompt is queued *ahead* of anything waiting, and the command then stops
+the running turn: the goal's prompt is what starts next, not the person's queued message. Every
+prompt rein writes for a goal is journaled as `item_goal_<goal id>_<id>`: a pause, a clear or a
+new goal drops the ones still queued, and a promotion never delivers one whose goal is no longer
+the active one. A pause or a clear also cancels a usage-limit resume armed for the goal, the way
+the person's Cancel does (ledger first, under the record lock), so neither the timer nor a
+restart starts a paid turn for it; cancelling that resume by hand pauses an active goal rein
+drives with the limit as its reason.
 
 **Two drivers.**
 
@@ -10966,8 +10980,15 @@ turn a command stops neither counts toward the goal nor pauses it. A fork does n
   in its transcript: a synthetic `Goal set:`/`Goal cleared:`/`Goal paused:` reply, a Stop hook's
   `Stop hook feedback:` message (the goal is not met yet, with the reason) and an informational
   `Goal cleared after an unrecoverable error` line, read into `HarnessEvent::Goal`. A turn that
-  ends normally after the agent worked meets the goal; a stopped turn keeps it (as T3 does on
-  Claude). Claude's goal cannot be paused, so pause and resume are refused with a hint.
+  ends normally with a reply after the agent worked, while nothing holds the thread (below), meets
+  the goal; a stopped turn keeps it (as T3 does on Claude). Only feedback prefixed with the
+  goal's own `[<objective>]: ` is its check (T3's rule), so a project's own Stop hook is an
+  ordinary message, and a late check never takes back a met goal. Claude's usage limit arrives as
+  a limit and then a failed turn: with the resume armed, the goal waits for it and the resumed
+  turn counts. Whether the CLI has `/goal` comes from its built-in list alone
+  (`Harness::list_command_set`), never from a project command named `goal`, and the menu and
+  dispatch read the same answer. Claude's goal cannot be paused, so pause and resume are refused
+  with a hint.
 - **Rein: Codex, OpenCode, and a Claude Code without `/goal`.** rein prompts the agent with the
   goal and the rule for saying it is done: end the reply with a line that says only `GOAL MET`, or
   `GOAL BLOCKED: <what it needs>`. After each turn that ends normally, the settlement that records
@@ -10975,11 +10996,29 @@ turn a command stops neither counts toward the goal nor pauses it. A fork does n
   finished between two goal turns. Only the last non-empty line counts, so quoting the rule does
   not end the goal. A message the person queued runs first and counts as a goal turn. The loop
   stops when the agent says met or blocked, or at 20 turns (`GOAL_TURN_CAP`; resuming starts the
-  count again). Stopping a turn pauses the goal (as Codex does), a failed turn pauses it, and a
-  usage limit pauses it unless an automatic resume is armed: then the resumed turn goes on with
-  the goal and counts toward it.
+  count again). A verdict line inside a code block or inline code is an example and does not
+  count. Stopping a turn pauses the goal (as Codex does); a failed turn, a turn that did nothing
+  and one that raised a failure while ending normally pause it; and a usage limit pauses it
+  unless an automatic resume is armed: then the resumed turn goes on with the goal and counts
+  toward it. Every reply is redacted as the transcript is (ADR-151) before a note is read from it,
+  and so is every report Claude's goal sends, so a goal never stores a secret card's value.
 
-**Why rein drives Codex and OpenCode instead of their own goals.** Codex's `thread/goal/*` and
+**A goal waits with its thread.** While the thread waits on something (ADR-078: a watched pull
+request, a `background_wait` task, a wake-up, a subagent or its card, Claude's background work),
+a turn that ends counts nothing, starts nothing and never meets the goal; the waits are read fresh
+at settlement, not from the last summary. The turn the wait wakes then drives the goal. A wait
+that ends with no turn (a mark that expires) lets the tick start the goal's next turn once the
+thread has stayed released for five seconds with nothing running or queued; a turn that started
+meanwhile refuses that send, so the loop never runs twice.
+
+**A restart is not the person stopping the goal.** A turn a shutdown ends does not touch the goal
+(`record.closed`); a crash never did. The turn is marked for Continue (ADR-117), and the
+continuation counts once, with the count kept. An active goal rein drives that a restart leaves
+with nothing to continue it (no cut-short turn, nothing queued or running, no usage-limit pause)
+is paused as "rein restarted", and resuming it keeps its count.
+
+**Native Codex and OpenCode goals are a follow-up.** The person decided on 2026-12-14 that this
+change keeps rein's own loop for Codex and OpenCode. Codex's `thread/goal/*` and
 OpenCode 2.2.5+'s goal both start their continuation turns by themselves. rein's Codex and
 OpenCode adapters do not attribute a turn the harness started on its own (only Claude Code reports
 one, ADR-078), so those turns would land outside any rein turn: unsettled, unmetered, and
@@ -10998,18 +11037,24 @@ prompts, the background tracker took such a reply for a turn Claude started by i
 prompt's own turn never settled; a goal reply now opens the oldest waiting prompt's turn.
 
 **The composer.** `list_harness_commands` answers `goals` (`GoalSupport`: driver and whether pause
-works) for a harness that takes goals; the menu then lists rein's `/goal` and drops the harness's
-own entry, and sending `/goal …` calls `thread_goal` instead of messaging the agent. An older
-daemon sends no `goals`, so `/goal` stays hidden and the text goes as an ordinary message (Claude
-Code still runs it). A goal shows as one line at the top of the composer: its state, the
-objective, the turns for a rein goal, Pause or Resume where they apply, and Clear.
+works) for a harness that takes goals in an open thread (not a new thread, a subagent or a side
+chat); the menu then lists rein's `/goal` with rein's own actions, and never a harness's `/goal`
+row, and sending `/goal …` calls `thread_goal` instead of messaging the agent. The lookup asks the
+thread's own computer under its local id. A thread that already has a goal sends its controls
+straight there; a lookup that fails keeps the draft and says so, and never sends a control as
+words. An older daemon sends no `goals`, so `/goal` stays hidden and a new goal goes as an
+ordinary message (Claude Code still runs it). The goal send is guarded like any send: one at a
+time, and only the draft that was sent is cleared. A goal shows as one line at the top of the
+composer: its state, the objective, the turns for a rein goal, Pause or Resume where they apply,
+and Clear.
 
 ### Consequences
 
-- A rein-driven goal's prompts are visible user messages in the thread, so the person can see
-  exactly what rein asked.
-- After a daemon restart an active goal stays active; Continue (ADR-117) or the next message picks
-  it up.
+- A rein-driven goal's prompts stay in the thread, so the person can see exactly what rein asked,
+  but as rein's: one quiet line with the prompt's first sentence and the rest behind a toggle,
+  with no Edit from here, and left out of prompt recall.
+- After a daemon restart an active goal stays active while a cut-short turn can be continued;
+  otherwise it pauses as "rein restarted".
 - The mock client gives the demo's Codex thread an active goal and answers `thread_goal`.
 
 ## ADR-145: Thread groups live on their threads and merge by id across computers
