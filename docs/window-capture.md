@@ -17,7 +17,9 @@ Open **Settings → Window capture** in the rein desktop app and turn on **Captu
   commands uses is refused too, because a global shortcut takes the keys before rein sees them;
   the other way round, while capture is on no command can be rebound onto its chord, and
   **Reset** moves a command whose default it is to its next shortcut. If another app already
-  holds the chord, Settings says so; pick another. On Windows, Ctrl+Alt is AltGr on many
+  holds the chord, Settings says so; pick another. If rein ever cannot release an earlier
+  shortcut, Settings says so, even with capture off: it does nothing, but its keys may stay taken
+  until you restart rein. On Windows, Ctrl+Alt is AltGr on many
   keyboard layouts, so the default can block a character you type (`Ctrl+Shift+Alt+C` is
   AltGr+Shift+C, "Ć" on a Polish layout); Settings says so next to the shortcut, and a chord
   without Alt avoids it.
@@ -44,8 +46,8 @@ pick nothing within two minutes, or turn capture off meanwhile, the capture is d
 says why.
 
 A capture belongs to the draft and the computer that were in front when you pressed the shortcut.
-If that computer disconnects or another one comes to the front before the capture finishes,
-nothing is added and a note says why: a picture meant for one computer's thread never uploads to
+If that computer disconnects, the draft's host on it goes offline or is turned off, or another
+computer comes to the front before the capture finishes, nothing is added and a note says why: a picture meant for one computer's thread never uploads to
 another's. A capture also says so when the draft is offline or already holds the most
 attachments a message can carry, and when rein was still loading as it started (it cannot tell
 which draft it was for).
@@ -63,11 +65,17 @@ window's title, then the text.
 
 - Documents give only what they show: a terminal's scrollback or a file's other pages are not
   read (Windows reads a document's visible ranges, macOS a text area's visible characters).
-- Password and secure fields are never read, even when an app does not mask them.
+- Password and secure fields are never read, even when an app does not mask them, and neither is
+  anything inside them. Whole values are read only from controls rein can tell are one-line
+  fields; when the app cannot say what an element is, or answers too slowly, rein skips it and
+  everything inside it rather than guess.
 - It can still hold text the picture does not show, such as a page's off-screen links or a
   hidden tab's name. Read the file in the draft before sending if that matters.
-- On macOS the text is read only when the app's focused window is, beyond doubt, the one
-  captured (same app, title and frame); otherwise only the picture is attached.
+- The text must come from the window in the picture: the same app, the same window, the same
+  full title and the same frame, checked before and after the text is read. If you switch tabs
+  while it is read, the window has no title, or another window of the app has the same title,
+  rein attaches only the picture. Two tabs with exactly the same title cannot be told apart this
+  way.
 
 - It is bounded: at most 40,000 characters and 6,000 accessibility nodes, about a second and a
   half, and per-call timeouts for apps that answer slowly. Whatever was read by then is kept and
@@ -106,8 +114,13 @@ picker that does not answer within five minutes is given up. GNOME's portal also
 copy of each screenshot in your Pictures folder; rein leaves it there (it is your file), so
 delete it yourself if you do not want it. The shortcut is offered to the desktop through the
 GlobalShortcuts portal (GNOME 48 and later, KDE Plasma 6, Hyprland): your desktop asks you to
-confirm it the first time and may let you change it, and Settings shows the shortcut it bound. If
-the desktop has no such portal, or does not bind the shortcut, Settings says so; add a keyboard
+confirm it the first time and may let you change it. Until it answers, Settings says it is waiting
+and the shortcut does nothing. Then Settings shows the keys in your desktop's own words, and rein
+keeps its own commands off those keys, not off the ones it asked for. If your desktop chose keys
+one of rein's commands uses (say `Ctrl+Alt+M`, which chooses the model), Settings and the
+Keyboard shortcuts dialog say so and rein leaves that command alone; change the shortcut in your
+desktop's keyboard settings. If rein cannot read your desktop's description of the keys, it says
+it cannot check them. If the desktop has no such portal, or does not bind the shortcut, Settings says so; add a keyboard
 shortcut in your desktop's settings that runs `rein --capture-window` (exactly that, nothing else),
 which asks the running rein to capture. The flag does nothing on macOS, Windows or X11.
 
