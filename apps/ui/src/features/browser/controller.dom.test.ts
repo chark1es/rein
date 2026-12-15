@@ -122,6 +122,10 @@ function fakeBridge(
     holdOpen?: Promise<void>;
     /** Runs as the shell starts a navigation, before it reports the new page. */
     onNavigate?: (tab: string, emit: (event: TabEvent) => void) => void;
+    /** Where a load ends up before its first document commits (a server's redirect). */
+    lands?: (url: string) => string;
+    /** When set, the shell reports no new document until the test does. */
+    quiet?: boolean;
   } = {},
 ) {
   const listeners = new Set<(event: TabEvent) => void>();
@@ -140,12 +144,20 @@ function fakeBridge(
   /** Each tab's history in the shell, and where it stands in it. */
   const history = new Map<string, { entries: string[]; at: number }>();
   const policies = new Map<string, NavPolicy>();
-  const visit = (tab: string, url: string) => {
+  /** The shell's reports of a new document: its commit, then its completion (wry's order). */
+  const arrive = (tab: string, url: string) => {
+    queueMicrotask(() => {
+      emit({ kind: "loading", tab, url });
+      emit({ kind: "loaded", tab, url });
+    });
+  };
+  const visit = (tab: string, asked: string) => {
+    const url = options.lands?.(asked) ?? asked;
     const entry = history.get(tab) ?? { entries: [], at: -1 };
     entry.entries = [...entry.entries.slice(0, entry.at + 1), url];
     entry.at = entry.entries.length - 1;
     history.set(tab, entry);
-    queueMicrotask(() => emit({ kind: "loaded", tab, url }));
+    if (!options.quiet) arrive(tab, url);
   };
   const bridge: BrowserBridge = {
     kind: "native",
@@ -182,7 +194,7 @@ function fakeBridge(
         return;
       }
       entry.at += step;
-      queueMicrotask(() => emit({ kind: "loaded", tab, url }));
+      arrive(tab, url);
     },
     reload: async (tab) => {
       calls.reload.push(tab);
@@ -557,6 +569,75 @@ describe("a page's own navigation", () => {
       port: 5173,
       origin: "http://127.0.0.1:54001",
     });
+  });
+
+  it("lets go of the forward and its port when the server redirects elsewhere before the first page", async () => {
+    // The dev server sends the first request straight on to a sign-in page
+    // elsewhere: the first document the shell commits is not on the forward.
+    const { bridge, calls } = fakeBridge({
+      lands: (url) =>
+        url.startsWith("http://127.0.0.1:54001/") ? "https://accounts.example.com/signin" : url,
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    expect(calls.open[0]?.url).toBe("http://127.0.0.1:54001/");
+    expect(servers.leases).toBe(0);
+    const tab = findTab(getTabs(), opened.tabId);
+    expect(tab?.forwarded).toBeNull();
+    expect(tab?.url).toBe("https://accounts.example.com/signin");
+    expect(tab?.loading).toBe(false);
+    // Its pages may no longer reach the forward's port.
+    expect(calls.policy.at(-1)).toEqual({ tab: opened.tabId, policy: REMOTE_ONLY(null) });
+  });
+
+  it("does the same for a redirect elsewhere when a live tab loads a forwarded page", async () => {
+    const { bridge, calls } = fakeBridge({
+      lands: (url) =>
+        url.startsWith("http://127.0.0.1:54001/") ? "https://accounts.example.com/signin" : url,
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "example.com");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    await import("./controller").then(({ navigateTab }) =>
+      navigateTab(opened.tabId, "localhost:5173/"),
+    );
+    await settle();
+    expect(calls.navigate.at(-1)?.url).toBe("http://127.0.0.1:54001/");
+    expect(servers.leases).toBe(0);
+    expect(findTab(getTabs(), opened.tabId)?.forwarded).toBeNull();
+    expect(calls.policy.at(-1)).toEqual({ tab: opened.tabId, policy: REMOTE_ONLY(null) });
+  });
+
+  it("keeps loading when the page before finishes after the next load began", async () => {
+    const { bridge, emit } = fakeBridge({ quiet: true });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "example.com");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    emit({ kind: "loading", tab: opened.tabId, url: "https://example.com/" });
+    emit({ kind: "loaded", tab: opened.tabId, url: "https://example.com/" });
+    await import("./controller").then(({ navigateTab }) =>
+      navigateTab(opened.tabId, "localhost:5173/"),
+    );
+    await settle();
+    // The public page's late completion, before the forwarded page commits.
+    emit({ kind: "loaded", tab: opened.tabId, url: "https://example.com/" });
+    await settle();
+    let tab = findTab(getTabs(), opened.tabId);
+    expect(tab?.loading).toBe(true);
+    expect(tab?.url).toBe("http://localhost:5173/");
+    expect(servers.leases).toBe(1);
+    // The forwarded page commits and finishes: the tab holds the forward.
+    emit({ kind: "loading", tab: opened.tabId, url: "http://127.0.0.1:54001/" });
+    emit({ kind: "loaded", tab: opened.tabId, url: "http://127.0.0.1:54001/" });
+    await settle();
+    tab = findTab(getTabs(), opened.tabId);
+    expect(tab?.loading).toBe(false);
+    expect(tab?.forwarded).toEqual({ port: 5173, origin: "http://127.0.0.1:54001" });
+    expect(servers.leases).toBe(1);
   });
 
   it("leaves a form sent straight to another listed port where it is, and says why", async () => {

@@ -121,10 +121,16 @@ const agentPorts = new Map<string, Set<number>>();
 /** Each agent's tab's lock nonce, which its frames recognise each other by. */
 const lockNonces = new Map<string, string>();
 /**
- * The origin each tab's load in flight is going to. Until the shell reports
- * a page there, its reports of the page before are not a move away.
+ * Each tab's load in flight, until the shell reports its new document. The
+ * shell reports a document's commit as `loading` (wry's `Started`: the
+ * committed navigation on macOS, content loading on Windows), whatever its
+ * origin: a server may redirect before anything commits, to a sign-in page
+ * elsewhere. A completion (`loaded`) before that commit is the page before's.
+ * `id` tells this load from an earlier one of the same tab that failed late.
  */
-const arriving = new Map<string, string>();
+type Arriving = { id: number; load: string };
+const arriving = new Map<string, Arriving>();
+let loadCount = 0;
 
 function release(tabId: string): void {
   releases.get(tabId)?.();
@@ -338,6 +344,8 @@ async function load(tabId: string, shown: string): Promise<void> {
   const tab = findTab(getTabs(), tabId);
   if (!bridge || !tab) return;
   setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
+  loadCount += 1;
+  const id = loadCount;
   try {
     const next = await target(tab, shown);
     // Closed or moved on while the forward opened: this load holds nothing.
@@ -349,7 +357,7 @@ async function load(tabId: string, shown: string): Promise<void> {
     // The tab shows this page now: it holds this forward (or none) while it does.
     if (next.lease) commitLease(tabId, next.lease);
     else release(tabId);
-    arriving.set(tabId, originOf(next.load) ?? "");
+    arriving.set(tabId, { id, load: next.load });
     // Before the page loads: the shell's first load event can arrive before
     // its open answers, and it must already read as the server's address.
     setTabs((state) => patchTab(state, tabId, { forwarded: next.forwarded }));
@@ -374,6 +382,8 @@ async function load(tabId: string, shown: string): Promise<void> {
     setTabs((state) => patchTab(state, tabId, { live: true }));
     if (!current.live) relayout();
   } catch (caught) {
+    // A load the shell refused never arrives; a later load keeps its own.
+    if (arriving.get(tabId)?.id === id) arriving.delete(tabId);
     setTabs((state) => patchTab(state, tabId, { loading: false, problem: problemOf(caught) }));
   }
 }
@@ -539,20 +549,28 @@ function originOf(url: string): string | null {
 }
 
 /**
- * The shell reports a page at `url`. Once the tab's load in flight has
- * arrived, a page off the tab's forward means the tab moved away from it (a
- * link, a redirect, Back): the tab lets go of the forward, and its pages may
- * no longer reach it. History keeps the thread's address, so coming back
- * opens a live forward again (`onBlocked`).
+ * Whether a report of a document at `url` is about the tab's page now: a
+ * commit always is, and settles the load in flight. A completion while a
+ * load is in flight is the page before's, unless it is at the very address
+ * the load asked for (a shell that reported no commit).
+ */
+function current(tab: BrowserTab, kind: "loading" | "loaded", url: string): boolean {
+  const pending = arriving.get(tab.id);
+  if (!pending) return true;
+  if (kind === "loaded" && url !== pending.load) return false;
+  arriving.delete(tab.id);
+  return true;
+}
+
+/**
+ * The tab's page is now at `url`. A page off the tab's forward means the tab
+ * moved away from it (a link, a redirect, Back, or a redirect before its
+ * first page): the tab lets go of the forward, and its pages may no longer
+ * reach it. History keeps the thread's address, so coming back opens a live
+ * forward again (`onBlocked`).
  */
 function noteArrival(tab: BrowserTab, url: string): void {
   const origin = originOf(url);
-  const expected = arriving.get(tab.id);
-  if (expected !== undefined) {
-    // A late report about the page before the load in flight.
-    if (origin !== expected) return;
-    arriving.delete(tab.id);
-  }
   if (!tab.forwarded || origin === tab.forwarded.origin) return;
   release(tab.id);
   setTabs((state) => patchTab(state, tab.id, { forwarded: null }));
@@ -566,12 +584,16 @@ function onShellEvent(event: TabEvent): void {
   if (!tab) return;
   switch (event.kind) {
     case "loading":
+      current(tab, "loading", event.url);
       noteArrival(tab, event.url);
       setTabs((state) => patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }));
       // A new document starts locked; the person who has control keeps it.
       if (tab.owner === "agent" && tab.control === "person") void applyLock(tab.id, false);
       return;
     case "loaded":
+      // The page before finished after this tab's next load began: nothing
+      // about the tab's page now, which is still loading.
+      if (!current(tab, "loaded", event.url)) return;
       noteArrival(tab, event.url);
       setTabs((state) =>
         patchTab(state, tab.id, { loading: false, url: shownFor(tab, event.url) }),
