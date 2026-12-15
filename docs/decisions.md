@@ -11548,6 +11548,17 @@ fold of the two events, the hello check and one error string.
   turn waited on the person from before they closed, so it is not continued on its own. Phone
   alerts keep a subagent's card shown on its parent across the parent's turns and hold the parent's
   "completed" until the last one ends.
+- **The waits' edges go through the same model.** At startup every wait still open in the journal
+  closes, approvals and questions (the thread's own and a subagent's shown on it) as well as cards,
+  before the interrupted-turn check: a parent whose own turn had finished returns to it and is not
+  reported as interrupted. rein closing a question by itself (a timeout, a subagent's cleanup, a
+  switch, a restart) is marked `automatic` on `QuestionAnswered` and does not end a snooze; a
+  re-raise over a turn boundary carries `first_asked_at`, so it is the same question, not a newer
+  one. A pause kept under a hand is still a pause: cancelling auto-resume reaches it. Progress (a
+  delta, a tool update) under a hand stays underneath, so the thread keeps showing "Needs input".
+  Phone alerts track a subagent's forwarded approval like its card, keep both across the parent's
+  turns, and hold "working" as well as "completed" until the last one is answered. Both new event
+  fields are left out of the JSON when unset, so older journals read as before.
 - **Files that cannot be read or deleted stay tracked**, at start and after a failed write, and each
   sweep reads them again and then deletes them.
 - **A folder problem turns secret cards off, not the daemon.** `SecretsStatus.files_problem` says

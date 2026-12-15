@@ -167,9 +167,13 @@ its last card ends, and answering one of two cards leaves the other waiting. The
 kinds: answering a subagent's question leaves the parent waiting on its own card, and the other way
 round. A parent with no turn of its own goes back to how its last turn ended once the card is
 answered, and a parent paused on a usage limit goes back to the pause (Scheduled or waiting for you,
-as the auto-resume setting now says). Your phone hears that the parent finished only after the
-subagent's card ends. A turn that was waiting on a card when the daemon crashed is not continued on
-its own after the restart.
+as the auto-resume setting now says; cancelling auto-resume while the card is up sticks). While a
+subagent's card or approval is up, the parent shows **Needs input** even as it keeps working, and
+your phone keeps asking for you: it says the parent is working again only after the last answer,
+and that it finished only after that, even when a queued message started the parent's next turn
+meanwhile. A thread you snoozed over a subagent's card stays snoozed when the parent's turn ends or
+the card times out; only your answer wakes it. A turn that was waiting on a card when the daemon
+crashed is not continued on its own after the restart.
 
 Once it ends, the card becomes one quiet line: its label and **Saved for the agent**, **Declined**,
 **No answer in time** or **Closed with the run**.
@@ -235,7 +239,10 @@ A card ends without a value when:
 A call whose turn ended before its card opened (it waited on starting a server or on 1Password
 while you stopped the turn and sent another message) opens nothing in the new turn and hears
 `cancelled`. A card a restart cut short is closed as `cancelled` when the daemon comes back, on the
-asking thread and on the parent that showed it, and neither keeps waiting on you.
+asking thread and on the parent that showed it, and neither keeps waiting on you. The same goes for
+a subagent's approval or question shown on a parent: a restart closes it, a parent whose own turn
+had finished is finished again (and can be settled), and only a turn that was really running is
+reported as interrupted.
 
 An answer that arrives after that is refused with "this secret request is no longer waiting".
 
