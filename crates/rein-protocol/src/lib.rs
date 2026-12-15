@@ -36,6 +36,7 @@ mod client;
 mod common;
 pub mod computer_name;
 pub mod connect;
+pub mod devices;
 pub mod forge;
 mod fs;
 mod git_actions;
@@ -100,6 +101,11 @@ pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
 };
 pub use connect::*;
+pub use devices::{
+    DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceInput,
+    DeviceKey, DeviceKind, DevicePlatform, DeviceState, DeviceStreamEnd, DeviceSummary, DeviceTool,
+    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesSettingsView, DevicesView,
+};
 pub use forge::*;
 pub use fs::{
     DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsChangeKind, FsCreateKind,

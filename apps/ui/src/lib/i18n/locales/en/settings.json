@@ -1502,7 +1502,14 @@
     "forkPrs": "Open fork pull requests in the main project",
     "forkPrsHint": "When a branch is pushed to your fork, the git button opens its pull request on the project the fork was made from, once the forge confirms which project that is. Off by default while it is still being hardened.",
     "forkPrsOffNote": "While this is off, every pull request opens on the repository the branch is pushed to, as before, and rein never asks the forge about a fork.",
-    "forkPrsFailed": "The fork pull request switch could not be changed"
+    "forkPrsFailed": "The fork pull request switch could not be changed",
+    "devices": "Devices",
+    "devicesSwitch": "Simulators, emulators and Android phones",
+    "devicesHint": "Watch and drive this computer's devices from a thread's Device tab. Needs adb, the Android Emulator or Xcode here.",
+    "deviceAgents": "Agents can use devices",
+    "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
+    "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
+    "devicesNotAdmin": "Only a device with admin access can change these."
   },
   "access": {
     "title": "Sharing & access",

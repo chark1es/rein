@@ -76,6 +76,14 @@ const mock = vi.hoisted(() => {
   };
 });
 
+const paneClient = vi.hoisted(() => ({
+  localServers: false,
+  devices: null,
+  onDevicesChanged: () => () => undefined,
+  onReady: () => () => undefined,
+  request: () => new Promise(() => undefined),
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getState: () => mock.state,
@@ -111,11 +119,8 @@ vi.mock("@/lib/store/appStore", () => ({
   setUi: () => undefined,
   // The workspace is never read; the phone sheet only asks for the thread's
   // dev servers (ADR-158), which this client never answers.
-  getClient: () => ({
-    localServers: false,
-    onReady: () => () => undefined,
-    request: () => new Promise(() => undefined),
-  }),
+  // One client, as the app keeps; without the device hub (ADR-153).
+  getClient: () => paneClient,
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({

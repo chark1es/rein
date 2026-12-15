@@ -3,6 +3,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { DevicePanel } from "@/components/shell/lazyPanes";
 import {
   Menu,
   MenuContent,
@@ -14,6 +15,7 @@ import {
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
+import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import {
@@ -181,7 +183,7 @@ export function PhonePanelSheet({
   onReview,
 }: {
   thread: ThreadSummary;
-  initialTab: "changes" | "subagents" | "preview";
+  initialTab: "changes" | "subagents" | "preview" | "device";
   onClose: () => void;
   onReview?: () => void;
 }) {
@@ -198,6 +200,7 @@ export function PhonePanelSheet({
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
   const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
 
+  const devicesOn = useDevicesEnabled(useFrontClient()) === true;
   useEffect(() => setTab(initialTab), [initialTab]);
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
@@ -228,7 +231,13 @@ export function PhonePanelSheet({
             className="shrink-0 px-4 pb-2.5"
             value={tab}
             onValueChange={(value) => {
-              if (value !== "changes" && value !== "preview" && value !== "subagents") return;
+              if (
+                value !== "changes" &&
+                value !== "preview" &&
+                value !== "subagents" &&
+                value !== "device"
+              )
+                return;
               if (value !== "changes") setPanelTab(value);
               setTab(value);
             }}
@@ -255,10 +264,16 @@ export function PhonePanelSheet({
                   <span className="q-pip" role="img" aria-label={t("panel.needsYou")} />
                 ) : null}
               </TabsTab>
+              {/* The computer's devices (ADR-153), while its Labs switch is on. */}
+              {devicesOn || tab === "device" ? (
+                <TabsTab value="device">{t("panel.device")}</TabsTab>
+              ) : null}
             </TabsList>
           </Tabs>
 
-          {tab === "preview" ? (
+          {tab === "device" ? (
+            <DevicePanel thread={thread} variant="phone" />
+          ) : tab === "preview" ? (
             <PreviewPanel
               key={`${thread.thread_id}:${previewPath ?? "empty"}`}
               thread={thread}
