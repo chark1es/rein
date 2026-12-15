@@ -115,10 +115,16 @@ fn explorer() -> NativeSubagent {
 }
 
 fn catalog(name: &str, extra: Vec<FakeHarness>) -> Arc<StaticHarnessCatalog> {
-    let mut catalog = StaticHarnessCatalog::new();
+    let mut catalog = catalog_without(name);
+    // Registered last, so an extra replaces the usual fake of its kind.
     for harness in extra {
         catalog.register(Arc::new(harness));
     }
+    Arc::new(catalog)
+}
+
+fn catalog_without(name: &str) -> StaticHarnessCatalog {
+    let mut catalog = StaticHarnessCatalog::new();
     if name == "Studio" {
         // Studio never runs a parent: its Claude child starts a harness
         // subagent of its own, which asks a structured question.
@@ -151,7 +157,7 @@ fn catalog(name: &str, extra: Vec<FakeHarness>) -> Arc<StaticHarnessCatalog> {
         }])
         .with_kind(HarnessKind::Opencode),
     ));
-    Arc::new(catalog)
+    catalog
 }
 
 async fn boot(name: &str, dir: std::path::PathBuf, identity: DeviceIdentity) -> TestDaemon {
@@ -689,6 +695,70 @@ async fn a_background_task_asks_from_the_root_after_its_remote_child_answered() 
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A child sent to another computer with no model runs on that computer's
+/// own default, never on the parent's model: the two computers' catalogues
+/// for the same harness need not share a model.
+#[tokio::test]
+async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
+    let (codex, models) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_session_models();
+    let (a, b, _a_dir, _b_dir) = pair_with(vec![codex]).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    // The parent runs a model only this computer's Codex offers.
+    let parent = b
+        .manager
+        .create_thread(NewThread {
+            thread_id: None,
+            parent_thread_id: None,
+            subagent_id: None,
+            host: b.host.clone(),
+            harness: HarnessKind::Codex,
+            agent_id: None,
+            workspace_path: workspace.path().display().to_string(),
+            model: "gpt-laptop-only".into(),
+            prompt: "parent thread".into(),
+            attachments: Vec::new(),
+            runtime_mode: RuntimeMode::FullAccess,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        })
+        .await
+        .expect("create parent")
+        .thread_id;
+    let view = b
+        .subagents
+        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "port it"))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    let meta = a
+        .manager
+        .thread_meta(&child)
+        .await
+        .expect("the child there");
+    assert_eq!(meta.model, "default", "Studio's own default");
+    let started = models.get();
+    assert!(!started.is_empty(), "Studio's Codex started a session");
+    assert!(
+        started.iter().all(|model| model != "gpt-laptop-only"),
+        "the parent's model never reached Studio's harness: {started:?}"
+    );
 
     a.stop().await;
     b.stop().await;

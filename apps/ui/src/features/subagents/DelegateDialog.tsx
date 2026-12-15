@@ -23,7 +23,7 @@ import { catalogKey, useHarnessModels, useModels } from "@/features/models/model
 import { useProjects } from "@/features/projects/store";
 import type { HarnessKind, HarnessModel, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
-import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
+import { detectedHarnesses, HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
 
 import {
@@ -39,9 +39,15 @@ import { closeDelegate, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
-/** The spawn request's model: none for a blank field or the placeholder. */
-function sentModel(model: string): string | null {
-  return isModelPlaceholder(model) ? null : model;
+/**
+ * The spawn request's model. Here, none for a blank field or the placeholder:
+ * the daemon resolves it. On another computer the placeholder is sent as the
+ * explicit `default`, so that computer's harness runs its own default and the
+ * request says so; it never falls back to the parent's model.
+ */
+export function sentModel(model: string, remote: boolean): string | null {
+  if (!isModelPlaceholder(model)) return model;
+  return remote ? HARNESS_DEFAULT_MODEL : null;
 }
 
 /**
@@ -213,8 +219,8 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       workspace: remote && folder !== FOLDER_AUTO ? folder : null,
       // Untouched, the child gets no model and the daemon resolves it (the
       // parent's on its harness, else the harness's own configuration). On
-      // another computer that computer's harness resolves its own.
-      model: sentModel(modelToSend(model, modelPicked, remote || isNativeList(catalog))),
+      // another computer it is sent as that computer's own default.
+      model: sentModel(modelToSend(model, modelPicked, remote || isNativeList(catalog)), remote),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,

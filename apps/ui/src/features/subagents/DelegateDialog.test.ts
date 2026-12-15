@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
-import { inheritedModel } from "./DelegateDialog";
+import { inheritedModel, sentModel } from "./DelegateDialog";
 
 await ensureNamespaces(["dialogs"]);
 
@@ -36,5 +36,16 @@ describe("inheritedModel", () => {
       // `useModelChoice`), never on a model rein names.
       expect(inheritedModel({ harness: "acp", model: "x" }, harness)).toBeNull();
     }
+  });
+});
+
+describe("sentModel", () => {
+  it("leaves a placeholder to this computer's daemon and names it for another", () => {
+    expect(sentModel("default", false)).toBeNull();
+    expect(sentModel("", false)).toBeNull();
+    expect(sentModel("default", true)).toBe("default");
+    expect(sentModel("", true)).toBe("default");
+    expect(sentModel("gpt-there", true)).toBe("gpt-there");
+    expect(sentModel("gpt-here", false)).toBe("gpt-here");
   });
 });

@@ -305,9 +305,9 @@ describe("DelegateDialog draft", () => {
       await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
       const sent = mock.spawnSubagent.mock.calls[0]?.[0];
       expect(sent).toMatchObject({ host: "host_nas", harness: "codex" });
-      // Untouched: NAS's harness resolves its own default; never atlas's model.
+      // Untouched: NAS's own default, said explicitly; never atlas's model.
       expect(sent.model).not.toBe("gpt-atlas-only");
-      expect(sent.model).toBeNull();
+      expect(sent.model).toBe("default");
     });
 
     it("keeps the parent's model when that computer offers it", async () => {
