@@ -791,7 +791,7 @@ async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
     assert!(
         refused
             .to_string()
-            .contains("is not the subagent's worktree"),
+            .contains("is not the subagent's checkout"),
         "{refused}"
     );
     assert_eq!(
