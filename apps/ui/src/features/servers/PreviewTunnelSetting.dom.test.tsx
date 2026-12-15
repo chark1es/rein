@@ -3,6 +3,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
+import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import { ensureNamespaces } from "@/lib/i18n";
 import { PreviewTunnelSetting } from "./PreviewTunnelSetting";
 
 const client = vi.hoisted(() => {
@@ -27,6 +29,11 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => client,
   onClientChange: () => () => undefined,
 }));
+
+// The setting renders inside the lazily loaded Settings pane, whose loader
+// awaits these before its first frame. Without them the words arrive whenever
+// the `settings` catalogue's import lands, which can be after the assertion.
+await ensureNamespaces(PANE_NAMESPACES.settings);
 
 describe("PreviewTunnelSetting", () => {
   it("appears once the daemon's hello says it tunnels, without leaving the page", async () => {
