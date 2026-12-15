@@ -302,7 +302,7 @@ body {
     box-shadow var(--duration-micro);
 }
 @media (hover: hover) {
-  .q-keybind:hover {
+  .q-keybind:not(:disabled):hover {
     background: var(--hover);
     box-shadow: inset 0 0 0 1px var(--line);
   }
@@ -316,6 +316,10 @@ body {
 .q-keybind:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
+}
+/* A binding this computer cannot use (window capture on X11, ADR-154). */
+.q-keybind:disabled {
+  opacity: 0.5;
 }
 .q-btn.primary [data-slot="kbd"] {
   color: var(--accent-fg);

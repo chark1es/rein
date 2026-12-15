@@ -208,6 +208,10 @@ function PermissionsGroup({
   return (
     <div className="q-group">
       <h2>{t("capture.groups.permissions")}</h2>
+      {status.platform === "macos" &&
+      (status.screen_recording !== "granted" || status.accessibility !== "granted") ? (
+        <p className="desc">{t("capture.permissions.macosNote")}</p>
+      ) : null}
       {status.platform === "macos" ? (
         <>
           <PermissionRow
@@ -222,7 +226,6 @@ function PermissionsGroup({
             bridge={bridge}
             onStatus={onStatus}
           />
-          <p className="desc">{t("capture.permissions.macosNote")}</p>
         </>
       ) : (
         <p className="desc">
