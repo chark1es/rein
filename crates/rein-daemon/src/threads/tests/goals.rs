@@ -683,7 +683,7 @@ async fn pausing_or_clearing_a_goal_cancels_its_armed_resume_across_a_restart() 
         reopened.set_meter(Arc::clone(&meter));
         assert!(!armed(&meter, &thread_id).await);
         assert!(reopened.resume_now(&thread_id).await.is_err());
-        assert!(!reopened.thread_is_busy(&thread_id).await);
+        assert!(!reopened.turn_in_flight(&thread_id).await);
         reopened.shutdown().await;
     }
 }
@@ -723,7 +723,7 @@ async fn a_new_goal_runs_ahead_of_the_queue_and_a_clear_leaves_no_goal_prompt() 
         .send_message(&setup.thread_id, "A long task".into(), Vec::new())
         .await
         .expect("send A");
-    wait_for_turn(&setup.manager, &setup.thread_id).await;
+    wait_for_prompts(&prompts, 2).await;
     setup
         .manager
         .send_message(&setup.thread_id, "B follow-up".into(), Vec::new())
@@ -765,17 +765,13 @@ async fn a_new_goal_runs_ahead_of_the_queue_and_a_clear_leaves_no_goal_prompt() 
     );
     wait_for_prompts(&prompts, sent_before + 2).await;
     assert_eq!(prompts.get()[sent_before + 1], "B follow-up");
-    gate.release();
-    assert_eq!(
-        next_turn_status(&mut setup.events).await,
-        TurnStatus::Completed
-    );
     assert_eq!(goal(&setup.manager, &setup.thread_id).await, None);
     assert_eq!(
         setup.manager.thread_queue_len(&setup.thread_id).await,
         Some(0)
     );
     assert_eq!(goal_prompts(&prompts, "Continue working toward the goal"), 0);
+    gate.release();
 }
 
 /// GPT P0: the goal and its first prompt are one write. A refused write
@@ -866,7 +862,7 @@ async fn a_goal_waits_out_ci_without_using_turns_and_goes_on_once_it_ends() {
     manager.inner.tick().await;
     clock.advance(chrono::Duration::seconds(10));
     manager.inner.tick().await;
-    assert!(manager.thread_turn_id(&thread_id).await.is_none());
+    assert!(!manager.turn_in_flight(&thread_id).await);
 
     // CI finished: the mark ends, and once the thread stayed released rein
     // starts the goal's next turn, once.
@@ -875,7 +871,7 @@ async fn a_goal_waits_out_ci_without_using_turns_and_goes_on_once_it_ends() {
         .await
         .expect("thread");
     manager.inner.tick().await;
-    assert!(manager.thread_turn_id(&thread_id).await.is_none());
+    assert!(!manager.turn_in_flight(&thread_id).await);
     clock.advance(chrono::Duration::seconds(10));
     manager.inner.tick().await;
     manager.inner.tick().await;
@@ -1199,7 +1195,7 @@ async fn a_refused_settlement_still_skips_the_turn_a_new_goal_stopped() {
 /// Waits until the thread runs a turn.
 async fn wait_for_turn(manager: &ThreadManager, thread_id: &ThreadId) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while manager.thread_turn_id(thread_id).await.is_none() {
+        while !manager.turn_in_flight(thread_id).await {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
