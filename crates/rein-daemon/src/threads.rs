@@ -5524,6 +5524,16 @@ struct PendingSecretCard {
     owner: WaitOwner,
 }
 
+/// The waits a thread's journal still shows open (ADR-151), read at startup
+/// to close what a restart cut short.
+#[derive(Debug, Default)]
+struct JournaledWaits {
+    /// Secret cards, by request id.
+    cards: Vec<String>,
+    /// Approvals and questions, by the cue id clients show.
+    approvals: Vec<String>,
+}
+
 /// Whose wait an open hand on a thread is (ADR-151).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitOwner {
@@ -6135,7 +6145,10 @@ impl ThreadManager {
                 turn_id: turn_id.clone(),
                 request: request.clone(),
             }];
-            let domain = vec![ThreadEvent::QuestionAsked { at: self.now() }];
+            let domain = vec![ThreadEvent::QuestionAsked {
+                at: self.now(),
+                first_asked_at: None,
+            }];
             if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
                 record.pending_secrets.remove(&request.request_id);
                 service.withdraw(&request.request_id);
@@ -6190,7 +6203,10 @@ impl ThreadManager {
             turn_id: record.turn_id_for_event(),
             request,
         }];
-        let domain = vec![ThreadEvent::QuestionAsked { at: self.now() }];
+        let domain = vec![ThreadEvent::QuestionAsked {
+            at: self.now(),
+            first_asked_at: None,
+        }];
         if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
             record.pending_secrets.remove(&request_id);
             tracing::warn!(%error, "could not show a subagent's secret card on its parent");
@@ -6216,7 +6232,16 @@ impl ThreadManager {
             let mut record = handle.lock().await;
             record.pending_secrets.remove(request_id);
             let domain = if record.state.pending_question {
-                vec![ThreadEvent::QuestionAnswered { at: self.now() }]
+                vec![ThreadEvent::QuestionAnswered {
+                    at: self.now(),
+                    // A card nobody answered (timed out, cancelled) ends
+                    // without the person: it leaves a snooze alone.
+                    automatic: !matches!(
+                        status,
+                        rein_protocol::SecretRequestStatus::Saved
+                            | rein_protocol::SecretRequestStatus::Declined
+                    ),
+                }]
             } else {
                 Vec::new()
             };
@@ -6848,7 +6873,10 @@ impl ThreadManager {
                 for (approval_id, kind) in pending {
                     record.pending_approvals.remove(&approval_id);
                     domain.push(if kind == ApprovalKind::Question {
-                        ThreadEvent::QuestionAnswered { at: now }
+                        ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: true,
+                        }
                     } else {
                         ThreadEvent::ApprovalResolved { at: now }
                     });
@@ -6881,7 +6909,10 @@ impl ThreadManager {
         for (approval_id, kind) in pending {
             record.pending_approvals.remove(&approval_id);
             domain.push(if kind == ApprovalKind::Question {
-                ThreadEvent::QuestionAnswered { at: now }
+                ThreadEvent::QuestionAnswered {
+                    at: now,
+                    automatic: true,
+                }
             } else {
                 ThreadEvent::ApprovalResolved { at: now }
             });
@@ -11506,7 +11537,10 @@ impl ThreadManager {
                 let kind = pending.kind;
                 let now = self.now();
                 let domain = if kind == ApprovalKind::Question {
-                    vec![ThreadEvent::QuestionAnswered { at: now }]
+                    vec![ThreadEvent::QuestionAnswered {
+                        at: now,
+                        automatic: false,
+                    }]
                 } else {
                     vec![ThreadEvent::ApprovalResolved { at: now }]
                 };
@@ -11524,7 +11558,10 @@ impl ThreadManager {
                     let mut mirror_record = mirror_handle.lock().await;
                     mirror_record.pending_approvals.remove(&mirror_approval);
                     let domain = if kind == ApprovalKind::Question {
-                        vec![ThreadEvent::QuestionAnswered { at: now }]
+                        vec![ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: false,
+                        }]
                     } else {
                         vec![ThreadEvent::ApprovalResolved { at: now }]
                     };
@@ -11696,7 +11733,7 @@ impl ThreadManager {
                 }
                 record.scheduled_limit = None;
                 record.resume_at = None;
-                if record.state.phase == rein_core::Phase::RateLimited {
+                if record.state.usage_paused() {
                     domain.push(ThreadEvent::LimitAutoResumeSet {
                         auto_resume: false,
                         at: now,
@@ -12276,7 +12313,10 @@ impl ThreadManager {
                 let mut wire = Vec::new();
                 for (approval_id, kind) in dropped_approvals {
                     domain.push(if kind == ApprovalKind::Question {
-                        ThreadEvent::QuestionAnswered { at: now }
+                        ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: true,
+                        }
                     } else {
                         ThreadEvent::ApprovalResolved { at: now }
                     });
@@ -13615,7 +13655,10 @@ impl ThreadManager {
                 record.meta.parked = None;
                 record.limit = None;
             }
-            if record.state.phase == rein_core::Phase::RateLimited || release_pending {
+            // A pause shown or kept under a raised hand (ADR-151): either
+            // way the cancellation must reach it, or the last answer brings
+            // back a Scheduled that nothing will run.
+            if record.state.usage_paused() || release_pending {
                 let event = if release_pending {
                     ThreadEvent::LimitResumeReleased { at: self.now() }
                 } else {
@@ -14615,7 +14658,10 @@ impl Inner {
         );
         let now = self.now();
         let domain = if request.kind == ApprovalKind::Question {
-            vec![ThreadEvent::QuestionAsked { at: now }]
+            vec![ThreadEvent::QuestionAsked {
+                at: now,
+                first_asked_at: None,
+            }]
         } else {
             vec![ThreadEvent::ApprovalRequested { at: now }]
         };
@@ -14815,8 +14861,11 @@ impl Inner {
         // ended or started here, over the phase it settled in.
         let mut raised = Vec::new();
         if waits.shown_question && !record.state.pending_question {
+            // The same question raised again, not a new one: it keeps the
+            // time it was first asked, so a snooze made after it holds.
             raised.push(ThreadEvent::QuestionAsked {
                 at: record.state.last_event_at,
+                first_asked_at: record.state.question_asked_at,
             });
         }
         if waits.shown_approval && !record.state.pending_approval {
@@ -15258,26 +15307,36 @@ impl Inner {
     /// journal's host-loss recovery already gave it an end: the recovery keeps
     /// later turns forkable, but the projection still needs the turn's own
     /// completion row to leave Working.
-    /// The secret cards a thread's journal shows as still waiting: opened
-    /// and never resolved (ADR-151).
-    async fn unresolved_secret_cards(&self, thread_id: &ThreadId) -> Vec<String> {
+    /// The waits a thread's journal shows as still open: secret cards and
+    /// approvals or questions, its own and its subagents' shown here, raised
+    /// and never resolved (ADR-151). Every one of them waited in the old
+    /// daemon's memory, so none can be answered after a restart.
+    async fn unresolved_waits(&self, thread_id: &ThreadId) -> JournaledWaits {
         let events = match self.journal.read_wire_since(thread_id, 0).await {
             Ok(events) => events,
             Err(error) => {
-                tracing::warn!(%error, "could not read a thread's secret cards for a restart");
-                return Vec::new();
+                tracing::warn!(%error, "could not read a thread's open waits for a restart");
+                return JournaledWaits::default();
             }
         };
-        let mut open: Vec<String> = Vec::new();
+        let mut open = JournaledWaits::default();
         for wire in events {
             match wire.event {
                 Event::SecretRequested { request, .. } => {
-                    if !open.contains(&request.request_id) {
-                        open.push(request.request_id);
+                    if !open.cards.contains(&request.request_id) {
+                        open.cards.push(request.request_id);
                     }
                 }
                 Event::SecretRequestResolved { request_id, .. } => {
-                    open.retain(|open| open != &request_id);
+                    open.cards.retain(|open| open != &request_id);
+                }
+                Event::ApprovalRequested { approval_id, .. } => {
+                    if !open.approvals.contains(&approval_id) {
+                        open.approvals.push(approval_id);
+                    }
+                }
+                Event::ApprovalResolved { approval_id, .. } => {
+                    open.approvals.retain(|open| open != &approval_id);
                 }
                 _ => {}
             }
@@ -15649,28 +15708,48 @@ impl Inner {
             // a turn that waited on a card is not continued on its own.
             let waited_on_person = record.state.pending_approval || record.state.pending_question;
 
-            // A secret card waits in this daemon's memory only (ADR-151): one
-            // the restart cut short, the child's own or a subagent's shown
-            // here, ends now, and the thread stops waiting on the person.
-            if record.state.pending_question || record.state.phase.is_active() {
-                let open = self.unresolved_secret_cards(&record.meta.thread_id).await;
-                if !open.is_empty() {
-                    let domain = if record.state.pending_question {
-                        vec![ThreadEvent::QuestionAnswered { at: self.now() }]
-                    } else {
-                        Vec::new()
-                    };
-                    let wire = open
-                        .into_iter()
-                        .map(|request_id| Event::SecretRequestResolved {
-                            thread_id: record.meta.thread_id.clone(),
-                            request_id,
-                            status: rein_protocol::SecretRequestStatus::Cancelled,
-                        })
-                        .collect();
-                    if let Err(error) = self.emit(&mut record, domain, wire).await {
-                        tracing::warn!(%error, "could not end a secret card a restart cut short");
+            // Every wait lives in this daemon's memory only (ADR-151): a
+            // secret card, an approval or a question the restart cut short,
+            // the thread's own or a subagent's shown here, can never be
+            // answered now. Each ends, without the person, and the thread
+            // returns to the phase under its hands: a finished parent is
+            // finished again, and only a turn that was running is reported
+            // as interrupted below.
+            let hand_up = record.state.pending_question || record.state.pending_approval;
+            if hand_up || record.state.phase.is_active() {
+                let open = self.unresolved_waits(&record.meta.thread_id).await;
+                let now = self.now();
+                let mut domain = Vec::new();
+                if record.state.pending_question {
+                    domain.push(ThreadEvent::QuestionAnswered {
+                        at: now,
+                        automatic: true,
+                    });
+                }
+                if record.state.pending_approval {
+                    domain.push(ThreadEvent::ApprovalResolved { at: now });
+                }
+                let mut wire: Vec<Event> = open
+                    .cards
+                    .into_iter()
+                    .map(|request_id| Event::SecretRequestResolved {
+                        thread_id: record.meta.thread_id.clone(),
+                        request_id,
+                        status: rein_protocol::SecretRequestStatus::Cancelled,
+                    })
+                    .collect();
+                wire.extend(open.approvals.into_iter().map(|approval_id| {
+                    Event::ApprovalResolved {
+                        thread_id: record.meta.thread_id.clone(),
+                        approval_id,
+                        option_id: None,
+                        by_device: None,
                     }
+                }));
+                if (!domain.is_empty() || !wire.is_empty())
+                    && let Err(error) = self.emit(&mut record, domain, wire).await
+                {
+                    tracing::warn!(%error, "could not end a wait a restart cut short");
                 }
             }
 
@@ -19950,7 +20029,8 @@ impl Inner {
                     // Text no turn owns (late output after a settle, or a
                     // chunk a shutdown left behind) changes nothing: it is
                     // not shown, so the thread does not start "thinking".
-                    if record.active.is_some() && record.state.agent_state != AgentState::Thinking {
+                    if record.active.is_some() && record.state.shows_progress(AgentState::Thinking)
+                    {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: AgentState::Thinking,
                             at: now,
@@ -20052,7 +20132,9 @@ impl Inner {
                         ToolCallStatus::Completed => AgentState::Thinking,
                         ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
                     };
-                    if record.state.agent_state != desired {
+                    // Under a raised hand the progress stays underneath:
+                    // the thread keeps showing that it needs the person.
+                    if record.state.shows_progress(desired) {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: desired,
                             at: now,
@@ -20105,7 +20187,10 @@ impl Inner {
                         },
                     );
                     if kind == ApprovalKind::Question {
-                        domain.push(ThreadEvent::QuestionAsked { at: now });
+                        domain.push(ThreadEvent::QuestionAsked {
+                            at: now,
+                            first_asked_at: None,
+                        });
                     } else {
                         domain.push(ThreadEvent::ApprovalRequested { at: now });
                     }

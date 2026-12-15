@@ -78,7 +78,10 @@ fn queued_and_running_turns_are_working() {
 fn raised_hands_are_not_working() {
     for event in [
         ThreadEvent::ApprovalRequested { at: at(2) },
-        ThreadEvent::QuestionAsked { at: at(2) },
+        ThreadEvent::QuestionAsked {
+            at: at(2),
+            first_asked_at: None,
+        },
         ThreadEvent::GuestRequestAdded {
             request_id: "greq_1".into(),
             at: at(2),
@@ -141,9 +144,10 @@ fn a_working_subagent_child_keeps_its_parent_working() {
     let parent = parent.apply(&ThreadEvent::Visited { at: at(3) });
     assert!(is_working(&parent));
     // A raised hand still wins: the parent asks the person.
-    let asking = parent
-        .clone()
-        .apply(&ThreadEvent::QuestionAsked { at: at(4) });
+    let asking = parent.clone().apply(&ThreadEvent::QuestionAsked {
+        at: at(4),
+        first_asked_at: None,
+    });
     assert!(!is_working(&asking));
     // Background work holds the thread out of auto-settle.
     assert!(!is_auto_settlement_candidate(
@@ -670,7 +674,10 @@ fn a_raised_hand_shows_the_thread_but_keeps_the_stored_snooze() {
 #[test]
 fn only_a_new_question_wakes_a_snooze() {
     let asked_before = ThreadState::new(at(0))
-        .apply(&ThreadEvent::QuestionAsked { at: at(5) })
+        .apply(&ThreadEvent::QuestionAsked {
+            at: at(5),
+            first_asked_at: None,
+        })
         .apply(&ThreadEvent::Snooze {
             until: Some(at(1000)),
             at: at(10),
@@ -679,7 +686,10 @@ fn only_a_new_question_wakes_a_snooze() {
         effective_snoozed(&asked_before, at(20)),
         "snoozing an open question means ask me later"
     );
-    let asked_after = snoozed().apply(&ThreadEvent::QuestionAsked { at: at(20) });
+    let asked_after = snoozed().apply(&ThreadEvent::QuestionAsked {
+        at: at(20),
+        first_asked_at: None,
+    });
     assert!(!effective_snoozed(&asked_after, at(30)));
 }
 
@@ -738,8 +748,14 @@ fn only_a_user_message_or_an_answer_unsnoozes() {
     assert_eq!(user.last_snooze_wake_at, Some(at(20)));
 
     let answered = snoozed()
-        .apply(&ThreadEvent::QuestionAsked { at: at(20) })
-        .apply(&ThreadEvent::QuestionAnswered { at: at(30) });
+        .apply(&ThreadEvent::QuestionAsked {
+            at: at(20),
+            first_asked_at: None,
+        })
+        .apply(&ThreadEvent::QuestionAnswered {
+            at: at(30),
+            automatic: false,
+        });
     assert_eq!(answered.snoozed_until, None);
     assert_eq!(answered.last_snooze_wake_at, Some(at(30)));
 }
@@ -775,7 +791,10 @@ fn can_snooze_refuses_approvals_guests_and_queued_starts() {
     assert!(!can_snooze(&guest, at(2)));
     let queued = state_after(&[ThreadEvent::TurnQueued { at: at(1) }]);
     assert!(!can_snooze(&queued, at(2)));
-    let question = state_after(&[ThreadEvent::QuestionAsked { at: at(1) }]);
+    let question = state_after(&[ThreadEvent::QuestionAsked {
+        at: at(1),
+        first_asked_at: None,
+    }]);
     assert!(can_snooze(&question, at(2)), "a question may wait");
     let running = state_after(&sent(1));
     assert!(
@@ -903,8 +922,10 @@ fn candidates_follow_t3s_rules() {
         ),
         (
             "question",
-            idle.clone()
-                .apply(&ThreadEvent::QuestionAsked { at: at(3) }),
+            idle.clone().apply(&ThreadEvent::QuestionAsked {
+                at: at(3),
+                first_asked_at: None,
+            }),
         ),
         (
             "guest",
@@ -1325,7 +1346,10 @@ fn settle_refusals_name_the_reason() {
         Some(SettleRefusal::ApprovalPending)
     );
     assert_eq!(
-        settle_refusal(&state_after(&[ThreadEvent::QuestionAsked { at: at(1) }])),
+        settle_refusal(&state_after(&[ThreadEvent::QuestionAsked {
+            at: at(1),
+            first_asked_at: None
+        }])),
         Some(SettleRefusal::QuestionPending)
     );
     assert_eq!(settle_refusal(&state_after(&finished(1, 2))), None);
@@ -1666,7 +1690,10 @@ fn a_hand_on_an_idle_thread_returns_it_to_its_settled_phase() {
         status: TurnStatus::Completed,
         at: at(2),
     });
-    events.push(ThreadEvent::QuestionAsked { at: at(3) });
+    events.push(ThreadEvent::QuestionAsked {
+        at: at(3),
+        first_asked_at: None,
+    });
     events.push(ThreadEvent::ApprovalRequested { at: at(4) });
     let waiting = state_after(&events);
     assert_eq!(waiting.phase, Phase::AwaitingApproval);
@@ -1676,7 +1703,10 @@ fn a_hand_on_an_idle_thread_returns_it_to_its_settled_phase() {
     assert_eq!(one_left.phase, Phase::AwaitingApproval);
     assert!(one_left.pending_question);
 
-    events.push(ThreadEvent::QuestionAnswered { at: at(6) });
+    events.push(ThreadEvent::QuestionAnswered {
+        at: at(6),
+        automatic: false,
+    });
     let answered = state_after(&events);
     assert_eq!(
         answered.phase,
@@ -1688,8 +1718,14 @@ fn a_hand_on_an_idle_thread_returns_it_to_its_settled_phase() {
 
     // A hand inside a running turn still goes back to the run.
     let mut running = sent(1);
-    running.push(ThreadEvent::QuestionAsked { at: at(2) });
-    running.push(ThreadEvent::QuestionAnswered { at: at(3) });
+    running.push(ThreadEvent::QuestionAsked {
+        at: at(2),
+        first_asked_at: None,
+    });
+    running.push(ThreadEvent::QuestionAnswered {
+        at: at(3),
+        automatic: false,
+    });
     let state = state_after(&running);
     assert_eq!(state.phase, Phase::Running);
     assert_eq!(state.agent_state, AgentState::Thinking);
@@ -1707,8 +1743,14 @@ fn the_last_hand_returns_a_thread_to_the_phase_underneath() {
         auto_resume,
         at: at(3),
     };
-    let ask = ThreadEvent::QuestionAsked { at: at(4) };
-    let answer = ThreadEvent::QuestionAnswered { at: at(9) };
+    let ask = ThreadEvent::QuestionAsked {
+        at: at(4),
+        first_asked_at: None,
+    };
+    let answer = ThreadEvent::QuestionAnswered {
+        at: at(9),
+        automatic: false,
+    };
     let cases: Vec<(&str, Vec<ThreadEvent>, Phase, AgentState)> = vec![
         (
             "a pause, then a card, then the answer",
@@ -1784,4 +1826,164 @@ fn the_last_hand_returns_a_thread_to_the_phase_underneath() {
         assert_eq!(after.agent_state, agent_state, "{name}");
         assert!(!after.phase.is_active() || phase.is_active(), "{name}");
     }
+}
+
+/// GPT P1 / Opus P2 r4 (ADR-151): a snooze over a subagent's question shown
+/// on its parent holds through the parent's turn ending (the daemon raises
+/// the same question again, keeping when it was first asked), through rein
+/// closing it without the person (a timeout, a cleanup, a restart) and
+/// through a replay of the stored events. Only a person's answer ends it.
+#[test]
+fn a_snooze_over_a_shown_question_holds_until_the_person_answers() {
+    let mut events = sent(1);
+    events.push(ThreadEvent::QuestionAsked {
+        at: at(3),
+        first_asked_at: None,
+    });
+    events.push(ThreadEvent::Snooze {
+        until: Some(at(1000)),
+        at: at(5),
+    });
+    assert!(effective_snoozed(&state_after(&events), at(6)));
+
+    // The parent's turn ends and the daemon raises the child's question
+    // again over it.
+    events.push(ThreadEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        at: at(7),
+    });
+    events.push(ThreadEvent::QuestionAsked {
+        at: at(7),
+        first_asked_at: Some(at(3)),
+    });
+    let raised_again = state_after(&events);
+    assert!(raised_again.pending_question);
+    assert_eq!(raised_again.question_asked_at, Some(at(3)));
+    assert!(
+        effective_snoozed(&raised_again, at(8)),
+        "the same question raised again woke the snooze"
+    );
+
+    // Nobody answered: rein closes it.
+    events.push(ThreadEvent::QuestionAnswered {
+        at: at(9),
+        automatic: true,
+    });
+    let closed = state_after(&events);
+    assert!(!closed.pending_question);
+    assert!(
+        effective_snoozed(&closed, at(10)),
+        "a timeout or cleanup ended the snooze"
+    );
+
+    // The stored events replay to the same snooze.
+    let stored = serde_json::to_string(&events).expect("store");
+    let replayed: Vec<ThreadEvent> = serde_json::from_str(&stored).expect("read back");
+    assert_eq!(replayed, events);
+    assert!(effective_snoozed(&state_after(&replayed), at(10)));
+
+    // A person's answer ends the snooze, as in T3.
+    let mut answered = events.clone();
+    answered.pop();
+    answered.push(ThreadEvent::QuestionAnswered {
+        at: at(9),
+        automatic: false,
+    });
+    assert!(!effective_snoozed(&state_after(&answered), at(10)));
+}
+
+/// Events stored before the flags existed read as a fresh question and a
+/// person's answer, and the flags stay out of the JSON when unset.
+#[test]
+fn question_events_from_before_the_flags_read_as_before() {
+    let asked: ThreadEvent =
+        serde_json::from_str(r#"{"type":"question_asked","at":"2026-01-01T00:00:03Z"}"#)
+            .expect("asked");
+    assert!(matches!(
+        asked,
+        ThreadEvent::QuestionAsked {
+            first_asked_at: None,
+            ..
+        }
+    ));
+    let answered: ThreadEvent =
+        serde_json::from_str(r#"{"type":"question_answered","at":"2026-01-01T00:00:09Z"}"#)
+            .expect("answered");
+    assert!(matches!(
+        answered,
+        ThreadEvent::QuestionAnswered {
+            automatic: false,
+            ..
+        }
+    ));
+    let written = serde_json::to_string(&answered).expect("write");
+    assert!(!written.contains("automatic"), "{written}");
+}
+
+/// GPT P2 r4 (ADR-151): a parent that works on while a subagent's card is
+/// shown on it keeps showing that it needs the person; its progress stays
+/// underneath, and the answer returns it to the run.
+#[test]
+fn progress_under_a_raised_hand_stays_underneath_it() {
+    let mut events = sent(1);
+    events.push(ThreadEvent::QuestionAsked {
+        at: at(2),
+        first_asked_at: None,
+    });
+    events.push(ThreadEvent::AgentStateChanged {
+        state: AgentState::Thinking,
+        at: at(3),
+    });
+    events.push(ThreadEvent::AgentStateChanged {
+        state: AgentState::RunningTool,
+        at: at(4),
+    });
+    let waiting = state_after(&events);
+    assert_eq!(waiting.phase, Phase::AwaitingApproval);
+    assert_eq!(waiting.agent_state, AgentState::AwaitingApproval);
+    assert!(
+        !waiting.shows_progress(AgentState::Thinking),
+        "a delta under the hand would be journaled as progress"
+    );
+
+    events.push(ThreadEvent::QuestionAnswered {
+        at: at(5),
+        automatic: false,
+    });
+    let answered = state_after(&events);
+    assert_eq!(answered.phase, Phase::Running);
+    assert_eq!(answered.agent_state, AgentState::Thinking);
+    assert!(answered.shows_progress(AgentState::RunningTool));
+}
+
+/// GPT P1 / Opus P2 r4 (ADR-151): a pause kept under a raised hand is still
+/// a pause, so turning its auto-resume off reaches it and the last answer
+/// shows it paused, not Scheduled.
+#[test]
+fn a_pause_under_a_hand_is_still_paused() {
+    let mut events = sent(1);
+    events.push(ThreadEvent::QuestionAsked {
+        at: at(2),
+        first_asked_at: None,
+    });
+    assert!(!state_after(&events).usage_paused());
+    events.push(ThreadEvent::UsageLimitHit {
+        reset_at: None,
+        auto_resume: true,
+        at: at(3),
+    });
+    let paused = state_after(&events);
+    assert_eq!(paused.phase, Phase::AwaitingApproval);
+    assert!(paused.usage_paused());
+    events.push(ThreadEvent::LimitAutoResumeSet {
+        auto_resume: false,
+        at: at(4),
+    });
+    events.push(ThreadEvent::QuestionAnswered {
+        at: at(5),
+        automatic: false,
+    });
+    let answered = state_after(&events);
+    assert_eq!(answered.phase, Phase::RateLimited);
+    assert_eq!(answered.agent_state, AgentState::RateLimited);
 }

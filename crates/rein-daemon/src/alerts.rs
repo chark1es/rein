@@ -282,12 +282,16 @@ pub fn limit_alert(auto_resume: bool) -> Option<AgentAlertState> {
 /// A secret card waits for the person like a question does (ADR-151), so it
 /// alerts as "needs input" and settles like an answered one. Only the state
 /// leaves the daemon, never the card's text. The second value is whether the
-/// card is a subagent's shown on this thread: one that outlives its turns.
+/// hand is a subagent's shown on this thread, a card or a forwarded approval
+/// or question: one that outlives the thread's own turns.
 fn secret_card_as_hand(event: Event) -> (Event, bool) {
-    let shown = matches!(
-        &event,
-        Event::SecretRequested { request, .. } if request.asked_in.is_some()
-    );
+    let shown = match &event {
+        Event::SecretRequested { request, .. } => request.asked_in.is_some(),
+        // Only a subagent's thread has a subagent id, and only a parent's
+        // mirror of its hand names one on a thread that alerts.
+        Event::ApprovalRequested { subagent_id, .. } => subagent_id.is_some(),
+        _ => false,
+    };
     let event = match event {
         Event::SecretRequested {
             thread_id,
@@ -452,9 +456,10 @@ struct ThreadAlerts {
     running: bool,
     /// Hands raised in the running turn that nobody has answered yet.
     open_hands: HashSet<String>,
-    /// Subagents' secret cards this thread shows that nobody has answered
-    /// yet (ADR-151). They outlive the thread's own turns, so a turn
-    /// boundary keeps them, and the thread is not done while one is open.
+    /// Subagents' cards, approvals and questions this thread shows that
+    /// nobody has answered yet (ADR-151). They outlive the thread's own
+    /// turns, so a turn boundary keeps them: the thread is neither working
+    /// nor done while one is open.
     shown_hands: HashSet<String>,
     /// The phone was told this turn is waiting on the person, so answering
     /// the last open hand must tell it the agent is working again.
@@ -466,11 +471,14 @@ struct ThreadAlerts {
 }
 
 impl ThreadAlerts {
-    /// Forgets the per-turn hand tracking at a turn boundary.
+    /// Forgets the per-turn hand tracking at a turn boundary. A subagent's
+    /// hand shown here is not the turn's and stays; while one is open the
+    /// phone keeps waiting on the person, so the last answer is what puts a
+    /// running turn back to working.
     fn reset_turn(&mut self, running: bool) {
         self.running = running;
         self.open_hands.clear();
-        self.told_waiting = false;
+        self.told_waiting = !self.shown_hands.is_empty();
     }
 }
 
@@ -817,7 +825,10 @@ impl AgentAlertService {
                         false
                     } else {
                         alerts.working_turn = Some(turn_id.clone());
-                        true
+                        // A subagent's hand still up here: the phone keeps
+                        // asking for the person, and the last answer says
+                        // working instead.
+                        alerts.shown_hands.is_empty()
                     }
                 };
                 if !first_start {
@@ -1802,6 +1813,113 @@ mod tests {
                 AgentAlertState::Completed
             ]
         );
+    }
+
+    /// GPT P1 r4 (ADR-151): a subagent's hand shown on its parent outlives
+    /// the parent's turns, a forwarded approval as much as a card. A queued
+    /// second parent turn that starts under it does not tell the phone
+    /// "working": the phone asks for the person until the last answer, then
+    /// says working, and completed only when that turn ends.
+    #[tokio::test]
+    async fn a_queued_parent_turn_under_a_shown_hand_keeps_the_phone_waiting() {
+        use rein_protocol::AgentAlertState;
+
+        let now = Utc::now();
+        let parent = ThreadId::new("th_test");
+        let card = (
+            Event::SecretRequested {
+                thread_id: parent.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_child".into(),
+                    label: "Deploy token".into(),
+                    reason: "The deploy needs it".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                    asked_in: Some(ThreadId::new("th_child")),
+                },
+            },
+            Event::SecretRequestResolved {
+                thread_id: parent.clone(),
+                request_id: "sr_child".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+            AgentAlertState::Input,
+        );
+        let forwarded = (
+            Event::ApprovalRequested {
+                thread_id: parent.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                approval_id: "apr_child".into(),
+                subagent_id: Some(rein_protocol::SubagentId::new("sa_child")),
+                kind: rein_protocol::ApprovalKind::Command,
+                prompt: "[Subagent] Run the tests?".into(),
+                options: Vec::new(),
+            },
+            Event::ApprovalResolved {
+                thread_id: parent.clone(),
+                approval_id: "apr_child".into(),
+                option_id: None,
+                by_device: None,
+            },
+            AgentAlertState::Approval,
+        );
+        for (kind, (raise, answer, hand)) in [("card", card), ("forwarded approval", forwarded)] {
+            let recorder = Arc::new(Recorder::default());
+            // The manager already runs the queued second turn.
+            let mut next = summary(&parent, None);
+            next.active_turn_id = Some(rein_protocol::TurnId::new("turn_2"));
+            next.agent_state = rein_protocol::AgentState::AwaitingApproval;
+            let mut lookup = Lookup::default();
+            lookup.summaries.insert(parent.clone(), next);
+            let service = Arc::new(AgentAlertService::new(
+                Arc::new(AgentAlertSettingsStore::in_memory()),
+                Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+                Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+                None,
+            ));
+            service.set_enabled(true).await.expect("enable");
+            let states = || async {
+                recorder
+                    .sent
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|activity| activity.state)
+                    .collect::<Vec<_>>()
+            };
+
+            observe(&service, turn_started("turn_1")).await;
+            observe(&service, raise).await;
+            observe(&service, completion(TurnStatus::Completed)).await;
+            observe(&service, turn_started("turn_2")).await;
+            assert_eq!(
+                states().await,
+                vec![AgentAlertState::Working, hand],
+                "{kind}: the queued turn told the phone working over the child's hand"
+            );
+
+            observe(&service, answer).await;
+            assert_eq!(
+                states().await,
+                vec![AgentAlertState::Working, hand, AgentAlertState::Working],
+                "{kind}: the last answer did not put the running turn back to working"
+            );
+            observe(&service, completion(TurnStatus::Completed)).await;
+            assert_eq!(
+                states().await,
+                vec![
+                    AgentAlertState::Working,
+                    hand,
+                    AgentAlertState::Working,
+                    AgentAlertState::Completed
+                ],
+                "{kind}"
+            );
+        }
     }
 
     /// ADR-151: the daemon keeps a parent's hand up over its finished turn

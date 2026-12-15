@@ -677,3 +677,254 @@ async fn an_acp_agent_started_with_a_1password_value_never_hands_it_back() {
     assert!(!refused.contains(&value), "{refused}");
     manager.shutdown().await;
 }
+
+/// GPT P1 / Opus P1 r4: a subagent's approval or question shown on a parent
+/// whose own turn had finished, cut short by a restart. It waited in the old
+/// daemon's memory only, so startup closes it like a card: the parent is
+/// finished again, can be settled, and is not told its turn was
+/// interrupted, because none was running.
+#[tokio::test]
+async fn forwarded_waits_a_restart_cut_short_leave_a_finished_parent_finished() {
+    for kind in [ApprovalKind::Command, ApprovalKind::Question] {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let (harness, injector) = FakeHarness::with_events(running_script()).with_event_injector();
+        let manager =
+            open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+        let parent = running(&manager, &host, workspace.path(), None).await;
+        let mut events = manager.subscribe();
+        let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let wire = events.recv().await.expect("event");
+                if matches!(&wire.event, Event::MessageDelta { .. }) && wire.thread_id == child {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the child's session streamed");
+        injector
+            .send(HarnessEvent::ApprovalRequested {
+                approval_id: "a1".into(),
+                kind,
+                prompt: "Go on?".into(),
+                options: Vec::new(),
+            })
+            .await;
+        let parent_handle = manager.inner.handle(&parent).await.expect("parent");
+        let _cue = approval_cue(&parent_handle, "a1").await;
+        end_turn(&manager, &parent).await;
+        let held = state_of(&manager, &parent).await;
+        assert_eq!(held.phase, Phase::AwaitingApproval, "{kind:?}");
+        assert!(held.pending_approval || held.pending_question, "{kind:?}");
+        // A crash: nothing ends the child's hand.
+        drop(parent_handle);
+        drop(manager);
+
+        let reopened =
+            open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        let state = state_of(&reopened, &parent).await;
+        assert!(
+            !state.pending_approval && !state.pending_question,
+            "{kind:?}: the parent still waits on a hand nobody can answer"
+        );
+        assert_eq!(
+            state.phase,
+            Phase::Completed {
+                status: TurnStatus::Completed
+            },
+            "{kind:?}: the parent is not finished again"
+        );
+        let wire = journal.read_wire_since(&parent, 0).await.expect("journal");
+        assert!(
+            wire.iter()
+                .any(|wire| matches!(wire.event, Event::ApprovalResolved { .. })),
+            "{kind:?}: clients never heard the hand end"
+        );
+        assert!(
+            !wire.iter().any(|wire| matches!(
+                &wire.event,
+                Event::Error { message, .. } if message.contains("restarted")
+            )),
+            "{kind:?}: a finished parent was told its turn was interrupted"
+        );
+        assert!(
+            persisted_meta(&journal, &parent)
+                .await
+                .restart
+                .interrupted
+                .is_none(),
+            "{kind:?}"
+        );
+        reopened
+            .settle_thread(&parent)
+            .await
+            .unwrap_or_else(|error| panic!("{kind:?}: the parent cannot be settled: {error}"));
+        reopened.shutdown().await;
+    }
+}
+
+/// GPT P1 / Opus P2 r4: the person cancels auto-resume while the parent's
+/// pause is kept under a subagent's card. The cancellation reaches the
+/// pause, so the last answer shows the parent paused (it will not resume by
+/// itself), not Scheduled, and its journal replays the same.
+#[tokio::test]
+async fn cancelling_auto_resume_under_a_shown_card_holds_after_the_answer() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    manager.set_meter(Arc::new(
+        rein_meter::MeterHub::in_memory().await.expect("meter"),
+    ));
+    let data = tempfile::tempdir().expect("data");
+    let service = SecretRequests::open(data.path()).expect("service");
+    let parent = running(&manager, &host, workspace.path(), None).await;
+    let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
+    let _answer = open(&manager, &service, &child, "sr_1").await;
+
+    // The parent's turn ends on its usage limit, set to resume by itself.
+    {
+        let handle = manager.inner.handle(&parent).await.expect("thread");
+        let mut record = handle.lock().await;
+        let turn_id = record.turn_id_for_event();
+        let now = manager.now();
+        manager
+            .inner
+            .emit(
+                &mut record,
+                vec![
+                    ThreadEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        at: now,
+                    },
+                    ThreadEvent::UsageLimitHit {
+                        reset_at: None,
+                        auto_resume: true,
+                        at: now,
+                    },
+                ],
+                vec![
+                    Event::TurnCompleted {
+                        thread_id: parent.clone(),
+                        turn_id,
+                        usage: Usage::default(),
+                        status: TurnStatus::Failed,
+                        changes: None,
+                    },
+                    Event::UsageLimitHit {
+                        thread_id: parent.clone(),
+                        reset_at: None,
+                        auto_resume: true,
+                    },
+                ],
+            )
+            .await
+            .expect("the limit");
+    }
+    assert_eq!(
+        state_of(&manager, &parent).await.phase,
+        Phase::AwaitingApproval
+    );
+    manager.cancel_resume(&parent).await.expect("cancel");
+    manager
+        .record_secret_resolution(
+            &child,
+            Some(&parent),
+            "sr_1",
+            rein_protocol::SecretRequestStatus::Saved,
+        )
+        .await
+        .expect("resolve");
+    let back = state_of(&manager, &parent).await;
+    assert_eq!(back.phase, Phase::RateLimited);
+    assert_eq!(
+        back.agent_state,
+        AgentState::RateLimited,
+        "the cancelled resume came back as Scheduled"
+    );
+
+    let meta = manager.thread_meta(&parent).await.expect("thread");
+    let domain = journal.read_domain(&parent).await.expect("journal");
+    let replayed = apply_all(ThreadState::new(meta.created_at), &domain);
+    assert_eq!(replayed.phase, back.phase);
+    assert_eq!(replayed.agent_state, back.agent_state);
+    gate.release();
+    manager.shutdown().await;
+}
+
+/// GPT P1 r4: a subagent's card shown on a snoozed parent. The parent's turn
+/// ending raises the same question again, and the card timing out closes it
+/// without the person: neither wakes the snooze, in memory or on replay.
+#[tokio::test]
+async fn a_snooze_over_a_shown_card_survives_the_turn_ending_and_a_timeout() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let data = tempfile::tempdir().expect("data");
+    let service = SecretRequests::open(data.path()).expect("service");
+    let parent = running(&manager, &host, workspace.path(), None).await;
+    let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
+    let _answer = open(&manager, &service, &child, "sr_1").await;
+    // The person snoozes the parent over the card, a moment after it was
+    // asked.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    {
+        let handle = manager.inner.handle(&parent).await.expect("thread");
+        let mut record = handle.lock().await;
+        let now = manager.now();
+        manager
+            .inner
+            .emit(
+                &mut record,
+                vec![ThreadEvent::Snooze {
+                    until: Some(now + chrono::TimeDelta::hours(1)),
+                    at: now,
+                }],
+                Vec::new(),
+            )
+            .await
+            .expect("snooze");
+    }
+    let snoozed = |state: &ThreadState| rein_core::effective_snoozed(state, Utc::now());
+    assert!(snoozed(&state_of(&manager, &parent).await));
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    end_turn(&manager, &parent).await;
+    let raised = state_of(&manager, &parent).await;
+    assert!(
+        raised.pending_question,
+        "the card stopped holding the parent"
+    );
+    assert!(
+        snoozed(&raised),
+        "the same card raised again over the turn's end woke the snooze"
+    );
+
+    manager
+        .record_secret_resolution(
+            &child,
+            Some(&parent),
+            "sr_1",
+            rein_protocol::SecretRequestStatus::TimedOut,
+        )
+        .await
+        .expect("time out");
+    let closed = state_of(&manager, &parent).await;
+    assert!(!closed.pending_question);
+    assert!(closed.snoozed_until.is_some(), "a timeout ended the snooze");
+    assert!(snoozed(&closed));
+
+    let meta = manager.thread_meta(&parent).await.expect("thread");
+    let domain = journal.read_domain(&parent).await.expect("journal");
+    let replayed = apply_all(ThreadState::new(meta.created_at), &domain);
+    assert!(snoozed(&replayed), "the replay woke the snooze");
+    gate.release();
+    manager.shutdown().await;
+}

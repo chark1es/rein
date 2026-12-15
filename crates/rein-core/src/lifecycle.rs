@@ -206,6 +206,19 @@ pub struct ThreadState {
 }
 
 impl ThreadState {
+    /// Whether progress reported as `state` would change what the thread
+    /// shows: never while a hand is up, which keeps it waiting on the person.
+    pub fn shows_progress(&self, state: AgentState) -> bool {
+        !self.hand_up() && self.agent_state != state
+    }
+
+    /// Whether a usage pause holds the thread, shown or underneath a raised
+    /// hand (ADR-151): turning its auto-resume off must reach it either way.
+    pub fn usage_paused(&self) -> bool {
+        matches!(self.phase, Phase::RateLimited)
+            || matches!(self.under_hand, Some((Phase::RateLimited, _)))
+    }
+
     /// Whether a hand is up: the thread waits on the person.
     fn hand_up(&self) -> bool {
         matches!(self.phase, Phase::AwaitingApproval)
@@ -499,7 +512,12 @@ impl ThreadState {
                 }
             }
             ThreadEvent::AgentStateChanged { state, .. } => {
-                self.agent_state = *state;
+                // Progress under a raised hand (a parent working on while a
+                // subagent's card is shown) stays underneath it: the thread
+                // keeps showing that it needs the person (ADR-151).
+                if !self.hand_up() {
+                    self.agent_state = *state;
+                }
             }
             ThreadEvent::Rewound { removed_turns, .. } => {
                 self.under_hand = None;
@@ -521,17 +539,19 @@ impl ThreadState {
                 self.pending_approval = false;
                 self.lower_hand(AgentState::RunningTool);
             }
-            ThreadEvent::QuestionAsked { at } => {
+            ThreadEvent::QuestionAsked { at, first_asked_at } => {
                 self.raise_hand();
                 self.pending_question = true;
-                self.question_asked_at = Some(*at);
+                self.question_asked_at = Some(first_asked_at.unwrap_or(*at));
             }
-            ThreadEvent::QuestionAnswered { at } => {
+            ThreadEvent::QuestionAnswered { at, automatic } => {
                 self.pending_question = false;
                 self.lower_hand(AgentState::Thinking);
                 // Answering is the person acting on the thread: it ends a
-                // snooze, as in T3.
-                self.unsnooze(*at);
+                // snooze, as in T3. rein closing it by itself is not.
+                if !automatic {
+                    self.unsnooze(*at);
+                }
             }
             ThreadEvent::TurnCompleted { status, at } => {
                 self.under_hand = None;
@@ -1286,6 +1306,13 @@ pub enum UnsnoozeReason {
     User,
 }
 
+/// Leaves a `false` flag out of a stored event, so events from before the
+/// flag existed and events without it read and write the same.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// An append to a thread's lifecycle log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1344,11 +1371,21 @@ pub enum ThreadEvent {
     QuestionAsked {
         /// Event time.
         at: DateTime<Utc>,
+        /// When the question was first asked, for a hand the daemon raises
+        /// again over a turn boundary (ADR-151): it is the same question, so
+        /// it is no newer than a snooze made after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_asked_at: Option<DateTime<Utc>>,
     },
-    /// A question was answered; this ends a snooze.
+    /// A question was answered. A person's answer ends a snooze, as in T3.
     QuestionAnswered {
         /// Event time.
         at: DateTime<Utc>,
+        /// rein closed the question without the person: it timed out, the
+        /// subagent that asked was cleaned up, or a restart ended it
+        /// (ADR-151). Such a closure does not end a snooze.
+        #[serde(default, skip_serializing_if = "is_false")]
+        automatic: bool,
     },
     /// A turn finished.
     TurnCompleted {
@@ -1564,8 +1601,8 @@ impl ThreadEvent {
             | Self::Rewound { at, .. }
             | Self::ApprovalRequested { at }
             | Self::ApprovalResolved { at }
-            | Self::QuestionAsked { at }
-            | Self::QuestionAnswered { at }
+            | Self::QuestionAsked { at, .. }
+            | Self::QuestionAnswered { at, .. }
             | Self::TurnCompleted { at, .. }
             | Self::UsageLimitHit { at, .. }
             | Self::LimitAutoResumeSet { at, .. }
