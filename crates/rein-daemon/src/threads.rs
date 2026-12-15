@@ -1107,8 +1107,9 @@ struct Inner {
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
     /// Answers approvals a subagent on another computer asked (ADR-157).
     remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
-    /// Tells other computers of a revoke, when subagents run there.
-    peer_revoker: std::sync::OnceLock<Arc<dyn PeerGrantRevoker>>,
+    /// Asks the computer that vouched for a peer grant whether it still
+    /// stands, right before work under it is admitted (ADR-157).
+    peer_confirmer: std::sync::OnceLock<Arc<dyn PeerGrantConfirmer>>,
     /// What identifies and ends an agent's processes for a force stop
     /// (ADR-140); the machine's own unless a test installs another.
     agent_killer: std::sync::OnceLock<Arc<dyn crate::host_load::kill::AgentKiller>>,
@@ -2338,6 +2339,10 @@ fn automatic_continue_block(
 
 const REVOKED_GRANT_MESSAGE: &str =
     "the outside agent's access was revoked before this turn could run";
+/// Why work another computer vouched for did not run here (ADR-157).
+const PEER_GRANT_UNCONFIRMED_MESSAGE: &str = "the computer that asked for this work did not \
+     confirm its sign-in before it could run: the sign-in was revoked there, or the link to it \
+     dropped";
 /// Where the person re-approves the agent, when they still want the work.
 const REVOKED_GRANT_HINT: &str =
     "Approve the agent again in rein → Settings → Sharing & access, then send the message again";
@@ -3340,14 +3345,18 @@ pub trait RemoteApprovalSink: Send + Sync {
     ) -> Result<(), ManagerError>;
 }
 
-/// Tells the account's other computers that grants were revoked here
-/// (ADR-157), so the families they vouched for runs under those grants close
-/// before anything more is admitted there. The subagent supervisor
-/// implements it over the peer links.
+/// Confirms a grant another computer of the account vouched for (ADR-157).
+///
+/// Work under a `peer:` family is admitted only after the computer that sent
+/// it says, over a live link and right then, that the grant behind it still
+/// stands. That computer answers from its own grant store. The subagent
+/// supervisor implements it over the peer sessions.
 #[async_trait::async_trait]
-pub trait PeerGrantRevoker: Send + Sync {
-    /// `families` were revoked on this computer.
-    async fn revoked(&self, families: &[String]);
+pub trait PeerGrantConfirmer: Send + Sync {
+    /// Whether the computer that vouched for `family` confirms it now. A
+    /// link that is down, no answer within a short time, or any error is
+    /// `false`.
+    async fn confirm(&self, family: &str) -> bool;
 }
 
 /// The parent's id for a hand another computer's subagent raised. It is
@@ -3924,6 +3933,45 @@ impl Inner {
                 .get()
                 .and_then(|authority| authority.begin_delivery(&grant.family))
                 .map(Some),
+        }
+    }
+
+    /// [`Self::grant_admit`] for a prompt write, after a fresh confirmation
+    /// when the grant is another computer's (ADR-157).
+    ///
+    /// A `peer:` family is admitted only if it is still open here and the
+    /// computer that vouched for it confirms it, over a live link, now. A
+    /// refused or failed confirmation closes the family here, so nothing later
+    /// under it runs either. Work admitted before a revoke may finish, as it
+    /// does for this computer's own grants.
+    async fn grant_admit_confirmed(&self, grant: Option<&WorkGrant>) -> Option<Option<GrantWrite>> {
+        if let Some(grant) = grant
+            && is_peer_grant_family(&grant.family)
+        {
+            if !self.peer_grant_open(&grant.family) {
+                return None;
+            }
+            let confirmed = match self.peer_confirmer.get().cloned() {
+                Some(confirmer) => confirmer.confirm(&grant.family).await,
+                None => false,
+            };
+            if !confirmed {
+                self.peer_grants
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&grant.family);
+                return None;
+            }
+        }
+        self.grant_admit(grant)
+    }
+
+    /// The message a refused write's turn ends with: a peer grant is refused
+    /// when its computer could not confirm it, which is not always a revoke.
+    fn refused_grant_message(grant: Option<&WorkGrant>) -> &'static str {
+        match grant {
+            Some(grant) if is_peer_grant_family(&grant.family) => PEER_GRANT_UNCONFIRMED_MESSAGE,
+            _ => REVOKED_GRANT_MESSAGE,
         }
     }
 
@@ -5893,7 +5941,7 @@ impl ThreadManager {
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
             remote_approvals: std::sync::OnceLock::new(),
-            peer_revoker: std::sync::OnceLock::new(),
+            peer_confirmer: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
             force_stop_grace: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
@@ -6071,9 +6119,10 @@ impl ThreadManager {
         let _ = self.inner.remote_approvals.set(sink);
     }
 
-    /// Attaches what tells other computers of a revoke (ADR-157).
-    pub fn set_peer_revoker(&self, revoker: Arc<dyn PeerGrantRevoker>) {
-        let _ = self.inner.peer_revoker.set(revoker);
+    /// Attaches what confirms a peer grant with the computer that vouched
+    /// for it (ADR-157). Without one, work under a peer grant is refused.
+    pub fn set_peer_confirmer(&self, confirmer: Arc<dyn PeerGrantConfirmer>) {
+        let _ = self.inner.peer_confirmer.set(confirmer);
     }
 
     /// The approvals and questions waiting on `thread_id`, as a peer following
@@ -6768,6 +6817,17 @@ impl ThreadManager {
         self.inner.grant_allows(grant)
     }
 
+    /// [`Self::grant_allows`] for a token family alone: whether work under
+    /// `family` may run now. A computer answers another's confirmation of a
+    /// grant it sent with this (ADR-157).
+    pub fn grant_family_allows(&self, family: &str) -> bool {
+        self.inner.grant_allows(Some(&WorkGrant {
+            client_id: String::new(),
+            family: family.to_owned(),
+            ceiling: None,
+        }))
+    }
+
     /// The metering hub, when one has been attached.
     pub fn meter(&self) -> Option<Arc<MeterHub>> {
         self.inner.meter.get().cloned()
@@ -6916,11 +6976,6 @@ impl ThreadManager {
     pub async fn revoke_tool_tokens_for_families(&self, families: &[String]) -> usize {
         if families.is_empty() {
             return 0;
-        }
-        // Children on other computers sent under these grants: their
-        // computers close what they vouched for before admitting more.
-        if let Some(revoker) = self.inner.peer_revoker.get().cloned() {
-            revoker.revoked(families).await;
         }
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
@@ -9911,7 +9966,7 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self.inner.grant_admit(grant.as_ref()) {
+                    let steered = match self.inner.grant_admit_confirmed(grant.as_ref()).await {
                         Some(write_ticket) => {
                             let steered = guard
                                 .steer(UserInput {
@@ -9924,7 +9979,7 @@ impl ThreadManager {
                             steered
                         }
                         None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            REVOKED_GRANT_MESSAGE.into(),
+                            Inner::refused_grant_message(grant.as_ref()).into(),
                         ))),
                     };
                     drop(guard);
@@ -10847,7 +10902,7 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.grant_admit(grant.as_ref()) {
+                    match self.inner.grant_admit_confirmed(grant.as_ref()).await {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
                         Some(write_ticket) => {
@@ -10859,7 +10914,7 @@ impl ThreadManager {
                             steered
                         }
                         None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            REVOKED_GRANT_MESSAGE.into(),
+                            Inner::refused_grant_message(grant.as_ref()).into(),
                         ))),
                     }
                 }
@@ -19176,7 +19231,7 @@ impl Inner {
         // The ticket is held across the write, so a revoke that starts now
         // waits for this prompt and nothing under the grant reaches the agent
         // after it returns.
-        let Some(write_ticket) = self.grant_admit(dispatch.grant()) else {
+        let Some(write_ticket) = self.grant_admit_confirmed(dispatch.grant()).await else {
             drop(guard);
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
@@ -19432,7 +19487,7 @@ impl Inner {
                 .await;
         }
         let end = TurnEnd::failed(
-            REVOKED_GRANT_MESSAGE.into(),
+            Self::refused_grant_message(dispatch.grant()).into(),
             Some(REVOKED_GRANT_HINT.into()),
             false,
         );

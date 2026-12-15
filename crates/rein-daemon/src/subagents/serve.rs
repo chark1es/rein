@@ -8,14 +8,16 @@
 //! nesting depth and the budgets are this daemon's, the folder is one of this
 //! computer's projects or a new folder. The child runs in its parent's mode for
 //! the turn that asked, on every run (a follow-up's too), held only to this
-//! computer's own limit if one is set; a grant that turn ran under is honoured
-//! for that run alone, since this computer cannot check it again. The child is
-//! an ordinary thread on this computer, so its approvals ask on its own thread
-//! as well as on the parent's card.
+//! computer's own limit if one is set. A grant that turn ran under is vouched
+//! for that run alone, and work under it is admitted only once the parent's
+//! computer confirms the grant, over a live session, right before each prompt
+//! write (`confirm_grant`). The child is an ordinary thread on this computer,
+//! so its approvals ask on its own thread as well as on the parent's card.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -26,7 +28,7 @@ use rein_protocol::{
 use rein_transport::AppFrame;
 use rein_transport::server::SessionSender;
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use super::wire::{
     self, Incoming, RemoteFollowUp, RemoteNested, RemoteRespond, RemoteSpawn, RemoteState,
@@ -40,6 +42,9 @@ use crate::threads::NewThread;
 
 /// How many requests one peer session runs at once.
 const SESSION_CONCURRENCY: usize = 8;
+/// How long admitting work under a vouched grant waits for the parent's
+/// computer to confirm it (ADR-157). No answer by then is a refusal.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serves peer daemons' subagent sessions on this computer.
 #[derive(Clone)]
@@ -55,11 +60,14 @@ impl PeerSubagents {
 
     /// Serves one session from `origin` until it closes. `still_peer` is
     /// asked before every request, so a computer removed from the account
-    /// stops being answered at once.
+    /// stops being answered at once. `attached` says whether the session
+    /// still has a live transport path: a grant is confirmed over it only
+    /// while it does (ADR-157).
     pub async fn serve(
         &self,
         origin: RemoteOrigin,
         still_peer: Arc<dyn Fn() -> bool + Send + Sync>,
+        attached: Arc<dyn Fn() -> bool + Send + Sync>,
         sender: SessionSender,
         mut frames: mpsc::Receiver<AppFrame>,
     ) {
@@ -73,50 +81,49 @@ impl PeerSubagents {
         let mut views = manager.subscribe();
         let mut threads = manager.inner.threads.subscribe();
         let permits = Arc::new(tokio::sync::Semaphore::new(SESSION_CONCURRENCY));
-        let grants: Arc<SessionGrants> = Arc::default();
+        // The line this computer asks the parent's over, for as long as this
+        // session lasts and has a path (ADR-157).
+        let line = {
+            let sender = sender.clone();
+            let still_peer = Arc::clone(&still_peer);
+            Arc::new(PeerChannel::new(
+                Box::new(move |frame| sender.send(AppFrame::text(frame)).is_ok()),
+                Arc::new(move || still_peer() && attached()),
+            ))
+        };
+        manager.inner.open_channel(&origin.machine, &line);
         let mut calls = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 frame = frames.recv() => {
                     let Some(frame) = frame else { break };
-                    let Some(Incoming::Request { id, method, params }) =
-                        frame.as_text().and_then(wire::parse)
-                    else {
-                        continue;
+                    let (id, method, params) = match frame.as_text().and_then(wire::parse) {
+                        Some(Incoming::Request { id, method, params }) => (id, method, params),
+                        // The parent's answer to this computer's own question.
+                        Some(Incoming::Response { id, outcome }) => {
+                            line.answer(id, outcome);
+                            continue;
+                        }
+                        _ => continue,
                     };
                     if !still_peer() {
                         tracing::warn!(peer = %origin.machine, "closing a subagent session: the computer left the account");
                         sender.close();
                         break;
                     }
-                    // A revoke is applied here, before the next request is
-                    // read, so it is ordered against everything sent after it
-                    // and a run asked for before it is refused if not yet
-                    // admitted (ADR-157).
-                    if method == "revoke" {
-                        let outcome = decode::<wire::RemoteRevoke>(params)
-                            .map(|revoke| {
-                                manager.inner.revoke_peer_grants(&origin, &revoke.grant_refs);
-                                Value::Null
-                            })
-                            .map_err(|error| WireError::from(&error));
-                        let _ = sender.send(AppFrame::text(wire::response(id, outcome)));
-                        continue;
-                    }
-                    let (manager, origin, sender, watched, permits, grants) = (
+                    let (manager, origin, sender, watched, permits) = (
                         manager.clone(),
                         origin.clone(),
                         sender.clone(),
                         Arc::clone(&watched),
                         Arc::clone(&permits),
-                        Arc::clone(&grants),
                     );
                     calls.spawn(async move {
                         let _permit = permits
                             .acquire_owned()
                             .await
                             .expect("the session semaphore is never closed");
-                        let outcome = answer(&manager, &origin, &watched, &grants, &method, params)
+                        let outcome = answer(&manager, &origin, &watched, &method, params)
                             .await
                             .map_err(|error| WireError::from(&error));
                         // A new child's hands follow its answer, in order: one
@@ -194,51 +201,140 @@ impl PeerSubagents {
             }
         }
         calls.shutdown().await;
-        // The link is gone: grants vouched over it close, since a revoke
-        // could no longer reach this computer (ADR-157).
-        grants.close(&manager.inner);
+        // Nothing more is confirmed over this session; a question still
+        // waiting is refused now rather than at its timeout.
+        line.close();
         tracing::info!(peer = %origin.machine, "closed a subagent session");
     }
 }
 
-/// The grant families one peer session vouched for (ADR-157). They last no
-/// longer than the session: once its link drops, this computer can no longer
-/// hear of a revoke, so nothing not yet admitted runs under them.
-#[derive(Default)]
-pub(super) struct SessionGrants(std::sync::Mutex<SessionGrantsState>);
-
-#[derive(Default)]
-struct SessionGrantsState {
-    closed: bool,
-    families: HashSet<String>,
+/// What a grant family vouched for another computer's run is confirmed
+/// against (ADR-157): the computer that vouched, its child, and the grant's
+/// opaque reference.
+#[derive(Clone, Debug)]
+pub(super) struct PeerVouch {
+    origin: rein_protocol::HostId,
+    subagent: SubagentId,
+    grant_ref: Option<String>,
 }
 
-impl SessionGrants {
-    /// Keeps `family` with this session; false once the session closed.
-    fn keep(&self, family: &str) -> bool {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.closed {
-            return false;
+/// Where the answer to one question goes.
+type Answer = oneshot::Sender<Result<Value, WireError>>;
+
+/// One session a computer of the account opened to this one, as the line
+/// this computer asks that one over (ADR-157). Only `confirm_grant` travels
+/// this way.
+pub(super) struct PeerChannel {
+    send: Box<dyn Fn(String) -> bool + Send + Sync>,
+    /// The session has a live transport path and its computer is still one
+    /// of the account's.
+    live: Arc<dyn Fn() -> bool + Send + Sync>,
+    next_id: AtomicU64,
+    /// Questions waiting for their answer; `None` once the session ended.
+    pending: std::sync::Mutex<Option<HashMap<u64, Answer>>>,
+}
+
+impl PeerChannel {
+    pub(super) fn new(
+        send: Box<dyn Fn(String) -> bool + Send + Sync>,
+        live: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            send,
+            live,
+            next_id: AtomicU64::new(1),
+            pending: std::sync::Mutex::new(Some(HashMap::new())),
         }
-        state.families.insert(family.to_owned());
-        true
     }
 
-    /// Ends the session: every family it vouched for closes.
-    fn close(&self, inner: &Inner) {
-        let families = {
-            let mut state = self
-                .0
+    fn live(&self) -> bool {
+        (self.live)()
+            && self
+                .pending
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.closed = true;
-            std::mem::take(&mut state.families)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+    }
+
+    /// Asks the other computer `method` and waits up to `timeout`.
+    async fn ask(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        if !(self.live)() {
+            return Err("the session has no live path".into());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = oneshot::channel();
+        match self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            Some(pending) => pending.insert(id, reply),
+            None => return Err("the session closed".into()),
         };
-        for family in families {
-            inner.close_vouched(&family);
+        if !(self.send)(wire::request(id, method, params)) {
+            self.forget(id);
+            return Err("the session closed".into());
+        }
+        let outcome = tokio::time::timeout(timeout, answer).await;
+        self.forget(id);
+        match outcome {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(error))) => Err(error.message),
+            Ok(Err(_)) => Err("the session closed".into()),
+            Err(_) => Err(format!("no answer within {}s", timeout.as_secs())),
+        }
+    }
+
+    fn forget(&self, id: u64) {
+        if let Some(pending) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            pending.remove(&id);
+        }
+    }
+
+    /// The other computer answered question `id`.
+    pub(super) fn answer(&self, id: u64, outcome: Result<Value, WireError>) {
+        let waiting = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .and_then(|pending| pending.remove(&id));
+        if let Some(reply) = waiting {
+            let _ = reply.send(outcome);
+        }
+    }
+
+    /// The session ended: every question still waiting fails now.
+    pub(super) fn close(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+}
+
+/// Confirms vouched grants with the computers that vouched for them
+/// (ADR-157); installed on the thread manager by the supervisor.
+pub(super) struct GrantConfirm(Weak<Inner>);
+
+impl GrantConfirm {
+    pub(super) fn new(inner: &Arc<Inner>) -> Self {
+        Self(Arc::downgrade(inner))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::threads::PeerGrantConfirmer for GrantConfirm {
+    async fn confirm(&self, family: &str) -> bool {
+        match self.0.upgrade() {
+            Some(inner) => inner.confirm_peer_grant(family).await,
+            None => false,
         }
     }
 }
@@ -406,14 +502,13 @@ async fn answer(
     manager: &SubagentManager,
     origin: &RemoteOrigin,
     watched: &Arc<Mutex<Watched>>,
-    grants: &SessionGrants,
     method: &str,
     params: Value,
 ) -> Result<Value, SubagentError> {
     let state = match method {
         "spawn" => {
             let spawn: RemoteSpawn = decode(params)?;
-            let state = manager.inner.spawn_for_peer(origin, spawn, grants).await?;
+            let state = manager.inner.spawn_for_peer(origin, spawn).await?;
             watched.lock().await.follow(&state.view);
             to_value(&state)?
         }
@@ -446,9 +541,13 @@ async fn answer(
             let mode = peer_mode(runtime_mode, manager.inner.options.peer_mode_ceiling);
             let grant = manager
                 .inner
-                .vouch(origin, &subagent_id, grant.as_ref(), mode, grants)?;
+                .vouch(origin, &subagent_id, grant.as_ref(), mode);
             let family = grant.as_ref().map(|grant| grant.family.clone());
-            let authority = super::followup::RunAuthority { mode, grant };
+            let authority = super::followup::RunAuthority {
+                mode,
+                grant,
+                owns_grant: true,
+            };
             let followed = manager
                 .inner
                 .follow_up_here(&subagent_id, message, authority)
@@ -537,87 +636,134 @@ enum Folder {
 
 impl Inner {
     /// Opens a grant family for one run `origin` vouched for: the grant its
-    /// turn ran under, which this computer cannot check (ADR-157). Work under
-    /// it runs only until the run's turn ends; nothing later (a resume, a
-    /// restart's continuation) runs under it here. It also closes when
-    /// `origin` revokes the grant ([`Self::revoke_peer_grants`]) or the
-    /// session it came over ends; a grant `origin` already revoked is refused.
+    /// turn ran under, which only `origin` can check (ADR-157). Work under it
+    /// is admitted only after `origin` confirms the grant over a live session
+    /// right then ([`Self::confirm_peer_grant`]), and only until the run's
+    /// turn ends; nothing later (a resume, a restart's continuation) runs
+    /// under it here.
     fn vouch(
         &self,
         origin: &RemoteOrigin,
         subagent: &SubagentId,
         grant: Option<&wire::RemoteGrant>,
         mode: RuntimeMode,
-        session: &SessionGrants,
-    ) -> Result<Option<rein_protocol::WorkGrant>, SubagentError> {
-        let Some(grant) = grant else {
-            return Ok(None);
-        };
-        let refused = || SubagentError::Conflict(super::REVOKED_GRANT.into());
-        if let Some(name) = &grant.grant_ref
-            && self
-                .revoked_refs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&(origin.machine.clone(), name.clone()))
-        {
-            return Err(refused());
-        }
+    ) -> Option<rein_protocol::WorkGrant> {
+        let grant = grant?;
         let family = super::peer_grant_family(origin, subagent);
-        if !session.keep(&family) {
-            return Err(refused());
-        }
         self.threads.open_peer_grant(&family);
-        if let Some(name) = &grant.grant_ref {
-            let mut refs = self
-                .peer_refs
+        {
+            let mut vouches = self
+                .peer_vouches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Families that already closed (their run ended) are forgotten.
-            refs.retain(|family, _| self.threads.peer_grant_is_open(family));
-            refs.insert(family.clone(), (origin.machine.clone(), name.clone()));
+            vouches.retain(|family, _| self.threads.peer_grant_is_open(family));
+            vouches.insert(
+                family.clone(),
+                PeerVouch {
+                    origin: origin.machine.clone(),
+                    subagent: subagent.clone(),
+                    grant_ref: grant.grant_ref.clone(),
+                },
+            );
         }
-        Ok(Some(rein_protocol::WorkGrant {
+        Some(rein_protocol::WorkGrant {
             client_id: grant.client_id.clone(),
             family,
             ceiling: Some(mode),
-        }))
+        })
     }
 
     /// Closes a family [`Self::vouch`] opened.
     pub(super) fn close_vouched(&self, family: &str) {
         self.threads.close_peer_grant(family);
-        self.peer_refs
+        self.peer_vouches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(family);
     }
 
-    /// `origin` revoked the grants `grant_refs` name: every family vouched
-    /// under them closes, so a run not yet admitted is refused (one already
-    /// running may finish, as locally), and a later run under them is refused.
-    pub(super) fn revoke_peer_grants(&self, origin: &RemoteOrigin, grant_refs: &[String]) {
-        {
-            let mut revoked = self
-                .revoked_refs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for name in grant_refs {
-                revoked.insert((origin.machine.clone(), name.clone()));
-            }
+    /// Keeps `channel` as a line to `origin` while it lives.
+    pub(super) fn open_channel(&self, origin: &rein_protocol::HostId, channel: &Arc<PeerChannel>) {
+        let mut channels = self
+            .peer_channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for lines in channels.values_mut() {
+            lines.retain(|line| line.strong_count() > 0);
         }
-        let closing: Vec<String> = self
-            .peer_refs
+        channels.retain(|_, lines| !lines.is_empty());
+        channels
+            .entry(origin.clone())
+            .or_default()
+            .push(Arc::downgrade(channel));
+    }
+
+    /// `origin`'s sessions that can carry a question now, newest first.
+    fn live_channels(&self, origin: &rein_protocol::HostId) -> Vec<Arc<PeerChannel>> {
+        let channels = self
+            .peer_channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        channels
+            .get(origin)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .rev()
+                    .filter_map(Weak::upgrade)
+                    .filter(|line| line.live())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the computer that vouched for `family` confirms, now, that
+    /// the grant behind it still stands (ADR-157). It is asked over one of
+    /// its sessions with a live path; a computer with none, an answer that
+    /// does not come within [`CONFIRM_TIMEOUT`], an older computer that sent
+    /// no grant reference, or any error is a refusal.
+    pub(super) async fn confirm_peer_grant(&self, family: &str) -> bool {
+        let vouch = self
+            .peer_vouches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|(_, (machine, name))| machine == &origin.machine && grant_refs.contains(name))
-            .map(|(family, _)| family.clone())
-            .collect();
-        for family in closing {
-            tracing::info!(peer = %origin.machine, "closing a grant another computer revoked");
-            self.close_vouched(&family);
+            .get(family)
+            .cloned();
+        let Some(vouch) = vouch else {
+            return false;
+        };
+        let Some(grant_ref) = vouch.grant_ref else {
+            tracing::info!(
+                peer = %vouch.origin,
+                "refused work under another computer's grant it cannot confirm; update rein there"
+            );
+            return false;
+        };
+        let params = serde_json::to_value(wire::RemoteConfirm {
+            subagent_id: vouch.subagent.clone(),
+            grant_ref,
+        })
+        .unwrap_or(Value::Null);
+        for line in self.live_channels(&vouch.origin) {
+            match line
+                .ask("confirm_grant", params.clone(), CONFIRM_TIMEOUT)
+                .await
+            {
+                Ok(answer) => {
+                    let allowed = answer.get("allowed").and_then(Value::as_bool) == Some(true);
+                    if !allowed {
+                        tracing::info!(peer = %vouch.origin, "another computer did not confirm its grant");
+                    }
+                    return allowed;
+                }
+                Err(reason) => {
+                    tracing::debug!(peer = %vouch.origin, %reason, "a grant confirmation got no answer");
+                }
+            }
         }
+        tracing::info!(peer = %vouch.origin, "refused work under a grant: no live session to confirm it");
+        false
     }
 
     /// Whether the record `id` is a child `origin` asked for.
@@ -790,7 +936,6 @@ impl Inner {
         self: &Arc<Self>,
         origin: &RemoteOrigin,
         spawn: RemoteSpawn,
-        session: &SessionGrants,
     ) -> Result<RemoteState, SubagentError> {
         // The id names this computer's records and folders: only a canonical
         // one is taken from another computer.
@@ -865,15 +1010,7 @@ impl Inner {
         let subagent_id = spawn.subagent_id.clone();
         let child_thread_id = ThreadId::new_uuid_v7();
         let host = self.threads.local_host();
-        // Vouched before anything is set up, so a grant the other computer
-        // already revoked starts nothing here.
-        let grant = self.vouch(
-            origin,
-            &subagent_id,
-            spawn.grant.as_ref(),
-            runtime_mode,
-            session,
-        )?;
+        let grant = self.vouch(origin, &subagent_id, spawn.grant.as_ref(), runtime_mode);
         let family = grant.as_ref().map(|grant| grant.family.clone());
         let setup = self
             .peer_setup(&folder, spawn.isolation, &subagent_id)
@@ -945,7 +1082,7 @@ impl Inner {
                     token_base: 0,
                     run_since: None,
                     run_grant: family.clone(),
-                    sent_grant: None,
+                    sent_family: None,
                     run_from: None,
                 },
             );
@@ -1431,7 +1568,7 @@ mod tests {
                 token_base: 0,
                 run_since: None,
                 run_grant: None,
-                sent_grant: None,
+                sent_family: None,
                 run_from: None,
             },
         );
@@ -1532,22 +1669,77 @@ mod tests {
         (manager, data, home, project)
     }
 
+    /// The parent's computer as this one's line to it sees it (ADR-157): it
+    /// answers every `confirm_grant` with `allowed`, while `live` says the
+    /// session has a path, and keeps what it was asked.
+    struct Origin {
+        line: Arc<PeerChannel>,
+        allowed: Arc<std::sync::atomic::AtomicBool>,
+        live: Arc<std::sync::atomic::AtomicBool>,
+        asked: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl Origin {
+        fn asked(&self) -> Vec<Value> {
+            self.asked.lock().expect("asked").clone()
+        }
+    }
+
+    /// Opens a line from `manager`'s computer to the laptop.
+    fn origin_line(manager: &SubagentManager, allowed: bool) -> Origin {
+        use std::sync::atomic::AtomicBool;
+        let allowed = Arc::new(AtomicBool::new(allowed));
+        let live = Arc::new(AtomicBool::new(true));
+        let asked: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let slot: Arc<std::sync::OnceLock<Weak<PeerChannel>>> = Arc::default();
+        let line = {
+            let (allowed, asked, slot) =
+                (Arc::clone(&allowed), Arc::clone(&asked), Arc::clone(&slot));
+            let live = Arc::clone(&live);
+            Arc::new(PeerChannel::new(
+                Box::new(move |frame| {
+                    let Some(Incoming::Request { id, method, params }) = wire::parse(&frame) else {
+                        return false;
+                    };
+                    assert_eq!(method, "confirm_grant");
+                    asked.lock().expect("asked").push(params);
+                    if let Some(line) = slot.get().and_then(Weak::upgrade) {
+                        let answer = allowed.load(Ordering::SeqCst);
+                        line.answer(id, Ok(serde_json::json!({ "allowed": answer })));
+                    }
+                    true
+                }),
+                Arc::new(move || live.load(Ordering::SeqCst)),
+            ))
+        };
+        let _ = slot.set(Arc::downgrade(&line));
+        manager.inner.open_channel(&laptop().machine, &line);
+        Origin {
+            line,
+            allowed,
+            live,
+            asked,
+        }
+    }
+
     /// A grant the parent's turn ran under is honoured for the run it sent,
-    /// and closed when that run's turn ends: this computer cannot check it,
-    /// so nothing later (a resume, a restart's continuation) runs under it.
+    /// once the parent's computer confirms it, and closed when that run's
+    /// turn ends: nothing later (a resume, a restart's continuation) runs
+    /// under it.
     #[tokio::test]
     async fn a_vouched_grant_lasts_only_for_the_run_it_was_sent_with() {
         let (manager, _data, _home, _project) =
             peer_host(super::super::SubagentOptions::default()).await;
+        let origin = origin_line(&manager, true);
         let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
         spawn.grant = Some(wire::RemoteGrant {
             client_id: "client".into(),
-            grant_ref: None,
+            grant_ref: Some("ref-0".into()),
         });
         let id = spawn.subagent_id.clone();
         let state = manager
             .inner
-            .spawn_for_peer(&laptop(), spawn, &SessionGrants::default())
+            .spawn_for_peer(&laptop(), spawn)
             .await
             .expect("spawn");
         let family = manager
@@ -1561,9 +1753,14 @@ mod tests {
             .wait(&id, Duration::from_secs(10))
             .await
             .expect("wait");
-        // The run itself was let through under the vouched grant.
+        // The run itself was let through under the vouched grant, after the
+        // laptop confirmed it, naming the child and the grant.
         assert_eq!(view.state, SubagentState::Completed, "{view:?}");
         assert!(state.view.child_thread_id.is_some());
+        let asked = origin.asked();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["subagent_id"], id.as_str());
+        assert_eq!(asked[0]["grant_ref"], "ref-0");
         let grant = rein_protocol::WorkGrant {
             client_id: "client".into(),
             family: family.expect("the run held a grant family"),
@@ -1578,28 +1775,21 @@ mod tests {
 
     /// A spawn under `grant_ref` whose harness has not started yet, so its
     /// prompt is not written; returns its id once its grant is vouched.
-    async fn held_spawn(
-        manager: &SubagentManager,
-        session: Arc<SessionGrants>,
-        grant_ref: &str,
-    ) -> SubagentId {
+    async fn held_spawn(manager: &SubagentManager, grant_ref: Option<&str>) -> SubagentId {
         let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
         spawn.grant = Some(wire::RemoteGrant {
             client_id: "client".into(),
-            grant_ref: Some(grant_ref.into()),
+            grant_ref: grant_ref.map(str::to_owned),
         });
         let id = spawn.subagent_id.clone();
         let spawning = manager.clone();
         tokio::spawn(async move {
-            let _ = spawning
-                .inner
-                .spawn_for_peer(&laptop(), spawn, &session)
-                .await;
+            let _ = spawning.inner.spawn_for_peer(&laptop(), spawn).await;
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while manager
             .inner
-            .peer_refs
+            .peer_vouches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty()
@@ -1610,7 +1800,7 @@ mod tests {
         id
     }
 
-    /// The run ended without its prompt reaching the harness.
+    /// The run ended without its prompt reaching the harness, and says why.
     async fn refused_before_writing(manager: &SubagentManager, id: &SubagentId) {
         let view = manager
             .wait(id, Duration::from_secs(10))
@@ -1618,92 +1808,239 @@ mod tests {
             .expect("wait");
         assert!(view.is_terminal(), "{view:?}");
         assert_ne!(view.state, SubagentState::Completed, "{view:?}");
-        let said = view
-            .result
-            .as_ref()
-            .map(|result| result.text.clone())
-            .unwrap_or_default();
+        let result = view.result.clone().unwrap_or_default();
         assert!(
-            !said.contains("echo"),
-            "the prompt reached the harness: {said}"
+            !result.text.contains("echo"),
+            "the prompt reached the harness: {}",
+            result.text
         );
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("did not confirm"), "{error}");
     }
 
     /// The parent's computer revokes the grant after the run was sent but
-    /// before its prompt was written: the write is refused.
+    /// before its prompt was written: the confirmation right before the write
+    /// says no, and the write is refused.
     #[tokio::test]
-    async fn a_revoke_after_dispatch_refuses_the_first_write() {
+    async fn a_revoke_after_dispatch_is_refused_at_the_confirm() {
         let (claude, gate) = rein_harness::FakeHarness::new().with_start_gate();
         let (manager, _data, _home, _project) =
             peer_host_with(super::super::SubagentOptions::default(), claude).await;
-        let id = held_spawn(&manager, Arc::default(), "ref-1").await;
-        manager
-            .inner
-            .revoke_peer_grants(&laptop(), &["ref-1".to_owned()]);
+        let origin = origin_line(&manager, true);
+        let id = held_spawn(&manager, Some("ref-1")).await;
+        // Revoked on the laptop while the first write is held.
+        origin.allowed.store(false, Ordering::SeqCst);
         gate.release();
         refused_before_writing(&manager, &id).await;
-        // A run sent later under the same grant is refused before anything
-        // is set up, whatever order the two requests ran in.
-        let mut again = peer_spawn("api", SubagentIsolation::Shared);
-        again.grant = Some(wire::RemoteGrant {
-            client_id: "client".into(),
-            grant_ref: Some("ref-1".into()),
-        });
-        let later = again.subagent_id.clone();
-        let error = manager
-            .inner
-            .spawn_for_peer(&laptop(), again, &SessionGrants::default())
-            .await
-            .expect_err("refused");
-        assert!(error.to_string().contains("revoked"), "{error}");
-        assert!(manager.get(&later).await.is_none());
-        // Another computer's revoke of the same name closes nothing of this
-        // one's, and this one's other grants stay usable.
-        let other = RemoteOrigin {
-            machine: rein_protocol::HostId::new("host_other"),
-            machine_name: "Other".into(),
-        };
-        manager
-            .inner
-            .revoke_peer_grants(&other, &["ref-2".to_owned()]);
-        let mut fine = peer_spawn("api", SubagentIsolation::Shared);
-        fine.grant = Some(wire::RemoteGrant {
-            client_id: "client".into(),
-            grant_ref: Some("ref-2".into()),
-        });
-        manager
-            .inner
-            .spawn_for_peer(&laptop(), fine, &SessionGrants::default())
-            .await
-            .expect("a grant this computer did not revoke");
+        assert_eq!(origin.asked().len(), 1, "asked once, at the write");
     }
 
-    /// The link drops before the prompt is written: this computer can no
-    /// longer hear of a revoke, so the run's grant closes and the write is
-    /// refused; nothing more is vouched over that session.
+    /// The session's transport path is gone (it may still resume, so the
+    /// session itself is not closed): nothing can be confirmed over it, so the
+    /// write is refused without asking.
     #[tokio::test]
-    async fn a_dropped_link_closes_what_it_vouched_for() {
+    async fn a_detached_transport_refuses_the_write() {
         let (claude, gate) = rein_harness::FakeHarness::new().with_start_gate();
         let (manager, _data, _home, _project) =
             peer_host_with(super::super::SubagentOptions::default(), claude).await;
-        let session: Arc<SessionGrants> = Arc::default();
-        let id = held_spawn(&manager, Arc::clone(&session), "ref-3").await;
-        session.close(&manager.inner);
+        let origin = origin_line(&manager, true);
+        let id = held_spawn(&manager, Some("ref-2")).await;
+        origin.live.store(false, Ordering::SeqCst);
         gate.release();
         refused_before_writing(&manager, &id).await;
-        let mut late = peer_spawn("api", SubagentIsolation::Shared);
-        late.grant = Some(wire::RemoteGrant {
-            client_id: "client".into(),
-            grant_ref: Some("ref-4".into()),
-        });
-        assert!(
+        assert!(origin.asked().is_empty(), "nothing travels a dead path");
+    }
+
+    /// An older computer that sends no grant reference cannot be asked, so
+    /// work under its grant is refused.
+    #[tokio::test]
+    async fn a_grant_without_a_reference_is_refused() {
+        let (claude, gate) = rein_harness::FakeHarness::new().with_start_gate();
+        let (manager, _data, _home, _project) =
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
+        let origin = origin_line(&manager, true);
+        let id = held_spawn(&manager, None).await;
+        gate.release();
+        refused_before_writing(&manager, &id).await;
+        assert!(origin.asked().is_empty());
+    }
+
+    /// Every admission asks afresh: a session that lost its path confirms
+    /// nothing, the session the laptop reconnects with is asked anew, and an
+    /// earlier yes is never reused.
+    #[tokio::test]
+    async fn a_reconnect_needs_a_fresh_confirm() {
+        let (manager, _data, _home, _project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let grant = manager
+            .inner
+            .vouch(
+                &laptop(),
+                &SubagentId::new_uuid_v7(),
+                Some(&wire::RemoteGrant {
+                    client_id: "client".into(),
+                    grant_ref: Some("ref-3".into()),
+                }),
+                RuntimeMode::FullAccess,
+            )
+            .expect("vouched");
+        let first = origin_line(&manager, true);
+        assert!(manager.inner.confirm_peer_grant(&grant.family).await);
+        assert_eq!(first.asked().len(), 1);
+        // The path drops: nothing is confirmed, and the first line is not
+        // asked again.
+        first.live.store(false, Ordering::SeqCst);
+        assert!(!manager.inner.confirm_peer_grant(&grant.family).await);
+        assert_eq!(first.asked().len(), 1);
+        // The laptop comes back on a new session, which is asked afresh.
+        let second = origin_line(&manager, true);
+        assert!(manager.inner.confirm_peer_grant(&grant.family).await);
+        assert_eq!(second.asked().len(), 1);
+        // It is asked every time, so a revoke there is heard at once.
+        second.allowed.store(false, Ordering::SeqCst);
+        assert!(!manager.inner.confirm_peer_grant(&grant.family).await);
+        assert_eq!(second.asked().len(), 2);
+        // A session that ended fails a question at once.
+        second.line.close();
+        assert!(!manager.inner.confirm_peer_grant(&grant.family).await);
+        assert_eq!(second.asked().len(), 2);
+    }
+
+    /// A parent thread on this computer, for helpers a peer's child starts.
+    async fn local_parent(manager: &SubagentManager, project: &Path) -> ThreadId {
+        manager
+            .inner
+            .threads
+            .create_thread(NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: manager.inner.threads.local_host(),
+                harness: rein_protocol::HarnessKind::ClaudeCode,
+                agent_id: None,
+                workspace_path: project.display().to_string(),
+                model: "default".into(),
+                prompt: "the peer's child".into(),
+                attachments: Vec::new(),
+                runtime_mode: RuntimeMode::FullAccess,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("parent")
+            .thread_id
+    }
+
+    fn helper_request(
+        parent: &ThreadId,
+        host: Option<&str>,
+    ) -> rein_protocol::SpawnSubagentRequest {
+        rein_protocol::SpawnSubagentRequest {
+            parent_thread: parent.clone(),
+            task: "help".into(),
+            harness: Some(rein_protocol::HarnessKind::ClaudeCode),
+            host: host.map(rein_protocol::HostId::new),
+            workspace: None,
+            model: None,
+            reasoning_effort: None,
+            fast: None,
+            isolation: SubagentIsolation::Shared,
+            context: Default::default(),
+            budget: Default::default(),
+        }
+    }
+
+    /// A grant this computer vouched for the laptop's child `child`.
+    fn vouched_for(manager: &SubagentManager, child: &SubagentId) -> rein_protocol::WorkGrant {
+        manager
+            .inner
+            .vouch(
+                &laptop(),
+                child,
+                Some(&wire::RemoteGrant {
+                    client_id: "client".into(),
+                    grant_ref: Some("ref-c".into()),
+                }),
+                RuntimeMode::FullAccess,
+            )
+            .expect("vouched")
+    }
+
+    /// No chains: a child running here under the laptop's grant cannot send
+    /// work on to a third computer, but may still start helpers here.
+    #[tokio::test]
+    async fn a_peer_child_cannot_delegate_to_another_computer() {
+        let (manager, _data, _home, project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let _origin = origin_line(&manager, true);
+        let parent = local_parent(&manager, &project).await;
+        let grant = vouched_for(&manager, &SubagentId::new_uuid_v7());
+        let admission = |grant: &rein_protocol::WorkGrant| rein_mcp::provider::ToolAdmission {
+            turn_id: None,
+            grant: Some(grant.clone()),
+        };
+        let error = manager
+            .spawn_admitted(helper_request(&parent, Some("host_nas")), admission(&grant))
+            .await
+            .expect_err("no chains");
+        assert!(error.to_string().contains("cannot send work on"), "{error}");
+        let helper = manager
+            .spawn_admitted(helper_request(&parent, None), admission(&grant))
+            .await
+            .expect("a helper here");
+        let done = manager
+            .wait(&helper.subagent_id, Duration::from_secs(10))
+            .await
+            .expect("wait");
+        assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    }
+
+    /// A peer's child that follows up its local helper twice in one turn
+    /// keeps its own grant: the helper inherits it but never owns it, so the
+    /// helper's run ending leaves it open, and the child can still delegate.
+    #[tokio::test]
+    async fn helper_follow_ups_leave_the_peer_childs_grant_open() {
+        let (manager, _data, _home, project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let _origin = origin_line(&manager, true);
+        let parent = local_parent(&manager, &project).await;
+        let grant = vouched_for(&manager, &SubagentId::new_uuid_v7());
+        let admission = || rein_mcp::provider::ToolAdmission {
+            turn_id: None,
+            grant: Some(grant.clone()),
+        };
+        let helper = manager
+            .spawn_admitted(helper_request(&parent, None), admission())
+            .await
+            .expect("a helper");
+        let id = helper.subagent_id.clone();
+        manager
+            .wait(&id, Duration::from_secs(10))
+            .await
+            .expect("first run");
+        for round in ["again", "once more"] {
             manager
-                .inner
-                .spawn_for_peer(&laptop(), late, &session)
+                .follow_up(&id, round, Some(admission()))
                 .await
-                .is_err(),
-            "a closed session vouches for nothing"
+                .unwrap_or_else(|error| panic!("follow-up {round}: {error}"));
+            let done = manager
+                .wait(&id, Duration::from_secs(10))
+                .await
+                .expect("wait");
+            assert_eq!(done.state, SubagentState::Completed, "{round}: {done:?}");
+        }
+        assert!(
+            manager.inner.threads.grant_allows(Some(&grant)),
+            "the peer child's grant is still open"
         );
+        manager
+            .spawn_admitted(helper_request(&parent, None), admission())
+            .await
+            .expect("the child can still delegate");
     }
 
     /// A peer's id names folders here, so a malformed one is refused before
@@ -1717,7 +2054,7 @@ mod tests {
             spawn.subagent_id = SubagentId::new(id);
             let error = manager
                 .inner
-                .spawn_for_peer(&laptop(), spawn, &SessionGrants::default())
+                .spawn_for_peer(&laptop(), spawn)
                 .await
                 .expect_err("refused");
             assert!(matches!(error, SubagentError::Invalid(_)), "{id}: {error}");
@@ -1740,18 +2077,13 @@ mod tests {
         git(&project, &["add", "README.md"]);
         git(&project, &["commit", "-q", "-m", "init"]);
         let origin = laptop();
-        let session = SessionGrants::default();
         let (first, second) = tokio::join!(
-            manager.inner.spawn_for_peer(
-                &origin,
-                peer_spawn("api", SubagentIsolation::Worktree),
-                &session
-            ),
-            manager.inner.spawn_for_peer(
-                &origin,
-                peer_spawn("api", SubagentIsolation::Worktree),
-                &session
-            ),
+            manager
+                .inner
+                .spawn_for_peer(&origin, peer_spawn("api", SubagentIsolation::Worktree)),
+            manager
+                .inner
+                .spawn_for_peer(&origin, peer_spawn("api", SubagentIsolation::Worktree)),
         );
         let (first, second) = (first.expect("first"), second.expect("second"));
         assert_ne!(first.view.branch, second.view.branch);
@@ -1767,11 +2099,7 @@ mod tests {
         .await;
         let state = manager
             .inner
-            .spawn_for_peer(
-                &laptop(),
-                peer_spawn("api", SubagentIsolation::Shared),
-                &SessionGrants::default(),
-            )
+            .spawn_for_peer(&laptop(), peer_spawn("api", SubagentIsolation::Shared))
             .await
             .expect("spawn");
         let child = state.view.child_thread_id.expect("child");

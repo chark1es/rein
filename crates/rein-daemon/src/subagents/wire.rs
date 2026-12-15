@@ -11,6 +11,8 @@
 //! child host -> parent   {"id": 1, "result": RemoteState}
 //! child host -> parent   {"method": "updated", "params": {"view": SubagentView, "nested": RemoteNested}}
 //! child host -> parent   {"method": "approvals", "params": RemoteApprovals}
+//! child host -> parent   {"id": 1, "method": "confirm_grant", "params": RemoteConfirm}
+//! parent -> child host   {"id": 1, "result": {"allowed": true}}
 //! ```
 //!
 //! Requests are `spawn`, `get`, `cancel`, `respond`, `watch`, `follow_up`
@@ -20,6 +22,11 @@
 //! for every subagent this session spawned or watches, so the parent never
 //! polls. A computer without `follow_up` or `stop_nested` answers that it does
 //! not know the request, which the parent reports as "update rein there".
+//!
+//! The one request the other way is `confirm_grant`: before the child's
+//! computer admits work a grant vouches for, it asks the parent's computer,
+//! over this session, whether that grant still stands. Its ids count on
+//! their own; a frame with a `method` is always a request.
 
 use rein_protocol::{
     ApprovalDecision, HarnessKind, NativeSubagent, RuntimeMode, SubagentBudget, SubagentContext,
@@ -131,30 +138,34 @@ pub struct RemoteNested {
 pub struct RemoteGrant {
     /// The grant's public client id.
     pub client_id: String,
-    /// An opaque name for the token family ([`grant_ref`]), so a later
-    /// `revoke` can name it without the family leaving the parent's computer.
-    /// Absent from an older computer.
+    /// An opaque name for the token family ([`grant_ref`]), so the child's
+    /// computer can ask the parent's to confirm it (`confirm_grant`) without
+    /// the family leaving the parent's computer. Absent from an older
+    /// computer, whose grant then cannot be confirmed and is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_ref: Option<String>,
 }
 
 /// The opaque name a grant family travels under: a hash, so the other
-/// computer can match a revoke to the runs it vouched for without learning
-/// the family.
+/// computer can ask after the grant (`confirm_grant`) without learning the
+/// family.
 pub fn grant_ref(family: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(format!("rein-peer-grant:{family}").as_bytes());
     hex::encode(&digest[..16])
 }
 
-/// `revoke`: grants revoked on the parent's computer. The child's computer
-/// closes every family it vouched for under them, so nothing not yet
-/// admitted runs. Sent on the same ordered link as every request, and
-/// answered before any request sent after it.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RemoteRevoke {
-    /// The revoked grants, by [`grant_ref`].
-    pub grant_refs: Vec<String>,
+/// `confirm_grant`, asked by the child's computer of the parent's: does the
+/// grant this child's current run was sent under still stand? Asked over the
+/// session the parent opened, right before work under the grant is admitted
+/// there; answered `{"allowed": bool}` from the parent's own grant store
+/// (ADR-157). No answer in time, or no live session, counts as no.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteConfirm {
+    /// The child, as the parent's computer knows it.
+    pub subagent_id: SubagentId,
+    /// The grant, by [`grant_ref`].
+    pub grant_ref: String,
 }
 
 /// A follow-up message for a finished child.

@@ -49,6 +49,12 @@ pub(super) struct RunAuthority {
     pub(super) mode: RuntimeMode,
     /// The outside grant the calling turn ran under, when one did.
     pub(super) grant: Option<WorkGrant>,
+    /// Whether this run owns `grant`: true only for a family this computer
+    /// just vouched for another computer's follow-up of this very child
+    /// (ADR-157). A follow-up that merely inherits a family (a peer child
+    /// following up its local helper) never adopts it, so the helper's run
+    /// ending does not close its parent's grant.
+    pub(super) owns_grant: bool,
 }
 
 impl SubagentManager {
@@ -98,8 +104,13 @@ impl SubagentManager {
         let authority = RunAuthority {
             mode: super::inherited_mode(parent.runtime_mode, grant.as_ref()),
             grant,
+            owns_grant: false,
         };
         if remote {
+            // No chains (ADR-157): see `NO_CHAINS`.
+            if super::is_peer_grant(authority.grant.as_ref()) {
+                return Err(SubagentError::Conflict(super::NO_CHAINS.into()));
+            }
             return self
                 .inner
                 .follow_up_remote(subagent_id, message, authority)
@@ -272,9 +283,12 @@ impl Inner {
                 .await
                 .map_err(SubagentError::from)?;
         }
+        // Only a family vouched for this run is this record's to close; an
+        // inherited one belongs to the run that vouched for it.
         let vouched = authority
             .grant
             .as_ref()
+            .filter(|_| authority.owns_grant)
             .map(|grant| grant.family.clone())
             .filter(|family| crate::threads::is_peer_grant_family(family));
 

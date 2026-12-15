@@ -645,6 +645,12 @@ impl McpService {
                         machine_name: name,
                     },
                     still_peer,
+                    // The transport's own signal: a session whose last path
+                    // dropped confirms no grant, even while it may resume.
+                    {
+                        let liveness = liveness.clone();
+                        Arc::new(move || liveness.attached())
+                    },
                     sender,
                     frames,
                 )

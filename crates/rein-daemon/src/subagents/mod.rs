@@ -200,12 +200,14 @@ struct Inner {
     /// Bounded ([`NativesCache`]): an entry it drops is read again.
     natives: Mutex<NativesCache>,
     /// On the child's computer, each grant family vouched for another
-    /// computer's run, by the origin and the grant it names (ADR-157), so a
-    /// `revoke` from that computer closes it.
-    peer_refs: std::sync::Mutex<HashMap<String, (rein_protocol::HostId, String)>>,
-    /// Grants other computers revoked, by origin and grant: a run they ask
-    /// for later under one is refused, whatever order the requests ran in.
-    revoked_refs: std::sync::Mutex<std::collections::HashSet<(rein_protocol::HostId, String)>>,
+    /// computer's run, with what that computer is asked to confirm before
+    /// work under it is admitted (ADR-157).
+    peer_vouches: std::sync::Mutex<HashMap<String, serve::PeerVouch>>,
+    /// The live sessions each computer of the account opened to this one,
+    /// over which a vouched grant is confirmed (ADR-157). A session that
+    /// ended leaves a dead entry, pruned on the next registration.
+    peer_channels:
+        std::sync::Mutex<HashMap<rein_protocol::HostId, Vec<std::sync::Weak<serve::PeerChannel>>>>,
     /// Threads whose subagents changed: the child that holds them is sent
     /// again with its nested rows (the watcher drains it).
     holders: tokio::sync::mpsc::UnboundedSender<ThreadId>,
@@ -265,10 +267,11 @@ struct Record {
     /// open while the run lasts. Never stored: after a restart this
     /// computer cannot vouch for it, so later work under it is refused.
     run_grant: Option<String>,
-    /// On the parent's computer, the grant (by [`wire::grant_ref`]) the
-    /// child's current run on another computer was sent under, so revoking
-    /// it reaches that computer (ADR-157). Never stored.
-    sent_grant: Option<String>,
+    /// On the parent's computer, the grant family the child's current run on
+    /// another computer was sent under (only its [`wire::grant_ref`]
+    /// travels), so that computer's confirmation asks after this grant
+    /// (ADR-157). Never stored: after a restart here, nothing is confirmed.
+    sent_family: Option<String>,
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
@@ -354,7 +357,7 @@ impl SubagentManager {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         let (holders, holders_rx) = tokio::sync::mpsc::unbounded_channel();
-        Self {
+        let manager = Self {
             inner: Arc::new(Inner {
                 threads,
                 catalog,
@@ -371,12 +374,19 @@ impl SubagentManager {
                 models: std::sync::OnceLock::new(),
                 here: std::sync::OnceLock::new(),
                 natives: Mutex::new(NativesCache::default()),
-                peer_refs: std::sync::Mutex::new(HashMap::new()),
-                revoked_refs: std::sync::Mutex::new(std::collections::HashSet::new()),
+                peer_vouches: std::sync::Mutex::new(HashMap::new()),
+                peer_channels: std::sync::Mutex::new(HashMap::new()),
                 holders,
                 holders_rx: std::sync::Mutex::new(Some(holders_rx)),
             }),
-        }
+        };
+        // Work another computer vouched for is admitted only once that
+        // computer confirms it over a live session (ADR-157).
+        manager
+            .inner
+            .threads
+            .set_peer_confirmer(Arc::new(serve::GrantConfirm::new(&manager.inner)));
+        manager
     }
 
     /// Lets the supervisor read the harnesses' model lists: a spawn's model,
@@ -858,7 +868,7 @@ impl Inner {
                 token_base: stored.token_base,
                 run_since: stored.run_since_ms,
                 run_grant: None,
-                sent_grant: None,
+                sent_family: None,
                 run_from: stored.run_from_seq,
             };
             if let Some(remote) = record.view.remote.as_mut() {
@@ -978,6 +988,11 @@ impl Inner {
         if let Some(host) = &request.host
             && host != &parent.host
         {
+            // No chains: work vouched for by another computer stays on this
+            // one, so that computer's confirmation covers all of it.
+            if is_peer_grant(admission.grant.as_ref()) {
+                return Err(SubagentError::Conflict(NO_CHAINS.into()));
+            }
             return self
                 .spawn_remote(request, parent, depth, harness, admission)
                 .await;
@@ -1128,7 +1143,7 @@ impl Inner {
                     token_base: 0,
                     run_since: None,
                     run_grant: None,
-                    sent_grant: None,
+                    sent_family: None,
                     run_from: None,
                 },
             );
@@ -1932,6 +1947,17 @@ fn peer_grant_family(origin: &RemoteOrigin, subagent: &SubagentId) -> String {
         subagent,
         uuid::Uuid::now_v7().simple()
     )
+}
+
+/// Why a child running here for another computer under that computer's
+/// sign-in cannot send work on to a third (ADR-157).
+const NO_CHAINS: &str = "this subagent runs here for another computer under that computer's \
+     sign-in, so it cannot send work on to another computer; run the helper on this computer, \
+     or delegate from the computer that asked";
+
+/// Whether `grant` is a sign-in another computer vouched for here.
+fn is_peer_grant(grant: Option<&rein_protocol::WorkGrant>) -> bool {
+    grant.is_some_and(|grant| crate::threads::is_peer_grant_family(&grant.family))
 }
 
 /// The refusal for work whose grant was revoked before it was sent.
