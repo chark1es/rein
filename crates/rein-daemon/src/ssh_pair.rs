@@ -519,22 +519,36 @@ struct SystemHost {
     /// The binary the registered service runs, when one is registered. The
     /// daemon starts again on that path, so the new binary is put there too.
     service_binary: Option<std::path::PathBuf>,
+    /// The home the start scripts run in; `None` is this login's own. A test
+    /// points it at a folder of its own.
+    home: Option<std::path::PathBuf>,
 }
 
 impl SystemHost {
     fn new(request: UpgradeRequest, target: &UpdateTarget) -> Result<Self> {
         let this = std::env::current_exe().context("find this reind")?;
+        Ok(Self::for_binary(this, request, target))
+    }
+
+    /// The host for `this` reind, started for `request`, and the service
+    /// `target` names.
+    fn for_binary(
+        this: std::path::PathBuf,
+        request: UpgradeRequest,
+        target: &UpdateTarget,
+    ) -> Self {
         let binary = request.install_to.clone().unwrap_or_else(|| this.clone());
         let service_binary = match &target.registered {
             RegisteredTarget::Runs { binary, .. } => Some(binary.clone()),
             RegisteredTarget::NotInstalled | RegisteredTarget::Unverified { .. } => None,
         };
-        Ok(Self {
+        Self {
             this,
             install_to: request.install_to,
             binary,
             service_binary,
-        })
+            home: None,
+        }
     }
 
     /// The binary the daemon runs once it starts again.
@@ -544,16 +558,19 @@ impl SystemHost {
 
     /// Runs `script` with `sh`, `binary` as `$1`, and the logs in `~/.rein`.
     fn sh(&self, script: &str, binary: &Path) -> Result<()> {
-        let status = std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        command
             .arg("-c")
             .arg(script)
             .arg("sh")
             .arg(binary)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .context("run sh")?;
+            .stderr(std::process::Stdio::null());
+        if let Some(home) = &self.home {
+            command.env("HOME", home);
+        }
+        let status = command.status().context("run sh")?;
         if status.success() {
             Ok(())
         } else {
@@ -562,33 +579,127 @@ impl SystemHost {
     }
 }
 
+/// The file in `~/.rein` that says rein runs the daemon in the background
+/// because `service install` failed there (a container with `systemctl` but
+/// no user manager). The unit that install wrote stays on disk without ever
+/// loading, so later adds read a registered service: this file is what lets
+/// them fall back to the background daemon again, across restarts. The
+/// scripts below spell it out.
+#[cfg(test)]
+const STANDALONE_MARKER: &str = "standalone-daemon";
+
 /// Starts reind as the person's service, or in the background where no
-/// service manager runs (a container).
+/// service manager runs (a container), and then says so in the marker.
 const START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
-    if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then \
+    rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
+    : >\"$HOME/.rein/standalone-daemon\"\n\
     nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
 
 /// Points the service at this binary and restarts it, or replaces the
 /// background daemon rein started where no service manager runs.
 const RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     if \"$1\" service install >\"$HOME/.rein/service-install.log\" 2>&1 && \
-    \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then \
+    rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
+    : >\"$HOME/.rein/standalone-daemon\"\n\
     pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
     nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
 
 /// Starts (or restarts) the registered service as it is registered, never
 /// rewriting its unit, plist or task: `$1` is the binary it runs, already
-/// replaced.
+/// replaced. Where rein runs the daemon in the background instead (the
+/// marker), a service manager that still fails replaces that daemon.
 const SERVICE_RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
-    exec \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1\n";
+    if \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    [ -f \"$HOME/.rein/standalone-daemon\" ] || exit 1\n\
+    pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
+    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
 
 /// Starts the registered service that is stopped, as it is registered. A
 /// service manager that cannot start it as it is (a launch agent that is not
 /// loaded) gets `service install` instead, as before; the pairing then reads
-/// the service again for where its daemon answers.
+/// the service again for where its daemon answers. Where rein runs the daemon
+/// in the background instead (the marker) and both still fail, the daemon is
+/// started in the background again.
 const SERVICE_START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     if \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
-    exec \"$1\" service install >>\"$HOME/.rein/service-install.log\" 2>&1\n";
+    if \"$1\" service install >>\"$HOME/.rein/service-install.log\" 2>&1; then \
+    rm -f \"$HOME/.rein/standalone-daemon\"; exit 0; fi\n\
+    [ -f \"$HOME/.rein/standalone-daemon\" ] || exit 1\n\
+    nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
+
+/// Whether the first bytes of a file are a native executable's (ELF, Mach-O
+/// or a universal Mach-O): a script that runs reind is not reind.
+fn native_executable(head: &[u8]) -> bool {
+    const MAGICS: [[u8; 4]; 6] = [
+        *b"\x7fELF",
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xcf, 0xfa, 0xed, 0xfe],
+        [0xca, 0xfe, 0xba, 0xbe],
+    ];
+    head.get(..4)
+        .is_some_and(|magic| MAGICS.iter().any(|known| known == magic))
+}
+
+/// Whether `--version` answered as reind does (`reind 2.6.0`).
+fn version_line_is_reind(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("reind "))
+        .is_some_and(|version| !version.is_empty() && version.chars().all(|c| !c.is_whitespace()))
+}
+
+/// Whether `path` is a reind binary: a native executable that answers
+/// `--version` as reind, within a few seconds. A launcher (a version manager,
+/// a wrapper script, a shell) is not, whatever it is named.
+fn is_reind_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head));
+    if read.is_err() || !native_executable(&head) {
+        return false;
+    }
+    let Ok(mut child) = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .is_some_and(|mut out| out.read_to_string(&mut stdout).is_ok())
+        && version_line_is_reind(&stdout)
+}
+
+/// The refusal for a service that starts reind through another program.
+fn launcher_refusal(launcher: &Path) -> String {
+    format!(
+        "rein can't update a service started through {}; update reind yourself",
+        launcher.display()
+    )
+}
 
 /// Puts `from` at `to` in one rename, through a copy beside `to`, keeping
 /// `from`'s permissions.
@@ -622,6 +733,15 @@ impl UpgradeHost for SystemHost {
     }
 
     fn install(&mut self) -> Result<()> {
+        // The service's binary is replaced only when it is reind itself;
+        // anything else (a version manager, a wrapper) is refused before a
+        // single file moves.
+        if let Some(service) = &self.service_binary
+            && !crate::service::same_binary(service, &self.binary)
+            && !is_reind_binary(service)
+        {
+            bail!("{}", launcher_refusal(service));
+        }
         if let Some(to) = &self.install_to {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
@@ -1436,5 +1556,287 @@ mod tests {
         };
         assert_eq!(offer.port, addr.port());
         assert_minted_where_the_service_runs(&service, &offer);
+    }
+
+    // --- The service's launcher, and the background fallback (round 5) -----
+
+    /// A host with no user manager (a container): the service never reports
+    /// active, and everything else is the real [`SystemHost`].
+    struct NoUserManager(SystemHost);
+
+    impl UpgradeHost for NoUserManager {
+        fn service_active(&self) -> bool {
+            false
+        }
+
+        async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState {
+            update::daemon_state(addr, service_active).await
+        }
+
+        fn install(&mut self) -> Result<()> {
+            self.0.install()
+        }
+
+        fn start(&mut self, how: Relaunch) -> Result<()> {
+            self.0.start(how)
+        }
+
+        fn restart(&mut self, how: Relaunch) -> Result<()> {
+            self.0.restart(how)
+        }
+
+        fn discard_staged(&mut self) {
+            self.0.discard_staged();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The staged reind the add copied over, and where it goes.
+    fn staged_reind(home: &Path) -> (std::path::PathBuf, UpgradeRequest) {
+        let staged = home.join(".rein/bin/.reind-new");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"the new reind").unwrap();
+        let request = UpgradeRequest {
+            install_to: Some(home.join(".rein/bin/reind")),
+        };
+        (staged, request)
+    }
+
+    fn assert_nothing_moved(home: &Path, staged: &Path, launcher: &Path, before: &[u8]) {
+        assert_eq!(
+            std::fs::read(launcher).unwrap(),
+            before,
+            "the launcher is byte for byte as the person left it"
+        );
+        assert!(staged.exists(), "the staged reind did not move");
+        assert!(
+            !home.join(".rein/bin/reind").exists(),
+            "nothing was put in place"
+        );
+    }
+
+    #[test]
+    fn only_a_native_binary_that_answers_as_reind_is_reind() {
+        assert!(version_line_is_reind("reind 2.6.0\n"));
+        assert!(!version_line_is_reind("2025.1.0 linux-x64 (2025-01-01)\n"));
+        assert!(!version_line_is_reind("reind\n"));
+        assert!(!version_line_is_reind("echo (GNU coreutils) 9.4\n"));
+        assert!(native_executable(b"\x7fELF\x02\x01"));
+        assert!(native_executable(&[0xcf, 0xfa, 0xed, 0xfe]));
+        assert!(!native_executable(b"#!/bin/sh\nexec reind \"$@\"\n"));
+        assert!(!native_executable(b""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_add_refuses_a_unit_started_through_a_version_manager() {
+        let (addr, _version) = fake_daemon(Some("0.0.1")).await;
+        let home = tempfile::tempdir().unwrap();
+        // A version manager that runs reind: a native program, not reind.
+        let mise = home.path().join(".local/bin/mise");
+        std::fs::create_dir_all(mise.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/echo", &mise).unwrap();
+        let before = std::fs::read(&mise).unwrap();
+        let fragment = home.path().join(".config/systemd/user/rein.service");
+        std::fs::create_dir_all(fragment.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fragment,
+            format!(
+                "[Service]\nExecStart=%h/.local/bin/mise exec -- reind serve\n\
+                 Environment=REIN_BIND={addr}\n"
+            ),
+        )
+        .unwrap();
+        let target = resolve_unit(&fragment, home.path());
+        assert!(
+            matches!(&target.registered, RegisteredTarget::Runs { binary, .. } if *binary == mise),
+            "{target:?}"
+        );
+        let (staged, request) = staged_reind(home.path());
+        let mut host = NoUserManager(SystemHost::for_binary(staged.clone(), request, &target));
+        host.0.home = Some(home.path().to_path_buf());
+        let login = Config {
+            data_dir: home.path().join(".local/share/rein"),
+            ..Config::default()
+        };
+
+        let error = pair_flow(
+            &login,
+            None,
+            &PairScope::ALL,
+            Duration::from_secs(5),
+            Some(&mut host),
+            || target.clone(),
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("the add fails");
+
+        assert_eq!(error.to_string(), launcher_refusal(&mise));
+        assert!(error.to_string().contains("update reind yourself"));
+        assert_nothing_moved(home.path(), &staged, &mise, &before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_agent_started_through_a_wrapper_script_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        // A wrapper that answers `--version` as reind does: still not reind.
+        let wrapper = home.path().join("bin/run-reind");
+        write_executable(&wrapper, "#!/bin/sh\necho reind 0.0.1\n");
+        let before = std::fs::read(&wrapper).unwrap();
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/dev.spwnd.rein.plist");
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plist,
+            crate::service::render_launchd_plist(&wrapper, &home.path().join("data"), home.path()),
+        )
+        .unwrap();
+        let target = UpdateTarget {
+            registered: crate::service::launchd_target_from(&plist),
+            standalone_health: "127.0.0.1:47800".parse().unwrap(),
+        };
+        assert!(
+            matches!(&target.registered, RegisteredTarget::Runs { binary, .. } if *binary == wrapper),
+            "{target:?}"
+        );
+        let (staged, request) = staged_reind(home.path());
+        let mut host = SystemHost::for_binary(staged.clone(), request, &target);
+
+        let error = host.install().expect_err("refused before anything moves");
+
+        assert_eq!(error.to_string(), launcher_refusal(&wrapper));
+        assert_nothing_moved(home.path(), &staged, &wrapper, &before);
+    }
+
+    /// A reind whose service manager always fails: no user manager. It notes
+    /// each call in `~/calls`; `serve` is the background daemon starting.
+    #[cfg(unix)]
+    fn reind_without_user_manager(home: &Path) -> std::path::PathBuf {
+        let reind = home.join(".rein/bin/reind");
+        write_executable(
+            &reind,
+            "#!/bin/sh\necho \"$*\" >>\"$HOME/calls\"\n\
+             case \"$1\" in service) exit 1 ;; esac\nexit 0\n",
+        );
+        reind
+    }
+
+    /// The calls so far, once `serve` is among them or after a few seconds.
+    #[cfg(unix)]
+    fn calls_until_serve(home: &Path) -> Vec<String> {
+        let path = home.join("calls");
+        for _ in 0..100 {
+            let calls = std::fs::read_to_string(&path).unwrap_or_default();
+            if calls.lines().any(|line| line == "serve") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let calls = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        calls.lines().map(str::to_owned).collect()
+    }
+
+    fn unused_loopback() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unit_left_by_a_failed_install_does_not_block_the_background_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let reind = reind_without_user_manager(home.path());
+        let addr = unused_loopback();
+        let host_for = |target: &UpdateTarget| {
+            let mut host =
+                SystemHost::for_binary(reind.clone(), UpgradeRequest { install_to: None }, target);
+            host.home = Some(home.path().to_path_buf());
+            NoUserManager(host)
+        };
+
+        // The first add: nothing registered, `service install` fails, and
+        // the daemon starts in the background.
+        let first = UpdateTarget {
+            registered: RegisteredTarget::NotInstalled,
+            standalone_health: addr,
+        };
+        let started = upgrade(&mut host_for(&first), &first, crate::version())
+            .await
+            .unwrap();
+        assert_eq!(started, Upgraded::Started);
+        assert_eq!(calls_until_serve(home.path()), ["service install", "serve"]);
+        assert!(home.path().join(".rein").join(STANDALONE_MARKER).exists());
+
+        // That install wrote its unit before `daemon-reload` failed; the
+        // container restarts, and the next add reads a registered service.
+        let fragment = home.path().join(".config/systemd/user/rein.service");
+        write_unit(&fragment, &reind, addr, &home.path().join("data"));
+        let left = resolve_unit(&fragment, home.path());
+        assert!(
+            matches!(&left.registered, RegisteredTarget::Runs { binary, .. } if *binary == reind),
+            "{left:?}"
+        );
+
+        // The second add brings the daemon back in the background.
+        let again = upgrade(&mut host_for(&left), &left, crate::version())
+            .await
+            .unwrap();
+        assert_eq!(again, Upgraded::Started);
+        assert_eq!(
+            calls_until_serve(home.path()),
+            ["service restart", "service install", "serve"]
+        );
+
+        // An idle upgrade in the same state replaces the background daemon.
+        let (old, _version) = fake_daemon(Some("0.0.1")).await;
+        let idle = UpdateTarget {
+            registered: match left.registered.clone() {
+                RegisteredTarget::Runs {
+                    binary, data_dir, ..
+                } => RegisteredTarget::Runs {
+                    binary,
+                    health: old,
+                    data_dir,
+                },
+                other => other,
+            },
+            standalone_health: addr,
+        };
+        let restarted = upgrade(&mut host_for(&idle), &idle, crate::version())
+            .await
+            .unwrap();
+        assert_eq!(restarted, Upgraded::Restarted);
+        assert_eq!(calls_until_serve(home.path()), ["service restart", "serve"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_service_rein_never_ran_in_the_background_is_not_worked_around() {
+        let home = tempfile::tempdir().unwrap();
+        let reind = reind_without_user_manager(home.path());
+        let target = service_on("127.0.0.1:47800");
+        let mut host =
+            SystemHost::for_binary(reind.clone(), UpgradeRequest { install_to: None }, &target);
+        host.service_binary = Some(reind);
+        host.home = Some(home.path().to_path_buf());
+
+        assert!(host.start(Relaunch::Service).is_err());
+        assert!(host.restart(Relaunch::Service).is_err());
+        let calls = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert!(
+            !calls.lines().any(|line| line == "serve"),
+            "no background daemon without the marker: {calls}"
+        );
     }
 }
