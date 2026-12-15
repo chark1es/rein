@@ -77,6 +77,9 @@ pub struct DaemonState {
     spawn_gate: SpawnGate,
     spawn_attempts: Mutex<SpawnAttempts>,
     local_token: Mutex<Option<String>>,
+    /// The journal id of the daemon this shell runs (`reind journal-id`),
+    /// once read: what tells it apart from any other daemon (ADR-142).
+    local_journal: Mutex<Option<String>>,
     /// Set once this launch has looked at a daemon it did not start
     /// (`takeover`, ADR-099).
     takeover_checked: AtomicBool,
@@ -1013,6 +1016,52 @@ fn run_token(app: &AppHandle, deadline: Instant) -> Option<String> {
     })
 }
 
+/// The id this computer's own daemon journal was created with, which that
+/// daemon's hello reports (ADR-094): the app counts a connection as this
+/// computer's own daemon only when its hello names the same id (ADR-142).
+/// Read through `reind journal-id` under the spawn gate, like the token, and
+/// kept once read; `None` while there is no journal, or it cannot be read.
+pub async fn local_journal_id(app: &AppHandle) -> Option<String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<DaemonState>();
+        let quitting = handle.state::<Quitting>();
+        lifecycle::cached_or_launch(&state.local_journal, &state.spawn_gate, &quitting, || {
+            run_journal_id(&handle, Instant::now() + TOKEN_TIMEOUT)
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Runs `reind journal-id`, the bundled sidecar first, then `reind` on
+/// `PATH`, each bounded by `deadline`. A 1.x `h4rnd` has no such command.
+fn run_journal_id(app: &AppHandle, deadline: Instant) -> Option<String> {
+    let shell = app.shell();
+    let read = |command: std::process::Command| {
+        let output = shutdown::output_bounded(command, deadline)?;
+        parse_journal_id(&String::from_utf8_lossy(&output))
+    };
+    if let Ok(sidecar) = shell.sidecar("reind") {
+        if let Some(id) = read(sidecar.args(["journal-id"]).into()) {
+            return Some(id);
+        }
+    }
+    read(shell.command("reind").args(["journal-id"]).into())
+}
+
+/// The id `reind journal-id` printed, or `None` for anything that is not one.
+pub fn parse_journal_id(output: &str) -> Option<String> {
+    let id = output.trim();
+    let valid = id.starts_with("jrn_")
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    valid.then(|| id.to_owned())
+}
+
 /// Whether `/healthz` answers on a loopback port.
 ///
 /// A raw HTTP/1.1 request keeps the shell free of an HTTP client dependency;
@@ -1116,6 +1165,19 @@ mod tests {
     #[test]
     fn websocket_urls_point_at_the_daemon_route() {
         assert_eq!(ws_url(LOCAL_PORT), "ws://127.0.0.1:47800/ws");
+    }
+
+    #[test]
+    fn only_a_journal_id_is_taken_from_reind_journal_id() {
+        assert_eq!(
+            parse_journal_id("jrn_0123abcd\n").as_deref(),
+            Some("jrn_0123abcd")
+        );
+        // No journal yet, an older reind's usage text, or anything odd.
+        assert_eq!(parse_journal_id(""), None);
+        assert_eq!(parse_journal_id("error: unrecognized subcommand"), None);
+        assert_eq!(parse_journal_id("jrn_a b"), None);
+        assert_eq!(parse_journal_id(&format!("jrn_{}", "a".repeat(200))), None);
     }
 
     #[cfg(windows)]

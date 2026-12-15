@@ -49,6 +49,10 @@ pub enum FailureKind {
     /// The daemon on the host is running a turn, or does not say whether it
     /// is, so rein neither replaced its binary nor restarted it.
     DaemonBusy,
+    /// The keys this desktop keeps for the computer (its SSH key ledger, or
+    /// a key in the OS keychain) could not be read: nothing was changed, so
+    /// a revoke is never skipped on a bad read. Trying again may work.
+    KeysUnreadable,
     /// Anything else; `detail` says what.
     Other,
 }

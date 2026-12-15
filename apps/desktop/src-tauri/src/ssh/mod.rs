@@ -16,6 +16,7 @@ pub mod errors;
 pub mod flow;
 pub mod forward;
 pub mod hostkeys;
+pub mod ledger;
 pub mod probe;
 pub mod runner;
 pub mod store;
@@ -508,8 +509,8 @@ fn add_blocking(
             steps.step(Event::Fetched);
             ssh.upload(target, bytes, &sha256)?;
             steps.step(Event::Uploaded);
-            // Moved into place by `start_and_mint` once the daemon it would
-            // replace is idle.
+            // Moved into place by reind on the host, in the same step that
+            // checks the daemon it would replace is idle (`start_and_mint`).
             HostBinary::Staged
         }
     };
@@ -669,6 +670,105 @@ pub fn ssh_reconnect(app: AppHandle, id: String) -> Result<(), Failure> {
         .ok_or_else(|| Failure::new(FailureKind::NotFound, id.clone()))?;
     forward.reconnect();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The keys each computer may trust (ADR-142)
+// ---------------------------------------------------------------------------
+
+/// The ledger, and the computer `id` names in it.
+fn ledger_for(app: &AppHandle, id: &str) -> Result<(PathBuf, SshComputer), Failure> {
+    if !store::valid_id(id) {
+        return Err(Failure::new(FailureKind::NotFound, id));
+    }
+    let dir = config_dir(app)?;
+    let computer = load_store(app)
+        .into_iter()
+        .find(|computer| computer.id == id)
+        .ok_or_else(|| Failure::new(FailureKind::NotFound, id))?;
+    Ok((ledger::ledger_path(&dir), computer))
+}
+
+fn unreadable(error: std::io::Error) -> Failure {
+    Failure::new(FailureKind::KeysUnreadable, error.to_string())
+}
+
+fn checked_key(key: &str) -> Result<(), Failure> {
+    if ledger::valid_key(key) {
+        Ok(())
+    } else {
+        Err(Failure::new(FailureKind::Other, "not a public key"))
+    }
+}
+
+/// Every key computer `id` may still trust: the ones paired by any attempt
+/// at adding it (its destination and daemon key, not this id), until it
+/// confirmed each revoke. A ledger that cannot be read fails; it never reads
+/// as none.
+#[tauri::command]
+pub async fn ssh_keys(app: AppHandle, id: String) -> Result<Vec<String>, Failure> {
+    blocking(move || {
+        let state = app.state::<SshState>();
+        let _guard = lock(&state.store_lock);
+        let (path, computer) = ledger_for(&app, &id)?;
+        ledger::keys(
+            &path,
+            ledger::Computer {
+                target: &computer.target,
+                daemon_key: &computer.daemon_key,
+            },
+        )
+        .map_err(unreadable)
+    })
+    .await
+}
+
+/// Writes `key` (hex) for computer `id`, durably, before the app pairs with
+/// it. The app does not use the key until this returned.
+#[tauri::command]
+pub async fn ssh_key_record(app: AppHandle, id: String, key: String) -> Result<(), Failure> {
+    checked_key(&key)?;
+    blocking(move || {
+        let state = app.state::<SshState>();
+        let _guard = lock(&state.store_lock);
+        let (path, computer) = ledger_for(&app, &id)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or_default();
+        ledger::record(
+            &path,
+            ledger::Computer {
+                target: &computer.target,
+                daemon_key: &computer.daemon_key,
+            },
+            &key,
+            now,
+        )
+        .map_err(unreadable)
+    })
+    .await
+}
+
+/// Drops `key` for computer `id`: the computer answered its revoke.
+#[tauri::command]
+pub async fn ssh_key_revoked(app: AppHandle, id: String, key: String) -> Result<(), Failure> {
+    checked_key(&key)?;
+    blocking(move || {
+        let state = app.state::<SshState>();
+        let _guard = lock(&state.store_lock);
+        let (path, computer) = ledger_for(&app, &id)?;
+        ledger::confirm_revoked(
+            &path,
+            ledger::Computer {
+                target: &computer.target,
+                daemon_key: &computer.daemon_key,
+            },
+            &key,
+        )
+        .map_err(unreadable)
+    })
+    .await
 }
 
 /// Forgets `id` in the store first, then stops its forward (and cancels it in

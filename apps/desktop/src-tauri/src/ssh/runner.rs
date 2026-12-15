@@ -282,6 +282,9 @@ pub enum Minted {
     /// The daemon that answers is older than the reind asked (one just
     /// installed): it must be restarted onto the new binary first.
     Outdated(Outdated),
+    /// `--upgrade` left the daemon as it was: it runs a turn, or could not
+    /// say whether it does.
+    Busy(Busy),
 }
 
 /// A running daemon older than the reind that was asked to pair.
@@ -295,24 +298,29 @@ pub struct Outdated {
     pub active_turns: Option<usize>,
 }
 
-impl Outdated {
-    /// Why it must not be restarted now, or `None` when it is idle: the
-    /// same rule as `reind update` (a turn in flight, or no word on turns,
-    /// blocks the restart).
-    pub fn busy(&self) -> Option<String> {
-        let version = self.version.as_deref().unwrap_or("(unknown version)");
-        match self.active_turns {
-            Some(0) => None,
-            Some(turns) => Some(format!(
-                "reind {version} is running {turns} turn(s) on that computer; rein left it as it \
-                 is. Add the computer again when the turn has finished"
-            )),
-            None => Some(format!(
-                "reind {version} on that computer does not say whether a turn is running, so \
-                 rein left it as it is. Restart it there when it is idle, then add the computer \
-                 again"
-            )),
-        }
+/// What `pair --ssh --upgrade` says of a daemon it did not restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Busy {
+    /// Why, in the host's words.
+    #[serde(default)]
+    pub detail: String,
+    /// Whether the new binary is already in place (a turn started between
+    /// its move and the restart).
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+impl Busy {
+    /// What the person reads.
+    pub fn problem(&self) -> String {
+        let detail = if self.detail.is_empty() {
+            "reind on that computer is running a turn, or does not say whether it is"
+        } else {
+            self.detail.as_str()
+        };
+        format!(
+            "{detail}; rein left it as it is. Add the computer again when the turn has finished"
+        )
     }
 }
 
@@ -609,14 +617,28 @@ impl Ssh {
 
     /// Mints a pairing on the host, waiting up to `wait_secs` for a daemon
     /// to answer there.
+    ///
+    /// With `upgrade`, reind on the host first brings its daemon onto
+    /// `binary` itself (`pair --ssh --upgrade`): it checks the registered
+    /// service is idle, moves a staged copy into place, checks again and only
+    /// then starts or restarts it, all in that one process (ADR-142). The
+    /// desktop never restarts a daemon on an answer from an earlier call.
     pub fn mint(
         &self,
         target: &SshTarget,
         binary: &HostBinary,
         wait_secs: u64,
+        upgrade: bool,
     ) -> Result<Minted, Failure> {
+        let upgrade = match (upgrade, binary) {
+            (false, _) => String::new(),
+            (true, HostBinary::Staged) => {
+                format!(" --upgrade --install-to {}", HostBinary::Ours.shell_word())
+            }
+            (true, _) => " --upgrade".to_owned(),
+        };
         let script = format!(
-            "exec {} pair --ssh --scope approve --scope terminal --scope files --scope admin --wait-secs {wait_secs}\n",
+            "exec {} pair --ssh --scope approve --scope terminal --scope files --scope admin --wait-secs {wait_secs}{upgrade}\n",
             binary.shell_word()
         );
         let output = self.script(
@@ -631,6 +653,11 @@ impl Ssh {
             // A line that cannot be read says nothing about turns: busy.
             let running = parse_json_line::<Outdated>(&output.stdout).unwrap_or_default();
             return Ok(Minted::Outdated(running));
+        }
+        if output.code == Some(5) {
+            return Ok(Minted::Busy(
+                parse_json_line::<Busy>(&output.stdout).unwrap_or_default(),
+            ));
         }
         // A reind from before `pair --ssh` says so through its argument
         // parser: the person updates it there.
@@ -654,44 +681,6 @@ impl Ssh {
         Ok(Minted::Offer(offer))
     }
 
-    /// Restarts reind on the host onto `binary`, which was just installed
-    /// while an older one was answering: the service is pointed at it and
-    /// restarted, or, where no service manager runs, the background one rein
-    /// started earlier is replaced.
-    pub fn restart(&self, target: &SshTarget, binary: &HostBinary) -> Result<(), Failure> {
-        let script = format!(
-            "bin={bin}\nmkdir -p \"$HOME/.rein\"\n\
-             if \"$bin\" service install >\"$HOME/.rein/service-install.log\" 2>&1 && \"$bin\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then echo service\n\
-             else pkill -x -f \"$bin serve\" >/dev/null 2>&1; sleep 1; nohup \"$bin\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null & echo background; fi\n",
-            bin = binary.shell_word(),
-        );
-        let output = self.script(target, &script, QUICK_TIMEOUT)?;
-        if output.code == Some(0) {
-            Ok(())
-        } else {
-            Err(Failure::new(
-                FailureKind::StartFailed,
-                format!("{}{}", output.stdout, output.stderr),
-            ))
-        }
-    }
-
-    /// Moves the staged release into place as `~/.rein/bin/reind`.
-    pub fn install_staged(&self, target: &SshTarget) -> Result<(), Failure> {
-        let dir = probe::INSTALL_DIR;
-        let script =
-            format!("mv -f \"$HOME/{dir}/reind.staged\" \"$HOME/{dir}/reind\" && echo installed\n");
-        let output = self.script(target, &script, QUICK_TIMEOUT)?;
-        if output.code == Some(0) {
-            Ok(())
-        } else {
-            Err(Failure::new(
-                FailureKind::InstallFailed,
-                format!("{}{}", output.stdout, output.stderr),
-            ))
-        }
-    }
-
     /// Deletes a staged release that will not be used.
     pub fn discard_staged(&self, target: &SshTarget) {
         let script = format!("rm -f \"$HOME/{}/reind.staged\"\n", probe::INSTALL_DIR);
@@ -699,97 +688,46 @@ impl Ssh {
     }
 
     /// Makes sure `binary`'s reind answers on the host, starting it or
-    /// restarting an older one, and mints a pairing there.
+    /// restarting an older one, and mints a pairing there: one SSH call,
+    /// `pair --ssh --upgrade`, in which reind on the host checks that the
+    /// daemon is idle right before it moves a staged release into place and
+    /// again right before the restart (ADR-142).
     ///
-    /// An older daemon is restarted only while it is idle, as `reind update`
-    /// does: one running a turn, or one that does not say, is left as it is
-    /// ([`FailureKind::DaemonBusy`]). A staged release is asked first and
-    /// moved into place only after that check, so a busy daemon keeps the
-    /// binary it runs, and the next restart there does not change it.
+    /// A daemon running a turn, or one that does not say, is left as it is
+    /// ([`FailureKind::DaemonBusy`]); a staged release it did not move is
+    /// deleted, so the next restart there does not change the binary.
     pub fn start_and_mint(
         &self,
         target: &SshTarget,
         binary: &HostBinary,
     ) -> Result<Offer, Failure> {
         let staged = *binary == HostBinary::Staged;
-        let first = self
-            .mint(target, binary, 0)
-            .and_then(|minted| match &minted {
-                Minted::Outdated(outdated) => match outdated.busy() {
-                    Some(problem) => Err(Failure::new(FailureKind::DaemonBusy, problem)),
-                    None => Ok(minted),
-                },
-                _ => Ok(minted),
-            });
-        let first = match first {
-            Ok(minted) => minted,
-            Err(failure) => {
-                if staged {
-                    self.discard_staged(target);
-                }
-                return Err(failure);
-            }
-        };
-        let binary = if staged {
-            self.install_staged(target)?;
-            HostBinary::Ours
-        } else {
-            binary.clone()
-        };
-        let after_restart = |running: Outdated| {
-            Failure::new(
+        let minted = self.mint(target, binary, START_WAIT_SECS, true);
+        let failure = match minted {
+            Ok(Minted::Offer(offer)) => return Ok(offer),
+            Ok(Minted::NotRunning) => Failure::new(
+                FailureKind::StartFailed,
+                "reind did not answer after it was started",
+            ),
+            Ok(Minted::Outdated(running)) => Failure::new(
                 FailureKind::StartFailed,
                 format!(
                     "an older reind ({}) still answers on that computer; stop it, then try again",
                     running.version.as_deref().unwrap_or("unknown version")
                 ),
-            )
+            ),
+            Ok(Minted::Busy(busy)) => {
+                if staged && !busy.replaced {
+                    self.discard_staged(target);
+                }
+                return Err(Failure::new(FailureKind::DaemonBusy, busy.problem()));
+            }
+            Err(failure) => failure,
         };
-        match first {
-            Minted::Offer(offer) => Ok(offer),
-            Minted::NotRunning => {
-                self.start(target, &binary)?;
-                match self.mint(target, &binary, START_WAIT_SECS)? {
-                    Minted::Offer(offer) => Ok(offer),
-                    Minted::NotRunning => Err(Failure::new(
-                        FailureKind::StartFailed,
-                        "reind did not answer after it was started",
-                    )),
-                    Minted::Outdated(running) => Err(after_restart(running)),
-                }
-            }
-            Minted::Outdated(_) => {
-                self.restart(target, &binary)?;
-                match self.mint(target, &binary, START_WAIT_SECS)? {
-                    Minted::Offer(offer) => Ok(offer),
-                    Minted::NotRunning => Err(Failure::new(
-                        FailureKind::StartFailed,
-                        "reind did not answer after it was restarted",
-                    )),
-                    Minted::Outdated(running) => Err(after_restart(running)),
-                }
-            }
+        if staged {
+            self.discard_staged(target);
         }
-    }
-
-    /// Starts reind on the host as the person's service, or in the
-    /// background where no service manager runs (a container).
-    pub fn start(&self, target: &SshTarget, binary: &HostBinary) -> Result<(), Failure> {
-        let script = format!(
-            "bin={bin}\nmkdir -p \"$HOME/.rein\"\n\
-             if \"$bin\" service install >\"$HOME/.rein/service-install.log\" 2>&1; then echo service\n\
-             else nohup \"$bin\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null & echo background; fi\n",
-            bin = binary.shell_word(),
-        );
-        let output = self.script(target, &script, QUICK_TIMEOUT)?;
-        if output.code == Some(0) {
-            Ok(())
-        } else {
-            Err(Failure::new(
-                FailureKind::StartFailed,
-                format!("{}{}", output.stdout, output.stderr),
-            ))
-        }
+        Err(failure)
     }
 
     /// The command for a forward: through the person's live master when
@@ -999,10 +937,10 @@ mod tests {
         );
         let target = SshTarget::parse("box").unwrap();
         assert_eq!(
-            ssh.mint(&target, &HostBinary::Ours, 0).unwrap(),
+            ssh.mint(&target, &HostBinary::Ours, 0, false).unwrap(),
             Minted::NotRunning
         );
-        let Minted::Offer(offer) = ssh.mint(&target, &HostBinary::Ours, 30).unwrap() else {
+        let Minted::Offer(offer) = ssh.mint(&target, &HostBinary::Ours, 30, false).unwrap() else {
             panic!("an offer");
         };
         assert_eq!(offer.port, 47800);
@@ -1065,7 +1003,9 @@ mod tests {
         );
         let target = SshTarget::parse("box").unwrap();
         assert_eq!(
-            ssh.mint(&target, &HostBinary::Ours, 0).unwrap_err().kind,
+            ssh.mint(&target, &HostBinary::Ours, 0, false)
+                .unwrap_err()
+                .kind,
             FailureKind::PairFailed
         );
     }
@@ -1079,48 +1019,85 @@ mod tests {
         );
         let target = SshTarget::parse("box").unwrap();
         assert_eq!(
-            ssh.mint(&target, &HostBinary::Ours, 0).unwrap_err().kind,
+            ssh.mint(&target, &HostBinary::Ours, 0, false)
+                .unwrap_err()
+                .kind,
             FailureKind::ReindTooOld
         );
     }
 
-    #[test]
-    fn an_older_daemon_still_answering_is_restarted_before_the_pairing() {
-        // Install replaced the binary while 2.6.0 answered: `pair --ssh`
-        // refuses (exit 4), rein restarts it, and only then mints.
-        let dir = tempfile::tempdir().unwrap();
-        let restarted = dir.path().join("restarted");
-        let ssh = fake_ssh(
-            dir.path(),
+    /// The SSH calls a fake host logged, one line each.
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("ARGS "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A host whose reind answers `pair --ssh --upgrade` with `answer` and
+    /// `code`, keeping the script it was sent in `dir/script`.
+    fn host_answering(dir: &Path, answer: &str, code: i32) -> Ssh {
+        fake_ssh(
+            dir,
             &format!(
-                "script=$(cat)\n\
-                 case \"$script\" in *'service restart'*) touch {flag}; echo service; exit 0;; esac\n\
-                 if [ -e {flag} ]; then echo '{{\"uri\":\"rein://pair?new\",\"host\":\"127.0.0.1\",\"port\":47800,\"expires_at\":1,\"daemon_key\":\"ab\",\"version\":\"2.7.0\"}}'; exit 0; fi\n\
-                 echo '{{\"error\":\"daemon_outdated\",\"daemon_version\":\"2.6.0\",\"active_turns\":0}}'; exit 4",
-                flag = restarted.display(),
+                "script=$(cat)
+                 case \"$script\" in *'rm -f'*'reind.staged'*) touch {dir}/discarded; exit 0;; esac
+                 printf '%s' \"$script\" > {dir}/script
+                 echo '{answer}'; exit {code}",
+                dir = dir.display(),
             ),
+        )
+    }
+
+    #[test]
+    fn the_idle_check_install_and_restart_are_one_call_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = host_answering(
+            dir.path(),
+            r#"{"uri":"rein://pair?new","host":"127.0.0.1","port":47800,"expires_at":1,"daemon_key":"ab","version":"2.7.0"}"#,
+            0,
         );
         let target = SshTarget::parse("box").unwrap();
-        assert_eq!(
-            ssh.mint(&target, &HostBinary::Ours, 0).unwrap(),
-            Minted::Outdated(Outdated {
-                version: Some("2.6.0".into()),
-                active_turns: Some(0),
-            })
-        );
-        let offer = ssh.start_and_mint(&target, &HostBinary::Ours).unwrap();
+        let offer = ssh.start_and_mint(&target, &HostBinary::Staged).unwrap();
         assert_eq!(offer.uri, "rein://pair?new");
-        assert!(restarted.exists(), "restarted before minting");
+        assert_eq!(
+            calls(dir.path()).len(),
+            1,
+            "no install or restart chained over separate SSH calls"
+        );
+        let script = std::fs::read_to_string(dir.path().join("script")).unwrap();
+        assert!(
+            script.contains("reind.staged\" pair --ssh"),
+            "the staged release does it: {script}"
+        );
+        assert!(
+            script.contains("--upgrade --install-to \"$HOME/.rein/bin/reind\""),
+            "{script}"
+        );
+        assert!(!script.contains("service restart"), "{script}");
+
+        // A reind already in place restarts itself onto nothing new.
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = host_answering(
+            dir.path(),
+            r#"{"uri":"rein://pair?x","host":"127.0.0.1","port":47800,"expires_at":1,"daemon_key":"ab","version":"2.7.0"}"#,
+            0,
+        );
+        ssh.start_and_mint(&target, &HostBinary::Ours).unwrap();
+        let script = std::fs::read_to_string(dir.path().join("script")).unwrap();
+        assert!(script.contains("--upgrade"), "{script}");
+        assert!(!script.contains("--install-to"), "{script}");
     }
 
     #[test]
     fn a_daemon_that_stays_old_after_the_restart_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(
+        let ssh = host_answering(
             dir.path(),
-            "script=$(cat)\n\
-             case \"$script\" in *'service restart'*) echo service; exit 0;; esac\n\
-             echo '{\"error\":\"daemon_outdated\",\"daemon_version\":\"2.6.0\",\"active_turns\":0}'; exit 4",
+            r#"{"error":"daemon_outdated","daemon_version":"2.6.0","active_turns":0}"#,
+            4,
         );
         let target = SshTarget::parse("box").unwrap();
         let failure = ssh.start_and_mint(&target, &HostBinary::Ours).unwrap_err();
@@ -1128,67 +1105,30 @@ mod tests {
         assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
     }
 
-    /// A host whose older daemon answers `pair --ssh` with `outdated`, and
-    /// that records each step rein takes there as a file in `dir`.
-    fn host_with_outdated_daemon(dir: &Path, outdated: &str) -> Ssh {
-        fake_ssh(
-            dir,
-            &format!(
-                "script=$(cat)\n\
-                 case \"$script\" in\n\
-                 *'service restart'*) touch {dir}/restarted; echo service; exit 0;;\n\
-                 *'service install'*) touch {dir}/started; echo service; exit 0;;\n\
-                 *'reind.staged\" \"'*) touch {dir}/installed; echo installed; exit 0;;\n\
-                 *'rm -f'*'reind.staged'*) touch {dir}/discarded; exit 0;;\n\
-                 esac\n\
-                 echo '{outdated}'; exit 4",
-                dir = dir.display(),
-            ),
-        )
-    }
-
     #[test]
-    fn a_busy_or_silent_older_daemon_is_neither_replaced_nor_restarted() {
-        for outdated in [
-            // Running a turn.
-            r#"{"error":"daemon_outdated","daemon_version":"2.6.0","active_turns":2}"#,
-            // Its health check does not say whether it is.
-            r#"{"error":"daemon_outdated","daemon_version":"2.6.0"}"#,
+    fn a_busy_daemon_is_reported_and_an_unmoved_staged_copy_goes() {
+        for (answer, moved) in [
+            (
+                r#"{"error":"daemon_busy","detail":"reind 2.6.0 is running with 2 active turn(s)","replaced":false}"#,
+                false,
+            ),
+            // Turned busy between the move and the restart: the new binary
+            // stays for the next restart.
+            (
+                r#"{"error":"daemon_busy","detail":"reind 2.6.0 is running with 1 active turn(s)","replaced":true}"#,
+                true,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let ssh = host_with_outdated_daemon(dir.path(), outdated);
+            let ssh = host_answering(dir.path(), answer, 5);
             let target = SshTarget::parse("box").unwrap();
-            for binary in [HostBinary::Staged, HostBinary::Ours] {
-                let failure = ssh.start_and_mint(&target, &binary).unwrap_err();
-                assert_eq!(failure.kind, FailureKind::DaemonBusy, "{outdated}");
-                assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
-            }
-            assert!(!dir.path().join("restarted").exists(), "not restarted");
-            assert!(!dir.path().join("installed").exists(), "not replaced");
-            assert!(
-                dir.path().join("discarded").exists(),
-                "the staged copy goes"
-            );
+            let failure = ssh
+                .start_and_mint(&target, &HostBinary::Staged)
+                .unwrap_err();
+            assert_eq!(failure.kind, FailureKind::DaemonBusy, "{answer}");
+            assert!(failure.detail.contains("2.6.0"), "{}", failure.detail);
+            assert_eq!(dir.path().join("discarded").exists(), !moved, "{answer}");
         }
-    }
-
-    #[test]
-    fn a_staged_release_goes_into_place_only_once_the_daemon_is_idle() {
-        let dir = tempfile::tempdir().unwrap();
-        let ssh = host_with_outdated_daemon(
-            dir.path(),
-            r#"{"error":"daemon_outdated","daemon_version":"2.6.0","active_turns":0}"#,
-        );
-        let target = SshTarget::parse("box").unwrap();
-        // The fake answers `outdated` even after the restart: what matters
-        // here is that the idle daemon was replaced and restarted.
-        let failure = ssh
-            .start_and_mint(&target, &HostBinary::Staged)
-            .unwrap_err();
-        assert_eq!(failure.kind, FailureKind::StartFailed);
-        assert!(dir.path().join("installed").exists());
-        assert!(dir.path().join("restarted").exists());
-        assert!(!dir.path().join("discarded").exists());
     }
 
     #[test]

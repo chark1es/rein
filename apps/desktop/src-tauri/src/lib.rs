@@ -195,6 +195,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::daemon_endpoints,
+            commands::own_daemon,
             commands::open_external,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -232,6 +233,9 @@ pub fn run() {
             ssh::ssh_computers,
             ssh::ssh_reconnect,
             ssh::ssh_remove,
+            ssh::ssh_keys,
+            ssh::ssh_key_record,
+            ssh::ssh_key_revoked,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
