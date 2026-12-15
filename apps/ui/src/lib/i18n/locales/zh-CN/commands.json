@@ -168,6 +168,9 @@
       "dismissSuggestion": "忽略建议的提示词"
     },
     "everywhere": "在任意应用中",
-    "captureWindow": "截取窗口"
+    "captureWindow": "截取窗口",
+    "capturePending": "正在等待桌面",
+    "captureClash": "{{trigger}}（与“{{command}}”冲突）",
+    "captureUnverified": "{{trigger}}（未核对）"
   }
 }

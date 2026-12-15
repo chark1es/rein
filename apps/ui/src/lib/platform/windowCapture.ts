@@ -30,6 +30,16 @@ export type ShortcutProblem =
   | "needs_second_modifier"
   | "system_screenshot";
 
+/**
+ * The GlobalShortcuts portal's binding (mod.rs `PortalBinding`). `bound`
+ * carries the desktop's own description (`trigger`) and the keys it names in
+ * rein's chord form (`chord`), when they are keys rein's commands could use;
+ * `verified` is false when the shell could not read the description.
+ */
+export type PortalBinding =
+  | { state: "pending" }
+  | { state: "bound"; trigger: string; chord: string | null; verified: boolean };
+
 export type CaptureSettings = {
   enabled: boolean;
   include_app_text: boolean;
@@ -43,8 +53,11 @@ export type CaptureStatus = {
   settings: CaptureSettings;
   registrar: ShortcutRegistrar;
   shortcut_error: ShortcutError | null;
-  /** Wayland: how the desktop describes the shortcut it bound. */
-  bound_trigger?: string | null;
+  /**
+   * Wayland: where the desktop's binding stands. Null elsewhere, while
+   * capture is off, and when the portal said no (`shortcut_error`).
+   */
+  portal?: PortalBinding | null;
   screen_recording: CapturePermission;
   accessibility: CapturePermission;
 };

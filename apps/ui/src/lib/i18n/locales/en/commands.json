@@ -168,6 +168,9 @@
       "dismissSuggestion": "Dismiss the suggested prompt"
     },
     "everywhere": "In any app",
-    "captureWindow": "Capture a window"
+    "captureWindow": "Capture a window",
+    "capturePending": "Waiting for your desktop",
+    "captureClash": "{{trigger}} (also {{command}})",
+    "captureUnverified": "{{trigger}} (unchecked)"
   }
 }

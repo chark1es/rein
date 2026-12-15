@@ -9,6 +9,7 @@
 
 import {
   type CommandId,
+  commandClaiming,
   commandForBinding,
   parseChord,
   setGlobalShortcut,
@@ -38,9 +39,57 @@ export function checkCaptureShortcut(binding: string, apple: boolean): CaptureSh
 }
 
 /**
+ * Where the capture shortcut stands, as Settings and the Keyboard shortcuts
+ * dialog show it:
+ *
+ * - `live`: it works; `chord` is the keys it holds in rein's form (null when
+ *   they are keys no rein command can use, such as Super), and `desktop` the
+ *   Wayland desktop's own description of them;
+ * - `pending`: the Wayland desktop has not answered yet, so nothing works;
+ * - `clash`: the desktop bound keys one of rein's commands uses;
+ * - `unverified`: the desktop bound keys rein cannot read, so it cannot check
+ *   them against its own;
+ * - `unavailable`: another app holds it, or the desktop did not bind it;
+ * - `off`: capture is off, or this computer cannot capture.
+ */
+export type CaptureShortcutState =
+  | { kind: "off" }
+  | { kind: "unavailable" }
+  | { kind: "pending" }
+  | { kind: "live"; chord: string | null; desktop: string | null }
+  | { kind: "clash"; command: CommandId; desktop: string }
+  | { kind: "unverified"; desktop: string };
+
+export function captureShortcutState(
+  status: CaptureStatus | null | undefined,
+): CaptureShortcutState {
+  if (!status?.supported || !status.settings.enabled) return { kind: "off" };
+  const error = status.shortcut_error;
+  if (error === "taken" || error === "declined" || error === "portal_unavailable") {
+    return { kind: "unavailable" };
+  }
+  if (status.registrar !== "portal") {
+    return { kind: "live", chord: status.settings.shortcut, desktop: null };
+  }
+  // The portal: only what the desktop said it bound counts, never the
+  // chord rein asked for.
+  const portal = status.portal;
+  if (portal?.state !== "bound") return { kind: "pending" };
+  if (!portal.verified) return { kind: "unverified", desktop: portal.trigger };
+  if (portal.chord) {
+    const command = commandClaiming(portal.chord);
+    if (command) return { kind: "clash", command, desktop: portal.trigger };
+  }
+  return { kind: "live", chord: portal.chord, desktop: portal.trigger };
+}
+
+/**
  * Keeps the keybinding registry's reserved chord in step with the shell:
- * while capture is on, no command may be rebound or reset onto its chord.
+ * while the shortcut is live, no command may be rebound or reset onto the
+ * keys it really holds (on Wayland, the ones the desktop bound). Nothing is
+ * reserved while it is pending, clashes or cannot be checked.
  */
 export function reserveCaptureChord(status: CaptureStatus | null | undefined): void {
-  setGlobalShortcut(status?.supported && status.settings.enabled ? status.settings.shortcut : null);
+  const state = captureShortcutState(status);
+  setGlobalShortcut(state.kind === "live" ? state.chord : null);
 }

@@ -1765,9 +1765,12 @@
         "system_screenshot": "macOS uses this shortcut for screenshots."
       },
       "declined": "Your desktop didn't bind this shortcut. Allow it in your desktop's keyboard settings, or add a shortcut there that runs:",
-      "stuck": "rein couldn't release the previous shortcut. It does nothing now, but its keys stay taken until rein restarts.",
-      "boundAs": "Your desktop bound it as {{trigger}}. Each capture opens its window picker.",
-      "altGr": "On keyboards with AltGr, Ctrl+Alt is AltGr, so this shortcut can block a character you type. Choose one without Alt if it does."
+      "stuck": "rein couldn't release an earlier shortcut. It does nothing now, but its keys may stay taken until you restart rein.",
+      "altGr": "On keyboards with AltGr, Ctrl+Alt is AltGr, so this shortcut can block a character you type. Choose one without Alt if it does.",
+      "pending": "Waiting for your desktop to confirm the shortcut. It does nothing until then.",
+      "boundByDesktop": "Set by your desktop. Each capture opens its window picker.",
+      "clash": "Your desktop set {{trigger}}, which rein uses for {{command}}. That command won't work while it does, so change the shortcut in your desktop's keyboard settings.",
+      "unverified": "Your desktop set {{trigger}}. rein can't tell which keys that is, so it can't check them against its own shortcuts."
     },
     "permissions": {
       "screen_recording": {

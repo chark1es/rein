@@ -734,6 +734,28 @@ export function globalShortcut(): string | null {
   return globalChord;
 }
 
+/**
+ * The command `binding` would run if window capture reserved nothing: one
+ * whose saved binding it is, or whose default (or first free fallback) it is.
+ * For checking keys a desktop chose before rein reserves them, so the answer
+ * never depends on what is reserved already.
+ */
+export function commandClaiming(binding: string): CommandId | null {
+  const chord = parseChord(binding);
+  if (!chord) return null;
+  const wanted = formatChord(chord);
+  for (const command of COMMANDS) {
+    const spec = commandSpec(command.id);
+    const own =
+      overrides[command.id] ??
+      [defaultBinding(spec), ...(spec.fallbacks ?? [])].find(
+        (candidate) => !savedOnOther(candidate, command.id),
+      );
+    if (own === wanted) return command.id;
+  }
+  return null;
+}
+
 /** The other command whose saved binding is `binding`, if any. */
 function savedOnOther(binding: string, id: CommandId): CommandId | null {
   for (const [other, saved] of Object.entries(overrides)) {

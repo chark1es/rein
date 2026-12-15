@@ -1790,9 +1790,12 @@
         "system_screenshot": "macOS usa este atajo para las capturas de pantalla."
       },
       "declined": "Tu escritorio no asignó este atajo. Permítelo en los ajustes de teclado de tu escritorio o añade allí un atajo que ejecute:",
-      "stuck": "rein no pudo liberar el atajo anterior. Ya no hace nada, pero sus teclas siguen ocupadas hasta que reinicies rein.",
-      "boundAs": "Tu escritorio lo asignó como {{trigger}}. Cada captura abre su selector de ventanas.",
-      "altGr": "En teclados con AltGr, Ctrl+Alt es AltGr, así que este atajo puede impedir escribir algún carácter. Si pasa, elige uno sin Alt."
+      "stuck": "rein no pudo liberar un atajo anterior. Ya no hace nada, pero sus teclas pueden seguir ocupadas hasta que reinicies rein.",
+      "altGr": "En teclados con AltGr, Ctrl+Alt es AltGr, así que este atajo puede impedir escribir algún carácter. Si pasa, elige uno sin Alt.",
+      "pending": "Esperando a que tu escritorio confirme el atajo. Hasta entonces no hace nada.",
+      "boundByDesktop": "Lo configuró tu escritorio. Cada captura abre su selector de ventanas.",
+      "clash": "Tu escritorio configuró {{trigger}}, que rein usa para «{{command}}». Ese comando no funcionará mientras tanto, así que cambia el atajo en la configuración de teclado de tu escritorio.",
+      "unverified": "Tu escritorio configuró {{trigger}}. rein no puede saber qué teclas son, así que no puede compararlas con sus propios atajos."
     },
     "permissions": {
       "screen_recording": {

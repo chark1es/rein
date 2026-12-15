@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import { ENTER, ESC, KeyCaps, SHIFT, ShortcutCaps } from "@/components/ui/kbd";
 
+import type { CaptureShortcutState } from "@/features/capture/shortcut";
 import { useCaptureShortcut } from "@/features/capture/useCaptureShortcut";
 import { commandGroupName, commandName } from "@/lib/keybindingLabels";
 import { COMMAND_GROUPS, COMMANDS, chordKeys } from "@/lib/keybindings";
@@ -44,6 +45,42 @@ const TYPING: Array<[TypingKey, string[]]> = [
   ["acceptSuggestion", ["Tab", "→"]],
   ["dismissSuggestion", [ESC]],
 ];
+
+/** The capture shortcut's row value: the keys when they work, else why not. */
+function CaptureShortcutValue({ state }: { state: CaptureShortcutState }) {
+  const { t } = useTranslation(["commands", "settings"]);
+  switch (state.kind) {
+    case "live":
+      return state.desktop || !state.chord ? (
+        <span className="text-fg-2">{state.desktop}</span>
+      ) : (
+        <KeyCaps value={chordKeys(state.chord).join(" ")} />
+      );
+    case "clash": {
+      const text = t("shortcutsDialog.captureClash", {
+        trigger: state.desktop,
+        command: commandName(state.command),
+      });
+      return (
+        <span title={text} style={{ color: "var(--danger)" }}>
+          {text}
+        </span>
+      );
+    }
+    case "unverified": {
+      const text = t("shortcutsDialog.captureUnverified", { trigger: state.desktop });
+      return (
+        <span title={text} className="text-fg-3">
+          {text}
+        </span>
+      );
+    }
+    case "pending":
+      return <span className="text-fg-3">{t("shortcutsDialog.capturePending")}</span>;
+    default:
+      return <span className="text-fg-3">{t("settings:shortcuts.notSet")}</span>;
+  }
+}
 
 export function ShortcutsDialog() {
   const open = useApp((state) => state.ui.shortcutsOpen);
@@ -133,12 +170,8 @@ export function ShortcutsDialog() {
                   <dt className="truncate text-sm text-fg-2">
                     {t("shortcutsDialog.captureWindow")}
                   </dt>
-                  <dd className="m-0 shrink-0">
-                    {captureShortcut.desktop ? (
-                      <span className="text-sm text-fg-2">{captureShortcut.desktop}</span>
-                    ) : (
-                      <KeyCaps value={chordKeys(captureShortcut.chord).join(" ")} />
-                    )}
+                  <dd className="m-0 min-w-0 shrink truncate text-right text-sm">
+                    <CaptureShortcutValue state={captureShortcut} />
                   </dd>
                 </div>
               </dl>

@@ -2,21 +2,16 @@ import { useEffect, useState } from "react";
 
 import { windowCaptureBridge } from "@/lib/platform/windowCapture";
 
-/** The capture shortcut as the dialog shows it. */
-export type LiveCaptureShortcut = {
-  /** rein's chord form. */
-  chord: string;
-  /** Wayland: how the desktop describes the trigger it bound, if it said. */
-  desktop: string | null;
-};
+import { type CaptureShortcutState, captureShortcutState } from "./shortcut";
 
 /**
- * The window capture shortcut while it works in this desktop app (ADR-154),
- * for the Keyboard shortcuts dialog; null elsewhere, when off, or when the
- * OS or the desktop did not take it.
+ * Where the window capture shortcut stands in this desktop app (ADR-154),
+ * for the Keyboard shortcuts dialog: live, waiting for the Wayland desktop,
+ * clashing with a rein command, unreadable, or unavailable. Null elsewhere
+ * and while capture is off.
  */
-export function useCaptureShortcut(active: boolean): LiveCaptureShortcut | null {
-  const [shortcut, setShortcut] = useState<LiveCaptureShortcut | null>(null);
+export function useCaptureShortcut(active: boolean): CaptureShortcutState | null {
+  const [shortcut, setShortcut] = useState<CaptureShortcutState | null>(null);
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
@@ -28,18 +23,8 @@ export function useCaptureShortcut(active: boolean): LiveCaptureShortcut | null 
           .status()
           .then((status) => {
             if (cancelled) return;
-            const error = status.shortcut_error;
-            const live =
-              status.supported &&
-              status.settings.enabled &&
-              error !== "taken" &&
-              error !== "declined" &&
-              error !== "portal_unavailable";
-            setShortcut(
-              live
-                ? { chord: status.settings.shortcut, desktop: status.bound_trigger ?? null }
-                : null,
-            );
+            const state = captureShortcutState(status);
+            setShortcut(state.kind === "off" ? null : state);
           })
           .catch(() => undefined);
       read();

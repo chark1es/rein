@@ -175,26 +175,82 @@ describe("Settings → Window capture", () => {
     }
     expect(screen.queryByText("Permissions")).toBeNull();
   });
-  it("follows the portal's answer as it arrives, and says what the desktop bound", async () => {
+  it("follows the portal's answer as it arrives, and shows only what the desktop bound", async () => {
     const wayland = status({
       platform: "wayland",
       registrar: "portal",
       settings: { ...status().settings, enabled: true },
       screen_recording: "not_needed",
       accessibility: "not_needed",
+      portal: { state: "pending" },
     });
     const bridge = fakeBridge(wayland);
     render(<CaptureSettings />);
-    expect(await screen.findByText(/asks you to confirm it the first time/)).toBeTruthy();
-    act(() => bridge.shellSays({ ...wayland, bound_trigger: "Ctrl+Shift+Alt+C" }));
+    // Asked, not bound: nothing claims the chord rein requested.
     expect(
-      await screen.findByText(
-        "Your desktop bound it as Ctrl+Shift+Alt+C. Each capture opens its window picker.",
-      ),
+      await screen.findByText(/Waiting for your desktop to confirm the shortcut/),
     ).toBeTruthy();
-    act(() => bridge.shellSays({ ...wayland, shortcut_error: "declined" }));
+    expect(globalShortcut()).toBeNull();
+    act(() =>
+      bridge.shellSays({
+        ...wayland,
+        portal: {
+          state: "bound",
+          trigger: "Ctrl+Shift+Alt+C",
+          chord: "mod+shift+alt+c",
+          verified: true,
+        },
+      }),
+    );
+    expect(
+      await screen.findByText("Set by your desktop. Each capture opens its window picker."),
+    ).toBeTruthy();
+    // The desktop's own words stand alone, with no keycaps beside them.
+    const button = screen.getByRole("button", {
+      name: "Change the window capture shortcut, now Ctrl+Shift+Alt+C",
+    });
+    expect(button.textContent).toBe("Ctrl+Shift+Alt+C");
+    await waitFor(() => expect(globalShortcut()).toBe("mod+shift+alt+c"));
+    act(() => bridge.shellSays({ ...wayland, portal: null, shortcut_error: "declined" }));
     expect(await screen.findByText(/Your desktop didn't bind this shortcut/)).toBeTruthy();
     expect(screen.getByText("rein --capture-window")).toBeTruthy();
+    await waitFor(() => expect(globalShortcut()).toBeNull());
+  });
+
+  it("says when the desktop bound keys a rein command uses, and claims none of them", async () => {
+    const wayland = status({
+      platform: "wayland",
+      registrar: "portal",
+      settings: { ...status().settings, enabled: true },
+      screen_recording: "not_needed",
+      accessibility: "not_needed",
+      portal: { state: "bound", trigger: "Ctrl+Alt+M", chord: "mod+alt+m", verified: true },
+    });
+    const bridge = fakeBridge(wayland);
+    render(<CaptureSettings />);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Your desktop set Ctrl+Alt+M, which rein uses for Choose the model. That command won't work while it does, so change the shortcut in your desktop's keyboard settings.",
+    );
+    expect(globalShortcut()).toBeNull();
+    act(() =>
+      bridge.shellSays({
+        ...wayland,
+        portal: { state: "bound", trigger: "Print", chord: null, verified: false },
+      }),
+    );
+    expect(await screen.findByText(/can't check them against its own shortcuts/)).toBeTruthy();
+    expect(globalShortcut()).toBeNull();
+  });
+
+  it("warns about a shortcut that would not let go even while capture is off", async () => {
+    fakeBridge(status({ shortcut_error: "stuck" }));
+    render(<CaptureSettings />);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "rein couldn't release an earlier shortcut. It does nothing now, but its keys may stay taken until you restart rein.",
+    );
+    expect(
+      screen.getByRole("switch", { name: "Capture windows" }).getAttribute("aria-checked"),
+    ).toBe("false");
   });
 
   it("says a failed save may not last, and shows what the shell runs with", async () => {

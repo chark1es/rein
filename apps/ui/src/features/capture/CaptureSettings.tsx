@@ -24,7 +24,12 @@ import {
 } from "@/lib/platform/windowCapture";
 import { setUi } from "@/lib/store/appStore";
 
-import { type CaptureShortcutCheck, checkCaptureShortcut, reserveCaptureChord } from "./shortcut";
+import {
+  type CaptureShortcutCheck,
+  captureShortcutState,
+  checkCaptureShortcut,
+  reserveCaptureChord,
+} from "./shortcut";
 
 const DANGER = { color: "var(--danger)" } as const;
 
@@ -89,26 +94,35 @@ function ShortcutField({
     };
   }, [recording, onSave]);
 
-  const enabled = status.settings.enabled;
-  const shortcutError = enabled ? status.shortcut_error : null;
+  const state = captureShortcutState(status);
+  const taken = status.settings.enabled && status.shortcut_error === "taken";
+  // A chord that would not let go keeps its keys while capture is off too.
+  const stuck = status.shortcut_error === "stuck";
+  // The Wayland desktop's own words for the keys it bound, shown alone.
+  const desktop =
+    state.kind === "live" || state.kind === "clash" || state.kind === "unverified"
+      ? state.desktop
+      : null;
   // On Windows, Ctrl+Alt is AltGr on many layouts.
   const altGr = status.platform === "windows" && binding.split("+").includes("alt");
-  const hint =
-    error ??
-    (recording
-      ? t("shortcuts.pressNew")
-      : shortcutError === "taken"
-        ? t("capture.shortcut.taken")
-        : shortcutError === "stuck"
-          ? t("capture.shortcut.stuck")
-          : enabled && status.bound_trigger
-            ? t("capture.shortcut.boundAs", { trigger: status.bound_trigger })
-            : status.registrar === "portal"
-              ? t("capture.shortcut.portal")
-              : altGr
-                ? `${t("capture.shortcut.hint")} ${t("capture.shortcut.altGr")}`
-                : t("capture.shortcut.hint"));
-  const alarming = error !== null || shortcutError === "taken" || shortcutError === "stuck";
+  let hint: string;
+  if (error) hint = error;
+  else if (recording) hint = t("shortcuts.pressNew");
+  else if (taken) hint = t("capture.shortcut.taken");
+  else if (stuck) hint = t("capture.shortcut.stuck");
+  else if (state.kind === "pending") hint = t("capture.shortcut.pending");
+  else if (state.kind === "clash") {
+    hint = t("capture.shortcut.clash", {
+      trigger: state.desktop,
+      command: commandName(state.command),
+    });
+  } else if (state.kind === "unverified") {
+    hint = t("capture.shortcut.unverified", { trigger: state.desktop });
+  } else if (desktop) hint = t("capture.shortcut.boundByDesktop");
+  else if (status.registrar === "portal") hint = t("capture.shortcut.portal");
+  else if (altGr) hint = `${t("capture.shortcut.hint")} ${t("capture.shortcut.altGr")}`;
+  else hint = t("capture.shortcut.hint");
+  const alarming = error !== null || taken || stuck || state.kind === "clash";
 
   return (
     <div className="q-field">
@@ -130,13 +144,15 @@ function ShortcutField({
           aria-label={
             recording
               ? t("capture.shortcut.recording")
-              : t("capture.shortcut.change", { shortcut: chordText(binding) })
+              : t("capture.shortcut.change", { shortcut: desktop ?? chordText(binding) })
           }
           aria-pressed={recording}
           onClick={() => setRecording((value) => !value)}
         >
           {recording ? (
             <span className="q-faint">{t("shortcuts.pressKeys")}</span>
+          ) : desktop ? (
+            <span className="text-sm">{desktop}</span>
           ) : (
             <KeyCaps value={chordKeys(binding).join(" ")} />
           )}

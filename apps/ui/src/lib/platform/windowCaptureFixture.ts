@@ -8,6 +8,9 @@
  * - `mac-on`: macOS, on, both allowed, app text on;
  * - `windows`, `wayland`, `x11`: those platforms, off;
  * - `wayland-on`: Wayland, on, the desktop bound the shortcut;
+ * - `wayland-pending`: Wayland, on, the desktop has not answered yet;
+ * - `wayland-clash`: Wayland, on, the desktop bound Ctrl+Alt+M, which rein
+ *   uses to choose a model;
  *
  * The macOS kinds show ⌘ keycaps only where `navigator.platform` says Mac;
  * the screenshot script sets it for them.
@@ -43,11 +46,11 @@ const DEMO_LINES = [
 ];
 
 function initialStatus(kind: string): CaptureStatus {
-  const on = kind === "mac-on" || kind === "wayland-on";
+  const on = kind === "mac-on" || kind.startsWith("wayland-");
   const platform: CapturePlatform =
     kind === "windows"
       ? "windows"
-      : kind === "wayland" || kind === "wayland-on"
+      : kind === "wayland" || kind.startsWith("wayland-")
         ? "wayland"
         : kind === "x11"
           ? "x11"
@@ -64,7 +67,14 @@ function initialStatus(kind: string): CaptureStatus {
     registrar:
       mac || platform === "windows" ? "system" : platform === "wayland" ? "portal" : "none",
     shortcut_error: null,
-    bound_trigger: kind === "wayland-on" ? "Ctrl+Shift+Alt+C" : null,
+    portal:
+      kind === "wayland-on"
+        ? { state: "bound", trigger: "Ctrl+Shift+Alt+C", chord: "mod+shift+alt+c", verified: true }
+        : kind === "wayland-clash"
+          ? { state: "bound", trigger: "Ctrl+Alt+M", chord: "mod+alt+m", verified: true }
+          : kind === "wayland-pending"
+            ? { state: "pending" }
+            : null,
     screen_recording: mac ? (on ? "granted" : "denied") : "not_needed",
     accessibility: mac ? (on ? "granted" : "denied") : "not_needed",
   };
