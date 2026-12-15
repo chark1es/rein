@@ -176,11 +176,46 @@ pub struct CaptureStatus {
     pub settings: CaptureSettings,
     pub registrar: ShortcutRegistrar,
     pub shortcut_error: Option<ShortcutError>,
-    /// Wayland: how the desktop describes the shortcut it bound, which may
-    /// differ from the one rein offered.
-    pub bound_trigger: Option<String>,
+    /// Wayland: where the desktop's binding stands, and the keys it bound,
+    /// which may differ from the ones rein offered. None elsewhere, and
+    /// while capture is off or the portal said no.
+    pub portal: Option<PortalBinding>,
     pub screen_recording: Permission,
     pub accessibility: Permission,
+}
+
+/// The GlobalShortcuts portal's binding, as Settings and the Shortcuts
+/// dialog show it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum PortalBinding {
+    /// Asked; the desktop has not answered yet. Nothing is live.
+    Pending,
+    /// Bound. `trigger` is the desktop's own description; `chord` the keys
+    /// it names in rein's form, when they are keys rein's commands could
+    /// use; `verified` is false when rein could not read the description.
+    Bound {
+        trigger: String,
+        chord: Option<String>,
+        verified: bool,
+    },
+}
+
+impl PortalBinding {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn bound(trigger: String, chord: &lifecycle::Effective) -> Self {
+        let (chord, verified) = match chord {
+            lifecycle::Effective::Chord(chord) => (Some(chord.clone()), true),
+            lifecycle::Effective::Outside => (None, true),
+            lifecycle::Effective::Unknown => (None, false),
+        };
+        Self::Bound {
+            trigger,
+            chord,
+            verified,
+        }
+    }
 }
 
 /// What `window_capture_take` hands the view.
@@ -326,6 +361,12 @@ impl lifecycle::Registrar for OsRegistrar<'_> {
     fn unregister(&mut self, accelerator: &str) -> Result<(), Self::Error> {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         self.0.global_shortcut().unregister(accelerator)
+    }
+
+    fn keeps_failed(&self) -> bool {
+        // global-hotkey 0.8.0's macOS unregister removes its handle before
+        // asking the OS; Windows keeps it until UnregisterHotKey works.
+        cfg!(not(target_os = "macos"))
     }
 }
 
@@ -491,21 +532,24 @@ fn finish(app: &AppHandle, id: u64, ticket: Ticket, result: Result<RawCapture, C
 fn status_of(state: &CaptureState) -> CaptureStatus {
     let settings = lock(&state.consent).settings.clone();
     #[cfg(target_os = "linux")]
-    let (shortcut_error, bound_trigger) = match state.portal.state() {
+    let (shortcut_error, portal) = match state.portal.state() {
         _ if !settings.enabled => (None, None),
-        lifecycle::PortalState::Bound { trigger } => (None, Some(trigger)),
+        lifecycle::PortalState::Bound { trigger, chord } => {
+            (None, Some(PortalBinding::bound(trigger, &chord)))
+        }
+        lifecycle::PortalState::Pending => (None, Some(PortalBinding::Pending)),
         lifecycle::PortalState::Declined => (Some(ShortcutError::Declined), None),
         lifecycle::PortalState::Unavailable => (Some(ShortcutError::PortalUnavailable), None),
-        lifecycle::PortalState::Idle | lifecycle::PortalState::Pending => (None, None),
+        lifecycle::PortalState::Idle => (None, None),
     };
     #[cfg(not(target_os = "linux"))]
-    let (shortcut_error, bound_trigger) = (*lock(&state.shortcut_error), None);
+    let (shortcut_error, portal) = (*lock(&state.shortcut_error), None);
     CaptureStatus {
         platform: platform::platform(),
         supported: platform::supported(),
         registrar: platform::registrar(),
         shortcut_error,
-        bound_trigger,
+        portal,
         screen_recording: platform::screen_recording(),
         accessibility: platform::accessibility(),
         settings,
@@ -716,6 +760,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SetError::Failure(SetFailure::SaveFailed)).unwrap(),
             serde_json::json!("save_failed")
+        );
+        assert_eq!(
+            serde_json::to_value(PortalBinding::Pending).unwrap(),
+            serde_json::json!({"state": "pending"})
+        );
+        assert_eq!(
+            serde_json::to_value(PortalBinding::bound(
+                "Ctrl+Alt+M".to_owned(),
+                &lifecycle::Effective::Chord("mod+alt+m".to_owned())
+            ))
+            .unwrap(),
+            serde_json::json!({"state": "bound", "trigger": "Ctrl+Alt+M", "chord": "mod+alt+m", "verified": true})
+        );
+        assert_eq!(
+            serde_json::to_value(PortalBinding::bound(
+                "Print".to_owned(),
+                &lifecycle::Effective::Unknown
+            ))
+            .unwrap(),
+            serde_json::json!({"state": "bound", "trigger": "Print", "chord": null, "verified": false})
         );
     }
 }

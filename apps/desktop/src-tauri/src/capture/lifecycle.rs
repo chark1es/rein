@@ -138,6 +138,14 @@ pub trait Registrar {
     /// Registers `accelerator`; its callbacks carry `generation`.
     fn register(&mut self, accelerator: &str, generation: u64) -> Result<(), Self::Error>;
     fn unregister(&mut self, accelerator: &str) -> Result<(), Self::Error>;
+    /// Whether a chord whose unregister failed is still known to the
+    /// registrar, so a later try can release it. global-hotkey 0.8 on macOS
+    /// drops its handle *before* asking the OS, so there a retry "succeeds"
+    /// without releasing anything, and the chord is uncertain until rein
+    /// restarts.
+    fn keeps_failed(&self) -> bool {
+        true
+    }
 }
 
 /// How applying a shortcut went.
@@ -158,6 +166,10 @@ pub struct ShortcutSlot {
     /// Chords whose unregister failed: still registered with the OS, so
     /// still tracked, but their callbacks are refused.
     stuck: Vec<(String, u64)>,
+    /// Chords whose unregister failed with a registrar that forgot them
+    /// (`Registrar::keeps_failed` is false): never retried, never adopted,
+    /// and reported as stuck until rein restarts.
+    lost: Vec<String>,
     generation: u64,
 }
 
@@ -169,6 +181,7 @@ impl ShortcutSlot {
         // wanted again is still registered, so it is simply held again.
         let mut adopted = None;
         let mut still = Vec::new();
+        let keeps_failed = registrar.keeps_failed();
         for (accelerator, generation) in std::mem::take(&mut self.stuck) {
             if Some(accelerator.as_str()) == want && adopted.is_none() {
                 adopted = Some((accelerator, generation));
@@ -183,7 +196,7 @@ impl ShortcutSlot {
         if adopted.is_none() {
             if let Some((held, _)) = &self.current {
                 if Some(held.as_str()) == want {
-                    applied.stuck = !self.stuck.is_empty();
+                    applied.stuck = self.stuck();
                     return applied;
                 }
             }
@@ -191,7 +204,11 @@ impl ShortcutSlot {
         if let Some((previous, generation)) = self.current.take() {
             if let Err(error) = registrar.unregister(&previous) {
                 applied.problems.push(format!("{previous}: {error}"));
-                self.stuck.push((previous, generation));
+                if keeps_failed {
+                    self.stuck.push((previous, generation));
+                } else {
+                    self.lost.push(previous);
+                }
             }
         }
         if let Some(held) = adopted {
@@ -206,7 +223,7 @@ impl ShortcutSlot {
                 }
             }
         }
-        applied.stuck = !self.stuck.is_empty();
+        applied.stuck = self.stuck();
         applied
     }
 
@@ -227,7 +244,7 @@ impl ShortcutSlot {
 
     /// Whether any chord is still stuck with the OS.
     pub fn stuck(&self) -> bool {
-        !self.stuck.is_empty()
+        !self.stuck.is_empty() || !self.lost.is_empty()
     }
 }
 
@@ -238,8 +255,9 @@ pub enum PortalState {
     Idle,
     /// Waiting for the desktop's answer.
     Pending,
-    /// Bound; `trigger` is how the desktop describes it.
-    Bound { trigger: String },
+    /// Bound; `trigger` is how the desktop describes it, and `chord` the
+    /// keys that description names, as far as rein can tell.
+    Bound { trigger: String, chord: Effective },
     /// The desktop answered without rein's shortcut, or the person said no.
     Declined,
     /// No portal, or it failed.
@@ -257,8 +275,103 @@ pub fn portal_outcome<'a>(
         .find(|(id, _)| *id == expected_id)
         .and_then(|(_, trigger)| super::text::clean_label(trigger))
         .map_or(PortalState::Declined, |trigger| PortalState::Bound {
+            chord: effective_chord(&trigger),
             trigger,
         })
+}
+
+/// The keys a desktop actually bound, read from its description of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effective {
+    /// A chord in rein's form (`mod+shift+alt+c`; on Linux `mod` is Ctrl),
+    /// which the view checks against its own commands and reserves.
+    Chord(String),
+    /// Keys no rein command can use (Super, or no Ctrl or Alt): nothing to
+    /// reserve, and nothing they can take from rein.
+    Outside,
+    /// A description rein cannot read, so it cannot tell which keys the
+    /// desktop took.
+    Unknown,
+}
+
+/// Reads a portal's trigger description: `Ctrl+Alt+M`, `<Control><Alt>m`,
+/// `Shift+Super+F5`. Anything it does not fully understand is `Unknown`.
+pub fn effective_chord(description: &str) -> Effective {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut rest = description.trim();
+    // GTK accelerator form: modifiers in angle brackets, then the key.
+    while let Some(after) = rest.strip_prefix('<') {
+        let Some(end) = after.find('>') else {
+            return Effective::Unknown;
+        };
+        tokens.push(after[..end].trim().to_ascii_lowercase());
+        rest = after[end + 1..].trim_start();
+    }
+    if rest.is_empty() {
+        return Effective::Unknown;
+    }
+    if tokens.is_empty() {
+        // `Ctrl+Plus` names the plus key; a bare trailing `+` does too.
+        let (head, key) = match rest.strip_suffix("++") {
+            Some(head) => (head, "+"),
+            None => match rest.rsplit_once('+') {
+                Some((head, key)) => (head, key),
+                None => ("", rest),
+            },
+        };
+        tokens.extend(
+            head.split('+')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .filter(|token| !token.is_empty()),
+        );
+        rest = key;
+    }
+    let (mut ctrl, mut shift, mut alt, mut outside) = (false, false, false, false);
+    for token in &tokens {
+        let flag = match token.as_str() {
+            "ctrl" | "control" | "primary" => &mut ctrl,
+            "shift" => &mut shift,
+            "alt" | "mod1" | "option" => &mut alt,
+            "super" | "meta" | "logo" | "win" | "windows" | "hyper" | "mod4" => &mut outside,
+            _ => return Effective::Unknown,
+        };
+        if std::mem::replace(flag, true) && !matches!(token.as_str(), "super" | "meta") {
+            // The same modifier twice is not a chord rein understands.
+            return Effective::Unknown;
+        }
+    }
+    let key = rest.trim().to_ascii_lowercase();
+    let key = match key.as_str() {
+        "plus" => "+".to_owned(),
+        "comma" => ",".to_owned(),
+        "period" => ".".to_owned(),
+        "slash" => "/".to_owned(),
+        "space" => "space".to_owned(),
+        _ => key,
+    };
+    let single = key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_graphic());
+    let function = key
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if !(single || function || key == "space") {
+        return Effective::Unknown;
+    }
+    if outside || (!ctrl && !alt) {
+        return Effective::Outside;
+    }
+    let mut chord = Vec::new();
+    if ctrl {
+        chord.push("mod");
+    }
+    if shift {
+        chord.push("shift");
+    }
+    if alt {
+        chord.push("alt");
+    }
+    chord.push(&key);
+    Effective::Chord(chord.join("+"))
 }
 
 /// Whether a new bind is needed: not when the same trigger is already bound
@@ -440,6 +553,59 @@ mod tests {
         assert!(slot.is_live("A", 1));
     }
 
+    /// global-hotkey 0.8 on macOS: a failed unregister forgets the chord,
+    /// and unregistering a chord it does not know "succeeds".
+    #[derive(Default)]
+    struct ForgetfulRegistrar {
+        known: Vec<String>,
+        refuse_unregister: Vec<String>,
+    }
+
+    impl Registrar for ForgetfulRegistrar {
+        type Error = &'static str;
+        fn register(&mut self, accelerator: &str, _generation: u64) -> Result<(), &'static str> {
+            self.known.push(accelerator.to_owned());
+            Ok(())
+        }
+        fn unregister(&mut self, accelerator: &str) -> Result<(), &'static str> {
+            let Some(index) = self.known.iter().position(|item| item == accelerator) else {
+                return Ok(());
+            };
+            self.known.remove(index);
+            if self
+                .refuse_unregister
+                .iter()
+                .any(|item| item == accelerator)
+            {
+                return Err("busy");
+            }
+            Ok(())
+        }
+        fn keeps_failed(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_registrar_that_forgets_a_failed_chord_leaves_it_stuck_until_restart() {
+        let mut os = ForgetfulRegistrar::default();
+        let mut slot = ShortcutSlot::default();
+        slot.apply(Some("A"), &mut os);
+        os.refuse_unregister.push("A".to_owned());
+        assert!(slot.apply(None, &mut os).stuck);
+        // The OS would let go now, but the registrar no longer knows A, so a
+        // retry would only pretend: still stuck, every time.
+        os.refuse_unregister.clear();
+        assert!(slot.apply(None, &mut os).stuck);
+        assert!(slot.apply(Some("B"), &mut os).stuck);
+        assert!(slot.stuck());
+        // Wanting A again registers it afresh rather than adopting a
+        // registration nobody holds.
+        let applied = slot.apply(Some("A"), &mut os);
+        assert!(applied.stuck && !applied.taken);
+        assert!(slot.is_live("A", 3));
+    }
+
     #[test]
     fn a_taken_chord_is_reported_and_never_live() {
         let mut os = FakeRegistrar {
@@ -461,7 +627,8 @@ mod tests {
         assert_eq!(
             portal_outcome("capture-window", [("capture-window", "Ctrl+Shift+Alt+C")]),
             PortalState::Bound {
-                trigger: "Ctrl+Shift+Alt+C".to_owned()
+                trigger: "Ctrl+Shift+Alt+C".to_owned(),
+                chord: Effective::Chord("mod+shift+alt+c".to_owned()),
             }
         );
         assert_eq!(portal_outcome("capture-window", []), PortalState::Declined);
@@ -476,9 +643,49 @@ mod tests {
     }
 
     #[test]
+    fn the_effective_chord_is_read_from_what_the_desktop_bound() {
+        let chord = |value: &str| Effective::Chord(value.to_owned());
+        // A reassignment onto rein's model picker chord is read as that chord,
+        // so the view can see the clash.
+        assert_eq!(effective_chord("Ctrl+Alt+M"), chord("mod+alt+m"));
+        assert_eq!(
+            effective_chord("Shift+Ctrl+Alt+C"),
+            chord("mod+shift+alt+c")
+        );
+        assert_eq!(
+            effective_chord("<Control><Shift><Alt>c"),
+            chord("mod+shift+alt+c")
+        );
+        assert_eq!(effective_chord("<Primary>F5"), chord("mod+f5"));
+        assert_eq!(effective_chord("Ctrl++"), chord("mod++"));
+        assert_eq!(effective_chord("Ctrl+Alt+Plus"), chord("mod+alt++"));
+        // Super, or neither Ctrl nor Alt: nothing rein's commands can use.
+        assert_eq!(effective_chord("Super+Shift+C"), Effective::Outside);
+        assert_eq!(effective_chord("Meta+Ctrl+C"), Effective::Outside);
+        assert_eq!(effective_chord("Shift+F5"), Effective::Outside);
+        // Anything rein cannot fully read cannot be checked.
+        for unreadable in [
+            "",
+            "Press the Print key",
+            "Ctrl+Ctrl+C",
+            "Hyper+",
+            "<Control",
+            "Ctrl+Alt+PageDown",
+            "Fn+Ctrl+C",
+        ] {
+            assert_eq!(
+                effective_chord(unreadable),
+                Effective::Unknown,
+                "{unreadable}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unchanged_trigger_is_not_bound_again() {
         let bound = PortalState::Bound {
             trigger: "x".to_owned(),
+            chord: Effective::Unknown,
         };
         assert!(!needs_rebind(Some("CTRL+ALT+c"), &bound, "CTRL+ALT+c"));
         assert!(!needs_rebind(
