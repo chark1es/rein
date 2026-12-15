@@ -867,7 +867,12 @@ impl Inner {
                 // and until then it reads as out of reach, not failed.
                 remote.reachable = false;
             } else if !record.view.is_terminal() {
+                // A run another computer asked for is never continued after a
+                // restart, not even a usage limit's resume (ADR-157): it ends
+                // failed here, and that computer reads why on its next watch.
+                let peer = record.origin.is_some();
                 let scheduled = match record.view.child_thread_id.as_ref() {
+                    Some(_) if peer => false,
                     Some(child) => self
                         .threads
                         .thread_summary(child)
@@ -881,10 +886,21 @@ impl Inner {
                 } else {
                     let child = record.view.child_thread_id.clone();
                     let mut result = self.collect_result(child.as_ref(), record.run_from).await;
-                    result.error = Some(
-                        "the daemon restarted while the subagent was running; the child thread kept its transcript"
+                    result.error = Some(match &record.origin {
+                        Some(origin) => format!(
+                            "the daemon on this computer restarted while the subagent ran for {}; \
+                             a run another computer asked for is not continued after a restart, \
+                             so follow it up from {} to carry on",
+                            origin.machine_name, origin.machine_name
+                        ),
+                        None => "the daemon restarted while the subagent was running; the child \
+                                 thread kept its transcript"
                             .into(),
-                    );
+                    });
+                    if peer && let Some(child) = &child {
+                        // A usage limit may have armed a resume for it.
+                        let _ = self.threads.cancel_resume(child).await;
+                    }
                     record.view.state = SubagentState::Failed;
                     record.view.agent_state = AgentState::Error;
                     record.view.result = Some(result);

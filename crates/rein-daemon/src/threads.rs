@@ -2271,14 +2271,17 @@ fn restart_continue_id(turn_id: &TurnId) -> String {
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
 /// for a subagent's child thread: its parent hears that the child stopped and
-/// decides, so the child is never continued behind its back.
+/// decides, so the child is never continued behind its back. That includes a
+/// child another computer asked for (ADR-157), which has a subagent id but no
+/// parent here: its run is never continued or resumed after a restart, and
+/// its record ends failed with the reason, which that computer sees.
 fn restart_mark(
     record: &ThreadRecord,
     turn_id: &TurnId,
     cause: crate::journal::RestartCause,
     at: DateTime<Utc>,
 ) -> Option<crate::journal::InterruptedTurn> {
-    if record.meta.parent_thread_id.is_some() {
+    if record.meta.parent_thread_id.is_some() || record.meta.subagent_id.is_some() {
         return None;
     }
     // A continuation that is itself cut short is the same work, one restart

@@ -72,6 +72,18 @@ async fn cut_short_with(
     crash: bool,
     queued: Option<&str>,
 ) -> Stopped {
+    cut_short_as(kind, resumes, crash, queued, None).await
+}
+
+/// [`cut_short_with`] for a thread that is the child `subagent` another
+/// computer asked for (ADR-157): it has a subagent id and no parent here.
+async fn cut_short_as(
+    kind: HarnessKind,
+    resumes: bool,
+    crash: bool,
+    queued: Option<&str>,
+    subagent: Option<SubagentId>,
+) -> Stopped {
     let workspace = tempfile::tempdir().expect("tempdir");
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let host = HostId::new("host_test");
@@ -84,6 +96,7 @@ async fn cut_short_with(
     let mut events = first.subscribe();
     let mut request = new_thread(host.clone(), workspace.path(), "build the parser");
     request.harness = kind;
+    request.subagent_id = subagent;
     if kind == HarnessKind::Acp {
         request.agent_id = Some(AGENT.into());
     }
@@ -215,6 +228,49 @@ async fn a_codex_turn_cut_short_by_a_stop_continues_once() {
 #[tokio::test]
 async fn an_acp_turn_cut_short_by_a_stop_continues_once() {
     a_stop_mid_turn_continues_once(HarnessKind::Acp).await;
+}
+
+/// A child another computer asked for is never continued after a restart
+/// (ADR-157), even a working one whose harness could resume it: the run it was
+/// vouched for ended with the daemon, and its computer decides what next.
+#[tokio::test]
+async fn a_peer_child_cut_short_is_never_continued() {
+    for crash in [false, true] {
+        let stopped = cut_short_as(
+            HarnessKind::ClaudeCode,
+            true,
+            crash,
+            None,
+            Some(SubagentId::new("sa_for_the_laptop")),
+        )
+        .await;
+        assert!(
+            stopped.resume_id.is_some(),
+            "the child was working in a session"
+        );
+        let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+        let second = reopen(fake, &stopped, true).await;
+        let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
+        assert!(
+            meta.restart.interrupted.is_none(),
+            "crash {crash}: no continuation was marked"
+        );
+        assert_eq!(
+            second.continue_restarted_threads().await,
+            0,
+            "crash {crash}"
+        );
+        assert_eq!(continuations(&prompts), 0, "crash {crash}");
+        assert!(
+            second
+                .continue_thread(&stopped.thread_id, &stopped.turn_id)
+                .await
+                .is_err(),
+            "crash {crash}: nor is it continued by hand"
+        );
+        assert_eq!(continuations(&prompts), 0, "crash {crash}");
+        second.shutdown().await;
+    }
 }
 
 /// A crash leaves the turn open in the journal; the next start records it as
