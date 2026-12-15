@@ -77,8 +77,7 @@ impl ThreadManager {
                 };
                 // Claude's own goal is cleared in Claude too, or its Stop
                 // hook would keep checking it.
-                let prompt = (goal.driver == GoalDriver::Harness
-                    && goal.status != GoalStatus::Met)
+                let prompt = (goal.driver == GoalDriver::Harness && goal.status != GoalStatus::Met)
                     .then(|| "/goal clear".to_owned());
                 (None, prompt)
             }

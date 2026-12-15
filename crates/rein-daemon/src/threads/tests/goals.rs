@@ -503,8 +503,7 @@ async fn a_goal_note_never_keeps_a_secret_card_value() {
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     // Every turn runs until the gate opens: the first turn takes the card.
     let (harness, gate) = FakeHarness::new().with_completion_gate();
-    let manager =
-        open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
     let data = tempfile::tempdir().expect("data");
     let service = SecretRequests::open(data.path()).expect("service");
     let redactor = Arc::new(crate::mcp_server::Redactor::new());
@@ -770,7 +769,10 @@ async fn a_new_goal_runs_ahead_of_the_queue_and_a_clear_leaves_no_goal_prompt() 
         setup.manager.thread_queue_len(&setup.thread_id).await,
         Some(0)
     );
-    assert_eq!(goal_prompts(&prompts, "Continue working toward the goal"), 0);
+    assert_eq!(
+        goal_prompts(&prompts, "Continue working toward the goal"),
+        0
+    );
     gate.release();
 }
 
@@ -843,7 +845,13 @@ async fn a_goal_waits_out_ci_without_using_turns_and_goes_on_once_it_ends() {
     assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
     // The agent marked its CI run with `background_wait`.
     let marked = manager
-        .mark_background_wait(&thread_id, &["ci-run".into()], true, Some("CI".into()), Some(30))
+        .mark_background_wait(
+            &thread_id,
+            &["ci-run".into()],
+            true,
+            Some("CI".into()),
+            Some(30),
+        )
         .await
         .expect("thread");
     assert_eq!(marked.matched, ["ci-run"]);
@@ -880,7 +888,10 @@ async fn a_goal_waits_out_ci_without_using_turns_and_goes_on_once_it_ends() {
     let met = goal(&manager, &thread_id).await.expect("goal");
     assert_eq!(met.status, GoalStatus::Met);
     assert_eq!(met.turns, 1);
-    assert_eq!(goal_prompts(&prompts, "Continue working toward the goal"), 1);
+    assert_eq!(
+        goal_prompts(&prompts, "Continue working toward the goal"),
+        1
+    );
 }
 
 /// Both seats P1, on Claude's own goal: a turn that ends while a background
@@ -930,9 +941,7 @@ async fn a_claude_goal_is_not_met_while_background_work_runs() {
         next_turn_status(&mut setup.events).await,
         TurnStatus::Completed
     );
-    let waiting = goal(&setup.manager, &setup.thread_id)
-        .await
-        .expect("goal");
+    let waiting = goal(&setup.manager, &setup.thread_id).await.expect("goal");
     assert_eq!(
         waiting.status,
         GoalStatus::Active,
@@ -947,9 +956,7 @@ async fn a_claude_goal_is_not_met_while_background_work_runs() {
         next_turn_status(&mut setup.events).await,
         TurnStatus::Completed
     );
-    let met = goal(&setup.manager, &setup.thread_id)
-        .await
-        .expect("goal");
+    let met = goal(&setup.manager, &setup.thread_id).await.expect("goal");
     assert_eq!(met.status, GoalStatus::Met);
 }
 
@@ -1090,8 +1097,7 @@ async fn a_goal_a_restart_left_idle_is_paused_and_keeps_its_count() {
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let harness = FakeHarness::with_session_scripts(vec![reply("hi"), reply("waiting on CI")])
         .with_kind(HarnessKind::Codex);
-    let manager =
-        open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
     let mut events = manager.subscribe();
     let mut request = new_thread(host.clone(), workspace.path(), "hello");
     request.harness = HarnessKind::Codex;

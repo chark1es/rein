@@ -1913,9 +1913,7 @@ mod tests {
                     status: TurnStatus::Failed,
                     ..
                 } => Some("failed"),
-                HarnessEvent::LimitHit { .. } | HarnessEvent::TurnCompleted { .. } => {
-                    Some("other")
-                }
+                HarnessEvent::LimitHit { .. } | HarnessEvent::TurnCompleted { .. } => Some("other"),
                 _ => None,
             })
             .collect();

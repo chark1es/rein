@@ -176,7 +176,10 @@ mod tests {
     fn another_stop_hooks_feedback_is_not_the_goals_check() {
         // A project's lint gate: no objective prefix at all.
         assert_eq!(
-            from_hook_feedback("Stop hook feedback:\nlint failed in src/a.rs", Some("ship it")),
+            from_hook_feedback(
+                "Stop hook feedback:\nlint failed in src/a.rs",
+                Some("ship it")
+            ),
             None
         );
         // Feedback naming another objective while this goal is known.

@@ -287,7 +287,7 @@ pub fn after_turn(
         held: true,
     };
     match goal.driver {
-        GoalDriver::Harness => Some(match outcome.status {
+        GoalDriver::Harness => Some(done(match outcome.status {
             // The thread waits on background work Claude's goal check defers
             // to: the goal is not met yet, whatever the turn said.
             TurnStatus::Completed if outcome.held => return None,
@@ -313,8 +313,7 @@ pub fn after_turn(
             TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
                 halted(goal, GoalStatus::Paused, GoalHalt::UsageLimit, now)
             }
-        })
-        .map(done),
+        })),
         GoalDriver::Rein => {
             if outcome.held && outcome.status == TurnStatus::Completed {
                 return Some(hold());
