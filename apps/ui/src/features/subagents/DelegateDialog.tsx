@@ -39,6 +39,11 @@ import { closeDelegate, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
+/** The spawn request's model: none for a blank field or the placeholder. */
+function sentModel(model: string): string | null {
+  return isModelPlaceholder(model) ? null : model;
+}
+
 /**
  * The model a delegated child inherits, if any.
  *
@@ -47,17 +52,20 @@ const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravi
  * means nothing to Claude Code, so a child on another harness gets `null` and
  * starts on the model that harness reports as its default (else its first),
  * following the list until the person picks; never a model rein names.
+ *
+ * On another computer (`offered` is its list for the harness, `null` until it
+ * arrives) the parent's model carries over only if that computer offers it:
+ * the same harness there may run other models, and the child would be
+ * refused. Otherwise the child starts on that computer's own default.
  */
-/** The spawn request's model: none for a blank field or the placeholder. */
-function sentModel(model: string): string | null {
-  return isModelPlaceholder(model) ? null : model;
-}
-
 export function inheritedModel(
   parent: { harness: HarnessKind; model: string },
   harness: HarnessKind,
+  offered?: readonly HarnessModel[] | null,
 ): string | null {
-  return parent.harness === harness ? parent.model : null;
+  if (parent.harness !== harness) return null;
+  if (offered === undefined) return parent.model;
+  return offered?.some((entry) => entry.id === parent.model) ? parent.model : null;
 }
 
 function parseCount(value: string): number | null {
@@ -71,12 +79,14 @@ function parseCount(value: string): number | null {
  * Delegate form.
  *
  * Defaults follow the parent thread: same host and harness, the parent's model,
- * and an isolated worktree so the child cannot edit the parent's tree. Every
- * other connected computer is offered too (ADR-157), enabled while it is
- * online, switched on, on the account and has the chosen harness; otherwise
- * it shows why not, so the form never offers a spawn the daemons will refuse.
- * Blank limits mean the running computer's defaults, which are not
- * "unlimited".
+ * and an isolated worktree so the child cannot edit the parent's tree. You
+ * pick the computer first (ADR-157): every other connected computer is
+ * offered, enabled while it is online, switched on, on the account and has
+ * at least one harness; otherwise it shows why not, so the form never offers
+ * a spawn the daemons will refuse. The harness and model lists then come
+ * from the chosen computer, and the parent's model carries over only if that
+ * computer offers it. Blank limits mean the running computer's defaults,
+ * which are not "unlimited".
  */
 export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["dialogs", "common"]);
@@ -164,7 +174,11 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     harness,
     null,
     [open ? "open" : "closed", parentThreadId, parentModel, harness, host].join("\u0000"),
-    inheritedModel({ harness: parentHarness, model: parentModel }, harness),
+    inheritedModel(
+      { harness: parentHarness, model: parentModel },
+      harness,
+      remote ? remoteModels : undefined,
+    ),
     remote ? (remoteModels ?? []) : null,
   );
 

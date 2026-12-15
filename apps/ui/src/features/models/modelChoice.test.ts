@@ -69,6 +69,20 @@ describe("new-thread model choice", () => {
     expect(choiceForTarget([])).toEqual(NO_CHOICE);
   });
 
+  it("takes a held-back inherited model only once the list offers it", () => {
+    // Another computer's list arrives without the parent's model: its default.
+    const arrived = choiceForCatalog(NO_CHOICE, [model("there", true)], null);
+    expect(arrived).toEqual({ model: "there", picked: false });
+    // It offers the parent's model: that one, as if chosen.
+    expect(choiceForCatalog(NO_CHOICE, [model("there", true), model("parent")], "parent")).toEqual({
+      model: "parent",
+      picked: true,
+    });
+    // Never over the person's own pick.
+    const picked = pickModel("mine");
+    expect(choiceForCatalog(picked, [model("parent")], "parent")).toBe(picked);
+  });
+
   it("starts on an inherited model as if it were chosen", () => {
     const inherited = choiceForTarget([model("model-a", true)], "parent-model");
     expect(inherited).toEqual({ model: "parent-model", picked: true });

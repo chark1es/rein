@@ -235,6 +235,94 @@ describe("DelegateDialog draft", () => {
     });
   });
 
+  describe("the model on another computer with the same harness", () => {
+    /** A Codex parent on atlas, and NAS, another Codex computer offering `models`. */
+    async function delegateToNas(models: { id: string; is_default?: boolean }[]) {
+      mock.state.hosts = {
+        host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["codex"] },
+      };
+      Object.assign(mock.state, {
+        focus: "local",
+        daemonMachineId: "m_atlas",
+        machines: { "machine:m_nas": { name: "NAS" } },
+        elsewhere: {
+          "machine:m_nas": {
+            localHostId: "host_nas",
+            daemonMachineId: "m_nas",
+            connection: { status: "online" },
+            daemonHosts: [],
+            hosts: {
+              host_nas: { host_id: "host_nas", name: "NAS", online: true, harnesses: ["codex"] },
+            },
+          },
+        },
+      });
+      mock.projects.byMachine = {
+        "machine:m_nas": {
+          loaded: true,
+          failed: false,
+          host: "host_nas",
+          home: null,
+          projects: [],
+        },
+      };
+      mock.request.mockResolvedValue({
+        type: "harness_models",
+        catalogs: [
+          {
+            harness: "codex",
+            models: models.map((entry) => ({
+              display_name: null,
+              description: null,
+              efforts: [],
+              is_default: false,
+              ...entry,
+            })),
+          },
+        ],
+      });
+      mock.spawnSubagent.mockResolvedValue(true);
+      render(<DelegateDialog thread={thread({ harness: "codex", model: "gpt-atlas-only" })} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Port it" } });
+      const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+      fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("option", { name: /NAS/ }));
+      await waitFor(() =>
+        expect(mock.request).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "list_harness_models", harness: "codex" }),
+        ),
+      );
+    }
+
+    afterEach(() => mock.request.mockReset());
+
+    it("starts on that computer's default when it doesn't offer the parent's model", async () => {
+      await delegateToNas([{ id: "gpt-nas-a" }, { id: "gpt-nas-b", is_default: true }]);
+      // The list arrived: the field shows NAS's own default, not atlas's model.
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-nas-b"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      const sent = mock.spawnSubagent.mock.calls[0]?.[0];
+      expect(sent).toMatchObject({ host: "host_nas", harness: "codex" });
+      // Untouched: NAS's harness resolves its own default; never atlas's model.
+      expect(sent.model).not.toBe("gpt-atlas-only");
+      expect(sent.model).toBeNull();
+    });
+
+    it("keeps the parent's model when that computer offers it", async () => {
+      await delegateToNas([{ id: "gpt-nas-a", is_default: true }, { id: "gpt-atlas-only" }]);
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-atlas-only"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+        host: "host_nas",
+        model: "gpt-atlas-only",
+      });
+    });
+  });
+
   it("asks another computer for a new folder, and runs it shared", async () => {
     Object.assign(mock.state, {
       focus: "local",
