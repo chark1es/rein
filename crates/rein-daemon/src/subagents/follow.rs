@@ -764,6 +764,11 @@ impl Inner {
             record.view.state = SubagentState::Starting;
             record.view.agent_state = AgentState::Queued;
             record.view.finished_at = None;
+            // A stop asked for the earlier run (perhaps while that computer
+            // was offline) belongs to that run: the new one starts unstopped,
+            // or its computer's confirmation of the grant would be refused.
+            // A rollback below puts the earlier record back, flag and all.
+            record.cancel_requested = false;
             record.sent_family = authority.grant.as_ref().map(|grant| grant.family.clone());
             (record.view.host.clone(), name, previous)
         };

@@ -1742,3 +1742,215 @@ async fn a_peer_child_delegates_nothing_after_its_run() {
     a.stop().await;
     b.stop().await;
 }
+
+/// The child the laptop's `spawn` started, once Studio has its record; the
+/// spawn itself runs on, as its answer may wait for Studio's harness.
+async fn spawn_held(
+    a: &TestDaemon,
+    b: &TestDaemon,
+    request: SpawnSubagentRequest,
+    grant: &rein_protocol::WorkGrant,
+) -> SubagentId {
+    let before: Vec<SubagentId> = a
+        .subagents
+        .list(None, true)
+        .await
+        .into_iter()
+        .map(|view| view.subagent_id)
+        .collect();
+    let subagents = Arc::clone(&b.subagents);
+    let admission = under(grant);
+    tokio::spawn(async move {
+        let _ = subagents.spawn_admitted(request, admission).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(view) = a
+            .subagents
+            .list(None, true)
+            .await
+            .into_iter()
+            .find(|view| !before.contains(&view.subagent_id))
+        {
+            return view.subagent_id;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Studio never started it");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Studio's run ended refused, before its prompt reached the harness.
+async fn refused_there(a: &TestDaemon, id: &SubagentId) {
+    let view = wait_for(&a.subagents, id, "the refusal", |view| view.is_terminal()).await;
+    assert_ne!(view.state, SubagentState::Completed, "{view:?}");
+    let error = view
+        .result
+        .as_ref()
+        .and_then(|result| result.error.clone())
+        .unwrap_or_default();
+    assert!(error.contains("did not confirm"), "{error}");
+}
+
+/// GPT P1 / Opus P1 r4: Studio admits a run the laptop's sign-in vouched for
+/// only on the laptop's own fresh answer, over a live path, right before the
+/// first write. A revoke on the laptop after the run was sent is heard
+/// there; a real transport detach (the logical session kept) refuses the
+/// write; and once the laptop is back, a follow-up is decided afresh by the
+/// laptop's own grant store.
+#[tokio::test]
+async fn the_parents_computer_decides_each_run_over_the_live_link() {
+    let (claude, claude_gate) = FakeHarness::new().with_start_gate();
+    let (claude, claude_sends) = claude.with_send_count();
+    let (codex, codex_gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_start_gate();
+    let (codex, codex_sends) = codex.with_send_count();
+    let (a, b, _a_dir, _b_dir) = pair_with(vec![claude, codex]).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+
+    // Revoked on the laptop while Studio holds the first write.
+    let (revoked_client, revoked) = live_grant(&b);
+    let first = spawn_held(
+        &a,
+        &b,
+        spawn_on(&parent, "Studio", HarnessKind::ClaudeCode, "reply"),
+        &revoked,
+    )
+    .await;
+    b.outside
+        .store()
+        .revoke_client(&revoked_client)
+        .expect("revoke on the laptop");
+    claude_gate.release();
+    refused_there(&a, &first).await;
+    assert_eq!(claude_sends.get(), 0, "the revoked run wrote nothing");
+
+    // The real path drops while Studio holds the next first write; the
+    // logical session stays and could resume, but nothing is confirmed over
+    // a session with no path.
+    let (_client, grant) = live_grant(&b);
+    let second = spawn_held(
+        &a,
+        &b,
+        spawn_on(&parent, "Studio", HarnessKind::Codex, "reply"),
+        &grant,
+    )
+    .await;
+    a.secure.hold_paths(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while a.secure.attached_paths() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the path never dropped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let released = tokio::time::Instant::now();
+    codex_gate.release();
+    refused_there(&a, &second).await;
+    assert_eq!(codex_sends.get(), 0, "nothing was written without a path");
+    // Refused because the session has no path, not after waiting out an
+    // answer that could not come.
+    assert!(
+        released.elapsed() < Duration::from_secs(3),
+        "the write waited {:?} on a session with no path",
+        released.elapsed()
+    );
+
+    // The laptop is back on the same session: a follow-up is asked afresh,
+    // and the laptop's own store says yes.
+    a.secure.hold_paths(false);
+    wait_for(&b.subagents, &second, "the laptop to hear the refusal", |view| {
+        view.is_terminal()
+    })
+    .await;
+    b.subagents
+        .follow_up(&second, "try again", Some(under(&grant)))
+        .await
+        .expect("follow up");
+    let done = wait_for(&b.subagents, &second, "the follow-up's answer", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+    assert_eq!(codex_sends.get(), 1, "the confirmed write went through");
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// GPT P1 r4: the laptop stops a child while Studio is out of reach; the
+/// stop reaches Studio once it is back. A follow-up after that starts a new
+/// run, which is not the stopped one, so the laptop confirms its grant.
+#[tokio::test]
+async fn a_follow_up_after_an_offline_stop_is_confirmed() {
+    // OpenCode on Studio asks once and then waits, so the child is working.
+    let (opencode, sends) = FakeHarness::with_events(vec![HarnessEvent::ApprovalRequested {
+        approval_id: "a1".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the remote command".into(),
+        options: Vec::<ApprovalOption>::new(),
+        native_subagent: None,
+        questions: Vec::new(),
+    }])
+    .with_kind(HarnessKind::Opencode)
+    .with_send_count();
+    let (a, b, _a_dir, _b_dir) = pair_with(vec![opencode]).await;
+    let (_client, grant) = live_grant(&b);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn_admitted(
+            spawn_on(&parent, "Studio", HarnessKind::Opencode, "build it"),
+            under(&grant),
+        )
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    wait_for(&a.subagents, &id, "the child to ask", |view| {
+        view.agent_state == rein_protocol::AgentState::AwaitingApproval
+    })
+    .await;
+
+    // Studio drops off the account's list of reachable computers.
+    let mut offline = a.as_peer();
+    offline.online = false;
+    b.mcp.peers().replace_source("static", vec![offline]);
+    let stopped = b.subagents.cancel(&id).await.expect("stop here");
+    assert_eq!(stopped.state, SubagentState::Cancelled, "{stopped:?}");
+
+    // Studio is back: the owed stop reaches it, and then a follow-up runs.
+    link(&a, &b);
+    wait_for(&a.subagents, &id, "the owed stop there", |view| {
+        view.is_terminal()
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match b
+            .subagents
+            .follow_up(&id, "carry on", Some(under(&grant)))
+            .await
+        {
+            Ok(_) => break,
+            Err(error) if error.to_string().contains("has not confirmed") => {
+                assert!(tokio::time::Instant::now() < deadline, "{error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("the follow-up was refused: {error}"),
+        }
+    }
+    // The follow-up's prompt was confirmed and written there.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while sends.get() < 2 {
+        let view = a.subagents.get(&id).await;
+        assert!(
+            !view.as_ref().is_some_and(|view| view.is_terminal()),
+            "the laptop refused its own follow-up: {view:?}"
+        );
+        assert!(tokio::time::Instant::now() < deadline, "the follow-up was never written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    a.stop().await;
+    b.stop().await;
+}
