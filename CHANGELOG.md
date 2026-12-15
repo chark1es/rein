@@ -3,7 +3,13 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
-## Unreleased
+## 2.7.0 — 2026-12-15
+
+The right panel gets a real browser and a device viewer, and you can add another computer over
+SSH from the desktop app. Agents keep working toward a `/goal`, delegate to your other computers,
+and show every subagent in one Subagents tab. Workflows (Labs), 1Password references and private
+secret cards, preview tunnels, project actions, thread groups, themes and window capture round out
+the release.
 
 ### Added
 
