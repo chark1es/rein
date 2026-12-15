@@ -20,6 +20,7 @@
 //!    exit request during an update's handoff to the installer is deferred
 //!    (`lifecycle`).
 
+mod capture;
 mod commands;
 mod control;
 mod daemon;
@@ -145,6 +146,10 @@ pub fn run() {
             app.exit(0);
         }
     });
+    // Window capture's shortcut uses the OS hot-key API on macOS and
+    // Windows; Linux binds it through the Wayland portal instead (ADR-154).
+    #[cfg(any(target_os = "macos", windows))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     let app = builder
         // A second launch focuses the running app instead of starting another
         // daemon and window. On Linux the AppIndicator can exist without a
@@ -154,7 +159,13 @@ pub fn run() {
         // the deep-link plugin first, so `rein://` links opened while rein
         // runs reach the window that already exists.
         // Ignored while a quit is stopping the daemon (`tray::show_main`).
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        // `rein --capture-window` captures instead (ADR-154): a desktop
+        // shortcut for Wayland desktops without the GlobalShortcuts portal.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if capture::wants_capture(&argv) {
+                capture::trigger(app);
+                return;
+            }
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
@@ -185,6 +196,7 @@ pub fn run() {
         .manage(preview::PreviewStore::default())
         .manage(port_forward::Forwards::default())
         .manage(remote_updates::RemoteUpdates::default())
+        .manage(capture::CaptureState::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
         .register_uri_scheme_protocol(preview::PREVIEW_SCHEME, |context, request| {
@@ -223,6 +235,12 @@ pub fn run() {
             window_chrome::window_start_drag,
             window_chrome::window_press,
             window_chrome::window_touch_move,
+            capture::window_capture_status,
+            capture::window_capture_set,
+            capture::window_capture_request,
+            capture::window_capture_open_settings,
+            capture::window_capture_take,
+            capture::window_capture_image,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -281,6 +299,9 @@ pub fn run() {
                 tray_available,
             )));
             tray::watch_window(&handle);
+            // Off until the person turns it on; then the shortcut is
+            // registered before the window shows.
+            capture::init(&handle);
 
             #[cfg(desktop)]
             {
