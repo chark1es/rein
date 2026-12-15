@@ -11401,6 +11401,91 @@ make the app change colour as the person moves between threads.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
 
+## ADR-154: Window capture: the shell captures, the view binds the capture to the draft and computer in front when it starts
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code's SnapShots capture another app's window, with its app name, title and
+accessibility text, into the active draft from a global shortcut. rein's agents could only see a
+window if the person took a screenshot, found the file and attached it. Capturing another app
+needs OS powers the view does not have (a global hot key, window lists, Screen Recording and
+Accessibility on macOS, UI Automation on Windows, portals on Wayland), and rein's view can be
+connected to several computers, so "the active draft" also has to mean one computer.
+
+### Decision
+
+**The desktop shell owns everything the OS gates** (`apps/desktop/src-tauri/src/capture/`):
+
+- the saved choices (`window-capture.json` in the app's config folder: on/off, app text, the
+  chord), off by default, read at startup;
+- the global shortcut: Tauri's global-shortcut plugin on macOS and Windows; on Linux the Wayland
+  GlobalShortcuts portal (ashpd on the async-io zbus already in the tree), so the X11 hot-key
+  backend never loads. A second launch with `--capture-window` triggers a capture too, through
+  the single-instance plugin, for Wayland desktops without that portal. Only that exact argument
+  after the binary counts; no deep link can trigger a capture;
+- the capture itself, on a worker thread: macOS takes the first layer-0 window in Quartz's
+  front-to-back on-screen list and `CGWindowListCreateImage` (ImageIO encodes the PNG); Windows
+  takes `GetForegroundWindow`, draws it with `PrintWindow(PW_RENDERFULLCONTENT)` (falling back to
+  a screen copy) cropped to the DWM frame and encodes it with the `png` crate; Wayland asks the
+  Screenshot portal with `interactive` and reads the PNG it names (bounded, magic-checked). rein's
+  own window in front is refused ("switch to the window first");
+- app text: the macOS AX tree from the app's focused window, or the Windows UI Automation control
+  view (names, values, a document's text), each on its own thread, through one pure collector
+  (`text.rs`) with a node, character, depth and time budget, plus per-call timeouts
+  (`AXUIElementSetMessagingTimeout`, UIA connection and transaction timeouts). The view waits at
+  most the budget plus half a second; a slow app gives the picture alone;
+- permissions: macOS Screen Recording and Accessibility state, their prompts, and their System
+  Settings panes. Windows and Wayland need none.
+
+App names, titles and every string read for app text lose control, zero-width and
+direction-override characters before they leave the shell, so a window title cannot disguise the
+file name it becomes.
+
+**A capture runs in three steps.** The shell emits `rein://window-capture` `started`, captures,
+brings rein to the front (only now, so rein never covers what it captures), stores the one result
+and emits `ready` (or `failed` with a kind the view words). The view takes the labels and text with
+`window_capture_take` and the PNG as raw bytes with `window_capture_image`, which hands it over
+once; a newer capture replaces an untaken one.
+
+**The view binds the capture when it starts** (`apps/ui/src/features/capture/`). The composer that
+owns the screen registers its tray (the New thread draft while open, else the thread's or start
+screen's composer, the same rule as the attach shortcut). The startup listener, synchronously on
+`started`, records that tray, the computer in front and that computer's client. On `ready` the
+files go to that tray through `addAttachmentFiles`, whose uploader uses the bound client, and only
+if that computer is still connected with the same client and still in front; otherwise nothing is
+added and a toast says why. This is the rule #266's review set for its browser captures: a capture
+is for the computer it started on, never whichever is in front when it ends. With no draft on
+screen the view opens the project chooser and binds the capture to the first draft that registers
+within two minutes: no computer was chosen before, so the binding is made when the person makes
+it. The listener, the slot registry and the bridge are in the startup bundle; the flow (which pulls
+in the uploader), the Settings page and a development stand-in (`?mock=1&capture=<kind>`) load on
+use.
+
+**The shortcut is one global chord, outside the keybinding registry.** It is Cmd/Ctrl plus Shift or
+Alt and a letter, digit or F1–F12 (checked by the view and again by the shell), never macOS's
+`⌘⇧3`–`⌘⇧6`, and never a chord one of rein's commands uses, because the OS takes a global chord
+before rein's window sees it. It is not a registry command: the registry's bindings are per-device
+`localStorage` matched in the page, and this one is the shell's, registered with the OS. The
+Keyboard shortcuts dialog lists it under "In any app" while it is on. T3's default (both Shift
+keys) is a modifier-only gesture rein's keyboard rule does not allow, so rein defaults to
+`mod+shift+alt+c`.
+
+### Consequences
+
+- Off by default; with it off nothing is registered and the shell refuses captures.
+- macOS uses `CGWindowListCreateImage`, deprecated for ScreenCaptureKit and obsoleted for apps that
+  target macOS 15. rein targets macOS 11, where it still links and runs; moving to
+  ScreenCaptureKit's `SCScreenshotManager` (macOS 14) is the follow-up once rein's minimum allows
+  linking the framework.
+- Wayland gives no app name, title or app text, and the portal keeps its own copy of the file
+  where the desktop saves screenshots. X11 is unsupported, as in T3.
+- The desktop crate gains `png`, `windows` (UI Automation, same version as the tree), the
+  global-shortcut plugin on macOS and Windows, `ashpd` and `futures-util` on Linux, and
+  CoreFoundation/CoreGraphics features on macOS. None of it is in the phone or the web app.
+- Only the pure parts (settings and chord rules, the text budget and labels, the PNG encoder) can
+  be tested off-device; every native capture path needs a device test on macOS, Windows, GNOME and
+  KDE.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

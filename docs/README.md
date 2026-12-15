@@ -54,6 +54,8 @@ in the [root README](../README.md).
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
 - [text-generation.md](text-generation.md): thread titles written by a model.
 - [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
+- [window-capture.md](window-capture.md): capture another app's window (and its app text) into
+  your draft from the desktop app, the shortcut, and each platform's permissions.
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
 - [dev-servers.md](dev-servers.md): the Servers list in the Preview tab, opening a thread's dev
   server on any device through the preview tunnel, and the setting that turns it off.
