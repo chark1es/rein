@@ -5,6 +5,8 @@ import type { CaptureResult } from "@/lib/platform/windowCapture";
 import { appTextBody, captureFiles, captureStem, MAX_STEM_CHARS } from "./files";
 
 const NOW = new Date(2026, 11, 14, 9, 5, 7);
+/** Built at runtime so the source holds no invisible character. */
+const RTL_OVERRIDE = String.fromCharCode(0x202e);
 
 function result(patch: Partial<CaptureResult> = {}): CaptureResult {
   return {
@@ -20,9 +22,9 @@ function result(patch: Partial<CaptureResult> = {}): CaptureResult {
 describe("captureStem", () => {
   it("names the app and window, safe for every file system", () => {
     expect(captureStem(result(), NOW)).toBe("Terminal – npm run dev — ~ site");
-    expect(captureStem(result({ app_name: "A‮pp", window_title: 'x<y>:"z"?\u0000' }), NOW)).toBe(
-      "A pp – x y z",
-    );
+    expect(
+      captureStem(result({ app_name: `A${RTL_OVERRIDE}pp`, window_title: 'x<y>:"z"?\u0000' }), NOW),
+    ).toBe("A pp – x y z");
   });
 
   it("keeps a title that already names the app once", () => {

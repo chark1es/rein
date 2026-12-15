@@ -15,7 +15,7 @@ const store = vi.hoisted(() => ({
 }));
 
 const tray = vi.hoisted(() => ({
-  addAttachmentFiles: vi.fn((_tray: string, files: readonly File[]) =>
+  addAttachmentFiles: vi.fn((_tray: string, files: readonly File[], _client: unknown) =>
     files.map((_, index) => `item-${index}`),
   ),
 }));

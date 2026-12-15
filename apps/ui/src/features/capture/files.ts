@@ -11,9 +11,19 @@ import type { AppTextOutcome, CaptureResult } from "@/lib/platform/windowCapture
 /** Longest file name stem, in characters, before the extension. */
 export const MAX_STEM_CHARS = 120;
 
-/** Characters no file system takes in a name, and control characters. */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what it removes
-const UNSAFE = /[\\/:*?"<>|\u0000-\u001f\u007f​-‏‪-‮⁦-⁩﻿]/g;
+/** Zero-width and direction-override characters, which can disguise a name. */
+const INVISIBLE = [
+  [0x200b, 0x200f],
+  [0x202a, 0x202e],
+  [0x2066, 0x2069],
+  [0xfeff, 0xfeff],
+]
+  // Built at runtime so the source itself holds no invisible character.
+  .map(([from, to]) => `${String.fromCharCode(from ?? 0)}-${String.fromCharCode(to ?? 0)}`)
+  .join("");
+
+/** Characters no file system takes in a name, control characters and `INVISIBLE`. */
+const UNSAFE = new RegExp(`[\\\\/:*?"<>|\\u0000-\\u001f\\u007f${INVISIBLE}]`, "g");
 
 function stamp(now: Date): string {
   const pad = (value: number) => value.toString().padStart(2, "0");
