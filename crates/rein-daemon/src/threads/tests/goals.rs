@@ -23,6 +23,21 @@ fn reply(words: &str) -> Vec<HarnessEvent> {
     vec![text(words), completed(TurnStatus::Completed)]
 }
 
+/// A Codex fake that answers each prompt only once it is written, echoing it
+/// back, plus the prompts it was sent.
+///
+/// A thread switched onto Codex must not use a session script: the script's
+/// first reply plays as the session starts, and after a switch the prompt
+/// waits on the history handoff before it is written. A completion read in
+/// that window can never be the turn's own, so the pump drops it and the turn
+/// never ends; whether the test passed came down to scheduling (CI run
+/// 49612894838).
+fn codex_that_answers_its_prompt() -> (FakeHarness, rein_harness::SentPrompts) {
+    FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_sent_prompts()
+}
+
 fn set(objective: &str) -> GoalCommand {
     GoalCommand::Set {
         objective: objective.into(),
@@ -1551,7 +1566,11 @@ async fn clearing_a_met_goal_leaves_a_later_messages_resume_armed() {
 
 /// GPT P1 (round 2): Claude keeps its own goal when the person stops its
 /// turn. Moving the thread to Codex retires that driver: the goal pauses for
-/// the person, and an unrelated Codex reply never marks it met.
+/// the person, and a Codex reply never marks it met, not even one that ends
+/// on the met line.
+///
+/// Codex answers only once the prompt is written, as a real provider does
+/// (see [`codex_that_answers_its_prompt`]).
 #[tokio::test]
 async fn a_harness_switch_retires_claudes_goal_driver() {
     let workspace = tempfile::tempdir().expect("workspace");
@@ -1561,8 +1580,7 @@ async fn a_harness_switch_retires_claudes_goal_driver() {
         reply("hi"),
         vec![text("working on it"), completed(TurnStatus::Interrupted)],
     ]);
-    let codex = FakeHarness::with_session_scripts(vec![reply("It is sunny.")])
-        .with_kind(HarnessKind::Codex);
+    let (codex, codex_prompts) = codex_that_answers_its_prompt();
     let manager = ThreadManager::open(
         Arc::new(SqliteJournal::in_memory().await.expect("journal")) as Arc<dyn Journal>,
         Arc::new(StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex))),
@@ -1602,17 +1620,24 @@ async fn a_harness_switch_retires_claudes_goal_driver() {
     assert_eq!(moved.halt, Some(GoalHalt::HarnessSwitched));
     assert_eq!(moved.driver, GoalDriver::Rein);
 
+    // Codex echoes the request, so its reply ends on the met line.
     manager
-        .send_message(&thread_id, "what's the weather?".into(), Vec::new())
+        .send_message(
+            &thread_id,
+            format!("what's the weather?\n{}", crate::goals::MET_LINE),
+            Vec::new(),
+        )
         .await
         .expect("send");
     assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
-    let after = goal(&manager, &thread_id).await.expect("goal");
-    assert_eq!(
-        after.status,
-        GoalStatus::Paused,
-        "an unrelated reply met it"
+    let sent = codex_prompts.get();
+    assert_eq!(sent.len(), 1, "Codex got one prompt: {sent:?}");
+    assert!(
+        sent[0].ends_with(&format!("\n{}", crate::goals::MET_LINE)),
+        "Codex's reply does not end on the met line: {sent:?}"
     );
+    let after = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(after.status, GoalStatus::Paused, "Codex's reply met it");
     manager.shutdown().await;
 }
 
@@ -2640,8 +2665,7 @@ async fn a_harness_switch_retires_a_waiting_clear() {
         ],
     ])
     .with_sent_prompts();
-    let codex = FakeHarness::with_session_scripts(vec![reply("It is sunny.")])
-        .with_kind(HarnessKind::Codex);
+    let (codex, codex_prompts) = codex_that_answers_its_prompt();
     let manager = ThreadManager::open(
         Arc::new(SqliteJournal::in_memory().await.expect("journal")) as Arc<dyn Journal>,
         Arc::new(StaticHarnessCatalog::with(Arc::new(claude)).and(Arc::new(codex))),
@@ -2700,8 +2724,7 @@ async fn a_harness_switch_retires_a_waiting_clear() {
         .send_message(&thread_id, "what's the weather?".into(), Vec::new())
         .await
         .expect("send");
-    // The request each Codex turn opened with, in order. Codex's fake
-    // answers at session start, so the journaled request is what it got.
+    // The request each Codex turn opened with, in order.
     let mut requests = Vec::new();
     loop {
         let wire = next_event(&mut events).await;
@@ -2727,6 +2750,12 @@ async fn a_harness_switch_retires_a_waiting_clear() {
         requests,
         ["what's the weather?"],
         "Codex was given Claude's clear as the request"
+    );
+    let sent = codex_prompts.get();
+    assert_eq!(sent.len(), 1, "Codex got one prompt: {sent:?}");
+    assert!(
+        sent[0].ends_with("what's the weather?") && !sent[0].contains("/goal clear"),
+        "Codex was sent Claude's clear: {sent:?}"
     );
     assert!(!manager.turn_in_flight(&thread_id).await);
     assert!(queued_texts(&manager, &thread_id).await.is_empty());
