@@ -197,7 +197,8 @@ struct Inner {
     here: std::sync::OnceLock<Here>,
     /// Each local child thread's own harness subagents, read from its journal
     /// once and then kept current from its events, for the nested rows.
-    natives: Mutex<HashMap<ThreadId, Vec<rein_protocol::NativeSubagent>>>,
+    /// Bounded ([`NativesCache`]): an entry it drops is read again.
+    natives: Mutex<NativesCache>,
     /// Threads whose subagents changed: the child that holds them is sent
     /// again with its nested rows (the watcher drains it).
     holders: tokio::sync::mpsc::UnboundedSender<ThreadId>,
@@ -358,7 +359,7 @@ impl SubagentManager {
                 followers: follow::Followers::default(),
                 models: std::sync::OnceLock::new(),
                 here: std::sync::OnceLock::new(),
-                natives: Mutex::new(HashMap::new()),
+                natives: Mutex::new(NativesCache::default()),
                 holders,
                 holders_rx: std::sync::Mutex::new(Some(holders_rx)),
             }),
@@ -625,6 +626,63 @@ impl SubagentManager {
     }
 }
 
+/// How many local children's harness subagents [`NativesCache`] keeps.
+const NATIVES_CACHE_MAX: usize = 128;
+
+/// The local children's harness subagents, kept for the nested rows.
+///
+/// A long-lived daemon touches every past child once (`list` reads each
+/// child's journal the first time), so the cache is bounded: past
+/// [`NATIVES_CACHE_MAX`] threads it drops the oldest entry with no subagent
+/// still working, else the oldest. A dropped entry is read from the journal
+/// again when it is next needed, so nothing is lost.
+#[derive(Default)]
+struct NativesCache {
+    entries: HashMap<ThreadId, Vec<rein_protocol::NativeSubagent>>,
+    /// Insertion order, oldest first.
+    order: std::collections::VecDeque<ThreadId>,
+}
+
+impl NativesCache {
+    fn get(&self, thread: &ThreadId) -> Option<&Vec<rein_protocol::NativeSubagent>> {
+        self.entries.get(thread)
+    }
+
+    fn get_mut(&mut self, thread: &ThreadId) -> Option<&mut Vec<rein_protocol::NativeSubagent>> {
+        self.entries.get_mut(thread)
+    }
+
+    /// Keeps `natives` for `thread` unless it is already kept; returns the kept list.
+    fn insert(
+        &mut self,
+        thread: ThreadId,
+        natives: Vec<rein_protocol::NativeSubagent>,
+    ) -> Vec<rein_protocol::NativeSubagent> {
+        if let Some(kept) = self.entries.get(&thread) {
+            return kept.clone();
+        }
+        self.entries.insert(thread.clone(), natives.clone());
+        self.order.push_back(thread);
+        while self.entries.len() > NATIVES_CACHE_MAX {
+            let settled = self.order.iter().position(|key| {
+                self.entries
+                    .get(key)
+                    .is_none_or(|list| list.iter().all(|native| native.status.is_terminal()))
+            });
+            let Some(evicted) = self.order.remove(settled.unwrap_or(0)) else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+        natives
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl Inner {
     fn broadcast(&self, view: SubagentView) {
         // The child this one runs under, when it is a local child's own,
@@ -644,12 +702,7 @@ impl Inner {
                     .native_subagents(child)
                     .await
                     .unwrap_or_default();
-                self.natives
-                    .lock()
-                    .await
-                    .entry(child.clone())
-                    .or_insert(natives)
-                    .clone()
+                self.natives.lock().await.insert(child.clone(), natives)
             }
         };
         let now = Instant::now();
@@ -2009,6 +2062,49 @@ fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nested-rows cache stays bounded, dropping finished threads first.
+    #[test]
+    fn the_natives_cache_is_bounded_and_keeps_working_threads() {
+        let native = |status| rein_protocol::NativeSubagent {
+            task_id: "agent_1".into(),
+            tool_call_id: None,
+            title: "work".into(),
+            prompt: None,
+            agent_type: None,
+            model: None,
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: None,
+            session_id: None,
+        };
+        let mut cache = NativesCache::default();
+        // The oldest entry still has a subagent working.
+        cache.insert(
+            ThreadId::new("th_live"),
+            vec![native(rein_protocol::NativeSubagentStatus::Running)],
+        );
+        for index in 0..NATIVES_CACHE_MAX * 2 {
+            cache.insert(
+                ThreadId::new(format!("th_{index}")),
+                vec![native(rein_protocol::NativeSubagentStatus::Completed)],
+            );
+            assert!(cache.len() <= NATIVES_CACHE_MAX);
+        }
+        assert!(cache.get(&ThreadId::new("th_live")).is_some());
+        assert!(cache.get(&ThreadId::new("th_0")).is_none());
+        let last = ThreadId::new(format!("th_{}", NATIVES_CACHE_MAX * 2 - 1));
+        assert!(cache.get(&last).is_some());
+        assert_eq!(cache.order.len(), cache.len());
+    }
 
     #[test]
     fn a_child_answer_is_its_whole_latest_turn_in_order() {
