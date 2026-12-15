@@ -11462,7 +11462,11 @@ unnamed stream until the answer comes). Credit counts only stills actually sent:
 past the last one sent, or one that carries a payload, is ignored. A watch whose client never draws
 its first still within 30 seconds (its request timed out, so it will never unwatch) ends. The client
 watches again once, at the next handshake, when the connection that held a watch ends, also if it
-ended while the watch was being set up, and unwatches while its page is hidden.
+ended while the watch was being set up, and unwatches while its page is hidden. **Input waits for a
+live screen**: from the moment a connection ends until the new watch shows its first still, the
+last still stays on screen, dimmed, and taps, swipes and typing are dropped, with a press under way
+and typing not yet sent; over a relay the device may show something else by then. The tool bar's
+keys stay (Home is Home on any screen).
 
 **Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
 Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
@@ -11471,7 +11475,11 @@ which a person's own phone would keep. Each device has one input queue in the da
 every client and agent: an input joins it when its request arrives and runs after the ones before
 it, so typed text, a pause, more text and Enter land in that order. The switches an input needs
 (Devices; for an agent also Agents can use devices) are checked again before each command it runs,
-so turning one off stops the rest of a multi-line paste and everything still queued. Positions are fractions of the screen as drawn, mapped to
+so turning one off stops the rest of a multi-line paste and everything still queued. The same holds
+for everything that waits on a tool first: the switches are read again after a listing (which can
+take seconds) and before each command of a start, stop, screenshot or PNG retry, a listing runs no
+further tool once Devices goes off (and comes back empty), and an agent's screenshot finished after
+its access ended is withheld. Positions are fractions of the screen as drawn, mapped to
 device pixels with the newest still's size, so a client never needs the device's resolution. iOS
 input needs an XCTest runner build on the Mac (what T3's `agent-device` does), so iOS Simulators are
 view-only here and the view says so.
@@ -11481,7 +11489,12 @@ view-only here and the view says so.
 touched. While Devices is off nothing is listed and no tool runs;
 turning it off ends every stream. `hello.devices` reports the switch (absent from an older daemon,
 whose clients show no Device tab and refuse a `devices` request with "update this computer"), and
-`devices_enabled` pushes a change on the `hosts` topic. Listing needs the `view` scope; watching
+`devices_enabled` pushes a change on the `hosts` topic. **The switches never ride on a listing**:
+`settings` reads them and `set_settings` saves them, both answered at once without running a tool,
+so a stalled `adb` cannot hold the Settings page or make a save time out after it took effect.
+Every answer and push carries the daemon's number for the change (`revision`, counted from the
+daemon's start); a client keeps the highest it heard in a session, so an answer that left before a
+newer push, or a listing that started before a change, never undoes it. Listing needs the `view` scope; watching
 needs `terminal`, like reading a terminal's output, since a screen can show the person's own USB
 phone; start, stop and input need `terminal`, like a shell; the switches need `admin`. The Device
 tab shows a device without terminal access the list but no screen. Start, stop and the
@@ -11493,9 +11506,12 @@ tab while the computer's switch is on (with tighter tab gaps, so five labels fit
 400 px panel), and the phone's panel sheet gets a Device segment on the same terms. The tab lists
 again four seconds after each listing finishes while open and visible, and never while closed; one
 listing runs per client at a time and every caller shares its answer. The device shown is pinned
-once chosen: `DeviceSummary.avd` names an emulator's AVD, so `avd:<name>` follows to the serial it
-starts as and back, and a device that goes away makes the picker ask instead of falling back to
-another one (a person's phone, say). Click taps, drag swipes,
+once chosen, the first running one included. An emulator is known by its AVD, not its serial:
+`DeviceSummary.avd` names it, so `avd:<name>` follows to the serial it starts as and back, and a
+serial that now reports another AVD is not the picked device (serials are reused). A device that
+goes away makes the picker ask instead of falling back to another one (a person's phone, say).
+After the page was hidden, an emulator is not watched again until a listing that started after it
+showed again is in. Click taps, drag swipes,
 and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
 
 **Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its

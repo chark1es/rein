@@ -9,7 +9,8 @@ on that computer can use them too. The design is ADR-153 in [decisions.md](decis
 Devices is a Labs feature, off by default, and set per computer: open **Settings → Labs** with that
 computer in front and turn on **Simulators, emulators and Android phones**. A device with admin
 access can change it. While it is off, rein runs none of the device tools and the Device tab is
-not shown.
+not shown. The switches answer at once, even while a device tool is slow, and turning one off
+stops anything still waiting to run.
 
 ## What the computer needs
 
@@ -29,8 +30,9 @@ shows up like a plugged-in one.
 ## The Device tab
 
 - Pick a device from the menu at the top left. Running devices come first. The tab stays on the
-  device you picked: an emulator you start keeps its place, and if a device goes away the tab asks
-  you to pick another rather than switching on its own.
+  device you picked: an emulator you start keeps its place, another emulator that later starts on
+  the same `emulator-5554` serial is not mistaken for it, and if a device goes away the tab asks you
+  to pick another rather than switching on its own.
 - **Start** starts an emulator (an AVD) or boots a Simulator; **Stop** shuts it down. A phone
   cannot be turned off from rein.
 - Click the screen to tap, drag to swipe, and hold to long-press. While the screen has focus, what
@@ -47,6 +49,8 @@ The screen arrives as still images, up to four a second, only while the tab is o
 can be seen. Nothing is sent while the screen does not change, and a slow connection skips to the
 newest image instead of falling behind. Closing the tab, or hiding the window, stops the stream; the
 device keeps running. Taps and typing reach the device one at a time, in the order you made them.
+If the connection drops, the last image stays, dimmed, and taps and typing are ignored until the
+screen is live again, so nothing lands on a screen you can no longer see.
 
 ## Agents
 
