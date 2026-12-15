@@ -2221,7 +2221,10 @@ mod tests {
         assert_eq!(questions.len(), 1);
         // The id is the question's place, never its text.
         assert_eq!(questions[0].id, "q1");
-        assert_eq!(questions[0].question, "Which color do you prefer for the file?");
+        assert_eq!(
+            questions[0].question,
+            "Which color do you prefer for the file?"
+        );
         assert_eq!(questions[0].header.as_deref(), Some("Color"));
         assert_eq!(
             questions[0].options[0].description.as_deref(),

@@ -2446,7 +2446,10 @@ mod tests {
         settle().await;
         assert!(!liveness.attached(), "the path was cut");
         assert_eq!(service.attached_path_count(&session), Some(0));
-        assert!(!handle.closed.load(Ordering::SeqCst), "the session lives on");
+        assert!(
+            !handle.closed.load(Ordering::SeqCst),
+            "the session lives on"
+        );
         // No path attaches while held.
         let (mut client, server) = mem_pair();
         let refused = service.accept(Box::new(server)).await;
@@ -2454,8 +2457,7 @@ mod tests {
         drop(client.recv_packet().await);
 
         service.hold_paths(false);
-        let (_client, _channel, outcome, _) =
-            attach(&service, &device, session, Some(token)).await;
+        let (_client, _channel, outcome, _) = attach(&service, &device, session, Some(token)).await;
         assert!(
             matches!(outcome, Ok(AcceptOutcome::Resumed { session_id }) if session_id == session),
             "the session resumes once the hold is lifted"

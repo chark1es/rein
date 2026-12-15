@@ -7068,7 +7068,10 @@ impl ThreadManager {
     /// admitted under: the grant another computer bound the thread to
     /// (ADR-157), between turns as well as during one, else the running
     /// turn's.
-    pub async fn tool_admission(&self, thread_id: &ThreadId) -> (Option<TurnId>, Option<WorkGrant>) {
+    pub async fn tool_admission(
+        &self,
+        thread_id: &ThreadId,
+    ) -> (Option<TurnId>, Option<WorkGrant>) {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return (None, None);
         };
@@ -11157,7 +11160,10 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.grant_admit_confirmed(grant.as_ref(), confirmation) {
+                    match self
+                        .inner
+                        .grant_admit_confirmed(grant.as_ref(), confirmation)
+                    {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
                         Some(write_ticket) => {
@@ -14672,8 +14678,7 @@ impl ThreadManager {
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let mut parked = None;
         if let Some(record) = record.as_mut() {
-            let was_paused =
-                record.scheduled_limit.is_some() || record.meta.parked.is_some();
+            let was_paused = record.scheduled_limit.is_some() || record.meta.parked.is_some();
             if record.pending_turn() {
                 parked = record
                     .active

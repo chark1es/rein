@@ -148,7 +148,10 @@ async fn a_thread_a_peer_started_stays_under_its_grant_after_the_run() {
     assert!(said.contains("did not confirm"), "{said}");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while interrupts.get() == 0 {
-        assert!(std::time::Instant::now() < deadline, "the turn was not stopped");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn was not stopped"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let (_, admitted) = manager.tool_admission(&thread).await;

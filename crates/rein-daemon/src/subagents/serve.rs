@@ -1920,10 +1920,7 @@ mod tests {
         let grant = vouched_for(&manager, &SubagentId::new_uuid_v7());
         let silent: Vec<Arc<PeerChannel>> = (0..3)
             .map(|_| {
-                let line = Arc::new(PeerChannel::new(
-                    Box::new(|_| true),
-                    Arc::new(|| true),
-                ));
+                let line = Arc::new(PeerChannel::new(Box::new(|_| true), Arc::new(|| true)));
                 manager.inner.open_channel(&laptop().machine, &line);
                 line
             })
@@ -2101,12 +2098,14 @@ mod tests {
         let meta = threads.thread_meta(child).await.expect("child");
         assert!(meta.parked.is_none(), "a prompt is still parked");
         // Through the reset: the ticker fires anything due.
-        let wait = (reset_at - chrono::Utc::now())
-            .to_std()
-            .unwrap_or_default()
+        let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
             + Duration::from_millis(800);
         tokio::time::sleep(wait).await;
-        assert_eq!(sends.get(), 0, "the laptop's run was written after the restart");
+        assert_eq!(
+            sends.get(),
+            0,
+            "the laptop's run was written after the restart"
+        );
         assert!(threads.resume_now(child).await.is_err(), "nothing to fire");
         assert_eq!(sends.get(), 0);
         threads.shutdown().await;

@@ -1756,7 +1756,11 @@ mod tests {
         let id = sent(&manager, "family-a").await;
 
         // Yes: Studio, this child, its grant, live here.
-        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        assert!(
+            inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await
+        );
         // Another computer asking about it.
         assert!(
             !inner
@@ -1764,7 +1768,11 @@ mod tests {
                 .await
         );
         // A grant it was not sent under, and a child it never sent.
-        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-b")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-b"))
+                .await
+        );
         assert!(
             !inner
                 .confirm_for_peer(&studio(), &asked(&SubagentId::new_uuid_v7(), "family-a"))
@@ -1772,19 +1780,31 @@ mod tests {
         );
         // Stopped here (even before Studio heard).
         edit(&manager, &id, |record| record.cancel_requested = true).await;
-        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await
+        );
         edit(&manager, &id, |record| record.cancel_requested = false).await;
         // Its run ended.
         edit(&manager, &id, |record| {
             record.view.state = SubagentState::Completed;
         })
         .await;
-        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await
+        );
         edit(&manager, &id, |record| {
             record.view.state = SubagentState::Running;
         })
         .await;
-        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
+        assert!(
+            inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await
+        );
         // A follow-up re-sent it under another grant: the old one's reference
         // no longer confirms anything, the new one does.
         grants.allow("family-c");
@@ -1792,11 +1812,23 @@ mod tests {
             record.sent_family = Some("family-c".into());
         })
         .await;
-        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-a")).await);
-        assert!(inner.confirm_for_peer(&studio(), &asked(&id, "family-c")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-a"))
+                .await
+        );
+        assert!(
+            inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-c"))
+                .await
+        );
         // Revoked here: no, asked afresh every time.
         grants.revoke("family-c");
-        assert!(!inner.confirm_for_peer(&studio(), &asked(&id, "family-c")).await);
+        assert!(
+            !inner
+                .confirm_for_peer(&studio(), &asked(&id, "family-c"))
+                .await
+        );
     }
 
     /// The `confirm_grant` request, as Studio sends it over the link, is

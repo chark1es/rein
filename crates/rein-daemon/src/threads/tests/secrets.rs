@@ -1009,10 +1009,7 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
     let _cue = approval_cue(&handle, "req-1").await;
 
     // What another computer following this thread is sent.
-    let cues = manager
-        .pending_approval_cues(&thread)
-        .await
-        .expect("cues");
+    let cues = manager.pending_approval_cues(&thread).await.expect("cues");
     assert_eq!(cues.len(), 1, "{cues:?}");
     assert_eq!(cues[0].questions[0].id, "q1");
     let shown = serde_json::to_string(&cues).expect("json");
@@ -1041,10 +1038,7 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
             .await
             .expect("append");
     }
-    let journaled = journal
-        .read_wire_since(&thread, 0)
-        .await
-        .expect("journal");
+    let journaled = journal.read_wire_since(&thread, 0).await.expect("journal");
     assert!(
         journaled.iter().any(|wire| matches!(
             &wire.event,
@@ -1053,13 +1047,9 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
         )),
         "the stopped record was journaled"
     );
-    let stored = serde_json::to_string(
-        &journaled
-            .iter()
-            .map(|wire| &wire.event)
-            .collect::<Vec<_>>(),
-    )
-    .expect("json");
+    let stored =
+        serde_json::to_string(&journaled.iter().map(|wire| &wire.event).collect::<Vec<_>>())
+            .expect("json");
     assert!(!stored.contains(&secret), "the journal kept it: {stored}");
     // And a client replaying the thread reads the same.
     let replay = manager.get_thread(&thread, 0).await.expect("replay");

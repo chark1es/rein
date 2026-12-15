@@ -295,8 +295,7 @@ fn under(grant: &rein_protocol::WorkGrant) -> rein_mcp::provider::ToolAdmission 
 fn thread_rpc(
     daemon: &TestDaemon,
     thread: &ThreadId,
-) -> impl Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
-{
+) -> impl Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
     let token = daemon
         .mcp
         .hub()
@@ -1774,7 +1773,10 @@ async fn spawn_held(
         {
             return view.subagent_id;
         }
-        assert!(tokio::time::Instant::now() < deadline, "Studio never started it");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Studio never started it"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1840,7 +1842,10 @@ async fn the_parents_computer_decides_each_run_over_the_live_link() {
     a.secure.hold_paths(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while a.secure.attached_paths() > 0 {
-        assert!(tokio::time::Instant::now() < deadline, "the path never dropped");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the path never dropped"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let released = tokio::time::Instant::now();
@@ -1858,9 +1863,12 @@ async fn the_parents_computer_decides_each_run_over_the_live_link() {
     // The laptop is back on the same session: a follow-up is asked afresh,
     // and the laptop's own store says yes.
     a.secure.hold_paths(false);
-    wait_for(&b.subagents, &second, "the laptop to hear the refusal", |view| {
-        view.is_terminal()
-    })
+    wait_for(
+        &b.subagents,
+        &second,
+        "the laptop to hear the refusal",
+        |view| view.is_terminal(),
+    )
     .await;
     b.subagents
         .follow_up(&second, "try again", Some(under(&grant)))
@@ -1947,7 +1955,10 @@ async fn a_follow_up_after_an_offline_stop_is_confirmed() {
             !view.as_ref().is_some_and(|view| view.is_terminal()),
             "the laptop refused its own follow-up: {view:?}"
         );
-        assert!(tokio::time::Instant::now() < deadline, "the follow-up was never written");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follow-up was never written"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 

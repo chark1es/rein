@@ -1407,7 +1407,10 @@ async fn a_native_transcript_never_shows_a_masked_value() {
     assert!(first.found, "{first:?}");
     assert!(!first.entries.is_empty(), "{first:?}");
     let shown = serde_json::to_string(&first).expect("json");
-    assert!(!shown.contains(&secret), "the first read showed it: {shown}");
+    assert!(
+        !shown.contains(&secret),
+        "the first read showed it: {shown}"
+    );
     assert!(shown.contains("[redacted]"), "{shown}");
 
     // The harness writes on; the next read carries on from the cached file.

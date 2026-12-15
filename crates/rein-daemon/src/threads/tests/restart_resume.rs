@@ -607,11 +607,11 @@ async fn last_native_status(
         .await
         .expect("journal")
         .into_iter()
-        .filter_map(|wire| match wire.event {
+        .rev()
+        .find_map(|wire| match wire.event {
             Event::NativeSubagentUpdated { subagent, .. } => Some(subagent.status),
             _ => None,
         })
-        .last()
 }
 
 /// GPT P1 r4: a harness's own background subagent still working when the
