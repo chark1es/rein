@@ -721,7 +721,8 @@ impl Inner {
     /// Whether the computer that vouched for `family` confirms, now, that
     /// the grant behind it still stands (ADR-157). It is asked over one of
     /// its sessions with a live path; a computer with none, an answer that
-    /// does not come within [`CONFIRM_TIMEOUT`], an older computer that sent
+    /// does not come within [`CONFIRM_TIMEOUT`] (one budget across all its
+    /// sessions), an older computer that sent
     /// no grant reference, or any error is a refusal.
     pub(super) async fn confirm_peer_grant(&self, family: &str) -> bool {
         let vouch = self
@@ -745,11 +746,15 @@ impl Inner {
             grant_ref,
         })
         .unwrap_or(Value::Null);
+        // One timeout for the whole answer, however many sessions are tried:
+        // a write waits at most this long, never this long per session.
+        let deadline = tokio::time::Instant::now() + CONFIRM_TIMEOUT;
         for line in self.live_channels(&vouch.origin) {
-            match line
-                .ask("confirm_grant", params.clone(), CONFIRM_TIMEOUT)
-                .await
-            {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match line.ask("confirm_grant", params.clone(), left).await {
                 Ok(answer) => {
                     let allowed = answer.get("allowed").and_then(Value::as_bool) == Some(true);
                     if !allowed {
@@ -1904,6 +1909,34 @@ mod tests {
         second.line.close();
         assert!(!manager.inner.confirm_peer_grant(&grant.family).await);
         assert_eq!(second.asked().len(), 2);
+    }
+
+    /// Opus P2 r4: a computer whose sessions all look alive but never
+    /// answer is given one [`CONFIRM_TIMEOUT`] in all, not one per session.
+    #[tokio::test]
+    async fn a_confirmation_waits_one_timeout_across_every_session() {
+        let (manager, _data, _home, _project) =
+            peer_host(super::super::SubagentOptions::default()).await;
+        let grant = vouched_for(&manager, &SubagentId::new_uuid_v7());
+        let silent: Vec<Arc<PeerChannel>> = (0..3)
+            .map(|_| {
+                let line = Arc::new(PeerChannel::new(
+                    Box::new(|_| true),
+                    Arc::new(|| true),
+                ));
+                manager.inner.open_channel(&laptop().machine, &line);
+                line
+            })
+            .collect();
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert!(!manager.inner.confirm_peer_grant(&grant.family).await);
+        let waited = started.elapsed();
+        assert!(
+            waited >= CONFIRM_TIMEOUT && waited < CONFIRM_TIMEOUT + Duration::from_secs(1),
+            "one budget in all, not one per session: {waited:?}"
+        );
+        drop(silent);
     }
 
     /// A parent thread on this computer, for helpers a peer's child starts.

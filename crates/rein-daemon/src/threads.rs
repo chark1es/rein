@@ -483,6 +483,13 @@ pub fn is_peer_grant_family(family: &str) -> bool {
     family.starts_with(PEER_GRANT_PREFIX)
 }
 
+/// Whether the computer behind a prompt write's grant confirmed it, asked
+/// before the session lock (`true` for a grant that needs no confirmation).
+/// Only [`Inner::confirm_peer_ahead`] makes one, so a write cannot be
+/// admitted without asking.
+#[derive(Clone, Copy, Debug)]
+struct PeerConfirmation(bool);
+
 /// Answers whether an outside grant's token family is still live.
 ///
 /// The daemon installs its OAuth store behind this trait, so the thread manager
@@ -3977,32 +3984,45 @@ impl Inner {
         }
     }
 
-    /// [`Self::grant_admit`] for a prompt write, after a fresh confirmation
-    /// when the grant is another computer's (ADR-157).
+    /// Asks the computer that vouched for a `peer:` grant to confirm it, now
+    /// (ADR-157). Every other grant, and no grant, needs no confirmation.
     ///
-    /// A `peer:` family is admitted only if it is still open here and the
-    /// computer that vouched for it confirms it, over a live link, now. A
-    /// refused or failed confirmation closes the family here, so nothing later
-    /// under it runs either. Work admitted before a revoke may finish, as it
+    /// This is the network half of a prompt write's admission, so it runs
+    /// before the session lock is taken: a Stop, or anything else that needs
+    /// the session, never waits on another computer. A refused or failed
+    /// confirmation closes the family here, so nothing later under it runs
+    /// either; [`Self::grant_admit_confirmed`] then refuses the write under
+    /// the lock. A revoke after this answer counts as after admission, as it
     /// does for this computer's own grants.
-    async fn grant_admit_confirmed(&self, grant: Option<&WorkGrant>) -> Option<Option<GrantWrite>> {
-        if let Some(grant) = grant
-            && is_peer_grant_family(&grant.family)
-        {
-            if !self.peer_grant_open(&grant.family) {
-                return None;
-            }
-            let confirmed = match self.peer_confirmer.get().cloned() {
-                Some(confirmer) => confirmer.confirm(&grant.family).await,
-                None => false,
-            };
-            if !confirmed {
-                self.peer_grants
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&grant.family);
-                return None;
-            }
+    async fn confirm_peer_ahead(&self, grant: Option<&WorkGrant>) -> PeerConfirmation {
+        let Some(grant) = grant.filter(|grant| is_peer_grant_family(&grant.family)) else {
+            return PeerConfirmation(true);
+        };
+        if !self.peer_grant_open(&grant.family) {
+            return PeerConfirmation(false);
+        }
+        let confirmed = match self.peer_confirmer.get().cloned() {
+            Some(confirmer) => confirmer.confirm(&grant.family).await,
+            None => false,
+        };
+        if !confirmed {
+            self.peer_grants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&grant.family);
+        }
+        PeerConfirmation(confirmed)
+    }
+
+    /// [`Self::grant_admit`] for a prompt write, under the session lock, once
+    /// [`Self::confirm_peer_ahead`] answered for it.
+    fn grant_admit_confirmed(
+        &self,
+        grant: Option<&WorkGrant>,
+        confirmation: PeerConfirmation,
+    ) -> Option<Option<GrantWrite>> {
+        if !confirmation.0 {
+            return None;
         }
         self.grant_admit(grant)
     }
@@ -10057,6 +10077,8 @@ impl ThreadManager {
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
                     let _in_flight = InFlightClaim::new(&self.inner, &message_id);
+                    // Confirmed before the session lock, as a dispatch is.
+                    let confirmation = self.inner.confirm_peer_ahead(grant.as_ref()).await;
                     let mut guard = session.lock().await;
                     let direct_claim: Option<(QueuedMessageId, StoredQueuedMessage, u32)>;
                     // The turn may have ended, or this session may have been
@@ -10079,7 +10101,9 @@ impl ThreadManager {
                         // revoked while the client composed the steer never
                         // reaches the running turn.
                         if !self.inner.grant_allows(grant.as_ref()) {
-                            return Err(ManagerError::Conflict(REVOKED_GRANT_MESSAGE.into()));
+                            return Err(ManagerError::Conflict(
+                                Inner::refused_grant_message(grant.as_ref()).into(),
+                            ));
                         }
                         // A direct steer has no queue row, so this claim is its
                         // only durable copy. Write `sending` before the adapter
@@ -10128,7 +10152,10 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self.inner.grant_admit_confirmed(grant.as_ref()).await {
+                    let steered = match self
+                        .inner
+                        .grant_admit_confirmed(grant.as_ref(), confirmation)
+                    {
                         Some(write_ticket) => {
                             let steered = guard
                                 .steer(UserInput {
@@ -11045,6 +11072,8 @@ impl ThreadManager {
             // the adapter has not seen the text.
             #[cfg(test)]
             self.inner.pause_steer_sending().await;
+            // Confirmed before the session lock, as a dispatch is.
+            let confirmation = self.inner.confirm_peer_ahead(grant.as_ref()).await;
             let steered = {
                 let mut guard = session.lock().await;
                 // The grant is checked again here, under the session lock and
@@ -11064,7 +11093,7 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.grant_admit_confirmed(grant.as_ref()).await {
+                    match self.inner.grant_admit_confirmed(grant.as_ref(), confirmation) {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
                         Some(write_ticket) => {
@@ -11314,7 +11343,9 @@ impl ThreadManager {
         // by a family revoked while it waited never reaches the running turn,
         // even though the message was accepted while the grant was live.
         if !self.inner.grant_allows(grant) {
-            return Err(ManagerError::Conflict(REVOKED_GRANT_MESSAGE.into()));
+            return Err(ManagerError::Conflict(
+                Inner::refused_grant_message(grant).into(),
+            ));
         }
         let mut message = record.meta.queued.remove(current);
         // A person choosing Send now or Steer on a row that may already have
@@ -17688,7 +17719,7 @@ impl Inner {
             // and only then fail the turn.
             if !self.grant_allows(turn.grant()) {
                 let end = TurnEnd::failed(
-                    REVOKED_GRANT_MESSAGE.into(),
+                    Self::refused_grant_message(turn.grant()).into(),
                     Some(REVOKED_GRANT_HINT.into()),
                     false,
                 );
@@ -19388,6 +19419,9 @@ impl Inner {
                 .await;
             }
         }
+        // Another computer's grant is confirmed before the session is locked
+        // (ADR-157): a slow or half-gone computer never holds up a Stop.
+        let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
         let generation = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
@@ -19460,7 +19494,7 @@ impl Inner {
         // The ticket is held across the write, so a revoke that starts now
         // waits for this prompt and nothing under the grant reaches the agent
         // after it returns.
-        let Some(write_ticket) = self.grant_admit_confirmed(dispatch.grant()).await else {
+        let Some(write_ticket) = self.grant_admit_confirmed(dispatch.grant(), confirmation) else {
             drop(guard);
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
@@ -19779,7 +19813,7 @@ impl Inner {
                     .await;
             }
             let end = TurnEnd::failed(
-                REVOKED_GRANT_MESSAGE.into(),
+                Self::refused_grant_message(dispatch.grant()).into(),
                 Some(REVOKED_GRANT_HINT.into()),
                 false,
             );
@@ -24806,6 +24840,7 @@ mod tests {
     mod extras;
     mod groups;
     mod lifecycle;
+    mod peer_grants;
     mod restart_resume;
     mod secrets;
     mod suggestions;
