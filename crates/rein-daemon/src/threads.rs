@@ -1103,6 +1103,8 @@ struct Inner {
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
     /// Answers approvals a subagent on another computer asked (ADR-157).
     remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
+    /// Tells other computers of a revoke, when subagents run there.
+    peer_revoker: std::sync::OnceLock<Arc<dyn PeerGrantRevoker>>,
     /// What identifies and ends an agent's processes for a force stop
     /// (ADR-140); the machine's own unless a test installs another.
     agent_killer: std::sync::OnceLock<Arc<dyn crate::host_load::kill::AgentKiller>>,
@@ -3322,6 +3324,16 @@ pub trait RemoteApprovalSink: Send + Sync {
         decision: ApprovalDecision,
         option_id: Option<String>,
     ) -> Result<(), ManagerError>;
+}
+
+/// Tells the account's other computers that grants were revoked here
+/// (ADR-157), so the families they vouched for runs under those grants close
+/// before anything more is admitted there. The subagent supervisor
+/// implements it over the peer links.
+#[async_trait::async_trait]
+pub trait PeerGrantRevoker: Send + Sync {
+    /// `families` were revoked on this computer.
+    async fn revoked(&self, families: &[String]);
 }
 
 /// The parent's id for a hand another computer's subagent raised. It is
@@ -5720,6 +5732,7 @@ impl ThreadManager {
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
             remote_approvals: std::sync::OnceLock::new(),
+            peer_revoker: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
             force_stop_grace: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
@@ -5894,6 +5907,11 @@ impl ThreadManager {
     /// computer asked (ADR-157). Called once by daemon assembly.
     pub fn set_remote_approvals(&self, sink: Arc<dyn RemoteApprovalSink>) {
         let _ = self.inner.remote_approvals.set(sink);
+    }
+
+    /// Attaches what tells other computers of a revoke (ADR-157).
+    pub fn set_peer_revoker(&self, revoker: Arc<dyn PeerGrantRevoker>) {
+        let _ = self.inner.peer_revoker.set(revoker);
     }
 
     /// The approvals and questions waiting on `thread_id`, as a peer following
@@ -6350,6 +6368,11 @@ impl ThreadManager {
             .remove(family);
     }
 
+    /// Whether a family [`Self::open_peer_grant`] opened is still open.
+    pub fn peer_grant_is_open(&self, family: &str) -> bool {
+        self.inner.peer_grant_open(family)
+    }
+
     /// Names the redactor a new thread's title is cleaned with.
     pub fn set_redactor(&self, redactor: Arc<crate::mcp_server::Redactor>) {
         let _ = self.inner.redactor.set(redactor);
@@ -6541,6 +6564,11 @@ impl ThreadManager {
     pub async fn revoke_tool_tokens_for_families(&self, families: &[String]) -> usize {
         if families.is_empty() {
             return 0;
+        }
+        // Children on other computers sent under these grants: their
+        // computers close what they vouched for before admitting more.
+        if let Some(revoker) = self.inner.peer_revoker.get().cloned() {
+            revoker.revoked(families).await;
         }
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;

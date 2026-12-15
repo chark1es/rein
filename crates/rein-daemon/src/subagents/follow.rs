@@ -173,6 +173,85 @@ impl RemoteApprovalSink for ApprovalLink {
     }
 }
 
+/// How long a revoke waits for each other computer to confirm it closed
+/// what it vouched for. One that does not answer in time closes it anyway
+/// when its link drops (ADR-157).
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tells the computers running children under a revoked grant (ADR-157).
+struct RevokeLink(Weak<Inner>);
+
+#[async_trait::async_trait]
+impl crate::threads::PeerGrantRevoker for RevokeLink {
+    async fn revoked(&self, families: &[String]) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        inner.send_revocations(families).await;
+    }
+}
+
+/// Which computers to tell of revoked `families`, and the grants to name to
+/// each: those whose child on another computer (`host`, `remote`) had its
+/// current run sent under one of them (`sent`).
+fn revocation_targets<'a>(
+    records: impl IntoIterator<Item = (&'a HostId, bool, Option<&'a str>)>,
+    families: &[String],
+) -> HashMap<HostId, Vec<String>> {
+    let refs: std::collections::HashSet<String> = families
+        .iter()
+        .map(|family| super::wire::grant_ref(family))
+        .collect();
+    let mut by_host: HashMap<HostId, Vec<String>> = HashMap::new();
+    for (host, remote, sent) in records {
+        let Some(sent) = sent.filter(|sent| remote && refs.contains(*sent)) else {
+            continue;
+        };
+        let names = by_host.entry(host.clone()).or_default();
+        if !names.iter().any(|name| name == sent) {
+            names.push(sent.to_owned());
+        }
+    }
+    by_host
+}
+
+impl Inner {
+    /// Sends `revoke` to every computer with a child whose current run was
+    /// sent under one of `families`, on that computer's ordered link, and
+    /// waits (briefly) for each to confirm.
+    async fn send_revocations(self: &Arc<Self>, families: &[String]) {
+        let by_host = {
+            let records = self.records.lock().await;
+            revocation_targets(
+                records.values().map(|record| {
+                    (
+                        &record.view.host,
+                        record.view.remote.is_some(),
+                        record.sent_grant.as_deref(),
+                    )
+                }),
+                families,
+            )
+        };
+        let calls = by_host.into_iter().map(|(host, grant_refs)| {
+            let this = Arc::clone(self);
+            async move {
+                let params = serde_json::to_value(super::wire::RemoteRevoke { grant_refs })
+                    .unwrap_or_default();
+                if let Err(error) = this.call(&host, "revoke", params, REVOKE_TIMEOUT).await {
+                    tracing::warn!(
+                        %host,
+                        ?error,
+                        "could not tell another computer of a revoked grant; it closes the \
+                         grant when its link drops"
+                    );
+                }
+            }
+        });
+        futures::future::join_all(calls).await;
+    }
+}
+
 impl super::SubagentManager {
     /// Lets this daemon run subagents on the account's other computers, and
     /// starts following the ones a previous run left there (ADR-157).
@@ -183,6 +262,9 @@ impl super::SubagentManager {
         self.inner
             .threads
             .set_remote_approvals(Arc::new(ApprovalLink(Arc::downgrade(&self.inner))));
+        self.inner
+            .threads
+            .set_peer_revoker(Arc::new(RevokeLink(Arc::downgrade(&self.inner))));
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let hosts: Vec<HostId> = {
@@ -219,6 +301,7 @@ impl super::SubagentManager {
 fn remote_grant(grant: Option<&rein_protocol::WorkGrant>) -> Option<RemoteGrant> {
     grant.map(|grant| RemoteGrant {
         client_id: grant.client_id.clone(),
+        grant_ref: Some(super::wire::grant_ref(&grant.family)),
     })
 }
 
@@ -518,11 +601,19 @@ impl Inner {
                     token_base: 0,
                     run_since: None,
                     run_grant: None,
+                    sent_grant: grant.as_ref().and_then(|grant| grant.grant_ref.clone()),
                     run_from: None,
                 },
             );
         }
         self.persist_id(subagent_id.as_str()).await;
+        // Checked again now that a revoke can find the record: one that
+        // landed in between either is seen here, or finds the record and
+        // tells that computer, which then refuses the run (ADR-157).
+        if !self.threads.grant_allows(admission.grant.as_ref()) {
+            self.forget(&subagent_id).await;
+            return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
+        }
 
         let spawn = RemoteSpawn {
             subagent_id: subagent_id.clone(),
@@ -737,8 +828,21 @@ impl Inner {
             record.view.state = SubagentState::Starting;
             record.view.agent_state = AgentState::Queued;
             record.view.finished_at = None;
+            record.sent_grant = authority
+                .grant
+                .as_ref()
+                .map(|grant| super::wire::grant_ref(&grant.family));
             (record.view.host.clone(), name, previous)
         };
+        // As for a spawn: a revoke now either is seen here or reaches that
+        // computer through the record.
+        if !self.threads.grant_allows(authority.grant.as_ref()) {
+            self.records
+                .lock()
+                .await
+                .insert(id.as_str().to_owned(), previous);
+            return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
+        }
         self.followers
             .starting
             .lock()
@@ -1494,5 +1598,38 @@ impl Inner {
             }
         }
         self.persist_id(id.as_str()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A revoke reaches each computer running a child sent under one of the
+    /// revoked grants, naming only those grants, and no other computer.
+    #[test]
+    fn a_revoke_is_sent_where_children_run_under_the_grant() {
+        let (studio, nas, laptop) = (
+            HostId::new("host_studio"),
+            HostId::new("host_nas"),
+            HostId::new("host_laptop"),
+        );
+        let revoked = super::super::wire::grant_ref("family-a");
+        let live = super::super::wire::grant_ref("family-b");
+        let targets = revocation_targets(
+            [
+                (&studio, true, Some(revoked.as_str())),
+                (&studio, true, Some(revoked.as_str())),
+                (&nas, true, Some(live.as_str())),
+                // A local child is no other computer's business.
+                (&laptop, false, Some(revoked.as_str())),
+                (&nas, true, None),
+            ],
+            &["family-a".to_owned()],
+        );
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets.get(&studio), Some(&vec![revoked]));
+        // The family itself never travels: only its hash.
+        assert!(!targets[&studio][0].contains("family"));
     }
 }

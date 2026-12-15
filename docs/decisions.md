@@ -11669,6 +11669,27 @@ open_peer_grant`) and closes it when the run's turn ends. Work that would start 
 meets the closed family at delivery and is refused like a revoked grant's; a run paused on a usage
 limit ends as failed with that reason instead of waiting for a resume that cannot come.
 
+**A revoke on the parent's computer reaches the target before anything more is admitted.** With
+the client id the parent sends an opaque `grant_ref` (a hash of the token family, so the family
+itself still never leaves). When a grant family is revoked on the parent's computer (Settings,
+`/oauth/revoke`, turning outside agents off), its daemon sends `revoke` with the refs of the
+revoked grants to every computer with a child whose current run was sent under one, on that
+computer's ordered peer link, and waits up to 5 s for each to answer. The target applies `revoke`
+in its read loop, before it reads the next request: it closes every `peer:` family it vouched
+under those refs and remembers the refs as revoked. A run whose prompt has not been written yet
+meets the closed family at `grant_admit` and is refused; a turn already admitted may finish, the
+same rule as locally. Because the refs are remembered, a spawn or follow-up under a revoked grant
+is refused whichever order the two requests ran in. The parent records which grant each remote run
+was sent under before it checks the grant the last time, so a revoke either is seen by that check
+or finds the record and is sent.
+
+**A grant vouched over a link expires with the link.** If the link is down when the grant is
+revoked, the target cannot hear of it, so it never relies on hearing: every `peer:` family a peer
+session vouched for closes when that session ends, and a closed session vouches for nothing more.
+A child whose prompt was not yet written when its link dropped is refused, and continuing it takes
+a follow-up over a new link, which the parent checks again. The other choice, asking the parent
+before each admission, would make every child's first write wait on the network.
+
 **The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
 agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
 other computers (asked over the peer route with `capabilities`; an unreachable one says why), each
@@ -11795,6 +11816,9 @@ parent; what has not loaded yet is left out.
   its own threads. No computer can yet set a lower limit for other computers' children.
 - Grant-bound work on another computer stops at the end of the run it was sent with; continuing it
   takes a follow-up from the parent, whose daemon checks the grant again.
+- A dropped link refuses grant-bound work there that was not yet admitted, even when the grant is
+  still live; the parent's follow-up starts it again. An older computer that sends no `grant_ref`
+  is covered by the link rule only.
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process

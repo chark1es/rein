@@ -131,6 +131,30 @@ pub struct RemoteNested {
 pub struct RemoteGrant {
     /// The grant's public client id.
     pub client_id: String,
+    /// An opaque name for the token family ([`grant_ref`]), so a later
+    /// `revoke` can name it without the family leaving the parent's computer.
+    /// Absent from an older computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ref: Option<String>,
+}
+
+/// The opaque name a grant family travels under: a hash, so the other
+/// computer can match a revoke to the runs it vouched for without learning
+/// the family.
+pub fn grant_ref(family: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("rein-peer-grant:{family}").as_bytes());
+    hex::encode(&digest[..16])
+}
+
+/// `revoke`: grants revoked on the parent's computer. The child's computer
+/// closes every family it vouched for under them, so nothing not yet
+/// admitted runs. Sent on the same ordered link as every request, and
+/// answered before any request sent after it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteRevoke {
+    /// The revoked grants, by [`grant_ref`].
+    pub grant_refs: Vec<String>,
 }
 
 /// A follow-up message for a finished child.

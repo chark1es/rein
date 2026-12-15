@@ -199,6 +199,13 @@ struct Inner {
     /// once and then kept current from its events, for the nested rows.
     /// Bounded ([`NativesCache`]): an entry it drops is read again.
     natives: Mutex<NativesCache>,
+    /// On the child's computer, each grant family vouched for another
+    /// computer's run, by the origin and the grant it names (ADR-157), so a
+    /// `revoke` from that computer closes it.
+    peer_refs: std::sync::Mutex<HashMap<String, (rein_protocol::HostId, String)>>,
+    /// Grants other computers revoked, by origin and grant: a run they ask
+    /// for later under one is refused, whatever order the requests ran in.
+    revoked_refs: std::sync::Mutex<std::collections::HashSet<(rein_protocol::HostId, String)>>,
     /// Threads whose subagents changed: the child that holds them is sent
     /// again with its nested rows (the watcher drains it).
     holders: tokio::sync::mpsc::UnboundedSender<ThreadId>,
@@ -258,6 +265,10 @@ struct Record {
     /// open while the run lasts. Never stored: after a restart this
     /// computer cannot vouch for it, so later work under it is refused.
     run_grant: Option<String>,
+    /// On the parent's computer, the grant (by [`wire::grant_ref`]) the
+    /// child's current run on another computer was sent under, so revoking
+    /// it reaches that computer (ADR-157). Never stored.
+    sent_grant: Option<String>,
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
@@ -360,6 +371,8 @@ impl SubagentManager {
                 models: std::sync::OnceLock::new(),
                 here: std::sync::OnceLock::new(),
                 natives: Mutex::new(NativesCache::default()),
+                peer_refs: std::sync::Mutex::new(HashMap::new()),
+                revoked_refs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 holders,
                 holders_rx: std::sync::Mutex::new(Some(holders_rx)),
             }),
@@ -845,6 +858,7 @@ impl Inner {
                 token_base: stored.token_base,
                 run_since: stored.run_since_ms,
                 run_grant: None,
+                sent_grant: None,
                 run_from: stored.run_from_seq,
             };
             if let Some(remote) = record.view.remote.as_mut() {
@@ -1098,6 +1112,7 @@ impl Inner {
                     token_base: 0,
                     run_since: None,
                     run_grant: None,
+                    sent_grant: None,
                     run_from: None,
                 },
             );
