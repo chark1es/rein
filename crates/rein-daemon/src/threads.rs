@@ -594,6 +594,7 @@ impl Drop for WorktreeRollback {
 }
 
 mod extras;
+mod goals;
 mod groups;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -1923,6 +1924,9 @@ struct ThreadRecord {
     /// starts, on a rewind and on a harness switch. Published on the summary
     /// but never journalled (see `journal::stored_event_json`).
     suggested_prompt: Option<rein_protocol::SuggestedPrompt>,
+    /// A turn a `/goal` command is stopping to start the goal's own turn: it
+    /// neither counts toward the goal nor pauses it (ADR-144). Memory only.
+    goal_skip_turn: Option<TurnId>,
     /// The person's own words in the last message the harness took (a
     /// turn's prompt or a steer), when it carried attachments; `None` after
     /// one without. A suggestion that repeats them is not offered: taking it
@@ -2012,6 +2016,9 @@ struct ActiveTurn {
     /// provider behind it. Its output is shown here, and its result does not
     /// settle this turn.
     provider_inside: bool,
+    /// The last assistant message this turn ended, so the goal's verdict
+    /// line can be read after the text moved to its item (ADR-144).
+    last_reply: String,
 }
 
 impl ActiveTurn {
@@ -2028,6 +2035,7 @@ impl ActiveTurn {
             return None;
         }
         self.messages_ended += 1;
+        self.last_reply.clone_from(&self.text);
         let next = format!(
             "{}_{}",
             assistant_item_id(&self.turn_id),
@@ -2065,6 +2073,7 @@ struct StartSnapshot {
     transport_report: Option<TransportReport>,
     branch: Option<String>,
     restart: crate::journal::RestartRecord,
+    goal: Option<rein_protocol::ThreadGoal>,
 }
 
 /// The thread's harness session, or the fact that one is being started.
@@ -3888,6 +3897,7 @@ impl ThreadRecord {
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
             suggested_prompt: self.suggested_prompt.clone().map(Box::new),
+            goal: self.meta.goal.clone().map(Box::new),
             previous_harnesses: self.meta.previous_harnesses.clone(),
             side_chat_of: self.meta.side_chat_of.clone(),
             pull_request: self.pull_request.clone(),
@@ -4272,6 +4282,7 @@ impl ThreadRecord {
             applied_limit_reset: None,
             provider: false,
             provider_inside: false,
+            last_reply: String::new(),
         });
         self.last_turn_id = Some(turn_id);
         dispatch
@@ -4589,6 +4600,7 @@ impl ThreadRecord {
             transport_report: self.transport_report.take(),
             branch: self.branch.clone(),
             restart: self.meta.restart.clone(),
+            goal: self.meta.goal.clone(),
         }
     }
 
@@ -4609,6 +4621,7 @@ impl ThreadRecord {
         self.transport_report = snapshot.transport_report;
         self.branch = snapshot.branch;
         self.meta.restart = snapshot.restart;
+        self.meta.goal = snapshot.goal;
     }
 
     /// Allocates the next session generation for a startup.
@@ -7000,6 +7013,7 @@ impl ThreadManager {
             side_chat_of: None,
             restart: Default::default(),
             group: None,
+            goal: None,
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -7060,6 +7074,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -7260,6 +7275,7 @@ impl ThreadManager {
             side_chat_of: None,
             restart: Default::default(),
             group: None,
+            goal: None,
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -7359,6 +7375,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -7659,6 +7676,7 @@ impl ThreadManager {
             side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
             restart: Default::default(),
             group: None,
+            goal: None,
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -7857,6 +7875,7 @@ impl ThreadManager {
                         note: changes.note.clone(),
                         complete: changes.complete,
                     }),
+                    goal_continues: false,
                 },
             ));
         }
@@ -7924,6 +7943,7 @@ impl ThreadManager {
             waits: crate::thread_waits::ThreadWaits::default(),
             title_generating: false,
             suggested_prompt: None,
+            goal_skip_turn: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -15182,6 +15202,7 @@ impl Inner {
                 waits: crate::thread_waits::ThreadWaits::default(),
                 title_generating: false,
                 suggested_prompt: None,
+                goal_skip_turn: None,
                 attachment_prompt: None,
                 queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
@@ -15285,6 +15306,7 @@ impl Inner {
                         usage: Usage::default(),
                         status: TurnStatus::Interrupted,
                         changes: None,
+                        goal_continues: false,
                     });
                     record.last_turn_id = Some(turn_id);
                 }
@@ -15328,6 +15350,7 @@ impl Inner {
                     applied_limit_reset: None,
                     provider: false,
                     provider_inside: false,
+                    last_reply: String::new(),
                 });
                 record.last_turn_id = Some(parked.turn_id);
                 record.restored_parked = true;
@@ -15497,6 +15520,7 @@ impl Inner {
             usage,
             status,
             changes,
+            goal_continues: false,
         });
 
         // Promote the next queued message under this same lock: a Send that
@@ -15564,6 +15588,8 @@ impl Inner {
         if !ours {
             return Ok(());
         }
+        // Worked out before the snapshot takes the active turn (ADR-144).
+        let goal_step = self.goal_after_turn(record, turn_id, domain, now);
         let snapshot = record.start_snapshot();
         // The pause, if any, was holding that turn's prompt. A settled turn has
         // nothing left for a schedule to deliver, and the row must not restore
@@ -15571,6 +15597,10 @@ impl Inner {
         record.meta.parked = None;
         let mut attempt_domain = domain.to_vec();
         let mut attempt_wire = wire.to_vec();
+        // The goal's next turn is queued here, so the promotion below starts
+        // it in this same append and the thread never reads as finished
+        // between two of its turns (ADR-144).
+        let goal_goes_on = goal_step.is_some_and(|step| self.apply_goal_step(record, step, now));
         // The user item a promotion in this same append journaled, when there is
         // one. Its "undelivered" marker must land with the row.
         let mut pending_item: Option<String> = None;
@@ -15589,6 +15619,19 @@ impl Inner {
                 })
             })
             .flatten();
+        if goal_goes_on && promotable.is_some() {
+            for event in &mut attempt_wire {
+                if let Event::TurnCompleted {
+                    turn_id: completed,
+                    goal_continues,
+                    ..
+                } = event
+                    && completed == turn_id
+                {
+                    *goal_continues = true;
+                }
+            }
+        }
         if let Some(position) = promotable {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
@@ -18967,6 +19010,16 @@ impl Inner {
                 }
                 continue;
             }
+            // The harness's own goal changed (ADR-144): a thread fact, kept
+            // on its row, not a turn event.
+            if let HarnessEvent::Goal { report } = event {
+                if self.apply_goal_report(&mut record, report)
+                    && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+                {
+                    tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to record a goal change");
+                }
+                continue;
+            }
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
                     match record.active.as_mut() {
@@ -19283,8 +19336,9 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. } | HarnessEvent::PromptSuggestion { .. } => {
-                }
+                HarnessEvent::CommandsAdvertised { .. }
+                | HarnessEvent::PromptSuggestion { .. }
+                | HarnessEvent::Goal { .. } => {}
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again

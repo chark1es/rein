@@ -3080,6 +3080,7 @@ fn guest_event(event: Event) -> Option<Event> {
             turn_id,
             usage,
             status,
+            goal_continues,
             ..
         } => Some(Event::TurnCompleted {
             thread_id,
@@ -3087,6 +3088,7 @@ fn guest_event(event: Event) -> Option<Event> {
             usage,
             status,
             changes: None,
+            goal_continues,
         }),
         Event::GuestRequested { thread_id, request } => {
             Some(Event::GuestRequested { thread_id, request })

@@ -9,7 +9,10 @@ use crate::server::Connection;
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::ListHarnessCommands { .. })
+    matches!(
+        request,
+        ClientRequest::ListHarnessCommands { .. } | ClientRequest::ThreadGoal { .. }
+    )
 }
 
 /// Lists what a harness offers: what the thread's session advertised, then
@@ -59,9 +62,43 @@ pub(super) async fn handle(
                     .list(harness, workspace.as_deref().and_then(workspace_dir))
                     .await
             };
-            Ok(ResponseBody::HarnessCommands {
-                commands: crate::harness_commands::combine(advertised, listed),
-            })
+            // `/goal` is rein's command where goals work (ADR-144): the
+            // harness's own entry is dropped so the menu lists it once.
+            let native = listed.iter().any(|command| command.invocation == "/goal");
+            let goals = crate::goals::driver_for(harness, native).map(crate::goals::support);
+            let mut commands = crate::harness_commands::combine(advertised, listed);
+            if goals.is_some() {
+                commands.retain(|command| command.invocation != "/goal");
+            }
+            Ok(ResponseBody::HarnessCommands { commands, goals })
+        }
+        ClientRequest::ThreadGoal { thread_id, command } => {
+            let manager = &conn.state.manager;
+            let meta = manager.thread_meta(&thread_id).await.ok_or_else(|| {
+                ProtoError::plain(ProtoErrorCode::NotFound, "No such thread on this computer")
+            })?;
+            // Who would pursue a goal set now: Claude Code's own `/goal` when
+            // its CLI lists one, otherwise rein (ADR-144). Only a new goal
+            // needs to ask the harness.
+            let driver = match &command {
+                rein_protocol::GoalCommand::Set { .. } => {
+                    let native = meta.harness == HarnessKind::ClaudeCode
+                        && conn
+                            .state
+                            .harness_commands
+                            .list(meta.harness, workspace_dir(&meta.workspace_path))
+                            .await
+                            .iter()
+                            .any(|command| command.invocation == "/goal");
+                    crate::goals::driver_for(meta.harness, native)
+                }
+                _ => crate::goals::driver_for(meta.harness, false),
+            };
+            manager
+                .thread_goal(&thread_id, command, driver)
+                .await
+                .map(|goal| ResponseBody::ThreadGoal { goal })
+                .map_err(crate::threads::ManagerError::into_proto)
         }
         other => Err(crate::server::not_implemented(&other)),
     }

@@ -6,7 +6,8 @@
 /// is met each time the agent would end its turn, and keeps the turn going
 /// while it is not. In print mode the CLI says what happened only in its
 /// transcript, so the adapter reads these from it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NativeGoalReport {
     /// A goal was set (`Goal set: …`).
     Set {
