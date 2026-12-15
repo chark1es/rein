@@ -3,7 +3,8 @@
  * front gives its agents the `browser_*` tools. Off by default; changing it
  * needs the `admin` permission. A computer before this feature says it needs
  * an update. The switch follows the setting as it changes on any device
- * (`browser_agent_changed`), as the desktop's hosting does.
+ * (`browser_agent_changed`), as the desktop's hosting does, and reads it
+ * again after every reconnect.
  */
 
 import { useEffect, useState } from "react";
@@ -55,10 +56,15 @@ export function BrowserAgentSetting() {
         editable: current && current !== "unsupported" ? current.editable : false,
       }));
     });
+    // The computer forgets a connection's watch when it closes: each new
+    // connection reads the setting again, which shows what changed while
+    // this one was away and watches from the new connection.
+    const offReady = client.onReady(() => void load());
     void load();
     return () => {
       live = false;
       off();
+      offReady();
     };
   }, [client]);
 

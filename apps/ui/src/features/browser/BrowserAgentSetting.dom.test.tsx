@@ -35,6 +35,7 @@ function connect() {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    onReady: () => () => undefined,
   };
 }
 
@@ -43,7 +44,9 @@ vi.mock("@/lib/store/appStore", () => ({
   onClientChange: () => () => undefined,
 }));
 
+import type { ReinClient } from "@/lib/client/client";
 import { ensureNamespaces } from "@/lib/i18n";
+import { BrowserDaemon } from "@/test/browserDaemon";
 import { BrowserAgentSetting } from "./BrowserAgentSetting";
 
 await ensureNamespaces(["settings"]);
@@ -98,5 +101,29 @@ describe("Labs → Agent browser access", () => {
     await settle();
     expect(switchIn(desktop).getAttribute("aria-checked")).toBe("false");
     expect(switchIn(other).getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("shows a change made on another device while this one was reconnecting, without reopening", async () => {
+    const computer = new BrowserDaemon({ agentAccess: false });
+    const client: ReinClient = computer.client();
+    client.start();
+    daemon.device = client;
+    render(<BrowserAgentSetting />);
+    await vi.waitFor(() => expect(theSwitch().getAttribute("aria-checked")).toBe("false"));
+    const before = computer.live();
+    // The socket drops; the phone turns access on before this desktop is back.
+    await act(async () => {
+      before?.drop();
+      computer.setAccess(true);
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(theSwitch().getAttribute("aria-checked")).toBe("true"));
+    });
+    // The new connection hears the next change, too.
+    await act(async () => {
+      computer.setAccess(false);
+    });
+    expect(theSwitch().getAttribute("aria-checked")).toBe("false");
+    client.stop();
   });
 });
