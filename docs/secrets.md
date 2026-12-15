@@ -163,8 +163,13 @@ phone gets the same alert as for a question (with the thread's title, never the 
 a daemon restart treats the thread as waiting on you. A subagent's card also shows on its parent
 thread; answering either copy delivers to the subagent that asked. Each card waits on its own: the
 parent's own turn ending does not close the subagent's card, the parent keeps **Needs input** until
-its last card ends, and answering one of two cards leaves the other waiting. A parent with no turn
-of its own goes back to how its last turn ended once the card is answered.
+its last card ends, and answering one of two cards leaves the other waiting. The same holds across
+kinds: answering a subagent's question leaves the parent waiting on its own card, and the other way
+round. A parent with no turn of its own goes back to how its last turn ended once the card is
+answered, and a parent paused on a usage limit goes back to the pause (Scheduled or waiting for you,
+as the auto-resume setting now says). Your phone hears that the parent finished only after the
+subagent's card ends. A turn that was waiting on a card when the daemon crashed is not continued on
+its own after the restart.
 
 Once it ends, the card becomes one quiet line: its label and **Saved for the agent**, **Declined**,
 **No answer in time** or **Closed with the run**.

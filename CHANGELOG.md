@@ -18,7 +18,8 @@ All notable changes to rein are recorded here. The format follows
   across pieces or inside a tool's arguments, its thread family shows `[redacted]`; other threads
   are left alone. A computer whose secret folder is not private keeps running with cards off, and
   Settings → Secrets says why. The thread shows **Needs
-  input** while it waits, and a subagent's card shows on its parent too. See
+  input** while it waits, until the last card or question it waits on is answered, and a
+  subagent's card shows on its parent too. See
   [docs/secrets.md](docs/secrets.md) (ADR-151).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread

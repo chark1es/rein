@@ -11535,11 +11535,19 @@ fold of the two events, the hello check and one error string.
   any await; the card opens only if that turn still runs, checked under the thread lock. A thread's
   family root (the top ancestor, found through a parent map filled at restore and on every emit)
   scopes delivery, the files' names and publication, at any depth.
-- **Each card is its own wait.** A thread tracks its open cards by id, with the subagent that asked
-  for a mirrored one. "Needs input" ends only with the last card (or question approval); a mirrored
-  card re-raises it when the parent's own turn ends or starts, and carries `asked_in` so a client
-  does not close it with the parent's turn. A hand raised over an idle thread returns it to its
-  settled phase when lowered. Cards still open in the journal at startup are closed as cancelled.
+- **Each card is its own wait, and one place decides waiting.** A thread keeps its open waits by id:
+  its cards and approvals, each owned by the turn that raised it (open only while that turn runs) or
+  by the subagent whose card or approval it shows (open across the parent's turns). Every emit reads
+  that set: a lowering event (`QuestionAnswered`, `ApprovalResolved`) is dropped while another wait
+  of its kind is open, whichever path sent it (an answer, a subagent's cleanup, a switch, a card's
+  end), and a subagent's wait re-raises the hand when the parent's own turn ends or starts. The
+  lifecycle keeps the phase underneath a hand when no turn runs (idle, finished or paused); the last
+  hand returns there, and a pause comes back as Scheduled or RateLimited from the auto-resume
+  setting of that moment. A pause or its release while a hand is up goes underneath too. Cards still
+  open in the journal at startup are closed as cancelled, and the restart mark keeps whether the
+  turn waited on the person from before they closed, so it is not continued on its own. Phone
+  alerts keep a subagent's card shown on its parent across the parent's turns and hold the parent's
+  "completed" until the last one ends.
 - **Files that cannot be read or deleted stay tracked**, at start and after a failed write, and each
   sweep reads them again and then deletes them.
 - **A folder problem turns secret cards off, not the daemon.** `SecretsStatus.files_problem` says
