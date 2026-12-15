@@ -1789,7 +1789,7 @@ impl Inner {
                 &parent,
                 vec![Event::SubagentFinished {
                     parent_thread_id: parent.clone(),
-                    subagent: final_view,
+                    subagent: final_view.clone(),
                 }],
             )
             .await
@@ -1797,6 +1797,12 @@ impl Inner {
             tracing::warn!(%error, "could not append the subagent finish row");
         }
         self.persist_id(id).await;
+        // The finish row reaches the parent's own thread; the end must also
+        // reach whoever follows from further up: the ancestors' panels (the
+        // child that holds this one is sent again with it in its nested
+        // rows) and a peer computer following that child. Nothing else may
+        // come along to carry it once the last update has drained.
+        self.broadcast(final_view);
     }
 
     /// The child's answer and usage for its current run: the whole thread's

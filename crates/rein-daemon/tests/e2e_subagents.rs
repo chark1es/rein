@@ -966,6 +966,89 @@ async fn a_grandchild_nests_under_its_child_and_asks_on_the_root() {
     daemon.stop().await;
 }
 
+/// A grandchild that finishes after its child reaches a root that is
+/// already following: the child is sent again with the grandchild ended in
+/// its nested rows, with no list request and no other update to carry it.
+#[tokio::test]
+async fn a_root_following_along_sees_the_last_grandchild_finish() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let request = |parent: &ThreadId, harness: HarnessKind| rein_protocol::SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: "work".into(),
+        harness: Some(harness),
+        host: None,
+        workspace: None,
+        model: None,
+        reasoning_effort: None,
+        fast: None,
+        isolation: rein_protocol::SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    };
+    let child = daemon
+        .subagents
+        .spawn(request(&root, HarnessKind::Codex))
+        .await
+        .expect("child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let grandchild = daemon
+        .subagents
+        .spawn(request(&child_thread, HarnessKind::Opencode))
+        .await
+        .expect("grandchild");
+    let on_root = wait_for_parent_approval(&daemon.manager, &root, &grandchild.subagent_id).await;
+    // The child's own run ends first.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !daemon
+        .subagents
+        .get(&child.subagent_id)
+        .await
+        .is_some_and(|view| view.is_terminal())
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the child never finished");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // From here the root only listens.
+    let mut updates = daemon.subagents.subscribe();
+    daemon
+        .manager
+        .respond_approval(&root, &on_root, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer on the root");
+    // Stop the grandchild so it ends now, whatever its harness does next.
+    daemon
+        .subagents
+        .cancel(&grandchild.subagent_id)
+        .await
+        .expect("stop the grandchild");
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rein_daemon::subagents::SubagentEvent::Updated(view) =
+                updates.recv().await.expect("updates");
+            if view.subagent_id != child.subagent_id {
+                continue;
+            }
+            let ended = view.nested.as_ref().is_some_and(|nested| {
+                nested.subagents.iter().any(|nested| {
+                    nested.subagent_id == grandchild.subagent_id && nested.is_terminal()
+                })
+            });
+            if ended {
+                return view;
+            }
+        }
+    })
+    .await;
+    assert!(
+        seen.is_ok(),
+        "the root never heard that the grandchild finished"
+    );
+    daemon.stop().await;
+}
+
 /// Sends one request over the websocket as a signed-in client.
 async fn ws_request(
     daemon: &TestDaemon,
