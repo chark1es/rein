@@ -94,6 +94,13 @@ decision record is ADR-158 in [decisions.md](decisions.md).
   paired without it sees the list and a note saying why it can't open them. Changing the setting
   needs `admin`.
 
+## In the Browser tab
+
+The desktop app on macOS and Windows also opens a thread's `localhost` in its **Browser** tab, with
+an address bar, tabs and the element picker. The same rules apply: from another computer a tab
+reaches only the ports the thread's list names, through the same forward. See
+[browser.md](browser.md).
+
 ## The phone
 
 The panel sheet always has a **Preview** segment. With nothing open it shows the thread's servers,

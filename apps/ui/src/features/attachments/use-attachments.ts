@@ -459,10 +459,11 @@ export function replaceAttachmentFile(
 
 /**
  * Adds files to a tray from outside its composer (a window capture,
- * ADR-154), mounted or not, as a pick or a paste would. `client` is the
- * computer the files are for, bound when the capture started, never
- * whichever is in front once it ends. Returns the new chips' item keys;
- * files past the tray's limit are left out.
+ * ADR-154, or the browser's picked element or screenshot, ADR-148), mounted
+ * or not, as a pick or a paste would. `client` is the computer the files are
+ * for, bound when the capture started, never whichever is in front once it
+ * ends. Returns the new chips' item keys; files past the tray's limit are
+ * left out.
  */
 export function addAttachmentFiles(
   trayKey: string,
@@ -486,6 +487,20 @@ export function addAttachmentFiles(
   schedulePersist(trayKey);
   notifyTrays();
   return accepted.map((task) => task.key);
+}
+
+/** Chips asked to open the drawing editor when they next mount or render. */
+const annotateAsked = new Set<string>();
+
+/** Asks the chip `itemKey` to open its drawing editor (a screenshot to draw on). */
+export function requestAnnotate(itemKey: string): void {
+  annotateAsked.add(itemKey);
+  notifyTrays();
+}
+
+/** Whether `itemKey` was asked to open its editor; the ask is used up. */
+export function takeAnnotateRequest(itemKey: string): boolean {
+  return annotateAsked.delete(itemKey);
 }
 
 /**

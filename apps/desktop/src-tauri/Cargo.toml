@@ -38,16 +38,38 @@ tauri-plugin-single-instance = { version = "=2.4.5", features = ["deep-link"] }
 tauri-plugin-updater = "2.13.1"
 tauri-plugin-window-state = "2.5.0"
 tokio = { version = "1.54.1", features = ["sync", "time", "net", "io-util"] }
+# Hosts in a browser tab's navigation policy (ADR-148); already in the tree through tauri.
+url = "2.5.8"
 
 [dev-dependencies]
 # The stall watchdog's tests drive their own runtime.
 tokio = { version = "1.54.1", features = ["rt"] }
 tempfile = "3.27.0"
 
+# The built-in browser's tabs are child webviews of the main window
+# (ADR-148): Tauri's multiwebview API, on macOS and Windows only. Linux
+# would pack them into a GtkBox and lose the main view's edge resizing.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+tauri = { version = "2.12.0", features = ["tray-icon", "unstable"] }
+# Window capture's global shortcut (ADR-154). Linux uses the Wayland
+# GlobalShortcuts portal instead, so the X11 hot-key backend never loads.
+tauri-plugin-global-shortcut = "2.3.2"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+# Browser tab screenshots (ADR-148): WebView2's CapturePreview, through the
+# same webview2-com and windows versions wry uses. Window capture's app text
+# (ADR-154): UI Automation is COM, which windows-sys does not wrap.
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -61,19 +83,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# Window capture's app text: UI Automation is COM, which windows-sys does
-# not wrap (ADR-154). Same version as the tree already has through wry.
-windows = { version = "0.62.2", features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_UI_Accessibility",
-] }
-
-# Window capture's global shortcut (ADR-154). Linux uses the Wayland
-# GlobalShortcuts portal instead, so the X11 hot-key backend never loads.
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-tauri-plugin-global-shortcut = "2.3.2"
 
 # Window capture on Wayland: the Screenshot and GlobalShortcuts portals
 # (ADR-154), on the async-io zbus the tree already uses.
@@ -94,6 +103,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "block2",
     "libc",
     "objc2-core-foundation",
+    "NSBitmapImageRep",
+    "NSImage",
+    "NSImageRep",
     "NSButton",
     "NSControl",
     "NSEvent",
@@ -122,8 +134,19 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSData",
+    "NSDictionary",
+    "NSError",
     "NSGeometry",
     "NSProcessInfo",
     "NSString",
     "NSUserDefaults",
+] }
+# Browser tab screenshots (ADR-148).
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "WKSnapshotConfiguration",
+    "WKWebView",
 ] }

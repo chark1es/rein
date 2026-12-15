@@ -142,7 +142,14 @@ import { forgetStreamPlaces } from "./streamPlaces";
 export type Theme = "light" | "dark" | "system";
 
 export type UiView = "thread" | "ide";
-export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat" | "device";
+export type PanelTab =
+  | "changes"
+  | "files"
+  | "subagents"
+  | "preview"
+  | "browser"
+  | "side-chat"
+  | "device";
 
 /** A dev server's page in the Preview tab (ADR-158). */
 export type ServerPreview = {
@@ -152,6 +159,8 @@ export type ServerPreview = {
   url: string;
   /** `tunnel` when the page comes through a forward; `demo` in demo mode. */
   via: "local" | "tunnel" | "demo";
+  /** The page's path, query and hash on the server (a clicked link's), if not its root. */
+  route?: string;
 };
 
 export type ThreadFilterState = {
@@ -261,7 +270,7 @@ function readLayout(): LayoutState {
     // A preview is scoped to a file and a live thread; after a reload there is
     // nothing to show, so return to the file tree instead.
     const panelTab: PanelTab =
-      stored === "files" || stored === "subagents" || stored === "device"
+      stored === "files" || stored === "subagents" || stored === "browser" || stored === "device"
         ? stored
         : stored === "preview"
           ? "files"
@@ -1471,6 +1480,21 @@ export function openPreview(path: string, threadId?: ThreadId, server?: ServerPr
   });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: { threadId: target, path } }));
+  }
+}
+
+/**
+ * Shows the Preview tab's server list for the thread in front, with no
+ * file or server page open: a `localhost` link clicked where there is no
+ * built-in browser (ADR-148). A phone hears the event and opens its sheet.
+ */
+export function showServerList(threadId: ThreadId): void {
+  const state = getState();
+  const layout = claimPanelRoom({ ...state.ui.layout, panelOpen: true, panelTab: "preview" });
+  writeLayout(layout);
+  setState({ ...state, ui: { ...state.ui, preview: null, previewExpanded: false, layout } });
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(PREVIEW_EVENT, { detail: { threadId } }));
   }
 }
 

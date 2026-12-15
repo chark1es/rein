@@ -1,6 +1,6 @@
-import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import { GlobeIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { DevicePanel } from "@/components/shell/lazyPanes";
+import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
@@ -91,6 +91,13 @@ export function RightPanel({
             >
               <span className="min-w-0 truncate">{t("panel.preview")}</span>
             </TabsTab>
+            {/* The built-in browser (ADR-148); it says itself where it cannot run. */}
+            {/* An icon, so five text tabs keep their words at the panel's width. */}
+            <Tip label={t("panel.browser")}>
+              <TabsTab value="browser" className="shrink-0" aria-label={t("panel.browser")}>
+                <GlobeIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+              </TabsTab>
+            </Tip>
             <TabsTab value="subagents" className="shrink" title={t("panel.subagents")}>
               <span className="min-w-0 truncate">{t("panel.subagents")}</span>
               {subagentTotal > 0 ? <TabsCount>{formatNumber(subagentTotal)}</TabsCount> : null}
@@ -166,6 +173,9 @@ export function RightPanel({
             path={previewPath}
             server={previewServer}
           />
+        </TabsPanel>
+        <TabsPanel value="browser">
+          <BrowserPane thread={thread} />
         </TabsPanel>
         <TabsPanel value="subagents">
           <SubagentsPanel thread={thread} />

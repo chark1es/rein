@@ -3415,6 +3415,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-web-kit",
  "png",
  "rein-port-forward",
  "semver",
@@ -3433,6 +3434,8 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
+ "url",
+ "webview2-com",
  "windows",
  "windows-sys 0.61.2",
 ]

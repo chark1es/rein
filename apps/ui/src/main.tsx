@@ -22,6 +22,9 @@ import { prepareI18n } from "./lib/i18n";
 import { preparePlatform } from "./lib/platform/mobile";
 // A screen loaded on first use whose code a deploy since renamed reloads the
 // page once, instead of failing (ADR-114).
+// The desktop main view opens its own new-window links (the shell keeps the
+// opener plugin's handler out of browser tabs, ADR-148).
+import { bootExternalLinks } from "./lib/platform/openExternal";
 import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
 // The Windows desktop app draws its own title bar (ADR-131): marked on
 // <html> before the first render, so the layout never shifts under it.
@@ -36,6 +39,7 @@ if (!container) {
 
 recoverFromStaleChunks();
 bootWindowChrome();
+bootExternalLinks();
 // Forwards to dev servers belong to the page that started them: a reload or
 // an interface update stops the ones the last page left (ADR-158). Loaded
 // after first paint; the shell's first listen waits for it anyway.
