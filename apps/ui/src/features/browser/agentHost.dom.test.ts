@@ -44,8 +44,12 @@ import { hostForTests, startAgentHost, stopAgentHostForTests } from "./agentHost
 import type { BrowserBridge, TabEvent } from "./bridge";
 import {
   closeTab,
+  goBack,
+  goForward,
   navigateTab,
   openTab,
+  releaseControl,
+  reloadTab,
   setBrowserBridgeForTests,
   takeControl,
 } from "./controller";
@@ -127,11 +131,21 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
   /** Every address the shell was told to go to, after the first. */
   const navigated: string[] = [];
   const listeners = new Set<(event: TabEvent) => void>();
+  /** Each tab's history in the shell: its pages and the one it shows. */
+  const histories = new Map<string, { pages: string[]; at: number }>();
+  /** The shell commits and finishes the page at `url`, as a real one reports it. */
+  const arrive = (tab: string, url: string) => {
+    queueMicrotask(() => {
+      for (const listener of listeners) listener({ kind: "loading", tab, url });
+      for (const listener of listeners) listener({ kind: "loaded", tab, url });
+    });
+  };
   const bridge: BrowserBridge = {
     kind: "native",
     capabilities: async () => ({ supported: true, screenshots: true, private_tabs: true }),
     open: async (tab, url) => {
       opened.push(tab);
+      histories.set(tab, { pages: [url], at: 0 });
       // A shell whose pages load (else each open stays settling).
       if (loads) {
         queueMicrotask(() => {
@@ -143,14 +157,29 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
     layout: async () => undefined,
     navigate: async (tab, url) => {
       navigated.push(url);
+      const history = histories.get(tab);
+      if (history) {
+        history.pages = [...history.pages.slice(0, history.at + 1), url];
+        history.at = history.pages.length - 1;
+      }
       if (loads) {
         queueMicrotask(() => {
           for (const listener of listeners) listener({ kind: "loaded", tab, url });
         });
       }
     },
-    go: async () => undefined,
-    reload: async () => undefined,
+    go: async (tab, delta) => {
+      const history = histories.get(tab);
+      const page = history?.pages[history.at + delta];
+      if (!history || page === undefined) return;
+      history.at += delta;
+      if (loads) arrive(tab, page);
+    },
+    reload: async (tab) => {
+      const history = histories.get(tab);
+      const page = history?.pages[history.at];
+      if (loads && page !== undefined) arrive(tab, page);
+    },
     focus: async () => undefined,
     call: async () => ({ ok: true }),
     screenshot: async () => new Blob([]),
@@ -484,5 +513,78 @@ describe("hosting over a real connection", () => {
     answerLookups();
     await settle();
     expect(getTabs().tabs.find((open) => open.id === tab)?.url).toContain("example.org");
+  });
+  /**
+   * The agent's navigate to the dev server waits on the thread's server list
+   * while the person takes control and moves the tab with `move`. The agent
+   * hears it was superseded; the list's late answer sends the shell nowhere,
+   * and the tab stays on the page the person moved to.
+   */
+  const personMovesDuringLookup = async (
+    prepare: (tab: string, daemon: BrowserDaemon) => Promise<void>,
+    move: (tab: string) => Promise<void>,
+    expected: string,
+  ) => {
+    const { bridge, navigated } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    await hosting(daemon);
+    const tab = await agentsTab(daemon);
+    await prepare(tab, daemon);
+    const pending = daemon.call("t1", { op: "navigate", tab, url: "localhost:5173" });
+    await vi.waitFor(() => expect(lookups.held.length).toBeGreaterThan(0));
+    await takeControl(tab);
+    await move(tab);
+    await vi.waitFor(() => expect(replyTo(daemon, pending)).toBeDefined());
+    expect(replyTo(daemon, pending)).toMatchObject({
+      result: "err",
+      code: "failed",
+      message: expect.stringMatching(/^superseded:/),
+    });
+    await settle();
+    answerLookups();
+    await settle();
+    expect(navigated.filter((url) => url.includes("5173"))).toEqual([]);
+    const now = getTabs().tabs.find((open) => open.id === tab);
+    expect(now?.url).toContain(expected);
+    expect(now?.loading).toBe(false);
+  };
+  /** The agent's own navigate, loaded. */
+  const agentGoes = async (daemon: BrowserDaemon, tab: string, url: string) => {
+    const callId = daemon.call("t1", { op: "navigate", tab, url });
+    await vi.waitFor(() => expect(replyTo(daemon, callId)).toMatchObject({ result: "ok" }));
+  };
+
+  it("keeps the page the person went Back to when the agent's lookup answers late", async () => {
+    await personMovesDuringLookup(
+      (tab, daemon) => agentGoes(daemon, tab, "example.org"),
+      (tab) => goBack(tab),
+      "example.com",
+    );
+  });
+
+  it("keeps the page the person went Forward to when the agent's lookup answers late", async () => {
+    await personMovesDuringLookup(
+      async (tab, daemon) => {
+        await agentGoes(daemon, tab, "example.org");
+        await takeControl(tab);
+        await goBack(tab);
+        await vi.waitFor(() =>
+          expect(getTabs().tabs.find((open) => open.id === tab)?.url).toContain("example.com"),
+        );
+        // Given back, so the agent may navigate again.
+        await releaseControl(tab);
+      },
+      (tab) => goForward(tab),
+      "example.org",
+    );
+  });
+
+  it("keeps the page the person reloaded when the agent's lookup answers late", async () => {
+    await personMovesDuringLookup(
+      async () => undefined,
+      (tab) => reloadTab(tab),
+      "example.com",
+    );
   });
 });

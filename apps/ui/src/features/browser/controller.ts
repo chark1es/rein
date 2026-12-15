@@ -157,6 +157,11 @@ function supersede(tabId: string): void {
   if (!findTab(getTabs(), tabId)) return;
   loadCount += 1;
   requests.set(tabId, loadCount);
+  // The load in flight is no longer the tab's latest: a lookup it still waits
+  // on lets go of its forward and sends the shell nowhere, and the page the
+  // person moves to is the tab's page, not the page before's.
+  latestLoad.set(tabId, loadCount);
+  arriving.delete(tabId);
   // Wakes whoever waits on the request before.
   setTabs((state) => patchTab(state, tabId, {}));
 }
