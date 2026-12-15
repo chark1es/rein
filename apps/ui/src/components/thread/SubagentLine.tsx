@@ -1,15 +1,22 @@
 import { CheckIcon, CircleSlashIcon, CircleXIcon } from "lucide-react";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import {
   elapsedLabel,
   rowFromNative,
+  rowFromView,
   rowStatusLabel,
   type SubagentRow,
 } from "@/features/subagents/subagentRows";
-import { focusSubagent, useNow } from "@/features/subagents/subagentStore";
+import {
+  entryFor,
+  focusSubagent,
+  loadSubagents,
+  useNow,
+  useSubagentStore,
+} from "@/features/subagents/subagentStore";
 import type { AgentState, HarnessKind } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -136,10 +143,21 @@ export function NativeSubagentLine({
 }
 
 /** A subagent rein delegated to (a child thread). */
-export function DelegatedLine({ item }: { item: DelegatedItem }) {
+export function DelegatedLine({ item, threadId }: { item: DelegatedItem; threadId: string }) {
   const { t } = useTranslation("thread");
+  // The same view the Subagents tab shows, so the line's time and hover card
+  // match its row; the timeline's own item stands in until it arrives.
+  const view = useSubagentStore(
+    (state) => entryFor(state, threadId).views[item.subagentId] ?? null,
+  );
+  useEffect(() => {
+    void loadSubagents(threadId);
+  }, [threadId]);
+  const row = view ? rowFromView(view) : null;
+  const now = useNow(row?.active ?? false);
   const status: SubagentRow["status"] =
-    item.state === "awaiting_approval"
+    row?.status ??
+    (item.state === "awaiting_approval"
       ? "waiting"
       : item.state === "completed"
         ? "completed"
@@ -147,17 +165,20 @@ export function DelegatedLine({ item }: { item: DelegatedItem }) {
           ? "failed"
           : item.state === "cancelled"
             ? "stopped"
-            : "running";
+            : "running");
+  const harness = view?.harness ?? item.harness;
+  const model = view?.model ?? item.model;
   return (
     <Line
       rowKey={`sa:${item.subagentId}`}
-      title={item.task}
+      title={view?.task ?? item.task}
       status={status}
-      statusLabel={t(`subagents.state.${item.state}`)}
-      agentState={item.agentState}
-      meta={[harnessLabel(item.harness), item.model].filter(Boolean).join(" · ")}
-      elapsed=""
+      statusLabel={t(`subagents.state.${view?.state ?? item.state}`)}
+      agentState={view?.agent_state ?? item.agentState}
+      meta={[harnessLabel(harness), model].filter(Boolean).join(" · ")}
+      elapsed={row ? elapsedLabel(row, now) : ""}
       hint={null}
+      hover={row ? { row, harness } : undefined}
     />
   );
 }

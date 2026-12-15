@@ -323,7 +323,7 @@ function Item({
     case "limit":
       return <LimitItemView resetAt={item.resetAt} autoResume={item.autoResume} />;
     case "delegated":
-      return <DelegatedLine item={item} />;
+      return <DelegatedLine item={item} threadId={threadId} />;
     case "native_subagent":
       return <NativeSubagentLine item={item} threadId={threadId} />;
     case "plan":
