@@ -19,6 +19,7 @@ import type { ForgePrFilter } from "./ForgePrFilter";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
 import type { FsCreateKind } from "./FsCreateKind";
 import type { GitTarget } from "./GitTarget";
+import type { GoalCommand } from "./GoalCommand";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { IssueScope } from "./IssueScope";
@@ -2057,7 +2058,15 @@ workspace_path?: string,
 /**
  * The thread the composer belongs to, when there is one.
  */
-thread_id?: ThreadId, } | { "type": "update_harness", 
+thread_id?: ThreadId, } | { "type": "thread_goal", 
+/**
+ * Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * What to do.
+ */
+command: GoalCommand, } | { "type": "update_harness", 
 /**
  * Harness to update.
  */

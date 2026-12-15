@@ -1786,6 +1786,47 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_reply_is_a_goal_change_not_an_error() {
+        let mut parser = ClaudeStreamParser::new();
+        let events = parser.push_line(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Goal set: all tests pass"}]},"parent_tool_use_id":null}"#,
+        );
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Goal {
+                report: crate::NativeGoalReport::Set {
+                    objective: "all tests pass".into()
+                }
+            }]
+        );
+        let events = parser.push_line(
+            r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"Stop hook feedback:\n[all tests pass]: one test fails"},"parent_tool_use_id":null}"#,
+        );
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Goal {
+                report: crate::NativeGoalReport::NotMet {
+                    reason: Some("one test fails".into())
+                }
+            }]
+        );
+        let events = parser.push_line(
+            r#"{"type":"system","subtype":"informational","content":"Goal cleared after an unrecoverable error (billing)"}"#,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Goal {
+                report: crate::NativeGoalReport::Dropped { .. }
+            }]
+        ));
+        // Any other synthetic reply is still the CLI's error report.
+        let events = parser.push_line(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 500"}]},"parent_tool_use_id":null}"#,
+        );
+        assert!(matches!(events.as_slice(), [HarnessEvent::Error { .. }]));
+    }
+
+    #[test]
     fn malformed_lines_become_diagnostics() {
         let mut parser = ClaudeStreamParser::new();
         let events = parser.push_line("this is not json");

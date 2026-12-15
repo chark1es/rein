@@ -9,6 +9,7 @@ import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { SettledOverride } from "./SettledOverride";
 import type { SuggestedPrompt } from "./SuggestedPrompt";
+import type { ThreadGoal } from "./ThreadGoal";
 import type { ThreadGroupRef } from "./ThreadGroupRef";
 import type { ThreadId } from "./ThreadId";
 import type { ThreadPullRequestBrief } from "./ThreadPullRequestBrief";
@@ -371,6 +372,14 @@ group?: ThreadGroupRef,
  * event) stays small.
  */
 suggested_prompt?: SuggestedPrompt, 
+/**
+ * The thread's goal (ADR-144): set with `/goal`, kept until cleared,
+ * including after it is met. An older daemon never sends it.
+ *
+ * Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+ * event) stays small.
+ */
+goal?: ThreadGoal, 
 /**
  * The section the thread belongs in (ADR-056).
  *
