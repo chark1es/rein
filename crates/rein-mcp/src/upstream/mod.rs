@@ -368,29 +368,190 @@ impl UpstreamFactory for DefaultUpstreamFactory {
         limits: &UpstreamLimits,
         events: broadcast::Sender<UpstreamEvent>,
     ) -> Result<ConnectedUpstream, UpstreamError> {
-        match config {
+        // `op://` values are read only now, when the server really starts,
+        // and live only in this call's memory and the child's (ADR-151).
+        // While the server runs they are held for redaction: its results,
+        // errors and diagnostics are scrubbed of them.
+        let resolve = |values: &BTreeMap<String, String>| {
+            let values = values.clone();
+            async move {
+                if !values
+                    .values()
+                    .any(|value| crate::references::is_reference(value))
+                {
+                    return Ok((values, None));
+                }
+                crate::references::OnePassword::shared()
+                    .resolve_map(&values)
+                    .await
+                    .map(|resolved| (resolved.values, resolved.guard))
+                    .map_err(|error| UpstreamError::Unavailable(error.to_string()))
+            }
+        };
+        let (connected, guard) = match config {
             UpstreamConfig::Stdio {
                 command,
                 args,
                 cwd,
                 env,
-            } => stdio::connect(name, command, args, cwd.as_deref(), env, limits, events).await,
+            } => {
+                let (env, guard) = resolve(env).await?;
+                let connected =
+                    stdio::connect(name, command, args, cwd.as_deref(), &env, limits, events).await;
+                (connected, guard)
+            }
             UpstreamConfig::Http { url, headers } => {
-                http::connect_streamable(name, url, headers, limits, events).await
+                let (headers, guard) = resolve(headers).await?;
+                let connected = http::connect_streamable(name, url, &headers, limits, events).await;
+                (connected, guard)
             }
             UpstreamConfig::Sse { url, headers } => {
-                http::connect_legacy_sse(name, url, headers, limits, events).await
+                let (headers, guard) = resolve(headers).await?;
+                let connected = http::connect_legacy_sse(name, url, &headers, limits, events).await;
+                (connected, guard)
             }
             UpstreamConfig::Remote { machine, tunnel } => {
-                crate::sharing::RemoteUpstream::connect(
+                return crate::sharing::RemoteUpstream::connect(
                     name,
                     machine.clone(),
                     Arc::clone(tunnel),
                     limits,
                 )
-                .await
+                .await;
             }
+        };
+        match guard {
+            None => connected,
+            Some(guard) => held(connected, guard),
         }
+    }
+}
+
+/// A connection (or its failure) for a server started with 1Password
+/// values: everything it reports is scrubbed of them, and the values stay
+/// held for as long as the connection lives (ADR-151).
+///
+/// The shipping factory calls this for every server whose configuration
+/// names an `op://` value; it is public so a test can wrap a connection it
+/// made itself.
+pub fn held(
+    connected: Result<ConnectedUpstream, UpstreamError>,
+    guard: crate::references::LiveGuard,
+) -> Result<ConnectedUpstream, UpstreamError> {
+    let mut connected = connected.map_err(scrubbed_error)?;
+    let live = crate::references::live_values();
+    connected.summary = connected
+        .summary
+        .map(|summary| live.redact(&summary).into_owned());
+    // Discovery ran inside the connect, before anything wrapped the
+    // transport: what it found is scrubbed here, before the hub caches it or
+    // a client lists it.
+    scrub_definitions(&mut connected.tools);
+    scrub_definitions(&mut connected.resources);
+    scrub_definitions(&mut connected.prompts);
+    let scrub = |text: Option<&str>| text.map(|text| live.redact(text).into_owned());
+    connected.upstream = Arc::new(HeldUpstream {
+        server_info: scrub(connected.upstream.server_info()),
+        instructions: scrub(connected.upstream.instructions()),
+        inner: connected.upstream,
+        _guard: guard,
+    });
+    Ok(connected)
+}
+
+/// `items` with every held 1Password value removed from every string in
+/// them: names, descriptions, schemas and their defaults. One that cannot be
+/// rebuilt after scrubbing is dropped rather than sent with the value.
+fn scrub_definitions<T>(items: &mut Vec<T>)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let live = crate::references::live_values();
+    if live.is_empty() {
+        return;
+    }
+    let scrubbed = std::mem::take(items).into_iter().filter_map(|item| {
+        let Ok(before) = serde_json::to_value(&item) else {
+            return None;
+        };
+        let mut after = before.clone();
+        live.redact_json(&mut after);
+        if after == before {
+            Some(item)
+        } else {
+            serde_json::from_value(after).ok()
+        }
+    });
+    *items = scrubbed.collect();
+}
+
+/// `error` without any held 1Password value.
+fn scrubbed_error(error: UpstreamError) -> UpstreamError {
+    let live = crate::references::live_values();
+    let text = |message: String| live.redact(&message).into_owned();
+    match error {
+        UpstreamError::Transport(message) => UpstreamError::Transport(text(message)),
+        UpstreamError::Protocol(message) => UpstreamError::Protocol(text(message)),
+        UpstreamError::Unavailable(message) => UpstreamError::Unavailable(text(message)),
+        UpstreamError::Rpc(mut error) => {
+            error.message = text(error.message);
+            if let Some(data) = error.data.as_mut() {
+                live.redact_json(data);
+            }
+            UpstreamError::Rpc(error)
+        }
+        other => other,
+    }
+}
+
+/// An upstream whose 1Password values are held while it lives, and whose
+/// answers are scrubbed of them.
+struct HeldUpstream {
+    inner: Arc<dyn Upstream>,
+    /// The server's name and instructions, scrubbed once at connect.
+    server_info: Option<String>,
+    instructions: Option<String>,
+    _guard: crate::references::LiveGuard,
+}
+
+#[async_trait]
+impl Upstream for HeldUpstream {
+    fn server_info(&self) -> Option<&str> {
+        self.server_info.as_deref()
+    }
+
+    fn capabilities(&self) -> &ServerCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, UpstreamError> {
+        let mut result = self
+            .inner
+            .request(method, params, timeout)
+            .await
+            .map_err(scrubbed_error)?;
+        crate::references::live_values().redact_json(&mut result);
+        Ok(result)
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), UpstreamError> {
+        self.inner
+            .notify(method, params)
+            .await
+            .map_err(scrubbed_error)
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
     }
 }
 

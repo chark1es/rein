@@ -11401,6 +11401,171 @@ make the app change colour as the person moves between threads.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
 
+## ADR-151: Secret references are read at start, and secret cards deliver to owner-only files
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** Every credential rein used had to be pasted into it: MCP server tokens and ACP agent
+keys sat in the keychain as values, and an agent that needed a one-off secret (a deploy token, a
+sign-in) could only ask in chat, where the value stayed in the transcript, the journal, the
+relay's encrypted cache and every device's saved threads. T3 Code reads 1Password references and
+lets an agent ask for a secret in a private card.
+
+### Decision
+
+**A reference is a value that starts with `op://`.** In an MCP server's environment or headers and
+in an ACP agent's environment, such a value is checked against 1Password's reference grammar when
+it is saved and stored as written, in the same place a value would be. The daemon reads it with
+`op --cache=false read --no-newline` when the process that needs it starts: the hub's upstream
+factory resolves a server's environment or headers right before it spawns or connects (not when
+the registry is loaded, which would run `op` for every server at every reload), and the thread
+manager resolves an ACP agent's snapshot after its fingerprint is taken, so the stored fingerprint
+names the reference, not the value. The value goes to the child and into a short in-memory cache
+(ten minutes; two for a failure, so a server retrying its start with backoff does not raise a new
+1Password prompt each time), never to disk, the journal, a log or the protocol. `op` runs with the
+daemon's environment, so the 1Password app, a service account (`OP_SERVICE_ACCOUNT_TOKEN`) and
+Connect (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) work as 1Password documents them; both set at once
+is refused. Errors are classified from `op`'s output and worded by rein (not signed in, not found,
+not approved, unreachable, timed out after 45 seconds), naming the reference and never echoing
+what `op` printed. `GetSecretsStatus` (view) reports whether `op` is installed and signed in
+without reading a secret; `CheckSecretReference` (admin) reads one reference and returns only
+whether it worked.
+
+We chose a value prefix over T3's per-field source picker and provider list: rein's secret inputs
+are free-form name/value rows, `op` already selects an account (`OP_ACCOUNT`), and a reference
+then works everywhere a value does, including sync between computers, where each computer reads it
+with its own `op`.
+
+**A secret card is a tool call that waits.** `request_secret` is a built-in tool for sessions rein
+runs (not for outside agents). It journals `SecretRequested` (label, reason, link, fields, expiry:
+what the agent wrote) on the running turn and waits for the person's answer, the deadline, the
+turn's end or the call being dropped. The card is bound to the turn that is running, checked under
+the thread's lock; a retry key (`client_request_id`) is reserved in the same step and held until
+the call ends, so a second call with it in that turn waits for the first card, and an answer is
+reused only within its own turn: a later turn, or another harness in the thread, asks again.
+
+**A value exists in three places only:** the channel it travels on, the daemon's memory, and its
+owner-only file. The answer, `AnswerSecretRequest` (approve scope, like an approval), is accepted
+only on a private channel: a Noise session (direct or relayed), or the desktop's own loopback
+WebSocket after the local token was checked on a loopback peer. That loopback socket already carries
+everything else the desktop shows (transcripts, terminals, files), so it is the same trust
+boundary; any other unencrypted path is refused. The daemon checks the values (one non-empty value
+per field, at most 64 KiB) and writes each to a new file with a random name in a private folder
+before it wakes the agent; a failure leaves the card waiting, and an agent that stopped meanwhile
+gets nothing and the files are deleted. The folder is refused if it is a link or junction (or, on
+Unix, owned by another account), made `0700` through a handle that does not follow links, and only
+files with names this module writes are ever read or deleted in it. On Windows it lives under the
+local profile (`data_local_dir`), not the roaming one, and the folder and each file get an explicit
+owner-only access list (protected, so nothing is inherited) before a value is written; if that
+cannot be set, nothing is written. Programs running as the same account can still read the files;
+the card says so. The agent receives the paths. `SecretRequestResolved` records only how the card
+ended (saved, declined, cancelled, timed out). `SecretValues` has a `Debug` that prints field names
+only. Files last 24 hours; a file whose deletion fails (Windows refuses while a process holds it
+open) stays tracked and redacted, and the sweep, a rollback and the next daemon start retry it.
+
+We deliver only files. T3 Code's default is a one-use reference that its own tools redeem; rein has
+no tool that takes one, so it would be an answer nothing can use.
+
+**A delivered value is redacted while its file lives.** Only fields the agent marked secret are
+redacted, and only in the asking thread's family: the thread, or for a subagent its parent, and
+their subagents. A plain field (an email address) is never rewritten anywhere, and a secret never
+rewrites another thread's text. The file name records the scope, so a restart keeps both rules.
+The daemon's one redactor scrubs every transcript-bearing event before the journal or any client
+sees it: it serialises the event, rewrites every string that is not structure (ids, times, enum
+tags), and deserialises it, so messages, tool calls, approval prompts and options, plans, errors
+and a later card's text are all covered without a list to keep current. Streamed text is held back
+while its end could be the start of a value (at most one byte less than the longest value), joined
+to the next piece, and released at the item's or turn's end, so a value split across pieces never
+leaves in part, live, in the journal or in a replay. Values under four characters are not redacted
+(they would blank ordinary words); the card says so. Outside agents' reads remove every live secret
+value, whatever the thread.
+
+**1Password values are held while their process runs.** Each MCP server or ACP agent started with
+`op://` values registers them until the process ends; its RPC results, errors, stderr log lines,
+probe errors and transcript are scrubbed of them.
+
+**Nothing else may print one.** A filter separate from the level filter caps `tungstenite` and
+`tokio_tungstenite` (every module inside them) at `info`, so no directive (`trace`,
+`tungstenite::protocol=trace`, `RUST_LOG`) can lift it: their `debug` and `trace` output prints
+whole WebSocket frames, which would include an answer verbatim.
+
+**A card is a raised hand.** Opening a card records `QuestionAsked` in the thread's lifecycle and
+its end `QuestionAnswered`, so the thread shows "Needs input" on every device and a restart's
+continuation sees the wait; phone alerts treat the events as a question and its answer, with the
+thread's title and never the card's text. A subagent's card is shown on its parent too, which waits
+on the person the same way, while the answer (from either copy) is delivered to the child that
+asked. Guest links do not receive card events. A client folds a card into its turn, closes a
+still-waiting card when the turn completes, and saves a card for offline as its label and state
+only. The two 1Password requests run off the connection's request loop; a check ends within 45
+seconds, waiting behind another read included, and the app waits that long plus transit. A
+timeout is remembered like any failed read.
+
+**The UI loads with the screens that show it.** The card is part of the thread pane and Settings →
+Secrets part of Settings, both loaded on demand since ADR-114's lazy panes, with their own styles
+and a `secrets` namespace each pane's loader awaits. The startup bundle gains only the client-side
+fold of the two events, the hello check and one error string.
+
+### Consequences
+
+- The protocol gains `GetSecretsStatus`, `CheckSecretReference`, `AnswerSecretRequest`, two
+  responses, two events and `hello.secrets`; an older client ignores the events and an older daemon
+  is told apart by the hello flag.
+- `ToolDefinition` carries `_meta`, so `request_secret` asks Claude Code to keep it loaded.
+- Agents inherit the daemon's 1Password environment, as in T3 Code; docs/secrets.md says to grant a
+  service account only the vaults agents may read.
+- A thread shows a pending card where the agent asked. Typed values live only in the card's own
+  component state.
+
+### Amendments (review rounds)
+
+- **Free-form JSON is text.** The transcript walker keeps a string unchanged only for a structural
+  key (ids, times, enum tags) of rein's own event schema. Inside a free-form field (a tool call's
+  `input`) every string is scrubbed, whatever its key, so a value passed as `session_id` is caught.
+- **Discovery is scrubbed before it is cached.** A server started with 1Password values has the
+  tools, resources and prompts it listed while connecting, and its instructions, scrubbed of them
+  before the hub caches or lists them; a definition that cannot be rebuilt after scrubbing is
+  dropped.
+- **An ACP session is scrubbed at its boundary.** The daemon wraps a session started with
+  1Password values: every error and its stderr tail lose that agent's values, and the wrapper holds
+  them for the session's life. A control's error goes straight to a device, never through the
+  transcript.
+- **Held values need eight characters.** They are removed from every thread, and a reference can
+  name a plain field, so the floor is higher than a card's four.
+- **A card binds to the admitted turn and the family root.** MCP captures the calling turn before
+  any await; the card opens only if that turn still runs, checked under the thread lock. A thread's
+  family root (the top ancestor, found through a parent map filled at restore and on every emit)
+  scopes delivery, the files' names and publication, at any depth.
+- **Each card is its own wait, and one place decides waiting.** A thread keeps its open waits by id:
+  its cards and approvals, each owned by the turn that raised it (open only while that turn runs) or
+  by the subagent whose card or approval it shows (open across the parent's turns). Every emit reads
+  that set: a lowering event (`QuestionAnswered`, `ApprovalResolved`) is dropped while another wait
+  of its kind is open, whichever path sent it (an answer, a subagent's cleanup, a switch, a card's
+  end), and a subagent's wait re-raises the hand when the parent's own turn ends or starts. The
+  lifecycle keeps the phase underneath a hand when no turn runs (idle, finished or paused); the last
+  hand returns there, and a pause comes back as Scheduled or RateLimited from the auto-resume
+  setting of that moment. A pause or its release while a hand is up goes underneath too. Cards still
+  open in the journal at startup are closed as cancelled, and the restart mark keeps whether the
+  turn waited on the person from before they closed, so it is not continued on its own. Phone
+  alerts keep a subagent's card shown on its parent across the parent's turns and hold the parent's
+  "completed" until the last one ends.
+- **The waits' edges go through the same model.** At startup every wait still open in the journal
+  closes, approvals and questions (the thread's own and a subagent's shown on it) as well as cards,
+  before the interrupted-turn check: a parent whose own turn had finished returns to it and is not
+  reported as interrupted. rein closing a question by itself (a timeout, a subagent's cleanup, a
+  switch, a restart) is marked `automatic` on `QuestionAnswered` and does not end a snooze; a
+  re-raise over a turn boundary carries `first_asked_at`, so it is the same question, not a newer
+  one. A pause kept under a hand is still a pause: cancelling auto-resume reaches it. Progress (a
+  delta, a tool update) under a hand stays underneath, so the thread keeps showing "Needs input".
+  Phone alerts track a subagent's forwarded approval like its card, keep both across the parent's
+  turns, and hold "working" as well as "completed" until the last one is answered. Both new event
+  fields are left out of the JSON when unset, so older journals read as before.
+- **Files that cannot be read or deleted stay tracked**, at start and after a failed write, and each
+  sweep reads them again and then deletes them.
+- **A folder problem turns secret cards off, not the daemon.** `SecretsStatus.files_problem` says
+  why; the tool is not offered and answers are refused.
+- **A timed-out check caches its timeout.** The check's deadline is passed into the read, so an
+  attempted lookup always records how it ended.
+
 ## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
 
 **Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).

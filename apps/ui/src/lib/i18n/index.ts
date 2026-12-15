@@ -38,6 +38,7 @@ export const NAMESPACES = [
   "pairing",
   "preview",
   "pullRequests",
+  "secrets",
   "settings",
   "shell",
   "sidebar",

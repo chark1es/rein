@@ -140,7 +140,7 @@ export const PANE_NAMESPACES = {
   ide: ["ide", "dialogs", "composer", "memory", "pullRequests", "issues"],
   usage: ["usage", "dialogs"],
   terminal: ["commands"],
-  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage"],
+  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage", "secrets"],
   threadExtras: ["dialogs"],
   pullRequests: ["pullRequests", "dialogs"],
   issues: ["issues", "dialogs"],
@@ -163,6 +163,7 @@ export const PANE_NAMESPACES = {
     "pullRequests",
     "issues",
     "ide",
+    "secrets",
   ],
   newThreadView: ["composer", "dialogs", "commands"],
 } as const satisfies Record<string, readonly Namespace[]>;

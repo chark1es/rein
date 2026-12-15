@@ -1062,6 +1062,10 @@ struct Inner {
     /// generation, for the thread's dev-server list (ADR-158). An entry whose
     /// session has gone is dropped the next time it is read.
     session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, u32)>>,
+    /// Each subagent thread's parent, filled at restore and on every emit,
+    /// so a thread family's root is found without locking another record
+    /// (ADR-151: secret values are scoped to the family root).
+    family_parents: std::sync::Mutex<HashMap<ThreadId, ThreadId>>,
     /// Client start id → the thread it created, for every thread that has one.
     ///
     /// Filled from the journal at restore and by each create, so a start a
@@ -1164,6 +1168,9 @@ struct Inner {
     grant_authority: std::sync::OnceLock<Arc<dyn GrantAuthority>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    /// Where an ACP agent's `op://` environment values are read (ADR-151):
+    /// the daemon-wide 1Password CLI unless a test names another.
+    one_password: std::sync::OnceLock<Arc<rein_mcp::references::OnePassword>>,
     /// Threads with a title generation attempt in flight, so a duplicate
     /// never starts a second model call.
     ///
@@ -1751,6 +1758,10 @@ struct ThreadRecord {
     handoff_satisfied_by: Option<u64>,
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
+    /// Secret cards this thread shows that are still waiting (ADR-151), by
+    /// request id. Each is tracked on its own, so answering one leaves the
+    /// others' "Needs input" in place.
+    pending_secrets: BTreeMap<String, PendingSecretCard>,
     last_signature: Option<SummarySignature>,
     /// A fingerprint of the summary this thread last published (ADR-124).
     ///
@@ -3255,6 +3266,8 @@ struct LimitObservation {
 
 struct PendingApproval {
     kind: ApprovalKind,
+    /// Whose wait it is: this thread's turn, or a subagent's shown here.
+    owner: WaitOwner,
     /// Where this approval is mirrored when a subagent raised it.
     forward: Option<ForwardedApproval>,
     /// The harness's own request id, named only when answering that session.
@@ -5504,6 +5517,147 @@ impl ThreadRecord {
     }
 }
 
+/// A secret card a thread shows while it waits (ADR-151).
+#[derive(Clone, Debug)]
+struct PendingSecretCard {
+    /// Whose wait it is: this thread's turn, or a subagent's shown here.
+    owner: WaitOwner,
+}
+
+/// The waits a thread's journal still shows open (ADR-151), read at startup
+/// to close what a restart cut short.
+#[derive(Debug, Default)]
+struct JournaledWaits {
+    /// Secret cards, by request id.
+    cards: Vec<String>,
+    /// Approvals and questions, by the cue id clients show.
+    approvals: Vec<String>,
+}
+
+/// Whose wait an open hand on a thread is (ADR-151).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitOwner {
+    /// Raised by this thread's turn, and open only while that turn is the
+    /// one running: a turn that ended takes its hands with it.
+    Turn(Option<TurnId>),
+    /// A subagent's hand shown on this parent. It outlives the parent's own
+    /// turns and ends only with the subagent's answer or cleanup.
+    Subagent(ThreadId),
+}
+
+/// What a thread still waits on the person for (ADR-151): the one answer to
+/// "is this thread still waiting, and on what", shared by answering, a
+/// subagent's cleanup, a restart and a usage pause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OpenWaits {
+    /// A question or a secret card is open.
+    question: bool,
+    /// An approval that is not a question is open.
+    approval: bool,
+    /// A subagent's question or card is shown here: it outlives this
+    /// thread's turns.
+    shown_question: bool,
+    /// A subagent's approval is shown here.
+    shown_approval: bool,
+}
+
+impl ThreadRecord {
+    /// Every hand still open here, own and shown for subagents. An own hand
+    /// counts only while the turn that raised it is the one running.
+    fn open_waits(&self) -> OpenWaits {
+        let running = self.active.as_ref().map(|active| &active.turn_id);
+        let mut waits = OpenWaits::default();
+        let mut add = |owner: &WaitOwner, question: bool| match owner {
+            WaitOwner::Turn(turn) => {
+                if turn.is_some() && turn.as_ref() == running {
+                    if question {
+                        waits.question = true;
+                    } else {
+                        waits.approval = true;
+                    }
+                }
+            }
+            WaitOwner::Subagent(_) => {
+                if question {
+                    waits.question = true;
+                    waits.shown_question = true;
+                } else {
+                    waits.approval = true;
+                    waits.shown_approval = true;
+                }
+            }
+        };
+        for card in self.pending_secrets.values() {
+            add(&card.owner, true);
+        }
+        for pending in self.pending_approvals.values() {
+            add(&pending.owner, pending.kind == ApprovalKind::Question);
+        }
+        waits
+    }
+}
+
+/// What opening a secret card did (ADR-151).
+pub enum OpenedSecret {
+    /// The turn the call was admitted under is not running any more (or
+    /// none was), so nothing was opened.
+    NoTurn,
+    /// A call with the same retry key in this turn already got this.
+    Recalled(crate::secret_requests::Remembered),
+    /// A call with the same retry key in this turn is still waiting.
+    Joined(tokio::sync::watch::Receiver<Option<crate::secret_requests::Shared>>),
+    /// The card is open and waiting.
+    Opened {
+        /// The turn it is bound to.
+        turn_id: TurnId,
+        /// The parent that shows it too, for a subagent's card.
+        mirror: Option<ThreadId>,
+        /// The retry key this call holds, if it gave one.
+        ticket: Option<crate::secret_requests::KeyTicket>,
+        /// Where the answer arrives.
+        answer: tokio::sync::oneshot::Receiver<crate::secret_requests::Answered>,
+    },
+}
+
+/// The ACP agent snapshot with its `op://` environment values read
+/// (ADR-151), and the guard that keeps them scrubbed from what the agent
+/// prints while it runs. Any other snapshot, or one without references, is
+/// unchanged.
+async fn resolve_agent_references(
+    snapshot: Option<rein_harness::InstanceSnapshot>,
+    reader: Arc<rein_mcp::references::OnePassword>,
+) -> Result<
+    (
+        Option<rein_harness::InstanceSnapshot>,
+        Option<rein_mcp::references::LiveGuard>,
+    ),
+    rein_mcp::references::ReferenceError,
+> {
+    let Some(snapshot) = snapshot else {
+        return Ok((None, None));
+    };
+    let Some(agent) = snapshot.payload::<rein_protocol::AcpAgentSpec>() else {
+        return Ok((Some(snapshot), None));
+    };
+    if !agent
+        .env
+        .values()
+        .any(|value| rein_mcp::references::is_reference(value))
+    {
+        return Ok((Some(snapshot), None));
+    }
+    let mut agent = agent.clone();
+    let resolved = reader.resolve_map(&agent.env).await?;
+    agent.env = resolved.values;
+    Ok((
+        Some(rein_harness::InstanceSnapshot::new(
+            snapshot.fingerprint().to_owned(),
+            agent,
+        )),
+        resolved.guard,
+    ))
+}
+
 /// When one journaled record was shown, for the copied transcript's own times.
 fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Utc>> {
     match item {
@@ -5554,6 +5708,7 @@ impl ThreadManager {
             emit_lock: Arc::new(Mutex::new(())),
             threads: Mutex::new(HashMap::new()),
             session_processes: std::sync::Mutex::new(HashMap::new()),
+            family_parents: std::sync::Mutex::new(HashMap::new()),
             start_index: std::sync::Mutex::new(HashMap::new()),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -5595,6 +5750,7 @@ impl ThreadManager {
             settle_hooks_after_restart: AtomicBool::new(true),
             grant_authority: std::sync::OnceLock::new(),
             redactor: std::sync::OnceLock::new(),
+            one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
             title_settled: tokio::sync::Notify::new(),
             last_schedule_check: std::sync::Mutex::new(None),
@@ -5930,6 +6086,184 @@ impl ThreadManager {
     /// Names the authority every outside grant is re-checked against.
     pub fn set_grant_authority(&self, authority: Arc<dyn GrantAuthority>) {
         let _ = self.inner.grant_authority.set(authority);
+    }
+
+    /// Opens a secret card an agent asked for (ADR-151), bound to the turn
+    /// MCP admitted the call under, all under the thread's lock: the turn is
+    /// checked, the retry key reserved, the card registered and journaled
+    /// together.
+    ///
+    /// A call whose turn ended while it waited (on tool discovery or a
+    /// 1Password prompt, say) opens and joins nothing, even when a newer turn
+    /// is running by then. The card holds what the agent wrote, never a
+    /// value. The thread waits on the person like a question ("Needs
+    /// input"), and a subagent's card shows on its parent too, where an
+    /// answer still reaches the child.
+    pub async fn open_secret_request(
+        &self,
+        thread_id: &ThreadId,
+        admitted: Option<&TurnId>,
+        service: &crate::secret_requests::SecretRequests,
+        retry_key: Option<&str>,
+        request: rein_protocol::SecretRequest,
+    ) -> Result<OpenedSecret, ManagerError> {
+        use crate::secret_requests::Reserved;
+        let handle = self.inner.handle(thread_id).await?;
+        let (turn_id, mirror, ticket, answer) = {
+            let mut record = handle.lock().await;
+            let Some(turn_id) = record.active.as_ref().map(|active| active.turn_id.clone()) else {
+                return Ok(OpenedSecret::NoTurn);
+            };
+            if admitted != Some(&turn_id) {
+                return Ok(OpenedSecret::NoTurn);
+            }
+            let ticket = match retry_key {
+                Some(key) => match service.reserve(thread_id, &turn_id, key) {
+                    Reserved::Fresh(ticket) => Some(ticket),
+                    Reserved::Recalled(outcome) => return Ok(OpenedSecret::Recalled(outcome)),
+                    Reserved::Joined(done) => return Ok(OpenedSecret::Joined(done)),
+                },
+                None => None,
+            };
+            let mirror = record.meta.parent_thread_id.clone();
+            let scope = self.inner.family_root(thread_id, mirror.as_ref());
+            let answer = service.register(
+                thread_id,
+                mirror.clone(),
+                scope,
+                &request.request_id,
+                &request.fields,
+            );
+            record.pending_secrets.insert(
+                request.request_id.clone(),
+                PendingSecretCard {
+                    owner: WaitOwner::Turn(Some(turn_id.clone())),
+                },
+            );
+            let wire = vec![Event::SecretRequested {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                request: request.clone(),
+            }];
+            let domain = vec![ThreadEvent::QuestionAsked {
+                at: self.now(),
+                first_asked_at: None,
+            }];
+            if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+                record.pending_secrets.remove(&request.request_id);
+                service.withdraw(&request.request_id);
+                return Err(error);
+            }
+            (turn_id, mirror, ticket, answer)
+        };
+        if let Some(parent) = &mirror {
+            self.mirror_secret_request(parent, thread_id, service, request)
+                .await;
+        }
+        Ok(OpenedSecret::Opened {
+            turn_id,
+            mirror,
+            ticket,
+            answer,
+        })
+    }
+
+    /// Shows a subagent's card on its parent, which waits on the person too.
+    ///
+    /// The card names the child that asked, so the parent's own turn ending
+    /// does not end it: only the child's card does. A card that already
+    /// ended (answered from the child's own view in the meantime) is not
+    /// shown.
+    async fn mirror_secret_request(
+        &self,
+        parent: &ThreadId,
+        child: &ThreadId,
+        service: &crate::secret_requests::SecretRequests,
+        mut request: rein_protocol::SecretRequest,
+    ) {
+        let Ok(handle) = self.inner.handle(parent).await else {
+            return;
+        };
+        let mut record = handle.lock().await;
+        // Checked under the parent's lock, which the card's resolution takes
+        // too: a card that already ended can never be left showing here.
+        if !service.is_waiting(parent, &request.request_id) {
+            return;
+        }
+        request.asked_in = Some(child.clone());
+        record.pending_secrets.insert(
+            request.request_id.clone(),
+            PendingSecretCard {
+                owner: WaitOwner::Subagent(child.clone()),
+            },
+        );
+        let request_id = request.request_id.clone();
+        let wire = vec![Event::SecretRequested {
+            thread_id: parent.clone(),
+            turn_id: record.turn_id_for_event(),
+            request,
+        }];
+        let domain = vec![ThreadEvent::QuestionAsked {
+            at: self.now(),
+            first_asked_at: None,
+        }];
+        if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+            record.pending_secrets.remove(&request_id);
+            tracing::warn!(%error, "could not show a subagent's secret card on its parent");
+        }
+    }
+
+    /// Journals how a secret card ended (ADR-151), on the asking thread and
+    /// on the parent that showed it. Each thread stops waiting on the person
+    /// only when this was the last thing it waited on, which the emit decides
+    /// from its open waits.
+    pub async fn record_secret_resolution(
+        &self,
+        thread_id: &ThreadId,
+        mirror: Option<&ThreadId>,
+        request_id: &str,
+        status: rein_protocol::SecretRequestStatus,
+    ) -> Result<(), ManagerError> {
+        let mut result = Ok(());
+        for (index, thread) in std::iter::once(thread_id).chain(mirror).enumerate() {
+            let Ok(handle) = self.inner.handle(thread).await else {
+                continue;
+            };
+            let mut record = handle.lock().await;
+            record.pending_secrets.remove(request_id);
+            let domain = if record.state.pending_question {
+                vec![ThreadEvent::QuestionAnswered {
+                    at: self.now(),
+                    // A card nobody answered (timed out, cancelled) ends
+                    // without the person: it leaves a snooze alone.
+                    automatic: !matches!(
+                        status,
+                        rein_protocol::SecretRequestStatus::Saved
+                            | rein_protocol::SecretRequestStatus::Declined
+                    ),
+                }]
+            } else {
+                Vec::new()
+            };
+            let wire = vec![Event::SecretRequestResolved {
+                thread_id: thread.clone(),
+                request_id: request_id.to_owned(),
+                status,
+            }];
+            let emitted = self.inner.emit(&mut record, domain, wire).await.map(drop);
+            if index == 0 {
+                result = emitted;
+            } else if let Err(error) = emitted {
+                tracing::warn!(%error, "could not settle a subagent's card on its parent");
+            }
+        }
+        result
+    }
+
+    /// Names the 1Password reader ACP agents' `op://` values come from.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_one_password(&self, reader: Arc<rein_mcp::references::OnePassword>) {
+        let _ = self.inner.one_password.set(reader);
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -6539,7 +6873,10 @@ impl ThreadManager {
                 for (approval_id, kind) in pending {
                     record.pending_approvals.remove(&approval_id);
                     domain.push(if kind == ApprovalKind::Question {
-                        ThreadEvent::QuestionAnswered { at: now }
+                        ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: true,
+                        }
                     } else {
                         ThreadEvent::ApprovalResolved { at: now }
                     });
@@ -6572,7 +6909,10 @@ impl ThreadManager {
         for (approval_id, kind) in pending {
             record.pending_approvals.remove(&approval_id);
             domain.push(if kind == ApprovalKind::Question {
-                ThreadEvent::QuestionAnswered { at: now }
+                ThreadEvent::QuestionAnswered {
+                    at: now,
+                    automatic: true,
+                }
             } else {
                 ThreadEvent::ApprovalResolved { at: now }
             });
@@ -7027,6 +7367,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7326,6 +7667,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -7891,6 +8233,7 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
             quiet_since_epoch: None,
@@ -11194,7 +11537,10 @@ impl ThreadManager {
                 let kind = pending.kind;
                 let now = self.now();
                 let domain = if kind == ApprovalKind::Question {
-                    vec![ThreadEvent::QuestionAnswered { at: now }]
+                    vec![ThreadEvent::QuestionAnswered {
+                        at: now,
+                        automatic: false,
+                    }]
                 } else {
                     vec![ThreadEvent::ApprovalResolved { at: now }]
                 };
@@ -11212,7 +11558,10 @@ impl ThreadManager {
                     let mut mirror_record = mirror_handle.lock().await;
                     mirror_record.pending_approvals.remove(&mirror_approval);
                     let domain = if kind == ApprovalKind::Question {
-                        vec![ThreadEvent::QuestionAnswered { at: now }]
+                        vec![ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: false,
+                        }]
                     } else {
                         vec![ThreadEvent::ApprovalResolved { at: now }]
                     };
@@ -11384,7 +11733,7 @@ impl ThreadManager {
                 }
                 record.scheduled_limit = None;
                 record.resume_at = None;
-                if record.state.phase == rein_core::Phase::RateLimited {
+                if record.state.usage_paused() {
                     domain.push(ThreadEvent::LimitAutoResumeSet {
                         auto_resume: false,
                         at: now,
@@ -11964,7 +12313,10 @@ impl ThreadManager {
                 let mut wire = Vec::new();
                 for (approval_id, kind) in dropped_approvals {
                     domain.push(if kind == ApprovalKind::Question {
-                        ThreadEvent::QuestionAnswered { at: now }
+                        ThreadEvent::QuestionAnswered {
+                            at: now,
+                            automatic: true,
+                        }
                     } else {
                         ThreadEvent::ApprovalResolved { at: now }
                     });
@@ -13303,7 +13655,10 @@ impl ThreadManager {
                 record.meta.parked = None;
                 record.limit = None;
             }
-            if record.state.phase == rein_core::Phase::RateLimited || release_pending {
+            // A pause shown or kept under a raised hand (ADR-151): either
+            // way the cancellation must reach it, or the last answer brings
+            // back a Scheduled that nothing will run.
+            if record.state.usage_paused() || release_pending {
                 let event = if release_pending {
                     ThreadEvent::LimitResumeReleased { at: self.now() }
                 } else {
@@ -14232,6 +14587,40 @@ impl Inner {
         live
     }
 
+    /// Records that `thread_id` is a subagent of `parent`.
+    fn note_parent(&self, thread_id: &ThreadId, parent: &ThreadId) {
+        if thread_id == parent {
+            return;
+        }
+        self.family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(thread_id.clone(), parent.clone());
+    }
+
+    /// The top ancestor of `thread_id`'s family: the thread itself when it
+    /// has no parent. Secret values are delivered, restored and redacted in
+    /// this one scope, however deep the subagents go (ADR-151).
+    fn family_root(&self, thread_id: &ThreadId, parent: Option<&ThreadId>) -> ThreadId {
+        let Some(parent) = parent else {
+            return thread_id.clone();
+        };
+        self.note_parent(thread_id, parent);
+        let parents = self
+            .family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut root = parent.clone();
+        // Bounded, so a corrupt journal with a cycle cannot hang an emit.
+        for _ in 0..64 {
+            match parents.get(&root) {
+                Some(next) if next != thread_id => root = next.clone(),
+                _ => break,
+            }
+        }
+        root
+    }
+
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
         self.threads
             .lock()
@@ -14256,6 +14645,7 @@ impl Inner {
             request.parent_approval_id.clone(),
             PendingApproval {
                 kind: request.kind,
+                owner: WaitOwner::Subagent(request.child_thread_id.clone()),
                 forward: Some(ForwardedApproval {
                     thread_id: request.child_thread_id.clone(),
                     approval_id: request.child_approval_id,
@@ -14268,7 +14658,10 @@ impl Inner {
         );
         let now = self.now();
         let domain = if request.kind == ApprovalKind::Question {
-            vec![ThreadEvent::QuestionAsked { at: now }]
+            vec![ThreadEvent::QuestionAsked {
+                at: now,
+                first_asked_at: None,
+            }]
         } else {
             vec![ThreadEvent::ApprovalRequested { at: now }]
         };
@@ -14427,7 +14820,7 @@ impl Inner {
     async fn commit_emit<F, Fut>(
         &self,
         record: &mut ThreadRecord,
-        domain: Vec<ThreadEvent>,
+        mut domain: Vec<ThreadEvent>,
         mut wire: Vec<Event>,
         pending_item: Option<&str>,
         steer_item: Option<&str>,
@@ -14437,10 +14830,52 @@ impl Inner {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
     {
+        // A value an agent got from a secret card never reaches the journal
+        // or a client through the transcript of its thread family, and a
+        // 1Password value a running process holds never does anywhere
+        // (ADR-151).
+        if let Some(redactor) = self.redactor.get() {
+            let scope = self.family_root(
+                &record.meta.thread_id,
+                record.meta.parent_thread_id.as_ref(),
+            );
+            redactor.redact_transcript(&scope, &mut wire);
+        }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
+        // The thread's open waits decide its hands, whichever call site
+        // answered or ended what (ADR-151). A hand comes down only with the
+        // last wait of its kind: answering a subagent's question leaves the
+        // thread waiting on its own card, and the other way round.
+        let waits = record.open_waits();
+        domain.retain(|event| match event {
+            ThreadEvent::QuestionAnswered { .. } => !waits.question,
+            ThreadEvent::ApprovalResolved { .. } => !waits.approval,
+            _ => true,
+        });
         for event in &domain {
             record.state = record.state.clone().apply(event);
+        }
+        // A subagent's hand shown here outlives this thread's own turns:
+        // while one is open, the thread keeps waiting on the person whatever
+        // ended or started here, over the phase it settled in.
+        let mut raised = Vec::new();
+        if waits.shown_question && !record.state.pending_question {
+            // The same question raised again, not a new one: it keeps the
+            // time it was first asked, so a snooze made after it holds.
+            raised.push(ThreadEvent::QuestionAsked {
+                at: record.state.last_event_at,
+                first_asked_at: record.state.question_asked_at,
+            });
+        }
+        if waits.shown_approval && !record.state.pending_approval {
+            raised.push(ThreadEvent::ApprovalRequested {
+                at: record.state.last_event_at,
+            });
+        }
+        for event in raised {
+            record.state = record.state.clone().apply(&event);
+            domain.push(event);
         }
         // A finished turn starts the inactivity clock, a settled parent takes
         // its children with it, and a pin or setting can release a thread:
@@ -14872,6 +15307,43 @@ impl Inner {
     /// journal's host-loss recovery already gave it an end: the recovery keeps
     /// later turns forkable, but the projection still needs the turn's own
     /// completion row to leave Working.
+    /// The waits a thread's journal shows as still open: secret cards and
+    /// approvals or questions, its own and its subagents' shown here, raised
+    /// and never resolved (ADR-151). Every one of them waited in the old
+    /// daemon's memory, so none can be answered after a restart.
+    async fn unresolved_waits(&self, thread_id: &ThreadId) -> JournaledWaits {
+        let events = match self.journal.read_wire_since(thread_id, 0).await {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(%error, "could not read a thread's open waits for a restart");
+                return JournaledWaits::default();
+            }
+        };
+        let mut open = JournaledWaits::default();
+        for wire in events {
+            match wire.event {
+                Event::SecretRequested { request, .. } => {
+                    if !open.cards.contains(&request.request_id) {
+                        open.cards.push(request.request_id);
+                    }
+                }
+                Event::SecretRequestResolved { request_id, .. } => {
+                    open.cards.retain(|open| open != &request_id);
+                }
+                Event::ApprovalRequested { approval_id, .. } => {
+                    if !open.approvals.contains(&approval_id) {
+                        open.approvals.push(approval_id);
+                    }
+                }
+                Event::ApprovalResolved { approval_id, .. } => {
+                    open.approvals.retain(|open| open != &approval_id);
+                }
+                _ => {}
+            }
+        }
+        open
+    }
+
     async fn last_unsettled_wire_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
         let events = match self.journal.read_wire_since(thread_id, 0).await {
             Ok(events) => events,
@@ -15044,6 +15516,13 @@ impl Inner {
             .list_threads()
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        // Every family link is known before any restored thread emits, so a
+        // grandchild finds its root whatever order the threads come back in.
+        for meta in &metas {
+            if let Some(parent) = &meta.parent_thread_id {
+                self.note_parent(&meta.thread_id, parent);
+            }
+        }
         // ADR-056 stores settlement. A journal written before it is migrated
         // once, so nothing the old rules had settled comes back to Active.
         let migrate = !self
@@ -15149,6 +15628,7 @@ impl Inner {
                 handoff_satisfied_by: None,
                 pump: None,
                 pending_approvals: BTreeMap::new(),
+                pending_secrets: BTreeMap::new(),
                 last_signature: None,
                 last_published: None,
                 quiet_since_epoch: None,
@@ -15223,6 +15703,56 @@ impl Inner {
                 }
             }
 
+            // Whether the turn the restart cut short was waiting on the person,
+            // read before the cards below end: the restart mark keeps it, so
+            // a turn that waited on a card is not continued on its own.
+            let waited_on_person = record.state.pending_approval || record.state.pending_question;
+
+            // Every wait lives in this daemon's memory only (ADR-151): a
+            // secret card, an approval or a question the restart cut short,
+            // the thread's own or a subagent's shown here, can never be
+            // answered now. Each ends, without the person, and the thread
+            // returns to the phase under its hands: a finished parent is
+            // finished again, and only a turn that was running is reported
+            // as interrupted below.
+            let hand_up = record.state.pending_question || record.state.pending_approval;
+            if hand_up || record.state.phase.is_active() {
+                let open = self.unresolved_waits(&record.meta.thread_id).await;
+                let now = self.now();
+                let mut domain = Vec::new();
+                if record.state.pending_question {
+                    domain.push(ThreadEvent::QuestionAnswered {
+                        at: now,
+                        automatic: true,
+                    });
+                }
+                if record.state.pending_approval {
+                    domain.push(ThreadEvent::ApprovalResolved { at: now });
+                }
+                let mut wire: Vec<Event> = open
+                    .cards
+                    .into_iter()
+                    .map(|request_id| Event::SecretRequestResolved {
+                        thread_id: record.meta.thread_id.clone(),
+                        request_id,
+                        status: rein_protocol::SecretRequestStatus::Cancelled,
+                    })
+                    .collect();
+                wire.extend(open.approvals.into_iter().map(|approval_id| {
+                    Event::ApprovalResolved {
+                        thread_id: record.meta.thread_id.clone(),
+                        approval_id,
+                        option_id: None,
+                        by_device: None,
+                    }
+                }));
+                if (!domain.is_empty() || !wire.is_empty())
+                    && let Err(error) = self.emit(&mut record, domain, wire).await
+                {
+                    tracing::warn!(%error, "could not end a wait a restart cut short");
+                }
+            }
+
             if record.state.phase.is_active() {
                 // A daemon restart cannot resume an in-flight harness turn.
                 // Surface that instead of leaving a phantom Working row. The
@@ -15258,9 +15788,15 @@ impl Inner {
                 let now = self.now();
                 // The turn can still continue (ADR-117): the mark is written
                 // with the interruption below.
-                let mark = interrupted.as_ref().and_then(|turn_id| {
-                    restart_mark(&record, turn_id, crate::journal::RestartCause::Crashed, now)
-                });
+                let mark = interrupted
+                    .as_ref()
+                    .and_then(|turn_id| {
+                        restart_mark(&record, turn_id, crate::journal::RestartCause::Crashed, now)
+                    })
+                    .map(|mut mark| {
+                        mark.awaiting_person |= waited_on_person;
+                        mark
+                    });
                 let hint = if mark.is_some() {
                     "Continue picks up where it left off"
                 } else {
@@ -16299,6 +16835,29 @@ impl Inner {
             )
         };
 
+        // `op://` values in an ACP agent's environment are read now, for this
+        // one start, after the command was fingerprinted: the stored
+        // fingerprint names the reference, never the value (ADR-151).
+        let reader = self
+            .one_password
+            .get()
+            .cloned()
+            .unwrap_or_else(rein_mcp::references::OnePassword::shared);
+        let (snapshot, mut held_values) = match resolve_agent_references(snapshot, reader).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.fail_session(
+                    handle,
+                    Some(generation),
+                    turn,
+                    error.to_string(),
+                    Some("Check it in Settings → Secrets, then send the message again".into()),
+                )
+                .await;
+                return;
+            }
+        };
+
         // CLIProxyAPI routing is applied only when the harness's toggle is on.
         // This is synchronous and offline: a probe never delays a session start.
         let mut context_window = None;
@@ -16388,7 +16947,7 @@ impl Inner {
                 .map_err(StartFailure::Failed)
         };
         let mut native_memory = None;
-        let mut session = match started {
+        let session = match started {
             Ok(started) => {
                 if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
                     // An adapter that could not hand the block to its
@@ -16454,6 +17013,9 @@ impl Inner {
             }
         };
 
+        // An agent started with 1Password values never hands one back in an
+        // error a control answers with (ADR-151).
+        let mut session = crate::scrubbed_session::wrap(session, held_values.clone());
         let stream = session.events();
         let health = session.transport_health();
         let controls = session.controls();
@@ -16623,7 +17185,11 @@ impl Inner {
             let pump_handle = handle.clone();
             let pump_session = Arc::clone(&session);
             let fork_confirmation = fork_confirmation.take();
+            // The agent's 1Password values stay held, and scrubbed from its
+            // transcript, for as long as its session's events flow.
+            let held_values = held_values.take();
             record.pump = Some(tokio::spawn(async move {
+                let _held_values = held_values;
                 inner
                     .run_pump(
                         pump_handle,
@@ -19463,7 +20029,8 @@ impl Inner {
                     // Text no turn owns (late output after a settle, or a
                     // chunk a shutdown left behind) changes nothing: it is
                     // not shown, so the thread does not start "thinking".
-                    if record.active.is_some() && record.state.agent_state != AgentState::Thinking {
+                    if record.active.is_some() && record.state.shows_progress(AgentState::Thinking)
+                    {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: AgentState::Thinking,
                             at: now,
@@ -19565,7 +20132,9 @@ impl Inner {
                         ToolCallStatus::Completed => AgentState::Thinking,
                         ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
                     };
-                    if record.state.agent_state != desired {
+                    // Under a raised hand the progress stays underneath:
+                    // the thread keeps showing that it needs the person.
+                    if record.state.shows_progress(desired) {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: desired,
                             at: now,
@@ -19604,17 +20173,24 @@ impl Inner {
                             parent_cue,
                         )
                     });
+                    let owner = WaitOwner::Turn(
+                        record.active.as_ref().map(|active| active.turn_id.clone()),
+                    );
                     record.pending_approvals.insert(
                         cue_id.clone(),
                         PendingApproval {
                             kind,
+                            owner,
                             forward: mirror.as_ref().map(|(forward, _)| forward.clone()),
                             provider_id: provider_id.clone(),
                             generation,
                         },
                     );
                     if kind == ApprovalKind::Question {
-                        domain.push(ThreadEvent::QuestionAsked { at: now });
+                        domain.push(ThreadEvent::QuestionAsked {
+                            at: now,
+                            first_asked_at: None,
+                        });
                     } else {
                         domain.push(ThreadEvent::ApprovalRequested { at: now });
                     }
@@ -23080,6 +23656,7 @@ mod tests {
     mod groups;
     mod lifecycle;
     mod restart_resume;
+    mod secrets;
     mod suggestions;
     mod write_path;
 
@@ -50860,6 +51437,7 @@ mod tests {
                 "apr_1".into(),
                 PendingApproval {
                     kind: ApprovalKind::Command,
+                    owner: WaitOwner::Turn(None),
                     forward: None,
                     provider_id: "7".into(),
                     generation: 0,
@@ -55301,6 +55879,7 @@ mod tests {
             "approval_1".into(),
             PendingApproval {
                 kind: ApprovalKind::Command,
+                owner: WaitOwner::Turn(None),
                 forward: None,
                 provider_id: "approval_1".into(),
                 generation,
