@@ -1,0 +1,111 @@
+{
+  "title": "Flujos de trabajo",
+  "loading": "Cargando flujos de trabajo",
+  "lead": "Ejecuciones de varios pasos a partir de los archivos TOML de",
+  "unsupported": {
+    "title": "Este ordenador no puede ejecutar flujos de trabajo",
+    "body": "Actualiza rein en este ordenador para ejecutar flujos de trabajo desde él."
+  },
+  "error": {
+    "title": "No se pudieron leer los flujos de trabajo"
+  },
+  "off": {
+    "title": "Los flujos de trabajo están desactivados en este ordenador",
+    "body": "Un flujo de trabajo encadena turnos de agentes, comandos de shell y preguntas para ti, y continúa tras un reinicio. Actívalo en Ajustes → Labs, aquí o desde cualquier dispositivo con acceso completo a este ordenador.",
+    "folder": "Las definiciones están en",
+    "turnOn": "Activar flujos de trabajo",
+    "askAdmin": "Pide a alguien con acceso completo a este ordenador que los active."
+  },
+  "asks": {
+    "title": "Te necesita",
+    "label": "Pregunta de {{workflow}}",
+    "from": "{{workflow}} pregunta",
+    "openRun": "Abrir ejecución",
+    "viewOnly": "Este dispositivo puede ver las ejecuciones, pero no responderlas.",
+    "offline": "Vuelve a conectarte para responder. La ejecución espera hasta que lo hagas."
+  },
+  "definitions": {
+    "title": "Definiciones",
+    "empty": "Todavía no hay flujos de trabajo.",
+    "emptyHint": "Añade un archivo .toml a la carpeta de arriba; aparece aquí en cuanto se guarda. docs/workflows.md tiene un ejemplo.",
+    "cannotRun": "No se puede ejecutar",
+    "steps_one": "{{count, number}} paso",
+    "steps_many": "{{count, number}} pasos",
+    "steps_other": "{{count, number}} pasos",
+    "webhook": "Webhook",
+    "concurrency_one": "{{count, number}} a la vez",
+    "concurrency_many": "{{count, number}} a la vez",
+    "concurrency_other": "{{count, number}} a la vez",
+    "active_one": "{{count, number}} activa",
+    "active_many": "{{count, number}} activas",
+    "active_other": "{{count, number}} activas",
+    "activeQueued": "{{active, number}} activas, {{queued, number}} en cola",
+    "version": "v{{version}}",
+    "run": "Ejecutar",
+    "scheduleIn": "{{schedule}} ({{zone}})"
+  },
+  "webhook": {
+    "show": "Webhook",
+    "hint": "Cualquiera con esta ruta puede iniciar una ejecución. Pon un túnel o un proxy delante de la dirección de escucha de este ordenador para llegar a ella desde fuera.",
+    "copy": "Copiar",
+    "rotate": "Rotar",
+    "copied": "Ruta del webhook copiada",
+    "copyFailed": "No se pudo copiar la ruta del webhook"
+  },
+  "start": {
+    "label": "Iniciar {{workflow}}",
+    "optional": "(opcional)",
+    "note": "Los valores llegan a los pasos de shell como variables de entorno, nunca como texto del comando.",
+    "cancel": "Cancelar",
+    "submit": "Iniciar ejecución"
+  },
+  "runs": {
+    "title": "Ejecuciones recientes",
+    "empty": "Todavía no hay ejecuciones.",
+    "atStep": "En {{step}}"
+  },
+  "run": {
+    "title": "Ejecución",
+    "missing": "Esta ejecución no está en este ordenador",
+    "started": "iniciada {{when}}",
+    "retry": "Reintentar paso",
+    "cancel": "Cancelar ejecución",
+    "steps": "Pasos",
+    "payload": "Datos de entrada",
+    "answered": "Respuesta: {{choice}}",
+    "exitCode": "Código de salida {{code}}",
+    "openThread": "Abrir hilo",
+    "showOutput": "Mostrar salida",
+    "hideOutput": "Ocultar salida"
+  },
+  "status": {
+    "queued": "En cola",
+    "running": "En curso",
+    "waiting": "Te necesita",
+    "succeeded": "Terminada",
+    "stopped": "Detenida",
+    "failed": "Falló",
+    "cancelled": "Cancelada"
+  },
+  "stepStatus": {
+    "pending": "Sin empezar",
+    "running": "En curso",
+    "waiting": "Esperándote",
+    "succeeded": "Hecho",
+    "skipped": "Omitido",
+    "failed": "Falló",
+    "interrupted": "Interrumpido",
+    "cancelled": "Cancelado"
+  },
+  "trigger": {
+    "manual": "Iniciada a mano",
+    "schedule": "Programada",
+    "webhook": "Desde webhook"
+  },
+  "kind": {
+    "agent": "Agente",
+    "shell": "Shell",
+    "ask": "Pregunta",
+    "stop": "Parada"
+  }
+}

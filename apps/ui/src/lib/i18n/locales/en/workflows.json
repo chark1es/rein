@@ -1,0 +1,108 @@
+{
+  "title": "Workflows",
+  "loading": "Loading workflows",
+  "lead": "Multi-step runs from the TOML files in",
+  "unsupported": {
+    "title": "This computer can't run workflows",
+    "body": "Update rein on this computer to run workflows from it."
+  },
+  "error": {
+    "title": "Workflows could not be read"
+  },
+  "off": {
+    "title": "Workflows are off on this computer",
+    "body": "A workflow chains agent turns, shell commands and questions for you, and keeps going after a restart. Turn it on in Settings → Labs, here or on any device with full access to this computer.",
+    "folder": "Definitions live in",
+    "turnOn": "Turn on workflows",
+    "askAdmin": "Ask someone with full access to this computer to turn them on."
+  },
+  "asks": {
+    "title": "Needs you",
+    "label": "Question from {{workflow}}",
+    "from": "{{workflow}} asks",
+    "openRun": "Open run",
+    "viewOnly": "This device can read runs but not answer them.",
+    "offline": "Reconnect to answer. The run waits until you do."
+  },
+  "definitions": {
+    "title": "Definitions",
+    "empty": "No workflows yet.",
+    "emptyHint": "Add a .toml file to the folder above; it shows here as soon as it is saved. docs/workflows.md has an example.",
+    "cannotRun": "Can't run",
+    "steps_one": "{{count, number}} step",
+    "steps_other": "{{count, number}} steps",
+    "webhook": "Webhook",
+    "concurrency_one": "{{count, number}} at a time",
+    "concurrency_other": "{{count, number}} at a time",
+    "active_one": "{{count, number}} active",
+    "active_other": "{{count, number}} active",
+    "activeQueued": "{{active, number}} active, {{queued, number}} queued",
+    "version": "v{{version}}",
+    "run": "Run",
+    "scheduleIn": "{{schedule}} ({{zone}})"
+  },
+  "webhook": {
+    "show": "Webhook",
+    "hint": "Anyone with this path can start a run. Put a tunnel or proxy in front of this computer's bind address to reach it from outside.",
+    "copy": "Copy",
+    "rotate": "Rotate",
+    "copied": "Webhook path copied",
+    "copyFailed": "Couldn't copy the webhook path"
+  },
+  "start": {
+    "label": "Start {{workflow}}",
+    "optional": "(optional)",
+    "note": "Values reach shell steps as environment variables, never as command text.",
+    "cancel": "Cancel",
+    "submit": "Start run"
+  },
+  "runs": {
+    "title": "Recent runs",
+    "empty": "No runs yet.",
+    "atStep": "At {{step}}"
+  },
+  "run": {
+    "title": "Run",
+    "missing": "This run is not on this computer",
+    "started": "started {{when}}",
+    "retry": "Retry step",
+    "cancel": "Cancel run",
+    "steps": "Steps",
+    "payload": "Payload",
+    "answered": "Answered: {{choice}}",
+    "exitCode": "Exit code {{code}}",
+    "openThread": "Open thread",
+    "showOutput": "Show output",
+    "hideOutput": "Hide output"
+  },
+  "status": {
+    "queued": "Queued",
+    "running": "Running",
+    "waiting": "Needs you",
+    "succeeded": "Done",
+    "stopped": "Stopped",
+    "failed": "Failed",
+    "cancelled": "Cancelled"
+  },
+  "stepStatus": {
+    "pending": "Not reached",
+    "running": "Running",
+    "waiting": "Waiting for you",
+    "succeeded": "Done",
+    "skipped": "Skipped",
+    "failed": "Failed",
+    "interrupted": "Interrupted",
+    "cancelled": "Cancelled"
+  },
+  "trigger": {
+    "manual": "Started by hand",
+    "schedule": "On schedule",
+    "webhook": "From webhook"
+  },
+  "kind": {
+    "agent": "Agent",
+    "shell": "Shell",
+    "ask": "Question",
+    "stop": "Stop"
+  }
+}

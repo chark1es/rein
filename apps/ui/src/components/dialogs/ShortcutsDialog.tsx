@@ -9,8 +9,10 @@ import {
 } from "@/components/ui/dialog";
 import { ENTER, ESC, KeyCaps, SHIFT, ShortcutCaps } from "@/components/ui/kbd";
 
+import type { CaptureShortcutState } from "@/features/capture/shortcut";
+import { useCaptureShortcut } from "@/features/capture/useCaptureShortcut";
 import { commandGroupName, commandName } from "@/lib/keybindingLabels";
-import { COMMAND_GROUPS, COMMANDS } from "@/lib/keybindings";
+import { COMMAND_GROUPS, COMMANDS, chordKeys } from "@/lib/keybindings";
 import { closeShortcuts, navigate, useApp } from "@/lib/store/appStore";
 
 type TypingKey =
@@ -44,9 +46,48 @@ const TYPING: Array<[TypingKey, string[]]> = [
   ["dismissSuggestion", [ESC]],
 ];
 
+/** Why the desktop's capture keys are not rein's to claim, under the row. */
+function CaptureShortcutNote({ state }: { state: CaptureShortcutState }) {
+  const { t } = useTranslation("commands");
+  if (state.kind === "clash") {
+    return (
+      <p className="m-0 pb-2 text-xs" style={{ color: "var(--danger)" }}>
+        {t("shortcutsDialog.captureClash", { command: commandName(state.command) })}
+      </p>
+    );
+  }
+  if (state.kind === "unverified") {
+    return <p className="m-0 pb-2 text-xs text-fg-3">{t("shortcutsDialog.captureUnverified")}</p>;
+  }
+  return null;
+}
+
+/** The capture shortcut's row value: the keys when they work, else why not. */
+function CaptureShortcutValue({ state }: { state: CaptureShortcutState }) {
+  const { t } = useTranslation(["commands", "settings"]);
+  switch (state.kind) {
+    case "live":
+      return state.desktop || !state.chord ? (
+        <span className="text-fg-2">{state.desktop}</span>
+      ) : (
+        <KeyCaps value={chordKeys(state.chord).join(" ")} />
+      );
+    case "clash":
+      return <span style={{ color: "var(--danger)" }}>{state.desktop}</span>;
+    case "unverified":
+      return <span className="text-fg-2">{state.desktop}</span>;
+    case "pending":
+      return <span className="text-fg-3">{t("shortcutsDialog.capturePending")}</span>;
+    default:
+      return <span className="text-fg-3">{t("settings:shortcuts.notSet")}</span>;
+  }
+}
+
 export function ShortcutsDialog() {
   const open = useApp((state) => state.ui.shortcutsOpen);
   const { t } = useTranslation(["commands", "settings"]);
+  // The desktop app's one global shortcut (ADR-154), while capture is on.
+  const captureShortcut = useCaptureShortcut(open);
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : closeShortcuts())}>
@@ -120,6 +161,26 @@ export function ShortcutsDialog() {
               })}
             </dl>
           </section>
+          {captureShortcut ? (
+            <section className="flex flex-col gap-1">
+              <h3 className="m-0 text-xs font-medium text-muted-foreground">
+                {t("shortcutsDialog.everywhere")}
+              </h3>
+              <dl className="m-0 divide-y divide-border">
+                <div>
+                  <div className="flex h-8 items-center justify-between gap-2">
+                    <dt className="shrink-0 text-sm text-fg-2">
+                      {t("shortcutsDialog.captureWindow")}
+                    </dt>
+                    <dd className="m-0 min-w-0 truncate text-right text-sm">
+                      <CaptureShortcutValue state={captureShortcut} />
+                    </dd>
+                  </div>
+                  <CaptureShortcutNote state={captureShortcut} />
+                </div>
+              </dl>
+            </section>
+          ) : null}
         </DialogBody>
       </DialogContent>
     </Dialog>

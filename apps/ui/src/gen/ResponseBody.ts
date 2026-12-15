@@ -155,6 +155,11 @@ import type { UploadState } from "./UploadState";
 import type { UploadTicket } from "./UploadTicket";
 import type { UsagePrices } from "./UsagePrices";
 import type { UsageReport } from "./UsageReport";
+import type { WorkflowAsk } from "./WorkflowAsk";
+import type { WorkflowDefinition } from "./WorkflowDefinition";
+import type { WorkflowRunDetail } from "./WorkflowRunDetail";
+import type { WorkflowRunSummary } from "./WorkflowRunSummary";
+import type { WorkflowSettingsView } from "./WorkflowSettingsView";
 import type { WorktreeSettings } from "./WorktreeSettings";
 
 /**
@@ -252,6 +257,15 @@ usage_hidden_models?: boolean,
  * `account_limits`.
  */
 memory?: boolean, 
+/**
+ * Whether the daemon answers `Workflow` requests (ADR-152).
+ *
+ * This says the daemon speaks the workflow protocol, not that
+ * workflows are on: `WorkflowRequest::GetSettings` reports the Labs
+ * switch. Omitted (`false`) by a daemon that predates workflows, for
+ * the same reason as `account_limits`.
+ */
+workflows?: boolean, 
 /**
  * Whether the daemon answers `SetUsageModelMerges`, reports
  * `UsagePrices::merged` and merges a report that asks for
@@ -1214,7 +1228,35 @@ export: MemoryExport, } | { "type": "memory_deleted",
 /**
  * How many.
  */
-count: number, } | { "type": "harness_versions", 
+count: number, } | { "type": "workflow_settings", 
+/**
+ * The settings.
+ */
+settings: WorkflowSettingsView, } | { "type": "workflow_definitions", 
+/**
+ * One per file, sorted by name.
+ */
+definitions: Array<WorkflowDefinition>, } | { "type": "workflow_runs", 
+/**
+ * The runs.
+ */
+runs: Array<WorkflowRunSummary>, } | { "type": "workflow_run", 
+/**
+ * The run.
+ */
+run: WorkflowRunDetail, } | { "type": "workflow_asks", 
+/**
+ * The questions.
+ */
+asks: Array<WorkflowAsk>, } | { "type": "workflow_webhook_url", 
+/**
+ * The workflow.
+ */
+workflow: string, 
+/**
+ * The path, beginning with `/webhooks/workflows/`.
+ */
+path: string, } | { "type": "harness_versions", 
 /**
  * One row per harness, in stable order.
  */

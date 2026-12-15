@@ -120,6 +120,7 @@ import {
 } from "./mockMcpApps";
 import { MockMemory } from "./mockMemory";
 import { MockProjectConfig } from "./mockProjectConfig";
+import type { MockWorkflows } from "./mockWorkflows";
 import type { Transport, TransportHandlers } from "./types";
 
 type MockThread = {
@@ -2687,6 +2688,8 @@ class MockDaemon {
   private syncEmitted = false;
   private readonly forge = new MockForge();
   private readonly memory = new MockMemory();
+  /** The demo's workflows load on the first workflow request (ADR-152). */
+  private workflows: Promise<MockWorkflows> | null = null;
   private readonly projectConfig = new MockProjectConfig();
   private created = 0;
   private nextTerminal = 0;
@@ -3145,6 +3148,7 @@ class MockDaemon {
           prompt_enhancement: true,
           project_config: true,
           memory: true,
+          workflows: true,
           usage_model_merges: true,
           local_servers: true,
           browser_agent: true,
@@ -4237,6 +4241,16 @@ class MockDaemon {
           transient: (event) => this.sendTransient(event),
           threadTitle: (threadId) => this.threads.get(threadId)?.summary.title ?? null,
         });
+        return;
+      case "workflow":
+        this.workflows ??= import("./mockWorkflows").then((module) => new module.MockWorkflows());
+        void this.workflows.then((workflows) =>
+          workflows.handle(body.request, {
+            ok: (response) => this.ok(frame.id, response),
+            err: (code, message, hint) => this.err(frame.id, code, message, hint),
+            transient: (event) => this.sendTransient(event),
+          }),
+        );
         return;
       case "subagent": {
         const request = body.request;

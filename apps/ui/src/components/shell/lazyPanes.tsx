@@ -146,9 +146,12 @@ export const PANE_NAMESPACES = {
   issues: ["issues", "dialogs"],
   mcpPage: ["library", "dialogs", "settings"],
   skillsPage: ["library", "dialogs", "settings"],
+  workflowsPage: ["workflows", "settings"],
   memory: ["memory", "dialogs", "settings"],
   pairing: ["pairing", "settings"],
   addComputer: ["pairing", "settings"],
+  addSsh: ["ssh"],
+  sshComputers: ["ssh"],
   approveComputer: ["pairing", "settings"],
   welcome: ["welcome", "settings", "dialogs"],
   rightPanel: ["ide", "preview", "dialogs"],
@@ -214,6 +217,10 @@ const skillsPage = lazyPane(
   () => import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
   PANE_NAMESPACES.skillsPage,
 );
+const workflowsPage = lazyPane<{ path: string }>(
+  () => import("@/features/workflows/WorkflowsPage").then((module) => module?.WorkflowsPage),
+  PANE_NAMESPACES.workflowsPage,
+);
 const memory = lazyPane<{ path: string }>(
   () => import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
   PANE_NAMESPACES.memory,
@@ -225,6 +232,14 @@ const pairing = lazyPane(
 const addComputer = lazyPane(
   () => import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
   PANE_NAMESPACES.addComputer,
+);
+const addSsh = lazyPane(
+  () => import("@/features/ssh/AddSshPage").then((module) => module?.AddSshPage),
+  PANE_NAMESPACES.addSsh,
+);
+const sshComputers = lazyPane(
+  () => import("@/features/ssh/SshComputersSection").then((module) => module?.SshComputersSection),
+  PANE_NAMESPACES.sshComputers,
 );
 const approveComputer = lazyPane(
   () =>
@@ -838,7 +853,23 @@ export function IssuesPage() {
 
 export function LibraryPage({ path }: { path?: string }) {
   const { t } = useTranslation("sidebar");
-  const skillsPath = path?.replace(/\/+$/, "").endsWith("/skills") ?? false;
+  const clean = path?.replace(/\/+$/, "") ?? "";
+  // Workflows (ADR-152) load on first open, with their strings.
+  if (clean === "/library/workflows" || clean.startsWith("/library/workflows/")) {
+    return (
+      <LazyMainPage
+        pane={workflowsPage}
+        props={{ path: clean }}
+        label={t("settingsNav.workflows")}
+        skeleton={
+          <div className="q-page">
+            <FormArriving />
+          </div>
+        }
+      />
+    );
+  }
+  const skillsPath = clean.endsWith("/skills");
   return (
     <LazyMainPage
       pane={skillsPath ? skillsPage : mcpPage}
@@ -894,6 +925,53 @@ export function AddComputerPage() {
         </div>
       }
     />
+  );
+}
+
+/** Add over SSH (ADR-142), the desktop's own way to add a computer. */
+export function AddSshPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={addSsh}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+/**
+ * Settings → Hosts → Over SSH (ADR-142), loaded with its own strings when
+ * the desktop's Hosts page shows it. A failed load stays in its group.
+ */
+export function SshComputersSection() {
+  return (
+    <PaneLoadBoundary
+      retry={sshComputers.retry}
+      failed={(retry, retrying) => (
+        <div className="q-group">
+          <LoadFailed retry={retry} retrying={retrying} />
+        </div>
+      )}
+    >
+      {(attempt) => (
+        <Suspense
+          key={attempt}
+          fallback={
+            <div className="q-group">
+              <Skeleton width="40%" height={12} />
+            </div>
+          }
+        >
+          <sshComputers.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
   );
 }
 

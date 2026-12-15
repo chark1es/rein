@@ -288,6 +288,7 @@ impl NetworkAccess {
             endpoints: addresses.clone(),
             label: label.clone(),
             scopes: scopes.clone(),
+            loopback_only: false,
         };
         // Write first so a crash between the two steps leaves a file the
         // watcher can arm, never a live secret with no durable record.
@@ -553,6 +554,7 @@ mod tests {
             endpoints: vec!["192.168.1.20:47810".into()],
             label: None,
             scopes: PairScope::MINIMAL.to_vec(),
+            loopback_only: false,
         };
         write_direct_pairing(dir.path(), &pairing).unwrap();
         let (network, _commands) = NetworkAccess::new(

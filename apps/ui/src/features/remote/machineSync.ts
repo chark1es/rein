@@ -13,6 +13,9 @@
  *   Hosts with the way in, as before;
  * - it is the desktop's own daemon, which is already connected directly.
  *
+ * The desktop also keeps each computer it added over SSH (ADR-142), through
+ * the forward its shell owns.
+ *
  * The phone with nothing in front brings a computer to the front by itself:
  * the one it last used if it is still there, else one that is online. Nobody
  * has to pick "the only computer" any more.
@@ -21,6 +24,14 @@
  * applies them whenever the account, the switches, the removals or the
  * desktop's own daemon change.
  */
+
+import { createSshClient } from "@/features/ssh/sshClient";
+import {
+  onSshComputersChange,
+  revokeRetiredSshKeys,
+  sshComputers,
+  startSshComputers,
+} from "@/features/ssh/sshComputers";
 import type { MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import {
@@ -32,14 +43,24 @@ import {
 import { machineEnabled } from "@/lib/host-switch";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import {
+  type AppState,
+  clientFor,
   connectedMachines,
   focusMachine,
   getState,
   keepMachine,
+  onMachineReady,
   releaseMachine,
   store,
 } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, type MachineKey, machineIdOf, machineKeyFor } from "@/lib/store/machines";
+import {
+  LOCAL_MACHINE,
+  type MachineKey,
+  machineIdOf,
+  machineKeyFor,
+  sshIdOf,
+  sshMachineKey,
+} from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
 import { machineTrusted, type TrustInput } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
@@ -52,6 +73,12 @@ export type WantedInput = TrustInput & {
   removed: ReadonlySet<string>;
   /** The machine the desktop's own daemon is, when known. */
   ownMachineId: string | null;
+  /**
+   * Account machines the desktop already reaches through a computer it added
+   * over SSH (that daemon's hello named the same machine): shown once, as
+   * the SSH computer (ADR-142).
+   */
+  overSsh?: ReadonlySet<string>;
 };
 
 /** The account's computers this device keeps connected. */
@@ -61,6 +88,7 @@ export function wantedAccountMachines(input: WantedInput): MachineSummary[] {
     if (!machineEnabled(machine)) return false;
     if (input.removed.has(machine.id)) return false;
     if (input.ownMachineId !== null && machine.id === input.ownMachineId) return false;
+    if (input.overSsh?.has(machine.id)) return false;
     return machineTrusted(input, machine);
   });
 }
@@ -143,6 +171,44 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
   return () => createMachineClient(machine.id);
 }
 
+/** The daemon key each SSH computer's client was made for. */
+const sshDaemonKeys = new Map<MachineKey, string>();
+
+/**
+ * The account machines each connected SSH computer's daemon says it is, from
+ * its hello: a computer signed in to the account and added over SSH is
+ * listed once, as the SSH computer.
+ */
+/**
+ * The account machines this device also reaches over SSH (ADR-142), by the
+ * machine id each SSH computer's daemon said hello as, with that SSH
+ * computer's key. Such a machine is shown and connected once, as the SSH one.
+ */
+export function machinesOverSsh(state: AppState = getState()): Map<string, MachineKey> {
+  const ids = new Map<string, MachineKey>();
+  for (const key of connectedMachines(state)) {
+    if (sshIdOf(key) === null) continue;
+    const reported =
+      key === state.focus ? state.daemonMachineId : state.elsewhere[key]?.daemonMachineId;
+    if (reported && !ids.has(reported)) ids.set(reported, key);
+  }
+  return ids;
+}
+
+/**
+ * The account's machines without the ones listed over SSH: `overSsh` is
+ * their ids joined by commas, as a store selector can compare them.
+ */
+export function withoutSshTwins<T extends { id: string }>(machines: T[], overSsh: string): T[] {
+  if (overSsh === "") return machines;
+  const ids = new Set(overSsh.split(","));
+  return machines.filter((machine) => !ids.has(machine.id));
+}
+
+function sshMachineIds(): Set<string> {
+  return new Set(machinesOverSsh().keys());
+}
+
 let waitedForOwn = false;
 let ownTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -159,6 +225,23 @@ export function syncMachines(): void {
 
   if (local && app.focus !== LOCAL_MACHINE)
     keepMachine(LOCAL_MACHINE, { name: "" }, createLocalClient);
+
+  // The computers the desktop added over SSH (ADR-142): each one the shell
+  // lists is kept, through its forward; one removed here goes.
+  const ssh = new Set<MachineKey>();
+  for (const computer of sshComputers()) {
+    const key = sshMachineKey(computer.id);
+    ssh.add(key);
+    // Paired again with a daemon that has a new key: a new session.
+    const known = sshDaemonKeys.get(key);
+    if (known !== undefined && known !== computer.daemon_key) releaseMachine(key);
+    sshDaemonKeys.set(key, computer.daemon_key);
+    keepMachine(key, { name: computer.label }, () => createSshClient(computer.id));
+  }
+  for (const key of [...sshDaemonKeys.keys()]) if (!ssh.has(key)) sshDaemonKeys.delete(key);
+  for (const key of connectedMachines(getState())) {
+    if (sshIdOf(key) !== null && !ssh.has(key)) releaseMachine(key);
+  }
 
   // The desktop's own daemon is on the account too. Until it names itself on
   // a first start, the account's machines wait a moment, so it is never
@@ -187,6 +270,7 @@ export function syncMachines(): void {
     keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
     removed,
     ownMachineId: own,
+    overSsh: sshMachineIds(),
     fixtures,
   });
 
@@ -209,6 +293,14 @@ export function syncMachines(): void {
     const machineId = machineIdOf(key);
     if (machineId === null || wantedKeys.has(key)) continue;
     if (key === getState().focus) {
+      // The computer in front is also connected over SSH (ADR-142): that
+      // connection, which already said hello, comes to the front, and the
+      // account's goes, so the computer is never connected twice.
+      const twin = machinesOverSsh().get(machineId);
+      if (twin !== undefined && focusMachine(twin)) {
+        releaseMachine(key);
+        continue;
+      }
       const gone = frontMachineGone({
         machineId,
         signedIn,
@@ -285,6 +377,7 @@ export function startMachineSync(): void {
   let lastElsewhere: object | null = null;
   let lastOwn: string | null = null;
   let lastKeys = "";
+  let lastOverSsh = "";
   store.subscribe(() => {
     const state = getState();
     const own =
@@ -293,15 +386,28 @@ export function startMachineSync(): void {
         : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null);
     if (state.focus === lastFocus && state.elsewhere === lastElsewhere && own === lastOwn) return;
     const keys = Object.keys(state.elsewhere).join(",");
-    const changed = state.focus !== lastFocus || own !== lastOwn || keys !== lastKeys;
+    // An SSH computer's hello naming its account machine (ADR-142).
+    const overSsh = [...sshMachineIds()].sort().join(",");
+    const changed =
+      state.focus !== lastFocus || own !== lastOwn || keys !== lastKeys || overSsh !== lastOverSsh;
     lastFocus = state.focus;
     lastElsewhere = state.elsewhere;
     lastOwn = own;
     lastKeys = keys;
+    lastOverSsh = overSsh;
     // Only a background computer's threads moved: nothing to decide.
     if (changed) schedule();
   });
   onRemovedMachinesChange(schedule);
+  onSshComputersChange(schedule);
+  // A key Pair again replaced is revoked over the session of the key that
+  // replaced it, on the first connect where that works (ADR-142).
+  onMachineReady((key) => {
+    const id = sshIdOf(key);
+    const client = id === null ? null : clientFor(key);
+    if (id !== null && client) void revokeRetiredSshKeys(id, client).catch(() => undefined);
+  });
+  startSshComputers();
   schedule();
 }
 

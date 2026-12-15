@@ -1791,6 +1791,36 @@ pub struct SqliteJournal {
     instance: u64,
 }
 
+/// The id the journal at `path` was created with (ADR-094), read without
+/// opening it as a daemon would: read-only, never created or migrated, so
+/// `reind journal-id` can ask while a daemon of another version runs on it.
+/// `None` when there is no journal there yet, or it predates the id.
+pub async fn read_journal_id(path: &std::path::Path) -> Result<Option<String>, JournalError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let id = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM daemon_journal_meta WHERE key = 'journal_id'",
+    )
+    .fetch_optional(&pool)
+    .await;
+    pool.close().await;
+    match id {
+        Ok(id) => Ok(id),
+        // A journal from before ADR-094 has no such table.
+        Err(sqlx::Error::Database(error)) if error.message().contains("no such table") => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl SqliteJournal {
     /// Opens (or creates) a database file and applies both schemas.
     pub async fn connect(path: impl AsRef<std::path::Path>) -> Result<Self, JournalError> {
@@ -6034,6 +6064,19 @@ mod tests {
             .expect("other");
         let other_id = other.journal_id().await.unwrap().expect("an id");
         assert_ne!(other_id, id);
+    }
+
+    #[tokio::test]
+    async fn journal_id_reads_the_id_a_daemon_reports_without_creating_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.db");
+        assert_eq!(read_journal_id(&path).await.unwrap(), None);
+        assert!(!path.exists(), "asking never makes a journal");
+
+        let journal = SqliteJournal::connect(&path).await.expect("journal");
+        let id = journal.journal_id().await.unwrap().expect("an id");
+        // Read while the daemon still holds it open.
+        assert_eq!(read_journal_id(&path).await.unwrap(), Some(id));
     }
 
     #[tokio::test]

@@ -17,6 +17,19 @@ All notable changes to rein are recorded here. The format follows
   agent, which can ask which harnesses and models each computer has. The child runs there as a
   thread of its own; its questions ask on your thread's card, and you can stop it or follow it up
   from here.
+- **Add a computer over SSH from the desktop app.** In Settings → Hosts → Add host → **Over
+  SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a
+  password), shows a new computer's key fingerprint before trusting it, and **Test connection**
+  says which harnesses its login shell is missing. It then installs a signed reind there (or
+  keeps a newer one), starts it (an older one is replaced and restarted only while no turn runs
+  there), and connects through an SSH tunnel the app keeps open and reconnects after sleep.
+  **Pair again** shows when the computer refused this app. **Remove** revokes every key this app
+  paired with the computer and closes the tunnel; a key it couldn't revoke is remembered and
+  revoked when you add the computer again.
+  It says when rein would stop while you're signed out of the computer (`loginctl
+  enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. A rein
+  service you set up there on another port or data folder is restarted as you set it up, and
+  demo mode opens no tunnel. Linux and macOS computers. See docs/computers.md (ADR-142).
 - **A real browser beside the thread.** The desktop app on macOS and Windows has a **Browser** tab in
   the right panel: tabs, an address bar, back, forward and reload, and Phone, Tablet and Desktop
   viewports. `localhost` means the thread's computer, so a dev server on another computer opens
@@ -56,6 +69,15 @@ All notable changes to rein are recorded here. The format follows
   Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
   tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
   tab is open. See [docs/devices.md](docs/devices.md).
+- **Workflows (Labs).** Chain agent turns, shell commands and questions for you in a TOML file in
+  the daemon's `workflows` folder, then start it from **Settings → Tools → Workflows**, on a
+  schedule, from a webhook or with `reind workflow run`. Each finished step is saved, so a restart
+  picks the run up where it was; a command that was running when the computer stopped is marked
+  Interrupted and runs again only when you choose **Retry step**. Questions show at the top of the
+  page and raise a notification. Values from a form or a webhook reach commands as environment
+  variables, never as command text. A message you send to a step's thread is yours: the step waits
+  only for its own turn, and cancelling the run never stops your turn. Turn it on per computer in
+  **Settings → Labs → Workflows**. See [docs/workflows.md](docs/workflows.md) (ADR-152).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
@@ -152,6 +174,22 @@ All notable changes to rein are recorded here. The format follows
   computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
   0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
   are never saved to disk.
+- **Capture a window into your draft (desktop).** Turn on **Settings → Window capture**, switch
+  to any app and press `⌘⇧⌥C` (`Ctrl+Shift+Alt+C` off a Mac, or a chord you choose): rein
+  captures that window, comes to the front and attaches the picture, named after the app and
+  window, to the draft on screen. Optionally it also attaches the text the app shares with
+  accessibility tools, bounded in size and time. On macOS, Settings shows whether Screen Recording
+  and Accessibility are allowed and opens System Settings for them; Windows needs nothing; on
+  Wayland Linux each capture goes through your desktop's window picker and the shortcut through
+  its GlobalShortcuts portal (or a desktop shortcut that runs `rein --capture-window`). X11 is not
+  supported. A capture only ever goes to the draft and computer that were in front when you
+  pressed the shortcut, or, with no draft on screen, to the project you pick in the chooser; when
+  rein can't be sure of the window, the draft, the computer, its host or your consent, it attaches
+  nothing and says why. App text comes only from the window in the picture (a tab switch while it
+  is read drops it), skips password fields and anything an app can't classify, and reads only what
+  documents show; turning capture off drops captures still on their way. On Wayland, Settings
+  shows the keys your desktop actually bound and says when they clash with a rein command
+  (ADR-154).
 
 ### Changed
 

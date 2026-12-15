@@ -359,6 +359,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         memory: bool,
+        /// Whether the daemon answers `Workflow` requests (ADR-152).
+        ///
+        /// This says the daemon speaks the workflow protocol, not that
+        /// workflows are on: `WorkflowRequest::GetSettings` reports the Labs
+        /// switch. Omitted (`false`) by a daemon that predates workflows, for
+        /// the same reason as `account_limits`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        workflows: bool,
         /// Whether the daemon answers `SetUsageModelMerges`, reports
         /// `UsagePrices::merged` and merges a report that asks for
         /// `merge_models`.
@@ -1384,6 +1393,38 @@ pub enum ResponseBody {
         /// How many.
         count: u32,
     },
+    /// The workflow Labs switch and folder (ADR-152).
+    WorkflowSettings {
+        /// The settings.
+        settings: crate::workflows::WorkflowSettingsView,
+    },
+    /// Every workflow definition file.
+    WorkflowDefinitions {
+        /// One per file, sorted by name.
+        definitions: Vec<crate::workflows::WorkflowDefinition>,
+    },
+    /// Workflow runs, newest first.
+    WorkflowRuns {
+        /// The runs.
+        runs: Vec<crate::workflows::WorkflowRunSummary>,
+    },
+    /// One workflow run with its steps.
+    WorkflowRun {
+        /// The run.
+        run: crate::workflows::WorkflowRunDetail,
+    },
+    /// Every open workflow question, oldest first.
+    WorkflowAsks {
+        /// The questions.
+        asks: Vec<crate::workflows::WorkflowAsk>,
+    },
+    /// A workflow's secret webhook path, for an admin.
+    WorkflowWebhookUrl {
+        /// The workflow.
+        workflow: String,
+        /// The path, beginning with `/webhooks/workflows/`.
+        path: String,
+    },
     /// Harness CLIs on this host and their available updates.
     HarnessVersions {
         /// One row per harness, in stable order.
@@ -2117,6 +2158,20 @@ pub enum Event {
     /// carrying the session, its RTT, and that the session is encrypted. Like
     /// [`Event::FsChanged`], it is transient and carries no durable sequence.
     TransportStatus(crate::transport::TransportStatus),
+    /// Workflow definitions, runs or questions changed (ADR-152).
+    ///
+    /// Transient, on [`crate::Topic::Workflows`]: a client that reconnects
+    /// re-reads with `WorkflowRequest::List`, `Runs` and `Asks`.
+    WorkflowChanged {
+        /// What happened.
+        reason: crate::workflows::WorkflowChangeReason,
+        /// The workflow involved, when one is.
+        workflow: Option<String>,
+        /// The run involved, when one is.
+        run_id: Option<crate::workflows::WorkflowRunId>,
+        /// The question a run just opened, for a notification.
+        ask: Option<crate::workflows::WorkflowAsk>,
+    },
     /// Memories changed or were handed to a turn (ADR-085).
     ///
     /// Transient, on [`crate::Topic::Memory`]: a client that reconnects reads
@@ -2395,6 +2450,7 @@ mod tests {
                 account_limits,
                 usage_hidden_models,
                 memory,
+                workflows,
                 usage_model_merges,
                 client_message_ids,
                 self_update,
@@ -2429,6 +2485,8 @@ mod tests {
                 assert!(!usage_hidden_models);
                 // ... and has no memory store.
                 assert!(!memory);
+                // ... and runs no workflows (ADR-152).
+                assert!(!workflows);
                 // ... and merges no models.
                 assert!(!usage_model_merges);
                 // ... and would append a resent message twice.

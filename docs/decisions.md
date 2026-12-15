@@ -10649,6 +10649,216 @@ in could not be named, and `reind name` would need the network); a CLI that talk
 daemon over its socket (the file works with the daemon stopped, and the daemon already watches
 files the CLI writes); a menu inside each hosts-menu row.
 
+## ADR-142: The desktop adds a computer over SSH and owns the tunnel to it
+
+**Status:** Accepted.
+
+**The problem.** A computer joined rein by signing in to rein-connect, by a pairing code, or by
+`reind up` run on it (ADR-097, ADR-121). A server you already reach with `ssh` (a build box, a
+cloud VM, a machine behind a jump host) needed a terminal session on it, a browser sign-in and an
+account, or network access and a QR code. T3 Code's desktop adds such a host from one field
+("Desktop-managed SSH"): it installs its runtime there, starts or reuses a server and forwards a
+port to it.
+
+**What happens.** Settings → Hosts → Add (the Add a computer page) → **Over SSH** opens a page with
+one field: `user@host` or an alias from the person's SSH config. Only the desktop shows it; the
+phone, the hosted web app and a daemon-served page have no SSH (the option is not shown).
+
+1. **SSH is the person's own.** The shell (`apps/desktop/src-tauri/src/ssh/`) runs the system
+   `ssh` with the person's config, keys and agent. It never asks for, stores or forwards a
+   password: every call is `BatchMode=yes`, so a host that would prompt fails at once with a kind
+   the page words (`auth_needed`: add a key, or open a ControlMaster session for a 2FA host).
+   Every call also sets `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`,
+   `RemoteCommand=none` (a `tmux attach` setup would otherwise refuse every command) and ends its
+   options with `--`. The destination is checked before any process runs (`target.rs`): no
+   leading `-`, no spaces, quotes, `%` tokens, slashes or shell metacharacters.
+2. **Host keys are never accepted silently.** Calls use `StrictHostKeyChecking=yes` against the
+   person's own known-hosts files, which rein leaves to their config untouched (re-reading
+   `ssh -G`'s unquoted list would split a path with a space and turn a changed key there into an
+   "unknown" one), plus a file of keys confirmed in rein (`<app config>/ssh_known_hosts`), added
+   through `GlobalKnownHostsFile` after the global files the config names. An unknown key is read without signing in (`accept-new` into
+   an empty scratch file with every authentication method off, so nothing runs on the host); the
+   page shows its SHA-256 fingerprints and the command that prints them on the host (the
+   `ssh_host_<type>_key.pub` of the key type shown), and only
+   **Trust and continue** appends exactly those lines to rein's file. A changed key is refused
+   with no way past it in rein.
+3. **Test connection** runs one POSIX probe through `sh -s` on standard input (so the login
+   shell's quoting never matters): `uname -s`/`-m`, each harness CLI in a login shell
+   (`sh -lc 'command -v …'`), and any reind already there. The page lists SSH, the system (with
+   "no build" for an OS or CPU rein does not ship), which harnesses are missing with the
+   `sh -lc` command to check, and whether reind stays or is installed. On Linux it also reads
+   `getconf GNU_LIBC_VERSION` (the ARM64 build needs glibc 2.35, what release.yml builds on, so an
+   older or a musl ARM64 host is "no build" up front) and, where systemd runs,
+   `loginctl show-user "$USER" -p Linger`: with lingering off, systemd stops the person's
+   services, reind among them, when the tunnel's session ends, so Test connection and the done
+   screen say "rein stops when you're signed out of <host>" and name `loginctl enable-linger`.
+4. **Install or keep reind.** A reind on the host at least as new as the newest release, and
+   never older than the first release with `pair --ssh` (`MIN_SSH_REIND`, 2.7.0; rein's own
+   `~/.rein/bin/reind`, or one on the login shell's `PATH`) is kept, newest first. The newest
+   release is read from `fetch-release` without `--out`, which prints only `{version, target}`;
+   the download's line must carry the checksum. Offline here, only a reind that pairs over SSH is
+   kept; an older one is `reind_too_old` ("update reind on that computer"). Otherwise
+   the desktop's own bundled reind runs `reind fetch-release --target <triple> --out <file>`,
+   which downloads the release and verifies it exactly as `reind update` does: minisign over
+   `SHA256SUMS` with the compiled-in key, then the archive's hash, then extraction. A build with
+   no key (a development build) refuses, so an unsigned binary is never copied. The bytes go to
+   `~/.rein/bin/reind.part` through `cat` on standard input, and the host checks the SHA-256
+   (`sha256sum` or `shasum -a 256`) before the file is made executable and kept as
+   `reind.staged`; it replaces `~/.rein/bin/reind` only in step 5, once nothing it replaces is
+   busy. x86_64
+   Linux takes the static musl build; aarch64 Linux the gnu build; macOS the universal archive.
+5. **Start it, on the host, in one step.** The desktop makes one SSH call: `reind pair --ssh
+   --upgrade`, run by the reind it chose (the staged release with `--install-to
+   ~/.rein/bin/reind`, or one already there). reind on the host resolves the daemon that would
+   restart the way `reind update` does (`UpdateTarget`: the registered unit, plist or task, with
+   its own bind and data folder from its arguments or environment; with no service, the
+   command's own). A daemon at least as new answers and is left alone. A registered service is
+   never rewritten: the new reind is also put at the path its unit, plist or task runs (one
+   rename through a copy beside it, when that is another file), and only `reind service
+   restart` runs, so a custom `--bind`, `REIN_BIND`, data folder or anything else the person set
+   there stays as it was; a stopped launch agent that will not restart as it is falls back to
+   `service install`. With no service, a stopped daemon is started (`reind service install`, or
+   `nohup reind serve` where no service manager runs). After a start or restart the service is
+   resolved again, so the pairing waits for and is minted on the endpoint, and written to the
+   data folder, that the daemon now runs with, under that daemon's own key, never the SSH
+   login's defaults. An older one is restarted only while it is idle, by the rule `reind update`
+   uses (`state_refusal`): a turn in flight, a health answer that does not say, an active service
+   that does not answer, or a service that cannot be verified is busy. The daemon is probed
+   before the staged release moves into place and probed again right before the start or
+   restart, in the same process, so a turn that began in between is never cut off: nothing is
+   restarted on an answer read by an earlier call. A busy daemon prints `daemon_busy` (and
+   whether the binary already moved) and exits 5; the desktop deletes a staged release that did
+   not move and fails the add as `daemon_busy` ("add it again when the turn has finished"). A
+   daemon still old after a restart exits 4 and is reported, never paired; none answering exits
+   3.
+6. **Pair over the tunnel.** `reind pair --ssh`, run on the host over SSH, writes a direct
+   pairing (ADR-010) whose only endpoint is the daemon's own loopback listener and prints one JSON
+   line: the `rein://pair` link with its one-time secret, the loopback host and port, the
+   daemon's Noise key and version. Network access stays off: `/secure` is always served on
+   loopback, and the secret travels inside the SSH session the person authenticated. The pairing
+   is loopback-only in both processes: a concrete loopback bind (`127.0.0.2`, `::1`) is kept as
+   it is, a daemon bound to a network interface only is refused, the desktop refuses an offer
+   that is not loopback, and the pairing file says `loopback_only`, which the daemon arms with
+   `SecureService::set_loopback_psk`: `/secure` passes each peer's origin to the transport, so a
+   LAN or tailnet listener that is on refuses the full-scope secret and leaves it armed for the
+   forward. The desktop
+   asks for every scope (approve, terminal, files, admin), since signing in over SSH already
+   gives the person the whole account there; with no `--scope` it grants the safe default, as
+   `pair --direct` does. It lives two minutes.
+7. **The tunnel is the shell's.** Each computer gets an `ssh -N -L 127.0.0.1:<port>:<daemon>`
+   process, bound to this computer's loopback only and with `ExitOnForwardFailure=yes`, stopped
+   when the computer is removed or the app quits. The shell starts none on its own: the normal
+   session asks for them (`ssh_forwards_run`) once the view knows it is not the demo, and demo
+   mode or the dev mock stops every one (`ssh_forwards_stop`), so no `ssh` reaches the person's
+   hosts behind a demo. It opts out of
+   multiplexing (`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`): with the person's
+   `ControlMaster auto` and `ControlPersist`, `ssh -N` would hand its forward to a background
+   master and exit, the supervisor would redial onto new ports, and the forwards would outlive
+   Remove. When `ssh -O check` finds the person's live master (the 2FA setup), the forward goes
+   through it as T3 Code does (`packages/ssh/src/tunnel.ts`): a mux client that holds a session
+   open on standard input (`-T … "sh -c 'exec cat >/dev/null'"`), so its exit means the tunnel is
+   gone, and `ssh -O cancel -L 127.0.0.1:<port>:<daemon>` when the dial ends, on stop and on
+   Remove. Windows' OpenSSH has no multiplexing, so a Windows desktop always forwards directly. It is up once
+   `/healthz` answers through it. When it ends (sleep, a network change, the host rebooting;
+   keep-alives every 15 s, three missed) it is dialed again after 1 s, doubling to 30 s, and at
+   once when the view asks (`ssh_reconnect`, called when a dial finds it waiting). The local port
+   is kept while it is free and written back when it moves; the view follows. The pure rules
+   (`flow.rs`) say which add step may follow which and how the back-off grows.
+8. **The view connects like any computer.** A computer added over SSH is `ssh:<id>` in the app
+   store (ADR-115), kept by `machineSync` beside the desktop's own daemon and the account's
+   computers. Its client is the encrypted transport of a direct pairing with one path,
+   `ws://127.0.0.1:<port>/secure`, read again on every dial. The first handshake presents the
+   one-time secret (`RemoteTransportConfig.pendingPsk`, kept in the secret store until the
+   handshake succeeds, `onPaired`); later ones are the key this device keeps for that computer
+   alone (`RemoteTransportConfig.identity`, `rein.ssh.identity.<id>`), never the device's own:
+   removing one computer (or one alias of a computer) revokes only its key, and a key the
+   computer revoked is replaced, so it can be added again. Add and **Pair again** report success
+   only after the new client's authenticated hello; a refused pairing shows the failure, and an
+   add that fails there leaves nothing behind. **Pair again** is offered only on a computer that
+   refused this device (its connection stopped on `unauthorized`, `forbidden` or `unsupported`
+   while the tunnel is up; the row says so instead of "Connecting"). It mints a new pairing with
+   a fresh key and a fresh session. A daemon whose Noise key is not the one the computer was
+   added with is a different rein (a second service, or a reset data folder): Pair again refuses
+   it (`daemon_changed`, "remove the computer, then add it again") and changes nothing, because
+   taking its key would put the first daemon's keys on the ledger out of reach.
+
+   **Every key a computer may trust is on a ledger** (`ssh-keys.json` in the shell's config
+   folder, `ssh/ledger.rs`). A new key's public half is written there, durably (a synced file,
+   renamed into place, the folder synced), before the handshake that uses it leaves the desktop:
+   `ensureNamedIdentity` hands a new identity to the ledger before it keeps or returns it, and a
+   ledger that cannot be written fails the dial. Entries belong to the computer, its destination
+   and its daemon's key, not to one attempt's id, so an Add tried again after a first hello that
+   timed out (the host may already trust that key) finds the earlier key and revokes it over the
+   new session. An entry leaves only once the computer answered its revoke (`not_found`
+   counts). Reads are strict: a ledger that cannot be read or parsed, or a kept key the keychain
+   will not give (locked, denied), is an error, never "none"; Remove and Pair again then stop
+   with `keys_unreadable` before sending or forgetting anything, and the row stays. Keys other
+   than the one this device uses now are revoked over that key's session after its hello, on
+   every later connect until confirmed, and by Remove at the latest. A Pair again that does not
+   finish puts the old identity back, so a connection that still worked keeps working; the new
+   key stays on the ledger to be revoked. Its threads are never read from or
+   written to this device's offline cache, in front or in the background, and Remove clears what
+   an older build saved under its journal. It is never "this computer": automatic sign-in
+   approval and local-machine reporting require the desktop's own daemon in front. Settings →
+   Hosts → This computer (network access, direct pairings, pairing confirmations, the QR and its
+   admin warning) uses `ownDaemonClient()` alone, which is proven, not assumed: the client must be
+   the local connector's (the daemon token over a loopback WebSocket, never a pairing, so a
+   pinned LAN pairing that is this device's way in never counts), and its hello's journal id
+   (ADR-094) must be the one the desktop shell reads from the daemon it runs (`own_daemon`,
+   through `reind journal-id`, which opens the journal read-only). The shell keeps that id once
+   read and reads it again when the view met another one, so a data folder reset while the app
+   runs is proven at the next hello. Otherwise, or while either side cannot say, the controls
+   hide and nothing is sent. The host name the QR and its warning
+   show comes from that same connection's hello. Demo mode and the dev mock never reach the
+   native SSH bridge: there `sshShell()` is the mock or nothing, so no real computer is listed,
+   dialed or forgotten. A computer that is also on the account (its daemon's hello names the same
+   machine) is listed and connected once, as the SSH computer: when the account's copy is in
+   front, the SSH connection comes to the front and the account's goes.
+9. **Removing it.** Settings → Hosts → Over SSH → **Remove** reads the ledger and the kept key
+   strictly first, then revokes on the computer, over the tunnel while it still works, every key
+   on the ledger for it (this device's current Noise key last), then the shell stops the tunnel
+   and forgets the computer. A confirmed revoke leaves the ledger, so a Remove tried again after
+   the store write failed has nothing left to revoke and reports it as done; one that is not
+   confirmed stays on the ledger after the row goes, and is revoked when the computer is added
+   again. The daemon answers a device revoking its own key before it ends that device's
+   sessions (half a second later; the registry refuses it everything meanwhile), so a revocation
+   that worked is never reported as unconfirmed. If the computer cannot be reached, the message
+   says so and where to revoke it on that computer. A store that cannot be written keeps the
+   computer and its tunnel and returns the error, so Remove can be tried again. rein stays
+   installed there.
+
+**Testing.** No SSH server runs in CI: the shell's tests point `Programs` at fake `ssh` and
+`ssh-keygen` scripts (argument building, BatchMode and strict options, failure kinds, the key scan
+writing only rein's scratch file, the host-side checksum, `pair --ssh` exit 3 for a stopped
+daemon), and the forward supervisor's tests run a fake `ssh -N` and a tiny `/healthz` daemon,
+including a mux client that exits at once unless its input is held while the master's port keeps
+answering, and a stop that must cancel the exact forward. The daemon's tests sign a fake release
+with a test minisign key and check that another key, a missing signature, a tampered archive and
+an unsigned build all refuse; the transport checks a loopback-only secret is refused over a
+remote link and kept armed; and an end-to-end test revokes a device's own key over its session,
+gets the answer, keeps another device's pairing, refuses the revoked key and pairs a fresh one.
+The host-side upgrade runs against a fake host that answers each probe in turn: an active service
+that does not answer, a daemon that turns busy between the binary's move and the restart, a
+service on a custom bind and one that cannot be verified; and end to end, through `pair --ssh`'s
+own flow, against a unit read by the real service code with a custom `REIN_BIND` and its own data
+folder: an idle upgrade restarts it as registered (the unit unchanged), the final health check
+answers on the custom port, and the offer is written to the service's folder under its daemon's
+key, for an upgrade and for a current daemon alike. The shell's forward set is tested with a
+saved computer and a fake `ssh`: a demo start spawns none, normal then demo kills them, demo then
+normal starts them once. The ledger's tests cover a corrupt or
+unreadable file (an error, never empty, never overwritten); the app's cover a locked keychain
+(Remove keeps the row and sends nothing), a first hello that timed out after the host took the
+key followed by Add and Remove (both keys revoked), a pinned LAN pairing labelled local with an
+SSH computer in front (nothing sent, the controls hidden), distinct host names, and demo mode
+issuing no SSH command.
+
+**Rejected.** Downloading on the host with `curl` and verifying there (the host has no trusted
+reind yet to verify with); accepting new host keys with `accept-new` in the person's own file
+(silent trust); allowlisting the desktop's key on the host directly from the CLI (the running
+daemon would not see a file edit, and the direct-pairing path already records scopes and is
+tested); a SOCKS or remote forward (only one loopback port is needed, and a remote forward would
+expose this computer to the host).
+
 ## ADR-143: Suggested next prompt comes from the harness's own cached request
 
 **Status:** Accepted
@@ -11778,6 +11988,123 @@ fold of the two events, the hello check and one error string.
 - **A timed-out check caches its timeout.** The check's deadline is passed into the read, so an
   attempted lookup always records how it ended.
 
+## ADR-152: Durable workflows are TOML files the daemon runs step by step, checkpointed in their own SQLite file
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code's workflows chain agents, code steps, schedules, webhooks and human approvals
+into runs that survive a restart. rein had scheduled tasks (one prompt per run) and subagents (one
+delegated thread), but nothing that strings several steps together, waits for the person in the
+middle, and picks up after the daemon restarts. T3's definitions are TypeScript run by its Node
+server; rein's daemon is Rust, and embedding a JavaScript runtime would add a large, hard-to-sandbox
+dependency for the sake of a definition language.
+
+### Decision
+
+**Definitions are TOML files in `<data dir>/workflows/`, hot-reloaded.** TOML, not YAML: rein
+already reads TOML, it has comments and literal multi-line strings that keep a command or prompt
+exactly as written, no indentation-sensitive structure and no implicit typing, and `toml` is a
+maintained workspace dependency. The file stem is the workflow's name. Each file declares a
+`version`, an optional start form (`[[payload]]`), an optional `[trigger]` and `[[steps]]` of four
+kinds: `agent` (a real thread through the thread manager; its final reply is the output), `shell`
+(a command in a project folder, exit code and output tail captured), `ask` (2–6 choices for the
+person) and `stop`. Any step may carry an `if` that compares rendered values. Steps run in order
+with no loops, so every run terminates. Parsing is strict (`deny_unknown_fields`) and checks every
+placeholder against the start form and the steps before it, so a broken file is listed with its
+error and line number before anything runs. The daemon watches the folder with `notify` and also
+re-reads it on every `List`.
+
+**A run executes the definition text it started with.** The source is stored on the run. An edit, a
+version bump or a deleted file never changes a run in progress, and `version` labels which
+definition a run used. This replaces T3's "keep old versions defined while runs are unfinished".
+
+**Checkpoints live in `workflows.db`, separate from the journal.** Like memory (ADR-085), a
+workflow write never waits on a thread write, and the feature can be removed by deleting one file.
+Every step is written when it starts and again when it ends, together with the run's next position,
+in one transaction. Every write that moves a run is conditional on the run still being active, so a
+cancel that lands while a step finishes wins and the late result is dropped. After a restart, a run
+between steps continues, a question keeps waiting, and an agent step waits again for its thread,
+whose id was chosen and checkpointed before the thread was created (turns a stop cut short continue
+by themselves, ADR-117). A shell step that was running is marked **Interrupted** and the run
+**Failed**: whether the command finished is unknown, so rein never runs it twice on its own, and
+**Retry** runs it again on the person's word, keeping every earlier checkpoint. All writes go
+through one writer connection, and every read-then-write transaction opens with `BEGIN IMMEDIATE`,
+so overlapping writers queue instead of failing with `SQLITE_BUSY_SNAPSHOT`. A checkpoint that
+still fails is retried a few times; if it never lands, the run is left as stored for the next
+start. It is not read back until the next start or until Workflows is turned back on (which resume
+it as a restart would, so a shell step left running shows as interrupted), and never counts as ended.
+
+**Concurrency is per workflow.** `concurrency` (1–20, default 1) caps running and waiting runs;
+later runs queue, at most 50. Every start and every retry goes through one queue, in the order runs
+were queued, under one lock, so two starts never share the last slot and a new start never jumps a
+waiting run. A run that ends hands its slot to the oldest queued one, and raising `concurrency`
+admits waiting runs at once. A cancelled run is cancelled immediately but keeps its slot until its
+driver has ended the command or the agent's turn has really ended: a harness may only queue the
+stop (Claude Code hands it to its writer task), so the driver watches the step's own turn until it
+has ended, sends the stop again every ten seconds while it runs, and writes into the run's detail why
+it is still stopping. A step owns its turn, never its thread: the thread's first turn, followed only
+through rein's own continuations of it, which the thread log names (a restart's continuation, ADR-117,
+and the auto-resume after a usage limit, whose prompt carries an `item_resume_` id). A follow-up the
+person queued starts the moment that turn ends, under the same lock; it is never stopped, waited on or
+counted against the slot. A turn paused at a usage limit with an auto-resume armed is still the step's
+work, so the step waits for the resume; cancelling or timing out disarms that resume, and then the
+paused thread no longer holds the slot. A timed-out agent step does the same before its run fails. Cancellation is
+never cleared once set.
+
+**Triggers reuse what exists.** A schedule is the scheduled-task engine's `ScheduleSpec` and
+`next_after` (cron, `every`, `daily`, time zone); a slot missed by more than ten minutes is skipped,
+as T3 does, rather than run late. A due slot's run and the schedule's next slot are saved in one
+transaction; a slot that cannot start because the queue is full is saved as a failed run that says
+so (and old rows are pruned right then, so a schedule blocked for a night stays within the
+200-run history), and a start that cannot be saved is tried again until the slot is too late. Schedule writes
+touch only the schedule columns, so they can never undo a webhook rotation, and a schedule that
+never comes round (`0 0 31 2 *`) is a definition error. A webhook reuses the scheduled-task path
+rules (path checked and rate slot taken before the body is read, 64 KiB cap, 30 deliveries a
+minute, the same listeners) under `/webhooks/workflows/{secret}`, with the request sanitized by the
+same redaction before it is stored as the payload. After the body arrives the path and
+`webhook = true` are checked again against the exact definition being admitted.
+
+**Commands come only from files on the computer; values are data.** A client starts a run by name
+with string values; a webhook supplies a payload. Neither can send a step. A `shell` command is
+never a template: the parser refuses `{{` in it, and values reach the command as environment
+variables or standard input, which the shell reads as data. `cmd.exe` is not offered because it
+expands `%NAME%` before parsing; Windows defaults to PowerShell. In agent prompts a webhook run's
+payload values are wrapped in `<webhook-data>` with the untrusted-data notice, as webhook prompts
+are. Shell steps run with the daemon user's rights, as any command the person writes in a file in
+their own data directory would.
+
+**Labs, per computer, off by default.** The switch is `<data dir>/workflow-settings.json`. Off,
+nothing starts or advances, schedules do not fire and webhook paths answer 404, while reads still
+answer so the page can show the folder. Scopes: reads need `view`; start, answer, cancel and retry
+need `approve` (the steps are fixed by a file, the request supplies only data or a decision, like
+answering an agent's approval); the switch and the webhook secret need `admin`.
+
+**One protocol envelope.** `ClientRequest::Workflow { request }` with twelve operations, six
+`ResponseBody` variants, a transient `Event::WorkflowChanged` on the new `workflows` topic (the
+event carries a newly opened question so a client can notify without a read), and
+`hello.workflows`. A client never sends a workflow request to a daemon that did not set it.
+
+**The page is Settings → Tools → Workflows (`/library/workflows`), loaded on first open with its
+strings.** The startup bundle holds only a small store (the switch, open questions, the event feed
+and the notification); the page, its data store, its stylesheet and the `workflows` namespace load
+together. A question is the page's one raised object and its only blue, and raises a desktop or
+browser notification under the Approvals choice. `reind workflow list|run|runs|cancel` talks to the
+running daemon over its local socket, so the daemon stays the only writer.
+
+### Not done
+
+- Phone push notifications for questions: the Connect alert payload is per thread and carries no
+  workflow fields. The phone shows open questions in the app.
+- T3's issue and pull request triggers, signals, channel waits, the shared store, step pools
+  (`within`), automatic retries of failed code steps, and editing definitions in the app.
+- A run cannot call another workflow.
+
+### Consequences
+
+- The daemon gains a `workflows` module, a `toml` dependency and `workflows.db`.
+- The protocol gains the envelope above; every new field is optional for older peers.
+- Agent-step threads are ordinary threads: they show in the inbox and count toward usage.
+
 ## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
 
 **Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
@@ -11921,6 +12248,190 @@ the devices beside its own thread and never another computer's.
   device, and the link at most about 1.6 MB/s while the screen changes, less on a slow link.
 - Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
   are listed in the pull request; this box has no Android SDK.
+
+## ADR-154: Window capture: the shell captures, the view binds the capture to the draft and computer in front when it starts
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code's SnapShots capture another app's window, with its app name, title and
+accessibility text, into the active draft from a global shortcut. rein's agents could only see a
+window if the person took a screenshot, found the file and attached it. Capturing another app
+needs OS powers the view does not have (a global hot key, window lists, Screen Recording and
+Accessibility on macOS, UI Automation on Windows, portals on Wayland), and rein's view can be
+connected to several computers, so "the active draft" also has to mean one computer.
+
+### Decision
+
+**The desktop shell owns everything the OS gates** (`apps/desktop/src-tauri/src/capture/`):
+
+- the saved choices (`window-capture.json` in the app's config folder: on/off, app text, the
+  chord), off by default, read at startup;
+- the global shortcut: Tauri's global-shortcut plugin on macOS and Windows; on Linux the Wayland
+  GlobalShortcuts portal (ashpd on the async-io zbus already in the tree), so the X11 hot-key
+  backend never loads. The portal session is tracked from bind to close: it is closed on every
+  way out (replaced, turned off, declined, ended by the portal, an error), the answer counts only
+  if it binds rein's own shortcut id to a trigger the desktop describes, a `ShortcutsChanged` or
+  a closed session updates that, and an unchanged trigger is never bound again (so toggling app
+  text does not ask the desktop again). The status tells "pending" (asked, no answer, nothing
+  live) from "bound", and on every bind and change reads the keys the desktop's description names
+  (`lifecycle::effective_chord`: `Ctrl+Alt+M`, `<Control><Alt>m`): a chord in rein's form, keys
+  no rein command can use (Super, or no Ctrl or Alt), or "unreadable". Settings and the Shortcuts dialog
+  hear every change through `rein://window-capture-status`. A second launch with exactly
+  `rein --capture-window` (nothing else on the command line) triggers a capture too, through the
+  single-instance plugin, for Wayland desktops without that portal; on macOS, Windows and X11 the
+  flag is an ordinary launch, and no deep link can trigger a capture;
+- on macOS and Windows a chord is forgotten only once unregistering it worked
+  (`lifecycle::ShortcutSlot`); one the OS will not release stays tracked, is retried, and is
+  reported ("restart rein to free its keys", shown in Settings even with capture off, and beside
+  a taken new chord rather than hidden by it: `CaptureStatus.shortcut_stuck` is its own field,
+  `lifecycle::ShortcutReport`), and every
+  OS callback carries its registration's generation, so a callback from a replaced or dropped
+  registration does nothing. global-hotkey 0.8.0 on macOS drops its handle before it asks the OS
+  to unregister, so there a retry would "succeed" without releasing anything: a failed unregister
+  on macOS is never retried or adopted, and stays reported until rein restarts
+  (`Registrar::keeps_failed`);
+- the capture itself, on a worker thread, which fails closed (`select.rs`, pure and tested):
+  macOS takes the frontmost app's pid from `NSWorkspace` and only that app's layer-0 windows
+  with alpha above zero and a real frame, skipping helper strips and the sharing indicator; an
+  app with no such window gives "no window", never another app's window. The picture is taken
+  first, with `CGWindowListCreateImage` (ImageIO encodes the PNG). Windows takes
+  `GetForegroundWindow` unless it is minimized, cloaked or rein's, draws it with
+  `PrintWindow(PW_RENDERFULLCONTENT)` cropped to the DWM frame and encodes it with the `png`
+  crate; when `PrintWindow` fails the capture fails, since a copy of the screen at the window's
+  place could show whatever covers it. Wayland asks the Screenshot portal with `interactive` and
+  reads the PNG it names (bounded, magic-checked), giving up after five minutes; the desktop's
+  picker decides the scope (window, area or screen). rein's own window in front is refused
+  ("switch to the window first"). `busy` is released by a guard on every way out, and a
+  cancelled picker leaves rein where it was;
+- app text, after the picture, decided in one pure module over readers the platforms supply
+  (`reader.rs`, tested with fake readers):
+  - **the same window, before and after.** The captured window's identity is recorded when the
+    picture is taken: pid, OS window (the Quartz window number; the HWND), the full title
+    (normalized, never shortened) and the frame. On macOS it comes from the same Quartz list as
+    the picture, on Windows it is read before `PrintWindow`. The window the text is read from must
+    match it before the walk and again after it (`reader::read_window_text`): on macOS the app's
+    AX focused window, by `AXUIElementGetPid`, `_AXUIElementGetWindow` (private but stable since
+    10.6; a failure drops the text), `AXTitle` and its AX frame, and still the app's focused
+    window; on Windows the HWND's owner, text and rect, and the UIA root's native handle. A
+    change (a tab switch mid-walk), a missing title, another window of the app with the same
+    title, or any lookup that fails drops all of the text and keeps the picture. A window list
+    the OS could not give (`EnumWindows` failing, no or a failed `AXWindows`) is such a failed
+    lookup, never "no other window" (`reader::same_title_count`). Two tabs with exactly the same
+    title remain indistinguishable;
+  - **classify before reading.** Each element is classified before any of its strings is
+    collected (`reader::classify_ax`, `reader::classify_uia`). A secure field
+    (`CurrentIsPassword`, `AXSecureTextField` role or subrole) and an element whose
+    classification failed, timed out or is missing (no AX role, a failed subrole lookup, a failed
+    `IsPassword`, TextPattern or control-type query) give nothing, and neither does anything under
+    them. A document (a UIA TextPattern, an `AXTextArea`) gives its labels and only what it shows
+    (`GetVisibleRanges`, `AXVisibleCharacterRange` with `AXStringForRange`, never a terminal's
+    scrollback); a whole value is read only from a control positively identified as a short field
+    (UIA Edit or ComboBox without a TextPattern, `AXTextField`, `AXComboBox`); everything else
+    gives its labels (an `AXStaticText`'s value is its label, as a UIA element's name is).
+  Each walk runs on its own thread through one pure collector (`text.rs`) with a node, character,
+  depth and time budget, plus per-call timeouts (`AXUIElementSetMessagingTimeout`, UIA connection
+  and transaction timeouts). The walk keeps to the deadline: children are fetched one at a time
+  (`AXUIElementCopyAttributeValues` for one index, UIA `GetFirstChildElement` and
+  `GetNextSiblingElement`) and classified only when the walk reaches them, and the collector is
+  asked between native calls (`TextCollector::alive`), so nothing more is asked of the app once
+  the time is up. One walk runs at a time per platform (`reader::OneWalk`): a capture that comes
+  while a slow app's walk is still running attaches the picture alone rather than start a second.
+  The view waits at most the budget plus half a second; a slow app gives the picture alone;
+- permissions: macOS Screen Recording and Accessibility state, their prompts, and their System
+  Settings panes. Windows and Wayland need none.
+
+App names, titles and every string read for app text lose control, zero-width and
+direction-override characters before they leave the shell (app text keeps its tabs and line
+breaks), so a window title cannot disguise the file name it becomes.
+
+**Consent is checked when a capture starts and again when it ends** (`lifecycle::Gate`). Turning
+capture off drops a capture in flight and the one waiting to be taken, and emits `revoked`, which
+ends every capture the view holds (including one waiting on the chooser); turning app text off
+drops text not yet attached. A save that fails is reported as a failure, never a success: turning
+something off still applies at once (and Settings says it may come back after a restart), turning
+something on waits for a save that works.
+
+**A capture runs in three steps.** The shell emits `rein://window-capture` `started`, captures,
+brings rein to the front (only now, so rein never covers what it captures), stores the one result
+and emits `ready` (or `failed` with a kind the view words; a cancelled Wayland picker does not
+bring rein forward). The view takes the labels and text with
+`window_capture_take` and the PNG as raw bytes with `window_capture_image`, which hands it over
+once; a newer capture replaces an untaken one.
+
+**The view binds the capture when it starts** (`apps/ui/src/features/capture/`). The composer that
+owns the screen registers its tray (the New thread draft while open, else the thread's or start
+screen's composer, the same rule as the attach shortcut). The startup listener, synchronously on
+`started`, records that tray, the computer in front and that computer's client. On `ready` the
+files go to that tray through `addAttachmentFiles`, whose uploader uses the bound client, and only
+if that computer is still online with the same client and still in front, and the tray's own host
+on it (bound with the tray) is still online and turned on, checked right before the upload; a host
+can go away while its computer stays connected. Otherwise nothing is added and a toast says why. This is the rule #266's review set for its browser captures: a capture
+is for the computer it started on, never whichever is in front when it ends. A `ready` the view
+never saw start is dropped, since its draft and computer are not known.
+
+With no draft on screen the view opens the project chooser, and the capture **waits for a
+project pick there**. The pick is what the chooser says it picked, never inferred from the store
+(the chooser closing and Add project opening are two separate updates, and other screens change
+presets): `features/newThread/chooserOutcome.ts` carries one decision per opening of the chooser,
+`picked` with the draft's preset object, `adding`, or `dismissed`, the first one winning, and
+`closeAddProject` reports the draft "Add project…" continued into, or none. Each Add project
+opening is numbered (`openAddProject` reports `addOpened`, `closeAddProject` reports `added` for
+that opening), and every way the dialog closes, its lazy loading and failed frames included, goes
+through `closeAddProject`. A capture continues only through the first opening after `adding`; a
+later, separate opening (the sidebar's) ends the wait, and the pending "Add project…" continuation
+(`continueAfterAdd`) belongs to that one opening too, so a later add never opens a draft for it. A draft another
+screen opens over the chooser closes it as a dismissal, since only the chooser's own picks run
+inside `whilePicking`. The capture attaches only once the picked draft's slot shows that
+selection's own host and folder and can take files. The draft's first, disabled render, a
+thread's composer that takes the screen meanwhile, and any other draft are ignored. The wait
+ends with nothing, and a toast saying why, when the chooser or Add project closes without a
+draft, when the picked draft closes or is replaced before it is ready, after two minutes, or when
+capture is turned off. No computer was chosen before the pick, so the binding is made when the person makes
+it. The listener, the slot registry and the bridge are in the startup bundle; the flow (which pulls
+in the uploader), the Settings page and a development stand-in (`?mock=1&capture=<kind>`) load on
+use.
+
+**The shortcut is one global chord, registered with the OS, not a registry command.** It is Cmd/Ctrl plus Shift or
+Alt and a letter, digit or F1–F12 (checked by the view and again by the shell), never macOS's
+`⌘⇧3`–`⌘⇧6`, and never a chord one of rein's commands uses, because the OS takes a global chord
+before rein's window sees it. It is not a registry command: the registry's bindings are per-device
+`localStorage` matched in the page, and this one is the shell's, registered with the OS. While it
+is on, the registry reserves its chord in both directions: capture cannot be turned on or moved
+onto a chord a command uses, a command cannot be rebound onto it, and Reset moves a command whose
+default it is to its next fallback (Settings names window capture as the holder). On Wayland the
+registry reserves the keys the desktop says it bound, never the ones rein asked for, and nothing
+while the bind is pending; keys a rein command uses (checked as if nothing were reserved, so the
+answer does not depend on what is reserved already) or keys rein cannot read are explained in
+Settings and the dialog and not claimed. The Keyboard shortcuts dialog lists it under "In any
+app": its keys while it works (the desktop's own description, alone, on Wayland), or why not
+(waiting for the desktop, a clash, unchecked keys, not set). On Windows, Ctrl+Alt is AltGr on many layouts, so the default can take a
+typed character there; Settings says so next to the recorder rather than changing the default,
+because the alternative (the Windows key) is outside rein's chord form and many of its chords
+belong to Windows. T3's default (both Shift
+keys) is a modifier-only gesture rein's keyboard rule does not allow, so rein defaults to
+`mod+shift+alt+c`.
+
+### Consequences
+
+- Off by default; with it off nothing is registered and the shell refuses captures.
+- macOS uses `CGWindowListCreateImage`, deprecated for ScreenCaptureKit and obsoleted for apps that
+  target macOS 15. rein targets macOS 11, where it still links and runs; moving to
+  ScreenCaptureKit's `SCScreenshotManager` (macOS 14) is the follow-up once rein's minimum allows
+  linking the framework.
+- Wayland gives no app name, title or app text, and GNOME's portal keeps its own copy of each
+  screenshot in Pictures; rein leaves that file (it is the person's, not rein's) and Settings
+  says so. X11 is unsupported, as in T3.
+- App text can still hold text the picture does not show (off-screen links on a page, a hidden
+  tab's title), and every capture uploads to the draft's computer as soon as it is added, before
+  sending, like any attachment; Settings says both.
+- The desktop crate gains `png`, `windows` (UI Automation, same version as the tree), the
+  global-shortcut plugin on macOS and Windows, `ashpd` and `futures-util` on Linux, and
+  CoreFoundation/CoreGraphics features on macOS. None of it is in the phone or the web app.
+- The decisions are pure and tested off-device (settings and chord rules, the text budget, labels,
+  the reader's classification, walk and same-window checks over fake readers, the window choice
+  and capture identity, consent, the shortcut slot including a registrar that forgets a failed
+  chord, the portal's answer and effective chord, the second-launch flag, the PNG encoder); every
+  native capture path still needs a device test on macOS, Windows, GNOME and KDE.
 
 ## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 
@@ -12367,6 +12878,7 @@ parent; what has not loaded yet is left out.
   enforced there only.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
   two-daemon tests over direct sockets.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

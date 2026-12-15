@@ -5,7 +5,13 @@ import type { Project, ThreadSummary } from "@/gen";
 import { isChatsKey, projectKey } from "@/lib/grouping";
 
 import { ADD_VALUE, CHAT_VALUE, chooserProjects, chooserRows } from "./chooser";
-import { beginAddThenThread, clearPendingAdd, markAdded, pendingAdd } from "./continueAfterAdd";
+import {
+  beginAddThenThread,
+  bindPendingAdd,
+  clearPendingAdd,
+  markAdded,
+  pendingAdd,
+} from "./continueAfterAdd";
 
 function thread(
   overrides: Partial<ThreadSummary> & Pick<ThreadSummary, "thread_id" | "workspace_path">,
@@ -150,6 +156,21 @@ describe("continuing after Add project", () => {
     expect(pendingAdd()).toEqual({ added: null, continueInto: expect.any(Function) });
     markAdded(added);
     expect(pendingAdd()?.added).toBe(added);
+  });
+
+  it("belongs to the one Add project opening that followed it", () => {
+    beginAddThenThread(() => true);
+    bindPendingAdd(3);
+    expect(pendingAdd()?.opening).toBe(3);
+    // The same opening again changes nothing.
+    bindPendingAdd(3);
+    expect(pendingAdd()?.opening).toBe(3);
+    // Opening 3 closed unheard; the sidebar opens Add project again: the add
+    // begun for a new thread is over, and the sidebar's add never continues it.
+    bindPendingAdd(4);
+    expect(pendingAdd()).toBeNull();
+    markAdded(project("c", "/code/c"));
+    expect(pendingAdd()).toBeNull();
   });
 
   it("forgets an older wait when a newer one is current", () => {

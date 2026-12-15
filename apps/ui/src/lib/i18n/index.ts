@@ -43,9 +43,11 @@ export const NAMESPACES = [
   "settings",
   "shell",
   "sidebar",
+  "ssh",
   "thread",
   "usage",
   "welcome",
+  "workflows",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 

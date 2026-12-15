@@ -5,7 +5,8 @@ run on a calendar schedule, or whenever an HTTP caller posts to its own secret
 URL. The daemon owns the timer, the journal and the webhook path, so closing the
 app does not stop a task and a restart does not forget it.
 
-Open **Settings → Scheduled tasks** to create one. The list shows the schedule,
+Open **Settings → Scheduled tasks** to create one. For a job with several steps, or one that
+waits for your answer in the middle, use a [workflow](workflows.md). The list shows the schedule,
 the next real run, the last outcome and whether the task is enabled.
 
 ## Schedules

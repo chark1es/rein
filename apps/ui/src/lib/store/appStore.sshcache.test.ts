@@ -1,0 +1,427 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostLoad, HostSummary, ThreadSummary } from "@/gen";
+import type { EventEnvelope, ReadyInfo } from "@/lib/client/types";
+
+type Handlers = {
+  status: Array<(snapshot: unknown) => void>;
+  event: Array<(envelope: EventEnvelope) => void>;
+  ready: Array<(info: ReadyInfo) => void>;
+  available: Array<(version: string | null) => void>;
+  groups: Array<(enabled: boolean) => void>;
+  appearance: Array<(appearance: { color: string | null }) => void>;
+  hostLoad: Array<(load: HostLoad) => void>;
+};
+
+type Body = { type: string; [key: string]: unknown };
+type FakeClient = {
+  name: string;
+  handlers: Handlers;
+  requests: Body[];
+  background: boolean;
+  started: number;
+  stopped: number;
+  [key: string]: unknown;
+};
+
+const fake = vi.hoisted(() => {
+  type Answer = (body: Body) => unknown;
+  const made: FakeClient[] = [];
+  function makeClient(name: string, answer: Answer): FakeClient {
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      groups: [],
+      appearance: [],
+      hostLoad: [],
+    };
+    const requests: Body[] = [];
+    const client = {
+      name,
+      handlers,
+      requests,
+      background: false,
+      started: 0,
+      stopped: 0,
+      request: vi.fn(async (body: Body) => {
+        requests.push(body);
+        return answer(body);
+      }),
+      onStatus: (listener: (snapshot: unknown) => void) => {
+        handlers.status.push(listener);
+        return () => undefined;
+      },
+      onEvent: (listener: (envelope: EventEnvelope) => void) => {
+        handlers.event.push(listener);
+        return () => undefined;
+      },
+      onReady: (listener: (info: ReadyInfo) => void) => {
+        handlers.ready.push(listener);
+        return () => undefined;
+      },
+      onHostUpdateAvailable: (listener: (version: string | null) => void) => {
+        handlers.available.push(listener);
+        return () => undefined;
+      },
+      onHostLoad: (listener: (load: HostLoad) => void) => {
+        handlers.hostLoad.push(listener);
+        return () => undefined;
+      },
+      onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
+        handlers.groups.push(listener);
+        return () => undefined;
+      },
+      onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
+        handlers.appearance.push(listener);
+        return () => undefined;
+      },
+      start() {
+        client.started += 1;
+      },
+      stop() {
+        client.stopped += 1;
+      },
+      seedCursor: () => undefined,
+      cursor: () => ({ journalId: null, seq: 0 }),
+      replayReady(info: ReadyInfo) {
+        for (const listener of handlers.ready) listener(info);
+      },
+      setBackground(on: boolean) {
+        client.background = on;
+      },
+      isBackground: () => client.background,
+      clientMessageIds: true,
+      threadWatch: true,
+      follow: null as (() => readonly string[]) | null,
+      followThreads(provider: () => readonly string[]) {
+        client.follow = provider;
+      },
+    };
+    made.push(client);
+    return client;
+  }
+  const lists: Record<string, unknown[]> = {};
+  const projects: Record<string, unknown[]> = {};
+  const homes: Record<string, string> = {};
+  /** One-off answers to `list_projects`, in order, before the usual one. */
+  const projectAnswers: Record<string, Array<() => unknown>> = {};
+  const answerFor =
+    (name: string): Answer =>
+    (body) => {
+      if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "set_machine_appearance") {
+        return { type: "machine_appearance", appearance: body.appearance };
+      }
+      if (body.type === "list_projects") {
+        const next = projectAnswers[name]?.shift();
+        if (next) return next();
+        return { type: "projects", projects: projects[name] ?? [] };
+      }
+      if (body.type === "browse_directories") {
+        return {
+          type: "directories",
+          listing: { path: homes[name] ?? "/", home: homes[name] ?? null, entries: [], git: false },
+        };
+      }
+      if (body.type === "get_thread") {
+        const summary = (lists[name] ?? []).find(
+          (row) => (row as { thread_id: string }).thread_id === body.thread_id,
+        );
+        if (summary) return { type: "thread", summary, events: [], next_seq: 0, more: false };
+      }
+      return { type: "ok" };
+    };
+  return { made, makeClient, lists, projects, homes, projectAnswers, answerFor };
+});
+
+vi.mock("@/lib/client/config", () => ({
+  createClientFromEnv: () => fake.makeClient("local", fake.answerFor("local")),
+  // Only the desktop's own way in is the loopback connector's (ADR-142).
+  isLoopbackConnector: (client: { name?: string }) => client.name === "local",
+  isMockConnector: () => false,
+  readBootConfig: () => ({
+    remote: false,
+    secure: false,
+    localSecure: false,
+    mock: false,
+    pairing: null,
+    token: "t",
+  }),
+}));
+
+vi.mock("@/lib/platform/phoneStart", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform/phoneStart")>()),
+  needsComputer: () => false,
+}));
+
+import type { ReinClient } from "@/lib/client/client";
+
+type Store = typeof import("./appStore");
+let store: Store;
+
+function host(hostId: string, name = hostId): HostSummary {
+  return {
+    host_id: hostId,
+    name,
+    platform: "linux",
+    online: true,
+    last_seen: "2026-01-01T00:00:00.000Z",
+    harnesses: ["claude_code"],
+    latency_ms: null,
+    path: null,
+    enabled: true,
+  };
+}
+
+function thread(threadId: string, hostId: string, title = threadId): ThreadSummary {
+  return {
+    thread_id: threadId,
+    parent_thread_id: null,
+    host: hostId,
+    harness: "claude_code",
+    title,
+    workspace_path: "~/code",
+    model: "claude-sonnet-4-5",
+    runtime_mode: "approval_required",
+    reasoning_efforts: [],
+    reasoning_efforts_reported: false,
+    models: [],
+    fast: false,
+    tab: "working",
+    placed_by_user: false,
+    pinned: false,
+    snoozed_until: null,
+    last_activity: "2026-01-01T00:00:00.000Z",
+    agent_state: "idle",
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_input_tokens: 0,
+      cost_micros: 0,
+      duration_ms: 0,
+    },
+    unread: false,
+    needs_attention: false,
+    pending_guest_requests: 0,
+    queued_count: 0,
+    section: "active",
+    order_key: "m",
+    pin_order_key: null,
+    settled_at: null,
+    unsettled_at: null,
+    auto_settle: true,
+  } as unknown as ThreadSummary;
+}
+
+function ready(
+  hostId: string,
+  machineId: string | null,
+  alwaysOn: boolean | null = null,
+): ReadyInfo {
+  return {
+    reconnected: false,
+    hosts: [host(hostId)],
+    localHostId: hostId,
+    daemonTimezone: "",
+    threadLifecycle: 3,
+    serverVersion: "test",
+    selfUpdate: null,
+    deviceId: "device_test",
+    daemonMachineId: machineId,
+    journalId: null,
+    snapshotRequired: false,
+    resumedFrom: null,
+    alwaysOn,
+    followedThreads: null,
+    daemonBootId: null,
+  };
+}
+
+function online() {
+  return {
+    status: "online",
+    attempt: 0,
+    transport: "direct",
+    lastConnectedAt: 1,
+    lastEventAt: null,
+    latencyMs: null,
+    error: null,
+  };
+}
+
+function clientNamed(name: string) {
+  const found = fake.made.find((client) => client.name === name);
+  if (!found) throw new Error(`no client ${name}`);
+  return found;
+}
+
+const LAPTOP = "machine:m_laptop";
+const BOX = "ssh:0123456789abcdef";
+
+/** A hello that names its journal, so the device could save it by that key. */
+function journalReady(hostId: string, machineId: string | null, journalId: string): ReadyInfo {
+  return { ...ready(hostId, machineId), journalId };
+}
+
+function connectClient(name: string, info: ReadyInfo): void {
+  const client = clientNamed(name);
+  for (const listener of client.handlers.status) listener(online());
+  for (const listener of client.handlers.ready) listener(info);
+}
+
+async function flush(): Promise<void> {
+  for (let index = 0; index < 30; index += 1) await Promise.resolve();
+  store.flushEvents();
+}
+
+describe("a computer added over SSH is never saved on this device (ADR-142)", () => {
+  let cache: import("./cache/threadCache").ThreadCache;
+
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    const { ThreadCache } = await import("./cache/threadCache");
+    const { memoryBackend } = await import("./cache/backend");
+    cache = new ThreadCache(memoryBackend());
+    store.setThreadCacheForTests(cache);
+    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.laptop = [thread("t_2", "host_laptop", "On the laptop")];
+    fake.lists.box = [thread("t_3", "host_box", "On the SSH computer")];
+    store.startConnection();
+    connectClient("local", journalReady("host_desk", "m_desk", "jrn_desk"));
+    await flush();
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    store.keepMachine(
+      BOX,
+      { name: "box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
+    connectClient("box", journalReady("host_box", null, "jrn_box"));
+    await flush();
+  });
+
+  it("writes no background list of it, while another computer's is saved", async () => {
+    expect(store.getState().elsewhere[BOX]?.threads.t_3?.title).toBe("On the SSH computer");
+    await vi.waitFor(async () => expect(await cache.loadHost("journal:jrn_laptop")).not.toBeNull());
+    expect(await cache.loadHost("journal:jrn_box")).toBeNull();
+  });
+
+  it("neither shows nor writes anything saved while it is in front", async () => {
+    // An older build saved this daemon's list under its journal.
+    await cache.saveHost(null, {
+      hostKey: "journal:jrn_box",
+      journalId: "jrn_box",
+      machineId: null,
+      cursor: 1,
+      threads: [thread("t_old", "host_box", "Saved before")],
+      threadSeqs: {},
+      hosts: [],
+      localHostId: "host_box",
+    });
+    vi.useFakeTimers();
+    try {
+      expect(store.focusMachine(BOX)).toBe(true);
+      // Its hello again in front: nothing saved stands in for its list.
+      (clientNamed("box").replayReady as (info: ReadyInfo) => void)(
+        journalReady("host_box", null, "jrn_box"),
+      );
+      await flush();
+      expect(store.getState().threads.t_old).toBeUndefined();
+      expect(store.getState().savedData).toBeNull();
+      store.store.setState({
+        ...store.getState(),
+        threads: { t_9: thread("t_9", "host_box", "New") },
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+    const saved = await cache.loadHost("journal:jrn_box");
+    expect(saved?.threads.map((row) => row.thread_id)).toEqual(["t_old"]);
+
+    // Remove forgets what the older build left.
+    await store.forgetSavedThreadsOf(BOX);
+    expect(await cache.loadHost("journal:jrn_box")).toBeNull();
+  });
+});
+
+describe("This computer's controls reach this desktop's own daemon alone (ADR-142)", () => {
+  const ADMIN = new Set([
+    "get_network_access",
+    "set_network_access",
+    "create_direct_pairing",
+    "cancel_direct_pairing",
+    "list_direct_devices",
+    "revoke_direct_device",
+  ]);
+  const adminTypes = (name: string) =>
+    clientNamed(name)
+      .requests.filter((body) => ADMIN.has(body.type))
+      .map((body) => body.type);
+
+  beforeEach(async () => {
+    window.localStorage.clear();
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    store.startConnection();
+    connectClient("local", journalReady("host_desk", "m_desk", "jrn_desk"));
+    await flush();
+    store.keepMachine(
+      BOX,
+      { name: "box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    connectClient("box", journalReady("host_box", null, "jrn_box"));
+    await flush();
+    // The desktop shell names the journal its own daemon keeps, and the
+    // local connector's hello names the same one: proven (ADR-142).
+    const own = await import("@/features/remote/ownDaemon");
+    own.setOwnDaemonShellForTests(async () => ({ journal_id: "jrn_desk" }));
+    clientNamed("local").cursor = () => ({ journalId: "jrn_desk", seq: 0 });
+    clientNamed("box").cursor = () => ({ journalId: "jrn_desk", seq: 0 });
+    await own.proveOwnDaemon();
+  });
+
+  it("while an SSH computer is in front, and after this one is back", async () => {
+    const network = await import("@/features/remote/networkAccessStore");
+    network.resetNetworkAccessStoreForTests();
+    const all = async () => {
+      await network.loadNetworkAccess();
+      await network.setNetworkAccess(true);
+      await network.createDirectPairing([]);
+      await network.loadDirectDevices();
+      await network.revokeDirectDevice("ab".repeat(32));
+      await network.cancelDirectPairing();
+    };
+    expect(store.focusMachine(BOX)).toBe(true);
+    expect(network.localClient()).toBe(clientNamed("local"));
+    await all();
+    expect(store.focusMachine("local")).toBe(true);
+    await all();
+    expect(adminTypes("box")).toEqual([]);
+    expect(adminTypes("local")).toHaveLength(12);
+  });
+
+  it("asks nothing when this desktop's own daemon is not connected", async () => {
+    const network = await import("@/features/remote/networkAccessStore");
+    network.resetNetworkAccessStoreForTests();
+    expect(store.focusMachine(BOX)).toBe(true);
+    store.releaseMachine("local");
+    expect(network.localClient()).toBeNull();
+    expect(await network.setNetworkAccess(true)).toBe(false);
+    expect(await network.createDirectPairing([])).toBeNull();
+    expect(adminTypes("box")).toEqual([]);
+  });
+});

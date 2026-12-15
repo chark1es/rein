@@ -6,7 +6,14 @@ import {
   noteHostLoadConnection,
   wireHostLoad,
 } from "@/features/hostLoad/hostLoadStore";
-import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
+import {
+  chooserClosedByDraft,
+  chooserOpened,
+  reportAdded,
+  reportAddOpened,
+  reportChooser,
+} from "@/features/newThread/chooserOutcome";
+import { bindPendingAdd, clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
   clearActiveRemote,
@@ -119,6 +126,7 @@ import {
   readMachineColors,
   scopedThreadId,
   splitThreadId,
+  sshIdOf,
   writeAlwaysOn,
   writeLastNewThreadMachine,
   writeMachineColor,
@@ -1064,6 +1072,7 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     // The chooser lists every connected computer's projects (ADR-134): the
     // computer is chosen with the project, so nothing moves to the front
     // before the person picks one.
+    chooserOpened();
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
     return true;
   }
@@ -1078,6 +1087,12 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     newThreadChooserOpen: false,
     paletteOpen: false,
   } as const;
+  // A draft opened over the chooser closes it: unless the chooser itself
+  // picked it, that is no pick (ADR-154).
+  const placed = (): true => {
+    if (state.ui.newThreadChooserOpen) chooserClosedByDraft();
+    return true;
+  };
   if (state.focus !== null) {
     const place = draftPlaceOf(preset, state);
     if (place === null) {
@@ -1092,7 +1107,7 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
       // move the front again under the draft (ADR-134).
       if (!moveFrontNow(place.machine, { ui: { ...open, newThreadPreset: target } })) return false;
       writeLastNewThreadMachine(place.machine);
-      return true;
+      return placed();
     }
     if (chosen) {
       // On the computer in front: the same choice, in one update, so a
@@ -1104,11 +1119,11 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
         chosenMachine: null,
         ui: { ...state.ui, ...open, newThreadPreset: target },
       });
-      return true;
+      return placed();
     }
   }
   setUi({ ...open, newThreadPreset: target });
-  return true;
+  return placed();
 }
 
 /**
@@ -1206,7 +1221,12 @@ export function openNewChat(
   return openNewThreadOn(place, { places, ...carried?.(place.machine) });
 }
 
+/**
+ * Closes the project chooser. A close that follows a pick reports nothing
+ * new: the pick already said what happened (`reportChooser`).
+ */
 export function closeNewThreadChooser(): void {
+  reportChooser({ kind: "dismissed" });
   setUi({ newThreadChooserOpen: false });
 }
 
@@ -1229,8 +1249,19 @@ export function openAddProject(): void {
   const state = getState();
   const inUse = machineInUse(state);
   if (inUse !== null && inUse !== state.focus) moveFrontNow(inUse, { park: true });
+  // Each opening is its own: an add begun for a new thread belongs to this
+  // one, and a capture waiting through it hears which opening it is
+  // (ADR-154), so a later, separate add never continues either.
+  addProjectOpenings += 1;
+  addProjectOpening = addProjectOpenings;
+  bindPendingAdd(addProjectOpening);
+  reportAddOpened(addProjectOpening);
   setUi({ addProjectOpen: true, paletteOpen: false });
 }
+
+/** How many times Add project opened, and which opening is showing. */
+let addProjectOpenings = 0;
+let addProjectOpening = 0;
 
 /**
  * Closes Add project. An add made to start a thread ("Add project…" in the
@@ -1240,21 +1271,25 @@ export function openAddProject(): void {
  * underneath opens again.
  */
 export function closeAddProject(): void {
+  const opening = addProjectOpening;
   setUi({ addProjectOpen: false });
   const waiting = pendingAdd();
   if (waiting) {
     clearPendingAdd(waiting);
-    if (waiting.added) {
+    if (waiting.added && waiting.opening === opening) {
       forgetParked();
-      waiting.continueInto({
+      const opened = waiting.continueInto({
         host: waiting.added.host,
         workspace: waiting.added.path,
         machine: waiting.machine ?? null,
       });
+      // Said explicitly, for a capture waiting on the chooser (ADR-154).
+      reportAdded(opening, opened ? getState().ui.newThreadPreset : null);
       return;
     }
   }
   returnToParked();
+  reportAdded(opening, null);
 }
 
 export function closeNewThread(): void {
@@ -2157,7 +2192,7 @@ function withMachineInfo(
   const next: MachineInfo = {
     key,
     name,
-    kind: machineId === null ? "local" : "account",
+    kind: machineId !== null ? "account" : sshIdOf(key) !== null ? "ssh" : "local",
     machineId,
     alwaysOn:
       patch.alwaysOn !== undefined
@@ -2594,7 +2629,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
  * (ADR-094). Its logs are saved by the usual path while it is in front.
  */
 async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Promise<void> {
-  const cache = savedThreads();
+  const cache = cacheFor(key);
   const info = entry.ready;
   const slice = getState().elsewhere[key];
   if (!cache || !info || !slice) return;
@@ -2624,7 +2659,7 @@ async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Pr
 
 /** A background computer's saved list, shown while it connects; its cursor seeds the subscribe. */
 async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<CursorSeed | null> {
-  const cache = savedThreads();
+  const cache = cacheFor(key);
   const target = cacheTargetFor(key);
   if (!cache || target === null) return null;
   let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
@@ -2655,6 +2690,36 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
   return found.journalId ? { journalId: found.journalId, seq: found.cursor } : null;
 }
 
+/**
+ * The saved-threads store for `key`'s threads: none for a computer added over
+ * SSH, whose threads are never read from or written to this device (ADR-142),
+ * whether it is in front or in the background. A save is keyed by the
+ * daemon's journal, so without this a background list or a transcript in
+ * front would still reach it, and outlive Remove.
+ */
+function cacheFor(key: MachineKey | null): ThreadCache | null {
+  return sshIdOf(key) !== null ? null : savedThreads();
+}
+
+/** The saved-threads store for the connection in front (see {@link cacheFor}). */
+function frontCache(): ThreadCache | null {
+  const key = client ? (clientKeys.get(client) ?? getState().focus) : getState().focus;
+  return cacheFor(key);
+}
+
+/**
+ * Forgets what this device saved of `key`'s daemon, by the journal its hello
+ * named: Remove on a computer added over SSH leaves nothing of it behind,
+ * whatever an older build saved (ADR-142).
+ */
+export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
+  const cache = savedThreads();
+  const info = key === getState().focus ? frontReady : background.get(key)?.ready;
+  if (!cache || !info) return;
+  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  if (hostKey !== null) await cache.clearHost(hostKey).catch(() => undefined);
+}
+
 /** Where a computer's threads are saved on this device (ADR-094). */
 function cacheTargetFor(key: MachineKey): string | null {
   if (isDemoMode()) return null;
@@ -2662,6 +2727,9 @@ function cacheTargetFor(key: MachineKey): string | null {
   if (config.mock) return null;
   const machine = machineIdOf(key);
   if (machine) return `machine:${machine}`;
+  // A computer added over SSH is never this device's own pairing; its
+  // threads are not saved here (ADR-142).
+  if (sshIdOf(key) !== null) return null;
   if (config.pairing) return null;
   if (config.localSecure) {
     const pin = pinnedDaemonKey();
@@ -3375,7 +3443,7 @@ async function showSavedThreads(
   app: ReinClient,
   target: string | null,
 ): Promise<CursorSeed | null> {
-  const cache = savedThreads();
+  const cache = frontCache();
   if (!cache || target === null) return null;
   let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
   try {
@@ -3417,12 +3485,12 @@ function shownHostKey(): string | null {
 
 /** Whether a saved log for `threadId` may exist and was not looked for yet. */
 function mayHaveSavedLog(threadId: ThreadId): boolean {
-  return savedThreads() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
+  return frontCache() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
 }
 
 /** Puts `threadId`'s saved log on screen, marked as not yet caught up. */
 async function showSavedLog(threadId: ThreadId): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   const hostKey = shownHostKey();
   savedLogLookups.add(threadId);
   if (!cache || hostKey === null) return;
@@ -3524,7 +3592,7 @@ function adoptLiveHost(info: ReadyInfo): void {
 
 /** Shows `hostKey`'s saved list while the live one is on its way (rule A holds: hello named it). */
 async function showSavedHost(hostKey: string): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   if (!cache) return;
   let saved: Awaited<ReturnType<ThreadCache["loadHost"]>>;
   try {
@@ -3569,7 +3637,7 @@ function forgetRefusedHost(app: ReinClient): void {
  * showing saved data has nothing new to write.
  */
 async function saveToCache(): Promise<void> {
-  const cache = savedThreads();
+  const cache = frontCache();
   const hostKey = liveHostKey;
   const app = client;
   if (!cache || hostKey === null || app === null) return;

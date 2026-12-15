@@ -21,6 +21,7 @@ import {
 } from "@/features/updates/appUpdateStore";
 import type { Namespace } from "@/lib/i18n";
 import {
+  closeAddProject,
   closeNewThreadChooser,
   closePalette,
   closeShortcuts,
@@ -377,17 +378,15 @@ export function GuestShareDialog() {
 /**
  * Stays unmounted until opened, then remains mounted across close and layout
  * breakpoint changes so close cleanup (`cloneDialogShown(false)`,
- * `detachImport()`) and in-flight work follow ADR-134 rule 4.
+ * `detachImport()`) and in-flight work follow ADR-134 rule 4. The loading
+ * and failed frames close through `closeAddProject` like the dialog itself,
+ * so a new thread or capture waiting on this opening hears that it closed
+ * (ADR-154).
  */
 export function AddProjectDialog() {
   const open = useApp((state) => state.ui.addProjectOpen);
   return (
-    <LazyModalOverlay
-      pane={addProjectDialog}
-      props={{}}
-      open={open}
-      onClose={() => setUi({ addProjectOpen: false })}
-    />
+    <LazyModalOverlay pane={addProjectDialog} props={{}} open={open} onClose={closeAddProject} />
   );
 }
 

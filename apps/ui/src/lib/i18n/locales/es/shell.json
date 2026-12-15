@@ -386,6 +386,10 @@
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
     },
+    "workflowsUnsupported": {
+      "message": "Este ordenador no puede ejecutar flujos de trabajo.",
+      "hint": "Actualiza rein en ese ordenador para usar flujos de trabajo."
+    },
     "threadSearchUnsupported": {
       "message": "Este daemon no puede buscar en los mensajes.",
       "hint": "Actualiza rein en esa máquina para buscar en el texto de los mensajes y en las pull requests vinculadas."
@@ -426,6 +430,9 @@
       "message": "Este ordenador todavía no puede mostrar dispositivos.",
       "hint": "Actualiza rein en ese ordenador para ver sus simuladores, emuladores y teléfonos Android."
     }
+  },
+  "workflowAsk": {
+    "title": "{{workflow}} te necesita"
   },
   "notifications": {
     "untitledThread": "Un hilo",
@@ -717,5 +724,30 @@
     "failedOn_one": "{{count, number}} hilo de {{computer}} no cambió.",
     "failedOn_many": "{{count, number}} hilos de {{computer}} no cambiaron.",
     "failedOn_other": "{{count, number}} hilos de {{computer}} no cambiaron."
+  },
+  "capture": {
+    "attached": "Ventana adjuntada",
+    "attachedFrom": "Ventana de {{app}} adjuntada",
+    "textNotPermitted": "El texto de la aplicación necesita el permiso de Accesibilidad, así que solo se adjuntó la imagen.",
+    "textUnavailable": "No se pudo leer texto de esa ventana, así que solo se adjuntó la imagen.",
+    "notAttached": "Captura no adjuntada",
+    "noDraft": "No se eligió ningún proyecto a tiempo.",
+    "computerChanged": "El ordenador o el host al que iba cambió o se desconectó.",
+    "trayFull": "El borrador ya tiene todos los adjuntos que admite.",
+    "pickProject": "Elige un proyecto para la ventana capturada",
+    "openSettings": "Ajustes",
+    "errors": {
+      "own_window": "Cambia a la ventana que quieras y pulsa el atajo.",
+      "no_window": "No había ninguna ventana al frente que capturar.",
+      "screen_permission": "rein necesita el permiso de Grabación de pantalla para capturar ventanas.",
+      "unsupported": "Este ordenador no puede capturar ventanas.",
+      "failed": "No se pudo capturar la ventana.",
+      "turned_off": "La captura de ventanas se desactivó, así que no se adjuntó nada."
+    },
+    "dismissed": "El selector de proyectos se cerró sin elegir ninguno.",
+    "turnedOff": "La captura de ventanas se desactivó.",
+    "missedStart": "rein no estaba listo cuando empezó la captura, así que no sabe a qué borrador pertenece.",
+    "draftNotReady": "El borrador aún se estaba abriendo. Inténtalo de nuevo.",
+    "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
   }
 }

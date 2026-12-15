@@ -1,0 +1,105 @@
+{
+  "title": "ワークフロー",
+  "loading": "ワークフローを読み込み中",
+  "lead": "次のフォルダーの TOML ファイルから複数ステップの実行を行います：",
+  "unsupported": {
+    "title": "このコンピューターではワークフローを実行できません",
+    "body": "ワークフローを実行するには、このコンピューターの rein を更新してください。"
+  },
+  "error": {
+    "title": "ワークフローを読み込めませんでした"
+  },
+  "off": {
+    "title": "このコンピューターではワークフローがオフです",
+    "body": "ワークフローはエージェントのターン、シェルコマンド、あなたへの質問をつなぎ、再起動後も続きから進みます。ここか、このコンピューターへのフルアクセスを持つデバイスの「設定 → Labs」でオンにしてください。",
+    "folder": "定義の保存先",
+    "turnOn": "ワークフローをオンにする",
+    "askAdmin": "このコンピューターへのフルアクセスを持つ人にオンにしてもらってください。"
+  },
+  "asks": {
+    "title": "あなたの対応が必要",
+    "label": "{{workflow}} からの質問",
+    "from": "{{workflow}} からの質問",
+    "openRun": "実行を開く",
+    "viewOnly": "このデバイスでは実行を表示できますが、回答はできません。",
+    "offline": "回答するには再接続してください。それまで実行は待機します。"
+  },
+  "definitions": {
+    "title": "定義",
+    "empty": "ワークフローはまだありません。",
+    "emptyHint": "上のフォルダーに .toml ファイルを追加すると、保存した時点でここに表示されます。例は docs/workflows.md にあります。",
+    "cannotRun": "実行できません",
+    "steps_other": "{{count, number}} ステップ",
+    "webhook": "Webhook",
+    "concurrency_other": "同時に {{count, number}} 件",
+    "active_other": "実行中 {{count, number}} 件",
+    "activeQueued": "実行中 {{active, number}} 件、待機中 {{queued, number}} 件",
+    "version": "v{{version}}",
+    "run": "実行",
+    "scheduleIn": "{{schedule}}（{{zone}}）"
+  },
+  "webhook": {
+    "show": "Webhook",
+    "hint": "このパスを知っている人は誰でも実行を開始できます。外部から届くようにするには、このコンピューターの待ち受けアドレスの前にトンネルかプロキシを置いてください。",
+    "copy": "コピー",
+    "rotate": "再発行",
+    "copied": "Webhook のパスをコピーしました",
+    "copyFailed": "Webhook のパスをコピーできませんでした"
+  },
+  "start": {
+    "label": "{{workflow}} を開始",
+    "optional": "（任意）",
+    "note": "値はシェルのステップに環境変数として渡され、コマンドの文字列にはなりません。",
+    "cancel": "キャンセル",
+    "submit": "実行を開始"
+  },
+  "runs": {
+    "title": "最近の実行",
+    "empty": "実行はまだありません。",
+    "atStep": "{{step}} を実行中"
+  },
+  "run": {
+    "title": "実行",
+    "missing": "この実行はこのコンピューターにありません",
+    "started": "{{when}}に開始",
+    "retry": "ステップを再試行",
+    "cancel": "実行をキャンセル",
+    "steps": "ステップ",
+    "payload": "入力データ",
+    "answered": "回答: {{choice}}",
+    "exitCode": "終了コード {{code}}",
+    "openThread": "スレッドを開く",
+    "showOutput": "出力を表示",
+    "hideOutput": "出力を隠す"
+  },
+  "status": {
+    "queued": "待機中",
+    "running": "実行中",
+    "waiting": "対応が必要",
+    "succeeded": "完了",
+    "stopped": "停止",
+    "failed": "失敗",
+    "cancelled": "キャンセル済み"
+  },
+  "stepStatus": {
+    "pending": "未到達",
+    "running": "実行中",
+    "waiting": "あなたの回答待ち",
+    "succeeded": "完了",
+    "skipped": "スキップ",
+    "failed": "失敗",
+    "interrupted": "中断",
+    "cancelled": "キャンセル済み"
+  },
+  "trigger": {
+    "manual": "手動で開始",
+    "schedule": "スケジュール",
+    "webhook": "Webhook から"
+  },
+  "kind": {
+    "agent": "エージェント",
+    "shell": "シェル",
+    "ask": "質問",
+    "stop": "停止"
+  }
+}

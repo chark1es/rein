@@ -18,9 +18,11 @@ import type enSecrets from "./locales/en/secrets.json";
 import type enSettings from "./locales/en/settings.json";
 import type enShell from "./locales/en/shell.json";
 import type enSidebar from "./locales/en/sidebar.json";
+import type enSsh from "./locales/en/ssh.json";
 import type enThread from "./locales/en/thread.json";
 import type enUsage from "./locales/en/usage.json";
 import type enWelcome from "./locales/en/welcome.json";
+import type enWorkflows from "./locales/en/workflows.json";
 
 // Message keys are checked against the English catalogue: a missing or
 // misspelled key is a type error.
@@ -46,9 +48,11 @@ declare module "i18next" {
       settings: typeof enSettings;
       shell: typeof enShell;
       sidebar: typeof enSidebar;
+      ssh: typeof enSsh;
       thread: typeof enThread;
       usage: typeof enUsage;
       welcome: typeof enWelcome;
+      workflows: typeof enWorkflows;
     };
     returnNull: false;
   }

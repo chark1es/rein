@@ -19,7 +19,10 @@
 
 import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
 
-/** `local` for this device's own way in, `machine:<id>` for a computer on the account. */
+/**
+ * `local` for this device's own way in, `machine:<id>` for a computer on the
+ * account, `ssh:<id>` for one the desktop added over SSH (ADR-142).
+ */
 export type MachineKey = string;
 
 /** The desktop's own daemon, or the phone's direct pairing or daemon URL. */
@@ -27,6 +30,16 @@ export const LOCAL_MACHINE: MachineKey = "local";
 
 export function machineKeyFor(machineId: string): MachineKey {
   return `machine:${machineId}`;
+}
+
+/** A computer the desktop added over SSH (ADR-142), by the shell's id for it. */
+export function sshMachineKey(id: string): MachineKey {
+  return `ssh:${id}`;
+}
+
+/** The shell's id of a computer added over SSH, or null for any other key. */
+export function sshIdOf(key: MachineKey | null): string | null {
+  return key?.startsWith("ssh:") ? key.slice("ssh:".length) : null;
 }
 
 /** The rein-connect machine id a key names, or null for this device's own way in. */
@@ -39,7 +52,7 @@ export type MachineInfo = {
   key: MachineKey;
   /** Connect's name for it; for `local`, the daemon's own host name once known. */
   name: string;
-  kind: "local" | "account";
+  kind: "local" | "account" | "ssh";
   /** The rein-connect machine id, when it has one. */
   machineId: string | null;
   /**

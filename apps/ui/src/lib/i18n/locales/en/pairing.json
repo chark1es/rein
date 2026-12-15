@@ -149,6 +149,11 @@
       "tokenPlaceholder": "64-character hex token",
       "connect": "Connect",
       "saving": "Saving the pairing…"
+    },
+    "ssh": {
+      "heading": "Over SSH",
+      "action": "Add over SSH",
+      "hint": "A computer you reach with ssh. rein installs itself there and connects through a tunnel."
     }
   },
   "approve": {

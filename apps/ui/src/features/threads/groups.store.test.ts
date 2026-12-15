@@ -93,7 +93,17 @@ const fake = vi.hoisted(() => {
     return client as unknown as FakeClient;
   }
   const toasts: Array<{ title: string; description?: string }> = [];
-  return { made, lists, overrides, makeClient, toasts };
+  /** How the Add project dialog's code arrives: never, or as a failed chunk. */
+  const addProject = { load: "hang" as "hang" | "fail" };
+  return { made, lists, overrides, makeClient, toasts, addProject };
+});
+
+// The Add project dialog's code never arrives, or fails: the real lazy
+// wrapper shows its loading or failed frame, which is what is tested.
+vi.mock("@/features/projects/AddProjectDialog", async () => {
+  if (fake.addProject.load === "fail") throw new Error("chunk failed");
+  await new Promise(() => undefined);
+  return {};
 });
 
 vi.mock("@/lib/toast", async (importOriginal) => {
@@ -1265,5 +1275,158 @@ describe("thread group writes across computers (ADR-145)", () => {
     await groups.pinThreadGroup(group(), group().members, true);
     expect(groups.pendingGroupWrites()).toEqual([]);
     expect(groups.pendingRetries()).toBe(0);
+  });
+
+  describe("a window capture waiting on the real chooser (ADR-154)", () => {
+    const added = {
+      id: "p_new",
+      host: "host_desk",
+      path: "/home/desk/new",
+      name: "new",
+      created_at: "2026-12-14T08:00:00Z",
+      git: true,
+    };
+
+    /** The real chooser, open for a capture that found no draft; and its wait. */
+    async function waitOnChooser() {
+      const target = await import("@/features/capture/target");
+      const [{ ensureNamespaces }, { PANE_NAMESPACES }] = await Promise.all([
+        import("@/lib/i18n"),
+        import("@/components/shell/lazyPanes"),
+      ]);
+      await ensureNamespaces(PANE_NAMESPACES.newThreadView);
+      const { ProjectChooser } = await import("@/features/newThread/ProjectChooser");
+      let result: Awaited<ReturnType<typeof target.waitForChosenDraft>> | null = null;
+      const wait = target
+        .waitForChosenDraft(() => store.openNewThread(), 60_000)
+        .then((value) => {
+          result = value;
+          return value;
+        });
+      render(createElement(ProjectChooser));
+      /** A slot for `selection`, once its draft can take files. */
+      const slotFor = (trayKey: string, selection: object | null | undefined) =>
+        target.registerCaptureSlot({
+          trayKey,
+          host: "host_desk",
+          enabled: true,
+          reason: null,
+          selection: selection ?? null,
+          ready: true,
+        });
+      return { target, wait, slotFor, result: () => result };
+    }
+
+    it("carries on through the real Add project… row into the new project's draft", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add project…"));
+      });
+      await settle();
+      // The chooser closed and Add project opened, in separate updates.
+      expect(store.getState().ui.newThreadChooserOpen).toBe(false);
+      expect(store.getState().ui.addProjectOpen).toBe(true);
+      const { markAdded } = await import("@/features/newThread/continueAfterAdd");
+      markAdded(added as never, store.getState().focus);
+      store.closeAddProject();
+      await settle();
+      const draft = store.getState().ui.newThreadPreset;
+      expect(draft).toMatchObject({ host: "host_desk", workspace: "/home/desk/new" });
+      slotFor("tray-new", draft);
+      const result = await wait;
+      expect("slot" in result && result.slot.trayKey).toBe("tray-new");
+      target.resetCaptureSlots();
+    });
+
+    it("does not count a draft another screen opened as the pick", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      // Another screen opens a draft while the chooser is up.
+      store.openNewThreadOn({
+        machine: store.getState().focus ?? "local",
+        host: "host_desk",
+        workspace: "/home/desk/other",
+      });
+      await settle();
+      slotFor("tray-other", store.getState().ui.newThreadPreset);
+      // It closed the chooser without the chooser picking it: no pick.
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
+
+    it("ends the wait on Escape in the real chooser", async () => {
+      const { target, wait, result } = await waitOnChooser();
+      await settle();
+      expect(result()).toBeNull();
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
+
+    it("takes the project picked in the real chooser", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      const rows = screen.getAllByRole("option");
+      const project = rows.find((row) => !/Add project|chat/i.test(row.textContent ?? ""));
+      if (!project) throw new Error("no project row");
+      await act(async () => {
+        fireEvent.click(project);
+      });
+      await settle();
+      slotFor("tray-picked", store.getState().ui.newThreadPreset);
+      const result = await wait;
+      expect("slot" in result && result.slot.trayKey).toBe("tray-picked");
+      target.resetCaptureSlots();
+    });
+
+    // The sidebar's own add later on: Add project opens again and adds a
+    // project, as the dialog does once its code is in.
+    async function addFromSidebar() {
+      const { markAdded } = await import("@/features/newThread/continueAfterAdd");
+      store.openAddProject();
+      markAdded(added as never, store.getState().focus);
+      store.closeAddProject();
+      await settle();
+    }
+
+    for (const frame of ["loading", "failed"] as const) {
+      it(`attaches nothing to a later sidebar add after Escape in Add project's ${frame} frame`, async () => {
+        fake.addProject.load = frame === "loading" ? "hang" : "fail";
+        const { target, wait, slotFor, result } = await waitOnChooser();
+        const { AddProjectDialog } = await import("@/components/shell/lazyDialogs");
+        render(createElement(AddProjectDialog));
+        await act(async () => {
+          fireEvent.click(screen.getByText("Add project…"));
+        });
+        await settle();
+        expect(store.getState().ui.addProjectOpen).toBe(true);
+        // The real lazy wrapper's frame, not the dialog: its code never came.
+        const dialog = await screen.findByRole("dialog");
+        if (frame === "failed") await screen.findByRole("button", { name: /retry/i });
+        fireEvent.keyDown(dialog, { key: "Escape" });
+        await settle();
+        expect(store.getState().ui.addProjectOpen).toBe(false);
+        expect(await wait).toEqual({ ended: "dismissed" });
+        // Within the capture's two minutes, the sidebar adds another project.
+        await addFromSidebar();
+        const draft = store.getState().ui.newThreadPreset;
+        if (draft) slotFor("tray-sidebar", draft);
+        await settle();
+        expect(result()).toEqual({ ended: "dismissed" });
+        // And the earlier "Add project…" never opens a draft for that add.
+        expect(store.getState().ui.newThreadOpen).toBe(false);
+        target.resetCaptureSlots();
+        fake.addProject.load = "hang";
+      });
+    }
+
+    it("ends the wait when Add project closes without a project", async () => {
+      const { target, wait } = await waitOnChooser();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add project…"));
+      });
+      await settle();
+      store.closeAddProject();
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
   });
 });

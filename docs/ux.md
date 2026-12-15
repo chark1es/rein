@@ -44,6 +44,7 @@ The web app serves every route under `/app/`; the desktop and phone apps serve t
 | Usage | `/usage` | Tokens, cost, speed, account limits ([metering.md](metering.md)). |
 | Memory | `/memory` | Cross-harness memory, while that Labs feature is on ([memory.md](memory.md)). |
 | MCP servers and skills | `/library`, `/library/skills` | Shared tools ([mcp.md](mcp.md), [skills.md](skills.md)); reached from Settings → Tools. |
+| Workflows | `/library/workflows`, `/library/workflows/runs/:runId` | Multi-step runs and their questions, while that Labs feature is on ([workflows.md](workflows.md)); reached from Settings → Tools. |
 | Settings | `/settings/:section` | `general`, `appearance`, `notifications`, `chat`, `shortcuts`, `threads`, `schedules`, `source-control`; for machines `hosts` (Hosts & devices, also at `/hosts`), `harnesses`, `worktrees`, `providers`, `resume`, `forges`, `memory`, `labs`; for the account `account`, `access`. |
 | Code check | `/pairing` | Compare and confirm a pairing code ([mobile.md](mobile.md)). |
 | Add a computer | `/add` | rein-connect first, then a QR, link or code (ADR-083). |

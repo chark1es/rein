@@ -19,6 +19,7 @@ import {
 } from "@/components/shell/lazyDialogs";
 import {
   AddComputerPage,
+  AddSshPage,
   ApproveComputerPage,
   IdePane,
   IssuesPage,
@@ -44,6 +45,7 @@ import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
+import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
@@ -52,6 +54,7 @@ import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
+import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -88,7 +91,7 @@ function Surface({ surface, path }: { surface: string; path: string }) {
     case "pairing":
       return <PairingPage />;
     case "add":
-      return <AddComputerPage />;
+      return path === "/add/ssh" ? <AddSshPage /> : <AddComputerPage />;
     case "welcome":
       return <WelcomePage />;
     case "approve":
@@ -130,6 +133,8 @@ export function AppShell() {
   // Closing the desktop window only hides or minimizes it; Ctrl+Q quits on
   // Windows and Linux, where there is no app menu to carry it.
   useDesktopQuitShortcut();
+  // The desktop shell's window captures land in the draft on screen (ADR-154).
+  useWindowCapture();
   useUnreadTabTitle();
   // A fresh desktop install opens the Welcome page once (ADR-116).
   useFirstRunWelcome();
@@ -162,6 +167,9 @@ function ShellLayout() {
     // Memory's entry points appear once the daemon says it has memory and
     // Labs → Memory is on; the settings read after each handshake says both.
     ensureMemoryEvents();
+    // Workflow questions raise a notification and a count while the page is
+    // closed (ADR-152); the settings read after each handshake gates them.
+    ensureWorkflowEvents();
   }, []);
   // Every connected computer's projects load as it connects and stay loaded
   // (ADR-134), whether or not the sidebar is open: the thread header and the
