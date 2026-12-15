@@ -629,6 +629,65 @@ async fn a_remote_childs_approval_is_answered_from_the_parent_card() {
     b.stop().await;
 }
 
+/// A local child that delegates to another computer: the remote
+/// grandchild's hand asks on the root too, stays answerable after the local
+/// child in between finished, and an answer from the root reaches it.
+#[tokio::test]
+async fn a_remote_grandchilds_approval_is_answered_from_the_root_after_its_parent_ends() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = create_parent(&b, workspace.path()).await;
+    // The local child asks once and waits, so it is still running when its
+    // own subagent asks.
+    let mut local = spawn_on(&root, "host_laptop", HarnessKind::Opencode, "split it");
+    local.workspace = None;
+    let child = b.subagents.spawn(local).await.expect("local child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let grandchild = b
+        .subagents
+        .spawn(spawn_on(
+            &child_thread,
+            "host_studio",
+            HarnessKind::Opencode,
+            "ask first",
+        ))
+        .await
+        .expect("grandchild on Studio");
+    let id = grandchild.subagent_id.clone();
+    let remote_thread = grandchild.child_thread_id.clone().expect("remote thread");
+
+    // It asks on the local child's thread and on the root.
+    let on_child = wait_for_parent_card(&b.manager, &child_thread, &id).await;
+    let on_root = wait_for_parent_card(&b.manager, &root, &id).await;
+    assert_ne!(on_child, on_root);
+
+    // The local child in between ends; the grandchild still waits.
+    b.subagents.cancel(&child.subagent_id).await.expect("stop the child");
+    wait_for(&b.subagents, &child.subagent_id, "the child ended", |view| {
+        view.is_terminal()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(resolved(&b.manager, &root, Some(&on_root)).await, 0);
+    assert_eq!(resolved(&b.manager, &child_thread, Some(&on_child)).await, 0);
+
+    // Answered from the root: it reaches Studio, and every copy comes down.
+    b.manager
+        .respond_approval(&root, &on_root, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer from the root");
+    wait_resolved(&a.manager, &remote_thread, None).await;
+    wait_resolved(&b.manager, &root, Some(&on_root)).await;
+    wait_resolved(&b.manager, &child_thread, Some(&on_child)).await;
+    wait_for(&b.subagents, &id, "running again", |view| {
+        view.state == SubagentState::Running
+    })
+    .await;
+
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn a_remote_childs_question_is_answered_from_the_parent_card() {
     let (a, b, _a_dir, _b_dir) = pair().await;

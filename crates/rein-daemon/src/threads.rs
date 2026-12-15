@@ -5968,6 +5968,9 @@ impl ThreadManager {
         let now = self.now();
         let mut domain = Vec::new();
         let mut wire = Vec::new();
+        // Copies on the ancestors to take down, and new hands to mirror up.
+        let mut withdrawn: Vec<ForwardedApproval> = Vec::new();
+        let mut forwards: Vec<ForwardedRequest> = Vec::new();
         let gone: Vec<(String, ApprovalKind)> = record
             .pending_approvals
             .iter()
@@ -5980,7 +5983,9 @@ impl ThreadManager {
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         for (approval_id, kind) in gone {
-            record.pending_approvals.remove(&approval_id);
+            if let Some(pending) = record.pending_approvals.remove(&approval_id) {
+                withdrawn.extend(pending.forward.into_iter().chain(pending.also));
+            }
             domain.push(if kind == ApprovalKind::Question {
                 ThreadEvent::QuestionAnswered { at: now }
             } else {
@@ -5993,16 +5998,44 @@ impl ThreadManager {
                 by_device: None,
             });
         }
+        // When this thread is itself a subagent's, a hand its remote child
+        // raises asks on every ancestor too, as a local child's does: each
+        // copy points back at the cue here, which answers over the peer link.
+        let grandparent = record.meta.parent_thread_id.clone();
         for cue in cues {
             let approval_id = remote_cue_id(&cue.approval_id);
             if record.pending_approvals.contains_key(&approval_id) {
                 continue;
             }
+            let asker = cue
+                .native_subagent
+                .clone()
+                .or_else(|| cue.subagent_id.as_ref().map(|id| id.as_str().to_owned()));
+            let forward = grandparent.as_ref().map(|grandparent| ForwardedApproval {
+                thread_id: grandparent.clone(),
+                approval_id: approval_cue_id(),
+            });
+            if let Some(copy) = &forward {
+                forwards.push(ForwardedRequest {
+                    parent_thread_id: copy.thread_id.clone(),
+                    parent_approval_id: copy.approval_id.clone(),
+                    child_thread_id: parent_thread_id.clone(),
+                    child_approval_id: approval_id.clone(),
+                    provider_id: cue.approval_id.clone(),
+                    subagent_id: Some(subagent.clone()),
+                    kind: cue.kind,
+                    prompt: cue.prompt.clone(),
+                    options: cue.options.clone(),
+                    questions: cue.questions.clone(),
+                    generation: 0,
+                    native_subagent: asker.clone(),
+                });
+            }
             record.pending_approvals.insert(
                 approval_id.clone(),
                 PendingApproval {
                     kind: cue.kind,
-                    forward: None,
+                    forward,
                     mirror: false,
                     also: Vec::new(),
                     provider_id: cue.approval_id.clone(),
@@ -6028,10 +6061,7 @@ impl ThreadManager {
                 // Names the subagent nested in the remote child that asked
                 // (its harness's own by task id, or a rein one by subagent
                 // id); the card finds its title in the child's nested rows.
-                native_subagent: cue
-                    .native_subagent
-                    .clone()
-                    .or_else(|| cue.subagent_id.as_ref().map(|id| id.as_str().to_owned())),
+                native_subagent: asker,
                 questions: cue.questions.clone(),
                 kind: cue.kind,
                 prompt: format!("[Subagent] {}", cue.prompt),
@@ -6041,7 +6071,15 @@ impl ThreadManager {
         if wire.is_empty() {
             return Ok(());
         }
-        self.inner.emit(&mut record, domain, wire).await.map(|_| ())
+        self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        for copy in withdrawn {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
+        for request in forwards {
+            self.inner.forward_approval(request).await;
+        }
+        Ok(())
     }
 
     /// Sends an answer to the computer whose subagent asked, then takes the
@@ -6082,7 +6120,13 @@ impl ThreadManager {
             option_id,
             by_device,
         }];
-        self.inner.emit(&mut record, domain, wire).await.map(|_| ())
+        self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        // Its copies on the ancestors come down with it.
+        for copy in pending.forward.into_iter().chain(pending.also) {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
+        Ok(())
     }
 
     /// Attaches thread worktree creation. Called once by daemon assembly; a
@@ -6892,6 +6936,21 @@ impl ThreadManager {
         parent_thread_id: &ThreadId,
         child_thread_id: &ThreadId,
     ) -> Result<(), ManagerError> {
+        // A hand a subagent of the child on another computer raised stays,
+        // with its copies, while that subagent waits: its follow takes it down
+        // (ADR-157). The person can still answer it from the root.
+        let remote_cues: std::collections::HashSet<String> =
+            match self.inner.handle(child_thread_id).await {
+                Ok(child) => child
+                    .lock()
+                    .await
+                    .pending_approvals
+                    .iter()
+                    .filter(|(_, pending)| pending.remote.is_some())
+                    .map(|(approval_id, _)| approval_id.clone())
+                    .collect(),
+                Err(_) => std::collections::HashSet::new(),
+            };
         let parent = self.inner.handle(parent_thread_id).await?;
         {
             let mut record = parent.lock().await;
@@ -6899,10 +6958,10 @@ impl ThreadManager {
                 .pending_approvals
                 .iter()
                 .filter(|(_, pending)| {
-                    pending
-                        .forward
-                        .as_ref()
-                        .is_some_and(|forward| &forward.thread_id == child_thread_id)
+                    pending.forward.as_ref().is_some_and(|forward| {
+                        &forward.thread_id == child_thread_id
+                            && !remote_cues.contains(&forward.approval_id)
+                    })
                 })
                 .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
                 .collect();
@@ -6934,11 +6993,12 @@ impl ThreadManager {
         let mut record = child.lock().await;
         // The child's own requests only: a copy of a request one of its own
         // subagents asked stays while that subagent runs, and comes down
-        // when it finishes.
+        // when it finishes; so does a hand of a subagent it runs on another
+        // computer, which that subagent's follow resolves.
         let pending: Vec<(String, ApprovalKind)> = record
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| !pending.mirror)
+            .filter(|(_, pending)| !pending.mirror && pending.remote.is_none())
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         if pending.is_empty() {
@@ -11467,6 +11527,34 @@ impl ThreadManager {
         // A subagent on another computer asked: the answer goes there, over
         // the peer link, and the card comes down once that computer took it
         // (ADR-157).
+        // A copy of a hand a subagent on another computer raised answers the
+        // cue that owns it, which sends the answer over the peer link.
+        let owner = {
+            let record = handle.lock().await;
+            record
+                .pending_approvals
+                .get(approval_id)
+                .filter(|pending| pending.mirror)
+                .and_then(|pending| pending.forward.clone())
+        };
+        if let Some(owner) = owner
+            && let Ok(owning) = self.inner.handle(&owner.thread_id).await
+            && owning
+                .lock()
+                .await
+                .pending_approvals
+                .get(&owner.approval_id)
+                .is_some_and(|pending| pending.remote.is_some())
+        {
+            return Box::pin(self.respond_approval(
+                &owner.thread_id,
+                &owner.approval_id,
+                decision,
+                option_id,
+                by_device,
+            ))
+            .await;
+        }
         let (remote, decision) = {
             let record = handle.lock().await;
             let pending = record.pending_approvals.get(approval_id);
