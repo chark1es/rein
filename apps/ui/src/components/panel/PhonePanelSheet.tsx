@@ -29,6 +29,7 @@ import {
   openSubagentThread,
   readingThreadId,
   subagentComputer,
+  subagentMachine,
   unreachableLabel,
 } from "@/features/subagents/remoteSubagents";
 import { FollowUp } from "@/features/subagents/SubagentsPanel";
@@ -149,9 +150,10 @@ function PhoneSubagent({
 }) {
   const { t } = useTranslation("thread");
   const hosts = useApp((state) => state.hosts);
-  const computer = subagentComputer(via ?? view, hosts);
+  const machine = subagentMachine(view, via);
+  const computer = subagentComputer(machine, hosts);
   const hostName = computer.name;
-  const unreachable = unreachableLabel(via ?? view);
+  const unreachable = unreachableLabel(machine);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
   const ended = failed || view.state === "completed" || view.state === "cancelled";

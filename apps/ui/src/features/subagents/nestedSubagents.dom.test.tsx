@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { NativeSubagent, SubagentView, ThreadSummary } from "@/gen";
 import { getState, store } from "@/lib/store/appStore";
+import { scopedThreadId } from "@/lib/store/machines";
 import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
@@ -14,10 +15,12 @@ import { SubagentsPanel } from "./SubagentsPanel";
 import { focusSubagent, subagentStore } from "./subagentStore";
 
 const request = vi.hoisted(() => vi.fn());
+const openThread = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", async (original) => {
   const actual = await original<typeof import("@/lib/store/appStore")>();
   return {
     ...actual,
+    openThread,
     getClient: () => ({ request }),
     threadTarget: (id: string) => ({ key: null, threadId: id, client: { request } }),
   };
@@ -32,6 +35,7 @@ afterEach(() => {
   store.setState(initial);
   subagentStore.setState(initialSubagents);
   request.mockReset();
+  openThread.mockReset();
 });
 
 const thread = {
@@ -389,5 +393,110 @@ describe("the phone's subagent rows", () => {
     // The transcript view, in place of the list.
     expect(await screen.findByText(/has not written anything yet/)).toBeTruthy();
     expect(subagentStore.getState().focus).toBeNull();
+  });
+});
+
+describe("a nested subagent's computer", () => {
+  const studio = {
+    machine_id: "m_studio",
+    machine_name: "Studio",
+    reachable: true,
+    last_seen: new Date().toISOString(),
+  };
+  /** Connected to Studio in the background, with Laptop in front. */
+  function connectStudio(): void {
+    store.setState({
+      ...getState(),
+      hosts: { host_laptop: { host_id: "host_laptop", name: "Laptop" } as never },
+      elsewhere: {
+        "machine:m_studio": {
+          localHostId: "host_studio",
+          hosts: {},
+          daemonHosts: [],
+          daemonMachineId: "m_studio",
+          connection: { status: "online" },
+        } as never,
+      },
+    });
+  }
+  const sheet = () =>
+    render(<PhonePanelSheet thread={thread} initialTab="subagents" onClose={() => undefined} />);
+  /** The phone row titled `task`. */
+  async function phoneRow(task: string): Promise<HTMLElement> {
+    const title = await screen.findByText(task);
+    const row = title.closest<HTMLElement>(".q-ph-node");
+    if (!row) throw new Error(`no row for ${task}`);
+    return row;
+  }
+
+  it("is its own remote machine for a local child's remote grandchild", async () => {
+    // Laptop's child delegated to Studio: the grandchild runs on Studio.
+    seed(
+      view({
+        subagent_id: "sa_local",
+        host: "host_laptop",
+        task: "Split the benchmark work",
+        child_thread_id: "thr_local_child",
+        nested: {
+          native_subagents: [],
+          subagents: [
+            view({
+              subagent_id: "sa_grandchild",
+              parent_thread_id: "thr_local_child",
+              child_thread_id: "thr_grandchild",
+              task: "Collect the traces",
+              host: "host_studio",
+              remote: studio,
+            }),
+          ],
+        },
+      }),
+    );
+    connectStudio();
+    sheet();
+    const row = await phoneRow("Collect the traces");
+    expect(row.textContent).toContain("Studio");
+    expect(row.textContent).not.toContain("Laptop");
+    fireEvent.click(within(row).getByRole("button", { name: "Open thread" }));
+    expect(openThread).toHaveBeenCalledWith(scopedThreadId("machine:m_studio", "thr_grandchild"));
+  });
+
+  it("is the enclosing child's machine for a grandchild local to a remote child", async () => {
+    seed(remoteWithNested());
+    connectStudio();
+    sheet();
+    const row = await phoneRow("Collect the traces");
+    expect(row.textContent).toContain("Studio");
+    fireEvent.click(within(row).getByRole("button", { name: "Open thread" }));
+    expect(openThread).toHaveBeenCalledWith(scopedThreadId("machine:m_studio", "thr_grandchild"));
+  });
+
+  it("opens a local child's local grandchild here", async () => {
+    seed(
+      view({
+        subagent_id: "sa_local",
+        host: "host_laptop",
+        task: "Split the benchmark work",
+        child_thread_id: "thr_local_child",
+        nested: {
+          native_subagents: [],
+          subagents: [
+            view({
+              subagent_id: "sa_grandchild",
+              parent_thread_id: "thr_local_child",
+              child_thread_id: "thr_grandchild",
+              task: "Collect the traces",
+              host: "host_laptop",
+            }),
+          ],
+        },
+      }),
+    );
+    connectStudio();
+    sheet();
+    const row = await phoneRow("Collect the traces");
+    expect(row.textContent).toContain("Laptop");
+    fireEvent.click(within(row).getByRole("button", { name: "Open thread" }));
+    expect(openThread).toHaveBeenCalledWith("thr_grandchild");
   });
 });

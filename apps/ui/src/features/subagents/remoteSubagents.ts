@@ -76,15 +76,26 @@ export function threadIdOn(remote: SubagentView, threadId: string): string | nul
 }
 
 /**
+ * The view that says which computer runs `view`, a subagent nested in `via`:
+ * its own remote machine when it has one (a child here that delegated to
+ * another computer), otherwise the enclosing child's (a subagent local to a
+ * child on another computer runs there too).
+ */
+export function subagentMachine(view: SubagentView, via?: SubagentView): SubagentView {
+  return view.remote ? view : (via ?? view);
+}
+
+/**
  * Opens a subagent's child thread where it lives: on this computer, or on the
  * computer that runs it, brought to the front. A subagent nested in a child
- * on another computer (`via`) lives on that computer too. False (with a
- * message) when the app is not connected to that computer.
+ * (`via`) lives on its own remote machine when it has one, otherwise on the
+ * child's. False (with a message) when the app is not connected to that
+ * computer.
  */
 export function openSubagentThread(view: SubagentView, via?: SubagentView): boolean {
   const child = view.child_thread_id;
   if (!child) return false;
-  const holder = via ?? view;
+  const holder = subagentMachine(view, via);
   if (!holder.remote) {
     openThread(child);
     return true;

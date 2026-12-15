@@ -30,6 +30,7 @@ import {
   openSubagentThread,
   readingThreadId,
   subagentComputer,
+  subagentMachine,
   unreachableLabel,
 } from "./remoteSubagents";
 import { SubagentHoverCard } from "./SubagentHoverCard";
@@ -159,11 +160,14 @@ function SubagentNode({
   const hosts = useApp((state) => state.hosts);
   // A child on another computer names that computer and wears its face, and
   // so do the subagents nested in it (ADR-157).
-  const computer = subagentComputer(row.via ?? view ?? { host }, hosts);
+  const computer = subagentComputer(
+    view ? subagentMachine(view, row.via) : (row.via ?? { host }),
+    hosts,
+  );
   const hostName = computer.name;
   const percent = view ? budgetPercent(view) : 0;
   const waiting = row.status === "waiting";
-  const unreachable = view ? unreachableLabel(view) : null;
+  const unreachable = view ? unreachableLabel(subagentMachine(view, row.via)) : null;
   const line = view ? progressLine(view) : native ? nativeLine(native, row) : "";
   const cancelling = useSubagentStore((state) => state.cancelling);
   const stopKey = row.via ? row.key : view ? view.subagent_id : `native:${native?.task_id ?? ""}`;
@@ -382,8 +386,9 @@ function NativeDetails({
 function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
   const { t } = useTranslation("thread");
   const hosts = useApp((state) => state.hosts);
-  const hostName = subagentComputer(via ?? view, hosts).name;
-  const unreachable = unreachableLabel(via ?? view);
+  const machine = subagentMachine(view, via);
+  const hostName = subagentComputer(machine, hosts).name;
+  const unreachable = unreachableLabel(machine);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const confirming = confirmingId === view.subagent_id;
   const cancelling = useSubagentStore((state) => state.cancelling);

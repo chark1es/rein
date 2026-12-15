@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { HostSummary, SubagentView } from "@/gen";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import { ensureNamespaces } from "@/lib/i18n";
-import type { HostSummary, SubagentView } from "@/gen";
 import type { MachineSlice } from "@/lib/store/appStore";
 
 import {
