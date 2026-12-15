@@ -681,6 +681,16 @@ impl DaemonBuilder {
                 home,
             ),
         });
+        // A harness subagent's transcript is read where the import reads
+        // that harness's conversations (ADR-156).
+        manager.set_harness_homes(
+            [
+                rein_protocol::HarnessKind::ClaudeCode,
+                rein_protocol::HarnessKind::Codex,
+            ]
+            .into_iter()
+            .filter_map(|kind| Some((kind, import.harness_home(kind)?.to_path_buf()))),
+        );
         let pr_links = crate::pr_links::PrLinkService::new(
             Arc::clone(&journal),
             Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge))),

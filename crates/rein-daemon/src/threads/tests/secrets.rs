@@ -1299,3 +1299,116 @@ async fn a_transcript_of_a_family_with_no_secret_is_shown_as_written() {
     }
     manager.shutdown().await;
 }
+
+/// Opus P2 r6, documented: a 1Password value is held by a process, not by a
+/// thread (an MCP server started with an `op://` reference serves every
+/// thread), so while one is held every family that emits is marked as
+/// having had a secret, even one whose text never held it. Marking cannot be
+/// narrowed: the value can reach any thread through that server's tools,
+/// and a harness subagent's step is in no event rein scrubs.
+///
+/// What keeps such a family readable is that its subagent's steps are copied
+/// while the value is held, as each update is journaled: after the value
+/// ends and a restart, those steps are shown as written. Only a step that
+/// was never copied while it was held is hidden.
+#[tokio::test]
+async fn a_family_with_no_secret_under_a_held_1password_value_keeps_its_copied_steps() {
+    let unrelated = ["op", &"W3n".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(unrelated.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let data = tempfile::tempdir().expect("data");
+    let homes = tempfile::tempdir().expect("homes");
+    let host = HostId::new("host_test");
+    let journal_path = data.path().join("journal.db");
+    let journal: Arc<dyn Journal> =
+        Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    manager.set_harness_homes([(HarnessKind::ClaudeCode, homes.path().to_path_buf())]);
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "plan it"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    let running = rein_protocol::NativeSubagent {
+        task_id: "agent_tx".into(),
+        tool_call_id: None,
+        title: "Plan".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: true,
+        depth: 1,
+        parent_task_id: None,
+        started_at: Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-tx".into()),
+    };
+    let copied = |at_least: u64| {
+        let manager = &manager;
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while manager.native_copies_made() < at_least {
+                assert!(tokio::time::Instant::now() < deadline, "never copied");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(running.clone()),
+    });
+    copied(1).await;
+    // A step, then an update: it is copied as the update is journaled.
+    let file = TranscriptFile::new(homes.path());
+    let plan = "the plan has nothing secret in it";
+    file.say(1, plan, Utc::now() + chrono::TimeDelta::seconds(1));
+    let made = manager.native_copies_made();
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            activity: Some("planning".into()),
+            ..running
+        }),
+    });
+    copied(made + 1).await;
+    // A later step, with no update after it before the value ends.
+    file.run(2, "cargo test", Utc::now());
+
+    // The held value marked this family, though its text never held it.
+    assert!(
+        journal.secret_family(&thread).await.expect("family").marked,
+        "a held 1Password value marks every family that emits"
+    );
+
+    drop(held);
+    manager.shutdown().await;
+    drop(manager);
+    drop(journal);
+    let journal: Arc<dyn Journal> =
+        Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    manager.set_harness_homes([(HarnessKind::ClaudeCode, homes.path().to_path_buf())]);
+    let read = manager
+        .native_transcript(&thread, "agent_tx", None)
+        .await
+        .expect("read");
+    assert_eq!(read.entries.len(), 2, "{read:?}");
+    // The copied step is shown as written.
+    assert!(!read.entries[0].withheld, "{read:?}");
+    assert!(shown(&read).contains(plan), "{read:?}");
+    // The step never copied while the value was held is hidden.
+    assert!(read.entries[1].withheld, "{read:?}");
+    manager.shutdown().await;
+}

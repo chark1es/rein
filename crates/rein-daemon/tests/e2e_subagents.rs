@@ -1497,6 +1497,147 @@ async fn a_native_transcript_never_shows_a_masked_value() {
     daemon.stop().await;
 }
 
+/// GPT P0 + Opus P2 r6: a running harness subagent's transcript is copied,
+/// scrubbed, as its updates are journaled while the family's mask is live,
+/// not only when someone opens it. Nobody reads it, the 1Password process
+/// holding the value ends and the daemon restarts: every step is then shown
+/// from those copies, scrubbed, and none is withheld.
+#[tokio::test]
+async fn an_unread_native_transcript_is_shown_scrubbed_after_its_mask_ends() {
+    let secret = ["un", &"T5x".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let running = rein_protocol::NativeSubagent {
+        task_id: "agent_unread".into(),
+        tool_call_id: None,
+        title: "Deploy".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-unread".into()),
+    };
+    let (fake, injector) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(running.clone()),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])
+    .with_event_injector();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(fake));
+    let catalog = Arc::new(catalog);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let claude_home = homes.path().join("claude");
+    let codex_home = homes.path().join("codex");
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        Arc::clone(&catalog),
+        Some((claude_home.clone(), codex_home.clone())),
+    )
+    .await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    // The first update's copy found no file yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.manager.native_copies_made() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never copied");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Claude writes the subagent's steps, echoing the value; a moment ahead,
+    // so they are newer than anything another test stopped masking.
+    let folder = claude_home
+        .join("projects")
+        .join("some-project")
+        .join("sess-unread")
+        .join("subagents");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let at = (chrono::Utc::now() + chrono::TimeDelta::seconds(1)).to_rfc3339();
+    let line = |kind: &str, id: &str, content: Value| {
+        json!({
+            "type": kind,
+            "agentId": "agent_unread",
+            "isSidechain": true,
+            "message": {"role": kind, "id": id, "content": content},
+            "timestamp": at,
+        })
+        .to_string()
+    };
+    std::fs::write(
+        folder.join("agent-agent_unread.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            line("user", "msg_u", json!(format!("deploy with {secret}"))),
+            line(
+                "assistant",
+                "msg_a",
+                json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                        "input": {"command": format!("deploy --key {secret}")}}])
+            ),
+            line(
+                "assistant",
+                "msg_b",
+                json!([{"type": "text", "text": "all done"}])
+            ),
+        ),
+    )
+    .expect("transcript");
+    // The subagent reports progress; nobody opens its transcript.
+    let made = daemon.manager.native_copies_made();
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            status: rein_protocol::NativeSubagentStatus::Completed,
+            ..running
+        }),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.manager.native_copies_made() <= made {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the update was never copied"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // The value stops being masked, and the daemon restarts.
+    drop(held);
+    daemon.stop().await;
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        catalog,
+        Some((claude_home, codex_home)),
+    )
+    .await;
+    let transcript = read_transcript(&daemon, &parent, "agent_unread", None).await;
+    let shown = serde_json::to_string(&transcript).expect("json");
+    assert!(transcript.found, "{shown}");
+    assert_eq!(transcript.entries.len(), 3, "{shown}");
+    assert!(
+        transcript.entries.iter().all(|entry| !entry.withheld),
+        "a step copied while masked was withheld: {shown}"
+    );
+    assert!(!shown.contains(&secret), "{shown}");
+    assert!(shown.contains("[redacted]"), "{shown}");
+    assert!(shown.contains("all done"), "{shown}");
+    daemon.stop().await;
+}
+
 /// A follow-up's result is that run's own: an answer of nothing when the
 /// run said nothing, and only the run's usage, never the run before's.
 #[tokio::test]
