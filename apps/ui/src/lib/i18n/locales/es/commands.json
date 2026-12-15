@@ -166,6 +166,11 @@
       "closeDialog": "Cerrar un diálogo o volver",
       "acceptSuggestion": "Usar la indicación sugerida",
       "dismissSuggestion": "Descartar la indicación sugerida"
-    }
+    },
+    "everywhere": "En cualquier aplicación",
+    "captureWindow": "Capturar una ventana",
+    "capturePending": "Esperando a tu escritorio",
+    "captureClash": "Tu escritorio eligió teclas que rein usa para «{{command}}». Cámbialas en la configuración de teclado de tu escritorio.",
+    "captureUnverified": "rein no puede leer estas teclas, así que no puede compararlas con las suyas."
   }
 }

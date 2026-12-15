@@ -25,6 +25,8 @@ export function rebind(id: CommandId, binding: string): RebindResult {
       return { ok: false, reason: i18n.t("settings:shortcuts.needsModifier") };
     case "browserReserved":
       return { ok: false, reason: i18n.t("settings:shortcuts.browserReserved") };
+    case "windowCapture":
+      return { ok: false, reason: i18n.t("settings:shortcuts.windowCapture") };
     case "alreadyUsed":
       return {
         ok: false,

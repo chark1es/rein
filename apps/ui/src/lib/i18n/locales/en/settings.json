@@ -287,7 +287,8 @@
     "resetTitleUnset": "Reset to default",
     "recordingLabel": "Recording a shortcut for {{command}}",
     "changeLabel": "Change shortcut for {{command}}, now {{shortcut}}",
-    "pressKeys": "Press keys…"
+    "pressKeys": "Press keys…",
+    "windowCapture": "Window capture uses this shortcut in every app. Pick another."
   },
   "threads": {
     "newThreads": "New threads",
@@ -1736,5 +1737,76 @@
       "none": "None"
     },
     "withdraw": "Withdraw approval"
+  },
+  "capture": {
+    "title": "Window capture",
+    "lead": "Press a shortcut in any app to attach a picture of its window to your draft, with the app's name and the window's title.",
+    "desktopOnly": "Window capture is part of the rein desktop app. Open rein on your computer to use it.",
+    "x11": "Window capture needs a Wayland session. X11 desktops aren't supported.",
+    "unsupported": "This computer can't capture windows.",
+    "groups": {
+      "capture": "Capture",
+      "permissions": "Permissions",
+      "privacy": "What a capture shares"
+    },
+    "enable": "Capture windows",
+    "enableHint": "Off until you turn it on. rein comes to the front with the picture in your draft.",
+    "appText": "Include app text",
+    "appTextHint": "Also attach the text the app shares with accessibility tools. Not every app shares it, and a slow app is skipped.",
+    "appTextWayland": "Wayland doesn't let apps read other windows' text, so only the picture is attached.",
+    "portalLabel": "Capture a window into rein",
+    "shortcut": {
+      "label": "Shortcut",
+      "hint": "Works in any app while rein is running.",
+      "portal": "Your desktop asks you to confirm it the first time and may let you change it. Each capture opens its window picker.",
+      "portalUnavailable": "Your desktop doesn't let apps add shortcuts. Add one in your desktop's keyboard settings that runs:",
+      "taken": "Another app already uses this shortcut. Choose another.",
+      "change": "Change the window capture shortcut, now {{shortcut}}",
+      "recording": "Press the new window capture shortcut",
+      "inApp": "{{command}} already uses this shortcut in rein.",
+      "problems": {
+        "malformed": "Use Cmd or Ctrl with Shift or Alt and one key.",
+        "unsupported_key": "Use a letter, a number or F1–F12.",
+        "needs_second_modifier": "Add Shift or Alt: Cmd or Ctrl with one key belongs to apps.",
+        "system_screenshot": "macOS uses this shortcut for screenshots."
+      },
+      "declined": "Your desktop didn't bind this shortcut. Allow it in your desktop's keyboard settings, or add a shortcut there that runs:",
+      "stuck": "rein couldn't release an earlier shortcut. It does nothing now, but its keys may stay taken until you restart rein.",
+      "altGr": "On keyboards with AltGr, Ctrl+Alt is AltGr, so this shortcut can block a character you type. Choose one without Alt if it does.",
+      "pending": "Waiting for your desktop to confirm the shortcut. It does nothing until then.",
+      "boundByDesktop": "Set by your desktop. Each capture opens its window picker.",
+      "clash": "Your desktop set {{trigger}}, which rein uses for {{command}}. That command won't work while it does, so change the shortcut in your desktop's keyboard settings.",
+      "unverified": "Your desktop set {{trigger}}. rein can't tell which keys that is, so it can't check them against its own shortcuts."
+    },
+    "permissions": {
+      "screen_recording": {
+        "label": "Screen Recording",
+        "granted": "Allowed. rein can capture windows.",
+        "needed": "Needed to capture windows."
+      },
+      "accessibility": {
+        "label": "Accessibility",
+        "granted": "Allowed. rein can read app text.",
+        "needed": "Needed only for app text."
+      },
+      "allowed": "Allowed",
+      "ask": "Allow…",
+      "openSettings": "Open System Settings",
+      "macosNote": "macOS asks only once. If you said no, turn rein on in System Settings → Privacy & Security. macOS may ask you to quit and reopen rein.",
+      "windows": "Windows needs no permission to capture windows.",
+      "wayland": "Each capture goes through your desktop's screenshot picker, where you choose the window."
+    },
+    "errors": {
+      "load": "Couldn't read the window capture settings.",
+      "save": "Couldn't save the window capture settings.",
+      "request": "macOS didn't answer. Open System Settings instead.",
+      "open": "Couldn't open System Settings.",
+      "saveOff": "Couldn't save the window capture settings. It's off now, but it may come back on when rein restarts."
+    },
+    "privacy": {
+      "upload": "Like any file you attach, a capture uploads to the computer your draft is on as soon as it's added to the draft, before you send.",
+      "appText": "App text is what the app shares with accessibility tools: labels, buttons, fields and the part of a document that's on screen. It can include text the picture doesn't show, such as a page's off-screen links. Password fields are never read.",
+      "wayland": "Your desktop's picker decides what the picture shows: a window, an area or the whole screen. GNOME also keeps its own copy of each screenshot in your Pictures folder."
+    }
   }
 }

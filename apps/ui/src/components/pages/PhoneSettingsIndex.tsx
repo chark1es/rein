@@ -38,7 +38,13 @@ export function PhoneSettingsIndex() {
     return entry;
   };
   for (const item of SETTINGS_SECTIONS) {
-    if (item.key === "hosts" || (item.key === "memory" && !memorySupported)) continue;
+    // Window capture is the desktop app's (ADR-154), never a phone's.
+    if (
+      item.key === "hosts" ||
+      item.key === "capture" ||
+      (item.key === "memory" && !memorySupported)
+    )
+      continue;
     groupFor(item.group).rows.push({
       key: item.key,
       label: t(`settingsNav.sections.${item.key}`),

@@ -21,6 +21,8 @@ tauri-build = { version = "2.7.0", features = [] }
 dirs = "6.0.0"
 getrandom = "0.3.4"
 keyring = { version = "4.2.0", features = ["v1"] }
+# Window capture encodes Windows' pixels to PNG (ADR-154).
+png = "0.18.1"
 # Local forwards for preview tunnels (ADR-158).
 rein-port-forward = { path = "../../../crates/rein-port-forward" }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -49,23 +51,31 @@ tempfile = "3.27.0"
 # would pack them into a GtkBox and lose the main view's edge resizing.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tauri = { version = "2.12.0", features = ["tray-icon", "unstable"] }
+# Window capture's global shortcut (ADR-154). Linux uses the Wayland
+# GlobalShortcuts portal instead, so the X11 hot-key backend never loads.
+tauri-plugin-global-shortcut = "2.3.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 # Browser tab screenshots (ADR-148): WebView2's CapturePreview, through the
-# same webview2-com and windows versions wry uses.
+# same webview2-com and windows versions wry uses. Window capture's app text
+# (ADR-154): UI Automation is COM, which windows-sys does not wrap.
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Memory",
+    "Win32_UI_Accessibility",
 ] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
@@ -74,6 +84,12 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Window capture on Wayland: the Screenshot and GlobalShortcuts portals
+# (ADR-154), on the async-io zbus the tree already uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.12.3", default-features = false, features = ["async-std"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+
 # The title bar (ADR-131, ADR-133): the double-click setting, the window drag
 # from a remembered mouse-down (run on the main queue), and the traffic
 # lights' measured inset. All already in the tree through tao.
@@ -81,9 +97,11 @@ windows-sys = { version = "0.61.2", features = [
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.5"
+# Window capture (ADR-154) reads the frontmost app's pid from NSWorkspace.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
+    "libc",
     "objc2-core-foundation",
     "NSBitmapImageRep",
     "NSImage",
@@ -93,8 +111,26 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSEvent",
     "NSGraphics",
     "NSResponder",
+    "NSRunningApplication",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
+] }
+# Window capture (ADR-154): Quartz's window list and image, and the CF types
+# around them.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGImage",
+    "CGWindow",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
