@@ -10,9 +10,10 @@ import {
   chooserClosedByDraft,
   chooserOpened,
   reportAdded,
+  reportAddOpened,
   reportChooser,
 } from "@/features/newThread/chooserOutcome";
-import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
+import { bindPendingAdd, clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
   clearActiveRemote,
@@ -1237,8 +1238,19 @@ export function openAddProject(): void {
   const state = getState();
   const inUse = machineInUse(state);
   if (inUse !== null && inUse !== state.focus) moveFrontNow(inUse, { park: true });
+  // Each opening is its own: an add begun for a new thread belongs to this
+  // one, and a capture waiting through it hears which opening it is
+  // (ADR-154), so a later, separate add never continues either.
+  addProjectOpenings += 1;
+  addProjectOpening = addProjectOpenings;
+  bindPendingAdd(addProjectOpening);
+  reportAddOpened(addProjectOpening);
   setUi({ addProjectOpen: true, paletteOpen: false });
 }
+
+/** How many times Add project opened, and which opening is showing. */
+let addProjectOpenings = 0;
+let addProjectOpening = 0;
 
 /**
  * Closes Add project. An add made to start a thread ("Add project…" in the
@@ -1248,11 +1260,12 @@ export function openAddProject(): void {
  * underneath opens again.
  */
 export function closeAddProject(): void {
+  const opening = addProjectOpening;
   setUi({ addProjectOpen: false });
   const waiting = pendingAdd();
   if (waiting) {
     clearPendingAdd(waiting);
-    if (waiting.added) {
+    if (waiting.added && waiting.opening === opening) {
       forgetParked();
       const opened = waiting.continueInto({
         host: waiting.added.host,
@@ -1260,12 +1273,12 @@ export function closeAddProject(): void {
         machine: waiting.machine ?? null,
       });
       // Said explicitly, for a capture waiting on the chooser (ADR-154).
-      reportAdded(opened ? getState().ui.newThreadPreset : null);
+      reportAdded(opening, opened ? getState().ui.newThreadPreset : null);
       return;
     }
   }
   returnToParked();
-  reportAdded(null);
+  reportAdded(opening, null);
 }
 
 export function closeNewThread(): void {

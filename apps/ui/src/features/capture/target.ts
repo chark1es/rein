@@ -163,7 +163,9 @@ const waits = new Set<(end: DraftWaitEnd) => void>();
  *
  * The pick is what the chooser says it picked (`chooserOutcome`), never
  * inferred from the store: "Add project…" keeps waiting and continues into
- * the draft Add project opens, if it opens one. The wait ends with nothing
+ * the draft that one Add project opening continues into, if it opens one. A
+ * later, separate Add project (the sidebar's) never reaches this wait: its
+ * opening ends it. The wait ends with nothing
  * when the chooser or Add project closes without a draft, when the picked
  * draft is closed or replaced before it is ready, after `timeoutMs`, or
  * when capture is turned off (`endDraftWaits`).
@@ -176,6 +178,8 @@ export function waitForChosenDraft(
   return new Promise((resolve) => {
     let chosen: object | null = null;
     let adding = false;
+    /** The Add project opening this wait continues through, once it opened. */
+    let opening: number | null = null;
     let settled = false;
     const finish = (result: DraftWait) => {
       if (settled) return;
@@ -216,8 +220,18 @@ export function waitForChosenDraft(
         case "adding":
           adding = true;
           return;
+        case "addOpened":
+          if (!adding) return;
+          // The first opening after "Add project…" is this wait's; any other
+          // opening means that one closed without saying so: nothing attaches.
+          if (opening === null) opening = outcome.opening;
+          else if (outcome.opening !== opening) end("dismissed");
+          return;
         case "added":
-          if (adding) choose(outcome.selection);
+          if (!adding) return;
+          // Only the opening this wait went through may continue it.
+          if (opening !== null && outcome.opening === opening) choose(outcome.selection);
+          else end("dismissed");
           return;
         case "dismissed":
           if (!adding) end("dismissed");

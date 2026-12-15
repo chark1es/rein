@@ -8,11 +8,14 @@
  *
  * - `picked`: a project or chat was chosen; `selection` is the draft's
  *   preset object it opened;
- * - `adding`: "Add project…" was chosen; the outcome comes when Add project
- *   closes, as `added`;
- * - `added`: Add project closed; `selection` is the draft it continued
- *   into, or null when it continued into none (closed without a project,
- *   "Continue in background", or the computer went away);
+ * - `adding`: "Add project…" was chosen; the outcome comes when the Add
+ *   project opening that follows closes, as `added`;
+ * - `addOpened`: Add project opened, as its `opening`th opening. A capture
+ *   waiting through "Add project…" belongs to the first opening after
+ *   `adding`; any later opening means that one is over;
+ * - `added`: Add project's `opening` closed; `selection` is the draft it
+ *   continued into, or null when it continued into none (closed without a
+ *   project, "Continue in background", or the computer went away);
  * - `dismissed`: the chooser closed without a choice (Escape, a click
  *   outside, a draft another screen opened over it, or a pick that could
  *   not open).
@@ -25,7 +28,8 @@
 export type ChooserOutcome =
   | { kind: "picked"; selection: object }
   | { kind: "adding" }
-  | { kind: "added"; selection: object | null }
+  | { kind: "addOpened"; opening: number }
+  | { kind: "added"; opening: number; selection: object | null }
   | { kind: "dismissed" };
 
 const listeners = new Set<(outcome: ChooserOutcome) => void>();
@@ -41,7 +45,9 @@ export function chooserOpened(): void {
 }
 
 /** The chooser's decision for this opening; later ones are ignored. */
-export function reportChooser(outcome: Exclude<ChooserOutcome, { kind: "added" }>): void {
+export function reportChooser(
+  outcome: Exclude<ChooserOutcome, { kind: "added" } | { kind: "addOpened" }>,
+): void {
   if (decided) return;
   decided = true;
   tell(outcome);
@@ -71,9 +77,14 @@ export function chooserClosedByDraft(): void {
   if (!picking) reportChooser({ kind: "dismissed" });
 }
 
-/** Add project closed after an "Add project…" from the chooser or start screen. */
-export function reportAdded(selection: object | null): void {
-  tell({ kind: "added", selection });
+/** Add project opened as its `opening`th opening (`openAddProject`). */
+export function reportAddOpened(opening: number): void {
+  tell({ kind: "addOpened", opening });
+}
+
+/** Add project's `opening` closed (`closeAddProject`), into `selection` or none. */
+export function reportAdded(opening: number, selection: object | null): void {
+  tell({ kind: "added", opening, selection });
 }
 
 /** Listens to every outcome; returns the way to stop. */

@@ -55,7 +55,7 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/attachments/use-attachments", () => tray);
 
 const { handleCaptureEvent, resetCaptureFlow } = await import("./flow");
-const { chooserOpened, reportAdded, reportChooser } = await import(
+const { chooserOpened, reportAddOpened, reportAdded, reportChooser } = await import(
   "@/features/newThread/chooserOutcome"
 );
 const { registerCaptureSlot, resetCaptureSlots } = await import("./target");
@@ -314,11 +314,12 @@ describe("window capture flow", () => {
     reportChooser({ kind: "adding" });
     reportChooser({ kind: "dismissed" });
     changed({ newThreadChooserOpen: false });
+    reportAddOpened(4);
     changed({ addProjectOpen: true });
     const added = { host: "host-a", workspace: "~/new" };
     changed({ addProjectOpen: false });
     changed({ newThreadOpen: true, newThreadPreset: added });
-    reportAdded(added);
+    reportAdded(4, added);
     registerCaptureSlot({
       trayKey: "tray-added",
       host: "host-a",
@@ -360,12 +361,38 @@ describe("window capture flow", () => {
     const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
     await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
     reportChooser({ kind: "adding" });
-    reportAdded(null);
+    reportAddOpened(4);
+    reportAdded(4, null);
     await ready;
     expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
     expect(store.pushToast).toHaveBeenCalledWith(
       expect.objectContaining({ description: "The project chooser closed without a pick." }),
     );
+  });
+
+  it("never continues into a later, separate Add project after its own closed unheard", async () => {
+    const shell = bridge();
+    await handleCaptureEvent({ phase: "started", id: 7 }, shell);
+    const ready = handleCaptureEvent({ phase: "ready", id: 7 }, shell);
+    await vi.waitFor(() => expect(store.openNewThread).toHaveBeenCalledTimes(1));
+    reportChooser({ kind: "adding" });
+    reportAddOpened(4);
+    // Opening 4 went away without a close the wait heard; the sidebar then
+    // opens Add project again and adds a project into a draft.
+    reportAddOpened(5);
+    const other = { host: "host-a", workspace: "~/sidebar" };
+    changed({ newThreadOpen: true, newThreadPreset: other });
+    reportAdded(5, other);
+    registerCaptureSlot({
+      trayKey: "tray-sidebar",
+      host: "host-a",
+      enabled: true,
+      reason: null,
+      selection: other,
+      ready: true,
+    });
+    await ready;
+    expect(tray.addAttachmentFiles).not.toHaveBeenCalled();
   });
 
   it("attaches nothing when the chooser closes without a pick", async () => {

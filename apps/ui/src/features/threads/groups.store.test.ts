@@ -93,7 +93,17 @@ const fake = vi.hoisted(() => {
     return client as unknown as FakeClient;
   }
   const toasts: Array<{ title: string; description?: string }> = [];
-  return { made, lists, overrides, makeClient, toasts };
+  /** How the Add project dialog's code arrives: never, or as a failed chunk. */
+  const addProject = { load: "hang" as "hang" | "fail" };
+  return { made, lists, overrides, makeClient, toasts, addProject };
+});
+
+// The Add project dialog's code never arrives, or fails: the real lazy
+// wrapper shows its loading or failed frame, which is what is tested.
+vi.mock("@/features/projects/AddProjectDialog", async () => {
+  if (fake.addProject.load === "fail") throw new Error("chunk failed");
+  await new Promise(() => undefined);
+  return {};
 });
 
 vi.mock("@/lib/toast", async (importOriginal) => {
@@ -1366,6 +1376,47 @@ describe("thread group writes across computers (ADR-145)", () => {
       expect("slot" in result && result.slot.trayKey).toBe("tray-picked");
       target.resetCaptureSlots();
     });
+
+    // The sidebar's own add later on: Add project opens again and adds a
+    // project, as the dialog does once its code is in.
+    async function addFromSidebar() {
+      const { markAdded } = await import("@/features/newThread/continueAfterAdd");
+      store.openAddProject();
+      markAdded(added as never, store.getState().focus);
+      store.closeAddProject();
+      await settle();
+    }
+
+    for (const frame of ["loading", "failed"] as const) {
+      it(`attaches nothing to a later sidebar add after Escape in Add project's ${frame} frame`, async () => {
+        fake.addProject.load = frame === "loading" ? "hang" : "fail";
+        const { target, wait, slotFor, result } = await waitOnChooser();
+        const { AddProjectDialog } = await import("@/components/shell/lazyDialogs");
+        render(createElement(AddProjectDialog));
+        await act(async () => {
+          fireEvent.click(screen.getByText("Add project…"));
+        });
+        await settle();
+        expect(store.getState().ui.addProjectOpen).toBe(true);
+        // The real lazy wrapper's frame, not the dialog: its code never came.
+        const dialog = await screen.findByRole("dialog");
+        if (frame === "failed") await screen.findByRole("button", { name: /retry/i });
+        fireEvent.keyDown(dialog, { key: "Escape" });
+        await settle();
+        expect(store.getState().ui.addProjectOpen).toBe(false);
+        expect(await wait).toEqual({ ended: "dismissed" });
+        // Within the capture's two minutes, the sidebar adds another project.
+        await addFromSidebar();
+        const draft = store.getState().ui.newThreadPreset;
+        if (draft) slotFor("tray-sidebar", draft);
+        await settle();
+        expect(result()).toEqual({ ended: "dismissed" });
+        // And the earlier "Add project…" never opens a draft for that add.
+        expect(store.getState().ui.newThreadOpen).toBe(false);
+        target.resetCaptureSlots();
+        fake.addProject.load = "hang";
+      });
+    }
 
     it("ends the wait when Add project closes without a project", async () => {
       const { target, wait } = await waitOnChooser();
