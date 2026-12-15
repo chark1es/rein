@@ -1714,9 +1714,9 @@ async fn a_restart_during_a_stop_never_continues_the_cancelled_turn() {
     use rein_protocol::HarnessKind;
 
     use super::ManagerAgentHost;
-    use crate::journal::{Journal, SqliteJournal};
 
-    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let journal_dir = tempfile::tempdir().expect("journal dir");
+    let journal = file_journal(journal_dir.path()).await;
     let (harness, interrupts) = FakeHarness::new()
         .with_kind(HarnessKind::Codex)
         .with_ignored_interrupt()
@@ -1748,7 +1748,7 @@ async fn a_restart_during_a_stop_never_continues_the_cancelled_turn() {
     let (harness, _continued) = FakeHarness::new()
         .with_kind(HarnessKind::Codex)
         .with_completion_gate();
-    let manager = Managed::manager(harness, Arc::clone(&journal)).await;
+    let manager = Managed::manager(harness, file_journal(journal_dir.path()).await).await;
     let mark = manager
         .get_thread(&thread, 0)
         .await
@@ -1801,6 +1801,17 @@ async fn a_restart_during_a_stop_never_continues_the_cancelled_turn() {
     );
 }
 
+/// A journal in a file under `dir`. A restarted daemon opens the same file
+/// again; an in-memory journal can vanish with its last connection when the
+/// stopped manager closes it.
+async fn file_journal(dir: &std::path::Path) -> Arc<dyn crate::journal::Journal> {
+    Arc::new(
+        crate::journal::SqliteJournal::connect(dir.join("journal.sqlite"))
+            .await
+            .expect("journal"),
+    )
+}
+
 /// A clock running `ahead` of the wall clock: the restarted daemon opens
 /// after the usage limit has reset.
 #[derive(Debug)]
@@ -1822,7 +1833,7 @@ impl crate::threads::Clock for Ahead {
 struct StoppedAtLimit {
     managed: Managed,
     meter: Arc<rein_meter::MeterHub>,
-    journal: Arc<dyn crate::journal::Journal>,
+    journal_dir: tempfile::TempDir,
     thread: ThreadId,
     first: WorkflowRunId,
     // Held, so the old daemon's turn never ends on its own.
@@ -1834,10 +1845,8 @@ impl StoppedAtLimit {
         use rein_harness::{FakeHarness, HarnessEvent};
         use rein_protocol::HarnessKind;
 
-        use crate::journal::SqliteJournal;
-
-        let journal: Arc<dyn crate::journal::Journal> =
-            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let journal_dir = tempfile::tempdir().expect("journal dir");
+        let journal = file_journal(journal_dir.path()).await;
         let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
         let (harness, interrupts) = FakeHarness::new()
             .with_kind(HarnessKind::Codex)
@@ -1845,8 +1854,7 @@ impl StoppedAtLimit {
             .with_interrupt_count();
         let (harness, injector) = harness.with_event_injector();
         let (harness, completion) = harness.with_completion_gate();
-        let managed =
-            Managed::on_journal(harness, Some(Arc::clone(&meter)), Arc::clone(&journal)).await;
+        let managed = Managed::on_journal(harness, Some(Arc::clone(&meter)), journal).await;
         let first = managed.start().await;
         let thread = managed.running_thread(&first).await;
         // The provider reports its limit and the harness keeps retrying: the
@@ -1878,7 +1886,7 @@ impl StoppedAtLimit {
         Self {
             managed,
             meter,
-            journal,
+            journal_dir,
             thread,
             first,
             _completion: completion,
@@ -1909,7 +1917,12 @@ impl StoppedAtLimit {
     ) -> (Arc<crate::threads::ThreadManager>, WorkflowService) {
         use super::ManagerAgentHost;
 
-        let manager = Managed::manager_with_clock(harness, Arc::clone(&self.journal), clock).await;
+        let manager = Managed::manager_with_clock(
+            harness,
+            file_journal(self.journal_dir.path()).await,
+            clock,
+        )
+        .await;
         manager.set_meter(Arc::clone(&self.meter));
         manager.resync_meter_state().await;
         let restarted = self
