@@ -603,6 +603,7 @@ pub fn tool_result(result: BrowserCallResult) -> CallToolResult {
                 content,
                 structured_content: None,
                 is_error: false,
+                meta: None,
             }
         }
     }

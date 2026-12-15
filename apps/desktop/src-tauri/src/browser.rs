@@ -42,6 +42,7 @@ use tauri::{AppHandle, Runtime};
 #[cfg(any(target_os = "macos", windows))]
 use tauri::{Emitter, EventTarget, Manager};
 
+#[cfg(any(target_os = "macos", windows))]
 use crate::browser_url;
 use crate::browser_url::Policy;
 

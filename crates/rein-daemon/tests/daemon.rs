@@ -423,6 +423,7 @@ impl Client {
                 | ServerFrame::LocalServersChanged { .. }
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::BrowserCall { .. }
+                | ServerFrame::BrowserAgentChanged { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
