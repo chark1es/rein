@@ -158,7 +158,7 @@ vi.mock("@/lib/store/appStore", () => ({
   consumeComposerRestore: mock.consumeComposerRestore,
   pushToast: mock.pushToast,
   getClient: () => ({ request: mock.request }),
-  threadTarget: () => ({ key: null, client: { request: mock.request } }),
+  threadTarget: (threadId: string) => ({ key: null, threadId, client: { request: mock.request } }),
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -3279,5 +3279,113 @@ describe("Suggested next prompt (ADR-143)", () => {
     view.unmount();
     const again = renderComposer(offered);
     expect(again.container.querySelector("[aria-live='polite']")?.textContent).toBe("");
+  });
+});
+
+describe("Thread goals (ADR-144)", () => {
+  const activeGoal = {
+    objective: "All relay tests pass",
+    status: "active" as const,
+    driver: "rein" as const,
+    turns: 3,
+    turn_cap: 20,
+    set_at: "2026-12-14T10:00:00.000Z",
+    updated_at: "2026-12-14T10:05:00.000Z",
+  };
+
+  function answerGoals(goals: { driver: "rein" | "harness"; pause: boolean } | null) {
+    const requests: Array<{ type: string; command?: unknown }> = [];
+    mock.request.mockImplementation(async (request: { type: string; command?: unknown }) => {
+      requests.push(request);
+      if (request.type === "list_harness_commands") {
+        return { type: "harness_commands", commands: [], ...(goals ? { goals } : {}) };
+      }
+      if (request.type === "thread_goal") return { type: "thread_goal", goal: activeGoal };
+      throw new Error(`unexpected ${request.type}`);
+    });
+    return requests;
+  }
+
+  it("lists /goal where goals work and sends /goal <criteria> as the thread's goal", async () => {
+    const requests = answerGoals({ driver: "rein", pause: true });
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "/");
+    await waitFor(() => expect(option(/\/goal/)).not.toBeNull());
+    typeInto(input, "/goal all relay tests pass");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(requests).toContainEqual(
+        expect.objectContaining({
+          type: "thread_goal",
+          thread_id: THREAD,
+          command: { kind: "set", objective: "all relay tests pass" },
+        }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("hides /goal on a computer without goals and sends the words as a message", async () => {
+    answerGoals(null);
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "/");
+    await waitFor(() => expect(option(/Open the terminal/)).not.toBeNull());
+    expect(option(/\/goal/)).toBeNull();
+    typeInto(input, "/goal ship it");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toBe("/goal ship it");
+  });
+
+  it("shows an active goal with its turns, and pauses and clears it", async () => {
+    const requests = answerGoals({ driver: "rein", pause: true });
+    renderComposer({ harness: "codex", goal: activeGoal });
+    const chip = screen.getByRole("region", { name: "Goal" });
+    expect(chip.textContent).toContain("All relay tests pass");
+    expect(chip.textContent).toContain("3/20 turns");
+    expect(within(chip).queryByRole("button", { name: "Resume the goal" })).toBeNull();
+    fireEvent.click(within(chip).getByRole("button", { name: "Pause the goal" }));
+    await waitFor(() =>
+      expect(requests).toContainEqual(
+        expect.objectContaining({ type: "thread_goal", command: { kind: "pause" } }),
+      ),
+    );
+    await waitFor(() =>
+      expect(within(chip).getByRole("button", { name: "Clear the goal" })).not.toHaveProperty(
+        "disabled",
+        true,
+      ),
+    );
+    fireEvent.click(within(chip).getByRole("button", { name: "Clear the goal" }));
+    await waitFor(() =>
+      expect(requests).toContainEqual(
+        expect.objectContaining({ type: "thread_goal", command: { kind: "clear" } }),
+      ),
+    );
+  });
+
+  it("offers Resume on a stopped goal and says why, and no pause on Claude Code's own goal", () => {
+    answerGoals({ driver: "rein", pause: true });
+    const { unmount } = renderComposer({
+      harness: "codex",
+      goal: { ...activeGoal, status: "stopped", halt: "turn_cap", turns: 20 },
+    });
+    const chip = screen.getByRole("region", { name: "Goal" });
+    expect(chip.textContent).toContain("Goal stopped");
+    expect(chip.textContent).toContain("Turn limit reached");
+    expect(within(chip).getByRole("button", { name: "Resume the goal" })).toBeTruthy();
+    unmount();
+    renderComposer({
+      harness: "claude_code",
+      goal: { ...activeGoal, driver: "harness", turns: 0, turn_cap: undefined },
+    });
+    const claude = screen.getByRole("region", { name: "Goal" });
+    expect(within(claude).queryByRole("button", { name: "Pause the goal" })).toBeNull();
+    expect(claude.textContent).not.toContain("turns");
+    expect(within(claude).getByRole("button", { name: "Clear the goal" })).toBeTruthy();
   });
 });
