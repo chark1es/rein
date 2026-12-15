@@ -1014,7 +1014,7 @@ describe("an agent's calls", () => {
     const { bridge, calls, emit } = fakeBridge();
     setBrowserBridgeForTests(bridge);
     const tab = await open("t1");
-    let letGo = () => undefined as void;
+    let letGo: () => void = () => undefined;
     servers.hold = new Promise<void>((resolve) => {
       letGo = resolve;
     });
@@ -1043,7 +1043,7 @@ describe("an agent's calls", () => {
     const { bridge } = fakeBridge();
     setBrowserBridgeForTests(bridge);
     const tab = await open("t1");
-    let fail = (_error: Error) => undefined as void;
+    let fail: (error: Error) => void = () => undefined;
     servers.hold = new Promise<void>((_resolve, reject) => {
       fail = reject;
     });
