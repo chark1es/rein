@@ -445,15 +445,26 @@ pub struct SpawnSubagentRequest {
     /// Model slug. Absent or blank uses the parent's model on the parent's
     /// harness, and the harness's own default on another harness; `default` is
     /// the harness's own default, as for a thread.
+    ///
+    /// On another computer (`host`), absent, blank and `default` all mean
+    /// that computer's own default model for the harness, never the
+    /// parent's, even on the parent's harness: the two computers' model
+    /// lists need not match. The effort and fast tier are then not inherited
+    /// either (see below).
     #[serde(default)]
     pub model: Option<String>,
     /// Reasoning effort, one of the model's levels. Absent: the parent's on
-    /// the parent's harness, else the harness's own default.
+    /// the parent's harness, else the harness's own default. On another
+    /// computer with no model named (absent, blank or `default`), absent
+    /// means that computer's default for the harness, not the parent's. A
+    /// level given here is always used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reasoning_effort: Option<String>,
     /// The harness's fast tier. Absent: the parent's on the parent's harness,
-    /// else off.
+    /// else off. On another computer with no model named (absent, blank or
+    /// `default`), absent means off, not the parent's. A value given here is
+    /// always used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fast: Option<bool>,
