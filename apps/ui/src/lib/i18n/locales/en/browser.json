@@ -50,8 +50,8 @@
     "using": "{{harness}} is using this tab.",
     "usingUnnamed": "The agent is using this tab.",
     "take": "Take control",
-    "yours": "You have control. {{harness}} waits until you give it back.",
-    "yoursUnnamed": "You have control. The agent waits until you give it back.",
+    "yours": "You have control. {{harness}} waits.",
+    "yoursUnnamed": "You have control. The agent waits.",
     "give": "Give back",
     "lock": "{{harness}} is using this tab",
     "lockUnnamed": "The agent is using this tab"
@@ -90,6 +90,10 @@
       "noList": "{{computer}} did not list this thread's servers. It may need a newer rein, or it may be offline.",
       "https": "Another computer's localhost opens here over plain http only. Try http://localhost:{{port}} instead.",
       "computerGone": "This thread's computer is no longer connected. Reconnect it, then try again."
+    },
+    "form": {
+      "title": "localhost:{{port}} didn't open",
+      "body": "The page sent this straight to localhost:{{port}}. rein sends links again through the thread's tunnel, but it can't resend a form. Open localhost:{{port}} from the address bar and send the form from there."
     },
     "failed": {
       "title": "The page did not open"

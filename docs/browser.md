@@ -84,7 +84,9 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   computer in front). Otherwise the tool tells the agent to ask you to open it.
 - The desktop app acts on an agent's call only while the computer has accepted it as a host. It
   offers again on reconnect, when that computer comes to the front, and when the switch is turned
-  on from any device.
+  on from any device. When that ends (the connection drops, another computer comes to the front, or
+  the switch is turned off) the computer forgets its agents' tabs, so the app closes them too; your
+  own tabs stay.
 - An agent uses only tabs it opened in its own thread (up to four), never yours and never another
   thread's. Closing one of its tabs yourself frees its place. On the thread's own computer an
   agent's tab still reaches only the `localhost` ports the thread's server list names.
@@ -115,3 +117,9 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   scripts and frames inside a page, and a site name that points at a private address is taken at
   its word (ADR-148).
 - The lock over an agent's page lives in the page: a page can lift it for itself.
+- A form on another computer's page that posts straight to one of the thread's other `localhost`
+  ports is not resent through the tunnel (only links and redirects are): the tab says so, and you
+  open that port from the address bar.
+- Pages in an agent's tab cannot open new tabs or windows; the agent opens tabs itself.
+- On macOS, a link clicked inside a page's frame can read as the page's own, so a frame's link to a
+  server the thread didn't start replaces the tab with "not listed".

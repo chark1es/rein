@@ -50,8 +50,8 @@
     "using": "{{harness}} está usando esta pestaña.",
     "usingUnnamed": "El agente está usando esta pestaña.",
     "take": "Tomar el control",
-    "yours": "Tienes el control. {{harness}} espera hasta que se lo devuelvas.",
-    "yoursUnnamed": "Tienes el control. El agente espera hasta que se lo devuelvas.",
+    "yours": "Tienes el control. {{harness}} espera.",
+    "yoursUnnamed": "Tienes el control. El agente espera.",
     "give": "Devolver",
     "lock": "{{harness}} está usando esta pestaña",
     "lockUnnamed": "El agente está usando esta pestaña"
@@ -90,6 +90,10 @@
       "noList": "{{computer}} no ha listado los servidores de este hilo. Puede que necesite una versión más reciente de rein o que esté desconectado.",
       "https": "El localhost de otro ordenador solo se abre aquí por http. Prueba http://localhost:{{port}}.",
       "computerGone": "El ordenador de este hilo ya no está conectado. Vuelve a conectarlo e inténtalo de nuevo."
+    },
+    "form": {
+      "title": "localhost:{{port}} no se abrió",
+      "body": "La página lo envió directamente a localhost:{{port}}. rein vuelve a enviar los enlaces por el túnel del hilo, pero no puede reenviar un formulario. Abre localhost:{{port}} desde la barra de direcciones y envía el formulario desde ahí."
     },
     "failed": {
       "title": "La página no se abrió"

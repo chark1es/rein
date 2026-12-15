@@ -48,7 +48,7 @@ import {
   type TabLayout,
 } from "./bridge";
 import { demoBrowserBridge } from "./demoBridge";
-import { lockScript } from "./pageRuntime";
+import { FORM_WATCH_SCRIPT, lockScript } from "./pageRuntime";
 import {
   captureName,
   cropImage,
@@ -92,6 +92,7 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
   forwardHistory.clear();
   agentPorts.clear();
   lockNonces.clear();
+  arriving.clear();
   stage = null;
   lastStage = null;
   if (bridge) start(bridge);
@@ -119,6 +120,11 @@ const forwardHistory = new Map<string, Map<string, number>>();
 const agentPorts = new Map<string, Set<number>>();
 /** Each agent's tab's lock nonce, which its frames recognise each other by. */
 const lockNonces = new Map<string, string>();
+/**
+ * The origin each tab's load in flight is going to. Until the shell reports
+ * a page there, its reports of the page before are not a move away.
+ */
+const arriving = new Map<string, string>();
 
 function release(tabId: string): void {
   releases.get(tabId)?.();
@@ -131,6 +137,14 @@ function forgetTab(tabId: string): void {
   forwardHistory.delete(tabId);
   agentPorts.delete(tabId);
   lockNonces.delete(tabId);
+  arriving.delete(tabId);
+}
+
+/** Holds `lease` as the tab's forward use, letting go of the one it replaces. */
+function commitLease(tabId: string, lease: () => void): void {
+  const previous = releases.get(tabId);
+  releases.set(tabId, lease);
+  if (previous !== lease) previous?.();
 }
 
 type Target = {
@@ -138,6 +152,11 @@ type Target = {
   shown: string;
   forwarded: Forwarded | null;
   policy: NavPolicy;
+  /**
+   * The forward use this load took. The load holds it only if it is still
+   * the tab's current load once the forward opened; otherwise it lets go.
+   */
+  lease: (() => void) | null;
 };
 
 class Unreachable extends Error {
@@ -227,7 +246,9 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   if (!client) {
     throw new Unreachable({ kind: "unreachable", reason: "computerGone", port: port ?? 0 });
   }
-  if (client.isMock) return { load: shown, shown, forwarded: null, policy: OPEN_POLICY };
+  if (client.isMock) {
+    return { load: shown, shown, forwarded: null, policy: OPEN_POLICY, lease: null };
+  }
   const remote = !client.sameComputer;
   if (port === null) {
     if (remote && isPrivateUrl(shown))
@@ -237,17 +258,19 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
       : tab.owner === "agent"
         ? agentPolicy(tab.id)
         : OPEN_POLICY;
-    return { load: shown, shown, forwarded: null, policy };
+    return { load: shown, shown, forwarded: null, policy, lease: null };
   }
   if (!remote) {
     // On its own computer a person's tab opens any localhost; an agent's
     // only the servers its thread started.
-    if (tab.owner === "person") return { load: shown, shown, forwarded: null, policy: OPEN_POLICY };
+    if (tab.owner === "person") {
+      return { load: shown, shown, forwarded: null, policy: OPEN_POLICY, lease: null };
+    }
     requireListed(await serverList(client, tab.threadId, port), port);
     const ports = agentPorts.get(tab.id) ?? new Set<number>();
     ports.add(port);
     agentPorts.set(tab.id, ports);
-    return { load: shown, shown, forwarded: null, policy: agentPolicy(tab.id) };
+    return { load: shown, shown, forwarded: null, policy: agentPolicy(tab.id), lease: null };
   }
   // Forwards carry plain HTTP; an HTTPS page is refused, never rewritten.
   if (new URL(shown).protocol !== "http:") {
@@ -261,10 +284,9 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   requireListed(view, port);
   const preview = await serverPreview(client, tab.threadId, { port }, plan);
   const forwarded: Forwarded = { port, origin: new URL(preview.url).origin };
-  // The tab shows the page: the forward stays while it does.
-  const previous = releases.get(tab.id);
-  releases.set(tab.id, showForwardedPage(client, tab.threadId, port));
-  previous?.();
+  // Taken at once, so the forward cannot retire before the load decides
+  // whether it still wants it (`load` commits or lets go of it).
+  const lease = showForwardedPage(client, tab.threadId, port);
   const history = forwardHistory.get(tab.id) ?? new Map<string, number>();
   history.set(forwarded.origin, port);
   forwardHistory.set(tab.id, history);
@@ -273,6 +295,7 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
     shown,
     forwarded,
     policy: remotePolicy(forwardPort(forwarded)),
+    lease,
   };
 }
 
@@ -317,10 +340,16 @@ async function load(tabId: string, shown: string): Promise<void> {
   setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
   try {
     const next = await target(tab, shown);
-    // Closed or moved on while the forward opened.
+    // Closed or moved on while the forward opened: this load holds nothing.
     const current = findTab(getTabs(), tabId);
-    if (!current || current.url !== shown) return;
-    if (!next.forwarded) release(tabId);
+    if (!current || current.url !== shown) {
+      next.lease?.();
+      return;
+    }
+    // The tab shows this page now: it holds this forward (or none) while it does.
+    if (next.lease) commitLease(tabId, next.lease);
+    else release(tabId);
+    arriving.set(tabId, originOf(next.load) ?? "");
     // Before the page loads: the shell's first load event can arrive before
     // its open answers, and it must already read as the server's address.
     setTabs((state) => patchTab(state, tabId, { forwarded: next.forwarded }));
@@ -334,8 +363,13 @@ async function load(tabId: string, shown: string): Promise<void> {
       await bridge.open(tabId, next.load, layout, {
         ephemeral: current.owner === "agent",
         policy: next.policy,
-        initScript: current.owner === "agent" ? agentLock(tabId) : null,
+        initScript: tabScript(tabId, current.owner),
       });
+      // Closed while the shell opened its page: nothing is left behind.
+      if (!findTab(getTabs(), tabId)) {
+        void bridge.close(tabId).catch(() => undefined);
+        return;
+      }
     }
     setTabs((state) => patchTab(state, tabId, { live: true }));
     if (!current.live) relayout();
@@ -496,16 +530,49 @@ function shownFor(tab: BrowserTab, loaded: string): string {
   return logicalUrl(loaded, history);
 }
 
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The shell reports a page at `url`. Once the tab's load in flight has
+ * arrived, a page off the tab's forward means the tab moved away from it (a
+ * link, a redirect, Back): the tab lets go of the forward, and its pages may
+ * no longer reach it. History keeps the thread's address, so coming back
+ * opens a live forward again (`onBlocked`).
+ */
+function noteArrival(tab: BrowserTab, url: string): void {
+  const origin = originOf(url);
+  const expected = arriving.get(tab.id);
+  if (expected !== undefined) {
+    // A late report about the page before the load in flight.
+    if (origin !== expected) return;
+    arriving.delete(tab.id);
+  }
+  if (!tab.forwarded || origin === tab.forwarded.origin) return;
+  release(tab.id);
+  setTabs((state) => patchTab(state, tab.id, { forwarded: null }));
+  void browserBridge()
+    ?.policy(tab.id, remotePolicy(null))
+    .catch(() => undefined);
+}
+
 function onShellEvent(event: TabEvent): void {
   const tab = findTab(getTabs(), event.tab);
   if (!tab) return;
   switch (event.kind) {
     case "loading":
+      noteArrival(tab, event.url);
       setTabs((state) => patchTab(state, tab.id, { loading: true, url: shownFor(tab, event.url) }));
       // A new document starts locked; the person who has control keeps it.
       if (tab.owner === "agent" && tab.control === "person") void applyLock(tab.id, false);
       return;
     case "loaded":
+      noteArrival(tab, event.url);
       setTabs((state) =>
         patchTab(state, tab.id, { loading: false, url: shownFor(tab, event.url) }),
       );
@@ -515,9 +582,13 @@ function onShellEvent(event: TabEvent): void {
       setTabs((state) => patchTab(state, tab.id, { title: event.title }));
       return;
     case "new_window":
-      // A link that asks for a new window opens a tab beside its page, on
-      // the same computer and for the same owner.
-      openTab(tab.threadId, shownFor(tab, event.url), { owner: tab.owner, machine: tab.machine });
+      // A page in an agent's tab opens no tabs of its own: the computer
+      // knows only the tabs its agent opened, and a page could otherwise fill
+      // the app's room with tabs nobody answers for. The agent opens tabs
+      // itself (`browser_open`).
+      if (tab.owner === "agent") return;
+      // A person's link that asks for a new window opens a tab beside its page.
+      openTab(tab.threadId, shownFor(tab, event.url), { machine: tab.machine });
       return;
     case "blocked":
       void onBlocked(tab, event);
@@ -542,14 +613,47 @@ async function isTopNavigation(tabId: string, url: string, top: boolean | null |
   }
 }
 
+/**
+ * Whether a refused navigation to `url` was a plain GET, which can be sent
+ * again through a forward. Neither engine tells the shell a navigation's
+ * method (wry passes only its URL), so the page's own note of the forms it
+ * sent decides: a form sent there with another method (a POST) is not.
+ * The note is the page's word; a page that lies only changes how its own
+ * form fails.
+ */
+async function sentPlainly(tabId: string, url: string): Promise<boolean> {
+  try {
+    const answer = (await browserBridge()?.call(tabId, "formSent", { url })) as {
+      method?: string | null;
+    } | null;
+    // A page that did not answer (an error, no runtime) is not known to be a GET.
+    if (!answer || typeof answer !== "object" || !("method" in answer)) return false;
+    return answer.method === null || answer.method === "get";
+  } catch {
+    return false;
+  }
+}
+
 async function onBlocked(tab: BrowserTab, event: Extract<TabEvent, { kind: "blocked" }>) {
   // A frame's refused load leaves the page as it is.
   if (!(await isTopNavigation(tab.id, event.url, event.top))) return;
   if (!findTab(getTabs(), tab.id)) return;
   if (event.reason === "not_forwarded") {
+    const shown = logicalUrl(event.url, forwardHistory.get(tab.id));
     // A link, redirect or history entry to the thread's `localhost`: route
-    // it through the thread's forward when its server is listed.
-    await load(tab.id, logicalUrl(event.url, forwardHistory.get(tab.id)));
+    // it through the thread's forward when its server is listed. Only a
+    // plain GET can be sent again: the shell cannot carry a form's body.
+    if (!(await sentPlainly(tab.id, event.url))) {
+      if (!findTab(getTabs(), tab.id)) return;
+      setTabs((state) =>
+        patchTab(state, tab.id, {
+          loading: false,
+          problem: { kind: "form", port: loopbackPort(shown) ?? 0 },
+        }),
+      );
+      return;
+    }
+    await load(tab.id, shown);
     return;
   }
   const reason =
@@ -581,6 +685,14 @@ function agentLock(tabId: string): string {
   const value = lockNonces.get(tabId) ?? nonce();
   lockNonces.set(tabId, value);
   return lockScript(value, lockLabel);
+}
+
+/**
+ * What runs at the start of every document in a tab: the note of forms the
+ * page sends (every tab), and an agent's tab's lock.
+ */
+function tabScript(tabId: string, owner: TabOwner): string {
+  return owner === "agent" ? `${FORM_WATCH_SCRIPT}\n${agentLock(tabId)}` : FORM_WATCH_SCRIPT;
 }
 
 async function applyLock(tabId: string, on: boolean): Promise<void> {

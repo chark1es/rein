@@ -50,8 +50,8 @@
     "using": "{{harness}} 正在使用此标签页。",
     "usingUnnamed": "智能体正在使用此标签页。",
     "take": "接管",
-    "yours": "现在由你控制。{{harness}} 会等你交还后再继续。",
-    "yoursUnnamed": "现在由你控制。智能体会等你交还后再继续。",
+    "yours": "现在由你控制。{{harness}} 正在等待。",
+    "yoursUnnamed": "现在由你控制。智能体正在等待。",
     "give": "交还",
     "lock": "{{harness}} 正在使用此标签页",
     "lockUnnamed": "智能体正在使用此标签页"
@@ -90,6 +90,10 @@
       "noList": "{{computer}} 没有列出此线程的服务器。它可能需要更新 rein，或者已离线。",
       "https": "另一台电脑的 localhost 在这里只能通过 http 打开。请改用 http://localhost:{{port}}。",
       "computerGone": "此线程的电脑已不再连接。请重新连接后再试。"
+    },
+    "form": {
+      "title": "未能打开 localhost:{{port}}",
+      "body": "该页面直接发送到了 localhost:{{port}}。rein 会通过线程的隧道重新发送链接，但无法重新提交表单。请从地址栏打开 localhost:{{port}}，然后在那里提交表单。"
     },
     "failed": {
       "title": "页面未能打开"

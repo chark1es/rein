@@ -2,7 +2,8 @@
  * Settings → Labs → Agent browser access (ADR-148): whether the computer in
  * front gives its agents the `browser_*` tools. Off by default; changing it
  * needs the `admin` permission. A computer before this feature says it needs
- * an update.
+ * an update. The switch follows the setting as it changes on any device
+ * (`browser_agent_changed`), as the desktop's hosting does.
  */
 
 import { useEffect, useState } from "react";
@@ -45,9 +46,19 @@ export function BrowserAgentSetting() {
         else setError(errorWords(proto).message);
       }
     };
+    // Changed on another device (or by this one): the computer tells every
+    // connection that read the setting.
+    const off = client.onBrowserAgentChanged((settings) => {
+      if (!live) return;
+      setSetting((current) => ({
+        on: settings.agent_access === true,
+        editable: current && current !== "unsupported" ? current.editable : false,
+      }));
+    });
     void load();
     return () => {
       live = false;
+      off();
     };
   }, [client]);
 
@@ -95,6 +106,7 @@ export function BrowserAgentSetting() {
         </p>
       ) : null}
       <p className="q-field-note">{t("labs.browserAgentNote")}</p>
+      <p className="q-field-note">{t("labs.browserAgentReach")}</p>
     </div>
   );
 }

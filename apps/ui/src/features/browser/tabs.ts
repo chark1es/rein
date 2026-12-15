@@ -47,6 +47,12 @@ export type TabProblem =
         | "computerGone";
       port: number;
     }
+  /**
+   * The page sent a form (or something the tab could not tell from one)
+   * straight to the thread's `localhost:<port>`. A link is sent again through
+   * the thread's forward; a form's body cannot be, so the page stays.
+   */
+  | { kind: "form"; port: number }
   /** Anything else, in the words the error came with. */
   | { kind: "failed"; message: string };
 

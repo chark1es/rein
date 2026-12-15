@@ -11158,8 +11158,10 @@ own schemes (`tauri:`, `rein-preview:`, on Windows `http://<scheme>.localhost`).
 has no search. On the thread's own computer a `localhost` page loads directly; from another one it
 loads through ADR-158's local forward, only for a port the thread's server list names, and the bar
 (and the agent) keep reading `http://localhost:<port>/…`. A port the thread did not start is refused
-before anything is dialled, with the reason. A tab holds its forward's use while it shows the page.
-Forwards carry plain HTTP, so another computer's `https://localhost` is refused with that reason,
+before anything is dialled, with the reason. A tab holds its forward's use while it shows the page:
+a load takes the use only if it is still the tab's current load once the forward opened (a tab
+closed or sent elsewhere meanwhile lets go at once), and the tab lets go when the shell reports a
+page off that forward (a link or redirect away), narrowing its policy to no forward. Forwards carry plain HTTP, so another computer's `https://localhost` is refused with that reason,
 never rewritten to `http`.
 
 This holds for every navigation, not only what is typed. Each tab has a **navigation policy** the
@@ -11179,6 +11181,19 @@ is listed, routes it through the thread's forward, which also makes an absolute
 `http://localhost:5173/callback` link inside a forwarded app work. The view keeps each forward a tab
 used, so Back to a page on a forward that has since retired, or Reload after the tunnel was turned
 off and on, resolves a live forward instead of the old local port.
+
+Only a plain GET is sent again that way: neither engine tells the shell a navigation's method (wry's
+navigation handler gets the URL alone; WKWebView knows it in `WKNavigationAction.request` and
+WebView2's `NavigationStarting` does not carry it at all), and a fresh load would drop a form's
+body. So every tab runs a small document-start script (`formWatch`) that notes each form the page
+sends, with its method and address, and the view asks the page (`formSent`) before rerouting. A
+form sent there, or a page that does not answer, leaves the page where it is and the tab says the
+form can't be resent through the tunnel. The note is the page's word; a page that lies only changes
+how its own form fails, and the reroute still goes through the same checks.
+
+A page in an agent's tab opens no tabs: its popups (`window.open`, `target="_blank"`) are dropped,
+because WebView2 raises `NewWindowRequested` for script-opened windows without a user gesture and
+the computer knows only the tabs its agent opened. A person's tab's popups still become tabs.
 
 Each tab also belongs to its thread's computer. A capture for the draft (a picked element or a
 screenshot to draw on) is bound to that computer, its client and its thread's tray when it starts;
@@ -11258,14 +11273,21 @@ tab on the desktop, and in the Preview server list elsewhere.
 - Tabs owned by the computer and streamed to the phone and the web (T3's headless host browser).
 - Floating an agent's tab over the conversation when its thread is in front but the panel is closed;
   hosting for every connected computer rather than the one in front.
+- A proxy for agents' tabs only (their own WebView2 environment's `--proxy-server`, and
+  `WKWebsiteDataStore.proxyConfigurations` on macOS 14+) that resolves each request and refuses
+  loopback and private addresses that are not the thread's forwards. Until then, Labs says that
+  pages an agent opens can reach the desktop's network through DNS names and, on Windows, frames.
 - Real (trusted) input for agents, through the platforms' own input APIs.
 - The navigation policy covers top-level navigations only. A page's subresources and iframes (an
   `<img src="http://localhost:8384/...">`, a `fetch`) can still reach the desktop's loopback and
   network, subject to the browser's own rules (CORS, Private Network Access); and a DNS name that
   resolves to a private or loopback address is taken at its word. An agent on another computer
   could aim a page at those. Closing it needs a proxy or the platforms' request interception.
-- On macOS a refused navigation is matched to a frame by URL (`frameOf`): a frame that redirects
-  to a refused address reads as the page's own navigation.
+- On macOS a refused navigation is matched to a frame by URL (`frameOf`, the `src` of the top
+  document's frames): a link clicked inside a frame, a frame's redirect or a nested frame's load
+  reads as the page's own navigation, so a frame's link to an unlisted port replaces the tab with
+  "not listed". Recording each frame's outgoing navigations from the all-frames script, or
+  `targetFrame.isMainFrame` once wry passes it, would fix it.
 - The input lock lives in the page's world: a page can remove its own cover or call the lock
   itself, which only lets the person's input reach that page. A native input block needs
   per-platform view code (an `NSView` hit-test override, a WebView2 input filter).

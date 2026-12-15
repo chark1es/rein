@@ -45,22 +45,37 @@ export function openLocalLink(href: string): boolean {
   const link = serverLink(href);
   serverPending = link ? { threadId, ...link, at: Date.now() } : null;
   showServerList(threadId);
+  // A list already on screen hears every click, not only its first mount.
+  for (const listener of [...serverListeners]) listener();
   return true;
 }
 
+/** A local link's server: its port, its page (path, query, hash), and whether it is HTTPS. */
+export type ServerLink = { port: number; route: string; secure: boolean };
+
 /** The port and the page (path, query, hash) a local link names. */
-export function serverLink(href: string): { port: number; route: string } | null {
+export function serverLink(href: string): ServerLink | null {
   try {
     const url = new URL(href.trim());
-    const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+    const secure = url.protocol === "https:";
+    const port = url.port ? Number(url.port) : secure ? 443 : 80;
     const route = `${url.pathname}${url.search}${url.hash}`;
-    return { port, route: route === "/" ? "" : route };
+    return { port, route: route === "/" ? "" : route, secure };
   } catch {
     return null;
   }
 }
 
-type ServerPending = { threadId: string; port: number; route: string; at: number };
+type ServerPending = ServerLink & { threadId: string; at: number };
+const serverListeners = new Set<() => void>();
+
+/** A local link was clicked for the server list; its rows check `takeServerLink`. */
+export function onServerLink(listener: () => void): () => void {
+  serverListeners.add(listener);
+  return () => {
+    serverListeners.delete(listener);
+  };
+}
 
 /** How long a clicked link waits for its server to be listed. */
 const SERVER_LINK_WAIT_MS = 15_000;
@@ -70,12 +85,15 @@ let serverPending: ServerPending | null = null;
  * The server page a clicked link asked the server list to open for
  * `threadId` on `port`, if any; it is used up.
  */
-export function takeServerLink(threadId: string, port: number): { route: string } | null {
+export function takeServerLink(
+  threadId: string,
+  port: number,
+): { route: string; secure: boolean } | null {
   if (serverPending && Date.now() - serverPending.at > SERVER_LINK_WAIT_MS) serverPending = null;
   if (serverPending?.threadId !== threadId || serverPending.port !== port) return null;
-  const route = serverPending.route;
+  const { route, secure } = serverPending;
   serverPending = null;
-  return { route };
+  return { route, secure };
 }
 
 /** The link waiting for `threadId`'s Browser tab, if any; it is used up. */

@@ -19,7 +19,10 @@
  * computer; it may not click or type while the person has taken control of
  * the tab; and its tabs keep no cookies or storage. A tab closed without the
  * agent (by the person, or because it failed to open) is reported, so the
- * thread may open another.
+ * thread may open another. When a hosting session ends, the computer forgets
+ * its agents' tabs, so this app closes them too (and lets go of their
+ * forwards), including tabs whose page is still opening; the person's own
+ * tabs stay.
  */
 
 import type { BrowserCallResult, BrowserOp } from "@/gen";
@@ -43,6 +46,7 @@ const SHOT_WIDTH = 1280;
 const SNAPSHOT_CHARS = 48_000;
 
 let started = false;
+let stopStarted: (() => void) | null = null;
 
 /** Starts hosting (once per app); safe to call from every Browser tab mount. */
 export function startAgentHost(): void {
@@ -54,9 +58,16 @@ export function startAgentHost(): void {
   void bridge
     .capabilities()
     .then((caps) => {
-      if (caps.supported && caps.private_tabs) startHosting();
+      if (started && caps.supported && caps.private_tabs) stopStarted = startHosting();
     })
     .catch(() => undefined);
+}
+
+/** Test seam: stops what `startAgentHost` started, so the next call starts again. */
+export function stopAgentHostForTests(): void {
+  started = false;
+  stopStarted?.();
+  stopStarted = null;
 }
 
 function startHosting(): () => void {
@@ -90,13 +101,19 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
   let accepted = false;
   /** Each offer's turn: an older offer's late answer never changes the session. */
   let turn = 0;
-  /** Agents' tabs this host opened that the computer still counts. */
+  /**
+   * Agents' tabs this host opened in the session now open, from the moment
+   * each is made (its page may still be opening).
+   */
   const held = new Set<string>();
 
   const stopHosting = () => {
     accepted = false;
-    // The computer drops a host's tabs when it stops hosting.
+    // The computer drops a host's tabs when it stops hosting: the agent can
+    // no longer reach them, so they close here too, with their forwards.
+    const left = [...held];
     held.clear();
+    for (const tab of left) closeTab(tab);
   };
 
   const offer = async () => {
@@ -143,10 +160,7 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
   });
   const offCall = client.onBrowserCall((call) => {
     const result: Promise<BrowserCallResult> = accepted
-      ? answer(call, machine).then((done) => {
-          if (call.op.op === "open" && done.result === "ok" && done.tab) held.add(done.tab);
-          return done;
-        })
+      ? answer(call, machine, { opened: (tab) => held.add(tab) })
       : Promise.resolve(err("failed", "this app is not hosting agents' tabs"));
     void result.then((done) =>
       client
@@ -249,6 +263,7 @@ function loadedResult(tab: BrowserTab | null): BrowserCallResult {
   if (problem?.kind === "refused") return err("refused", problem.reason);
   if (problem?.kind === "unreachable")
     return err("unreachable", `${problem.reason}:${problem.port}`);
+  if (problem?.kind === "form") return err("refused", `form:${problem.port}`);
   if (problem?.kind === "failed") return err("failed", problem.message);
   return ok({ tab: tab.id, url: tab.url, title: tab.title || undefined });
 }
@@ -271,11 +286,13 @@ async function screenshot(tabId: string): Promise<BrowserCallResult> {
 
 /**
  * Does what one call asks, within the rules above, for the computer
- * `machine` (null: the one in front, as in tests).
+ * `machine` (null: the one in front, as in tests). `opened` hears an `open`'s
+ * tab as soon as it exists, before its page has loaded.
  */
 export async function answer(
   call: BrowserCall,
   machine: MachineKey | null = null,
+  { opened: onOpened }: { opened?: (tab: string) => void } = {},
 ): Promise<BrowserCallResult> {
   const op: BrowserOp = call.op;
   const bridge = browserBridge();
@@ -290,6 +307,7 @@ export async function answer(
             ? err("failed", "the app has as many tabs as it can hold")
             : err("refused", "not an http or https address");
         }
+        onOpened?.(opened.tabId);
         // The person sees what the agent opened when its thread is in front.
         const route = getState().ui.route;
         if (route.kind === "thread" && route.threadId === call.threadId) setPanelTab("browser");

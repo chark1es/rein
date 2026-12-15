@@ -207,6 +207,11 @@ function problemWords(
       }
       return { title, body: t(`preview:${BLOCKED[problem.reason]}`) };
     }
+    case "form":
+      return {
+        title: t("browser:problem.form.title", { port: problem.port }),
+        body: t("browser:problem.form.body", { port: problem.port }),
+      };
     case "failed":
       return { title: t("browser:problem.failed.title"), body: problem.message };
   }
@@ -642,7 +647,7 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
           ) : (
             <button
               type="button"
-              className="q-btn ghost"
+              className="q-btn secondary"
               onClick={() => void releaseControl(showingTab.id)}
             >
               {t("browser:agent.give")}

@@ -21,13 +21,20 @@ const servers = vi.hoisted(() => ({
   view: null as LocalServersView | null,
   plan: { kind: "tunnel" } as { kind: string; reason?: string },
   release: vi.fn(),
+  /** Forward uses (`showForwardedPage`) taken and not yet let go. */
+  leases: 0,
+  /** When set, a forward opens only once the test lets it (`serverPreview`). */
+  hold: null as Promise<void> | null,
   /** Each server port's forward (its local port); a later start gets a new one. */
   forwards: new Map<number, number>([[5173, 54001]]),
-  preview: vi.fn(async (_client: unknown, _thread: string, server: { port: number }) => ({
-    port: server.port,
-    url: `http://127.0.0.1:${servers.forwards.get(server.port) ?? 59999}/`,
-    via: "tunnel",
-  })),
+  preview: vi.fn(async (_client: unknown, _thread: string, server: { port: number }) => {
+    if (servers.hold) await servers.hold;
+    return {
+      port: server.port,
+      url: `http://127.0.0.1:${servers.forwards.get(server.port) ?? 59999}/`,
+      via: "tunnel",
+    };
+  }),
 }));
 
 const drafts = vi.hoisted(() => ({
@@ -60,7 +67,16 @@ vi.mock("@/features/servers/serversStore", () => ({
 vi.mock("@/features/servers/openServer", () => ({
   planFor: () => servers.plan,
   serverPreview: servers.preview,
-  showForwardedPage: () => servers.release,
+  showForwardedPage: () => {
+    servers.leases += 1;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      servers.leases -= 1;
+      servers.release();
+    };
+  },
 }));
 
 import { answer } from "./agentHost";
@@ -76,6 +92,7 @@ import {
   setStage,
   takeControl,
 } from "./controller";
+import { FORM_WATCH_SCRIPT } from "./pageRuntime";
 import { findTab, getTabs, resetTabs } from "./tabs";
 
 type Calls = {
@@ -88,11 +105,23 @@ type Calls = {
   reload: string[];
 };
 
+/** Whether `policy` lets a page load `url` (the shell's check, `browser_url::Policy`, in short). */
+function allows(policy: NavPolicy | undefined, url: string): boolean {
+  const parsed = new URL(url);
+  if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") return true;
+  if (!policy) return false;
+  return policy.any_loopback || policy.loopback_ports.includes(Number(parsed.port || 80));
+}
+
 function fakeBridge(
   options: {
     refuse?: string;
     page?: (method: string, args: unknown) => unknown;
     screenshot?: () => Promise<Blob>;
+    /** When set, the shell opens a page only once the test lets it. */
+    holdOpen?: Promise<void>;
+    /** Runs as the shell starts a navigation, before it reports the new page. */
+    onNavigate?: (tab: string, emit: (event: TabEvent) => void) => void;
   } = {},
 ) {
   const listeners = new Set<(event: TabEvent) => void>();
@@ -108,32 +137,61 @@ function fakeBridge(
   const emit = (event: TabEvent) => {
     for (const listener of listeners) listener(event);
   };
+  /** Each tab's history in the shell, and where it stands in it. */
+  const history = new Map<string, { entries: string[]; at: number }>();
+  const policies = new Map<string, NavPolicy>();
+  const visit = (tab: string, url: string) => {
+    const entry = history.get(tab) ?? { entries: [], at: -1 };
+    entry.entries = [...entry.entries.slice(0, entry.at + 1), url];
+    entry.at = entry.entries.length - 1;
+    history.set(tab, entry);
+    queueMicrotask(() => emit({ kind: "loaded", tab, url }));
+  };
   const bridge: BrowserBridge = {
     kind: "native",
     capabilities: async () => ({ supported: true, screenshots: true, private_tabs: true }),
     open: async (tab, url, layout, opened) => {
       if (options.refuse) throw new Error(options.refuse);
+      if (options.holdOpen) await options.holdOpen;
       calls.open.push({ tab, url, layout, ...opened });
-      queueMicrotask(() => emit({ kind: "loaded", tab, url }));
+      policies.set(tab, opened.policy);
+      visit(tab, url);
     },
     policy: async (tab, policy) => {
       calls.policy.push({ tab, policy });
+      policies.set(tab, policy);
     },
     layout: async (tab, layout) => {
       calls.layout.push({ tab, layout });
     },
     navigate: async (tab, url) => {
       calls.navigate.push({ tab, url });
+      options.onNavigate?.(tab, emit);
+      visit(tab, url);
+    },
+    // History as the shell keeps it: an entry the tab's policy refuses comes
+    // back as `blocked`, as a WKWebView or WebView2 navigation would.
+    go: async (tab, step) => {
+      const entry = history.get(tab);
+      const url = entry?.entries[entry.at + step];
+      if (!entry || !url) return;
+      if (!allows(policies.get(tab), url)) {
+        queueMicrotask(() =>
+          emit({ kind: "blocked", tab, url, reason: "not_forwarded", top: true }),
+        );
+        return;
+      }
+      entry.at += step;
       queueMicrotask(() => emit({ kind: "loaded", tab, url }));
     },
-    go: async () => undefined,
     reload: async (tab) => {
       calls.reload.push(tab);
     },
     focus: async () => undefined,
     call: async (tab, method, args) => {
       calls.call.push({ tab, method, args });
-      return options.page?.(method, args) ?? { ok: true };
+      // A page that sent no form answers `formSent` with no method.
+      return options.page?.(method, args) ?? (method === "formSent" ? { method: null } : { ok: true });
     },
     screenshot: options.screenshot ?? (async () => new Blob([])),
     close: async (tab) => {
@@ -179,6 +237,8 @@ beforeEach(() => {
   servers.plan = { kind: "tunnel" };
   servers.release.mockClear();
   servers.preview.mockClear();
+  servers.leases = 0;
+  servers.hold = null;
   servers.forwards = new Map([[5173, 54001]]);
   world.remote.sameComputer = false;
   world.clients = new Map([["box", world.remote]]);
@@ -204,7 +264,7 @@ describe("opening pages", () => {
         ephemeral: false,
         // The shell lets its pages reach this desktop only through the forward.
         policy: REMOTE_ONLY(54001),
-        initScript: null,
+        initScript: FORM_WATCH_SCRIPT,
       }),
     ]);
     const tab = getTabs().tabs[0];
@@ -214,8 +274,44 @@ describe("opening pages", () => {
     expect(tab?.url).toBe("http://localhost:5173/settings");
     expect(tab?.loading).toBe(false);
     // Closing the tab lets go of the forward.
+    expect(servers.leases).toBe(1);
     if (tab) closeTab(tab.id);
-    expect(servers.release).toHaveBeenCalled();
+    expect(servers.leases).toBe(0);
+  });
+
+  it("holds no forward for a tab closed while its forward opened", async () => {
+    let letGo: () => void = () => undefined;
+    servers.hold = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    closeTab(opened.tabId);
+    letGo();
+    await settle();
+    expect(servers.leases).toBe(0);
+    expect(calls.open).toEqual([]);
+  });
+
+  it("leaves no page or forward behind for a tab closed while the shell opened it", async () => {
+    let letGo: () => void = () => undefined;
+    const holdOpen = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const { bridge, calls } = fakeBridge({ holdOpen });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    closeTab(opened.tabId);
+    letGo();
+    await settle();
+    expect(servers.leases).toBe(0);
+    // The page the shell finished opening is closed again.
+    expect(calls.close.filter((tab) => tab === opened.tabId).length).toBeGreaterThanOrEqual(2);
   });
 
   it("refuses a port the thread did not start, without dialling anything", async () => {
@@ -300,11 +396,12 @@ describe("opening pages", () => {
         url: "https://example.com/",
         ephemeral: false,
         policy: REMOTE_ONLY(null),
-        initScript: null,
+        initScript: FORM_WATCH_SCRIPT,
       }),
       expect.objectContaining({ url: "https://example.org/", ephemeral: true }),
     ]);
     expect(calls.open[1]?.initScript).toContain("__reinLock");
+    expect(calls.open[1]?.initScript).toContain(FORM_WATCH_SCRIPT);
   });
 
   it("shows the shell's refusal of the app's own origin", async () => {
@@ -424,22 +521,132 @@ describe("a page's own navigation", () => {
     expect(calls.navigate).toEqual([]);
   });
 
-  it("goes Back through a live forward after the one the page used retired", async () => {
+  it("lets go of the forward when a link takes the page away, and keeps its history", async () => {
     const { calls, emit, tabId } = await forwardedTab();
+    expect(servers.leases).toBe(1);
+    // An ordinary link on the forwarded page to a public site.
+    emit({ kind: "loading", tab: tabId, url: "https://example.com/" });
+    emit({ kind: "loaded", tab: tabId, url: "https://example.com/" });
+    await settle();
+    expect(servers.leases).toBe(0);
+    const tab = findTab(getTabs(), tabId);
+    expect(tab?.forwarded).toBeNull();
+    expect(tab?.url).toBe("https://example.com/");
+    // Its pages may no longer reach the forward it left.
+    expect(calls.policy.at(-1)).toEqual({ tab: tabId, policy: REMOTE_ONLY(null) });
+  });
+
+  it("keeps the forward a load is arriving at when the page before reports late", async () => {
+    const { bridge, calls } = fakeBridge({
+      // The public page's last report arrives after the forward was chosen.
+      onNavigate: (tab, emit) => emit({ kind: "loaded", tab, url: "https://example.com/" }),
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "example.com");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    await import("./controller").then(({ navigateTab }) =>
+      navigateTab(opened.tabId, "localhost:5173/"),
+    );
+    await settle();
+    expect(calls.navigate.at(-1)?.url).toBe("http://127.0.0.1:54001/");
+    expect(servers.leases).toBe(1);
+    expect(findTab(getTabs(), opened.tabId)?.forwarded).toEqual({
+      port: 5173,
+      origin: "http://127.0.0.1:54001",
+    });
+  });
+
+  it("leaves a form sent straight to another listed port where it is, and says why", async () => {
+    servers.view = view([5173, 3000]);
+    servers.forwards.set(3000, 54002);
+    const { bridge, calls, emit } = fakeBridge({
+      page: (method, args) =>
+        method === "formSent"
+          ? {
+              method:
+                (args as { url: string }).url === "http://localhost:3000/login" ? "post" : null,
+            }
+          : { ok: true },
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://localhost:3000/login",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    // Not sent again as a GET without its body.
+    expect(calls.navigate).toEqual([]);
+    expect(servers.preview).toHaveBeenCalledTimes(1);
+    expect(findTab(getTabs(), opened.tabId)?.problem).toEqual({ kind: "form", port: 3000 });
+    // A plain link to the same server still goes through the tunnel.
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://localhost:3000/",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(calls.navigate).toEqual([{ tab: opened.tabId, url: "http://127.0.0.1:54002/" }]);
+  });
+
+  it("sends nothing again when the page cannot say how it got there", async () => {
+    servers.view = view([5173, 3000]);
+    const { bridge, calls, emit } = fakeBridge({
+      page: (method) => (method === "formSent" ? { error: "no runtime" } : { ok: true }),
+    });
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://localhost:3000/",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(calls.navigate).toEqual([]);
+    expect(findTab(getTabs(), opened.tabId)?.problem).toEqual({ kind: "form", port: 3000 });
+  });
+
+  it("opens a person's popup as a tab, and none for a page in an agent's tab", async () => {
+    const { bridge, emit } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const mine = openTab("t1", "example.com");
+    const agents = openTab("t1", "example.org", { owner: "agent" });
+    if (!mine.ok || !agents.ok) throw new Error("open");
+    await settle();
+    for (let i = 0; i < 20; i += 1) {
+      emit({ kind: "new_window", tab: agents.tabId, url: `https://example.net/${i}` });
+    }
+    await settle();
+    expect(getTabs().tabs).toHaveLength(2);
+    emit({ kind: "new_window", tab: mine.tabId, url: "https://example.net/" });
+    await settle();
+    expect(getTabs().tabs).toHaveLength(3);
+    expect(getTabs().tabs[2]).toMatchObject({ owner: "person", url: "https://example.net/" });
+  });
+
+  it("goes Back through a live forward after the one the page used retired", async () => {
+    const { calls, tabId } = await forwardedTab();
     // The person moved on to a public site; the forward retired since.
     await import("./controller").then(({ navigateTab }) => navigateTab(tabId, "example.com"));
     await settle();
     expect(calls.policy.at(-1)?.policy).toEqual(REMOTE_ONLY(null));
+    expect(servers.leases).toBe(0);
     servers.forwards.set(5173, 54007);
+    // Back, as the toolbar's button does: the shell's history brings back the
+    // old forward's address, which the tab's policy now refuses.
     await goBack(tabId);
-    // History brings back the old forward's address, which the shell refuses.
-    emit({
-      kind: "blocked",
-      tab: tabId,
-      url: "http://127.0.0.1:54001/",
-      reason: "not_forwarded",
-      top: true,
-    });
     await settle();
     expect(calls.navigate.at(-1)).toEqual({ tab: tabId, url: "http://127.0.0.1:54007/" });
     expect(calls.policy.at(-1)?.policy).toEqual(REMOTE_ONLY(54007));

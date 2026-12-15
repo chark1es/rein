@@ -500,6 +500,29 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     return { frame: false };
   };
 
+  /**
+   * How the page last sent a form to `url`, from the note `formWatch` keeps
+   * (`null`: no form went there lately, so it was a link, a redirect or
+   * history). A form's address is compared without its hash.
+   */
+  const formSent = (args: any) => {
+    let wanted = "";
+    try {
+      wanted = String(new win.URL(String((args && args.url) || "")).href).split("#")[0] || "";
+    } catch {
+      return { method: null };
+    }
+    const log = win.__reinForms;
+    if (!log || typeof log.length !== "number") return { method: null };
+    const now = Date.now();
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const sent = log[i];
+      if (!sent || now - Number(sent.at) > 15000) continue;
+      if (String(sent.url).split("#")[0] === wanted) return { method: String(sent.method) };
+    }
+    return { method: null };
+  };
+
   const api = {
     v: 1,
     pickStart,
@@ -510,6 +533,7 @@ export function pageRuntime(win: any, doc: any, root: any, frame: any): any {
     type: typeInto,
     lock: setLock,
     frameOf,
+    formSent,
   };
   if (!frame) {
     try {
@@ -529,7 +553,8 @@ export type PageMethod =
   | "click"
   | "type"
   | "lock"
-  | "frameOf";
+  | "frameOf"
+  | "formSent";
 
 /** One runtime's calls. */
 export type PageApi = Record<PageMethod, (args?: unknown) => unknown>;
@@ -695,6 +720,60 @@ export function lockScript(nonce: string, words: string): string {
     nonce,
   )},${JSON.stringify(words)});}catch(e){}})();`;
 }
+
+/**
+ * Notes each form a document sends, with its method and address, at the
+ * start of every document in every tab (ADR-148). Neither engine tells the
+ * shell a navigation's method, and a form rerouted through a forward would
+ * lose its body: `pageRuntime`'s `formSent` reads this note when the shell
+ * refuses a navigation, so only a plain GET is sent again.
+ *
+ * It sees a submit (a button, Enter, `requestSubmit`) and `form.submit()`,
+ * which fires no event. Like `pageRuntime` it must stay self-contained.
+ */
+export function formWatch(win: any): void {
+  if (win.__reinForms) return;
+  const log: any[] = [];
+  try {
+    Object.defineProperty(win, "__reinForms", { value: log });
+  } catch {
+    return;
+  }
+  const note = (form: any, submitter: any) => {
+    try {
+      const own = (name: string) =>
+        submitter && submitter.hasAttribute && submitter.hasAttribute(name)
+          ? submitter.getAttribute(name)
+          : null;
+      const method = String(own("formmethod") || form.getAttribute("method") || "get")
+        .trim()
+        .toLowerCase();
+      if (method === "dialog") return;
+      const action = own("formaction") || form.getAttribute("action") || "";
+      const url = String(new win.URL(action, win.document.baseURI).href);
+      log.push({ method: method === "post" ? "post" : "get", url, at: Date.now() });
+      if (log.length > 16) log.shift();
+    } catch {
+      // A form this cannot read is left unnoted.
+    }
+  };
+  win.addEventListener(
+    "submit",
+    (event: any) => note(event.target, event.submitter || null),
+    true,
+  );
+  const proto = win.HTMLFormElement && win.HTMLFormElement.prototype;
+  const submit = proto && proto.submit;
+  if (typeof submit === "function") {
+    proto.submit = function (this: any) {
+      note(this, null);
+      return submit.apply(this, arguments as any);
+    };
+  }
+}
+
+/** The document-start script every tab runs: the note of the forms it sends. */
+export const FORM_WATCH_SCRIPT = `(function(){try{(${formWatch.toString()})(window);}catch(e){}})();`;
 
 /** The runtime bound to a demo page's shadow root (demo mode only). */
 export function demoPageApi(root: ShadowRoot, host: HTMLElement): PageApi {
