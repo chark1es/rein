@@ -933,6 +933,128 @@ async fn a_snooze_over_a_shown_card_survives_the_turn_ending_and_a_timeout() {
     manager.shutdown().await;
 }
 
+/// GPT P0 r7: Claude's tracker repeats a task's title and prompt with every
+/// update. After the mask ends, a progress frame and the completion keep the
+/// copy of that text scrubbed when it first came, in the live record, the
+/// wire and the journal; the new activity and summary are shown as written.
+#[tokio::test]
+async fn a_native_tasks_repeated_text_stays_scrubbed_after_its_mask_ends() {
+    let secret = ["nt", &"Q7w".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager.inner.handle(&thread).await.expect("handle");
+
+    let mut parser = rein_harness::ClaudeStreamParser::new();
+    let mut parse = |frame: serde_json::Value| {
+        parser
+            .push_line(&frame.to_string())
+            .into_iter()
+            .find(|event| matches!(event, HarnessEvent::NativeSubagent { .. }))
+            .expect("a native subagent update")
+    };
+    let stored = || async {
+        let journaled = journal.read_wire_since(&thread, 0).await.expect("journal");
+        serde_json::to_string(&journaled.iter().map(|wire| &wire.event).collect::<Vec<_>>())
+            .expect("json")
+    };
+    let wait_for = |needle: &'static str| {
+        let stored = &stored;
+        async move {
+            let started = std::time::Instant::now();
+            loop {
+                let now = stored().await;
+                if now.contains(needle) {
+                    return now;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "no {needle}: {now}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "description": format!("deploy {secret}"),
+        "subagent_type": "general-purpose",
+        "is_backgrounded": true,
+        "spawn_depth": 1,
+        "task_type": "local_agent",
+        "prompt": format!("deploy with {secret}"),
+    })));
+    let first = wait_for("[redacted]").await;
+    assert!(!first.contains(&secret), "{first}");
+
+    // The process holding the value ends, then the task reports progress.
+    drop(held);
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_progress",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "description": "checking status",
+        "usage": {"total_tokens": 300, "tool_uses": 1},
+    })));
+    let progressed = wait_for("checking status").await;
+    assert!(
+        !progressed.contains(&secret),
+        "the progress showed it: {progressed}"
+    );
+    {
+        let record = handle.lock().await;
+        let (_, live) = record.native_live.get("a1").expect("still working");
+        let live = serde_json::to_string(live).expect("json");
+        assert!(!live.contains(&secret), "the live record kept it: {live}");
+        assert!(live.contains("[redacted]"), "{live}");
+    }
+
+    // It completes; its title and prompt come once more with the summary.
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "status": "completed",
+        "summary": "all green",
+        "usage": {"total_tokens": 500, "tool_uses": 2},
+    })));
+    let completed = wait_for("all green").await;
+    assert!(
+        !completed.contains(&secret),
+        "the completion showed it: {completed}"
+    );
+    let replay = manager.get_thread(&thread, 0).await.expect("replay");
+    let replayed = serde_json::to_string(
+        &replay
+            .events
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    assert!(!replayed.contains(&secret), "the replay showed it");
+    manager.shutdown().await;
+}
+
 /// GPT P0 r4: every copy of a thread's output that leaves by another way
 /// than its events is scrubbed like them. A hand another computer follows
 /// (its prompt, buttons, questions and the asking subagent) and the stopped

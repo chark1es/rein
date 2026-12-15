@@ -171,7 +171,9 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
     scrubbed the moment it is made, while the value is still masked: a
     question or approval as it is asked, and a harness subagent's record as
     it reports. So when the mask ends later, another computer's card and the
-    record of a stopped subagent still never show the value.
+    record of a stopped subagent still never show the value. A harness
+    sends a subagent's title and prompt again with each progress report;
+    text it already sent keeps the copy scrubbed when it first came.
   - *Transcripts keep their mask:* once a thread had a secret, a harness
     subagent's transcript is only shown from a scrubbed copy that rein keeps.
     A secret file expires after a day, and a 1Password value is held only

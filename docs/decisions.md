@@ -12800,6 +12800,12 @@ bring back a value whose mask has ended:
 - A harness subagent that is still working is kept as the record scrubbed when its update came. The
   stopped record a session's end, a daemon's shutdown or a restart's recovery journals for it is
   made from that record, or from the journal (scrubbed when written), never from the harness's words.
+- Each text of a harness subagent's record (title, prompt, activity, summary and the rest) is
+  scrubbed once, when its raw value first comes or changes. A harness's tracker repeats the whole
+  task on every update, so a later update carrying the same raw value keeps the scrubbed text,
+  with the mask live then applied on top. The daemon keeps only a keyed fingerprint of each raw
+  value, in memory, never the value. After a restart no fingerprints are left, but no session is
+  either: every task still working is stopped from its journaled record.
 - A harness subagent's transcript is copied as described below.
 
 An id is never masked, so

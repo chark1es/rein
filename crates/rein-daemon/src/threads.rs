@@ -641,6 +641,7 @@ impl Drop for WorktreeRollback {
 
 mod extras;
 mod groups;
+mod native_scrub;
 mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
@@ -1851,6 +1852,9 @@ struct ThreadRecord {
     /// Each is the copy scrubbed when its update came (ADR-157), the one a
     /// stopped record is made from.
     native_live: HashMap<String, (TurnId, rein_protocol::NativeSubagent)>,
+    /// Each of those subagents' text, scrubbed once when it first came or
+    /// changed (ADR-157): a later update repeating it keeps that copy.
+    native_scrubs: native_scrub::NativeScrubs,
     /// Their final `stopped` records, written with the record's next append.
     native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
     /// The grant another computer vouched for the work that started this
@@ -8308,6 +8312,7 @@ impl ThreadManager {
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
+            native_scrubs: Default::default(),
             native_orphans: Vec::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -8612,6 +8617,7 @@ impl ThreadManager {
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
+            native_scrubs: Default::default(),
             native_orphans: Vec::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -9182,6 +9188,7 @@ impl ThreadManager {
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
+            native_scrubs: Default::default(),
             native_orphans: Vec::new(),
             peer_bound: None,
             pending_secrets: BTreeMap::new(),
@@ -17095,6 +17102,7 @@ impl Inner {
                 pending_approvals: BTreeMap::new(),
                 native_subagent_turns: HashMap::new(),
                 native_live: HashMap::new(),
+                native_scrubs: Default::default(),
                 native_orphans: Vec::new(),
                 peer_bound: None,
                 pending_secrets: BTreeMap::new(),
@@ -21820,11 +21828,17 @@ impl Inner {
                     // stopped record a shutdown or a restart writes later is
                     // made from this copy, never from the harness's words
                     // scrubbed against whatever is masked then (ADR-157).
+                    // The harness repeats the whole task on every update, so
+                    // a text it already sent keeps the copy scrubbed when it
+                    // first came, even if that mask has ended since.
                     let task_id = subagent.task_id.clone();
                     if !native_copies.contains(&task_id) {
                         native_copies.push(task_id.clone());
                     }
-                    let subagent = self.redact_exported(&record, *subagent);
+                    let mut scrubs = std::mem::take(&mut record.native_scrubs);
+                    let subagent =
+                        scrubs.scrub(*subagent, |raw| self.redact_exported(&record, raw));
+                    record.native_scrubs = scrubs;
                     if subagent.status.is_terminal() {
                         record.native_live.remove(&task_id);
                     } else {

@@ -823,25 +823,41 @@ async fn journaled(manager: &ThreadManager, thread: &ThreadId) -> String {
 /// that held the value ends, neither the parent's resync after its restart
 /// (the child's approval snapshot) nor the child's shutdown (the stopped
 /// task's record) can write the value into a journal.
+///
+/// GPT P0 r7: Claude's tracker repeats the task's title and prompt on every
+/// update. A progress frame that comes after the mask ended (only an activity
+/// and usage) keeps the copy of that text scrubbed when it first came: the
+/// parent's remote view, the child's running record and its stopped record
+/// after a restart never show the value.
 #[tokio::test]
 async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_mask_ends() {
     let secret = ["bg", &"R8m".repeat(9)].concat();
     let held = rein_mcp::references::live_values()
         .hold(vec![zeroize::Zeroizing::new(secret.clone())])
         .expect("held");
-    let background = NativeSubagent {
-        task_id: "agent_bg".into(),
-        title: format!("Watch the build with {secret}"),
-        prompt: Some(format!("deploy --key {secret}")),
-        activity: Some(format!("running deploy --key {secret}")),
-        status: NativeSubagentStatus::Running,
-        background: true,
-        ..explorer()
+    // The task as Claude's own stream reports it, through the real parser.
+    let mut claude = rein_harness::ClaudeStreamParser::new();
+    let mut parse = |frame: Value| {
+        claude
+            .push_line(&frame.to_string())
+            .into_iter()
+            .find(|event| matches!(event, HarnessEvent::NativeSubagent { .. }))
+            .expect("a native subagent update")
     };
+    let started = parse(json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "agent_bg",
+        "tool_use_id": "toolu_bg",
+        "description": format!("Watch the build with {secret}"),
+        "subagent_type": "general-purpose",
+        "is_backgrounded": true,
+        "spawn_depth": 1,
+        "task_type": "local_agent",
+        "prompt": format!("deploy --key {secret}"),
+    }));
     let (fake, injector) = FakeHarness::with_events(vec![
-        HarnessEvent::NativeSubagent {
-            subagent: Box::new(background),
-        },
+        started,
         HarnessEvent::TextDelta {
             text: "started the watcher".into(),
         },
@@ -850,7 +866,7 @@ async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_ma
             usage: Default::default(),
         },
     ])
-    .with_kind(HarnessKind::Antigravity)
+    .with_kind(HarnessKind::ClaudeCode)
     .with_event_injector();
     let (a, b, a_dir, b_dir) = pair_with(vec![fake]).await;
     let workspace = tempfile::tempdir().expect("workspace");
@@ -860,7 +876,7 @@ async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_ma
         .spawn(spawn_on(
             &parent,
             "Studio",
-            HarnessKind::Antigravity,
+            HarnessKind::ClaudeCode,
             "start a watcher",
         ))
         .await
@@ -907,6 +923,57 @@ async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_ma
     // The process holding the value ends. Then the parent's computer
     // restarts, and the resync raises the child's hand on its card again.
     drop(held);
+
+    // A progress frame with only an activity and usage comes after the
+    // mask ended. Claude's tracker sends the whole task again with it.
+    let progress = json!({
+        "type": "system",
+        "subtype": "task_progress",
+        "task_id": "agent_bg",
+        "tool_use_id": "toolu_bg",
+        "description": "checking status",
+        "usage": {"total_tokens": 300, "tool_uses": 1},
+    });
+    assert!(!progress.to_string().contains(&secret));
+    let progressed = parse(progress);
+    assert!(
+        matches!(&progressed, HarnessEvent::NativeSubagent { subagent }
+            if subagent.title.contains(&secret)),
+        "the tracker repeats the raw title"
+    );
+    injector.emit(progressed);
+    let remote = wait_for(&b.subagents, &id, "the task's progress", |view| {
+        view.remote.as_ref().is_some_and(|remote| {
+            remote.native_subagents.iter().any(|native| {
+                native.task_id == "agent_bg"
+                    && native.activity.as_deref() == Some("checking status")
+            })
+        })
+    })
+    .await;
+    let remote = serde_json::to_string(&remote).expect("json");
+    assert!(
+        !remote.contains(&secret),
+        "the progress put it in the parent's remote view: {remote}"
+    );
+    assert!(remote.contains("[redacted]"), "{remote}");
+    let running = a
+        .manager
+        .native_subagents(&child)
+        .await
+        .expect("child's subagents");
+    let running = serde_json::to_string(&running).expect("json");
+    assert!(running.contains("checking status"), "{running}");
+    assert!(
+        !running.contains(&secret),
+        "the progress put it in the child's running record: {running}"
+    );
+    let stored = journaled(&a.manager, &child).await;
+    assert!(
+        !stored.contains(&secret),
+        "the progress wrote it into the child's journal: {stored}"
+    );
+
     let raised = parent_cards(&b.manager, &parent, &id).await;
     let identity = b.identity.clone();
     b.stop().await;
