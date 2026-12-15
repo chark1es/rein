@@ -167,12 +167,25 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   transcript, and the approvals and questions another computer shows. Claude's
   question cards name their questions `q1`, `q2` and their suggestions
   `q1.o1`, `q1.o2` rather than by their text; rein maps them back for Claude.
+  - *Scrubbed when it happens:* each copy that leaves this computer is
+    scrubbed the moment it is made, while the value is still masked: a
+    question or approval as it is asked, and a harness subagent's record as
+    it reports. So when the mask ends later, another computer's card and the
+    record of a stopped subagent still never show the value.
   - *Transcripts keep their mask:* once a thread had a secret, a harness
     subagent's transcript is only shown from a scrubbed copy that rein keeps.
     A secret file expires after a day, and a 1Password value is held only
-    while its process runs. After that, and after a restart, what was read
-    stays scrubbed, and a step that was not read while the mask was live is
-    hidden, saying it may hold a secret. It is never shown raw.
+    while its process runs. rein copies each step as the subagent reports
+    progress, whether or not anyone opens the transcript. After the mask ends,
+    and after a restart, those steps stay scrubbed. A step written after the
+    subagent's last report, before the mask ended, is hidden, saying it may
+    hold a secret. It is never shown raw.
+  - *1Password values count for every thread:* a 1Password value is held by a
+    process, such as an MCP server started with an `op://` reference, which
+    any thread can call. So while one is held, every thread counts as having
+    had a secret, even one that never saw the value. Its subagents' steps are
+    still copied and shown as written; only a step that was never copied
+    while the value was held is hidden after it ends.
 - **Naming a computer or project.** An exact host id, machine id, project id
   or path wins; a name is used only when one computer or project has it, and
   a shared name is refused with the ids to choose from. This computer's own

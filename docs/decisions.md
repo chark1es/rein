@@ -12786,12 +12786,23 @@ a peer child that already ended. Continuing it takes a follow-up from the parent
 confirms anew. A stop made while the child's computer was out of reach belongs to that run: the
 follow-up starts unstopped (and a rollback puts the flag back), so the parent confirms its grant.
 
-**Every copy of a thread's output that leaves is scrubbed.** Main's redactor (ADR-151) cleans a
-thread family's events before they are journaled or sent. Subagents add copies that leave another
-way, and each goes through the same family's redactor: a harness subagent's transcript read from the
-harness's own file (on the first read and each carried-on one), the approval snapshot another
-computer follows (prompt, options, questions), and the stopped records a session's end journals for
-the harness's own subagents (they join the batch before it is scrubbed). An id is never masked, so
+**Every copy of a thread's output that leaves is scrubbed, when its source happens.** Main's
+redactor (ADR-151) cleans a thread family's events before they are journaled or sent. Subagents add
+copies that leave another way, and each is scrubbed by the same family's redactor at the moment its
+source event happens, while that mask is live; only the scrubbed copy is kept for export. A mask
+lasts only while its value does, so a copy scrubbed later, against whatever is masked then, could
+bring back a value whose mask has ended:
+- A hand (approval or question) keeps a scrubbed copy of what it shows (prompt, options, questions,
+  the harness subagent that asked) from the moment it is raised. The approval snapshot another
+  computer follows, including the resync after the parent's computer restarts, is made only from
+  that copy. The harness's own options stay with the hand, only to match an answer's option id, and
+  the adapter keeps its own mapping from ids to Claude's labels; neither is ever exported.
+- A harness subagent that is still working is kept as the record scrubbed when its update came. The
+  stopped record a session's end, a daemon's shutdown or a restart's recovery journals for it is
+  made from that record, or from the journal (scrubbed when written), never from the harness's words.
+- A harness subagent's transcript is copied as described below.
+
+An id is never masked, so
 nothing secret may be one: Claude's question card names its questions and buttons by place (`q1`,
 `q1.o1`) instead of by their text, and the adapter maps them back to Claude's own keys when it
 answers.
@@ -12802,15 +12813,26 @@ deleted after a day, a 1Password value is held only while its process runs), and
 read again from the harness's file, which still holds the value. So:
 - A family that had a value masked is recorded in the journal (`daemon_secret_families`), when its
   events are scrubbed with a live mask or its transcript is read with one.
-- While the family's mask is live, each entry read is scrubbed and the scrubbed copy is kept in the
+- That marking is as wide as the mask. A secret from a card belongs to one family, so only that
+  family is marked. A 1Password value is held by a process, not by a thread: an MCP server started
+  with an `op://` reference serves every thread, and its values can reach any of them through its
+  tools. So while any 1Password value is held, every family that emits is marked, even one whose
+  text never held the value. This is not narrowed: a harness subagent's step is in no event rein
+  scrubs, so rein cannot tell which families saw the value.
+- While the family's mask is live, entries are scrubbed and the scrubbed copies are kept in the
   journal (`daemon_scrubbed_transcripts`, by thread, task and entry, against the offset of the
-  line that last changed the entry). It survives a restart. No secret value is stored.
+  line that last changed the entry). Copies are made as the harness subagent's updates are
+  journaled (one copy at a time per transcript, and always one after the last update), and
+  whenever a client reads it. Nobody has to open the transcript. A copy survives a restart. No
+  secret value is stored.
 - A copy is made only when the mask covers everything written since the entry began: the entry is
   newer than the last moment a masked value of the family stopped being masked (a file gone, a
   process ended) and than this daemon's start, since a value masked before then is not known now.
 - Otherwise the kept copy is served, an older one included, and an entry with no copy is withheld:
   the client gets an empty entry marked `withheld` and says it is hidden because it may hold a
-  secret. A raw entry is never the fallback.
+  secret. A raw entry is never the fallback. Since copies follow the updates, this is rare: a step
+  written after the subagent's last update and before the mask ended (or the daemon stopped). With
+  a 1Password value held, that holds for every family, including one that never had a secret.
 - A family that never had a value masked is shown as written. An entry older than the journal's
   record of families, or undated, cannot be told apart and counts as one that may hold a secret.
 
