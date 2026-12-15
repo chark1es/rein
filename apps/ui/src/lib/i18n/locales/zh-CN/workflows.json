@@ -1,0 +1,105 @@
+{
+  "title": "工作流",
+  "loading": "正在加载工作流",
+  "lead": "根据以下文件夹中的 TOML 文件进行多步骤运行：",
+  "unsupported": {
+    "title": "这台电脑无法运行工作流",
+    "body": "请在这台电脑上更新 rein，以便从这里运行工作流。"
+  },
+  "error": {
+    "title": "无法读取工作流"
+  },
+  "off": {
+    "title": "这台电脑上的工作流已关闭",
+    "body": "工作流把代理的回合、shell 命令和需要你回答的问题串起来，重启后也会接着运行。可以在这里，或在任何拥有这台电脑完全访问权限的设备上，于“设置 → Labs”中开启。",
+    "folder": "定义存放在",
+    "turnOn": "开启工作流",
+    "askAdmin": "请让拥有这台电脑完全访问权限的人开启。"
+  },
+  "asks": {
+    "title": "需要你处理",
+    "label": "来自 {{workflow}} 的问题",
+    "from": "{{workflow}} 提问",
+    "openRun": "打开运行",
+    "viewOnly": "这台设备可以查看运行，但不能回答。",
+    "offline": "请重新连接后回答。在你回答之前，运行会一直等待。"
+  },
+  "definitions": {
+    "title": "定义",
+    "empty": "还没有工作流。",
+    "emptyHint": "在上面的文件夹中添加一个 .toml 文件，保存后就会出现在这里。docs/workflows.md 中有示例。",
+    "cannotRun": "无法运行",
+    "steps_other": "{{count, number}} 个步骤",
+    "webhook": "Webhook",
+    "concurrency_other": "同时 {{count, number}} 个",
+    "active_other": "{{count, number}} 个进行中",
+    "activeQueued": "{{active, number}} 个进行中，{{queued, number}} 个排队",
+    "version": "v{{version}}",
+    "run": "运行",
+    "scheduleIn": "{{schedule}}（{{zone}}）"
+  },
+  "webhook": {
+    "show": "Webhook",
+    "hint": "任何拿到这个路径的人都能启动运行。要从外部访问，请在这台电脑的监听地址前放一个隧道或代理。",
+    "copy": "复制",
+    "rotate": "更换",
+    "copied": "已复制 Webhook 路径",
+    "copyFailed": "无法复制 Webhook 路径"
+  },
+  "start": {
+    "label": "启动 {{workflow}}",
+    "optional": "（可选）",
+    "note": "这些值会以环境变量的形式传给 shell 步骤，绝不会成为命令文本。",
+    "cancel": "取消",
+    "submit": "开始运行"
+  },
+  "runs": {
+    "title": "最近的运行",
+    "empty": "还没有运行。",
+    "atStep": "正在执行 {{step}}"
+  },
+  "run": {
+    "title": "运行",
+    "missing": "这台电脑上没有这次运行",
+    "started": "{{when}}开始",
+    "retry": "重试步骤",
+    "cancel": "取消运行",
+    "steps": "步骤",
+    "payload": "输入数据",
+    "answered": "已回答：{{choice}}",
+    "exitCode": "退出码 {{code}}",
+    "openThread": "打开线程",
+    "showOutput": "显示输出",
+    "hideOutput": "隐藏输出"
+  },
+  "status": {
+    "queued": "排队中",
+    "running": "运行中",
+    "waiting": "需要你处理",
+    "succeeded": "已完成",
+    "stopped": "已停止",
+    "failed": "失败",
+    "cancelled": "已取消"
+  },
+  "stepStatus": {
+    "pending": "未开始",
+    "running": "运行中",
+    "waiting": "等待你回答",
+    "succeeded": "已完成",
+    "skipped": "已跳过",
+    "failed": "失败",
+    "interrupted": "已中断",
+    "cancelled": "已取消"
+  },
+  "trigger": {
+    "manual": "手动启动",
+    "schedule": "按计划",
+    "webhook": "来自 Webhook"
+  },
+  "kind": {
+    "agent": "代理",
+    "shell": "Shell",
+    "ask": "问题",
+    "stop": "停止"
+  }
+}

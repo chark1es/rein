@@ -25,7 +25,8 @@ in the [root README](../README.md).
 ## Using rein
 
 - [computers.md](computers.md): every computer on your account connected at once, one inbox,
-  each computer's state, asleep laptops, and removing a computer on this device.
+  each computer's state, asleep laptops, adding a computer over SSH, and removing a computer on
+  this device.
 - [load-warnings.md](load-warnings.md): the notice when a computer runs low on memory or disk
   space or is overloaded, stopping the agents using the most, hiding it, and OOM protection.
 - [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,
@@ -52,8 +53,11 @@ in the [root README](../README.md).
 - [subagents.md](subagents.md): child threads, delegation and the subagent tree.
 - [guest-links.md](guest-links.md): let one teammate follow one thread in a browser.
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
+- [workflows.md](workflows.md): multi-step runs from TOML files, resumed after a restart (Labs, off by default).
 - [text-generation.md](text-generation.md): thread titles written by a model.
 - [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
+- [window-capture.md](window-capture.md): capture another app's window (and its app text) into
+  your draft from the desktop app, the shortcut, and each platform's permissions.
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
 - [dev-servers.md](dev-servers.md): the Servers list in the Preview tab, opening a thread's dev
   server on any device through the preview tunnel, and the setting that turns it off.

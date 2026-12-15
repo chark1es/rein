@@ -166,6 +166,11 @@
       "closeDialog": "ダイアログを閉じる、または戻る",
       "acceptSuggestion": "候補のプロンプトを使う",
       "dismissSuggestion": "候補のプロンプトを閉じる"
-    }
+    },
+    "everywhere": "どのアプリでも",
+    "captureWindow": "ウィンドウをキャプチャ",
+    "capturePending": "デスクトップの確認待ち",
+    "captureClash": "デスクトップが、rein が「{{command}}」に使うキーを設定しました。デスクトップのキーボード設定で変更してください。",
+    "captureUnverified": "rein はこのキーを読み取れないため、自身のショートカットと照合できません。"
   }
 }

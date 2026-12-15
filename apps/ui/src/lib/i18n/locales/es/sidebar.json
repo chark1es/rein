@@ -496,11 +496,13 @@
       "memory": "Memoria",
       "voice": "Voz",
       "secrets": "Secretos",
-      "projects": "Proyectos"
+      "projects": "Proyectos",
+      "capture": "Captura de ventanas"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
-    "skills": "Skills"
+    "skills": "Skills",
+    "workflows": "Flujos de trabajo"
   },
   "mcpStatus": {
     "unreachable": "Inaccesible",

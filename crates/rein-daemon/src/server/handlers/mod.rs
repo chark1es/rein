@@ -45,6 +45,7 @@ pub(super) mod text_generation;
 pub(super) mod thread_extras;
 pub(super) mod thread_lifecycle;
 pub(super) mod usage;
+pub(super) mod workflows;
 pub(super) mod worktrees;
 
 /// Generates the service enum, request classification, dispatch and forwarder
@@ -131,6 +132,7 @@ declare_services! {
     Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
+    Workflows => workflows,
     Secrets => secrets,
 }
 

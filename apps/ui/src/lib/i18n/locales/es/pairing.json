@@ -150,6 +150,11 @@
       "tokenPlaceholder": "Token hexadecimal de 64 caracteres",
       "connect": "Conectar",
       "saving": "Guardando la vinculación…"
+    },
+    "ssh": {
+      "heading": "Por SSH",
+      "action": "Añadir por SSH",
+      "hint": "Un ordenador al que llegas con ssh. rein se instala allí y se conecta por un túnel."
     }
   },
   "approve": {

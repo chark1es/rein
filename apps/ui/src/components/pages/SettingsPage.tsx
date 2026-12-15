@@ -17,6 +17,7 @@ import {
   MachineColorsSection,
   ThemePicker,
 } from "@/features/appearance/AppearanceSettings";
+import { CaptureSettings } from "@/features/capture/CaptureSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
 import { HarnessSettings } from "@/features/harnesses/HarnessSettings";
@@ -996,7 +997,7 @@ function ShortcutRow({
           <div className="s">
             {t("shortcuts.defaultTaken", {
               shortcut: chordText(taken.binding),
-              command: commandName(taken.by),
+              command: taken.by === "windowCapture" ? t("capture.title") : commandName(taken.by),
             })}
           </div>
         ) : null}
@@ -1125,6 +1126,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   notifications: NotificationsForm,
   chat: ChatForm,
   voice: VoiceSettings,
+  capture: CaptureSettings,
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,

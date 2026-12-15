@@ -279,7 +279,7 @@ export function createMachineClient(machineId: string): ReinClient {
  */
 export function createLocalClient(config: BootConfig = readBootConfig()): ReinClient {
   if (isDemoMode()) {
-    return new ReinClient({
+    const client = new ReinClient({
       url: DEFAULT_WS_URL,
       token: "mock",
       transportLabel: "mock",
@@ -287,6 +287,8 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
       requestTimeoutMs: 10_000,
       reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
     });
+    mockConnectors.add(client);
+    return client;
   }
 
   if (MOCK_ALLOWED && config.mock) {
@@ -309,7 +311,9 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
             ? { baseMs: 120, maxMs: 120, jitter: 0, maxAttempts: 8 }
             : { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
     };
-    return new ReinClient(options);
+    const client = new ReinClient(options);
+    mockConnectors.add(client);
+    return client;
   }
 
   if (config.localSecure) {
@@ -326,9 +330,47 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
     });
   }
 
-  return new ReinClient({
-    url: config.daemonUrl ?? DEFAULT_WS_URL,
-    token: config.token,
-    transportLabel: "direct",
-  });
+  const url = config.daemonUrl ?? DEFAULT_WS_URL;
+  const client = new ReinClient({ url, token: config.token, transportLabel: "direct" });
+  // The desktop's own daemon is reached this way only: its token, over
+  // loopback (ADR-142). The mark is half of the proof `ownDaemonClient`
+  // needs; the other half is the hello's journal id.
+  if (config.token && isLoopbackWsUrl(url)) loopbackConnectors.add(client);
+  return client;
+}
+
+/** Clients `createLocalClient` made for a daemon token over loopback. */
+const loopbackConnectors = new WeakSet<ReinClient>();
+
+/** Clients `createLocalClient` made on the mock daemon (demo mode, `?mock=1`). */
+const mockConnectors = new WeakSet<ReinClient>();
+
+/**
+ * Whether `client` is the local connector's mock daemon: demo mode or the
+ * dev mock, which reaches no computer at all, so its "This computer" is
+ * the demo's own by construction (ADR-142).
+ */
+export function isMockConnector(client: ReinClient): boolean {
+  return mockConnectors.has(client);
+}
+
+/**
+ * Whether `client` is the local connector's: a daemon token sent over a
+ * loopback WebSocket, never a pairing, a relay or another computer's
+ * address. Only such a client can be this desktop's own daemon (ADR-142).
+ */
+export function isLoopbackConnector(client: ReinClient): boolean {
+  return loopbackConnectors.has(client);
+}
+
+/** Whether `url` is a `ws://` address on this computer's loopback. */
+export function isLoopbackWsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "ws:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
+  } catch {
+    return false;
+  }
 }

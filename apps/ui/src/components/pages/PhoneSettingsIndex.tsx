@@ -1,8 +1,9 @@
-import { BlocksIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
+import { BlocksIcon, ChevronRightIcon, PlugIcon, WorkflowIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useMemory } from "@/features/memory/store";
+import { useWorkflowsOn } from "@/features/workflows/store";
 import type { Route } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import { navigate } from "@/lib/store/appStore";
@@ -23,6 +24,8 @@ export function PhoneSettingsIndex() {
   const { t } = useTranslation(["sidebar", "settings"]);
   // Settings → Memory exists only on a daemon that has memory.
   const memorySupported = useMemory((state) => state.supported === true);
+  // Workflows join Tools while Labs → Workflows is on (ADR-152).
+  const workflowsOn = useWorkflowsOn();
 
   const groups: Group[] = [];
   const groupFor = (group: SettingsGroup | undefined): Group => {
@@ -38,7 +41,13 @@ export function PhoneSettingsIndex() {
     return entry;
   };
   for (const item of SETTINGS_SECTIONS) {
-    if (item.key === "hosts" || (item.key === "memory" && !memorySupported)) continue;
+    // Window capture is the desktop app's (ADR-154), never a phone's.
+    if (
+      item.key === "hosts" ||
+      item.key === "capture" ||
+      (item.key === "memory" && !memorySupported)
+    )
+      continue;
     groupFor(item.group).rows.push({
       key: item.key,
       label: t(`settingsNav.sections.${item.key}`),
@@ -63,6 +72,20 @@ export function PhoneSettingsIndex() {
             icon: BlocksIcon,
             route: { kind: "placeholder", surface: "library", path: "/library/skills" },
           },
+          ...(workflowsOn
+            ? [
+                {
+                  key: "workflows",
+                  label: t("settingsNav.workflows"),
+                  icon: WorkflowIcon,
+                  route: {
+                    kind: "placeholder",
+                    surface: "library",
+                    path: "/library/workflows",
+                  } as Route,
+                },
+              ]
+            : []),
         ],
       });
     }

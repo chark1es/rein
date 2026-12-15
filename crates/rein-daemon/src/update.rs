@@ -1699,7 +1699,7 @@ async fn target_restart_skip_reason(
     }
 }
 
-fn unverified_refusal(reason: &str) -> String {
+pub(crate) fn unverified_refusal(reason: &str) -> String {
     format!(
         "the registered reind service could not be verified ({reason}), so the daemon that \
          would restart could not be checked"
@@ -2943,6 +2943,158 @@ mod tests {
         assert_eq!(client.download(&url).await.unwrap(), b"checksums");
     }
 
+    /// A mock GitHub release `9.9.9` carrying a musl Linux archive, its
+    /// `SHA256SUMS` and that file's signature (`signature: None` leaves the
+    /// signature out of the release).
+    async fn host_release(
+        archive: &[u8],
+        sums: &str,
+        signature: Option<&str>,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let name = archive_name("9.9.9", "x86_64-unknown-linux-musl");
+        let mut assets = vec![
+            serde_json::json!({"name": name, "browser_download_url": format!("{}/archive", server.uri())}),
+            serde_json::json!({"name": "SHA256SUMS", "browser_download_url": format!("{}/sums", server.uri())}),
+        ];
+        if signature.is_some() {
+            assets.push(serde_json::json!({"name": "SHA256SUMS.sig", "browser_download_url": format!("{}/sig", server.uri())}));
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/chark1es/rein/releases/latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"tag_name": "v9.9.9", "assets": assets})),
+            )
+            .mount(&server)
+            .await;
+        for (route, body) in [
+            ("/archive", archive.to_vec()),
+            ("/sums", sums.as_bytes().to_vec()),
+            ("/sig", signature.unwrap_or_default().as_bytes().to_vec()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn a_release_for_another_computer_is_verified_like_an_update() {
+        let (key, public_key) = test_key();
+        let archive = tar_gz_with_entry(
+            "reind-v9.9.9-x86_64-unknown-linux-musl/reind",
+            b"host binary",
+        );
+        let name = archive_name("9.9.9", "x86_64-unknown-linux-musl");
+        let (sums, signature) = signed_sums(&archive, &name, &key);
+        let server = host_release(&archive, &sums, Some(&signature)).await;
+        let client = ReleaseClient::with_api_base(test_repository(), server.uri()).unwrap();
+
+        let fetched = crate::ssh_pair::fetch_verified(
+            &client,
+            Some(&public_key),
+            "x86_64-unknown-linux-musl",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.version, "9.9.9");
+        assert_eq!(fetched.binary, b"host binary");
+        // The version alone is read without a download.
+        assert_eq!(
+            crate::ssh_pair::latest_installable(&client, "x86_64-unknown-linux-musl", None)
+                .await
+                .unwrap(),
+            "9.9.9"
+        );
+        assert_eq!(fetched.sha256, sha256_hex(b"host binary"));
+    }
+
+    #[tokio::test]
+    async fn a_release_for_another_computer_signed_by_another_key_is_refused() {
+        let (_, public_key) = test_key();
+        let stranger = SigningKey::from_bytes(&[9u8; 32]);
+        let archive = tar_gz_with_entry(
+            "reind-v9.9.9-x86_64-unknown-linux-musl/reind",
+            b"host binary",
+        );
+        let name = archive_name("9.9.9", "x86_64-unknown-linux-musl");
+        let (sums, signature) = signed_sums(&archive, &name, &stranger);
+        let server = host_release(&archive, &sums, Some(&signature)).await;
+        let client = ReleaseClient::with_api_base(test_repository(), server.uri()).unwrap();
+
+        let error = crate::ssh_pair::fetch_verified(
+            &client,
+            Some(&public_key),
+            "x86_64-unknown-linux-musl",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("signature"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_release_or_an_unsigned_build_never_yields_a_binary() {
+        let (key, public_key) = test_key();
+        let archive = tar_gz_with_entry(
+            "reind-v9.9.9-x86_64-unknown-linux-musl/reind",
+            b"host binary",
+        );
+        let name = archive_name("9.9.9", "x86_64-unknown-linux-musl");
+        let (sums, signature) = signed_sums(&archive, &name, &key);
+
+        // The release has no SHA256SUMS.sig.
+        let unsigned = host_release(&archive, &sums, None).await;
+        let client = ReleaseClient::with_api_base(test_repository(), unsigned.uri()).unwrap();
+        let error = crate::ssh_pair::fetch_verified(
+            &client,
+            Some(&public_key),
+            "x86_64-unknown-linux-musl",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("SHA256SUMS.sig"), "{error:#}");
+        assert!(
+            crate::ssh_pair::latest_installable(&client, "x86_64-unknown-linux-musl", None)
+                .await
+                .is_err(),
+            "an unsigned release is never offered"
+        );
+
+        // A tampered archive no longer matches the signed checksum.
+        let tampered = tar_gz_with_entry(
+            "reind-v9.9.9-x86_64-unknown-linux-musl/reind",
+            b"something else",
+        );
+        let server = host_release(&tampered, &sums, Some(&signature)).await;
+        let client = ReleaseClient::with_api_base(test_repository(), server.uri()).unwrap();
+        let error = crate::ssh_pair::fetch_verified(
+            &client,
+            Some(&public_key),
+            "x86_64-unknown-linux-musl",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not match"), "{error:#}");
+
+        // A build with no key compiled in verifies nothing, so fetches nothing.
+        let error =
+            crate::ssh_pair::fetch_verified(&client, None, "x86_64-unknown-linux-musl", None)
+                .await
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("signing key"), "{error:#}");
+    }
+
     fn test_repository() -> ReleaseRepository {
         ReleaseRepository {
             owner: "chark1es".to_owned(),
@@ -3145,6 +3297,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: busy.addr,
+                        data_dir: None,
                     },
                     idle.addr,
                 ),
@@ -3189,6 +3342,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: busy.addr,
+                        data_dir: None,
                     },
                     idle.addr,
                 ),
@@ -3228,6 +3382,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3277,6 +3432,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3352,6 +3508,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3402,6 +3559,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3438,6 +3596,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3483,6 +3642,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3525,6 +3685,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3568,6 +3729,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3762,6 +3924,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3828,6 +3991,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),

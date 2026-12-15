@@ -90,6 +90,7 @@ pub mod secret_requests;
 pub mod secrets;
 pub mod server;
 pub mod service;
+pub mod ssh_pair;
 pub mod subagents;
 pub mod supervisor;
 pub mod terminal;
@@ -101,6 +102,7 @@ pub mod thread_waits;
 pub mod threads;
 pub mod update;
 pub mod uptime;
+pub mod workflows;
 pub mod worktrees;
 
 pub use cli::{Cli, Command};
@@ -210,11 +212,45 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Pair {
+            ssh: true,
+            label,
+            scopes,
+            wait_secs,
+            upgrade,
+            install_to,
+            ..
+        } => {
+            ssh_pair::pair_command(
+                &config,
+                label,
+                &scopes,
+                std::time::Duration::from_secs(wait_secs.min(120)),
+                upgrade.then_some(ssh_pair::UpgradeRequest { install_to }),
+            )
+            .await
+        }
+        Command::JournalId => {
+            if let Some(id) = journal::read_journal_id(&config.event_db_path()).await? {
+                println!("{id}");
+            }
+            Ok(())
+        }
+        Command::Pair {
             direct,
             label,
             scopes,
+            ..
         } => pair(&config, direct, label, scopes).await,
+        Command::FetchRelease {
+            target,
+            version,
+            out,
+        } => ssh_pair::fetch_command(&target, version.as_deref(), out.as_deref()).await,
         Command::Service { command } => service::run(&config, command),
+        Command::Workflow { command } => {
+            println!("{}", workflows::cli::run(&config, command).await?);
+            Ok(())
+        }
         Command::Update {
             check,
             version,
@@ -667,6 +703,7 @@ fn direct_pair(
         endpoints: endpoints.clone(),
         label: label.clone(),
         scopes: direct_scopes(&scopes),
+        loopback_only: false,
     };
     let path = write_direct_pairing(&config.data_dir, &pairing)?;
     let payload = direct_payload(&endpoints, identity.public().noise_public, psk, label)?;

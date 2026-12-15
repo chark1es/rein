@@ -54,6 +54,13 @@ describe("which computers stay connected (ADR-115)", () => {
     ]);
   });
 
+  it("lists a computer once when it is also added over SSH (ADR-142)", () => {
+    const machines = [machine("atlas"), machine("orion")];
+    expect(ids(wantedAccountMachines(input({ machines, overSsh: new Set(["orion"]) })))).toEqual([
+      "atlas",
+    ]);
+  });
+
   it("leaves out a computer removed on this device", () => {
     const machines = [machine("atlas"), machine("orion")];
     expect(ids(wantedAccountMachines(input({ machines, removed: new Set(["orion"]) })))).toEqual([

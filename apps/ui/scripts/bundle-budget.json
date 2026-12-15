@@ -112,6 +112,12 @@
       "reason": "Forge Markdown's media uses isMarkdownPath only; the copy and download toasts belong to the preview and thread"
     },
     {
+      "loader": "workflowsPage",
+      "module": "src/features/preview/fileActions.ts",
+      "namespaces": ["ide"],
+      "reason": "A question's Markdown body uses isMarkdownPath only; the copy and download toasts belong to the preview and thread"
+    },
+    {
       "loader": "rightPanel",
       "module": "src/features/attachments/upload.ts",
       "namespaces": ["composer"],
