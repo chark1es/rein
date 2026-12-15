@@ -120,6 +120,8 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
 - A form on another computer's page that posts straight to one of the thread's other `localhost`
   ports is not resent through the tunnel (only links and redirects are): the tab says so, and you
   open that port from the address bar.
+- A form a page sends to a new window with POST opens no tab: rein can only open the window's
+  address again, which would drop the form's contents.
 - Pages in an agent's tab cannot open new tabs or windows; the agent opens tabs itself.
 - On macOS, a link clicked inside a page's frame can read as the page's own, so a frame's link to a
   server the thread didn't start replaces the tab with "not listed".
