@@ -8,6 +8,7 @@ import type { AgentAlertSettings } from "./AgentAlertSettings";
 import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
+import type { BrowserAgentSettings } from "./BrowserAgentSettings";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
 import type { DevicesSettingsView } from "./DevicesSettingsView";
@@ -361,6 +362,12 @@ daemon_boot_id?: string,
  * update instead of sending a request it cannot parse.
  */
 local_servers?: boolean, 
+/**
+ * Whether the daemon answers `Browser` requests: the agent browser
+ * setting and hosting agents' tabs (ADR-148). An older daemon omits
+ * it (`false`); a client then says the computer needs an update.
+ */
+browser_agent?: boolean, 
 /**
  * This machine's Labs → **Devices** switch, from a daemon that
  * answers `Devices` requests and sends `device_frame` binary frames
@@ -1443,6 +1450,14 @@ stream_id: number, } | { "type": "preview_tunnel_settings",
  * The setting.
  */
 settings: PreviewTunnelSettings, 
+/**
+ * Whether this connection may change it.
+ */
+editable: boolean, } | { "type": "browser_settings", 
+/**
+ * The setting.
+ */
+settings: BrowserAgentSettings, 
 /**
  * Whether this connection may change it.
  */

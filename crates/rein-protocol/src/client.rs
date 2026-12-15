@@ -2823,6 +2823,12 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::local_servers::LocalServersRequest,
     },
+    /// Agents using the built-in browser (ADR-148). Only a daemon whose
+    /// `hello` reports `browser_agent` understands it.
+    Browser {
+        /// The operation.
+        request: crate::browser::BrowserRequest,
+    },
     /// Simulators, emulators and Android phones beside a thread (ADR-153).
     /// Only a daemon whose `hello` reports `devices` understands it.
     Devices {
@@ -3163,6 +3169,7 @@ impl ClientRequest {
             },
             Self::Memory { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
+            Self::Browser { request } => request.required_scope(),
             Self::Devices { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }

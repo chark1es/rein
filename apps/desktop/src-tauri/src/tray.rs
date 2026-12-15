@@ -40,7 +40,7 @@ pub fn show_main(app: &AppHandle) {
     if app.state::<Quitting>().is_quitting() {
         return;
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = crate::main_view::window(app) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -109,7 +109,7 @@ pub fn shell_quit(app: AppHandle) {
 
 /// Makes the close button hide or minimize the window instead of quitting.
 pub fn watch_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = crate::main_view::window(app) else {
         return;
     };
     let handle = app.clone();

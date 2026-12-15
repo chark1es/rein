@@ -153,6 +153,7 @@ export const PANE_NAMESPACES = {
   welcome: ["welcome", "settings", "dialogs"],
   rightPanel: ["ide", "preview", "dialogs"],
   previewPanel: ["preview", "ide"],
+  browser: ["browser", "preview", "composer"],
   devicePanel: ["devices"],
   threadPane: [
     "composer",
@@ -241,6 +242,10 @@ const rightPanel = lazyPane(
 const previewPanel = lazyPane(
   () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
   PANE_NAMESPACES.previewPanel,
+);
+const browserPane = lazyPane(
+  () => import("@/features/browser/BrowserPane").then((module) => module?.BrowserPane),
+  PANE_NAMESPACES.browser,
 );
 const devicePanel = lazyPane(
   () => import("@/features/devices/DevicePanel").then((module) => module?.DevicePanel),
@@ -960,6 +965,28 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
       {(attempt) => (
         <Suspense key={attempt} fallback={frame(<PageArriving />)}>
           <previewPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/** The Browser tab (ADR-148): its code, page runtime and words load on first use. */
+export function BrowserPane(props: ComponentProps<typeof browserPane.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <section className="flex min-h-0 flex-1 flex-col" aria-label={t("panel.browser")}>
+      {body}
+    </section>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={browserPane.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
+          <browserPane.current {...props} />
         </Suspense>
       )}
     </PaneLoadBoundary>

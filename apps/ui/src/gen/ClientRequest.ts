@@ -6,6 +6,7 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 import type { AttachmentId } from "./AttachmentId";
 import type { AutoResumePolicy } from "./AutoResumePolicy";
 import type { BlobRange } from "./BlobRange";
+import type { BrowserRequest } from "./BrowserRequest";
 import type { DeviceId } from "./DeviceId";
 import type { DeviceInfo } from "./DeviceInfo";
 import type { DevicesRequest } from "./DevicesRequest";
@@ -2496,7 +2497,11 @@ thread_id: ThreadId | null, } | { "type": "local_servers",
 /**
  * The operation.
  */
-request: LocalServersRequest, } | { "type": "devices", 
+request: LocalServersRequest, } | { "type": "browser", 
+/**
+ * The operation.
+ */
+request: BrowserRequest, } | { "type": "devices", 
 /**
  * The operation.
  */
