@@ -88,17 +88,21 @@ futures-util = { version = "0.3.31", default-features = false, features = ["std"
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.5"
+# Window capture (ADR-154) reads the frontmost app's pid from NSWorkspace.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
+    "libc",
     "objc2-core-foundation",
     "NSButton",
     "NSControl",
     "NSEvent",
     "NSGraphics",
     "NSResponder",
+    "NSRunningApplication",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 # Window capture (ADR-154): Quartz's window list and image, and the CF types
 # around them.

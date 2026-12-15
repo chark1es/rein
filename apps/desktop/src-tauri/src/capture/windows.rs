@@ -1,21 +1,27 @@
 //! Windows window capture (ADR-154).
 //!
-//! The window in front is `GetForegroundWindow`. Its picture comes from
-//! `PrintWindow` with `PW_RENDERFULLCONTENT` (which also draws GPU and
-//! browser content), falling back to copying it off the screen, cropped to
-//! the DWM frame so the invisible resize borders are left out. Its app name
-//! is the executable's FileDescription (or its file name); its title is the
-//! window's text. App text comes from UI Automation on its own thread within
-//! `text::TEXT_BUDGET`. Windows asks for no permission.
+//! The window in front is `GetForegroundWindow`, unless it is minimized,
+//! cloaked or rein's own (`select::foreground_window`). Its picture comes
+//! from `PrintWindow` with `PW_RENDERFULLCONTENT` (which also draws GPU and
+//! browser content), cropped to the DWM frame so the invisible resize
+//! borders are left out. When `PrintWindow` fails the capture fails: rein
+//! never copies the screen, which could show whatever is over the window.
+//! Its app name is the executable's FileDescription (or its file name); its
+//! title is the window's text. App text comes from UI Automation on its own
+//! thread within `text::TEXT_BUDGET`: what documents show (their visible
+//! ranges, never the whole buffer), and nothing from password fields.
+//! Windows asks for no permission.
 
 use std::ffi::c_void;
 use std::sync::mpsc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GdiFlush, SelectObject,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -31,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::image::{self, Rect};
+use super::select::{self, Foreground};
 use super::text;
 use super::{
     CaptureError, Permission, PermissionKind, Platform, RawCapture, ShortcutRegistrar, TextOutcome,
@@ -190,6 +197,21 @@ fn bounds(hwnd: HWND) -> Option<(RECT, RECT)> {
     }
 }
 
+/// Whether DWM hides the window (a suspended UWP app, another desktop).
+fn cloaked(hwnd: HWND) -> bool {
+    let mut value: u32 = 0;
+    // SAFETY: an out-parameter of the size we pass.
+    let found = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut value as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    found == 0 && value != 0
+}
+
 /// Draws `hwnd` into a top-down 32-bit DIB and encodes the DWM frame.
 fn picture(hwnd: HWND, window: RECT, frame: RECT) -> Result<Vec<u8>, String> {
     let width = window.right - window.left;
@@ -206,11 +228,8 @@ fn picture(hwnd: HWND, window: RECT, frame: RECT) -> Result<Vec<u8>, String> {
     // SAFETY: every GDI object made here is released before returning; the
     // DIB's bits are read only while it is alive and after GdiFlush.
     unsafe {
-        let screen = GetDC(std::ptr::null_mut());
-        if screen.is_null() {
-            return Err("no screen device context".to_owned());
-        }
-        let memory = CreateCompatibleDC(screen);
+        // A memory DC like the screen's; nothing is read from the screen.
+        let memory = CreateCompatibleDC(std::ptr::null_mut());
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -222,41 +241,33 @@ fn picture(hwnd: HWND, window: RECT, frame: RECT) -> Result<Vec<u8>, String> {
             ..std::mem::zeroed()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(
-            memory,
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
+        let bitmap = if memory.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CreateDIBSection(
+                memory,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
         let result = if memory.is_null() || bitmap.is_null() || bits.is_null() {
             Err("could not make a bitmap".to_owned())
         } else {
             let previous = SelectObject(memory, bitmap);
-            let mut drawn = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT) != 0;
-            if !drawn {
-                // The window is in front, so the screen shows it.
-                drawn = BitBlt(
-                    memory,
-                    0,
-                    0,
-                    width,
-                    height,
-                    screen,
-                    window.left,
-                    window.top,
-                    SRCCOPY,
-                ) != 0;
-            }
+            // Only the window itself; a failed draw is a failed capture.
+            let drawn = select::picture_drawn(PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT) != 0);
             GdiFlush();
-            let result = if drawn {
-                let stride = width as usize * 4;
-                let pixels =
-                    std::slice::from_raw_parts(bits.cast::<u8>(), stride * height as usize);
-                image::encode_bgra(pixels, stride, (width as u32, height as u32), crop)
-            } else {
-                Err("the window could not be drawn".to_owned())
+            let result = match drawn {
+                Ok(()) => {
+                    let stride = width as usize * 4;
+                    let pixels =
+                        std::slice::from_raw_parts(bits.cast::<u8>(), stride * height as usize);
+                    image::encode_bgra(pixels, stride, (width as u32, height as u32), crop)
+                }
+                Err(_) => Err("PrintWindow could not draw the window".to_owned()),
             };
             SelectObject(memory, previous);
             result
@@ -267,7 +278,6 @@ fn picture(hwnd: HWND, window: RECT, frame: RECT) -> Result<Vec<u8>, String> {
         if !memory.is_null() {
             DeleteDC(memory);
         }
-        ReleaseDC(std::ptr::null_mut(), screen);
         result
     }
 }
@@ -276,14 +286,17 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     // SAFETY: plain queries of the foreground window and this process.
     let (hwnd, pid) = unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || IsIconic(hwnd) != 0 {
-            return Err(CaptureError::NoWindow);
-        }
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == GetCurrentProcessId() {
-            return Err(CaptureError::OwnWindow);
+        if !hwnd.is_null() {
+            GetWindowThreadProcessId(hwnd, &mut pid);
         }
+        select::foreground_window(Foreground {
+            present: !hwnd.is_null(),
+            minimized: !hwnd.is_null() && IsIconic(hwnd) != 0,
+            cloaked: !hwnd.is_null() && cloaked(hwnd),
+            pid,
+            own_pid: GetCurrentProcessId(),
+        })?;
         (hwnd, pid)
     };
     let (window, frame) = bounds(hwnd).ok_or(CaptureError::NoWindow)?;
@@ -334,10 +347,33 @@ mod uia {
     };
     use windows::core::Interface;
 
-    use super::super::text::{self, AppText, TextCollector};
+    use super::super::text::{self, AppText, TextCollector, ValueRead};
 
     /// Milliseconds UI Automation waits on a slow app per call.
     const CALL_TIMEOUT_MS: u32 = 400;
+
+    /// The text a document shows now: its visible ranges, never the whole
+    /// buffer (a terminal's scrollback, a file's other pages).
+    unsafe fn visible_text(document: &IUIAutomationTextPattern, collector: &mut TextCollector) {
+        // SAFETY: COM calls on live interfaces; failures read nothing.
+        unsafe {
+            let Ok(ranges) = document.GetVisibleRanges() else {
+                return;
+            };
+            let count = ranges.Length().unwrap_or(0);
+            for index in 0..count {
+                if collector.done() {
+                    return;
+                }
+                let room = i32::try_from(collector.room()).unwrap_or(i32::MAX);
+                if let Ok(range) = ranges.GetElement(index) {
+                    if let Ok(body) = range.GetText(room) {
+                        collector.push(&body.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     fn walk(
         walker: &IUIAutomationTreeWalker,
@@ -353,20 +389,27 @@ mod uia {
             if let Ok(name) = element.CurrentName() {
                 collector.push(&name.to_string());
             }
-            if let Ok(value) =
-                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            {
-                if let Ok(value) = value.CurrentValue() {
-                    collector.push(&value.to_string());
+            // Decided before any value is read: a password field's value
+            // never is, even when the control does not mask it.
+            let secure = element
+                .CurrentIsPassword()
+                .map_or(true, |flag| flag.as_bool());
+            let document =
+                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
+            match text::value_read(secure, document.is_ok()) {
+                ValueRead::Skip => {}
+                ValueRead::VisibleOnly => {
+                    if let Ok(document) = &document {
+                        visible_text(document, collector);
+                    }
                 }
-            }
-            if let Ok(document) =
-                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            {
-                let room = i32::try_from(collector.room()).unwrap_or(i32::MAX);
-                if let Ok(range) = document.DocumentRange() {
-                    if let Ok(body) = range.GetText(room) {
-                        collector.push(&body.to_string());
+                ValueRead::Whole => {
+                    if let Ok(value) =
+                        element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    {
+                        if let Ok(value) = value.CurrentValue() {
+                            collector.push(&value.to_string());
+                        }
                     }
                 }
             }

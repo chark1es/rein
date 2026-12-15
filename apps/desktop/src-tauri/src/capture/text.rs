@@ -100,10 +100,7 @@ impl TextCollector {
         if self.done() {
             return;
         }
-        let cleaned: String = raw
-            .chars()
-            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-            .collect();
+        let cleaned: String = raw.chars().filter(|c| !is_hidden_in_text(*c)).collect();
         let candidate = cleaned.trim();
         if candidate.is_empty() || self.seen.contains(candidate) {
             return;
@@ -170,8 +167,42 @@ pub fn clean_label(raw: &str) -> Option<String> {
 }
 
 fn is_hidden(c: char) -> bool {
-    (c.is_control() && !c.is_whitespace())
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    (c.is_control() && !c.is_whitespace()) || is_invisible_format(c)
+}
+
+/// Zero-width and bidirectional-override characters: they can make text
+/// read differently from what it is.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// What app text drops: the label filter's characters, but tabs and line
+/// breaks stay, since they carry the text's layout.
+fn is_hidden_in_text(c: char) -> bool {
+    c != '\n' && c != '\t' && (c.is_control() || is_invisible_format(c))
+}
+
+/// How a walker reads one element's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueRead {
+    /// A password or secure field: its value is never read.
+    Skip,
+    /// A document (a text area, a terminal, an editor): only the part the
+    /// window shows, never the whole buffer with its scrollback.
+    VisibleOnly,
+    /// A short control (a label, a button, a one-line field): its value.
+    Whole,
+}
+
+/// Decides how to read an element's value before anything is read.
+pub fn value_read(secure: bool, document: bool) -> ValueRead {
+    if secure {
+        ValueRead::Skip
+    } else if document {
+        ValueRead::VisibleOnly
+    } else {
+        ValueRead::Whole
+    }
 }
 
 #[cfg(test)]
@@ -225,6 +256,22 @@ mod tests {
         let text = collector.finish();
         assert!(text.timed_out);
         assert_eq!(text.text, "");
+    }
+
+    #[test]
+    fn app_text_loses_zero_width_and_bidi_characters_but_keeps_layout() {
+        let mut collector = TextCollector::new(1_000, 100, far());
+        assert!(collector.visit());
+        collector.push("pay\u{202E}fdp.exe\u{200B}\tnow\r\nline\u{2066}two\u{FEFF}");
+        assert_eq!(collector.finish().text, "payfdp.exe\tnow\nlinetwo");
+    }
+
+    #[test]
+    fn secure_fields_are_skipped_and_documents_read_only_what_shows() {
+        assert_eq!(value_read(true, true), ValueRead::Skip);
+        assert_eq!(value_read(true, false), ValueRead::Skip);
+        assert_eq!(value_read(false, true), ValueRead::VisibleOnly);
+        assert_eq!(value_read(false, false), ValueRead::Whole);
     }
 
     #[test]

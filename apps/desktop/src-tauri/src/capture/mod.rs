@@ -5,7 +5,8 @@
 //! itself, the accessibility walk and the permission state. The view owns
 //! where the result goes. A capture runs in three steps:
 //!
-//! 1. the shortcut fires (or `rein --capture-window` reaches the running app);
+//! 1. the shortcut fires (or, on Wayland only, `rein --capture-window`
+//!    reaches the running app);
 //!    the shell emits `started` so the view binds the draft and computer the
 //!    capture is for, *before* anything can change in front;
 //! 2. the window in front is captured on a worker thread, with its app name,
@@ -15,9 +16,14 @@
 //!    with `window_capture_take` and `window_capture_image`.
 //!
 //! Off by default. Nothing is registered and no capture is accepted until
-//! the person turns it on in Settings → Window capture.
+//! the person turns it on in Settings → Window capture. Consent is checked
+//! when a capture starts *and* when it ends (`lifecycle::Gate`): turning
+//! capture off drops a capture in flight and the one waiting to be taken,
+//! and turning app text off drops its text.
 
 pub mod image;
+pub mod lifecycle;
+mod select;
 pub mod settings;
 pub mod text;
 
@@ -43,14 +49,14 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::diagnostics;
+use lifecycle::{Gate, Keep, Revoked, Ticket};
 use settings::{CaptureSettings, Os, ShortcutProblem};
 use text::AppText;
 
 /// The event the view listens on.
 pub const EVENT: &str = "rein://window-capture";
-/// The command-line flag a second launch passes to capture (for a desktop
-/// shortcut on Wayland desktops without the GlobalShortcuts portal).
-pub const CAPTURE_FLAG: &str = "--capture-window";
+/// Sent when what Settings shows changed on its own (the portal answered).
+pub const STATUS_EVENT: &str = "rein://window-capture-status";
 
 /// What happened to the app text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -93,6 +99,8 @@ pub enum CaptureError {
     Unsupported,
     /// Anything else; the detail went to the log.
     Failed,
+    /// Capture was turned off while this one ran; nothing was kept.
+    TurnedOff,
 }
 
 /// Where a platform stands, for Settings.
@@ -149,20 +157,27 @@ pub enum ShortcutRegistrar {
 pub enum ShortcutError {
     /// Another app or the system already holds the chord.
     Taken,
-    /// The desktop has no GlobalShortcuts portal, or refused the binding.
+    /// The desktop has no GlobalShortcuts portal, or it failed.
     PortalUnavailable,
+    /// The desktop answered without binding rein's shortcut.
+    Declined,
+    /// An earlier shortcut could not be released; it does nothing, but the
+    /// OS may keep its keys until rein restarts.
+    Stuck,
 }
 
 /// Everything Settings shows.
 #[derive(Clone, Debug, Serialize)]
 pub struct CaptureStatus {
     pub platform: Platform,
-    /// Whether this computer can capture at all (false on X11 and before
-    /// macOS 12.3).
+    /// Whether this computer can capture at all (false on X11).
     pub supported: bool,
     pub settings: CaptureSettings,
     pub registrar: ShortcutRegistrar,
     pub shortcut_error: Option<ShortcutError>,
+    /// Wayland: how the desktop describes the shortcut it bound, which may
+    /// differ from the one rein offered.
+    pub bound_trigger: Option<String>,
     pub screen_recording: Permission,
     pub accessibility: Permission,
 }
@@ -180,9 +195,22 @@ pub struct CaptureResult {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum CaptureEvent {
-    Started { id: u64 },
-    Ready { id: u64 },
-    Failed { id: u64, error: CaptureError },
+    Started {
+        id: u64,
+    },
+    Ready {
+        id: u64,
+    },
+    Failed {
+        id: u64,
+        error: CaptureError,
+    },
+    /// The person took consent back: `capture` drops every capture waiting
+    /// in the view; `text` drops app text it holds.
+    Revoked {
+        capture: bool,
+        text: bool,
+    },
 }
 
 struct Finished {
@@ -190,16 +218,27 @@ struct Finished {
     capture: RawCapture,
 }
 
+/// The saved choices and the consent they give, changed together.
+#[derive(Default)]
+struct Consent {
+    settings: CaptureSettings,
+    gate: Gate,
+}
+
 /// The shell's capture state.
 #[derive(Default)]
 pub struct CaptureState {
-    settings: Mutex<CaptureSettings>,
+    consent: Mutex<Consent>,
     /// The portal keeps its own answer on Linux.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     shortcut_error: Mutex<Option<ShortcutError>>,
-    /// The accelerator registered with the OS, to unregister it later.
+    /// The chord held with the OS, and any it could not release.
+    #[cfg(any(target_os = "macos", windows))]
+    slot: Mutex<lifecycle::ShortcutSlot>,
+    /// The registration whose callbacks may capture; read without a lock,
+    /// since the OS calls back on the main thread.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    registered: Mutex<Option<String>>,
+    live_shortcut: AtomicU64,
     busy: AtomicBool,
     next_id: AtomicU64,
     finished: Mutex<Option<Finished>>,
@@ -209,6 +248,18 @@ pub struct CaptureState {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Releases `busy` however the capture ends, even by a panic.
+struct BusyGuard(AppHandle);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0
+            .state::<CaptureState>()
+            .busy
+            .store(false, Ordering::Release);
+    }
 }
 
 fn file_path(app: &AppHandle) -> Option<PathBuf> {
@@ -224,7 +275,11 @@ pub fn init(app: &AppHandle) {
         .map(|path| settings::read_from(&path, Os::current()))
         .unwrap_or_default();
     let state = app.state::<CaptureState>();
-    *lock(&state.settings) = saved.clone();
+    {
+        let mut consent = lock(&state.consent);
+        consent.gate = Gate::new(&saved);
+        consent.settings = saved.clone();
+    }
     if saved.enabled {
         diagnostics::info("window capture is on");
         apply_shortcut(app, &saved, None);
@@ -238,10 +293,60 @@ fn apply_shortcut(app: &AppHandle, settings: &CaptureSettings, label: Option<Str
     let error = if settings.enabled && platform::supported() {
         register(app, &state, settings, label)
     } else {
-        unregister(app, &state);
-        None
+        unregister(app, &state)
     };
     *lock(&state.shortcut_error) = error;
+}
+
+/// The global-shortcut plugin, as the shortcut slot drives it.
+#[cfg(any(target_os = "macos", windows))]
+struct OsRegistrar<'a>(&'a AppHandle);
+
+#[cfg(any(target_os = "macos", windows))]
+impl lifecycle::Registrar for OsRegistrar<'_> {
+    type Error = tauri_plugin_global_shortcut::Error;
+
+    fn register(&mut self, accelerator: &str, generation: u64) -> Result<(), Self::Error> {
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+        self.0
+            .global_shortcut()
+            .on_shortcut(accelerator, move |app, _shortcut, event| {
+                let live = app
+                    .state::<CaptureState>()
+                    .live_shortcut
+                    .load(Ordering::Acquire);
+                // A registration rein has replaced or dropped does nothing.
+                if event.state == ShortcutState::Pressed && live == generation {
+                    trigger(app);
+                }
+            })
+    }
+
+    fn unregister(&mut self, accelerator: &str) -> Result<(), Self::Error> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        self.0.global_shortcut().unregister(accelerator)
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn hold(app: &AppHandle, state: &CaptureState, want: Option<&str>) -> Option<ShortcutError> {
+    let mut slot = lock(&state.slot);
+    // Nothing may capture while the slot changes hands.
+    state.live_shortcut.store(0, Ordering::Release);
+    let applied = slot.apply(want, &mut OsRegistrar(app));
+    state
+        .live_shortcut
+        .store(slot.live_generation(), Ordering::Release);
+    for problem in &applied.problems {
+        diagnostics::warn(&format!("window capture shortcut: {problem}"));
+    }
+    if applied.taken {
+        Some(ShortcutError::Taken)
+    } else if applied.stuck {
+        Some(ShortcutError::Stuck)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -251,46 +356,17 @@ fn register(
     settings: &CaptureSettings,
     _label: Option<String>,
 ) -> Option<ShortcutError> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-
     let Ok(chord) = settings::parse_shortcut(&settings.shortcut, Os::current()) else {
         // `sanitized` keeps saved settings valid; nothing to register.
+        hold(app, state, None);
         return Some(ShortcutError::Taken);
     };
-    let accelerator = settings::accelerator(&chord);
-    let mut registered = lock(&state.registered);
-    if registered.as_deref() == Some(accelerator.as_str()) {
-        return None;
-    }
-    if let Some(previous) = registered.take() {
-        let _ = app.global_shortcut().unregister(previous.as_str());
-    }
-    match app
-        .global_shortcut()
-        .on_shortcut(accelerator.as_str(), |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                trigger(app);
-            }
-        }) {
-        Ok(()) => {
-            *registered = Some(accelerator);
-            None
-        }
-        Err(error) => {
-            diagnostics::warn(&format!(
-                "could not register the window capture shortcut: {error}"
-            ));
-            Some(ShortcutError::Taken)
-        }
-    }
+    hold(app, state, Some(&settings::accelerator(&chord)))
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn unregister(app: &AppHandle, state: &CaptureState) {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    if let Some(previous) = lock(&state.registered).take() {
-        let _ = app.global_shortcut().unregister(previous.as_str());
-    }
+fn unregister(app: &AppHandle, state: &CaptureState) -> Option<ShortcutError> {
+    hold(app, state, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,7 +376,10 @@ fn register(
     settings: &CaptureSettings,
     label: Option<String>,
 ) -> Option<ShortcutError> {
-    let chord = settings::parse_shortcut(&settings.shortcut, Os::Linux).ok()?;
+    let Ok(chord) = settings::parse_shortcut(&settings.shortcut, Os::Linux) else {
+        state.portal.close(app);
+        return None;
+    };
     state
         .portal
         .bind(app, settings::portal_trigger(&chord), label);
@@ -309,8 +388,17 @@ fn register(
 }
 
 #[cfg(target_os = "linux")]
-fn unregister(_app: &AppHandle, state: &CaptureState) {
-    state.portal.close();
+fn unregister(app: &AppHandle, state: &CaptureState) -> Option<ShortcutError> {
+    state.portal.close(app);
+    None
+}
+
+/// Tells Settings and the Shortcuts dialog to read the status again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_changed(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit(STATUS_EVENT, ());
+    }
 }
 
 fn emit(app: &AppHandle, event: CaptureEvent) {
@@ -320,64 +408,103 @@ fn emit(app: &AppHandle, event: CaptureEvent) {
 }
 
 /// Starts a capture of the window in front, unless capture is off or one
-/// is already running. Called by the shortcut and by a second launch with
-/// [`CAPTURE_FLAG`].
+/// is already running. Called by the shortcut and, on Wayland, by a second
+/// launch with [`lifecycle::CAPTURE_FLAG`].
 pub fn trigger(app: &AppHandle) {
     let state = app.state::<CaptureState>();
-    let include_text = {
-        let settings = lock(&state.settings);
-        if !settings.enabled {
-            return;
-        }
-        settings.include_app_text
+    let Some(ticket) = lock(&state.consent).gate.begin() else {
+        return;
     };
     if state.busy.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Moved into the worker; dropped (releasing `busy`) on every way out,
+    // including a worker that never starts.
+    let busy = BusyGuard(app.clone());
     let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     emit(app, CaptureEvent::Started { id });
     let handle = app.clone();
     let spawned = std::thread::Builder::new()
         .name("rein-capture".to_owned())
         .spawn(move || {
-            let result = platform::capture(include_text);
-            finish(&handle, id, result);
+            let _busy = busy;
+            let result = platform::capture(ticket.include_text);
+            finish(&handle, id, ticket, result);
         });
     if let Err(error) = spawned {
         diagnostics::warn(&format!("could not start a window capture: {error}"));
-        finish(app, id, Err(CaptureError::Failed));
+        emit(
+            app,
+            CaptureEvent::Failed {
+                id,
+                error: CaptureError::Failed,
+            },
+        );
     }
 }
 
-fn finish(app: &AppHandle, id: u64, result: Result<RawCapture, CaptureError>) {
+fn finish(app: &AppHandle, id: u64, ticket: Ticket, result: Result<RawCapture, CaptureError>) {
     let state = app.state::<CaptureState>();
-    // Only now, with the picture taken, does rein come to the front.
-    crate::tray::show_main(app);
     match result {
-        Ok(capture) => {
+        Ok(mut capture) => {
+            // Consent is read again now: what was turned off while the
+            // capture ran is not kept.
+            let keep = lock(&state.consent).gate.keep(ticket);
+            match keep {
+                Keep::Nothing => {
+                    emit(
+                        app,
+                        CaptureEvent::Failed {
+                            id,
+                            error: CaptureError::TurnedOff,
+                        },
+                    );
+                    return;
+                }
+                Keep::Picture { text } => {
+                    if !text {
+                        capture.app_text = TextOutcome::Off;
+                    }
+                }
+            }
             *lock(&state.finished) = Some(Finished { id, capture });
+            // Only now, with the picture taken, does rein come to the front.
+            crate::tray::show_main(app);
             emit(app, CaptureEvent::Ready { id });
         }
-        Err(error) => emit(app, CaptureEvent::Failed { id, error }),
+        // Closing the desktop's picker leaves the person where they were.
+        Err(CaptureError::Cancelled) => emit(
+            app,
+            CaptureEvent::Failed {
+                id,
+                error: CaptureError::Cancelled,
+            },
+        ),
+        Err(error) => {
+            crate::tray::show_main(app);
+            emit(app, CaptureEvent::Failed { id, error });
+        }
     }
-    state.busy.store(false, Ordering::Release);
 }
 
 fn status_of(state: &CaptureState) -> CaptureStatus {
-    let settings = lock(&state.settings).clone();
+    let settings = lock(&state.consent).settings.clone();
     #[cfg(target_os = "linux")]
-    let shortcut_error = if settings.enabled {
-        state.portal.error()
-    } else {
-        None
+    let (shortcut_error, bound_trigger) = match state.portal.state() {
+        _ if !settings.enabled => (None, None),
+        lifecycle::PortalState::Bound { trigger } => (None, Some(trigger)),
+        lifecycle::PortalState::Declined => (Some(ShortcutError::Declined), None),
+        lifecycle::PortalState::Unavailable => (Some(ShortcutError::PortalUnavailable), None),
+        lifecycle::PortalState::Idle | lifecycle::PortalState::Pending => (None, None),
     };
     #[cfg(not(target_os = "linux"))]
-    let shortcut_error = *lock(&state.shortcut_error);
+    let (shortcut_error, bound_trigger) = (*lock(&state.shortcut_error), None);
     CaptureStatus {
         platform: platform::platform(),
         supported: platform::supported(),
         registrar: platform::registrar(),
         shortcut_error,
+        bound_trigger,
         screen_recording: platform::screen_recording(),
         accessibility: platform::accessibility(),
         settings,
@@ -390,29 +517,94 @@ pub fn window_capture_status(state: State<'_, CaptureState>) -> CaptureStatus {
     status_of(&state)
 }
 
+/// Why `window_capture_set` refused or failed. The view words each one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SetError {
+    Shortcut(ShortcutProblem),
+    Failure(SetFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetFailure {
+    /// The choices could not be written. Anything that took consent back
+    /// still applies now; anything that gave more does not.
+    SaveFailed,
+}
+
+/// Runs with `next`: records it, drops what it took back, tells the view,
+/// and registers (or drops) the shortcut.
+fn apply_settings(app: &AppHandle, next: CaptureSettings, label: Option<String>) {
+    let state = app.state::<CaptureState>();
+    let revoked = {
+        let mut consent = lock(&state.consent);
+        consent.settings = next.clone();
+        consent.gate.update(&next)
+    };
+    drop_revoked(&state, revoked);
+    if revoked.capture || revoked.text {
+        emit(
+            app,
+            CaptureEvent::Revoked {
+                capture: revoked.capture,
+                text: revoked.text,
+            },
+        );
+    }
+    apply_shortcut(app, &next, label);
+}
+
+/// The capture waiting to be taken loses what was taken back.
+fn drop_revoked(state: &CaptureState, revoked: Revoked) {
+    let mut finished = lock(&state.finished);
+    if revoked.capture {
+        *finished = None;
+    } else if revoked.text {
+        if let Some(finished) = finished.as_mut() {
+            finished.capture.app_text = TextOutcome::Off;
+        }
+    }
+}
+
 /// Saves the person's choices and registers (or drops) the shortcut.
-/// `label` is the localized description the Wayland portal shows.
+/// `label` is the localized description the Wayland portal shows. A save
+/// that fails is an error, never a success: turning something off still
+/// applies at once, turning something on waits for a save that works.
 #[tauri::command]
 pub fn window_capture_set(
     app: AppHandle,
     state: State<'_, CaptureState>,
     settings: CaptureSettings,
     label: Option<String>,
-) -> Result<CaptureStatus, ShortcutProblem> {
-    settings::parse_shortcut(&settings.shortcut, Os::current())?;
+) -> Result<CaptureStatus, SetError> {
+    settings::parse_shortcut(&settings.shortcut, Os::current()).map_err(SetError::Shortcut)?;
     let next = settings::sanitized(settings, Os::current());
-    if let Some(path) = file_path(&app) {
-        if let Err(error) = settings::write_to(&path, &next) {
-            diagnostics::warn(&error);
+    let saved = match file_path(&app) {
+        Some(path) => match settings::write_to(&path, &next) {
+            Ok(()) => true,
+            Err(error) => {
+                diagnostics::warn(&error);
+                false
+            }
+        },
+        None => {
+            diagnostics::warn("window capture: no configuration folder to save in");
+            false
         }
-    }
-    *lock(&state.settings) = next.clone();
+    };
+    let current = lock(&state.consent).settings.clone();
+    let effective = lifecycle::after_save(&current, &next, saved);
     let label = label
         .as_deref()
         .and_then(text::clean_label)
-        .filter(|_| next.enabled);
-    apply_shortcut(&app, &next, label);
-    Ok(status_of(&state))
+        .filter(|_| effective.enabled);
+    apply_settings(&app, effective, label);
+    if saved {
+        Ok(status_of(&state))
+    } else {
+        Err(SetError::Failure(SetFailure::SaveFailed))
+    }
 }
 
 /// Asks macOS for a permission (its own prompt, once); elsewhere a no-op.
@@ -467,23 +659,19 @@ pub fn window_capture_image(
     Ok(tauri::ipc::Response::new(taken.unwrap_or_default()))
 }
 
-/// Whether a second launch's arguments ask for a capture.
+/// Whether a second launch's arguments ask for a capture: only the exact
+/// `rein --capture-window`, and only on Wayland (`lifecycle::wants_capture`).
 pub fn wants_capture(argv: &[String]) -> bool {
-    argv.iter().skip(1).any(|argument| argument == CAPTURE_FLAG)
+    lifecycle::wants_capture(
+        argv,
+        Os::current(),
+        platform::platform() == Platform::Wayland,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_exact_flag_after_the_binary_asks_for_a_capture() {
-        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert!(wants_capture(&argv(&["rein", "--capture-window"])));
-        assert!(!wants_capture(&argv(&["--capture-window"])));
-        assert!(!wants_capture(&argv(&["rein", "--capture-window=1"])));
-        assert!(!wants_capture(&argv(&["rein", "rein://capture-window"])));
-    }
 
     #[test]
     fn events_and_outcomes_have_the_shape_the_view_reads() {
@@ -511,6 +699,22 @@ mod tests {
         assert_eq!(
             serde_json::to_value(TextOutcome::NotPermitted).unwrap(),
             serde_json::json!({"state": "not_permitted"})
+        );
+        assert_eq!(
+            serde_json::to_value(CaptureEvent::Revoked {
+                capture: false,
+                text: true
+            })
+            .unwrap(),
+            serde_json::json!({"phase": "revoked", "capture": false, "text": true})
+        );
+        assert_eq!(
+            serde_json::to_value(SetError::Shortcut(ShortcutProblem::Malformed)).unwrap(),
+            serde_json::json!("malformed")
+        );
+        assert_eq!(
+            serde_json::to_value(SetError::Failure(SetFailure::SaveFailed)).unwrap(),
+            serde_json::json!("save_failed")
         );
     }
 }

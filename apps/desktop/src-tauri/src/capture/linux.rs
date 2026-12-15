@@ -7,20 +7,26 @@
 //! text. The shortcut goes through the GlobalShortcuts portal (GNOME 48+,
 //! KDE Plasma 6, Hyprland); a desktop without it can bind its own shortcut
 //! to `rein --capture-window`. X11 is not supported.
+//!
+//! On GNOME the desktop's portal also keeps its own copy of each screenshot
+//! in the Pictures folder; rein reads it and leaves it there (the person's
+//! file, not rein's to delete), and Settings says so.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ashpd::desktop::ResponseError;
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use ashpd::desktop::screenshot::Screenshot;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
+use futures_util::stream;
 use tauri::AppHandle;
 
 use super::image::{self, MAX_IMAGE_BYTES};
+use super::lifecycle::{self, PortalState};
 use super::{
-    CaptureError, Permission, PermissionKind, Platform, RawCapture, ShortcutError,
-    ShortcutRegistrar, TextOutcome,
+    CaptureError, Permission, PermissionKind, Platform, RawCapture, ShortcutRegistrar, TextOutcome,
 };
 use crate::diagnostics;
 
@@ -71,25 +77,36 @@ pub fn settings_url(_kind: PermissionKind) -> Option<&'static str> {
     None
 }
 
+/// How long the desktop's picker may stay open before rein gives up, so a
+/// portal that never answers cannot block every later capture.
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     if !supported() {
         return Err(CaptureError::Unsupported);
     }
     let answer = tauri::async_runtime::block_on(async {
-        Screenshot::request()
-            .interactive(true)
-            .modal(true)
-            .send()
-            .await?
-            .response()
+        let request = async {
+            Screenshot::request()
+                .interactive(true)
+                .modal(true)
+                .send()
+                .await?
+                .response()
+        };
+        tokio::time::timeout(SCREENSHOT_TIMEOUT, request).await
     });
     let screenshot = match answer {
-        Ok(screenshot) => screenshot,
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+        Err(_elapsed) => {
+            diagnostics::warn("the screenshot portal did not answer in time");
+            return Err(CaptureError::Failed);
+        }
+        Ok(Ok(screenshot)) => screenshot,
+        Ok(Err(ashpd::Error::Response(ResponseError::Cancelled))) => {
             return Err(CaptureError::Cancelled);
         }
-        Err(ashpd::Error::PortalNotFound(_)) => return Err(CaptureError::Unsupported),
-        Err(error) => {
+        Ok(Err(ashpd::Error::PortalNotFound(_))) => return Err(CaptureError::Unsupported),
+        Ok(Err(error)) => {
             diagnostics::warn(&format!("the screenshot portal failed: {error}"));
             return Err(CaptureError::Failed);
         }
@@ -121,75 +138,199 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     })
 }
 
-/// The GlobalShortcuts portal session holding rein's shortcut.
+/// The session rein holds with the GlobalShortcuts portal.
+struct Active {
+    id: u64,
+    trigger: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Inner {
+    sessions: u64,
+    active: Option<Active>,
+    state: Option<PortalState>,
+}
+
+/// rein's one shortcut with the GlobalShortcuts portal, and what the
+/// desktop said of it.
 #[derive(Default)]
 pub struct PortalShortcut {
-    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    error: std::sync::Arc<Mutex<Option<ShortcutError>>>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl PortalShortcut {
-    pub fn error(&self) -> Option<ShortcutError> {
-        *self.error.lock().unwrap_or_else(PoisonError::into_inner)
+    /// What the desktop made of the shortcut.
+    pub fn state(&self) -> PortalState {
+        lock(&self.inner).state.clone().unwrap_or(PortalState::Idle)
     }
 
     /// Ends the session, which drops the shortcut.
-    pub fn close(&self) {
-        if let Some(stop) = self
-            .stop
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = stop.send(());
+    pub fn close(&self, app: &AppHandle) {
+        let changed = {
+            let mut inner = lock(&self.inner);
+            let active = inner.active.take();
+            if let Some(active) = active {
+                let _ = active.stop.send(());
+            }
+            inner.state.replace(PortalState::Idle) != Some(PortalState::Idle)
+        };
+        if changed {
+            super::status_changed(app);
         }
     }
 
-    /// Opens a session and offers `trigger`; the desktop may confirm it,
-    /// change it or decline. Replaces any earlier session.
+    /// Offers `trigger` in a new session, replacing any earlier one; the
+    /// desktop may confirm it, change it or decline. The same trigger bound
+    /// or waiting already is left alone, so the desktop is not asked again.
     pub fn bind(&self, app: &AppHandle, trigger: String, label: Option<String>) {
-        self.close();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
-        *self.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let error = self.error.clone();
+        let (id, stopped) = {
+            let mut inner = lock(&self.inner);
+            let held = inner.active.as_ref().map(|active| active.trigger.as_str());
+            let state = inner.state.clone().unwrap_or(PortalState::Idle);
+            if !lifecycle::needs_rebind(held, &state, &trigger) {
+                return;
+            }
+            if let Some(old) = inner.active.take() {
+                let _ = old.stop.send(());
+            }
+            inner.sessions += 1;
+            let id = inner.sessions;
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            inner.active = Some(Active {
+                id,
+                trigger: trigger.clone(),
+                stop,
+            });
+            inner.state = Some(PortalState::Pending);
+            (id, stopped)
+        };
+        super::status_changed(app);
+        let shared = self.inner.clone();
         let app = app.clone();
         let description = label.unwrap_or_else(|| "Capture a window into rein".to_owned());
         tauri::async_runtime::spawn(async move {
-            let outcome = run(&app, &trigger, &description, stopped).await;
-            if let Err(problem) = outcome {
+            let report = |state: PortalState| {
+                let current = {
+                    let mut inner = lock(&shared);
+                    let current = inner.active.as_ref().is_some_and(|active| active.id == id);
+                    if current && inner.state.as_ref() != Some(&state) {
+                        inner.state = Some(state);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if current {
+                    super::status_changed(&app);
+                }
+            };
+            if let Err(problem) = run(&app, &trigger, &description, stopped, &report).await {
                 diagnostics::warn(&format!("the global shortcuts portal failed: {problem}"));
-                *error.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(ShortcutError::PortalUnavailable);
+                report(PortalState::Unavailable);
             }
         });
     }
 }
 
+enum PortalEvent {
+    Activated(String),
+    Changed(Vec<(String, String)>),
+    Closed,
+}
+
+/// One session, from bind to close. The session is closed on every way
+/// out: rein replacing or closing it, the desktop declining, the portal
+/// ending it, or an error.
 async fn run(
     app: &AppHandle,
     trigger: &str,
     description: &str,
     stopped: tokio::sync::oneshot::Receiver<()>,
+    report: &impl Fn(PortalState),
 ) -> Result<(), ashpd::Error> {
     let portal = GlobalShortcuts::new().await?;
     let session = portal.create_session().await?;
-    let shortcut = NewShortcut::new(SHORTCUT_ID, description).preferred_trigger(trigger);
-    portal
-        .bind_shortcuts(&session, &[shortcut], None)
-        .await?
-        .response()?;
-    let activations = portal.receive_activated().await?;
-    let mut activations = std::pin::pin!(activations);
     let mut stopped = stopped;
-    // Until rein closes the session or the portal ends the stream.
-    while let Either::Left((Some(activated), _)) = select(activations.next(), &mut stopped).await {
-        if activated.shortcut_id() == SHORTCUT_ID {
-            super::trigger(app);
+    let listen = async {
+        let shortcut = NewShortcut::new(SHORTCUT_ID, description).preferred_trigger(trigger);
+        let answer = portal
+            .bind_shortcuts(&session, &[shortcut], None)
+            .await?
+            .response();
+        let bound = match answer {
+            Ok(bound) => bound,
+            Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+                report(PortalState::Declined);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let state = lifecycle::portal_outcome(
+            SHORTCUT_ID,
+            bound
+                .shortcuts()
+                .iter()
+                .map(|shortcut| (shortcut.id(), shortcut.trigger_description())),
+        );
+        let is_bound = matches!(state, PortalState::Bound { .. });
+        report(state);
+        if !is_bound {
+            return Ok(());
         }
-    }
+        let activated = portal
+            .receive_activated()
+            .await?
+            .map(|event| PortalEvent::Activated(event.shortcut_id().to_owned()));
+        let changed = portal.receive_shortcuts_changed().await?.map(|event| {
+            PortalEvent::Changed(
+                event
+                    .shortcuts()
+                    .iter()
+                    .map(|shortcut| {
+                        (
+                            shortcut.id().to_owned(),
+                            shortcut.trigger_description().to_owned(),
+                        )
+                    })
+                    .collect(),
+            )
+        });
+        let closed = session
+            .receive_closed()
+            .await?
+            .map(|()| PortalEvent::Closed);
+        let events = stream::select(activated, stream::select(changed, closed));
+        let mut events = std::pin::pin!(events);
+        while let Some(event) = events.next().await {
+            match event {
+                PortalEvent::Activated(id) if id == SHORTCUT_ID => super::trigger(app),
+                PortalEvent::Activated(_) => {}
+                PortalEvent::Changed(shortcuts) => report(lifecycle::portal_outcome(
+                    SHORTCUT_ID,
+                    shortcuts
+                        .iter()
+                        .map(|(id, trigger)| (id.as_str(), trigger.as_str())),
+                )),
+                PortalEvent::Closed => break,
+            }
+        }
+        // The portal ended the session on its own.
+        report(PortalState::Unavailable);
+        Ok(())
+    };
+    let listen = std::pin::pin!(listen);
+    let outcome = match select(listen, &mut stopped).await {
+        Either::Left((outcome, _)) => outcome,
+        // rein replaced or closed the session.
+        Either::Right(_) => Ok(()),
+    };
     let _ = session.close().await;
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]

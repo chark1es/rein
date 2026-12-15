@@ -161,6 +161,7 @@ pub fn run() {
         // Ignored while a quit is stopping the daemon (`tray::show_main`).
         // `rein --capture-window` captures instead (ADR-154): a desktop
         // shortcut for Wayland desktops without the GlobalShortcuts portal.
+        // Only there, and only alone: elsewhere it is an ordinary launch.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if capture::wants_capture(&argv) {
                 capture::trigger(app);
