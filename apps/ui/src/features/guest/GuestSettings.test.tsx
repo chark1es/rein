@@ -15,6 +15,7 @@ const { request, client } = vi.hoisted(() => {
       onDevicesChanged: () => () => undefined,
       devicesSwitches: null,
       onDevicesSwitchesChanged: () => () => undefined,
+      onSessionEnd: () => () => undefined,
     },
   };
 });

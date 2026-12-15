@@ -3,6 +3,7 @@ import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream"
 import {
   emulatorConfirmed,
   loadDevicesSettings,
+  openDevicesPanel,
   refreshDevices,
   resetDevicesStore,
 } from "@/features/devices/devicesStore";
@@ -814,6 +815,8 @@ describe("ReinClient", () => {
       client.start();
       await vi.advanceTimersByTimeAsync(5);
       resetDevicesStore(client);
+      // Only a listing with the Device tab open confirms.
+      const closePanel = openDevicesPanel(client);
       expect(emulatorConfirmed(client, emulator)).toBe(false);
       await refreshDevices(client);
       expect(emulatorConfirmed(client, emulator)).toBe(true);
@@ -852,6 +855,7 @@ describe("ReinClient", () => {
       await vi.advanceTimersByTimeAsync(5);
       expect(watches(1)).toBe(1);
       watching.stop();
+      closePanel();
       client.stop();
     } finally {
       URL.createObjectURL = createUrl;

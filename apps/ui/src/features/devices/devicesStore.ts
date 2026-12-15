@@ -22,6 +22,9 @@
  * that and succeeded confirms them again; a failed one does not. Everything
  * that targets an emulator (its watch, screen input, the tool bar's keys,
  * Rotate and Stop) waits for that, through {@link emulatorConfirmed}.
+ * A listing confirms only while a Device tab is open for all of it, so one
+ * that a start or stop set off after the tab closed confirms nothing, and
+ * no follow-up listing starts while no tab is open.
  */
 
 import { useEffect, useSyncExternalStore } from "react";
@@ -86,6 +89,8 @@ const epochs = new WeakMap<ReinClient, number>();
 const scanEpochs = new WeakMap<ReinClient, number>();
 /** Clients whose session end this store follows. */
 const tracked = new WeakSet<ReinClient>();
+/** How many Device tabs are open for each client. */
+const panels = new WeakMap<ReinClient, number>();
 
 function notify(): void {
   for (const listener of [...listeners]) listener();
@@ -116,6 +121,29 @@ function epochOf(client: ReinClient): number {
 export function invalidateDevices(client: ReinClient): void {
   epochs.set(client, epochOf(client) + 1);
   if (stateOf(client).confirmed) patch(client, { confirmed: false });
+}
+
+function panelOpen(client: ReinClient): boolean {
+  return (panels.get(client) ?? 0) > 0;
+}
+
+/**
+ * Marks a Device tab open for `client` until the returned function runs.
+ * Opening the first one invalidates the identities, so whatever listing is
+ * under way (it began while no tab was open) confirms nothing and the tab
+ * gets a listing of its own; closing invalidates them as well.
+ */
+export function openDevicesPanel(client: ReinClient): () => void {
+  const open = panels.get(client) ?? 0;
+  panels.set(client, open + 1);
+  if (open === 0) invalidateDevices(client);
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    panels.set(client, Math.max(0, (panels.get(client) ?? 1) - 1));
+    invalidateDevices(client);
+  };
 }
 
 /**
@@ -201,14 +229,18 @@ async function readDevicesSettings(client: ReinClient): Promise<void> {
 async function scan(client: ReinClient): Promise<void> {
   const reset = resets.get(client) ?? 0;
   const epoch = epochOf(client);
+  // Closing the tab invalidates, so open now and the same epoch at the end
+  // means a tab was open for the whole listing.
+  const watched = panelOpen(client);
   try {
     const answer = (await client.request({
       type: "devices",
       request: { type: "list" },
     })) as ResponseBody;
     if ((resets.get(client) ?? 0) !== reset || answer.type !== "devices") return;
-    // Only a listing that began after the last invalidation confirms.
-    applyView(client, answer.view, epochOf(client) === epoch);
+    // Only a listing that began after the last invalidation, with a tab open
+    // throughout, confirms.
+    applyView(client, answer.view, watched && epochOf(client) === epoch);
   } catch (error) {
     if ((resets.get(client) ?? 0) !== reset) return;
     // A failed refresh keeps the last list on screen and says why; it
@@ -248,7 +280,10 @@ export function refreshDevices(
   if (queued) return queued;
   const next = running.then(() => {
     rescans.delete(client);
-    return scans.get(client) ?? startScan(client);
+    const current = scans.get(client);
+    if (current) return current;
+    // The tab closed meanwhile: its next opening lists for itself.
+    return panelOpen(client) ? startScan(client) : undefined;
   });
   rescans.set(client, next);
   return next;
@@ -266,7 +301,8 @@ async function withPending(client: ReinClient, id: string, run: () => Promise<un
     const after = new Set(stateOf(client).pending);
     after.delete(id);
     patch(client, { pending: after });
-    void refreshDevices(client, { fresh: true });
+    // With the tab closed, its next opening lists for itself.
+    if (panelOpen(client)) void refreshDevices(client, { fresh: true });
   }
 }
 
@@ -390,6 +426,7 @@ export function useDevices(client: ReinClient, live = true): DevicesState {
   useEffect(() => {
     if (!live) return;
     track(client);
+    const close = openDevicesPanel(client);
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
@@ -413,7 +450,7 @@ export function useDevices(client: ReinClient, live = true): DevicesState {
       offReady();
       // Closed, or another computer came to the front: whatever is cached
       // for this one is unconfirmed until it is listed again.
-      invalidateDevices(client);
+      close();
     };
   }, [client, live]);
   return useSyncExternalStore(
@@ -432,6 +469,7 @@ export function resetDevicesStore(client: ReinClient): void {
   rescans.delete(client);
   scanEpochs.delete(client);
   tracked.delete(client);
+  panels.delete(client);
   resets.set(client, (resets.get(client) ?? 0) + 1);
   notify();
 }

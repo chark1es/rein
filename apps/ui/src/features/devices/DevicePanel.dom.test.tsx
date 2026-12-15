@@ -784,6 +784,44 @@ describe("DevicePanel", () => {
       expect(button("Home")?.getAttribute("aria-disabled")).toBeNull();
     });
 
+    it("confirms nothing from a listing a stop set off after the tab closed", async () => {
+      await render();
+      still(1);
+      // Stop is held while the tab closes.
+      let finishStop: () => void = () => undefined;
+      const request = fake.client.request;
+      const spy = vi.spyOn(fake.client, "request").mockImplementation((body) => {
+        if (body.request.type !== "stop") return request(body);
+        fake.requests.push(body);
+        return new Promise((resolve) => {
+          finishStop = () => resolve({ type: "ack" });
+        });
+      });
+      try {
+        act(() => stopButton()?.click());
+        await flush();
+        const before = targeted().length;
+        act(() => root.unmount());
+        // The stop ends, and anything it sets off finishes, with the tab closed.
+        finishStop();
+        await flush();
+        await flush();
+        // Then Tablet takes Pixel's serial, and the listing on reopening fails.
+        fake.view = { ...RUNNING, devices: [{ ...pixel, name: "Tablet", avd: "Tablet" }] };
+        fake.listFail = true;
+        const watchesBefore = watches();
+        root = createRoot(container);
+        await render();
+        await flush();
+        expect(watches()).toBe(watchesBefore);
+        expect(button("Home")?.getAttribute("aria-disabled")).toBe("true");
+        pressEverything();
+        expect(targeted()).toHaveLength(before);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it("keeps a phone's keys live while it reconnects", async () => {
       const phone: DeviceSummary = {
         ...(RUNNING.devices[0] as DeviceSummary),
