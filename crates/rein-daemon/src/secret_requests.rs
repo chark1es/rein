@@ -1071,11 +1071,6 @@ fn partial_name(name: &str) -> String {
     format!("{name}.partial")
 }
 
-/// Writes `value` to a new owner-only file called `name`.
-///
-/// The file is created new (never through an existing path or link), made
-/// owner-only before the value goes in, filled, and only then renamed into
-/// place, so a reader never sees half a value.
 #[cfg(test)]
 thread_local! {
     /// Runs on this thread between a secret file's write and its rename, so
@@ -1083,6 +1078,11 @@ thread_local! {
     static BEFORE_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Writes `value` to a new owner-only file called `name`.
+///
+/// The file is created new (never through an existing path or link), made
+/// owner-only before the value goes in, filled, and only then renamed into
+/// place, so a reader never sees half a value.
 fn write_private_file(dir: &Path, name: &str, value: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let path = dir.join(name);

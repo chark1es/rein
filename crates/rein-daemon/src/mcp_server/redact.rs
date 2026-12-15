@@ -308,10 +308,11 @@ fn structural(key: &str) -> bool {
 }
 
 /// Fields of rein's event schema that hold free-form JSON a harness or tool
-/// wrote (a tool call's arguments). Inside one, no key is structure: a
+/// wrote (a tool call's input, an MCP App's arguments and result). Inside
+/// one, no key is structure: a
 /// credential passed as `session_id` or `access_key_id` is scrubbed like any
 /// other string.
-const FREE_FORM: &[&str] = &["input"];
+const FREE_FORM: &[&str] = &["input", "arguments", "result"];
 
 /// Applies `text` to every string inside a JSON value, except those under a
 /// structural key of rein's own schema. Everything inside a free-form field
@@ -415,6 +416,11 @@ fn redact_known_text(mut event: Event, values: &[Zeroizing<String>]) -> Event {
         }
         if let Some(input) = call.input.as_mut() {
             redact_json_text(input, None, true, &mut |value: &mut String| text(value));
+        }
+        if let Some(app) = call.mcp_app.as_mut() {
+            for json in [&mut app.arguments, &mut app.result] {
+                redact_json_text(json, None, true, &mut |value: &mut String| text(value));
+            }
         }
     };
     match &mut event {
@@ -638,6 +644,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: None,
             stats: None,
+            mcp_app: None,
         };
         let mut events = vec![
             delta(&thread, "m", &format!("here: {secret}.")),
@@ -740,6 +747,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: None,
             stats: None,
+            mcp_app: None,
         };
         let mut events = vec![
             Event::ToolCall {
@@ -762,6 +770,48 @@ mod tests {
         assert!(!json.contains(&secret), "{json}");
         assert_eq!(json.matches("[redacted]").count(), 10, "{json}");
         for kept in ["th_1", "tu_1", "call_7", "item_7"] {
+            assert!(json.contains(kept), "{kept} was rewritten: {json}");
+        }
+    }
+
+    /// An MCP App's arguments and result (ADR-149) are tool-written JSON:
+    /// a delivered secret under any key in them leaves the transcript.
+    #[test]
+    fn an_mcp_apps_arguments_and_result_are_scrubbed() {
+        let thread = ThreadId::new("th_1");
+        let secret = ["app", &"R6t".repeat(9)].concat();
+        let (_data, redactor) = delivered(&thread, &[("token", true, &secret)]);
+        let mut events = vec![Event::ToolCall {
+            thread_id: thread.clone(),
+            turn_id: rein_protocol::TurnId::new("tu_1"),
+            tool_call: ToolCall {
+                tool_call_id: "call_9".into(),
+                name: "mcp__rein__crm__show_account".into(),
+                status: rein_protocol::ToolCallStatus::Completed,
+                summary: String::new(),
+                input: None,
+                output: None,
+                started_at: chrono::Utc::now(),
+                completed_at: None,
+                stats: None,
+                mcp_app: Some(Box::new(rein_protocol::McpAppRef {
+                    server: "crm".into(),
+                    server_id: Some("srv_crm".into()),
+                    tool: "show_account".into(),
+                    resource_uri: "ui://crm/account.html".into(),
+                    arguments: serde_json::json!({"session_id": secret, "type": secret}),
+                    result: serde_json::json!({
+                        "structuredContent": {"api_key_id": secret},
+                        "_meta": {"kind": secret},
+                    }),
+                })),
+            },
+        }];
+        redactor.redact_transcript(&thread, &mut events);
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains(&secret), "{json}");
+        assert_eq!(json.matches("[redacted]").count(), 4, "{json}");
+        for kept in ["th_1", "tu_1", "call_9", "srv_crm"] {
             assert!(json.contains(kept), "{kept} was rewritten: {json}");
         }
     }

@@ -795,6 +795,7 @@ async fn a_value_in_tool_arguments_never_leaves_the_daemon_whatever_its_key() {
         started_at: chrono::Utc::now(),
         completed_at: Some(chrono::Utc::now()),
         stats: None,
+        mcp_app: None,
     };
     injector.emit(rein_harness::HarnessEvent::ToolCall { tool_call });
     gate.release();
