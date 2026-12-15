@@ -11107,6 +11107,13 @@ and Clear.
   goal is the thread's. A "Goal cleared" or "No goal set" for a goal a newer one replaced never
   erases the newer one or drops its queued prompt.
 
+**Round 4 fix: a waiting `/goal clear` goes before anything rein starts.** A clear queued while a
+later message's usage-limit resume is armed runs first when that resume fires (at the reset or
+through Resume now): the clear starts as the queue's message and the resume prompt waits right
+behind it, ahead of what the pause held. A new goal set on an idle thread with a clear waiting
+starts the clear and queues its own prompt right after it, so stopping either turn never sends the
+old clear after the new goal.
+
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 
 **Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.
