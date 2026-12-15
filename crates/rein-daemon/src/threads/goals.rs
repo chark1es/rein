@@ -122,17 +122,13 @@ impl ThreadManager {
             }
         };
 
-        // A clear for a goal that is not the work under way must not take
-        // over the thread. Claude hears it before the next message, queued
-        // ahead of the queue on the halt path below, which leaves alone a
-        // running turn and a resume a later message armed: the ordinary send
-        // would release and cancel that resume. Only an idle thread with
-        // nothing armed starts it now.
+        // A command for the harness's own goal (a `/goal clear`) never goes
+        // through the send path or the queue: it waits in the thread's
+        // goal-control slot, journaled with the goal it ends, and the
+        // dispatch gate runs it before anything else starts (ADR-144). It
+        // keeps the goal's id, so the harness's answer is matched to it.
         let mut prompt = prompt;
-        let control = if next.is_none()
-            && !current.as_ref().is_some_and(ThreadGoal::is_active)
-            && (record.active.is_some() || record.scheduled_limit.is_some())
-        {
+        let control = if next.is_none() {
             prompt.take().map(|text| {
                 let goal_id = current
                     .as_ref()
@@ -159,23 +155,15 @@ impl ThreadManager {
 
         if let Some(prompt) = prompt {
             drop(record);
-            // The prompt carries the goal it was written for; with no goal
-            // left (a clear), it carries the one it ends.
+            // The prompt carries the goal it was written for.
             let goal_id = next
                 .as_ref()
-                .or(current.as_ref())
                 .and_then(|goal| goal.id.clone())
                 .unwrap_or_else(goals::new_goal_id);
-            // A clear is a command to the harness's own goal: it must reach
-            // the harness even though the goal it names is gone, so it is
-            // never dropped as an obsolete goal prompt.
-            let item_id = if next.is_none() {
-                goals::control_item_id(&goal_id)
-            } else {
-                goals::prompt_item_id(&goal_id)
-            };
-            // The goal and its prompt are one append: queued ahead of
-            // everything while a turn runs, or started now on an idle thread.
+            let item_id = goals::prompt_item_id(&goal_id);
+            // The goal and its prompt are one append: queued ahead of the
+            // queue while a turn runs, or started now on an idle thread,
+            // behind any command the dispatch gate runs first.
             let accepted = self
                 .send_message_with_work(
                     thread_id,
@@ -205,11 +193,18 @@ impl ThreadManager {
             .active
             .as_ref()
             .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
+        let has_control = control.is_some();
         self.halt_goal_locked(&mut record, current.as_ref(), next.clone(), control, now)
             .await?;
         drop(record);
         if stop_running && let Some((turn_id, dispatch)) = running {
+            // Its settlement's gate starts the command next.
             self.stop_turn(handle, turn_id, dispatch).await?;
+        } else if has_control {
+            // An idle thread with nothing armed starts the command now. One
+            // a turn or a usage-limit resume holds waits for the gate on
+            // that path.
+            self.start_waiting_goal_control(&handle).await;
         }
         Ok(next)
     }
@@ -239,14 +234,13 @@ impl ThreadManager {
         let goal_resume = halting.is_some_and(|goal| record.resume_is_goals(goal));
         let previous_goal = std::mem::replace(&mut record.meta.goal, next);
         let previous_queue = record.meta.queued.clone();
-        let mut queue_changed = record.drop_goal_prompts();
+        let queue_changed = record.drop_goal_prompts();
         let mut domain = Vec::new();
+        let previous_controls = record.meta.goal_controls.clone();
         if let Some(row) = control {
-            // Behind a command still waiting for an earlier goal, ahead of
-            // everything else.
-            let at = record.goal_controls_waiting();
-            record.meta.queued.insert(at, row);
-            queue_changed = true;
+            // In the goal-control slot, behind a command still waiting for an
+            // earlier goal, in the append that ends this one.
+            record.meta.goal_controls.push(row);
             domain.push(ThreadEvent::MessageReceived {
                 source: rein_core::MessageSource::User,
                 at: now,
@@ -257,6 +251,7 @@ impl ThreadManager {
         }
         let restore = |record: &mut ThreadRecord, goal: Option<ThreadGoal>, queue| {
             record.meta.goal = goal;
+            record.meta.goal_controls = previous_controls.clone();
             if queue_changed {
                 record.meta.queued = queue;
                 record.note_queue_change();
@@ -286,6 +281,63 @@ impl ThreadManager {
         }
         record.end_goal_hold();
         Ok(())
+    }
+
+    /// Starts the command waiting in the goal-control slot (ADR-144) on a
+    /// thread nothing else would start a turn on: idle, with no usage-limit
+    /// resume armed. It is the same gate every other turn start goes
+    /// through, run with no work of its own behind it.
+    ///
+    /// The command is already durable in the slot, so a refused append
+    /// leaves it there for the next turn start rather than failing the
+    /// command that put it there.
+    async fn start_waiting_goal_control(&self, handle: &ThreadHandle) {
+        // Starting a turn selects a session, so it waits on the switch gate
+        // as every idle start does.
+        let switch_lock = handle.lock().await.switch_lock.clone();
+        let _switch = switch_lock.lock().await;
+        let mut record = handle.lock().await;
+        if record.closed
+            || record.active.is_some()
+            || record.scheduled_limit.is_some()
+            || !record.goal_control_waits()
+        {
+            return;
+        }
+        let now = self.now();
+        let snapshot = record.start_snapshot();
+        let Some(control) = record.start_goal_control(now) else {
+            record.restore_start(snapshot);
+            return;
+        };
+        let domain = vec![
+            ThreadEvent::TurnQueued { at: now },
+            ThreadEvent::TurnStarted { at: now },
+        ];
+        if let Err(error) = self
+            .inner
+            .emit_sent(&mut record, domain, control.wire, &control.item_id)
+            .await
+        {
+            record.restore_start(snapshot);
+            tracing::warn!(
+                thread_id = %record.meta.thread_id,
+                %error,
+                "a goal command waits for the thread's next turn"
+            );
+            return;
+        }
+        let stale = record.detach_stale_session();
+        let live = record.live_session().cloned();
+        let thread_id = record.meta.thread_id.clone();
+        drop(record);
+        if let Some(stale) = stale {
+            tokio::spawn(async move {
+                let _ = stale.lock().await.shutdown().await;
+            });
+        }
+        self.inner
+            .deliver_or_start(&thread_id, handle.clone(), control.dispatch, live);
     }
 
     /// Stops `turn_id` when it is still the thread's running turn.
@@ -396,6 +448,16 @@ impl Inner {
         now: DateTime<Utc>,
     ) -> Option<GoalStep> {
         if record.closed || record.goal_skip_turn.as_ref() == Some(turn_id) {
+            return None;
+        }
+        // A command to the harness's own goal (a `/goal clear`) neither
+        // counts toward the goal set after it nor pauses it (ADR-144).
+        if record
+            .active
+            .as_ref()
+            .and_then(|active| active.dispatch.prompt_item_id())
+            .is_some_and(|item_id| goals::is_control_item(&item_id))
+        {
             return None;
         }
         if !record.meta.goal.as_ref()?.is_active() {
@@ -555,6 +617,7 @@ impl Inner {
         }
         let idle = record.active.is_none()
             && record.meta.queued.is_empty()
+            && record.meta.goal_controls.is_empty()
             && !record.state.usage_paused()
             && record.scheduled_limit.is_none();
         if !idle || self.thread_waits_now(record, now) {
