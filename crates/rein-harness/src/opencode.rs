@@ -583,6 +583,9 @@ impl HarnessSession for OpenCodeSession {
                 message: format!("opencode permission reply failed: {error}"),
             })?;
         ensure_success(response, "permission reply", self.kind).await?;
+        // OpenCode confirms with `permission.replied`; until then, remember
+        // which request this was, so only it is retired.
+        lock(&self.subagents).note_replied(approval_id);
         Ok(())
     }
 

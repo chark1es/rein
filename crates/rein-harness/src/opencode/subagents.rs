@@ -20,7 +20,7 @@
 //! child's `session.execution.succeeded`. [`OpenCodeSubagentTracker::route`]
 //! keeps them apart and turns them into [`HarnessEvent::NativeSubagent`] views.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{HarnessKind, NativeSubagent, NativeSubagentStatus};
@@ -70,6 +70,8 @@ pub(crate) struct OpenCodeSubagentTracker {
     session_id: Option<String>,
     /// Open approvals by the child session that asked.
     approvals: HashMap<String, String>,
+    /// Open approvals this session has replied to, until OpenCode confirms.
+    replied: HashSet<String>,
 }
 
 impl OpenCodeSubagentTracker {
@@ -129,8 +131,17 @@ impl OpenCodeSubagentTracker {
         self.restate(session)
     }
 
+    /// Records that this session's reply to an approval went through; the
+    /// approval stays open until OpenCode confirms it (`permission.replied`).
+    pub(crate) fn note_replied(&mut self, approval_id: &str) {
+        if self.approvals.contains_key(approval_id) {
+            self.replied.insert(approval_id.to_owned());
+        }
+    }
+
     /// Records that an approval was answered.
     pub(crate) fn note_answered(&mut self, approval_id: &str) -> Option<HarnessEvent> {
+        self.replied.remove(approval_id);
         let session = self.approvals.remove(approval_id)?;
         let child = self.children.get_mut(&session)?;
         child.waiting = child.waiting.saturating_sub(1);
@@ -374,13 +385,29 @@ impl OpenCodeSubagentTracker {
                 }
             }
             "permission.replied" => {
-                // Answered: the subagent works again.
-                let answered: Vec<String> = self
-                    .approvals
+                // Only the request that was answered: the child may have
+                // others still open. OpenCode names it (`requestID`); without
+                // that, the ones this session replied to.
+                let named = ["requestID", "permissionID", "id"]
                     .iter()
-                    .filter(|(_, owner)| owner.as_str() == session)
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                    .find_map(|key| data[*key].as_str());
+                let mut answered: Vec<String> = match named {
+                    Some(id) => self
+                        .approvals
+                        .get(id)
+                        .filter(|owner| owner.as_str() == session)
+                        .map(|_| vec![id.to_owned()])
+                        .unwrap_or_default(),
+                    None => self
+                        .approvals
+                        .iter()
+                        .filter(|(id, owner)| {
+                            owner.as_str() == session && self.replied.contains(*id)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect(),
+                };
+                answered.sort();
                 for id in answered {
                     events.extend(self.note_answered(&id));
                 }
@@ -473,6 +500,7 @@ impl OpenCodeSubagentTracker {
         withdrawn.sort();
         for approval_id in &withdrawn {
             self.approvals.remove(approval_id);
+            self.replied.remove(approval_id);
         }
         let mut out: Vec<HarnessEvent> = withdrawn
             .into_iter()
@@ -671,6 +699,52 @@ mod tests {
         assert_eq!(withdrawn, ["per_1"]);
         assert_eq!(tracker.approval_session("per_1"), None);
         assert_eq!(tracker.approval_session("per_2"), Some(SIBLING));
+    }
+
+    /// Answering one of two requests from one child retires only that one:
+    /// the other keeps its child, is answered on the child's session, and is
+    /// withdrawn when the child stops.
+    #[test]
+    fn answering_one_of_a_childs_two_requests_keeps_the_other() {
+        for named in [true, false] {
+            let mut tracker = OpenCodeSubagentTracker::default();
+            tracker.route(
+                Some(OWN),
+                &json!({"type":"session.created","data":{"sessionID":CHILD,"parentID":OWN}}),
+                at(),
+            );
+            tracker.note_asked(CHILD, "per_1");
+            tracker.note_asked(CHILD, "per_2");
+            tracker.note_replied("per_1");
+            let replied = if named {
+                json!({"type":"permission.replied","data":{"sessionID":CHILD,"requestID":"per_1","reply":"once"}})
+            } else {
+                json!({"type":"permission.replied","data":{"sessionID":CHILD,"reply":"once"}})
+            };
+            let (still, _) = child(tracker.route(Some(OWN), &replied, at()));
+            // One request is still open: the child still waits.
+            assert!(
+                still
+                    .iter()
+                    .all(|view| view.status == NativeSubagentStatus::AwaitingApproval),
+                "{named}"
+            );
+            assert_eq!(tracker.approval_session("per_1"), None, "{named}");
+            assert_eq!(tracker.approval_session("per_2"), Some(CHILD), "{named}");
+            let stopped =
+                json!({"type":"session.execution.interrupted","data":{"sessionID":CHILD}});
+            let Route::Child { events, .. } = tracker.route(Some(OWN), &stopped, at()) else {
+                panic!("the child's event");
+            };
+            let withdrawn: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::ApprovalWithdrawn { approval_id } => Some(approval_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(withdrawn, ["per_2"], "{named}");
+        }
     }
 
     #[test]
