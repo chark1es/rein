@@ -244,12 +244,7 @@ impl ThreadManager {
         if let Some(row) = control {
             // Behind a command still waiting for an earlier goal, ahead of
             // everything else.
-            let at = record
-                .meta
-                .queued
-                .iter()
-                .take_while(|entry| entry.item_id.as_deref().is_some_and(goals::is_control_item))
-                .count();
+            let at = record.goal_controls_waiting();
             record.meta.queued.insert(at, row);
             queue_changed = true;
             domain.push(ThreadEvent::MessageReceived {

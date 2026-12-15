@@ -4412,6 +4412,22 @@ impl ThreadRecord {
         self.quiet_since_epoch = None;
     }
 
+    /// How many commands for the harness's own goal (a `/goal clear`) wait at
+    /// the front of the queue (ADR-144). Anything rein starts on the thread
+    /// goes behind them, so the harness hears each before other work.
+    fn goal_controls_waiting(&self) -> usize {
+        self.meta
+            .queued
+            .iter()
+            .take_while(|entry| {
+                entry
+                    .item_id
+                    .as_deref()
+                    .is_some_and(crate::goals::is_control_item)
+            })
+            .count()
+    }
+
     /// Removes every prompt rein queued for a goal (ADR-144): a pause, a
     /// clear or a new goal makes them obsolete. Answers whether any went.
     fn drop_goal_prompts(&mut self) -> bool {
@@ -10000,17 +10016,7 @@ impl ThreadManager {
                     // Behind a command to the harness's own goal still
                     // waiting (a `/goal clear`): that one is for the goal
                     // this command replaces, so it goes first.
-                    let at = record
-                        .meta
-                        .queued
-                        .iter()
-                        .take_while(|entry| {
-                            entry
-                                .item_id
-                                .as_deref()
-                                .is_some_and(crate::goals::is_control_item)
-                        })
-                        .count();
+                    let at = record.goal_controls_waiting();
                     record.meta.queued.insert(at, row);
                 }
                 None => record.meta.queued.push(row),
@@ -10134,9 +10140,18 @@ impl ThreadManager {
         // resend, so it never starts automatically: this send starts instead
         // and the uncertain row stays for them. A continuation is the
         // exception: that queue was waiting for the very turn it continues.
-        // A goal's prompt goes ahead of that queue too (ADR-144).
+        // A goal's prompt goes ahead of that queue too (ADR-144), but not
+        // ahead of a command for the harness's own goal still waiting there
+        // (a `/goal clear` for the goal this one replaces): that command
+        // starts now and the goal's prompt runs right after it.
+        let control_waits = record
+            .meta
+            .queued
+            .first()
+            .and_then(|front| front.item_id.as_deref())
+            .is_some_and(crate::goals::is_control_item);
         if continuation.is_none()
-            && goal.is_none()
+            && (goal.is_none() || control_waits)
             && record
                 .meta
                 .queued
@@ -10152,13 +10167,24 @@ impl ThreadManager {
                 steerable: false,
                 delivery_unknown: false,
             };
-            record.meta.queued.push(StoredQueuedMessage {
+            let row = StoredQueuedMessage {
                 message: queued.clone(),
                 ceiling,
                 grant,
                 item_id,
                 automatic,
-            });
+            };
+            match goal.as_ref() {
+                // The goal and its prompt, behind the waiting commands, in
+                // this same append (ADR-144).
+                Some(dispatch) => {
+                    record.meta.goal = dispatch.goal.clone();
+                    record.drop_goal_prompts();
+                    let at = record.goal_controls_waiting();
+                    record.meta.queued.insert(at, row);
+                }
+                None => record.meta.queued.push(row),
+            }
             let front = record.meta.queued.remove(0);
             record.note_queue_change();
             // The queue row is gone in this same append, so the claim written
@@ -10230,6 +10256,11 @@ impl ThreadManager {
                     return Err(error);
                 }
             };
+            if goal.is_some() {
+                // The command for the replaced goal neither counts toward
+                // the new goal nor pauses it; the goal's prompt follows it.
+                record.goal_skip_turn = Some(turn_id.clone());
+            }
             let stale = record.detach_stale_session();
             let live = record.live_session().cloned();
             drop(record);
@@ -22509,21 +22540,6 @@ impl Inner {
         let now = self.now();
         record.clear_pause();
         record.limit = None;
-        let dispatch = record.begin_turn_for_work(
-            now,
-            UserInput {
-                text: prompt.clone(),
-                attachments: Vec::new(),
-            },
-            ceiling,
-            grant,
-        );
-        let turn_id = dispatch.turn_id.clone();
-        // Named as a resume, so the turn reads as rein's continuation of the
-        // paused one rather than a message the person sent (ADR-152). The
-        // dispatch names the same item for its undelivered marker.
-        let item_id = resume_item_id(&turn_id);
-        dispatch.set_prompt_item_id(item_id.clone());
         let domain = vec![
             ThreadEvent::MessageReceived {
                 source: rein_core::MessageSource::Automatic,
@@ -22532,10 +22548,81 @@ impl Inner {
             ThreadEvent::TurnQueued { at: now },
             ThreadEvent::TurnStarted { at: now },
         ];
-        let wire = vec![
-            Event::ItemCompleted {
-                thread_id: record.meta.thread_id.clone(),
+        // A command for the harness's own goal waiting in the queue (a
+        // `/goal clear`) goes first: the harness must hear it before this
+        // paid continuation runs (ADR-144). It starts now as the queue's own
+        // message, and the resume prompt waits right behind it, ahead of
+        // everything the pause held.
+        let control_waits = record.meta.queued.first().is_some_and(|front| {
+            !front.message.delivery_unknown
+                && front
+                    .item_id
+                    .as_deref()
+                    .is_some_and(crate::goals::is_control_item)
+        });
+        let (dispatch, item_id, opener) = if control_waits {
+            let front = record.meta.queued.remove(0);
+            let at = record.goal_controls_waiting();
+            record.meta.queued.insert(
+                at,
+                StoredQueuedMessage {
+                    message: QueuedMessage {
+                        message_id: QueuedMessageId::new_uuid_v7(),
+                        text: prompt.clone(),
+                        attachments: Vec::new(),
+                        queued_at: now,
+                        steerable: false,
+                        delivery_unknown: false,
+                    },
+                    ceiling,
+                    grant,
+                    item_id: None,
+                    automatic: true,
+                },
+            );
+            record.note_queue_change();
+            let dispatch = record.begin_turn_for_work(
+                now,
+                queued_input(&front.message),
+                front.ceiling,
+                front.grant.clone(),
+            );
+            if let Some(active) = record.active.as_mut() {
+                active.promoted = true;
+            }
+            let turn_id = dispatch.turn_id.clone();
+            // As every promotion: the claim is the command's only durable
+            // copy until the adapter takes it.
+            record.meta.claimed.push(QueuedClaim {
+                message: front.clone(),
+                index: 0,
                 turn_id: turn_id.clone(),
+                state: QueuedClaimState::Claimed,
+                promoted: true,
+                from_queue: true,
+            });
+            let item_id = promoted_item_id(&turn_id, &front);
+            let opener = stored_item_event(&record.meta.thread_id, &turn_id, &front);
+            (dispatch, item_id, opener)
+        } else {
+            let dispatch = record.begin_turn_for_work(
+                now,
+                UserInput {
+                    text: prompt.clone(),
+                    attachments: Vec::new(),
+                },
+                ceiling,
+                grant,
+            );
+            let turn_id = dispatch.turn_id.clone();
+            // Named as a resume, so the turn reads as rein's continuation of
+            // the paused one rather than a message the person sent
+            // (ADR-152). The dispatch names the same item for its
+            // undelivered marker.
+            let item_id = resume_item_id(&turn_id);
+            let opener = Event::ItemCompleted {
+                thread_id: record.meta.thread_id.clone(),
+                turn_id,
                 item: Item::Message {
                     item_id: item_id.clone(),
                     role: MessageRole::User,
@@ -22543,7 +22630,13 @@ impl Inner {
                     attachments: Vec::new(),
                 },
                 at: None,
-            },
+            };
+            (dispatch, item_id, opener)
+        };
+        let turn_id = dispatch.turn_id.clone();
+        dispatch.set_prompt_item_id(item_id.clone());
+        let wire = vec![
+            opener,
             Event::TurnStarted {
                 thread_id: record.meta.thread_id.clone(),
                 turn_id: turn_id.clone(),

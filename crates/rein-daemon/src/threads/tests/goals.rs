@@ -1756,25 +1756,47 @@ async fn stopping_a_limited_goal_cancels_its_armed_resume_across_a_restart() {
 /// Claude dropped after an error needs no clear at all. One Claude paused for
 /// the person still holds it, so its clear waits in the queue for the next
 /// turn instead of going through the send that would cancel the resume.
+///
+/// GPT P1 (round 4): that waiting clear reaches Claude before anything else
+/// starts on the thread. Resume now delivers the clear and then the resume
+/// prompt. A new goal set before the reset starts the clear first and its own
+/// prompt right after it, so stopping the clear's turn never sends the old
+/// clear after the new goal: the new goal stays active in rein and is the
+/// last goal command Claude heard.
 #[tokio::test]
 async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed() {
+    #[derive(Debug, Clone, Copy)]
+    enum Then {
+        Nothing,
+        ResumeNow,
+        SetThenStop,
+    }
     let cases = [
         (
             GoalHalt::Blocked,
             NativeGoalReport::Paused {
                 reason: Some("needs an API key".into()),
             },
+            Then::ResumeNow,
+        ),
+        (
+            GoalHalt::Blocked,
+            NativeGoalReport::Paused {
+                reason: Some("needs an API key".into()),
+            },
+            Then::SetThenStop,
         ),
         (
             GoalHalt::HarnessError,
             NativeGoalReport::Dropped {
                 message: "Goal cleared after an unrecoverable error (billing)".into(),
             },
+            Then::Nothing,
         ),
     ];
-    for (halt, report) in cases {
+    for (halt, report, then) in cases {
         let reset_at = Utc::now() + chrono::Duration::hours(2);
-        let (harness, prompts) = FakeHarness::with_session_scripts(vec![
+        let mut scripts = vec![
             reply("hi"),
             vec![
                 HarnessEvent::Goal {
@@ -1794,8 +1816,33 @@ async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed()
                 },
                 completed(TurnStatus::TokenLimit),
             ],
-        ])
-        .with_sent_prompts();
+        ];
+        match then {
+            Then::Nothing => {}
+            Then::ResumeNow => scripts.extend([
+                vec![
+                    HarnessEvent::Goal {
+                        report: NativeGoalReport::Cleared,
+                    },
+                    completed(TurnStatus::Completed),
+                ],
+                reply("docs done"),
+            ]),
+            Then::SetThenStop => scripts.extend([
+                // The clear's turn runs until the person stops it.
+                vec![text("clearing")],
+                // The new goal's turn: Claude takes it and keeps working.
+                vec![
+                    HarnessEvent::Goal {
+                        report: NativeGoalReport::Set {
+                            objective: "ship v2".into(),
+                        },
+                    },
+                    text("on v2"),
+                ],
+            ]),
+        }
+        let (harness, prompts) = FakeHarness::with_session_scripts(scripts).with_sent_prompts();
         let mut setup = thread_on(harness).await;
         let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
         setup.manager.set_meter(Arc::clone(&meter));
@@ -1852,6 +1899,77 @@ async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed()
         };
         assert_eq!(queued, expected, "{halt:?}");
         assert!(!prompts.get().iter().any(|prompt| prompt == "/goal clear"));
+        let before = prompts.get().len();
+
+        match then {
+            Then::Nothing => {}
+            Then::ResumeNow => {
+                let resume = meter
+                    .schedules()
+                    .await
+                    .expect("schedules")
+                    .into_iter()
+                    .find(|schedule| schedule.thread_id == setup.thread_id)
+                    .expect("the message's resume")
+                    .prompt;
+                setup
+                    .manager
+                    .resume_now(&setup.thread_id)
+                    .await
+                    .expect("resume now");
+                for _ in 0..2 {
+                    assert_eq!(
+                        next_turn_status(&mut setup.events).await,
+                        TurnStatus::Completed
+                    );
+                }
+                assert_eq!(
+                    prompts.get()[before..],
+                    ["/goal clear".to_owned(), resume],
+                    "the resume ran before Claude heard the clear"
+                );
+                assert!(!armed(&meter, &setup.thread_id).await);
+                assert_eq!(goal(&setup.manager, &setup.thread_id).await, None);
+            }
+            Then::SetThenStop => {
+                setup
+                    .manager
+                    .thread_goal(&setup.thread_id, set("ship v2"), Some(GoalDriver::Harness))
+                    .await
+                    .expect("set the new goal");
+                wait_for_prompts(&prompts, before + 1).await;
+                setup
+                    .manager
+                    .interrupt(&setup.thread_id)
+                    .await
+                    .expect("stop");
+                assert_eq!(
+                    next_turn_status(&mut setup.events).await,
+                    TurnStatus::Interrupted
+                );
+                wait_for_prompts(&prompts, before + 2).await;
+                assert_eq!(
+                    prompts.get()[before..],
+                    ["/goal clear", "/goal ship v2"],
+                    "the old clear reached Claude after the new goal"
+                );
+                let now = goal(&setup.manager, &setup.thread_id)
+                    .await
+                    .expect("the new goal");
+                assert_eq!(now.objective, "ship v2");
+                assert_eq!(now.status, GoalStatus::Active);
+                assert!(
+                    setup
+                        .manager
+                        .thread_queue(&setup.thread_id, 0)
+                        .await
+                        .expect("queue")
+                        .queued
+                        .is_empty(),
+                    "a command is still queued behind the new goal"
+                );
+            }
+        }
         setup.manager.shutdown().await;
     }
 }
