@@ -202,6 +202,9 @@ function savedItem(item: TurnItem): TurnItem {
           header: question.header === null ? null : redactSecrets(question.header),
           question: redactSecrets(question.question),
           options: question.options.map((option) => ({
+            // The opaque id (`q1.o1`) a pick answers with: without it a
+            // masked label would answer as the literal "[redacted]".
+            ...(option.id === undefined ? {} : { id: redactSecrets(option.id) }),
             label: redactSecrets(option.label),
             description: option.description === null ? null : redactSecrets(option.description),
           })),
