@@ -14633,6 +14633,73 @@ impl ThreadManager {
         Ok(schedule)
     }
 
+    /// Detaches `thread_id`'s live session as a restart does, for tests
+    /// that need a write in flight to fail without its session.
+    #[cfg(test)]
+    pub(crate) async fn detach_session_for_test(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let mut record = handle.lock().await;
+        let Some(generation) = record.session.generation() else {
+            return false;
+        };
+        record.detach_session(generation).is_some()
+    }
+
+    /// Drops what a usage-limit pause holds for `thread_id` without running
+    /// any of it: disarms its schedule and ends a prompt it parked, unsent.
+    ///
+    /// [`Self::cancel_resume`] is the person's cancel, which releases a
+    /// parked prompt to run now. This is for work that must not run at all
+    /// (a run another computer asked for, stopped or cut short by a restart,
+    /// ADR-157): nothing is advanced, and nothing fires at the reset.
+    pub async fn discard_resume(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let Some(meter) = self.meter() else {
+            // No ledger, no schedule; a parked prompt needs one to run.
+            return Ok(());
+        };
+        let handle = self.inner.handle(thread_id).await.ok();
+        // The record lock orders this against a fire claiming its attempt,
+        // as for a cancel.
+        let mut record = match &handle {
+            Some(handle) => Some(handle.lock().await),
+            None => None,
+        };
+        meter
+            .cancel_schedule(thread_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        let mut parked = None;
+        if let Some(record) = record.as_mut() {
+            let was_paused =
+                record.scheduled_limit.is_some() || record.meta.parked.is_some();
+            if record.pending_turn() {
+                parked = record
+                    .active
+                    .as_ref()
+                    .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
+            }
+            record.clear_pause();
+            record.limit = None;
+            if was_paused || record.state.usage_paused() {
+                let event = ThreadEvent::LimitAutoResumeSet {
+                    auto_resume: false,
+                    at: self.now(),
+                };
+                if let Err(error) = self.inner.emit(record, vec![event], Vec::new()).await {
+                    tracing::error!(%error, "could not record a discarded resume");
+                }
+            }
+        }
+        drop(record);
+        if let (Some(handle), Some((turn_id, dispatch))) = (handle, parked) {
+            // Never written: it ends here, as a Stop before the send ends it.
+            self.stop_turn(handle, turn_id, dispatch).await?;
+        }
+        Ok(())
+    }
+
     /// Fires a thread's schedule immediately.
     pub async fn resume_now(
         &self,

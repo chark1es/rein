@@ -1939,6 +1939,254 @@ mod tests {
         drop(silent);
     }
 
+    /// A computer serving peers whose journal, ledger and records live in
+    /// `data`, so it can stop and start again, running `claude`.
+    async fn lasting_host(
+        data: &Path,
+        home: &Path,
+        claude: rein_harness::FakeHarness,
+    ) -> SubagentManager {
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        catalog.register(Arc::new(claude));
+        let catalog: Arc<dyn HarnessCatalog> = Arc::new(catalog);
+        let threads = Arc::new(
+            crate::threads::ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::connect(data.join("journal.sqlite"))
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::clone(&catalog),
+                rein_protocol::HostId::new("host_studio"),
+                crate::threads::ThreadManagerOptions {
+                    tick_interval: Duration::from_millis(50),
+                    ..crate::threads::ThreadManagerOptions::default()
+                },
+                None,
+            )
+            .await
+            .expect("threads"),
+        );
+        let meter = Arc::new(
+            rein_meter::MeterHub::open(data.join("meter.sqlite"))
+                .await
+                .expect("meter"),
+        );
+        threads.set_meter(meter);
+        threads.set_auto_resume_policy(rein_protocol::AutoResumePolicy {
+            jitter_ms: 0,
+            ..rein_protocol::AutoResumePolicy::default()
+        });
+        // As the daemon starts: the ledger is read before the supervisor
+        // restores its records, and the ticker runs after.
+        threads.resync_meter_state().await;
+        let manager = SubagentManager::open(
+            Arc::clone(&threads),
+            catalog,
+            data.to_path_buf(),
+            super::super::SubagentOptions::default(),
+        )
+        .await
+        .expect("subagents");
+        let projects = Arc::new(
+            crate::projects::ProjectService::open_with_home(
+                data,
+                rein_protocol::HostId::new("host_studio"),
+                home.to_path_buf(),
+            )
+            .expect("projects"),
+        );
+        let project = home.join("api");
+        if !project.exists() {
+            std::fs::create_dir_all(&project).expect("project");
+            projects
+                .add(
+                    rein_protocol::ProjectSource::Existing {
+                        path: project.display().to_string(),
+                    },
+                    Some("api".into()),
+                )
+                .await
+                .expect("add project");
+        }
+        manager.set_projects(projects);
+        manager.start();
+        threads.start_ticker();
+        manager
+    }
+
+    /// A child the laptop asked for, with no outside grant, whose follow-up
+    /// hit a usage limit resetting at `reset_at` as its write failed: the
+    /// prompt is parked behind an armed schedule.
+    async fn parked_peer_child(
+        data: &Path,
+        home: &Path,
+        reset_at: chrono::DateTime<chrono::Utc>,
+    ) -> (SubagentManager, SubagentId, ThreadId) {
+        let (claude, gate) = rein_harness::FakeHarness::new().with_send_gate();
+        let claude = claude.with_limit_failure_after(1, "usage limit reached", Some(reset_at));
+        let (claude, sends) = claude.with_send_count();
+        let manager = lasting_host(data, home, claude).await;
+        let spawn = peer_spawn("api", SubagentIsolation::Shared);
+        let id = spawn.subagent_id.clone();
+        let state = manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("spawn");
+        let child = state.view.child_thread_id.expect("child thread");
+        let first = manager
+            .wait(&id, Duration::from_secs(10))
+            .await
+            .expect("first run");
+        assert_eq!(first.state, SubagentState::Completed, "{first:?}");
+        // The laptop follows up; its prompt is on the wire when the session
+        // goes, and the write fails on the usage limit.
+        manager
+            .inner
+            .follow_up_here(
+                &id,
+                "carry on".into(),
+                super::super::followup::RunAuthority {
+                    mode: RuntimeMode::FullAccess,
+                    grant: None,
+                    owns_grant: true,
+                },
+            )
+            .await
+            .expect("follow up");
+        sends.wait_for(2).await;
+        assert!(manager.inner.threads.detach_session_for_test(&child).await);
+        gate.release();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let meta = manager.inner.threads.thread_meta(&child).await;
+            if meta.is_some_and(|meta| meta.parked.is_some()) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never parked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (manager, id, child)
+    }
+
+    /// Starts the computer again on `data` and lets the reset pass: nothing
+    /// the laptop's run left is written, and no schedule is left for it.
+    async fn nothing_runs_after_a_restart(
+        data: &Path,
+        home: &Path,
+        id: &SubagentId,
+        child: &ThreadId,
+        reset_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let (claude, sends) = rein_harness::FakeHarness::new().with_send_count();
+        let manager = lasting_host(data, home, claude).await;
+        let view = manager.get(id).await.expect("the record");
+        assert!(view.is_terminal(), "{view:?}");
+        let threads = &manager.inner.threads;
+        let schedules = threads
+            .meter()
+            .expect("meter")
+            .schedules()
+            .await
+            .expect("schedules");
+        assert!(
+            !schedules.iter().any(|schedule| &schedule.thread_id == child
+                && matches!(
+                    schedule.state,
+                    rein_protocol::ResumeState::Scheduled | rein_protocol::ResumeState::Waiting
+                )),
+            "a schedule is left armed: {schedules:?}"
+        );
+        let meta = threads.thread_meta(child).await.expect("child");
+        assert!(meta.parked.is_none(), "a prompt is still parked");
+        // Through the reset: the ticker fires anything due.
+        let wait = (reset_at - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            + Duration::from_millis(800);
+        tokio::time::sleep(wait).await;
+        assert_eq!(sends.get(), 0, "the laptop's run was written after the restart");
+        assert!(threads.resume_now(child).await.is_err(), "nothing to fire");
+        assert_eq!(sends.get(), 0);
+        threads.shutdown().await;
+    }
+
+    /// GPT P0 r4: a peer child's prompt parked by a usage limit, with no
+    /// outside grant, is never delivered after a restart: neither at once
+    /// (as the person's cancel would release it) nor at the reset.
+    #[tokio::test]
+    async fn a_parked_peer_child_runs_nothing_after_a_restart() {
+        let data = tempfile::tempdir().expect("data");
+        let home = tempfile::tempdir().expect("home");
+        let reset_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        let (manager, id, child) = parked_peer_child(data.path(), home.path(), reset_at).await;
+        manager.inner.threads.shutdown().await;
+        drop(manager);
+        nothing_runs_after_a_restart(data.path(), home.path(), &id, &child, reset_at).await;
+    }
+
+    /// GPT P0 r4: the laptop stops its child while a usage limit has it
+    /// waiting for the reset (no prompt parked: the schedule would send the
+    /// resume prompt). The stop disarms the pause, so nothing runs at the
+    /// reset, across a restart too.
+    #[tokio::test]
+    async fn a_stop_during_a_usage_pause_disarms_it() {
+        let data = tempfile::tempdir().expect("data");
+        let home = tempfile::tempdir().expect("home");
+        let reset_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        let claude = rein_harness::FakeHarness::with_events(vec![
+            rein_harness::HarnessEvent::LimitHit {
+                reset_at: Some(reset_at),
+                auto_resume: true,
+            },
+            rein_harness::HarnessEvent::TurnCompleted {
+                status: rein_protocol::TurnStatus::Failed,
+                usage: rein_protocol::Usage::default(),
+            },
+        ]);
+        let manager = lasting_host(data.path(), home.path(), claude).await;
+        let spawn = peer_spawn("api", SubagentIsolation::Shared);
+        let id = spawn.subagent_id.clone();
+        let state = manager
+            .inner
+            .spawn_for_peer(&laptop(), spawn)
+            .await
+            .expect("spawn");
+        let child = state.view.child_thread_id.expect("child thread");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while manager
+            .get(&id)
+            .await
+            .is_none_or(|view| view.state != SubagentState::Scheduled)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never paused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stopped = manager.cancel(&id).await.expect("stop");
+        assert!(stopped.is_terminal(), "{stopped:?}");
+        // The stop itself disarmed the pause, before any restart.
+        let schedules = manager
+            .inner
+            .threads
+            .meter()
+            .expect("meter")
+            .schedules()
+            .await
+            .expect("schedules");
+        assert!(
+            !schedules.iter().any(|schedule| schedule.thread_id == child
+                && matches!(
+                    schedule.state,
+                    rein_protocol::ResumeState::Scheduled | rein_protocol::ResumeState::Waiting
+                )),
+            "the stop left the schedule armed: {schedules:?}"
+        );
+        manager.inner.threads.shutdown().await;
+        drop(manager);
+        nothing_runs_after_a_restart(data.path(), home.path(), &id, &child, reset_at).await;
+    }
+
     /// A parent thread on this computer, for helpers a peer's child starts.
     async fn local_parent(manager: &SubagentManager, project: &Path) -> ThreadId {
         manager

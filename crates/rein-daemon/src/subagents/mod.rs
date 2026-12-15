@@ -615,6 +615,12 @@ impl SubagentManager {
         }
 
         if let Some(child) = child {
+            // A stop during a usage pause: the pause's schedule and any
+            // prompt it parked are dropped, not released, so nothing of the
+            // stopped run starts at the reset.
+            if let Err(error) = self.inner.threads.discard_resume(&child).await {
+                tracing::warn!(%error, "could not drop a stopped child's resume");
+            }
             if self.inner.threads.interrupt(&child).await.is_err() {
                 self.inner
                     .finalize(subagent_id.as_str(), TurnStatus::Interrupted)
@@ -872,7 +878,16 @@ impl Inner {
                 // daemon was down: it is followed again once the link is up,
                 // and until then it reads as out of reach, not failed.
                 remote.reachable = false;
-            } else if !record.view.is_terminal() {
+            } else if record.view.is_terminal() {
+                // A peer's child that ended (stopped, say) during a usage
+                // pause may still have its schedule or parked prompt: it never
+                // runs again here.
+                if record.origin.is_some()
+                    && let Some(child) = &record.view.child_thread_id
+                {
+                    self.discard_peer_resume(child).await;
+                }
+            } else {
                 // A run another computer asked for is never continued after a
                 // restart, not even a usage limit's resume (ADR-157): it ends
                 // failed here, and that computer reads why on its next watch.
@@ -904,8 +919,9 @@ impl Inner {
                             .into(),
                     });
                     if peer && let Some(child) = &child {
-                        // A usage limit may have armed a resume for it.
-                        let _ = self.threads.cancel_resume(child).await;
+                        // A usage limit may have armed a resume for it, or
+                        // parked its prompt: both are dropped, never run.
+                        self.discard_peer_resume(child).await;
                     }
                     record.view.state = SubagentState::Failed;
                     record.view.agent_state = AgentState::Error;
@@ -922,6 +938,13 @@ impl Inner {
         drop(records);
         for record in &restored {
             self.persist(record).await;
+        }
+    }
+
+    /// Drops a peer child's usage pause without running anything it held.
+    async fn discard_peer_resume(&self, child: &ThreadId) {
+        if let Err(error) = self.threads.discard_resume(child).await {
+            tracing::warn!(%error, "could not drop a peer child's resume");
         }
     }
 
