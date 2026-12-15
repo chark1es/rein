@@ -73,35 +73,80 @@ pub fn reattach(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
 /// longer than the other calls here.
 const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Whether `dest` is a linked worktree git has registered for `repo`,
-/// checked out on `branch`. Only such a directory is reused or removed: one
-/// left at the same path by anything else (a crash, a person) is not the
-/// child's checkout.
-pub fn registered(repo: &Path, dest: &Path, branch: &str) -> bool {
-    let Ok(worktrees) = crate::worktrees::git::list_worktrees(repo) else {
-        return false;
-    };
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let dest = real(dest);
-    worktrees
+/// Checks that `dest` is this child's checkout of `repo`, from the
+/// destination itself (ADR-157). A git registration alone says nothing
+/// about what sits at the path now (a checkout moved aside, a stranger's
+/// folder put there), so every one of these must hold:
+///
+/// - `dest` is a worktree folder inside rein's subagents folder of
+///   `data_dir` (`<data_dir>/subagents/<id>/worktree`);
+/// - git has `dest` registered for `repo`, and not as prunable;
+/// - asked from `dest`, git names `dest` as the checkout's top level;
+/// - and `repo`'s common git dir as its own.
+///
+/// The branch is not checked: a child may switch branches (`git checkout
+/// -b`) or detach HEAD in its own checkout, and it is still its checkout.
+pub fn verify(data_dir: &Path, repo: &Path, dest: &Path) -> Result<(), String> {
+    use crate::worktrees::git;
+    let base = data_dir.join("subagents");
+    contained(&base, dest)?;
+    if dest.file_name().is_none_or(|name| name != "worktree") {
+        return Err(format!("{} is not a subagent worktree folder", dest.display()));
+    }
+    let wanted = git::norm(dest);
+    let snapshot = git::registrations(repo)?;
+    let registration = snapshot
+        .registrations
         .iter()
-        .any(|worktree| real(&worktree.path) == dest && worktree.branch.as_deref() == Some(branch))
+        .find(|registration| registration.path == wanted)
+        .ok_or_else(|| format!("git has no worktree of {} at {}", repo.display(), dest.display()))?;
+    if registration.prunable {
+        return Err(format!(
+            "git's worktree at {} is stale: its checkout is no longer there",
+            dest.display()
+        ));
+    }
+    let top = git::run_path_with_timeout(dest, ["rev-parse", "--show-toplevel"], GIT_TIMEOUT)?;
+    if git::norm(&top) != wanted {
+        return Err(format!(
+            "{} is inside another checkout ({}), not a worktree of its own",
+            dest.display(),
+            top.display()
+        ));
+    }
+    let theirs = git::common_dir(dest, GIT_TIMEOUT)?;
+    let ours = git::common_dir(repo, GIT_TIMEOUT)?;
+    if theirs != ours {
+        return Err(format!(
+            "{} belongs to another repository, not {}",
+            dest.display(),
+            repo.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Removes the child's worktree at `dest`, and its `branch` too when
 /// `delete_branch`.
 ///
-/// The directory is removed only when git has it registered for `repo` on
-/// `branch` ([`registered`]); anything else at that path is left as it is.
-/// Best-effort: cleanup failures are logged by the caller rather than turning
-/// a finished delegation into a failure the user cannot act on.
-pub fn remove(repo: &Path, dest: &Path, branch: &str, delete_branch: bool) {
+/// Only a checkout that passes [`verify`] is removed, and only by `git
+/// worktree remove`: if git refuses, the folder is left where it is and the
+/// reason is returned, never deleted some other way. Anything else at that
+/// path is left as it is too. The caller logs what comes back rather than
+/// turning a finished delegation into a failure the user cannot act on.
+pub fn remove(
+    data_dir: &Path,
+    repo: &Path,
+    dest: &Path,
+    branch: &str,
+    delete_branch: bool,
+) -> Result<(), String> {
     use crate::worktrees::git::run_with_timeout;
-    let ours = registered(repo, dest, branch);
+    let verified = verify(data_dir, repo, dest);
     // Each call has the tracker's per-command deadline, so a wedged checkout
     // cannot leave finalize (and the subagent) stuck.
-    if ours {
-        let _ = run_with_timeout(
+    let removed = match &verified {
+        Ok(()) => run_with_timeout(
             repo,
             [
                 std::ffi::OsStr::new("worktree"),
@@ -110,25 +155,26 @@ pub fn remove(repo: &Path, dest: &Path, branch: &str, delete_branch: bool) {
                 dest.as_os_str(),
             ],
             GIT_TIMEOUT,
-        );
-    }
+        )
+        .map(drop),
+        Err(_) => Ok(()),
+    };
     // A worktree directory that was already removed still leaves git metadata;
     // prune keeps the parent repository's `git worktree list` honest.
     let _ = run_with_timeout(repo, ["worktree", "prune"], GIT_TIMEOUT);
     if delete_branch {
         let _ = run_with_timeout(repo, ["branch", "-D", branch], GIT_TIMEOUT);
     }
-    if !dest.exists() {
-        return;
+    if std::fs::symlink_metadata(dest).is_err() {
+        return Ok(());
     }
-    if ours {
-        let _ = std::fs::remove_dir_all(dest);
-    } else {
-        tracing::warn!(
-            path = %dest.display(),
-            "left a folder in place: it is not the subagent's registered worktree"
-        );
-    }
+    let reason = match (verified, removed) {
+        (Err(reason), _) => format!("it is not the subagent's checkout: {reason}"),
+        (Ok(()), Err(reason)) => format!("git would not remove it: {reason}"),
+        (Ok(()), Ok(())) => "git left it in place".to_owned(),
+    };
+    tracing::warn!(path = %dest.display(), %reason, "left a subagent's folder in place");
+    Err(format!("left {} in place: {reason}", dest.display()))
 }
 
 /// Files changed in a worktree, read from `git status --porcelain`.
@@ -338,10 +384,7 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    /// A folder at the worktree's path that git does not have registered
-    /// for that branch is neither the child's checkout nor removed.
-    #[test]
-    fn only_the_registered_worktree_is_removed() {
+    fn repo_with_a_commit() -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("repo");
         git(repo.path(), &["init", "-q"]);
         git(repo.path(), &["config", "user.email", "t@rein.invalid"]);
@@ -349,23 +392,101 @@ mod tests {
         std::fs::write(repo.path().join("a"), "a").expect("file");
         git(repo.path(), &["add", "a"]);
         git(repo.path(), &["commit", "-q", "-m", "init"]);
-        let data = tempfile::tempdir().expect("data");
-        let dest = data.path().join("worktree");
-        create(repo.path(), &dest, "rein/sa-one").expect("create");
-        assert!(registered(repo.path(), &dest, "rein/sa-one"));
-        assert!(!registered(repo.path(), &dest, "rein/sa-two"));
-        remove(repo.path(), &dest, "rein/sa-one", false);
-        assert!(!dest.exists());
+        repo
+    }
 
-        // Something else at the same path afterwards.
+    const ONE: &str = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b";
+    const TWO: &str = "sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7c";
+
+    /// A checkout moved aside while git still lists it, with something else
+    /// put at its path: that is not the child's checkout, so it is neither
+    /// reused nor deleted.
+    #[test]
+    fn a_moved_checkout_leaves_a_stranger_at_its_path_alone() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        verify(data.path(), repo.path(), &dest).expect("the child's own checkout");
+
+        let moved = data.path().join("moved");
+        std::fs::rename(&dest, &moved).expect("move it aside");
         std::fs::create_dir_all(&dest).expect("stranger");
         std::fs::write(dest.join("keep.txt"), "mine").expect("keep");
-        assert!(!registered(repo.path(), &dest, "rein/sa-one"));
-        remove(repo.path(), &dest, "rein/sa-one", false);
-        assert!(
-            dest.join("keep.txt").exists(),
-            "an unverified folder is kept"
-        );
+        // Git still lists the path, on the child's branch.
+        let listed = crate::worktrees::git::list_worktrees(repo.path()).expect("list");
+        assert!(listed.iter().any(|worktree| {
+            crate::worktrees::git::norm(&worktree.path) == crate::worktrees::git::norm(&dest)
+                && worktree.branch.as_deref() == Some("rein/sa-one")
+        }));
+        assert!(verify(data.path(), repo.path(), &dest).is_err());
+        assert!(remove(data.path(), repo.path(), &dest, "rein/sa-one", false).is_err());
+        assert!(dest.join("keep.txt").exists(), "a stranger's folder is kept");
+        assert!(moved.join("a").exists(), "the moved checkout is untouched");
+
+        // A repository of its own at the path, which git would not call
+        // stale: still not this repository's checkout.
+        let other = worktree_path(data.path(), TWO).expect("path");
+        create(repo.path(), &other, "rein/sa-two").expect("create");
+        std::fs::rename(&other, data.path().join("moved-two")).expect("move");
+        std::fs::create_dir_all(&other).expect("dir");
+        git(&other, &["init", "-q"]);
+        std::fs::write(other.join("keep.txt"), "mine").expect("keep");
+        let refused = verify(data.path(), repo.path(), &other).expect_err("another repository");
+        assert!(refused.contains("another repository"), "{refused}");
+        assert!(remove(data.path(), repo.path(), &other, "rein/sa-two", true).is_err());
+        assert!(other.join("keep.txt").exists());
+    }
+
+    /// The child's checkout is its own on any branch: switched or detached,
+    /// its changes are read and it is removed.
+    #[test]
+    fn a_child_that_switched_branch_keeps_its_checkout() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        for (id, branch, switch) in [
+            (ONE, "rein/sa-one", &["checkout", "-q", "-b", "feature/x"][..]),
+            (TWO, "rein/sa-two", &["checkout", "-q", "--detach"][..]),
+        ] {
+            let dest = worktree_path(data.path(), id).expect("path");
+            create(repo.path(), &dest, branch).expect("create");
+            git(&dest, switch);
+            std::fs::write(dest.join("new.txt"), "work").expect("work");
+            verify(data.path(), repo.path(), &dest).expect("still the child's checkout");
+            assert!(
+                changes(&dest).iter().any(|change| change.path == "new.txt"),
+                "{switch:?}"
+            );
+            remove(data.path(), repo.path(), &dest, branch, false).expect("removed");
+            assert!(!dest.exists(), "{switch:?}");
+        }
+    }
+
+    /// When git refuses to remove the checkout, the folder stays: nothing
+    /// deletes it another way.
+    #[test]
+    fn a_checkout_git_will_not_remove_is_left_in_place() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let dest = worktree_path(data.path(), ONE).expect("path");
+        create(repo.path(), &dest, "rein/sa-one").expect("create");
+        git(repo.path(), &["worktree", "lock", dest.to_str().expect("utf-8")]);
+        let left = remove(data.path(), repo.path(), &dest, "rein/sa-one", false)
+            .expect_err("git refuses a locked checkout");
+        assert!(left.contains("git would not remove it"), "{left}");
+        assert!(dest.join("a").exists(), "the checkout is left as it was");
+    }
+
+    /// Only a folder in rein's subagents folder is ever the child's.
+    #[test]
+    fn a_checkout_outside_the_subagents_folder_is_not_the_childs() {
+        let repo = repo_with_a_commit();
+        let data = tempfile::tempdir().expect("data");
+        let elsewhere = data.path().join("elsewhere").join("worktree");
+        create(repo.path(), &elsewhere, "rein/sa-one").expect("create");
+        assert!(verify(data.path(), repo.path(), &elsewhere).is_err());
+        assert!(remove(data.path(), repo.path(), &elsewhere, "rein/sa-one", false).is_err());
+        assert!(elsewhere.join("a").exists());
     }
 
     #[cfg(unix)]

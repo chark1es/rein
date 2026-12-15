@@ -223,11 +223,12 @@ impl Inner {
                     )));
                 }
                 // Only the folder rein keeps this child's checkout in, and only
-                // as git's registered worktree of its repository on its
-                // branch; anything else there is refused and left alone.
+                // when that folder is still the checkout of its repository
+                // (whatever branch the child left it on); anything else there
+                // is refused and left alone.
                 let expected = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
                     .map_err(SubagentError::Conflict)?;
-                let (repo, dest) = (repo.clone(), dest.clone());
+                let (repo, dest, data_dir) = (repo.clone(), dest.clone(), self.data_dir.clone());
                 let outcome = tokio::task::spawn_blocking(move || {
                     if dest != expected {
                         return Err(format!(
@@ -239,16 +240,16 @@ impl Inner {
                     if std::fs::symlink_metadata(&dest).is_err() {
                         return worktree::reattach(&repo, &dest, &branch).map(|()| true);
                     }
-                    if worktree::registered(&repo, &dest, &branch) {
-                        Ok(false)
-                    } else {
-                        Err(format!(
-                            "{} is not the subagent's worktree of {} on {branch}, so it was \
-                             left as it is; move it away and follow up again",
-                            dest.display(),
-                            repo.display()
-                        ))
-                    }
+                    worktree::verify(&data_dir, &repo, &dest)
+                        .map(|()| false)
+                        .map_err(|reason| {
+                            format!(
+                                "{} is not the subagent's checkout of {} ({reason}), so it was \
+                                 left as it is; move it away and follow up again",
+                                dest.display(),
+                                repo.display()
+                            )
+                        })
                 })
                 .await
                 .map_err(|error| SubagentError::Internal(error.to_string()))?;
@@ -339,8 +340,9 @@ impl Inner {
                 && let (Some(repo), Some(dest)) = (previous.repo, previous.worktree)
                 && let Some(branch) = previous.view.branch
             {
+                let data_dir = self.data_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    worktree::remove(&repo, &dest, &branch, false);
+                    let _ = worktree::remove(&data_dir, &repo, &dest, &branch, false);
                 })
                 .await;
             }

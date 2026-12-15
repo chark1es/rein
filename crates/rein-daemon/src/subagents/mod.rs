@@ -1096,8 +1096,9 @@ impl Inner {
                     && let Some(branch) = record.view.branch
                 {
                     // Shells out to git; keep it off the runtime.
+                    let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        worktree::remove(&repo, &worktree, &branch, true);
+                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -1663,15 +1664,21 @@ impl Inner {
                 SubagentState::Cancelled | SubagentState::BudgetExceeded
             );
             let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
+            let data_dir = self.data_dir.clone();
             // Both shell out to git; keep them off the runtime. Only the
-            // child's registered checkout is read and removed.
+            // child's own checkout is read and removed, on whatever branch
+            // the child left it.
             result.files_changed = tokio::task::spawn_blocking(move || {
-                let changes = if worktree::registered(&repo, &worktree, &branch) {
+                let changes = if worktree::verify(&data_dir, &repo, &worktree).is_ok() {
                     worktree::changes(&worktree)
                 } else {
                     Vec::new()
                 };
-                worktree::remove(&repo, &worktree, &branch, delete_branch);
+                if let Err(reason) =
+                    worktree::remove(&data_dir, &repo, &worktree, &branch, delete_branch)
+                {
+                    tracing::warn!(worktree = %worktree.display(), %reason, "left a subagent checkout in place");
+                }
                 changes
             })
             .await

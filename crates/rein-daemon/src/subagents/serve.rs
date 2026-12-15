@@ -839,8 +839,9 @@ impl Inner {
                     && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
                     && let Some(branch) = record.view.branch
                 {
+                    let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        worktree::remove(&repo, &worktree, &branch, true);
+                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
