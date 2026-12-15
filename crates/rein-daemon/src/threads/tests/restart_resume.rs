@@ -595,3 +595,118 @@ async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
     );
     second.shutdown().await;
 }
+
+/// The last record of each of `thread_id`'s harness subagents, as the
+/// journal holds it.
+async fn last_native_status(
+    journal: &Arc<dyn Journal>,
+    thread_id: &ThreadId,
+) -> Option<rein_protocol::NativeSubagentStatus> {
+    journal
+        .read_wire_since(thread_id, 0)
+        .await
+        .expect("journal")
+        .into_iter()
+        .filter_map(|wire| match wire.event {
+            Event::NativeSubagentUpdated { subagent, .. } => Some(subagent.status),
+            _ => None,
+        })
+        .last()
+}
+
+/// GPT P1 r4: a harness's own background subagent still working when the
+/// daemon stops, after the turn that started it ended (a child's result is
+/// in, its background Agent is not), is never left working in the journal:
+/// a clean stop writes its stopped record before it exits, and the next
+/// start writes it after a crash, whatever phase the thread is in. Nothing
+/// then follows a task that died with the daemon.
+#[tokio::test]
+async fn a_background_subagent_left_working_is_stopped_across_a_restart() {
+    for crash in [false, true] {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let host = HostId::new("host_test");
+        let (fake, injector) = finishing_fake(HarnessKind::ClaudeCode, true).with_event_injector();
+        let first = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
+        let mut events = first.subscribe();
+        let created = first
+            .create_thread(new_thread(host.clone(), workspace.path(), "delegate"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(rein_protocol::NativeSubagent {
+                task_id: "bg1".into(),
+                tool_call_id: Some("toolu_bg".into()),
+                title: "Watch the build".into(),
+                prompt: None,
+                agent_type: None,
+                model: None,
+                status: rein_protocol::NativeSubagentStatus::Running,
+                background: true,
+                depth: 1,
+                parent_task_id: None,
+                started_at: Utc::now(),
+                finished_at: None,
+                activity: None,
+                tool_uses: 0,
+                tokens: 0,
+                summary: None,
+                harness: Some(HarnessKind::ClaudeCode),
+                session_id: None,
+            }),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while last_native_status(&journal, &created.thread_id).await
+            != Some(rein_protocol::NativeSubagentStatus::Running)
+        {
+            assert!(std::time::Instant::now() < deadline, "never recorded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let handle = first
+                .inner
+                .handle(&created.thread_id)
+                .await
+                .expect("handle");
+            let record = handle.lock().await;
+            assert!(
+                record.active.is_none() && !record.state.phase.is_active(),
+                "crash {crash}: the turn itself had ended"
+            );
+        }
+        if crash {
+            drop(first);
+        } else {
+            first.shutdown().await;
+            drop(first);
+            assert_eq!(
+                last_native_status(&journal, &created.thread_id).await,
+                Some(rein_protocol::NativeSubagentStatus::Stopped),
+                "a clean stop wrote the stopped record before it exited"
+            );
+        }
+        let second = open_test_manager_with_journal(
+            finishing_fake(HarnessKind::ClaudeCode, true),
+            host,
+            Arc::clone(&journal),
+        )
+        .await;
+        assert_eq!(
+            last_native_status(&journal, &created.thread_id).await,
+            Some(rein_protocol::NativeSubagentStatus::Stopped),
+            "crash {crash}: the next start left it working"
+        );
+        let listed = second
+            .native_subagents(&created.thread_id)
+            .await
+            .expect("listed");
+        assert_eq!(listed.len(), 1, "crash {crash}: {listed:?}");
+        assert_eq!(
+            listed[0].status,
+            rein_protocol::NativeSubagentStatus::Stopped
+        );
+        second.shutdown().await;
+    }
+}

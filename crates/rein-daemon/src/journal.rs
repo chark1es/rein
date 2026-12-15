@@ -1215,6 +1215,23 @@ pub trait Journal: Send + Sync {
             .find_map(|event| mcp_app_of(event.event, tool_call_id)))
     }
 
+    /// Every record of the harness's own subagents `thread_id` journaled
+    /// (ADR-155), oldest first.
+    ///
+    /// A restart reads this for every thread, to stop the ones still marked
+    /// working, so the SQLite journal answers it from a partial index rather
+    /// than by reading each thread's whole log.
+    async fn read_native_subagent_updates(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(events
+            .into_iter()
+            .filter(|wire| matches!(wire.event, Event::NativeSubagentUpdated { .. }))
+            .collect())
+    }
+
     /// Projected events across every thread with `seq > after`, in order.
     ///
     /// This is the global replay a reconnecting subscriber asks for; the
@@ -2036,6 +2053,17 @@ impl SqliteJournal {
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_item
              ON daemon_wire_events (json_extract(event_json, '$.item.item_id'))
              WHERE json_extract(event_json, '$.type') = 'item_completed'",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A restart stops every harness subagent a lost session left marked
+        // working (ADR-156), in every thread, so their records are found
+        // without reading each thread's whole log.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_native_subagents
+             ON daemon_wire_events (thread_id, seq)
+             WHERE json_extract(event_json, '$.type') = 'native_subagent_updated'",
         )
         .execute(&self.pool)
         .await?;
@@ -3478,6 +3506,33 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.reader)
         .await?;
 
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let event_json: String = row.try_get("event_json")?;
+            events.push(WireEvent {
+                seq: seq as u64,
+                thread_id: thread_id.clone(),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(events)
+    }
+
+    async fn read_native_subagent_updates(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        // The same expression as the partial index, so it is the one read.
+        let rows = sqlx::query(
+            "SELECT seq, event_json FROM daemon_wire_events
+             WHERE thread_id = ?
+               AND json_extract(event_json, '$.type') = 'native_subagent_updated'
+             ORDER BY seq ASC",
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.reader)
+        .await?;
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             let seq: i64 = row.try_get("seq")?;

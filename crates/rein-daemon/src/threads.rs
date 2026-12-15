@@ -6225,7 +6225,7 @@ impl ThreadManager {
         let events = self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_native_subagent_updates(thread_id)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let mut order: Vec<String> = Vec::new();
@@ -14796,6 +14796,15 @@ impl ThreadManager {
                 for (_, dying) in std::mem::take(&mut record.dying_sessions) {
                     sessions.push(dying.session);
                 }
+                // The harness's own subagents end with the session (a
+                // background task the turn left running too): their stopped
+                // records are written now, or the journal would leave them
+                // working for the next start and every reader.
+                if !record.native_orphans.is_empty()
+                    && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+                {
+                    tracing::warn!(%thread_id, %error, "could not record subagents a stop ended");
+                }
                 (thread_id, sessions)
             };
             for session in sessions {
@@ -16687,6 +16696,31 @@ impl Inner {
                 }
             }
 
+            // The harness's own subagents of the session the daemon lost ended
+            // with it (ADR-156), whatever phase the thread was in: a background
+            // task outlives the turn that started it, and its last record must
+            // not say it is still working. Their stopped records go out with
+            // the next append below, or on their own.
+            match self
+                .journal
+                .read_native_subagent_updates(&record.meta.thread_id)
+                .await
+            {
+                Ok(events) => {
+                    record.native_live = live_native_subagents(&events);
+                    record.orphan_native_subagents(self.now());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not find subagents a restart stopped");
+                }
+            }
+            if !record.native_orphans.is_empty()
+                && !record.state.phase.is_active()
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not record subagents a restart stopped");
+            }
+
             // Whether the turn the restart cut short was waiting on the person,
             // read before the cards below end: the restart mark keeps it, so
             // a turn that waited on a card is not continued on its own.
@@ -16787,20 +16821,6 @@ impl Inner {
                     "Send the message again to resume the work"
                 };
                 record.meta.restart.interrupted = mark;
-                // The harness's own subagents of that session ended with it.
-                match self
-                    .journal
-                    .read_wire_since(&record.meta.thread_id, 0)
-                    .await
-                {
-                    Ok(events) => {
-                        record.native_live = live_native_subagents(&events);
-                        record.orphan_native_subagents(now);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not find subagents a restart stopped");
-                    }
-                }
                 let mut domain = Vec::new();
                 let mut wire = vec![Event::Error {
                     thread_id: Some(record.meta.thread_id.clone()),
