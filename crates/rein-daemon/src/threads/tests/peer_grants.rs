@@ -177,3 +177,167 @@ async fn a_thread_a_peer_started_stays_under_its_grant_after_the_run() {
     assert_eq!(sends.get(), 1, "nothing more was written");
     manager.shutdown().await;
 }
+
+/// The computer that vouched, answering whatever it is set to now.
+struct SwitchConfirmer {
+    asked: std::sync::atomic::AtomicUsize,
+    answer: AtomicBool,
+}
+
+impl SwitchConfirmer {
+    fn new(answer: bool) -> Arc<Self> {
+        Arc::new(Self {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            answer: AtomicBool::new(answer),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn answer(&self, answer: bool) {
+        self.answer.store(answer, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerGrantConfirmer for SwitchConfirmer {
+    async fn confirm(&self, _family: &str) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answer.load(Ordering::SeqCst)
+    }
+}
+
+/// A Codex turn a peer vouched for under `family`, running and taking
+/// steers, on `manager`; with its turn.
+async fn running_peer_turn(
+    manager: &ThreadManager,
+    events: &mut broadcast::Receiver<WireEvent>,
+    workspace: &std::path::Path,
+    family: &str,
+) -> (ThreadId, TurnId) {
+    let grant = open_family(manager, family);
+    let mut request = new_thread(HostId::new("host_test"), workspace, "work for the laptop");
+    request.harness = HarnessKind::Codex;
+    let created = manager
+        .create_thread_for_work(request, Some(RuntimeMode::FullAccess), Some(grant))
+        .await
+        .expect("create");
+    loop {
+        let wire = next_event(events).await;
+        if wire.thread_id == created.thread_id && matches!(wire.event, Event::MessageDelta { .. }) {
+            break;
+        }
+    }
+    (created.thread_id, created.turn_id)
+}
+
+/// GPT P1 r5: the person steering a peer's running child, directly or from
+/// the queue, writes into a turn that runs under that peer's grant, so the
+/// steer answers to the thread's binding as well as to its sender's grant.
+/// A refused confirmation writes nothing and leaves the queued message where
+/// it was; a confirmed one is delivered.
+#[tokio::test]
+async fn a_steer_into_a_peers_child_asks_that_computer() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, steers) = FakeHarness::with_events(vec![HarnessEvent::TextDelta {
+        text: "working".into(),
+    }])
+    .with_kind(HarnessKind::Codex)
+    .with_steer_count();
+    let manager = open_test_manager_with_journal(harness, host, journal).await;
+    let confirmer = SwitchConfirmer::new(true);
+    manager.set_peer_confirmer(Arc::clone(&confirmer) as Arc<dyn PeerGrantConfirmer>);
+    let mut events = manager.subscribe();
+
+    // Refused, from the queue: nothing is written, the row stays.
+    let (thread, turn) = running_peer_turn(&manager, &mut events, workspace.path(), "q").await;
+    let queued = manager
+        .send_message(&thread, "from the queue".into(), Vec::new())
+        .await
+        .expect("queued behind the running turn");
+    let message_id = queued.queued_message_id.expect("a queued row");
+    confirmer.answer(false);
+    let asked = confirmer.asked();
+    let error = manager
+        .queue_message(
+            &thread,
+            &message_id,
+            QueueAction::Steer {
+                turn_id: Some(turn.clone()),
+            },
+        )
+        .await
+        .expect_err("the laptop said no");
+    assert!(error.to_string().contains("did not confirm"), "{error}");
+    assert!(confirmer.asked() > asked, "the binding was never asked");
+    assert_eq!(steers.get(), 0, "a refused steer was written");
+    let queue = manager.thread_queue(&thread, 0).await.expect("queue");
+    assert_eq!(
+        queue
+            .queued
+            .iter()
+            .map(|row| (row.message_id.clone(), row.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(message_id, "from the queue")],
+        "the queued message is intact"
+    );
+
+    // Refused, directly.
+    confirmer.answer(true);
+    let (thread, turn) = running_peer_turn(&manager, &mut events, workspace.path(), "d").await;
+    confirmer.answer(false);
+    let asked = confirmer.asked();
+    let error = manager
+        .send_message_with(
+            &thread,
+            "go left".into(),
+            Vec::new(),
+            SendMode::Steer,
+            Some(turn),
+        )
+        .await
+        .expect_err("the laptop said no");
+    assert!(error.to_string().contains("did not confirm"), "{error}");
+    assert!(confirmer.asked() > asked, "the binding was never asked");
+    assert_eq!(steers.get(), 0, "a refused steer was written");
+
+    // Confirmed: both are delivered.
+    confirmer.answer(true);
+    let (thread, turn) = running_peer_turn(&manager, &mut events, workspace.path(), "ok").await;
+    let asked = confirmer.asked();
+    manager
+        .send_message_with(
+            &thread,
+            "go right".into(),
+            Vec::new(),
+            SendMode::Steer,
+            Some(turn.clone()),
+        )
+        .await
+        .expect("steered");
+    let queued = manager
+        .send_message(&thread, "and then".into(), Vec::new())
+        .await
+        .expect("queued");
+    manager
+        .queue_message(
+            &thread,
+            &queued.queued_message_id.expect("a queued row"),
+            QueueAction::Steer {
+                turn_id: Some(turn),
+            },
+        )
+        .await
+        .expect("steered from the queue");
+    steers.wait_for(2).await;
+    assert_eq!(
+        steers.texts(),
+        vec!["go right".to_owned(), "and then".to_owned()]
+    );
+    assert_eq!(confirmer.asked(), asked + 2, "each steer was confirmed");
+    manager.shutdown().await;
+}

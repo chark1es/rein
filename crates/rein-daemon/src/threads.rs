@@ -490,6 +490,32 @@ pub fn is_peer_grant_family(family: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct PeerConfirmation(bool);
 
+/// What a steer into a running turn answers to (ADR-157): the grant of
+/// whoever sent it, which keeps its own restrictions, and the thread's peer
+/// binding, so a message typed into a peer's child needs that computer's
+/// open family and fresh confirmation like any other write there.
+#[derive(Clone, Debug, Default)]
+struct SteerGrants {
+    sender: Option<WorkGrant>,
+    bound: Option<WorkGrant>,
+}
+
+impl SteerGrants {
+    fn new(sender: Option<WorkGrant>, bound: Option<WorkGrant>) -> Self {
+        // One family is asked once.
+        let bound = bound.filter(|bound| {
+            sender
+                .as_ref()
+                .is_none_or(|sender| sender.family != bound.family)
+        });
+        Self { sender, bound }
+    }
+
+    fn each(&self) -> impl Iterator<Item = &WorkGrant> {
+        self.sender.iter().chain(self.bound.iter())
+    }
+}
+
 /// Answers whether an outside grant's token family is still live.
 ///
 /// The daemon installs its OAuth store behind this trait, so the thread manager
@@ -4046,6 +4072,40 @@ impl Inner {
             Some(grant) if is_peer_grant_family(&grant.family) => PEER_GRANT_UNCONFIRMED_MESSAGE,
             _ => REVOKED_GRANT_MESSAGE,
         }
+    }
+
+    /// [`Self::confirm_peer_ahead`] for a steer, which answers to both its
+    /// sender's grant and the thread's peer binding (ADR-157).
+    async fn confirm_steer_ahead(&self, grants: &SteerGrants) -> PeerConfirmation {
+        for grant in grants.each() {
+            if !self.confirm_peer_ahead(Some(grant)).await.0 {
+                return PeerConfirmation(false);
+            }
+        }
+        PeerConfirmation(true)
+    }
+
+    /// The first of a steer's grants this computer no longer allows.
+    fn steer_refused<'a>(&self, grants: &'a SteerGrants) -> Option<&'a WorkGrant> {
+        grants.each().find(|grant| !self.grant_allows(Some(grant)))
+    }
+
+    /// [`Self::grant_admit_confirmed`] for a steer: every one of its grants
+    /// is admitted, or the write is refused with the message of the one that
+    /// was not.
+    fn steer_admit_confirmed(
+        &self,
+        grants: &SteerGrants,
+        confirmation: PeerConfirmation,
+    ) -> Result<Vec<GrantWrite>, &'static str> {
+        let mut tickets = Vec::new();
+        for grant in grants.each() {
+            match self.grant_admit_confirmed(Some(grant), confirmation) {
+                Some(ticket) => tickets.extend(ticket),
+                None => return Err(Self::refused_grant_message(Some(grant))),
+            }
+        }
+        Ok(tickets)
     }
 
     fn peer_grant_open(&self, family: &str) -> bool {
@@ -10169,6 +10229,7 @@ impl ThreadManager {
                         record.meta.harness,
                         record.live_session().cloned(),
                         active.dispatch.write_accepted(),
+                        record.peer_bound.clone(),
                     )
                 })
             };
@@ -10178,7 +10239,7 @@ impl ThreadManager {
             // turn that started after its look.
             let observed_turn_id = turn_id.as_ref();
             match (active, observed_turn_id) {
-                (Some((active_turn_id, harness, live, prompt_accepted)), Some(expected)) => {
+                (Some((active_turn_id, harness, live, prompt_accepted, bound)), Some(expected)) => {
                     if expected != &active_turn_id {
                         return Err(ManagerError::Conflict(
                             "that turn already ended; send the message again for the current one"
@@ -10209,8 +10270,10 @@ impl ThreadManager {
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
                     let _in_flight = InFlightClaim::new(&self.inner, &message_id);
-                    // Confirmed before the session lock, as a dispatch is.
-                    let confirmation = self.inner.confirm_peer_ahead(grant.as_ref()).await;
+                    // The sender's grant and the thread's peer binding, both
+                    // confirmed before the session lock, as a dispatch is.
+                    let grants = SteerGrants::new(grant.clone(), bound);
+                    let confirmation = self.inner.confirm_steer_ahead(&grants).await;
                     let mut guard = session.lock().await;
                     let direct_claim: Option<(QueuedMessageId, StoredQueuedMessage, u32)>;
                     // The turn may have ended, or this session may have been
@@ -10231,10 +10294,11 @@ impl ThreadManager {
                         // session lock immediately before the adapter can see
                         // the text, exactly as a promoted write does. A family
                         // revoked while the client composed the steer never
-                        // reaches the running turn.
-                        if !self.inner.grant_allows(grant.as_ref()) {
+                        // reaches the running turn. The thread's peer binding
+                        // is checked the same way.
+                        if let Some(refused) = self.inner.steer_refused(&grants) {
                             return Err(ManagerError::Conflict(
-                                Inner::refused_grant_message(grant.as_ref()).into(),
+                                Inner::refused_grant_message(Some(refused)).into(),
                             ));
                         }
                         // A direct steer has no queue row, so this claim is its
@@ -10285,11 +10349,8 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self
-                        .inner
-                        .grant_admit_confirmed(grant.as_ref(), confirmation)
-                    {
-                        Some(write_ticket) => {
+                    let steered = match self.inner.steer_admit_confirmed(&grants, confirmation) {
+                        Ok(write_tickets) => {
                             let steered = guard
                                 .steer(UserInput {
                                     text: text.clone(),
@@ -10297,11 +10358,11 @@ impl ThreadManager {
                                 })
                                 .await
                                 .map_err(steer_failure);
-                            drop(write_ticket);
+                            drop(write_tickets);
                             steered
                         }
-                        None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            Inner::refused_grant_message(grant.as_ref()).into(),
+                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                            refused.into(),
                         ))),
                     };
                     drop(guard);
@@ -11092,7 +11153,7 @@ impl ThreadManager {
         turn_id: Option<TurnId>,
         steer_only: bool,
     ) -> Result<QueueUpdate, ManagerError> {
-        let (index, active, harness, live, ceiling, grant) = {
+        let (index, active, harness, live, ceiling, grant, bound) = {
             let record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
@@ -11111,6 +11172,7 @@ impl ThreadManager {
                 record.live_session().cloned(),
                 stored.ceiling,
                 stored.grant.clone(),
+                record.peer_bound.clone(),
             )
         };
 
@@ -11152,8 +11214,10 @@ impl ThreadManager {
             // copy could send text the person already replaced, and the append
             // must succeed before the harness sees anything, or a restart could
             // deliver the message a second time.
+            // The row's own grant and the thread's peer binding (ADR-157).
+            let grants = SteerGrants::new(grant.clone(), bound);
             let claimed = self
-                .claim_queued_for_steer(&handle, message_id, index, &active_turn_id, grant.as_ref())
+                .claim_queued_for_steer(&handle, message_id, index, &active_turn_id, &grants)
                 .await?;
             let Some(message) = claimed else {
                 // The turn ended, or its first prompt is not accepted yet,
@@ -11208,7 +11272,7 @@ impl ThreadManager {
             #[cfg(test)]
             self.inner.pause_steer_sending().await;
             // Confirmed before the session lock, as a dispatch is.
-            let confirmation = self.inner.confirm_peer_ahead(grant.as_ref()).await;
+            let confirmation = self.inner.confirm_steer_ahead(&grants).await;
             let steered = {
                 let mut guard = session.lock().await;
                 // The grant is checked again here, under the session lock and
@@ -11228,22 +11292,19 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self
-                        .inner
-                        .grant_admit_confirmed(grant.as_ref(), confirmation)
-                    {
+                    match self.inner.steer_admit_confirmed(&grants, confirmation) {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
-                        Some(write_ticket) => {
+                        Ok(write_tickets) => {
                             let steered = guard
                                 .steer(queued_input(&message.message))
                                 .await
                                 .map_err(steer_failure);
-                            drop(write_ticket);
+                            drop(write_tickets);
                             steered
                         }
-                        None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            Inner::refused_grant_message(grant.as_ref()).into(),
+                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                            refused.into(),
                         ))),
                     }
                 }
@@ -11461,7 +11522,7 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         expected_index: usize,
         turn_id: &TurnId,
-        grant: Option<&WorkGrant>,
+        grants: &SteerGrants,
     ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
         let mut record = handle.lock().await;
         let current = queue_position(&record, message_id)?;
@@ -11479,10 +11540,11 @@ impl ThreadManager {
         }
         // The sender's grant is re-checked under the claim lock: work asked for
         // by a family revoked while it waited never reaches the running turn,
-        // even though the message was accepted while the grant was live.
-        if !self.inner.grant_allows(grant) {
+        // even though the message was accepted while the grant was live. The
+        // thread's peer binding is checked the same way.
+        if let Some(refused) = self.inner.steer_refused(grants) {
             return Err(ManagerError::Conflict(
-                Inner::refused_grant_message(grant).into(),
+                Inner::refused_grant_message(Some(refused)).into(),
             ));
         }
         let mut message = record.meta.queued.remove(current);
@@ -45856,7 +45918,13 @@ mod tests {
             .await
             .expect("handle");
         manager
-            .claim_queued_for_steer(&handle, &message_id, 0, &created.turn_id, None)
+            .claim_queued_for_steer(
+                &handle,
+                &message_id,
+                0,
+                &created.turn_id,
+                &SteerGrants::default(),
+            )
             .await
             .expect("claim")
             .expect("the running turn accepts the claim");
@@ -48531,7 +48599,13 @@ mod tests {
             .await
             .expect("handle");
         let claimed = manager
-            .claim_queued_for_steer(&handle, &message_id, 0, &created.turn_id, None)
+            .claim_queued_for_steer(
+                &handle,
+                &message_id,
+                0,
+                &created.turn_id,
+                &SteerGrants::default(),
+            )
             .await
             .expect("claim")
             .expect("the running turn is still taking messages");
