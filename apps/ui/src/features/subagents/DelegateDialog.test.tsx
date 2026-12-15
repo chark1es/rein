@@ -236,8 +236,14 @@ describe("DelegateDialog draft", () => {
   });
 
   describe("the model on another computer with the same harness", () => {
-    /** A Codex parent on atlas, and NAS, another Codex computer offering `models`. */
-    async function delegateToNas(models: { id: string; is_default?: boolean }[]) {
+    /**
+     * A Codex parent on atlas, and NAS, another Codex computer offering
+     * `models`, listed by its harness or by a CLIProxyAPI profile.
+     */
+    async function delegateToNas(
+      models: { id: string; is_default?: boolean }[],
+      source: { kind: "harness" } | { kind: "proxy"; profile_id: string } = { kind: "harness" },
+    ) {
       mock.state.hosts = {
         host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["codex"] },
       };
@@ -271,6 +277,7 @@ describe("DelegateDialog draft", () => {
         catalogs: [
           {
             harness: "codex",
+            source,
             models: models.map((entry) => ({
               display_name: null,
               description: null,
@@ -308,6 +315,23 @@ describe("DelegateDialog draft", () => {
       // Untouched: NAS's own default, said explicitly; never atlas's model.
       expect(sent.model).not.toBe("gpt-atlas-only");
       expect(sent.model).toBe("default");
+    });
+
+    it("sends the model it shows when that computer lists a proxy's catalogue", async () => {
+      // A CLIProxyAPI profile has no default of its own: that computer refuses
+      // the placeholder, so the model shown is the one sent.
+      await delegateToNas([{ id: "gpt-proxy-a" }, { id: "gpt-proxy-b" }], {
+        kind: "proxy",
+        profile_id: "prof_nas",
+      });
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-proxy-a"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+        host: "host_nas",
+        model: "gpt-proxy-a",
+      });
     });
 
     it("keeps the parent's model when that computer offers it", async () => {

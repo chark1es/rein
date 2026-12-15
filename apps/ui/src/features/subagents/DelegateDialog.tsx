@@ -27,6 +27,7 @@ import { detectedHarnesses, HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/
 import { useApp } from "@/lib/store/appStore";
 
 import {
+  type ComputerModels,
   computerModels,
   computerOptions,
   delegateComputers,
@@ -137,13 +138,14 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const folders = remote ? folderOptions(targetProjects?.projects ?? [], target.hostId) : [];
   // On another computer, its own model list for the harness, not this one's.
   const targetMachine = remote ? target.machine : null;
-  const [remoteModels, setRemoteModels] = useState<HarnessModel[] | null>(null);
+  const [remoteCatalog, setRemoteCatalog] = useState<ComputerModels | null>(null);
+  const remoteModels = remoteCatalog?.models ?? null;
   useEffect(() => {
-    setRemoteModels(null);
+    setRemoteCatalog(null);
     if (!targetMachine) return;
     let current = true;
     void computerModels(targetMachine, harness).then((models) => {
-      if (current) setRemoteModels(models);
+      if (current) setRemoteCatalog(models);
     });
     return () => {
       current = false;
@@ -219,8 +221,18 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       workspace: remote && folder !== FOLDER_AUTO ? folder : null,
       // Untouched, the child gets no model and the daemon resolves it (the
       // parent's on its harness, else the harness's own configuration). On
-      // another computer it is sent as that computer's own default.
-      model: sentModel(modelToSend(model, modelPicked, remote || isNativeList(catalog)), remote),
+      // another computer it is sent as that computer's own default, unless
+      // that computer's list is a proxy catalogue, which has no default.
+      model: sentModel(
+        modelToSend(
+          model,
+          modelPicked,
+          // That computer's own list decides: a proxy catalogue there sends
+          // the model shown, as one here does.
+          remote ? remoteCatalog?.source.kind !== "proxy" : isNativeList(catalog),
+        ),
+        remote,
+      ),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,

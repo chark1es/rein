@@ -10,6 +10,7 @@
 import type {
   HarnessKind,
   HarnessModel,
+  HarnessModelSource,
   HostSummary,
   Project,
   SubagentView,
@@ -243,14 +244,19 @@ export function computerOptions(computers: readonly DelegateComputer[]): ThreadH
 }
 
 /**
- * The models another computer lists for `harness`, read from that computer
- * (the app is connected to it, ADR-115). `null` for this computer, whose own
- * lists the model store keeps, and while the answer is on its way.
+ * Another computer's model list for `harness`, read from that computer (the
+ * app is connected to it, ADR-115), with where the list came from: a
+ * CLIProxyAPI profile's catalogue has no configuration behind it, so the
+ * dialog sends the model it shows instead of the harness's own default.
+ * `null` for this computer, whose own lists the model store keeps, and while
+ * the answer is on its way.
  */
+export type ComputerModels = { models: HarnessModel[]; source: HarnessModelSource };
+
 export async function computerModels(
   machine: MachineKey,
   harness: HarnessKind,
-): Promise<HarnessModel[] | null> {
+): Promise<ComputerModels | null> {
   try {
     const remote = clientFor(machine);
     if (!remote) return null;
@@ -261,7 +267,12 @@ export async function computerModels(
       harness,
     });
     if (response.type !== "harness_models") return null;
-    return (response.catalogs ?? []).find((catalog) => catalog.harness === harness)?.models ?? [];
+    const catalog = (response.catalogs ?? []).find((entry) => entry.harness === harness);
+    // An older computer may not say where its list came from: the harness.
+    return {
+      models: catalog?.models ?? [],
+      source: catalog?.source ?? { kind: "harness" },
+    };
   } catch {
     return null;
   }

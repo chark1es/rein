@@ -94,12 +94,16 @@ describe("a rein delegation's line in the conversation", () => {
     const line = document.querySelector('[data-subagent-line="sa:sa_1"]');
     // The row's clock: started 95 s ago.
     expect(line?.textContent).toMatch(/1:3\d/);
-    // The hover card's code loads with the first line that shows one.
-    const label = await waitFor(() => {
-      const trigger = line?.querySelector("span.t[aria-describedby]");
-      if (!trigger) throw new Error("no hover card yet");
-      return trigger;
-    });
+    // The hover card's code loads with the first line that shows one; a
+    // loaded test run can take a while to bring it in.
+    const label = await waitFor(
+      () => {
+        const trigger = line?.querySelector("span.t[aria-describedby]");
+        if (!trigger) throw new Error("no hover card yet");
+        return trigger;
+      },
+      { timeout: 3_000 },
+    );
     await act(async () => {
       fireEvent.pointerEnter(label, { pointerType: "mouse" });
       fireEvent.pointerMove(label, { pointerType: "mouse" });
