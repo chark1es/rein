@@ -1010,6 +1010,62 @@ describe("an agent's calls", () => {
     ).toMatchObject({ result: "ok" });
   });
 
+  it("answers a navigation for its own page, not the page before finishing during the lookup", async () => {
+    const { bridge, calls, emit } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const tab = await open("t1");
+    let letGo = () => undefined as void;
+    servers.hold = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    let reply: unknown = null;
+    void answer(
+      { callId: 2, threadId: "t1", op: { op: "navigate", tab, url: "localhost:5173" } },
+      "box",
+    ).then((result) => {
+      reply = result;
+    });
+    await settle();
+    // The page before finishes while the forward is still being looked up.
+    emit({ kind: "loading", tab, url: "https://example.com/" });
+    emit({ kind: "loaded", tab, url: "https://example.com/" });
+    await settle();
+    expect(reply).toBeNull();
+    expect(calls.navigate).toEqual([]);
+    expect(findTab(getTabs(), tab)).toMatchObject({ loading: true, url: "http://localhost:5173/" });
+    letGo();
+    await settle();
+    expect(calls.navigate).toEqual([{ tab, url: "http://127.0.0.1:54001/" }]);
+    expect(reply).toMatchObject({ result: "ok", url: "http://localhost:5173/" });
+  });
+
+  it("keeps a newer page that loaded when an earlier lookup fails late", async () => {
+    const { bridge } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const tab = await open("t1");
+    let fail = (_error: Error) => undefined as void;
+    servers.hold = new Promise<void>((_resolve, reject) => {
+      fail = reject;
+    });
+    const { navigateTab } = await import("./controller");
+    navigateTab(tab, "localhost:5173");
+    await settle();
+    const replaced = await answer(
+      { callId: 2, threadId: "t1", op: { op: "navigate", tab, url: "example.org" } },
+      "box",
+    );
+    expect(replaced).toMatchObject({ result: "ok", url: "https://example.org/" });
+    // The earlier lookup times out after the newer page loaded.
+    fail(new Error("timed out"));
+    await settle();
+    expect(findTab(getTabs(), tab)).toMatchObject({
+      loading: false,
+      problem: null,
+      url: "https://example.org/",
+    });
+    expect(servers.leases).toBe(0);
+  });
+
   it("says an element is stale rather than clicking something else", async () => {
     const { bridge } = fakeBridge({
       page: (method) => (method === "click" ? { error: "stale" } : { ok: true }),
