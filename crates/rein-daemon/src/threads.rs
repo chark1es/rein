@@ -6401,6 +6401,28 @@ impl ThreadManager {
         })
     }
 
+    /// Whether nothing on the thread can still run or continue `turn_id`: no
+    /// turn is running or waiting for its session, no auto-resume is armed,
+    /// and no restart mark names it (ADR-117). Read under the record lock,
+    /// where a resume clears its pause and begins its turn in one step.
+    /// `None` when the thread does not exist.
+    ///
+    /// A crash can leave a turn without its completion (a pause the turn
+    /// armed while still running is not settled as interrupted on restore),
+    /// so a caller waiting on that turn to end (a workflow stop, ADR-152)
+    /// asks this instead of waiting for an event that never comes.
+    pub async fn turn_is_over(&self, thread_id: &ThreadId, turn_id: &TurnId) -> Option<bool> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let marked = record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_some_and(|mark| &mark.turn_id == turn_id);
+        Some(record.active.is_none() && !record.auto_resume_armed() && !marked)
+    }
+
     /// Stops `turn_id` if it is the thread's running turn. `Ok(false)` when
     /// another turn, or none, is running: that one is left alone.
     pub async fn interrupt_turn(

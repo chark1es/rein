@@ -361,7 +361,17 @@ impl AgentHost for ManagerAgentHost {
         loop {
             match self.progress(thread_id, &mut seen).await {
                 Ok(None | Some(Progress::Ended(..))) => return Some(true),
-                Ok(Some(Progress::Working)) => {}
+                Ok(Some(Progress::Working)) => {
+                    // A crash can leave the step's turn without its completion
+                    // (it armed a pause while still running), so no event will
+                    // ever end it. Once nothing runs, resumes or continues it,
+                    // the stop has settled.
+                    if let Some(tail) = seen.lineage.as_ref().map(|lineage| lineage.tail.clone())
+                        && self.manager.turn_is_over(thread_id, &tail).await == Some(true)
+                    {
+                        return Some(true);
+                    }
+                }
                 Err(error) => {
                     // An unreadable log cannot name the step's turn; fall back
                     // to the thread having nothing running or armed at all.

@@ -1106,6 +1106,15 @@ impl WorkflowService {
         }
     }
 
+    /// Starts the thread manager's ticker once the turns of cancelled runs
+    /// are held. The ticker fires due auto-resumes, and a cancelled step's
+    /// turn that ignored its stop can leave one armed across a restart; the
+    /// hold cancels it first, so the first tick cannot deliver that work.
+    pub async fn start_ticker_after_held_turns(&self, manager: &crate::threads::ThreadManager) {
+        self.hold_cancelled_turns().await;
+        manager.start_ticker();
+    }
+
     /// Finishes stopping a cancelled run's agent turn whose driver is gone.
     /// Like a driver, it holds the workflow's slot until the turn has ended,
     /// then forgets the stop and admits the next run.

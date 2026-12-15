@@ -592,11 +592,10 @@ impl DaemonBuilder {
         // A price saved just before the daemon stopped may not have reached
         // every thread's cost yet; finish that before clients read them.
         manager.resume_pending_reprice().await;
-        // The ticker starts only after the resync: a fire checks that the
-        // thread's record names the schedule before claiming it, and a record
-        // that has not learned its ledger schedule would leave that attempt
-        // consumed without a delivery.
-        manager.start_ticker();
+        // The ticker starts once Workflows is open (below), never before the
+        // resync: a fire checks that the thread's record names the schedule
+        // before claiming it, and a record that has not learned its ledger
+        // schedule would leave that attempt consumed without a delivery.
 
         let fs = Arc::new(
             FsService::new(&self.config.data_dir)
@@ -995,6 +994,11 @@ impl DaemonBuilder {
             .await
             .map_err(|error| anyhow::anyhow!("open workflows: {error}"))?,
         );
+        // The ticker fires due auto-resumes, so it starts only once a
+        // cancelled run's turn has been held: an auto-resume that turn left
+        // armed across the restart is cancelled before the first tick, and
+        // its restart mark dropped before any continuation (ADR-152).
+        workflows.start_ticker_after_held_turns(&manager).await;
         workflows.start();
 
         let harness_versions = Arc::new(crate::harness_versions::HarnessVersionService::new(
@@ -1825,12 +1829,11 @@ impl BoundDaemon {
         // service a session needs is up (ADR-117). In the background: a
         // session start must never hold the listener back. A cancelled
         // workflow run's turn is not continued: its stop was cut short, not
-        // its work (ADR-152).
+        // its work, and its restart mark was dropped before the ticker
+        // started (ADR-152).
         {
             let manager = Arc::clone(&manager);
-            let workflows = Arc::clone(&state.workflows);
             tokio::spawn(async move {
-                workflows.hold_cancelled_turns().await;
                 manager.continue_restarted_threads().await;
             });
         }

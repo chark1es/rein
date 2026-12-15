@@ -1410,6 +1410,15 @@ impl Managed {
         harness: rein_harness::FakeHarness,
         journal: Arc<dyn crate::journal::Journal>,
     ) -> Arc<crate::threads::ThreadManager> {
+        Self::manager_with_clock(harness, journal, None).await
+    }
+
+    /// [`Self::manager`] reading `clock`.
+    async fn manager_with_clock(
+        harness: rein_harness::FakeHarness,
+        journal: Arc<dyn crate::journal::Journal>,
+        clock: Option<Arc<dyn crate::threads::Clock>>,
+    ) -> Arc<crate::threads::ThreadManager> {
         use crate::harnesses::StaticHarnessCatalog;
         use crate::threads::{ThreadManager, ThreadManagerOptions};
 
@@ -1420,7 +1429,10 @@ impl Managed {
                 journal,
                 Arc::new(catalog),
                 Self::host(),
-                ThreadManagerOptions::default(),
+                ThreadManagerOptions {
+                    clock,
+                    ..ThreadManagerOptions::default()
+                },
                 None,
             )
             .await
@@ -1786,5 +1798,225 @@ async fn a_restart_during_a_stop_never_continues_the_cancelled_turn() {
             .expect("read stops")
             .is_empty(),
         "the settled stop is still saved"
+    );
+}
+
+/// A clock running `ahead` of the wall clock: the restarted daemon opens
+/// after the usage limit has reset.
+#[derive(Debug)]
+struct Ahead(chrono::Duration);
+
+impl crate::threads::Clock for Ahead {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + self.0
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+/// A cancelled step's turn that ignores its stop while its usage limit has
+/// armed an auto-resume: the stop cannot cancel a pause the running turn
+/// owns, so the turn leaves it armed when the daemon stops.
+struct StoppedAtLimit {
+    managed: Managed,
+    meter: Arc<rein_meter::MeterHub>,
+    journal: Arc<dyn crate::journal::Journal>,
+    thread: ThreadId,
+    first: WorkflowRunId,
+    // Held, so the old daemon's turn never ends on its own.
+    _completion: rein_harness::Gate,
+}
+
+impl StoppedAtLimit {
+    async fn new() -> Self {
+        use rein_harness::{FakeHarness, HarnessEvent};
+        use rein_protocol::HarnessKind;
+
+        use crate::journal::SqliteJournal;
+
+        let journal: Arc<dyn crate::journal::Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        let (harness, interrupts) = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_ignored_interrupt()
+            .with_interrupt_count();
+        let (harness, injector) = harness.with_event_injector();
+        let (harness, completion) = harness.with_completion_gate();
+        let managed =
+            Managed::on_journal(harness, Some(Arc::clone(&meter)), Arc::clone(&journal)).await;
+        let first = managed.start().await;
+        let thread = managed.running_thread(&first).await;
+        // The provider reports its limit and the harness keeps retrying: the
+        // turn stays running with the resume armed.
+        injector.emit(HarnessEvent::LimitHit {
+            reset_at: Some(chrono::Utc::now() + chrono::Duration::minutes(30)),
+            auto_resume: true,
+        });
+        let armed = tokio::time::timeout(Duration::from_secs(10), async {
+            while !Self::armed_in(&meter).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(armed.is_ok(), "the limit never armed an auto-resume");
+        managed.service.cancel(&first).await.expect("cancel");
+        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            while interrupts.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "the stop never reached the harness");
+        assert!(managed.manager.thread_is_busy(&thread).await);
+        assert!(
+            Self::armed_in(&meter).await,
+            "the running turn's resume was cancelled"
+        );
+        Self {
+            managed,
+            meter,
+            journal,
+            thread,
+            first,
+            _completion: completion,
+        }
+    }
+
+    async fn armed_in(meter: &rein_meter::MeterHub) -> bool {
+        use rein_protocol::ResumeState;
+
+        meter
+            .schedules()
+            .await
+            .expect("read schedules")
+            .iter()
+            .any(|schedule| {
+                matches!(
+                    schedule.state,
+                    ResumeState::Scheduled | ResumeState::Waiting
+                )
+            })
+    }
+
+    /// The next start's thread manager over the same journal and ledger.
+    async fn reopen(
+        &self,
+        harness: rein_harness::FakeHarness,
+        clock: Option<Arc<dyn crate::threads::Clock>>,
+    ) -> (Arc<crate::threads::ThreadManager>, WorkflowService) {
+        use super::ManagerAgentHost;
+
+        let manager = Managed::manager_with_clock(harness, Arc::clone(&self.journal), clock).await;
+        manager.set_meter(Arc::clone(&self.meter));
+        manager.resync_meter_state().await;
+        let restarted = self
+            .managed
+            .service
+            .restarted_with_agents_for_tests(
+                self.managed._dir.path(),
+                Arc::new(ManagerAgentHost::new(Arc::clone(&manager), Managed::host())),
+            )
+            .await;
+        (manager, restarted)
+    }
+}
+
+/// The stop above, then a shutdown and a reopen past the limit's reset. The
+/// restarted daemon's first tick finds the schedule overdue, but Workflows
+/// has cancelled it before the ticker started, so the cancelled work is never
+/// delivered.
+#[tokio::test]
+async fn an_overdue_resume_of_a_cancelled_step_never_reaches_the_harness() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::{HarnessKind, ResumeState};
+
+    let stopped = StoppedAtLimit::new().await;
+    stopped.managed.service.drop_drivers_for_tests();
+    stopped.managed.manager.shutdown().await;
+
+    let (harness, sends) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_send_count();
+    let (manager, restarted) = stopped
+        .reopen(harness, Some(Arc::new(Ahead(chrono::Duration::hours(2)))))
+        .await;
+    // In the daemon's order; the tick is the ticker's first.
+    restarted.start_ticker_after_held_turns(&manager).await;
+    manager.tick_now().await;
+    restarted.start();
+    manager.continue_restarted_threads().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        sends.get(),
+        0,
+        "the cancelled step's work reached the harness after the restart"
+    );
+    let schedules = stopped.meter.schedules().await.expect("read schedules");
+    assert!(
+        schedules
+            .iter()
+            .all(|schedule| schedule.state == ResumeState::Cancelled),
+        "the cancelled step's resume was not cancelled: {schedules:#?}"
+    );
+    assert!(
+        !manager
+            .thread_turn_state(&stopped.thread)
+            .await
+            .expect("thread")
+            .resume_armed
+    );
+    assert_eq!(
+        restarted.run(&stopped.first).await.unwrap().summary.status,
+        WorkflowRunStatus::Cancelled
+    );
+}
+
+/// The stop above, then a crash: no thread manager shutdown records the
+/// turn's end, and the restore leaves a turn paused at a limit as it was. Once
+/// the resume is cancelled and nothing runs the turn, the stop settles, its
+/// row clears and the queued run starts.
+#[tokio::test]
+async fn a_crash_during_a_stop_at_a_limit_never_holds_the_slot() {
+    use rein_harness::FakeHarness;
+    use rein_protocol::HarnessKind;
+
+    let stopped = StoppedAtLimit::new().await;
+    let second = stopped.managed.start().await;
+    // The crash: the workflow drivers vanish and the thread manager is never
+    // shut down, so the journal has no end for the step's turn.
+    stopped.managed.service.drop_drivers_for_tests();
+
+    let (harness, _continued) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let (manager, restarted) = stopped.reopen(harness, None).await;
+    restarted.start_ticker_after_held_turns(&manager).await;
+    restarted.start();
+    manager.continue_restarted_threads().await;
+
+    wait_for(&restarted, &second, "the queued run", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
+    assert!(
+        restarted
+            .store_for_tests()
+            .pending_stops()
+            .await
+            .expect("read stops")
+            .is_empty(),
+        "the settled stop is still saved"
+    );
+    assert!(
+        !manager
+            .thread_turn_state(&stopped.thread)
+            .await
+            .expect("thread")
+            .resume_armed,
+        "the cancelled step's resume is still armed"
     );
 }
