@@ -18,8 +18,8 @@ Open **Settings → Window capture** in the rein desktop app and turn on **Captu
   the other way round, while capture is on no command can be rebound onto its chord, and
   **Reset** moves a command whose default it is to its next shortcut. If another app already
   holds the chord, Settings says so; pick another. If rein ever cannot release an earlier
-  shortcut, Settings says so, even with capture off: it does nothing, but its keys may stay taken
-  until you restart rein. On Windows, Ctrl+Alt is AltGr on many
+  shortcut, Settings says so, even with capture off and alongside a shortcut another app holds:
+  it does nothing, but its keys may stay taken until you restart rein. On Windows, Ctrl+Alt is AltGr on many
   keyboard layouts, so the default can block a character you type (`Ctrl+Shift+Alt+C` is
   AltGr+Shift+C, "Ć" on a Polish layout); Settings says so next to the shortcut, and a chord
   without Alt avoids it.
@@ -73,13 +73,16 @@ window's title, then the text.
   hidden tab's name. Read the file in the draft before sending if that matters.
 - The text must come from the window in the picture: the same app, the same window, the same
   full title and the same frame, checked before and after the text is read. If you switch tabs
-  while it is read, the window has no title, or another window of the app has the same title,
-  rein attaches only the picture. Two tabs with exactly the same title cannot be told apart this
-  way.
+  while it is read, the window has no title, another window of the app has the same title, or
+  rein cannot list the app's other windows to check, rein attaches only the picture. Two tabs
+  with exactly the same title cannot be told apart this way.
 
 - It is bounded: at most 40,000 characters and 6,000 accessibility nodes, about a second and a
-  half, and per-call timeouts for apps that answer slowly. Whatever was read by then is kept and
-  the file says it was cut short.
+  half, and per-call timeouts for apps that answer slowly. rein asks for one element at a time
+  and checks the time between calls, so it stops asking the app once the time is up. Whatever
+  was read by then is kept and the file says it was cut short. While a slow app's text is still
+  being read, the next capture attaches only the picture rather than read a second time beside
+  it.
 - Not every app shares its text (many games, some editors and terminals share little). When an
   app shares none, or does not answer in time, only the picture is attached and the note says
   so.

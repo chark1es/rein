@@ -11743,7 +11743,9 @@ connected to several computers, so "the active draft" also has to mean one compu
   flag is an ordinary launch, and no deep link can trigger a capture;
 - on macOS and Windows a chord is forgotten only once unregistering it worked
   (`lifecycle::ShortcutSlot`); one the OS will not release stays tracked, is retried, and is
-  reported ("restart rein to free its keys", shown in Settings even with capture off), and every
+  reported ("restart rein to free its keys", shown in Settings even with capture off, and beside
+  a taken new chord rather than hidden by it: `CaptureStatus.shortcut_stuck` is its own field,
+  `lifecycle::ShortcutReport`), and every
   OS callback carries its registration's generation, so a callback from a replaced or dropped
   registration does nothing. global-hotkey 0.8.0 on macOS drops its handle before it asks the OS
   to unregister, so there a retry would "succeed" without releasing anything: a failed unregister
@@ -11773,8 +11775,10 @@ connected to several computers, so "the active draft" also has to mean one compu
     10.6; a failure drops the text), `AXTitle` and its AX frame, and still the app's focused
     window; on Windows the HWND's owner, text and rect, and the UIA root's native handle. A
     change (a tab switch mid-walk), a missing title, another window of the app with the same
-    title, or any lookup that fails drops all of the text and keeps the picture. Two tabs with
-    exactly the same title remain indistinguishable;
+    title, or any lookup that fails drops all of the text and keeps the picture. A window list
+    the OS could not give (`EnumWindows` failing, no or a failed `AXWindows`) is such a failed
+    lookup, never "no other window" (`reader::same_title_count`). Two tabs with exactly the same
+    title remain indistinguishable;
   - **classify before reading.** Each element is classified before any of its strings is
     collected (`reader::classify_ax`, `reader::classify_uia`). A secure field
     (`CurrentIsPassword`, `AXSecureTextField` role or subrole) and an element whose
@@ -11787,8 +11791,13 @@ connected to several computers, so "the active draft" also has to mean one compu
     gives its labels (an `AXStaticText`'s value is its label, as a UIA element's name is).
   Each walk runs on its own thread through one pure collector (`text.rs`) with a node, character,
   depth and time budget, plus per-call timeouts (`AXUIElementSetMessagingTimeout`, UIA connection
-  and transaction timeouts). The view waits at most the budget plus half a second; a slow app
-  gives the picture alone;
+  and transaction timeouts). The walk keeps to the deadline: children are fetched one at a time
+  (`AXUIElementCopyAttributeValues` for one index, UIA `GetFirstChildElement` and
+  `GetNextSiblingElement`) and classified only when the walk reaches them, and the collector is
+  asked between native calls (`TextCollector::alive`), so nothing more is asked of the app once
+  the time is up. One walk runs at a time per platform (`reader::OneWalk`): a capture that comes
+  while a slow app's walk is still running attaches the picture alone rather than start a second.
+  The view waits at most the budget plus half a second; a slow app gives the picture alone;
 - permissions: macOS Screen Recording and Accessibility state, their prompts, and their System
   Settings panes. Windows and Wayland need none.
 
@@ -11826,7 +11835,12 @@ project pick there**. The pick is what the chooser says it picked, never inferre
 (the chooser closing and Add project opening are two separate updates, and other screens change
 presets): `features/newThread/chooserOutcome.ts` carries one decision per opening of the chooser,
 `picked` with the draft's preset object, `adding`, or `dismissed`, the first one winning, and
-`closeAddProject` reports the draft "Add project…" continued into, or none. A draft another
+`closeAddProject` reports the draft "Add project…" continued into, or none. Each Add project
+opening is numbered (`openAddProject` reports `addOpened`, `closeAddProject` reports `added` for
+that opening), and every way the dialog closes, its lazy loading and failed frames included, goes
+through `closeAddProject`. A capture continues only through the first opening after `adding`; a
+later, separate opening (the sidebar's) ends the wait, and the pending "Add project…" continuation
+(`continueAfterAdd`) belongs to that one opening too, so a later add never opens a draft for it. A draft another
 screen opens over the chooser closes it as a dismissal, since only the chooser's own picks run
 inside `whilePicking`. The capture attaches only once the picked draft's slot shows that
 selection's own host and folder and can take files. The draft's first, disabled render, a
