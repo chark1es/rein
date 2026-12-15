@@ -39,6 +39,7 @@ pub mod connect;
 pub mod forge;
 mod fs;
 mod git_actions;
+mod goals;
 mod guest;
 mod harness;
 mod harness_setup;
@@ -84,6 +85,10 @@ pub use blob::{
     MessageImageUnavailable, UploadState, UploadTicket,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
+pub use goals::{
+    GOAL_OBJECTIVE_MAX, GOAL_TURN_CAP, GoalCommand, GoalDriver, GoalHalt, GoalStatus, GoalSupport,
+    ThreadGoal,
+};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
     DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,

@@ -35,6 +35,7 @@ mod attachments;
 mod claude_code;
 mod codex;
 pub mod commands;
+mod goals;
 mod controls;
 mod fake;
 mod homes;
@@ -82,6 +83,7 @@ pub use fake::{
     SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
     SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
 };
+pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
@@ -398,6 +400,12 @@ pub enum HarnessEvent {
         status: TurnStatus,
         /// Final usage for the turn.
         usage: Usage,
+    },
+    /// The harness's own goal feature reported a change (ADR-144). Only
+    /// Claude Code, whose CLI runs `/goal` itself, sends it.
+    Goal {
+        /// What changed.
+        report: NativeGoalReport,
     },
     /// A transport, protocol or harness failure.
     ///

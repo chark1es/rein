@@ -506,6 +506,11 @@ impl ClaudeStreamParser {
             "compact_boundary" => {
                 events.extend(self.on_compaction(frame.compact_metadata.as_ref()));
             }
+            "informational" => {
+                if let Some(report) = frame.content.as_deref().and_then(super::goal::from_system) {
+                    events.push(HarnessEvent::Goal { report });
+                }
+            }
             "permission_denied" => {
                 let tool_name = frame.tool_name.unwrap_or_else(|| "tool".into());
                 if let Some(tool_use_id) = frame.tool_use_id {
@@ -665,6 +670,12 @@ impl ClaudeStreamParser {
                 .join("\n");
             let text = text.trim();
             if text.is_empty() {
+                return events;
+            }
+            // `/goal` answers with a synthetic reply too; it is the goal
+            // changing, not an error (ADR-144).
+            if let Some(report) = super::goal::from_reply(text) {
+                events.push(HarnessEvent::Goal { report });
                 return events;
             }
             if let Some(signal) = limit::detect_limit(text, Utc::now()) {
@@ -838,6 +849,18 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
 
+        // The goal's Stop hook found it unmet and keeps the agent working
+        // (ADR-144).
+        if frame.is_synthetic && !frame.is_replay {
+            let text = match &frame.message.content {
+                Value::String(text) => text.clone(),
+                Value::Array(blocks) => blocks.iter().filter_map(block_text).collect(),
+                _ => String::new(),
+            };
+            if let Some(report) = super::goal::from_hook_feedback(&text) {
+                return vec![HarnessEvent::Goal { report }];
+            }
+        }
         let blocks = match frame.message.content {
             Value::Array(blocks) => blocks,
             Value::Null => return Vec::new(),
@@ -1180,6 +1203,9 @@ struct SystemFrame {
     tool_use_id: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    /// On `informational`: the line the CLI shows.
+    #[serde(default)]
+    content: Option<String>,
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
@@ -1251,6 +1277,10 @@ struct UserFrame {
     /// Set on the CLI's echo of a user frame rein wrote.
     #[serde(default, rename = "isReplay")]
     is_replay: bool,
+    /// Set on a message the CLI wrote itself, such as a Stop hook's
+    /// feedback.
+    #[serde(default, rename = "isSynthetic")]
+    is_synthetic: bool,
 }
 
 /// Whether a replayed user frame is a control request's local command output

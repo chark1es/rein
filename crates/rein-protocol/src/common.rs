@@ -1059,6 +1059,14 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<SuggestedPrompt>")]
     pub suggested_prompt: Option<Box<SuggestedPrompt>>,
+    /// The thread's goal (ADR-144): set with `/goal`, kept until cleared,
+    /// including after it is met. An older daemon never sends it.
+    ///
+    /// Boxed, like `pull_request`, so the summary (and the `ThreadUpserted`
+    /// event) stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<crate::ThreadGoal>")]
+    pub goal: Option<Box<crate::ThreadGoal>>,
 }
 
 /// Longest thread group id, in bytes (ADR-145).
@@ -1753,6 +1761,7 @@ mod tests {
             continue_after_restart: true,
             group: None,
             suggested_prompt: None,
+            goal: None,
         }
     }
 

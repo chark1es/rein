@@ -70,6 +70,7 @@ use crate::{
 };
 
 mod background;
+mod goal;
 mod limit;
 pub(crate) mod process;
 mod protocol;

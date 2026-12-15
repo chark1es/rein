@@ -308,6 +308,8 @@ pub struct ThreadMeta {
     pub restart: RestartRecord,
     /// The thread group this thread is in (ADR-145), with when it joined.
     pub group: Option<rein_protocol::ThreadGroupRef>,
+    /// The thread's goal (ADR-144), kept until the person clears it.
+    pub goal: Option<rein_protocol::ThreadGoal>,
 }
 
 /// What restarts of rein left on a thread (ADR-117).
@@ -1875,7 +1877,8 @@ impl SqliteJournal {
                 claimed_json   TEXT NOT NULL DEFAULT '[]',
                 previous_harnesses_json TEXT NOT NULL DEFAULT '[]',
                 side_chat_of   TEXT,
-                group_json     TEXT
+                group_json     TEXT,
+                goal_json      TEXT
             )",
         )
         .execute(&self.pool)
@@ -1917,6 +1920,7 @@ impl SqliteJournal {
                 ("side_chat_of", "TEXT"),
                 ("restart_json", "TEXT"),
                 ("group_json", "TEXT"),
+                ("goal_json", "TEXT"),
             ],
         )
         .await?;
@@ -2599,6 +2603,7 @@ struct ThreadRowValues {
     side_chat_of: Option<String>,
     restart_json: Option<String>,
     group_json: Option<String>,
+    goal_json: Option<String>,
 }
 
 impl ThreadRowValues {
@@ -2654,6 +2659,7 @@ impl ThreadRowValues {
                 .then(|| serde_json::to_string(&meta.restart))
                 .transpose()?,
             group_json: meta.group.as_ref().map(serde_json::to_string).transpose()?,
+            goal_json: meta.goal.as_ref().map(serde_json::to_string).transpose()?,
         })
     }
 
@@ -2665,8 +2671,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json, goal_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -2704,7 +2710,8 @@ impl ThreadRowValues {
             previous_harnesses_json = excluded.previous_harnesses_json,
             side_chat_of = excluded.side_chat_of,
             restart_json = excluded.restart_json,
-            group_json = excluded.group_json",
+            group_json = excluded.group_json,
+            goal_json = excluded.goal_json",
         )
         .bind(&self.thread_id)
         .bind(&self.host)
@@ -2745,6 +2752,7 @@ impl ThreadRowValues {
         .bind(&self.side_chat_of)
         .bind(&self.restart_json)
         .bind(&self.group_json)
+        .bind(&self.goal_json)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -3147,7 +3155,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json, goal_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -3276,6 +3284,12 @@ impl Journal for SqliteJournal {
                 // An older daemon's row has no column, so no group (ADR-145).
                 group: row
                     .try_get::<Option<String>, _>("group_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok()),
+                // An older daemon's row has no column, so no goal (ADR-144).
+                goal: row
+                    .try_get::<Option<String>, _>("goal_json")
                     .ok()
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok()),
@@ -5685,6 +5699,7 @@ mod tests {
             waits: Vec::new(),
             title_generating: false,
             suggested_prompt: None,
+            goal: None,
             previous_harnesses: Vec::new(),
             side_chat_of: None,
             pull_request: None,
