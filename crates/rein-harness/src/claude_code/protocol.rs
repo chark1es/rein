@@ -407,7 +407,28 @@ impl ClaudeStreamParser {
         {
             self.background.note_prompt_echo();
         }
-        let mut events = if root_output {
+        // `/goal` answers rein's prompt with a reply of its own and no echo of
+        // the prompt, so that reply opens the prompt's turn (ADR-144).
+        let goal_reply = match &frame {
+            Frame::Assistant(frame) => {
+                frame.parent_tool_use_id.is_none()
+                    && frame.message.model.as_deref() == Some("<synthetic>")
+                    && super::goal::from_reply(
+                        &frame
+                            .message
+                            .content
+                            .iter()
+                            .filter_map(block_text)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                    .is_some()
+            }
+            _ => false,
+        };
+        let mut events = if goal_reply {
+            self.background.answered_without_echo(Utc::now())
+        } else if root_output {
             self.background.root_output(Utc::now())
         } else {
             Vec::new()
@@ -1788,9 +1809,20 @@ mod tests {
     #[test]
     fn a_goal_reply_is_a_goal_change_not_an_error() {
         let mut parser = ClaudeStreamParser::new();
+        // An earlier prompt was echoed, so this session echoes prompts; the
+        // `/goal` prompt that follows is answered without an echo, and its
+        // reply must still be that prompt's turn, not one Claude started.
+        parser.note_prompt_sent();
+        parser.push_line(
+            r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"hi"}}"#,
+        );
+        parser.push_line(r#"{"type":"result","subtype":"success","is_error":false}"#);
+        parser.note_prompt_sent();
+        let started = parser.prompt_turns_started();
         let events = parser.push_line(
             r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Goal set: all tests pass"}]},"parent_tool_use_id":null}"#,
         );
+        assert_eq!(parser.prompt_turns_started(), started + 1);
         assert_eq!(
             events,
             vec![HarnessEvent::Goal {
