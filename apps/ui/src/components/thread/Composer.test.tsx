@@ -3368,6 +3368,85 @@ describe("Thread goals (ADR-144)", () => {
     );
   });
 
+  it("sends /goal once on a double Enter and keeps words typed while the computer answers", async () => {
+    // GPT P0: the goal send is guarded like any send.
+    let answer: (value: unknown) => void = () => {};
+    const requests: Array<{ type: string }> = [];
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      requests.push(request);
+      if (request.type === "list_harness_commands") {
+        return { type: "harness_commands", commands: [], goals: { driver: "rein", pause: true } };
+      }
+      if (request.type === "thread_goal") {
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      }
+      throw new Error(`unexpected ${request.type}`);
+    });
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "/goal all relay tests pass");
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const goalRequests = () => requests.filter((request) => request.type === "thread_goal");
+    await waitFor(() => expect(goalRequests()).toHaveLength(1));
+    // The person goes on typing while the computer answers.
+    typeInto(input, "then tidy the docs");
+    fireEvent.keyDown(input, { key: "Enter" });
+    answer({ type: "thread_goal", goal: activeGoal });
+    await waitFor(() => expect(input.value).toBe("then tidy the docs"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("then tidy the docs");
+    expect(goalRequests()).toHaveLength(1);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps /goal in the box and sends nothing when the computer cannot be asked", async () => {
+    // GPT P1: a failed lookup never turns a control into a chat message.
+    const requests: Array<{ type: string }> = [];
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      requests.push(request);
+      throw new Error("the computer did not answer");
+    });
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "/goal pause");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(requests.some((request) => request.type === "list_harness_commands")).toBe(true),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("/goal pause");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(requests.some((request) => request.type === "thread_goal")).toBe(false);
+  });
+
+  it("sends a known goal's controls to its computer without a command list", async () => {
+    const requests: Array<{ type: string; command?: unknown }> = [];
+    mock.request.mockImplementation(async (request: { type: string; command?: unknown }) => {
+      requests.push(request);
+      if (request.type === "thread_goal") return { type: "thread_goal", goal: activeGoal };
+      throw new Error("the command list is unavailable");
+    });
+    renderComposer({ harness: "codex", goal: activeGoal });
+    const input = textarea();
+    typeInto(input, "/goal pause");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(requests).toContainEqual(
+        expect.objectContaining({ type: "thread_goal", command: { kind: "pause" } }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("offers Resume on a stopped goal and says why, and no pause on Claude Code's own goal", () => {
     answerGoals({ driver: "rein", pause: true });
     const { unmount } = renderComposer({

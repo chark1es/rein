@@ -37,15 +37,26 @@ describe("parseGoalCommand (ADR-144)", () => {
   });
 
   it("leaves other text and computers without goals to the ordinary send", async () => {
-    const thread = { thread_id: "thr_1" } as Parameters<typeof sendAsGoal>[0];
+    const thread = { thread_id: "thr_1", harness: "codex" } as Parameters<typeof sendAsGoal>[0];
     expect(await sendAsGoal(thread, "hello", async () => ({ driver: "rein", pause: true }))).toBe(
       "none",
     );
     expect(await sendAsGoal(thread, "/goal ship", async () => null)).toBe("none");
-    expect(
-      await sendAsGoal(thread, "/goal ship", async () => {
-        throw new Error("offline");
-      }),
-    ).toBe("none");
+  });
+
+  it("keeps the draft when the computer cannot be asked, and never sends a control as words", async () => {
+    // GPT P1: a lookup that fails is not "no goals here".
+    const thread = { thread_id: "thr_1", harness: "codex" } as Parameters<typeof sendAsGoal>[0];
+    const offline = async () => {
+      throw new Error("offline");
+    };
+    expect(await sendAsGoal(thread, "/goal ship", offline)).toBe("kept");
+    expect(await sendAsGoal(thread, "/goal pause", offline)).toBe("kept");
+    // A computer without goals: pause and resume are refused, not sent.
+    expect(await sendAsGoal(thread, "/goal pause", async () => null)).toBe("kept");
+    expect(await sendAsGoal(thread, "/goal resume", async () => null)).toBe("kept");
+    // Claude Code runs its own `/goal`, so show and clear still reach it.
+    const claude = { ...thread, harness: "claude_code" } as Parameters<typeof sendAsGoal>[0];
+    expect(await sendAsGoal(claude, "/goal clear", async () => null)).toBe("none");
   });
 });

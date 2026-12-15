@@ -358,6 +358,48 @@ describe("TurnBlock", () => {
   });
 });
 
+describe("Goal prompts (ADR-144)", () => {
+  it("show as rein's, on one line, with no Edit from here", () => {
+    const markup = renderToStaticMarkup(
+      <TurnBlock
+        turn={{
+          ...userOnlyTurn("completed"),
+          items: [
+            {
+              kind: "message",
+              itemId: "item_goal_0190abc_0190def",
+              role: "user",
+              text: "Continue working toward the goal (turn 3 of 20): ship it\n\nEnd your reply with GOAL MET.",
+              attachments: [],
+              streaming: false,
+            },
+            {
+              kind: "message",
+              itemId: "item_reply",
+              role: "assistant",
+              text: "Fixed the retry.",
+              attachments: [],
+              streaming: false,
+            },
+          ],
+        }}
+        turns={[]}
+        threadId="thread_1"
+        summary={summary}
+        onReply={() => {}}
+        onEditFromHere={() => {}}
+      />,
+    );
+    expect(markup).toContain("q-goal-prompt");
+    expect(markup).toContain("Continue working toward the goal (turn 3 of 20): ship it");
+    expect(markup).not.toContain("q-bubble");
+    expect(markup).not.toContain("Edit from here");
+    // The instructions after the first line wait behind the toggle.
+    expect(markup).not.toContain("End your reply with GOAL MET.");
+    expect(markup).toContain("Show prompt");
+  });
+});
+
 describe("Edit from here", () => {
   it("sits under a sent message and names the message it would rewind", () => {
     const onEdit = vi.fn();

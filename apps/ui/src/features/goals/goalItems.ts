@@ -8,6 +8,6 @@
  * daemon names each one `item_goal_<goal>_<id>`, so it is shown as rein's,
  * not as the person's message.
  */
-export function isGoalPromptItem(itemId: string): boolean {
-  return itemId.startsWith("item_goal_");
+export function isGoalPromptItem(itemId: string | undefined): boolean {
+  return itemId?.startsWith("item_goal_") === true;
 }

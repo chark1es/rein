@@ -1,6 +1,6 @@
+import { isGoalPromptItem } from "@/features/goals/goalItems";
 import type { ThreadSummary } from "@/gen";
 import type { ThreadLog } from "@/lib/store/projection";
-import { isGoalPromptItem } from "@/features/goals/goalItems";
 
 /**
  * Prompt recall reads the thread's own user messages, so it works on every
