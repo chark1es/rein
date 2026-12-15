@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { CircleAlertIcon, FileTextIcon, PencilIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -10,7 +10,7 @@ import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { LazyImageAnnotator } from "./LazyMedia";
 import { describeUploadFailure, formatBytes } from "./upload";
-import type { AttachmentDraft } from "./use-attachments";
+import { type AttachmentDraft, takeAnnotateRequest } from "./use-attachments";
 import { useBlobUrl } from "./use-blob";
 
 function progressPercent(task: AttachmentDraft): number {
@@ -91,6 +91,10 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
   const percent = progressPercent(task);
   const busy = !task.invalid && task.snapshot.phase !== "done" && task.snapshot.phase !== "failed";
   const editable = canAnnotate(task);
+  // The browser adds a screenshot and asks for the editor on it (ADR-148).
+  useEffect(() => {
+    if (editable && takeAnnotateRequest(task.key)) setEditing(true);
+  });
 
   return (
     <div

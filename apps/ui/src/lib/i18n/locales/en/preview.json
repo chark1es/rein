@@ -68,6 +68,7 @@
       "notPermitted": "This device was paired without terminal access, which opening a server needs. Pair it again with terminal access.",
       "discoveryOff": "Server discovery is off on this computer (REIN_PORT_DISCOVERY=0).",
       "unsupportedOs": "rein can’t list listening ports on this computer’s operating system."
-    }
+    },
+    "https": "This link is https://localhost:{{port}}. Another computer's localhost opens here over plain http only; open http://localhost:{{port}} instead."
   }
 }

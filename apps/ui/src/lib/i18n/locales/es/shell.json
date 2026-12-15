@@ -410,6 +410,10 @@
       "message": "Este ordenador todavía no puede mostrar servidores de desarrollo.",
       "hint": "Actualiza rein en ese ordenador para abrir los servidores que inician sus hilos."
     },
+    "browserAgentUnsupported": {
+      "message": "Este ordenador todavía no puede dejar que sus agentes usen este navegador.",
+      "hint": "Actualiza rein en ese ordenador para que sus agentes puedan usar el navegador."
+    },
     "machineAppearanceUnsupported": {
       "message": "Este ordenador todavía no puede guardar un color.",
       "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."

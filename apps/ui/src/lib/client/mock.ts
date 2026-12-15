@@ -2454,6 +2454,8 @@ class MockDaemon {
   /** Settings → Labs → Rewind files with Edit from here, off by default. */
   private rewindFilesEnabled = false;
   private gitForkPrs = false;
+  /** Demo mode's Labs → Agent browser access (ADR-148). */
+  private browserAgentAccess = false;
   private appearance: MachineAppearance = { color: null };
   private accountLimitsInterval: AccountLimitsInterval = "five_minutes";
   private usagePriceOverrides: Record<string, ModelPriceOverride> = {};
@@ -2992,6 +2994,7 @@ class MockDaemon {
           memory: true,
           usage_model_merges: true,
           local_servers: true,
+          browser_agent: true,
           devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
           // The mock machine was started by hand, so it says to update it
@@ -4046,6 +4049,21 @@ class MockDaemon {
       case "local_servers":
         this.handleLocalServers(frame.id, body.request);
         return;
+      case "browser": {
+        // Demo mode's setting (ADR-148): its agents have no browser to drive.
+        const request = body.request;
+        if (request.type === "get_settings" || request.type === "set_agent_access") {
+          if (request.type === "set_agent_access") this.browserAgentAccess = request.enabled;
+          this.ok(frame.id, {
+            type: "browser_settings",
+            settings: { agent_access: this.browserAgentAccess },
+            editable: true,
+          });
+        } else {
+          this.ok(frame.id, { type: "ack" });
+        }
+        return;
+      }
       case "devices":
         this.deviceHub.handle(body.request, {
           ok: (response) => this.ok(frame.id, response),

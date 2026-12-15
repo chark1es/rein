@@ -12,8 +12,8 @@ import {
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
-
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previewLink";
+import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
@@ -146,7 +146,13 @@ export function markdownComponents(interceptHtmlLinks: boolean): Components {
                   event.preventDefault();
                   openPreview(preview);
                 }
-              : undefined
+              : interceptHtmlLinks && href && isLocalLink(href)
+                ? (event) => {
+                    // The thread's computer's page opens inside rein (ADR-148).
+                    if (!previewLinkOpens(event)) return;
+                    if (openLocalLink(href)) event.preventDefault();
+                  }
+                : undefined
           }
         >
           {children}
