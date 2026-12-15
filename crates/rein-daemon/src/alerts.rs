@@ -259,6 +259,14 @@ pub fn is_waiting(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
 }
 
+/// Whether a thread with no turn running still waits on the person: a
+/// subagent's card or approval it shows outlives its turns (ADR-151), and
+/// the daemon's one model of open waits keeps its hand up.
+pub fn holds_a_hand(summary: &ThreadSummary) -> bool {
+    summary.active_turn_id.is_none()
+        && summary.agent_state == rein_protocol::AgentState::AwaitingApproval
+}
+
 /// Which alertable state a provider pause is, if any.
 ///
 /// Auto-resume means the daemon will continue by itself, so the person is not
@@ -943,10 +951,14 @@ impl AgentAlertService {
                 if state == AgentAlertState::Completed
                     && (self.shows_a_hand(&thread_id).await
                         || match self.manager.as_ref() {
-                            Some(manager) => manager
-                                .thread_summary(&thread_id)
-                                .await
-                                .is_some_and(|summary| is_waiting(&summary)),
+                            Some(manager) => {
+                                manager
+                                    .thread_summary(&thread_id)
+                                    .await
+                                    .is_some_and(|summary| {
+                                        is_waiting(&summary) || holds_a_hand(&summary)
+                                    })
+                            }
                             None => false,
                         })
                 {
@@ -982,8 +994,9 @@ impl AgentAlertService {
             let Some(alerts) = published.get_mut(&summary.thread_id) else {
                 return;
             };
-            // A subagent's card still shown here: the thread waits on it.
-            if !alerts.shown_hands.is_empty() {
+            // A subagent's card or approval still shown here: the thread
+            // waits on it.
+            if !alerts.shown_hands.is_empty() || holds_a_hand(summary) {
                 return;
             }
             if !std::mem::take(&mut alerts.deferred_finish) {
@@ -1788,6 +1801,50 @@ mod tests {
                 AgentAlertState::Input,
                 AgentAlertState::Completed
             ]
+        );
+    }
+
+    /// ADR-151: the daemon keeps a parent's hand up over its finished turn
+    /// while a subagent's approval is shown on it. The phone hears
+    /// "completed" only once the parent stops waiting.
+    #[tokio::test]
+    async fn a_parent_still_holding_a_subagents_hand_completes_after_it() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let parent = ThreadId::new("th_test");
+        let mut held = summary(&parent, None);
+        held.lifecycle.working = false;
+        held.agent_state = rein_protocol::AgentState::AwaitingApproval;
+        let mut lookup = Lookup::default();
+        lookup.summaries.insert(parent.clone(), held.clone());
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, Event::ThreadUpserted(held)).await;
+        let states = || async {
+            recorder
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|activity| activity.state)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states().await, vec![AgentAlertState::Working]);
+        let mut done = summary(&parent, None);
+        done.lifecycle.working = false;
+        observe(&service, Event::ThreadUpserted(done)).await;
+        assert_eq!(
+            states().await,
+            vec![AgentAlertState::Working, AgentAlertState::Completed]
         );
     }
 
