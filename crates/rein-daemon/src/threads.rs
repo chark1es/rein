@@ -6261,7 +6261,7 @@ impl ThreadManager {
     }
 
     /// Names the 1Password reader ACP agents' `op://` values come from.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_one_password(&self, reader: Arc<rein_mcp::references::OnePassword>) {
         let _ = self.inner.one_password.set(reader);
     }
