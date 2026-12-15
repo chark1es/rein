@@ -93,7 +93,10 @@ function startScan(client: ReinClient): Promise<void> {
  * way answers this call too; with `fresh`, the answer comes from a listing
  * that starts after this call, such as after a start or stop.
  */
-export function refreshDevices(client: ReinClient, options: { fresh?: boolean } = {}): Promise<void> {
+export function refreshDevices(
+  client: ReinClient,
+  options: { fresh?: boolean } = {},
+): Promise<void> {
   const running = scans.get(client);
   if (!running) return startScan(client);
   if (!options.fresh) return running;

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
 import { draftForEnvelope } from "@/features/notifications/logic";
 import { NOTIFICATION_DEFAULTS } from "@/features/notifications/settings";
 import type {
@@ -10,8 +11,8 @@ import type {
   ThreadFilter,
   Topic,
 } from "@/gen";
-
 import { setLocalePreference } from "@/lib/i18n";
+import { BinaryKind, encodeBinaryFrame } from "./binary";
 import {
   APP_RESUMED_EVENT,
   CREDENTIALS_CHANGED_EVENT,
@@ -30,8 +31,6 @@ import {
 } from "./frames";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
-import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
-import { BinaryKind, encodeBinaryFrame } from "./binary";
 
 type Reply = (body: ResponseBody) => void;
 

@@ -423,10 +423,7 @@ describe("DevicePanel", () => {
     // It starts: the AVD becomes an emulator serial, still beside the phone.
     fake.view = {
       ...RUNNING,
-      devices: [
-        phone,
-        { ...pixelOff, id: "emulator-5556", state: "running", accepts_input: true },
-      ],
+      devices: [phone, { ...pixelOff, id: "emulator-5556", state: "running", accepts_input: true }],
     };
     await act(async () => {
       await refreshDevices(client);
