@@ -829,7 +829,15 @@ async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
     // GPT P1 r5: an omitted model and the `default` the untouched delegate
     // dialog sends are the same request; an effort or speed chosen
     // explicitly still goes through with either.
-    let cases: [(Option<&str>, Option<&str>, Option<bool>, Option<&str>, bool); 4] = [
+    // (model, effort, fast) asked, then the effort and fast the child gets.
+    type Case<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<bool>,
+        Option<&'a str>,
+        bool,
+    );
+    let cases: [Case; 4] = [
         (None, None, None, None, false),
         (Some("default"), None, None, None, false),
         (
