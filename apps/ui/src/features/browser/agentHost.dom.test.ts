@@ -5,15 +5,24 @@ import type { BrowserAgentSettings, BrowserCallResult, ClientRequest } from "@/g
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
 import type { ConnectionSnapshot } from "@/lib/client/types";
 
+/** The computer in front (its client) and who hears when another comes forward. */
+const app = vi.hoisted(() => ({
+  client: null as unknown,
+  listeners: new Set<() => void>(),
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ isMock: false, sameComputer: true }),
+  getClient: () => app.client ?? { isMock: false, sameComputer: true },
   clientFor: () => ({ isMock: false, sameComputer: true }),
   frontMachine: () => "box",
   sliceFor: () => ({ threads: {} }),
   getState: () => ({ threads: {}, ui: { route: { kind: "inbox" } } }),
   appendToComposer: vi.fn(),
   setPanelTab: vi.fn(),
-  onClientChange: () => () => undefined,
+  onClientChange: (listener: () => void) => {
+    app.listeners.add(listener);
+    return () => app.listeners.delete(listener);
+  },
 }));
 vi.mock("@/features/servers/serversStore", () => ({
   latestServers: () => null,
@@ -26,9 +35,9 @@ vi.mock("@/features/servers/openServer", () => ({
   showForwardedPage: () => () => undefined,
 }));
 
-import { hostForTests } from "./agentHost";
-import type { BrowserBridge } from "./bridge";
-import { closeTab, setBrowserBridgeForTests } from "./controller";
+import { hostForTests, startAgentHost, stopAgentHostForTests } from "./agentHost";
+import type { BrowserBridge, TabEvent } from "./bridge";
+import { closeTab, openTab, setBrowserBridgeForTests } from "./controller";
 import { getTabs, resetTabs } from "./tabs";
 
 type Browser = Extract<ClientRequest, { type: "browser" }>["request"];
@@ -104,13 +113,21 @@ function fakeClient(on: { value: boolean }) {
   };
 }
 
-function nativeBridge() {
+function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
   const opened: string[] = [];
+  const closed: string[] = [];
+  const listeners = new Set<(event: TabEvent) => void>();
   const bridge: BrowserBridge = {
     kind: "native",
     capabilities: async () => ({ supported: true, screenshots: true, private_tabs: true }),
-    open: async (tab) => {
+    open: async (tab, url) => {
       opened.push(tab);
+      // A shell whose pages load (else each open stays settling).
+      if (loads) {
+        queueMicrotask(() => {
+          for (const listener of listeners) listener({ kind: "loaded", tab, url });
+        });
+      }
     },
     policy: async () => undefined,
     layout: async () => undefined,
@@ -120,11 +137,16 @@ function nativeBridge() {
     focus: async () => undefined,
     call: async () => ({ ok: true }),
     screenshot: async () => new Blob([]),
-    close: async () => undefined,
+    close: async (tab) => {
+      closed.push(tab);
+    },
     closeAll: async () => undefined,
-    listen: () => () => undefined,
+    listen: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
-  return { bridge, opened };
+  return { bridge, opened, closed };
 }
 
 const settle = async () => {
@@ -142,6 +164,9 @@ beforeEach(() => {
 afterEach(() => {
   stop?.();
   stop = null;
+  stopAgentHostForTests();
+  app.client = null;
+  app.listeners.clear();
   setBrowserBridgeForTests(undefined);
 });
 
@@ -224,17 +249,71 @@ describe("hosting agents' tabs", () => {
   it("hears nothing from a computer that is no longer in front", async () => {
     const { bridge, opened } = nativeBridge();
     setBrowserBridgeForTests(bridge);
+    const first = fakeClient({ value: true });
+    const second = fakeClient({ value: true });
+    app.client = first.client;
+    // As the Browser tab starts it: the app hosts for the computer in front.
+    startAgentHost();
+    await settle();
+    expect(first.sent.some((request) => request.type === "host" && request.enabled)).toBe(true);
+    // Another computer came to the front.
+    app.client = second.client;
+    for (const listener of [...app.listeners]) listener();
+    await settle();
+    expect(first.listening()).toBe(0);
+    expect(first.sent.at(-1)).toEqual({ type: "host", enabled: false });
+    first.call(OPEN);
+    await settle();
+    expect(opened).toEqual([]);
+    // The one now in front is offered the tabs, and its calls are answered.
+    expect(second.sent.some((request) => request.type === "host" && request.enabled)).toBe(true);
+    second.call(OPEN);
+    await settle();
+    expect(opened).toHaveLength(1);
+  });
+
+  it("closes a session's agent tabs when it ends, so reconnects never fill the app", async () => {
+    const { bridge, opened, closed } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const computer = fakeClient({ value: true });
+    // The person's own tab stays through every reconnect.
+    const mine = openTab("t1", "example.com", { machine: "box" });
+    if (!mine.ok) throw new Error("open");
+    stop = hostForTests(computer.client, "box");
+    await settle();
+    for (let i = 0; i < 14; i += 1) {
+      computer.call({ ...OPEN, callId: 100 + i });
+      await settle();
+      expect(computer.replies.at(-1)).toEqual({
+        callId: 100 + i,
+        result: expect.objectContaining({ result: "ok" }),
+      });
+      // The connection drops; the computer forgets this host's tabs.
+      computer.status("offline");
+      computer.ready();
+      await settle();
+    }
+    expect(getTabs().tabs.map((tab) => tab.id)).toEqual([mine.tabId]);
+    // Every agent's page the shell opened was closed again.
+    for (const tab of opened.filter((tab) => tab !== mine.tabId)) expect(closed).toContain(tab);
+  });
+
+  it("closes an agent's tab whose page is still opening when the session ends", async () => {
+    const { bridge, opened, closed } = nativeBridge();
+    setBrowserBridgeForTests(bridge);
     const computer = fakeClient({ value: true });
     stop = hostForTests(computer.client, "box");
     await settle();
-    // Another computer came to the front.
-    stop();
-    stop = null;
-    expect(computer.listening()).toBe(0);
-    expect(computer.sent.at(-1)).toEqual({ type: "host", enabled: false });
     computer.call(OPEN);
     await settle();
-    expect(opened).toEqual([]);
+    expect(getTabs().tabs).toHaveLength(1);
+    // The setting is turned off on another device before the page loaded.
+    computer.changed({ agent_access: false });
+    await settle();
+    expect(getTabs().tabs).toEqual([]);
+    expect(opened).toHaveLength(1);
+    expect(closed).toContain(opened[0]);
+    expect(computer.replies.at(-1)?.result).toMatchObject({ result: "err", code: "no_tab" });
   });
 
   it("tells the computer when the person closes an agent's tab", async () => {
