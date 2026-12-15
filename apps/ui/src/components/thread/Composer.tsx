@@ -24,11 +24,11 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
-import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
-import { useHarnessModels } from "@/features/models/modelStore";
 import { loadHarnessCommandList } from "@/features/composer/menuSources";
 import { GoalChip } from "@/features/goals/GoalChip";
 import { sendAsGoal } from "@/features/goals/goals";
+import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
+import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import {
   clampToLines,

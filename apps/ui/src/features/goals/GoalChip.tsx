@@ -58,7 +58,7 @@ export function GoalChip({
       {pausable && goal.status === "active" ? (
         <button
           type="button"
-          className="q-ibtn"
+          className="q-ibtn q-goal-btn"
           disabled={off}
           onClick={() => void run({ kind: "pause" })}
           aria-label={t("goal.pause")}
@@ -70,7 +70,7 @@ export function GoalChip({
       {pausable && (goal.status === "paused" || goal.status === "stopped") ? (
         <button
           type="button"
-          className="q-ibtn"
+          className="q-ibtn q-goal-btn"
           disabled={off}
           onClick={() => void run({ kind: "resume" })}
           aria-label={t("goal.resume")}
@@ -81,7 +81,7 @@ export function GoalChip({
       ) : null}
       <button
         type="button"
-        className="q-ibtn"
+        className="q-ibtn q-goal-btn"
         disabled={off}
         onClick={() => void run({ kind: "clear" })}
         aria-label={t("goal.clear")}

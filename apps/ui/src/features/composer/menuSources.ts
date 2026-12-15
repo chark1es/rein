@@ -5,7 +5,7 @@
  * instant, and concurrent opens share one request.
  */
 import { useEffect, useState } from "react";
-
+import { goalCommandRow } from "@/features/goals/goals";
 import type {
   ClientRequest,
   ForgePrSummary,
@@ -15,7 +15,6 @@ import type {
   HostId,
   ResponseBody,
 } from "@/gen";
-import { goalCommandRow } from "@/features/goals/goals";
 import { setBounded } from "@/lib/boundedMap";
 import { getClient } from "@/lib/store/appStore";
 

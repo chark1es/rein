@@ -1749,7 +1749,7 @@ body {
 .q-goal[data-status="met"] .obj {
   color: var(--fg-3);
 }
-.q-goal .q-ibtn {
+.q-goal-btn {
   width: 24px;
   height: 24px;
 }

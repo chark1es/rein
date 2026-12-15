@@ -3368,7 +3368,12 @@ class MockDaemon {
       case "thread_goal": {
         const entry = this.threads.get(body.thread_id);
         if (!entry) {
-          this.err(frame.id, "not_found", "That thread is no longer open.", "Reload the thread list.");
+          this.err(
+            frame.id,
+            "not_found",
+            "That thread is no longer open.",
+            "Reload the thread list.",
+          );
           return;
         }
         const support = mockGoalSupport(entry.summary.harness);
