@@ -5086,10 +5086,11 @@ impl ThreadRecord {
     /// still marked working gets a final `stopped` record (ADR-156), written
     /// with this record's next append.
     fn orphan_native_subagents(&mut self, now: DateTime<Utc>) {
-        for (_, (turn_id, mut subagent)) in self.native_live.drain() {
+        for (task_id, (turn_id, mut subagent)) in self.native_live.drain() {
             subagent.status = rein_protocol::NativeSubagentStatus::Stopped;
             subagent.finished_at.get_or_insert(now);
             subagent.activity = None;
+            self.native_scrubs.stopped(&task_id, &subagent);
             self.native_orphans.push((turn_id, subagent));
         }
     }

@@ -87,6 +87,18 @@ impl NativeScrubs {
         shown
     }
 
+    /// Records that the task keyed by its raw `task_id` was stopped without a
+    /// final update from the harness (its session ended). Its fingerprints and
+    /// scrubbed text stay; it now counts as finished, so a full table drops
+    /// it before a task that is still working.
+    pub(super) fn stopped(&mut self, task_id: &str, record: &NativeSubagent) {
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            task.shown.status = record.status;
+            task.shown.finished_at = record.finished_at;
+            task.shown.activity = None;
+        }
+    }
+
     /// Drops one task's fingerprints: the oldest finished one, or else the
     /// oldest.
     fn evict(&mut self) {
@@ -254,5 +266,40 @@ mod tests {
         assert_eq!(scrubs.tasks.len(), MAX_TASKS);
         assert!(!scrubs.tasks.contains_key("t7"));
         assert!(scrubs.tasks.contains_key("t0"));
+    }
+
+    #[test]
+    fn a_task_stopped_with_its_session_counts_as_finished_and_keeps_its_text() {
+        let mut scrubs = NativeScrubs::default();
+        for n in 0..MAX_TASKS {
+            let mut raw = task("x", None);
+            raw.task_id = format!("t{n}");
+            if n == 7 {
+                raw.title = "use hunter2".into();
+                scrubs.scrub(raw, mask("hunter2"));
+            } else {
+                scrubs.scrub(raw, |s| s);
+            }
+        }
+        // t9 finishes normally, later than t7 was last seen.
+        let mut done = task("x", None);
+        done.task_id = "t9".into();
+        done.status = rein_protocol::NativeSubagentStatus::Completed;
+        scrubs.scrub(done, |s| s);
+
+        // t7's session ends: it is stopped without a final update.
+        let mut stopped = scrubs.tasks["t7"].shown.clone();
+        stopped.status = rein_protocol::NativeSubagentStatus::Stopped;
+        stopped.finished_at = Some(Utc::now());
+        scrubs.stopped("t7", &stopped);
+        assert_eq!(scrubs.tasks["t7"].shown.title, "use [redacted]");
+        assert!(scrubs.tasks["t7"].shown.status.is_terminal());
+
+        // A full table drops the oldest finished task, t7, before t9.
+        let mut raw = task("x", None);
+        raw.task_id = "new".into();
+        scrubs.scrub(raw, |s| s);
+        assert!(!scrubs.tasks.contains_key("t7"));
+        assert!(scrubs.tasks.contains_key("t9"));
     }
 }
