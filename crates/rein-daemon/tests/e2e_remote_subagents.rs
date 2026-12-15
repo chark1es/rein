@@ -662,14 +662,23 @@ async fn a_remote_grandchilds_approval_is_answered_from_the_root_after_its_paren
     assert_ne!(on_child, on_root);
 
     // The local child in between ends; the grandchild still waits.
-    b.subagents.cancel(&child.subagent_id).await.expect("stop the child");
-    wait_for(&b.subagents, &child.subagent_id, "the child ended", |view| {
-        view.is_terminal()
-    })
+    b.subagents
+        .cancel(&child.subagent_id)
+        .await
+        .expect("stop the child");
+    wait_for(
+        &b.subagents,
+        &child.subagent_id,
+        "the child ended",
+        |view| view.is_terminal(),
+    )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(resolved(&b.manager, &root, Some(&on_root)).await, 0);
-    assert_eq!(resolved(&b.manager, &child_thread, Some(&on_child)).await, 0);
+    assert_eq!(
+        resolved(&b.manager, &child_thread, Some(&on_child)).await,
+        0
+    );
 
     // Answered from the root: it reaches Studio, and every copy comes down.
     b.manager

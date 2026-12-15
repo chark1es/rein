@@ -3076,7 +3076,11 @@ impl HarnessSession for FakeSession {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((approval_id.to_owned(), decision, option_id.map(str::to_owned)));
+                .push((
+                    approval_id.to_owned(),
+                    decision,
+                    option_id.map(str::to_owned),
+                ));
         }
         self.emit(HarnessEvent::TextDelta {
             text: match option_id {

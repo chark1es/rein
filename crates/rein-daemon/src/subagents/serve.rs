@@ -216,7 +216,10 @@ struct SessionGrantsState {
 impl SessionGrants {
     /// Keeps `family` with this session; false once the session closed.
     fn keep(&self, family: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.closed {
             return false;
         }
@@ -227,7 +230,10 @@ impl SessionGrants {
     /// Ends the session: every family it vouched for closes.
     fn close(&self, inner: &Inner) {
         let families = {
-            let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
             std::mem::take(&mut state.families)
         };
@@ -869,7 +875,9 @@ impl Inner {
             session,
         )?;
         let family = grant.as_ref().map(|grant| grant.family.clone());
-        let setup = self.peer_setup(&folder, spawn.isolation, &subagent_id).await;
+        let setup = self
+            .peer_setup(&folder, spawn.isolation, &subagent_id)
+            .await;
         let (workspace_path, branch, repo, worktree_dir) = match setup {
             Ok(setup) => setup,
             Err(error) => {
@@ -1615,7 +1623,10 @@ mod tests {
             .as_ref()
             .map(|result| result.text.clone())
             .unwrap_or_default();
-        assert!(!said.contains("echo"), "the prompt reached the harness: {said}");
+        assert!(
+            !said.contains("echo"),
+            "the prompt reached the harness: {said}"
+        );
     }
 
     /// The parent's computer revokes the grant after the run was sent but
@@ -1756,7 +1767,11 @@ mod tests {
         .await;
         let state = manager
             .inner
-            .spawn_for_peer(&laptop(), peer_spawn("api", SubagentIsolation::Shared), &SessionGrants::default())
+            .spawn_for_peer(
+                &laptop(),
+                peer_spawn("api", SubagentIsolation::Shared),
+                &SessionGrants::default(),
+            )
             .await
             .expect("spawn");
         let child = state.view.child_thread_id.expect("child");

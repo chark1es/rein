@@ -1007,7 +1007,10 @@ async fn a_root_following_along_sees_the_last_grandchild_finish() {
         .await
         .is_some_and(|view| view.is_terminal())
     {
-        assert!(tokio::time::Instant::now() < deadline, "the child never finished");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never finished"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 

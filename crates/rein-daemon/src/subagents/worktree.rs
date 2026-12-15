@@ -91,7 +91,10 @@ pub fn verify(data_dir: &Path, repo: &Path, dest: &Path) -> Result<(), String> {
     let base = data_dir.join("subagents");
     contained(&base, dest)?;
     if dest.file_name().is_none_or(|name| name != "worktree") {
-        return Err(format!("{} is not a subagent worktree folder", dest.display()));
+        return Err(format!(
+            "{} is not a subagent worktree folder",
+            dest.display()
+        ));
     }
     let wanted = git::norm(dest);
     let snapshot = git::registrations(repo)?;
@@ -99,7 +102,13 @@ pub fn verify(data_dir: &Path, repo: &Path, dest: &Path) -> Result<(), String> {
         .registrations
         .iter()
         .find(|registration| registration.path == wanted)
-        .ok_or_else(|| format!("git has no worktree of {} at {}", repo.display(), dest.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "git has no worktree of {} at {}",
+                repo.display(),
+                dest.display()
+            )
+        })?;
     if registration.prunable {
         return Err(format!(
             "git's worktree at {} is stale: its checkout is no longer there",
@@ -421,7 +430,10 @@ mod tests {
         }));
         assert!(verify(data.path(), repo.path(), &dest).is_err());
         assert!(remove(data.path(), repo.path(), &dest, "rein/sa-one", false).is_err());
-        assert!(dest.join("keep.txt").exists(), "a stranger's folder is kept");
+        assert!(
+            dest.join("keep.txt").exists(),
+            "a stranger's folder is kept"
+        );
         assert!(moved.join("a").exists(), "the moved checkout is untouched");
 
         // A repository of its own at the path, which git would not call
@@ -445,7 +457,11 @@ mod tests {
         let repo = repo_with_a_commit();
         let data = tempfile::tempdir().expect("data");
         for (id, branch, switch) in [
-            (ONE, "rein/sa-one", &["checkout", "-q", "-b", "feature/x"][..]),
+            (
+                ONE,
+                "rein/sa-one",
+                &["checkout", "-q", "-b", "feature/x"][..],
+            ),
             (TWO, "rein/sa-two", &["checkout", "-q", "--detach"][..]),
         ] {
             let dest = worktree_path(data.path(), id).expect("path");
@@ -470,7 +486,10 @@ mod tests {
         let data = tempfile::tempdir().expect("data");
         let dest = worktree_path(data.path(), ONE).expect("path");
         create(repo.path(), &dest, "rein/sa-one").expect("create");
-        git(repo.path(), &["worktree", "lock", dest.to_str().expect("utf-8")]);
+        git(
+            repo.path(),
+            &["worktree", "lock", dest.to_str().expect("utf-8")],
+        );
         let left = remove(data.path(), repo.path(), &dest, "rein/sa-one", false)
             .expect_err("git refuses a locked checkout");
         assert!(left.contains("git would not remove it"), "{left}");

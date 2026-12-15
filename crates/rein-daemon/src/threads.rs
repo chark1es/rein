@@ -11593,7 +11593,12 @@ impl ThreadManager {
                     .map(|subagent| (subagent, pending.provider_id.clone()))
             });
             let decision = pending.map_or(decision, |pending| {
-                decided_by_option(pending.kind, &pending.options, decision, option_id.as_deref())
+                decided_by_option(
+                    pending.kind,
+                    &pending.options,
+                    decision,
+                    option_id.as_deref(),
+                )
             });
             (remote, decision)
         };
@@ -57185,17 +57190,35 @@ mod tests {
         ];
         let decide = |kind, decision, id| decided_by_option(kind, &options, decision, id);
         use ApprovalDecision::{Approve, Cancel, Deny};
-        assert_eq!(decide(ApprovalKind::Command, Approve, Some("decline")), Deny);
-        assert_eq!(decide(ApprovalKind::Command, Approve, Some("cancel")), Cancel);
-        assert_eq!(decide(ApprovalKind::FileChange, Approve, Some("accept")), Approve);
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("decline")),
+            Deny
+        );
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("cancel")),
+            Cancel
+        );
+        assert_eq!(
+            decide(ApprovalKind::FileChange, Approve, Some("accept")),
+            Approve
+        );
         // No decision of its own, an unknown id or none: as sent.
-        assert_eq!(decide(ApprovalKind::Command, Approve, Some("named")), Approve);
-        assert_eq!(decide(ApprovalKind::Command, Approve, Some("other")), Approve);
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("named")),
+            Approve
+        );
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("other")),
+            Approve
+        );
         assert_eq!(decide(ApprovalKind::Command, Approve, None), Approve);
         // A denial stays one, whatever option came with it.
         assert_eq!(decide(ApprovalKind::Command, Deny, Some("accept")), Deny);
         // A question's option is its answer text.
-        assert_eq!(decide(ApprovalKind::Question, Approve, Some("decline")), Approve);
+        assert_eq!(
+            decide(ApprovalKind::Question, Approve, Some("decline")),
+            Approve
+        );
     }
 
     /// The answer an older app sends ("approve" with the Deny option) reaches
