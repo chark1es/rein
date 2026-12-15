@@ -28,6 +28,7 @@ export const NAMESPACES = [
   "common",
   "commands",
   "composer",
+  "devices",
   "dialogs",
   "ide",
   "issues",

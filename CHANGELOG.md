@@ -21,6 +21,16 @@ All notable changes to rein are recorded here. The format follows
   input** while it waits, until the last card or question it waits on is answered, and a
   subagent's card shows on its parent too, through a restart, a snooze and your phone's alerts. See
   [docs/secrets.md](docs/secrets.md) (ADR-151).
+- **Watch and drive a computer's emulators, phones and Simulators beside a thread (Labs).** Turn on
+  **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
+  Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
+  screen live. Click to tap, drag to swipe and type while the screen has focus, with Back, Home,
+  Recent apps (and Rotate for emulators) in the tool bar; on the phone it is view and tap. iOS
+  Simulators are view-only for now, and watching or driving needs a device paired with terminal
+  access. The tab says which tools the computer is missing (adb, the Android Emulator,
+  Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
+  tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
+  tab is open. See [docs/devices.md](docs/devices.md).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it

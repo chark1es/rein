@@ -409,6 +409,10 @@
     "secretsUnsupported": {
       "message": "このコンピューターはまだシークレットを読み取れません。",
       "hint": "1Password の参照とシークレットカードを使うには、そのコンピューターの rein を更新してください。"
+    },
+    "devicesUnsupported": {
+      "message": "このコンピュータはまだデバイスを表示できません。",
+      "hint": "そのコンピュータの rein をアップデートすると、シミュレータ、エミュレータ、Android スマートフォンを表示できます。"
     }
   },
   "notifications": {

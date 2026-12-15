@@ -15,6 +15,7 @@ pub(super) mod account_limits;
 pub(super) mod acp_agents;
 pub(super) mod alerts;
 pub(super) mod connect_sign_in;
+pub(super) mod devices;
 pub(super) mod forge;
 pub(super) mod git_actions;
 pub(super) mod guest;
@@ -125,6 +126,7 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     LocalServers => local_servers,
+    Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
     Secrets => secrets,

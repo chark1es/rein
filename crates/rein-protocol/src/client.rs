@@ -2809,6 +2809,12 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::local_servers::LocalServersRequest,
     },
+    /// Simulators, emulators and Android phones beside a thread (ADR-153).
+    /// Only a daemon whose `hello` reports `devices` understands it.
+    Devices {
+        /// The operation.
+        request: crate::devices::DevicesRequest,
+    },
     /// Sets this computer's colour (ADR-150), or clears it with `None`.
     ///
     /// Answered with [`crate::ResponseBody::MachineAppearance`]; every
@@ -3142,6 +3148,7 @@ impl ClientRequest {
             },
             Self::Memory { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
+            Self::Devices { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. } => View,
