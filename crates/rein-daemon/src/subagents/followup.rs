@@ -55,6 +55,11 @@ pub(super) struct RunAuthority {
     /// following up its local helper) never adopts it, so the helper's run
     /// ending does not close its parent's grant.
     pub(super) owns_grant: bool,
+    /// Whether the computer that owns this peer child started the run, so its
+    /// turn replaces the thread's peer binding (ADR-157): with `grant`, or
+    /// with none when the run carries none, because that computer checked
+    /// the run itself. False for a run this computer starts.
+    pub(super) replaces_binding: bool,
 }
 
 impl SubagentManager {
@@ -112,6 +117,7 @@ impl SubagentManager {
             mode: super::inherited_mode(parent.runtime_mode, grant.as_ref()),
             grant,
             owns_grant: false,
+            replaces_binding: false,
         };
         if remote {
             // No chains (ADR-157): see `NO_CHAINS`.
@@ -340,16 +346,21 @@ impl Inner {
         };
         self.persist_id(subagent_id.as_str()).await;
 
-        let sent = self
-            .threads
-            .send_message_for_work(
-                &child,
-                message,
-                Vec::new(),
-                Some(authority.mode),
-                authority.grant,
-            )
-            .await;
+        let sent = if authority.replaces_binding {
+            self.threads
+                .send_message_for_peer_run(&child, message, Some(authority.mode), authority.grant)
+                .await
+        } else {
+            self.threads
+                .send_message_for_work(
+                    &child,
+                    message,
+                    Vec::new(),
+                    Some(authority.mode),
+                    authority.grant,
+                )
+                .await
+        };
         if let Err(error) = sent {
             // Nothing reached the child: the record reads as it did.
             self.records

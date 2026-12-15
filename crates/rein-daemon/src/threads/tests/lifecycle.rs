@@ -881,6 +881,7 @@ fn queued_row(text: &str, automatic: bool) -> crate::journal::StoredQueuedMessag
         grant: None,
         item_id: None,
         automatic,
+        replaces_binding: false,
     }
 }
 

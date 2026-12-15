@@ -836,6 +836,10 @@ struct SendWork {
     /// stale "continue". It goes ahead of a queue left by the restart, which
     /// was waiting for the turn it continues.
     restart_of: Option<TurnId>,
+    /// The run the computer that owns this peer child started (ADR-157): its
+    /// turn replaces the thread's peer binding as it starts. See
+    /// [`StoredQueuedMessage::replaces_binding`].
+    replaces_binding: bool,
 }
 
 /// A thread's running turn and its armed auto-resume, read together.
@@ -2135,6 +2139,7 @@ struct StartSnapshot {
     transport_report: Option<TransportReport>,
     branch: Option<String>,
     restart: crate::journal::RestartRecord,
+    peer_bound: Option<WorkGrant>,
 }
 
 /// The thread's harness session, or the fact that one is being started.
@@ -4596,6 +4601,37 @@ impl ThreadRecord {
         }
     }
 
+    /// Replaces the thread's peer binding for a run the computer that owns
+    /// this peer child started (ADR-157): bound to that run's own vouched
+    /// grant, or to none when it carries none. That computer checked the run
+    /// itself, exactly as it checks a spawn without a grant, so the earlier
+    /// run's closed family must not refuse it. Any other turn (one the
+    /// provider starts, the person's on this computer, a helper's) keeps the
+    /// binding as it is.
+    fn replace_peer_binding(&mut self, grant: Option<&WorkGrant>) {
+        self.peer_bound = grant
+            .filter(|grant| is_peer_grant_family(&grant.family))
+            .cloned();
+    }
+
+    /// Starts the turn a queued row becomes, replacing the peer binding first
+    /// when the row is a run the owning computer started.
+    fn begin_queued_turn(
+        &mut self,
+        at: DateTime<Utc>,
+        row: &StoredQueuedMessage,
+    ) -> Arc<TurnDispatch> {
+        if row.replaces_binding {
+            self.replace_peer_binding(row.grant.as_ref());
+        }
+        self.begin_turn_for_work(
+            at,
+            queued_input(&row.message),
+            row.ceiling,
+            row.grant.clone(),
+        )
+    }
+
     /// Records that the queue's contents or order changed.
     ///
     /// The revision is what a client compares with the one its cached rows came
@@ -4908,6 +4944,7 @@ impl ThreadRecord {
             transport_report: self.transport_report.take(),
             branch: self.branch.clone(),
             restart: self.meta.restart.clone(),
+            peer_bound: self.peer_bound.clone(),
         }
     }
 
@@ -4928,6 +4965,7 @@ impl ThreadRecord {
         self.transport_report = snapshot.transport_report;
         self.branch = snapshot.branch;
         self.meta.restart = snapshot.restart;
+        self.peer_bound = snapshot.peer_bound;
     }
 
     /// Allocates the next session generation for a startup.
@@ -9773,6 +9811,32 @@ impl ThreadManager {
         .await
     }
 
+    /// [`Self::send_message_for_work`] for a run the computer that owns this
+    /// peer child started (ADR-157): the turn it becomes replaces the thread's
+    /// peer binding as it starts, with `grant` when that run carries a
+    /// vouched one and with none when it carries none.
+    pub async fn send_message_for_peer_run(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_message_with_work(
+            thread_id,
+            text,
+            Vec::new(),
+            SendWork {
+                mode: SendMode::Queue,
+                ceiling,
+                grant,
+                replaces_binding: true,
+                ..SendWork::default()
+            },
+        )
+        .await
+    }
+
     /// Sends a message rein writes on the owner's behalf: a scheduled fire or
     /// a pull-request watch wake. It runs like any message but never ends a
     /// snooze (ADR-056).
@@ -10060,6 +10124,7 @@ impl ThreadManager {
             hold_attachments,
             client_message_id,
             restart_of,
+            replaces_binding,
         } = work;
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
@@ -10189,6 +10254,7 @@ impl ThreadManager {
                             grant: grant.clone(),
                             item_id: item_id.clone(),
                             automatic,
+                            replaces_binding: false,
                         };
                         let claim_index = record.meta.queued.len() as u32;
                         record.meta.claimed.push(QueuedClaim {
@@ -10516,6 +10582,7 @@ impl ThreadManager {
                 grant,
                 item_id,
                 automatic,
+                replaces_binding,
             });
             record.note_queue_change();
             domain.push(ThreadEvent::MessageReceived { source, at: now });
@@ -10592,6 +10659,7 @@ impl ThreadManager {
                     automatic,
                     hold_attachments,
                     client_message_id: client_message_id.clone(),
+                    replaces_binding,
                     ..SendWork::default()
                 },
             ))
@@ -10645,6 +10713,7 @@ impl ThreadManager {
                 grant,
                 item_id,
                 automatic,
+                replaces_binding,
             });
             let front = record.meta.queued.remove(0);
             record.note_queue_change();
@@ -10653,12 +10722,7 @@ impl ThreadManager {
             // takes it. Without it a daemon that stopped in that window would
             // lose the message with no queue row and no delivery record.
             let claimed_message = front.clone();
-            let dispatch = record.begin_turn_for_work(
-                now,
-                queued_input(&front.message),
-                front.ceiling,
-                front.grant.clone(),
-            );
+            let dispatch = record.begin_queued_turn(now, &front);
             // The queue's own message becomes this turn, exactly as a
             // settlement's promotion does: it is the daemon moving work it
             // already held, not the new send that happened to arrive. Every
@@ -10748,6 +10812,9 @@ impl ThreadManager {
         // turn, so it can never exist without the prompt.
         let claim_ceiling = ceiling;
         let claim_grant = grant.clone();
+        if replaces_binding {
+            record.replace_peer_binding(grant.as_ref());
+        }
         let dispatch = record.begin_turn_for_work(
             now,
             UserInput {
@@ -10797,6 +10864,7 @@ impl ThreadManager {
                 // from a claim staged before the append.
                 item_id: None,
                 automatic,
+                replaces_binding,
             },
             index: claim_index,
             turn_id: turn_id.clone(),
@@ -11518,12 +11586,7 @@ impl ThreadManager {
         let promoted = record.meta.queued.remove(0);
         record.note_queue_change();
         let claimed_message = promoted.clone();
-        let dispatch = record.begin_turn_for_work(
-            now,
-            queued_input(&promoted.message),
-            promoted.ceiling,
-            promoted.grant.clone(),
-        );
+        let dispatch = record.begin_queued_turn(now, &promoted);
         // Send now promotes a message that already waited in the queue, so the
         // turn is the daemon's own next step like any other promotion: a
         // detached write must turn its claim into the visible row rather than
@@ -17315,12 +17378,7 @@ impl Inner {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
             let claimed_message = promoted.clone();
-            let next = record.begin_turn_for_work(
-                now,
-                queued_input(&promoted.message),
-                promoted.ceiling,
-                promoted.grant.clone(),
-            );
+            let next = record.begin_queued_turn(now, &promoted);
 
             // This turn is the daemon's next step, not a person's Send: if the
             // transport it inherits dies before it runs, it goes back to the
@@ -28544,6 +28602,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 });
         }
         let refused = manager
@@ -28572,6 +28631,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 },
                 index: 0,
                 turn_id: created.turn_id.clone(),
@@ -45386,6 +45446,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 });
         }
 
@@ -48125,6 +48186,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -48317,6 +48379,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -48398,6 +48461,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -52885,6 +52949,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 },
                 index: 0,
                 turn_id: second.turn_id.clone(),
@@ -57246,6 +57311,7 @@ mod tests {
             grant: None,
             item_id: None,
             automatic: false,
+            replaces_binding: false,
         });
         let refusal = manager
             .switch_thread_harness(&created.thread_id, switch_request(HarnessKind::Codex))

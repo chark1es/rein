@@ -547,6 +547,7 @@ async fn answer(
                 mode,
                 grant,
                 owns_grant: true,
+                replaces_binding: true,
             };
             let followed = manager
                 .inner
@@ -2048,6 +2049,7 @@ mod tests {
                     mode: RuntimeMode::FullAccess,
                     grant: None,
                     owns_grant: true,
+                    replaces_binding: true,
                 },
             )
             .await

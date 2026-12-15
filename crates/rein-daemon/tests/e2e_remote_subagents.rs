@@ -1742,6 +1742,73 @@ async fn a_peer_child_delegates_nothing_after_its_run() {
     b.stop().await;
 }
 
+/// Opus P1 r5: a run the laptop itself starts replaces the thread's binding
+/// on Studio. A child an outside agent's grant started, followed up by the
+/// person on the laptop with no grant, runs: the laptop checked that run, as
+/// it checks a spawn without a grant, so the first run's closed family does
+/// not refuse it. A later follow-up under a grant binds the thread again.
+#[tokio::test]
+async fn the_parents_follow_up_without_a_grant_replaces_the_binding() {
+    let (a, b, _a_dir, _b_dir) = pair().await;
+    let (_client, grant) = live_grant(&b);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn_admitted(
+            spawn_on(&parent, "Studio", HarnessKind::Codex, "reply with pong"),
+            under(&grant),
+        )
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    let done = wait_for(&b.subagents, &id, "the first run", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    b.subagents
+        .follow_up(&id, "and once more", None)
+        .await
+        .expect("follow up from the laptop");
+    let again = wait_for(&b.subagents, &id, "the follow-up to finish", |view| {
+        view.is_terminal() && view.started_at != done.started_at
+    })
+    .await;
+    assert_eq!(again.state, SubagentState::Completed, "{again:?}");
+    assert!(
+        again
+            .result
+            .as_ref()
+            .is_some_and(|result| result.text.contains("echo: and once more")),
+        "{again:?}"
+    );
+    // Studio ran it unbound: the child's own tool calls carry no grant now.
+    let (_, bound) = a.manager.tool_admission(&child).await;
+    assert!(bound.is_none(), "{bound:?}");
+
+    // A follow-up under a grant binds the thread to it again.
+    b.subagents
+        .follow_up(&id, "and again", Some(under(&grant)))
+        .await
+        .expect("follow up under the grant");
+    let third = wait_for(&b.subagents, &id, "the third run", |view| {
+        view.is_terminal() && view.started_at != again.started_at
+    })
+    .await;
+    assert_eq!(third.state, SubagentState::Completed, "{third:?}");
+    let (_, bound) = a.manager.tool_admission(&child).await;
+    assert!(
+        bound.is_some_and(|bound| rein_daemon::threads::is_peer_grant_family(&bound.family)),
+        "the vouched follow-up binds the thread"
+    );
+
+    a.stop().await;
+    b.stop().await;
+}
+
 /// The child the laptop's `spawn` started, once Studio has its record; the
 /// spawn itself runs on, as its answer may wait for Studio's harness.
 async fn spawn_held(

@@ -525,6 +525,12 @@ pub struct StoredQueuedMessage {
     /// before this field are the person's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
+    /// A run the computer that owns this peer child started (ADR-157): its
+    /// turn replaces the thread's peer binding with `grant` (or clears it
+    /// when the run carries none) as it starts, because that computer
+    /// checked the run itself. Rows written before this field never do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_binding: bool,
 }
 
 /// One message taken from the queue to steer into a running turn.
