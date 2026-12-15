@@ -11,6 +11,7 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
+import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
@@ -149,8 +150,8 @@ function ApprovalCardBody({
                   disabled={blocked}
                   aria-disabled={waiting || undefined}
                   // Each option sends its own decision: a harness's Deny
-                  // and Cancel options deny and cancel.
-                  onClick={() => respond(option.decision ?? "approve", option.id)}
+                  // and Cancel options deny and cancel, from an older daemon too.
+                  onClick={() => respond(optionDecision(option), option.id)}
                 >
                   {option.label}
                 </button>

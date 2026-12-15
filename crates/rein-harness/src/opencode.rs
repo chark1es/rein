@@ -841,11 +841,13 @@ pub fn permissions_for(mode: RuntimeMode) -> Value {
     ])
 }
 
-/// Maps an approval decision to an OpenCode permission reply.
+/// Maps an approval decision to an OpenCode permission reply. The "reject"
+/// option is a denial even when an older client sends it as an approval.
 pub fn permission_decision(decision: ApprovalDecision, option_id: Option<&str>) -> &'static str {
     match decision {
         ApprovalDecision::Approve => match option_id {
             Some("always") => "always",
+            Some("reject") => "reject",
             _ => "once",
         },
         ApprovalDecision::Deny | ApprovalDecision::Cancel => "reject",
@@ -1826,6 +1828,11 @@ mod tests {
     #[test]
     fn approval_options_map_to_opencode_replies() {
         assert_eq!(permission_decision(ApprovalDecision::Approve, None), "once");
+        // An older app sends every option as an approval: "reject" still rejects.
+        assert_eq!(
+            permission_decision(ApprovalDecision::Approve, Some("reject")),
+            "reject"
+        );
         assert_eq!(
             permission_decision(ApprovalDecision::Approve, Some("always")),
             "always"

@@ -3331,6 +3331,28 @@ fn remote_cue_id(remote_approval_id: &str) -> String {
     format!("remote:{remote_approval_id}")
 }
 
+/// The decision an answer makes, read from the option it chose.
+///
+/// An option the harness offered as a denial or a cancel (a Codex "Deny", an
+/// OpenCode "reject", an ACP `reject_*` option) decides so even when the
+/// client sent "approve" with it: an older app sends every option as an
+/// approval. An option with no decision of its own, and a question's option
+/// (its answer text), leave the decision as sent.
+pub(crate) fn decided_by_option(
+    kind: ApprovalKind,
+    options: &[rein_protocol::ApprovalOption],
+    decision: ApprovalDecision,
+    option_id: Option<&str>,
+) -> ApprovalDecision {
+    if decision != ApprovalDecision::Approve || kind == ApprovalKind::Question {
+        return decision;
+    }
+    option_id
+        .and_then(|id| options.iter().find(|option| option.id == id))
+        .and_then(|option| option.decision)
+        .unwrap_or(decision)
+}
+
 struct PendingApproval {
     kind: ApprovalKind,
     /// The other side of the mirror. On the cue that owns the request (its
@@ -11445,17 +11467,19 @@ impl ThreadManager {
         // A subagent on another computer asked: the answer goes there, over
         // the peer link, and the card comes down once that computer took it
         // (ADR-157).
-        let remote = {
+        let (remote, decision) = {
             let record = handle.lock().await;
-            record
-                .pending_approvals
-                .get(approval_id)
-                .and_then(|pending| {
-                    pending
-                        .remote
-                        .clone()
-                        .map(|subagent| (subagent, pending.provider_id.clone()))
-                })
+            let pending = record.pending_approvals.get(approval_id);
+            let remote = pending.and_then(|pending| {
+                pending
+                    .remote
+                    .clone()
+                    .map(|subagent| (subagent, pending.provider_id.clone()))
+            });
+            let decision = pending.map_or(decision, |pending| {
+                decided_by_option(pending.kind, &pending.options, decision, option_id.as_deref())
+            });
+            (remote, decision)
         };
         if let Some((subagent, remote_id)) = remote {
             return self
@@ -57025,6 +57049,99 @@ mod tests {
         let mut names: Vec<_> = live.keys().cloned().collect();
         names.sort();
         assert_eq!(names, ["waiting", "working"]);
+    }
+
+    /// An older app sends every option as "approve". A Deny or Cancel option
+    /// still decides as itself; a question's option (its answer) never does.
+    #[test]
+    fn an_option_decides_as_itself_whatever_an_older_app_sent() {
+        use rein_protocol::ApprovalOption;
+        let option = |id: &str, decision| ApprovalOption {
+            id: id.into(),
+            label: id.into(),
+            decision,
+        };
+        let options = [
+            option("accept", Some(ApprovalDecision::Approve)),
+            option("decline", Some(ApprovalDecision::Deny)),
+            option("cancel", Some(ApprovalDecision::Cancel)),
+            option("named", None),
+        ];
+        let decide = |kind, decision, id| decided_by_option(kind, &options, decision, id);
+        use ApprovalDecision::{Approve, Cancel, Deny};
+        assert_eq!(decide(ApprovalKind::Command, Approve, Some("decline")), Deny);
+        assert_eq!(decide(ApprovalKind::Command, Approve, Some("cancel")), Cancel);
+        assert_eq!(decide(ApprovalKind::FileChange, Approve, Some("accept")), Approve);
+        // No decision of its own, an unknown id or none: as sent.
+        assert_eq!(decide(ApprovalKind::Command, Approve, Some("named")), Approve);
+        assert_eq!(decide(ApprovalKind::Command, Approve, Some("other")), Approve);
+        assert_eq!(decide(ApprovalKind::Command, Approve, None), Approve);
+        // A denial stays one, whatever option came with it.
+        assert_eq!(decide(ApprovalKind::Command, Deny, Some("accept")), Deny);
+        // A question's option is its answer text.
+        assert_eq!(decide(ApprovalKind::Question, Approve, Some("decline")), Approve);
+    }
+
+    /// The answer an older app sends ("approve" with the Deny option) reaches
+    /// the session that asked as a denial.
+    #[tokio::test]
+    async fn an_older_apps_approve_with_a_deny_option_reaches_the_harness_as_a_denial() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (codex, answers) = FakeHarness::new().with_approval_answers();
+        let (codex, injector) = codex.with_event_injector();
+        let manager =
+            open_switch_manager(codex, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-c".into(),
+            kind: ApprovalKind::Command,
+            prompt: "rm -rf build".into(),
+            options: vec![
+                rein_protocol::ApprovalOption {
+                    id: "accept".into(),
+                    label: "Approve".into(),
+                    decision: Some(ApprovalDecision::Approve),
+                },
+                rein_protocol::ApprovalOption {
+                    id: "decline".into(),
+                    label: "Deny".into(),
+                    decision: Some(ApprovalDecision::Deny),
+                },
+            ],
+            native_subagent: None,
+            questions: Vec::new(),
+        });
+        let cue = approval_cue(&handle, "req-c").await;
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some("decline".into()),
+                None,
+            )
+            .await
+            .expect("answered");
+        assert_eq!(
+            answers.get(),
+            [(
+                "req-c".to_owned(),
+                ApprovalDecision::Deny,
+                Some("decline".to_owned())
+            )]
+        );
+        manager.shutdown().await;
     }
 
     /// Claude's `AskUserQuestion` reaches every client with its questions,

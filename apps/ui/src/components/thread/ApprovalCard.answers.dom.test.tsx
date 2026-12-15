@@ -223,6 +223,32 @@ describe("ApprovalCard options and asker", () => {
     expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c1", "deny", "decline");
   });
 
+  it("never approves an older daemon's Deny or Cancel option, which names no decision", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:c2",
+      approvalId: "c2",
+      approvalKind: "command",
+      prompt: "rm -rf build",
+      options: [
+        { id: "accept", label: "Approve" },
+        { id: "decline", label: "Deny" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const option = (label: string) =>
+      screen
+        .getAllByRole("button", { name: label })
+        .find((button) => !button.hasAttribute("data-approval-action")) as HTMLButtonElement;
+    fireEvent.click(option("Deny"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "deny", "decline");
+    fireEvent.click(option("Cancel"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "cancel", "cancel");
+    fireEvent.click(option("Approve"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "approve", "accept");
+  });
+
   it("names the asking child's harness, computer and folder, not the parent's", () => {
     const child = {
       subagent_id: "sa_child",

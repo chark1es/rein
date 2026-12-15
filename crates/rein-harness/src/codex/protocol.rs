@@ -873,7 +873,7 @@ pub fn approval_response(
             };
             json!({ "id": rpc_id, "result": { "decision": selected } })
         }
-        "item/permissions/requestApproval" => match decision {
+        "item/permissions/requestApproval" => match decided {
             ApprovalDecision::Approve => {
                 let permissions = params["permissions"].clone();
                 json!({
@@ -1343,6 +1343,17 @@ mod tests {
             Some("abort"),
         );
         assert_eq!(legacy["result"]["decision"], "abort");
+        // A permissions request answered "approve" with a decline id is a
+        // denial, not a grant.
+        let permissions = approval_response(
+            &json!(11),
+            "item/permissions/requestApproval",
+            &json!({ "permissions": { "network": true } }),
+            ApprovalDecision::Approve,
+            Some("decline"),
+        );
+        assert!(permissions.get("error").is_some(), "{permissions}");
+        assert!(permissions.get("result").is_none(), "{permissions}");
     }
 
     #[test]
