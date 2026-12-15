@@ -1649,15 +1649,17 @@ mod tests {
 
         let sent = recorder.sent.lock().await;
         let states: Vec<AgentAlertState> = sent.iter().map(|activity| activity.state).collect();
+        // The Live Update stays Working across the goal's turns; only the
+        // goal's last turn says it finished (ADR-144).
         assert_eq!(
-            states,
-            vec![
-                AgentAlertState::Working,
-                AgentAlertState::Working,
-                AgentAlertState::Completed
-            ],
+            states
+                .iter()
+                .filter(|state| **state != AgentAlertState::Working)
+                .collect::<Vec<_>>(),
+            vec![&AgentAlertState::Completed],
             "a goal's intermediate turn alerted as finished (ADR-144)"
         );
+        assert_eq!(states.last(), Some(&AgentAlertState::Completed));
     }
 
     #[tokio::test]
@@ -1835,6 +1837,7 @@ mod tests {
                 usage: rein_protocol::Usage::default(),
                 status: TurnStatus::Completed,
                 changes: None,
+                goal_continues: false,
             },
         )
         .await;
