@@ -94,6 +94,7 @@ export function setBrowserBridgeForTests(bridge: BrowserBridge | null | undefine
   lockNonces.clear();
   arriving.clear();
   latestLoad.clear();
+  requests.clear();
   stage = null;
   lastStage = null;
   if (bridge) start(bridge);
@@ -136,7 +137,29 @@ type Arriving = { id: number; load: string | null };
 const arriving = new Map<string, Arriving>();
 /** Each tab's latest load: only it may settle the tab, by success or failure. */
 const latestLoad = new Map<string, number>();
+/**
+ * Each tab's latest request: the load someone asked for (an agent, or the
+ * person by typing, reloading, Back or Forward). A load the page's own
+ * redirect started through a forward continues the request before it; any
+ * other replaces it, so whoever waits on the one before hears it was
+ * superseded rather than taking another load's page for its own.
+ */
+const requests = new Map<string, number>();
 let loadCount = 0;
+
+/** The tab's latest request (`requests`), or undefined once the tab is gone. */
+export function requestOf(tabId: string): number | undefined {
+  return requests.get(tabId);
+}
+
+/** The person moved a tab without a load of its own (Back, Forward, a plain reload). */
+function supersede(tabId: string): void {
+  if (!findTab(getTabs(), tabId)) return;
+  loadCount += 1;
+  requests.set(tabId, loadCount);
+  // Wakes whoever waits on the request before.
+  setTabs((state) => patchTab(state, tabId, {}));
+}
 
 function release(tabId: string): void {
   releases.get(tabId)?.();
@@ -151,6 +174,7 @@ function forgetTab(tabId: string): void {
   lockNonces.delete(tabId);
   arriving.delete(tabId);
   latestLoad.delete(tabId);
+  requests.delete(tabId);
 }
 
 /** Holds `lease` as the tab's forward use, letting go of the one it replaces. */
@@ -345,17 +369,26 @@ function hiddenLayout(tabId: string): TabLayout {
   return { x: size.x, y: size.y, width: size.width, height: size.height, zoom: 1, visible: false };
 }
 
-/** Loads `shown` in a tab, opening its page in the shell the first time. */
-async function load(tabId: string, shown: string): Promise<void> {
+/**
+ * Loads `shown` in a tab, opening its page in the shell the first time.
+ * `follows`: the page's own redirect, which continues the request before.
+ */
+async function load(
+  tabId: string,
+  shown: string,
+  { follows = false }: { follows?: boolean } = {},
+): Promise<void> {
   const bridge = browserBridge();
   const tab = findTab(getTabs(), tabId);
   if (!bridge || !tab) return;
-  setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
   loadCount += 1;
   const id = loadCount;
-  // At once, before the lookup: the page before's reports meanwhile are not this load's.
+  // At once, before the lookup: the page before's reports meanwhile are not
+  // this load's, and the request before is replaced before anyone hears of it.
   latestLoad.set(tabId, id);
+  if (!follows || !requests.has(tabId)) requests.set(tabId, id);
   arriving.set(tabId, { id, load: null });
+  setTabs((state) => patchTab(state, tabId, { url: shown, loading: true, problem: null }));
   const latest = () => latestLoad.get(tabId) === id;
   try {
     const next = await target(tab, shown);
@@ -450,12 +483,14 @@ export function selectTab(tabId: string): void {
 }
 
 export async function goBack(tabId: string): Promise<void> {
+  supersede(tabId);
   await browserBridge()
     ?.go(tabId, -1)
     .catch(() => undefined);
 }
 
 export async function goForward(tabId: string): Promise<void> {
+  supersede(tabId);
   await browserBridge()
     ?.go(tabId, 1)
     .catch(() => undefined);
@@ -473,6 +508,7 @@ export async function reloadTab(tabId: string): Promise<void> {
     await load(tabId, tab.url);
     return;
   }
+  supersede(tabId);
   setTabs((state) => patchTab(state, tabId, { problem: null }));
   await browserBridge()
     ?.reload(tabId)
@@ -707,7 +743,7 @@ async function onBlocked(tab: BrowserTab, event: Extract<TabEvent, { kind: "bloc
       );
       return;
     }
-    await load(tab.id, shown);
+    await load(tab.id, shown, { follows: true });
     return;
   }
   const reason =

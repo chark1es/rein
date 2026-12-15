@@ -36,7 +36,14 @@ import {
 } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { onAgentSettingChange } from "./agentSetting";
-import { browserBridge, capture, closeTab, navigateTab, openTab } from "./controller";
+import {
+  browserBridge,
+  capture,
+  closeTab,
+  navigateTab,
+  openTab,
+  requestOf,
+} from "./controller";
 import { type BrowserTab, findTab, getTabs, subscribeTabs } from "./tabs";
 
 /** Longest a page may take to load before the agent hears what it has. */
@@ -239,28 +246,56 @@ function isResult(value: BrowserTab | BrowserCallResult): value is BrowserCallRe
   return "result" in value;
 }
 
-/** Waits until a tab has finished loading or failed. */
-function settled(tabId: string): Promise<BrowserTab | null> {
+/**
+ * How a request's wait ended: its load finished or failed (`tab`), or it
+ * never will: another request replaced it, or the tab closed.
+ */
+type Settled = BrowserTab | "superseded" | "closed";
+
+/**
+ * Waits until the load of `request` (the tab's request when the call made
+ * it) has finished or failed. Only that load answers: once another request,
+ * the person's or another call's, replaces it, the wait ends `superseded`.
+ */
+function settled(tabId: string, request: number | undefined): Promise<Settled> {
   return new Promise((resolve) => {
-    const check = () => {
+    const now = (): Settled | null => {
       const tab = findTab(getTabs(), tabId);
-      if (!tab) return finish(null);
-      if (tab.problem || (tab.live && !tab.loading)) return finish(tab);
+      if (!tab) return "closed";
+      if (request === undefined || requestOf(tabId) !== request) return "superseded";
+      return tab.problem || (tab.live && !tab.loading) ? tab : null;
+    };
+    const check = () => {
+      const done = now();
+      if (done) finish(done);
     };
     let off: (() => void) | null = null;
-    const timer = setTimeout(() => finish(findTab(getTabs(), tabId)), LOAD_WAIT_MS);
-    function finish(tab: BrowserTab | null) {
+    const timer = setTimeout(() => {
+      const done = now();
+      finish(done ?? findTab(getTabs(), tabId) ?? "closed");
+    }, LOAD_WAIT_MS);
+    function finish(done: Settled) {
       clearTimeout(timer);
       off?.();
-      resolve(tab);
+      resolve(done);
     }
     off = subscribeTabs(check);
     queueMicrotask(check);
   });
 }
 
-function loadedResult(tab: BrowserTab | null): BrowserCallResult {
-  if (!tab) return err("no_tab", "the tab was closed");
+/** The words of a superseded call (code `failed`, or `no_tab` when the tab closed). */
+const SUPERSEDED = "superseded";
+
+function loadedResult(done: Settled): BrowserCallResult {
+  if (done === "closed") return err("no_tab", `${SUPERSEDED}: the tab was closed before its page loaded`);
+  if (done === "superseded") {
+    return err(
+      "failed",
+      `${SUPERSEDED}: another navigation in this tab replaced this one before it loaded`,
+    );
+  }
+  const tab = done;
   const problem = tab.problem;
   if (problem?.kind === "refused") return err("refused", problem.reason);
   if (problem?.kind === "unreachable")
@@ -313,7 +348,16 @@ export async function answer(
         // The person sees what the agent opened when its thread is in front.
         const route = getState().ui.route;
         if (route.kind === "thread" && route.threadId === call.threadId) setPanelTab("browser");
-        const result = loadedResult(await settled(opened.tabId));
+        const done = await settled(opened.tabId, requestOf(opened.tabId));
+        // The person sent the tab elsewhere before its page loaded: it is
+        // theirs to use now, so it stays, and the agent hears its id.
+        if (done === "superseded") {
+          return err(
+            "failed",
+            `${SUPERSEDED}: the person sent tab ${opened.tabId} elsewhere before its page loaded`,
+          );
+        }
+        const result = loadedResult(done);
         // A page that did not open leaves nothing behind: no tab, no
         // native page, no forward. The agent never got its id.
         if (result.result === "err") closeTab(opened.tabId);
@@ -323,7 +367,8 @@ export async function answer(
         const tab = own(op.tab, true);
         if (isResult(tab)) return tab;
         if (!navigateTab(tab.id, op.url)) return err("refused", "not an http or https address");
-        return loadedResult(await settled(tab.id));
+        // Bound now, as the load starts: a later request's page is not this call's.
+        return loadedResult(await settled(tab.id, requestOf(tab.id)));
       }
       case "snapshot": {
         const tab = own(op.tab, false);

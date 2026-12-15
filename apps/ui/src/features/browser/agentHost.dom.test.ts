@@ -10,6 +10,8 @@ const app = vi.hoisted(() => ({
   client: null as unknown,
   listeners: new Set<() => void>(),
 }));
+/** Server-list lookups waiting for an answer, which each test gives when it chooses. */
+const lookups = vi.hoisted(() => ({ held: [] as ((view: unknown) => void)[] }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => app.client ?? { isMock: false, sameComputer: true },
@@ -26,7 +28,10 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 vi.mock("@/features/servers/serversStore", () => ({
   latestServers: () => null,
-  holdServers: () => () => undefined,
+  holdServers: (_client: unknown, _thread: string, listener: (view: unknown) => void) => {
+    lookups.held.push(listener);
+    return () => undefined;
+  },
   serversStatus: () => ({ status: "loading", view: null, error: null }),
 }));
 vi.mock("@/features/servers/openServer", () => ({
@@ -37,7 +42,13 @@ vi.mock("@/features/servers/openServer", () => ({
 
 import { hostForTests, startAgentHost, stopAgentHostForTests } from "./agentHost";
 import type { BrowserBridge, TabEvent } from "./bridge";
-import { closeTab, openTab, setBrowserBridgeForTests } from "./controller";
+import {
+  closeTab,
+  navigateTab,
+  openTab,
+  setBrowserBridgeForTests,
+  takeControl,
+} from "./controller";
 import { getTabs, resetTabs } from "./tabs";
 
 type Browser = Extract<ClientRequest, { type: "browser" }>["request"];
@@ -113,6 +124,8 @@ function fakeClient(on: { value: boolean }) {
 function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
   const opened: string[] = [];
   const closed: string[] = [];
+  /** Every address the shell was told to go to, after the first. */
+  const navigated: string[] = [];
   const listeners = new Set<(event: TabEvent) => void>();
   const bridge: BrowserBridge = {
     kind: "native",
@@ -128,7 +141,14 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
     },
     policy: async () => undefined,
     layout: async () => undefined,
-    navigate: async () => undefined,
+    navigate: async (tab, url) => {
+      navigated.push(url);
+      if (loads) {
+        queueMicrotask(() => {
+          for (const listener of listeners) listener({ kind: "loaded", tab, url });
+        });
+      }
+    },
     go: async () => undefined,
     reload: async () => undefined,
     focus: async () => undefined,
@@ -143,7 +163,7 @@ function nativeBridge({ loads = false }: { loads?: boolean } = {}) {
       return () => listeners.delete(listener);
     },
   };
-  return { bridge, opened, closed };
+  return { bridge, opened, closed, navigated };
 }
 
 const settle = async () => {
@@ -156,6 +176,7 @@ let stop: (() => void) | null = null;
 
 beforeEach(() => {
   resetTabs();
+  lookups.held = [];
 });
 
 afterEach(() => {
@@ -393,5 +414,75 @@ describe("hosting over a real connection", () => {
     const snapshot = daemon.call("t1", { op: "snapshot", tab: tab ?? "" });
     await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(snapshot));
     expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "ok", tab });
+  });
+
+  /** The agent's tab, opened and loaded through `daemon`. */
+  const agentsTab = async (daemon: BrowserDaemon) => {
+    const callId = daemon.call("t1", OPEN_OP);
+    await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(callId));
+    const tab = (daemon.replies.at(-1)?.result as { tab?: string } | undefined)?.tab;
+    if (!tab) throw new Error("no tab");
+    return tab;
+  };
+  const replyTo = (daemon: BrowserDaemon, callId: number | null) =>
+    daemon.replies.find((reply) => reply.callId === callId)?.result;
+  /** The thread's server list answers at last, naming the dev server on 5173. */
+  const answerLookups = () => {
+    for (const answer of lookups.held.splice(0)) {
+      answer({ servers: [{ port: 5173, url: "http://localhost:5173/" }] });
+    }
+  };
+
+  it("answers a navigate replaced during its lookup as superseded, and only the later one with its page", async () => {
+    const { bridge, navigated } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    await hosting(daemon);
+    const tab = await agentsTab(daemon);
+    // The dev server's address waits on the thread's server list ...
+    const first = daemon.call("t1", { op: "navigate", tab, url: "localhost:5173" });
+    await vi.waitFor(() => expect(lookups.held.length).toBeGreaterThan(0));
+    // ... and the agent asks for another page meanwhile.
+    const second = daemon.call("t1", { op: "navigate", tab, url: "example.org" });
+    await vi.waitFor(() => {
+      expect(replyTo(daemon, first)).toBeDefined();
+      expect(replyTo(daemon, second)).toBeDefined();
+    });
+    expect(replyTo(daemon, first)).toMatchObject({
+      result: "err",
+      code: "failed",
+      message: expect.stringMatching(/^superseded:/),
+    });
+    expect(replyTo(daemon, second)).toMatchObject({
+      result: "ok",
+      tab,
+      url: expect.stringContaining("example.org"),
+    });
+    // The lookup's late answer sends the tab nowhere.
+    answerLookups();
+    await settle();
+    expect(navigated.filter((url) => url.includes("5173"))).toEqual([]);
+    expect(getTabs().tabs.find((open) => open.id === tab)?.url).toContain("example.org");
+  });
+
+  it("answers an agent's pending navigate as superseded when the person takes control and goes elsewhere", async () => {
+    const { bridge } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const daemon = new BrowserDaemon({ agentAccess: true });
+    await hosting(daemon);
+    const tab = await agentsTab(daemon);
+    const pending = daemon.call("t1", { op: "navigate", tab, url: "localhost:5173" });
+    await vi.waitFor(() => expect(lookups.held.length).toBeGreaterThan(0));
+    await takeControl(tab);
+    expect(navigateTab(tab, "example.org")).toBe(true);
+    await vi.waitFor(() => expect(replyTo(daemon, pending)).toBeDefined());
+    expect(replyTo(daemon, pending)).toMatchObject({
+      result: "err",
+      code: "failed",
+      message: expect.stringMatching(/^superseded:/),
+    });
+    answerLookups();
+    await settle();
+    expect(getTabs().tabs.find((open) => open.id === tab)?.url).toContain("example.org");
   });
 });
