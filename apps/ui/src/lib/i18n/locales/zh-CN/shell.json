@@ -679,7 +679,7 @@
     "textUnavailable": "无法从该窗口读取应用文本，因此只附加了图片。",
     "notAttached": "截取未附加",
     "noDraft": "没有及时选择项目。",
-    "computerChanged": "它所属的电脑已切换或断开连接。",
+    "computerChanged": "它所属的电脑或主机已切换或离线。",
     "trayFull": "草稿的附件已达上限。",
     "pickProject": "为截取的窗口选择一个项目",
     "openSettings": "设置",

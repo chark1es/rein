@@ -269,6 +269,7 @@ import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStar
 import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
 import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
+import { chooserOpened, reportChooser } from "./chooserOutcome";
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
@@ -3792,6 +3793,7 @@ describe("NewThreadView drafts", () => {
       mock.state.hosts = { host_a: host("host_a", "atlas") };
       mock.state.localHostId = "host_a";
       mock.openNewThread.mockImplementation(() => {
+        chooserOpened();
         mock.state.ui.newThreadChooserOpen = true;
         changed();
       });
@@ -3816,6 +3818,7 @@ describe("NewThreadView drafts", () => {
         newThreadChooserOpen: false,
         newThreadPreset: { host: "host_a", workspace: "~/site" },
       });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
       changed();
       view.rerender(<NewThreadView />);
       await act(async () => undefined);
@@ -3839,7 +3842,12 @@ describe("NewThreadView drafts", () => {
       const view = render(<NewThreadView />);
       const { ready } = await captureWithNoDraft(shell());
       // A thread opens underneath (a notification click): its composer registers.
-      const thread = registerCaptureSlot({ trayKey: "thread-tray", enabled: true, reason: null });
+      const thread = registerCaptureSlot({
+        trayKey: "thread-tray",
+        host: "host_a",
+        enabled: true,
+        reason: null,
+      });
       expect(mock.addAttachmentFiles).not.toHaveBeenCalled();
 
       Object.assign(mock.state.ui, {
@@ -3847,6 +3855,7 @@ describe("NewThreadView drafts", () => {
         newThreadChooserOpen: false,
         newThreadPreset: { host: "host_a", workspace: "~/site" },
       });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
       changed();
       view.rerender(<NewThreadView />);
       await ready;
@@ -3861,6 +3870,7 @@ describe("NewThreadView drafts", () => {
       const { ready } = await captureWithNoDraft(shell());
 
       // Escape closes the chooser without a pick.
+      reportChooser({ kind: "dismissed" });
       mock.state.ui.newThreadChooserOpen = false;
       changed();
       await ready;
@@ -3893,6 +3903,7 @@ describe("NewThreadView drafts", () => {
         newThreadChooserOpen: false,
         newThreadPreset: { host: "host_a", workspace: "~/site" },
       });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
       changed();
       view.rerender(<NewThreadView />);
       await waitFor(() => expect(activeCaptureSlot()).toMatchObject({ enabled: true }));

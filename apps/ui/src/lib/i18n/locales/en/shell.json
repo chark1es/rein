@@ -698,7 +698,7 @@
     "textUnavailable": "No app text could be read from that window, so only the picture was attached.",
     "notAttached": "Capture not attached",
     "noDraft": "No project was picked in time.",
-    "computerChanged": "The computer it was for changed or disconnected.",
+    "computerChanged": "The computer or host it was for changed or went offline.",
     "trayFull": "The draft already has as many attachments as it can take.",
     "pickProject": "Pick a project for the captured window",
     "openSettings": "Settings",

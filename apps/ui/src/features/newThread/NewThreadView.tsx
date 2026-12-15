@@ -774,6 +774,7 @@ export function NewThreadView() {
         workspace === (normalizeWorkspace(presetWorkspace ?? "") || DEFAULT_NEW_THREAD_WORKSPACE)));
   useCaptureSlot(
     newThreadTrayKey(boundHost, workspace),
+    boundHost,
     open,
     !offline && Boolean(boundHost),
     offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),

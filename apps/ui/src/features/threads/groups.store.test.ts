@@ -1266,4 +1266,116 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(groups.pendingGroupWrites()).toEqual([]);
     expect(groups.pendingRetries()).toBe(0);
   });
+
+  describe("a window capture waiting on the real chooser (ADR-154)", () => {
+    const added = {
+      id: "p_new",
+      host: "host_desk",
+      path: "/home/desk/new",
+      name: "new",
+      created_at: "2026-12-14T08:00:00Z",
+      git: true,
+    };
+
+    /** The real chooser, open for a capture that found no draft; and its wait. */
+    async function waitOnChooser() {
+      const target = await import("@/features/capture/target");
+      const [{ ensureNamespaces }, { PANE_NAMESPACES }] = await Promise.all([
+        import("@/lib/i18n"),
+        import("@/components/shell/lazyPanes"),
+      ]);
+      await ensureNamespaces(PANE_NAMESPACES.newThreadView);
+      const { ProjectChooser } = await import("@/features/newThread/ProjectChooser");
+      let result: Awaited<ReturnType<typeof target.waitForChosenDraft>> | null = null;
+      const wait = target
+        .waitForChosenDraft(() => store.openNewThread(), 60_000)
+        .then((value) => {
+          result = value;
+          return value;
+        });
+      render(createElement(ProjectChooser));
+      /** A slot for `selection`, once its draft can take files. */
+      const slotFor = (trayKey: string, selection: object | null | undefined) =>
+        target.registerCaptureSlot({
+          trayKey,
+          host: "host_desk",
+          enabled: true,
+          reason: null,
+          selection: selection ?? null,
+          ready: true,
+        });
+      return { target, wait, slotFor, result: () => result };
+    }
+
+    it("carries on through the real Add project… row into the new project's draft", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add project…"));
+      });
+      await settle();
+      // The chooser closed and Add project opened, in separate updates.
+      expect(store.getState().ui.newThreadChooserOpen).toBe(false);
+      expect(store.getState().ui.addProjectOpen).toBe(true);
+      const { markAdded } = await import("@/features/newThread/continueAfterAdd");
+      markAdded(added as never, store.getState().focus);
+      store.closeAddProject();
+      await settle();
+      const draft = store.getState().ui.newThreadPreset;
+      expect(draft).toMatchObject({ host: "host_desk", workspace: "/home/desk/new" });
+      slotFor("tray-new", draft);
+      const result = await wait;
+      expect("slot" in result && result.slot.trayKey).toBe("tray-new");
+      target.resetCaptureSlots();
+    });
+
+    it("does not count a draft another screen opened as the pick", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      // Another screen opens a draft while the chooser is up.
+      store.openNewThreadOn({
+        machine: store.getState().focus ?? "local",
+        host: "host_desk",
+        workspace: "/home/desk/other",
+      });
+      await settle();
+      slotFor("tray-other", store.getState().ui.newThreadPreset);
+      // It closed the chooser without the chooser picking it: no pick.
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
+
+    it("ends the wait on Escape in the real chooser", async () => {
+      const { target, wait, result } = await waitOnChooser();
+      await settle();
+      expect(result()).toBeNull();
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
+
+    it("takes the project picked in the real chooser", async () => {
+      const { target, wait, slotFor } = await waitOnChooser();
+      const rows = screen.getAllByRole("option");
+      const project = rows.find((row) => !/Add project|chat/i.test(row.textContent ?? ""));
+      if (!project) throw new Error("no project row");
+      await act(async () => {
+        fireEvent.click(project);
+      });
+      await settle();
+      slotFor("tray-picked", store.getState().ui.newThreadPreset);
+      const result = await wait;
+      expect("slot" in result && result.slot.trayKey).toBe("tray-picked");
+      target.resetCaptureSlots();
+    });
+
+    it("ends the wait when Add project closes without a project", async () => {
+      const { target, wait } = await waitOnChooser();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add project…"));
+      });
+      await settle();
+      store.closeAddProject();
+      expect(await wait).toEqual({ ended: "dismissed" });
+      target.resetCaptureSlots();
+    });
+  });
 });

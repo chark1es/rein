@@ -402,6 +402,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // A window capture (ADR-154) goes to this draft unless New thread is open.
   useCaptureSlot(
     threadTrayKey(summary.host, summary.thread_id),
+    summary.host,
     !newThreadOpen,
     writable,
     attachReason,

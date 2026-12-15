@@ -717,7 +717,7 @@
     "textUnavailable": "No se pudo leer texto de esa ventana, así que solo se adjuntó la imagen.",
     "notAttached": "Captura no adjuntada",
     "noDraft": "No se eligió ningún proyecto a tiempo.",
-    "computerChanged": "El ordenador al que iba cambió o se desconectó.",
+    "computerChanged": "El ordenador o el host al que iba cambió o se desconectó.",
     "trayFull": "El borrador ya tiene todos los adjuntos que admite.",
     "pickProject": "Elige un proyecto para la ventana capturada",
     "openSettings": "Ajustes",

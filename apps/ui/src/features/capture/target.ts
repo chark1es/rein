@@ -12,7 +12,9 @@
 
 import { useEffect } from "react";
 
+import { type ChooserOutcome, onChooserOutcome } from "@/features/newThread/chooserOutcome";
 import type { ReinClient } from "@/lib/client/client";
+import { hostEnabled } from "@/lib/host-switch";
 import {
   type AppState,
   clientFor,
@@ -27,6 +29,11 @@ import type { MachineKey } from "@/lib/store/machines";
 /** A composer that can take a capture. */
 export type CaptureSlot = {
   trayKey: string;
+  /**
+   * The host (on the computer in front) the tray uploads to: the thread's
+   * host, or the draft's. Empty when the draft has none yet.
+   */
+  host: string;
   /** Files can be added now (online, a computer chosen). */
   enabled: boolean;
   /** Why not, in words, when `enabled` is false. */
@@ -47,6 +54,8 @@ export type CaptureSlot = {
 /** A capture bound to its draft and computer when it started. */
 export type BoundCapture = {
   trayKey: string;
+  /** The host the upload goes to, on `machine`. */
+  host: string;
   machine: MachineKey;
   client: ReinClient;
 };
@@ -84,6 +93,7 @@ export function activeCaptureSlot(): CaptureSlot | null {
  */
 export function useCaptureSlot(
   trayKey: string,
+  host: string,
   active: boolean,
   enabled: boolean,
   reason: string | null,
@@ -95,12 +105,13 @@ export function useCaptureSlot(
     if (!active) return;
     return registerCaptureSlot({
       trayKey,
+      host,
       enabled,
       reason,
       ...(selection !== undefined ? { selection } : {}),
       ...(ready !== undefined ? { ready } : {}),
     });
-  }, [trayKey, active, enabled, reason, selection, ready]);
+  }, [trayKey, host, active, enabled, reason, selection, ready]);
 }
 
 /**
@@ -110,15 +121,28 @@ export function useCaptureSlot(
  */
 export function bindCaptureTarget(slot = activeCaptureSlot()): BoundCapture | null {
   if (!slot) return null;
-  return { trayKey: slot.trayKey, machine: frontMachine(), client: getClient() };
+  return {
+    trayKey: slot.trayKey,
+    host: slot.host,
+    machine: frontMachine(),
+    client: getClient(),
+  };
 }
 
-/** Whether the bound computer is still online, the same client, and in front. */
+/**
+ * Whether the upload may start now: the bound computer is still online,
+ * the same client and in front, and the bound host on it is online and
+ * turned on. A host can go away while its computer stays connected.
+ */
 export function stillBound(bound: BoundCapture): boolean {
+  const slice = sliceFor(bound.machine);
+  const host = bound.host ? slice?.hosts?.[bound.host] : undefined;
   return (
     clientFor(bound.machine) === bound.client &&
     frontMachine() === bound.machine &&
-    sliceFor(bound.machine)?.connection.status === "online"
+    slice?.connection.status === "online" &&
+    host?.online === true &&
+    hostEnabled(host)
   );
 }
 
@@ -137,11 +161,12 @@ const waits = new Set<(end: DraftWaitEnd) => void>();
  * files. Any other slot (the draft's first, disabled render, a thread's
  * composer, another draft) is ignored.
  *
- * The wait ends with nothing when the chooser closes without a pick
- * (Escape), when the picked draft is closed or replaced before it is ready,
- * after `timeoutMs`, or when capture is turned off (`endDraftWaits`).
- * "Add project…" from the chooser keeps waiting: it continues into the
- * new project's draft.
+ * The pick is what the chooser says it picked (`chooserOutcome`), never
+ * inferred from the store: "Add project…" keeps waiting and continues into
+ * the draft Add project opens, if it opens one. The wait ends with nothing
+ * when the chooser or Add project closes without a draft, when the picked
+ * draft is closed or replaced before it is ready, after `timeoutMs`, or
+ * when capture is turned off (`endDraftWaits`).
  */
 export function waitForChosenDraft(
   open: () => void,
@@ -149,14 +174,15 @@ export function waitForChosenDraft(
   state: () => AppState = getState,
 ): Promise<DraftWait> {
   return new Promise((resolve) => {
-    const before = state().ui.newThreadPreset;
     let chosen: object | null = null;
+    let adding = false;
     let settled = false;
     const finish = (result: DraftWait) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       unsubscribe();
+      stopOutcomes();
       listeners.delete(checkSlots);
       waits.delete(end);
       resolve(result);
@@ -172,26 +198,44 @@ export function waitForChosenDraft(
         }
       }
     };
-    const checkStore = () => {
-      const { ui } = state();
-      if (chosen === null) {
-        if (ui.newThreadOpen && ui.newThreadPreset && ui.newThreadPreset !== before) {
-          chosen = ui.newThreadPreset;
-          checkSlots();
-          return;
-        }
-        if (!ui.newThreadChooserOpen && !ui.addProjectOpen) end("dismissed");
+    const choose = (selection: object | null) => {
+      if (selection === null) {
+        end("dismissed");
         return;
       }
-      // The picked draft closed, or another selection replaced it.
+      chosen = selection;
+      checkDraft();
+      checkSlots();
+    };
+    const onOutcome = (outcome: ChooserOutcome) => {
+      if (chosen !== null) return;
+      switch (outcome.kind) {
+        case "picked":
+          if (!adding) choose(outcome.selection);
+          return;
+        case "adding":
+          adding = true;
+          return;
+        case "added":
+          if (adding) choose(outcome.selection);
+          return;
+        case "dismissed":
+          if (!adding) end("dismissed");
+          return;
+      }
+    };
+    // Once picked: the draft closed, or another selection replaced it.
+    const checkDraft = () => {
+      if (chosen === null) return;
+      const { ui } = state();
       if (!ui.newThreadOpen || ui.newThreadPreset !== chosen) end("dismissed");
     };
     const timer = setTimeout(() => end("timeout"), timeoutMs);
-    const unsubscribe = store.subscribe(checkStore);
+    const unsubscribe = store.subscribe(checkDraft);
+    const stopOutcomes = onChooserOutcome(onOutcome);
     listeners.add(checkSlots);
     waits.add(end);
     open();
-    checkStore();
   });
 }
 

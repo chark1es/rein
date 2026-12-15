@@ -20,12 +20,14 @@ import {
   type AppState,
   closeNewThreadChooser,
   connectedMachines,
+  getState,
   openAddProject,
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, scopedHostId, splitThreadId } from "@/lib/store/machines";
 import { type ChooserRow, chooserProjects, chooserRows } from "./chooser";
+import { reportChooser, whilePicking } from "./chooserOutcome";
 import { beginAddThenThread } from "./continueAfterAdd";
 
 /**
@@ -232,6 +234,13 @@ export function useProjectChooser(
   // clone's toast offers "Start a thread" instead of opening a draft
   // minutes later.
 
+  // Says what was picked, for a capture waiting on the chooser (ADR-154):
+  // the draft's own preset object, or a dismissal when none opened.
+  const reportPick = (opened: boolean) => {
+    const selection = getState().ui.newThreadPreset;
+    reportChooser(opened && selection ? { kind: "picked", selection } : { kind: "dismissed" });
+  };
+
   const choose = (row: ChooserRow) => {
     switch (row.kind) {
       case "project": {
@@ -239,24 +248,28 @@ export function useProjectChooser(
         // The draft offers the project's other computers (ADR-134).
         const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
         // A draft moving to another project keeps its group (ADR-145).
-        moveDraftTo(
-          {
-            machine,
-            host: splitThreadId(row.project.host).threadId,
-            workspace: row.project.path,
-          },
-          group ? { places: placesOf(group), project: group.key } : {},
+        const opened = whilePicking(() =>
+          moveDraftTo(
+            {
+              machine,
+              host: splitThreadId(row.project.host).threadId,
+              workspace: row.project.path,
+            },
+            group ? { places: placesOf(group), project: group.key } : {},
+          ),
         );
+        reportPick(opened);
         onClose();
         return;
       }
       case "chat":
-        moveDraftToChat();
+        reportPick(whilePicking(moveDraftToChat));
         onClose();
         return;
       case "add":
         // The draft's group goes along to the project the add names (ADR-145).
         beginAddThenThread(moveDraftAfterAdd());
+        reportChooser({ kind: "adding" });
         closeNewThreadChooser();
         onClose();
         openAddProject();
