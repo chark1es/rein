@@ -12719,12 +12719,28 @@ never cached, so a reconnect needs a fresh confirmation, and a revoke on the par
 heard at the next write. The confirmation is the point that orders the two: a revoke that
 completes on the parent before it answers is refused, and one after it counts as after admission.
 
-This replaces round 2's revoke push (a `revoke` frame from the parent, refs remembered on the
-target, families closed when the session ended). The push could not cover a link that was down
-when the grant was revoked, a session waiting out its resume grace, or a chain of computers. It
-also ran a network call while the outside-agent admission gate was held. Asking at admission
-closes all of these at once. The cost is one round trip before each grant-bound write, and a
-refusal when the parent's computer cannot be reached, which then needs a follow-up from there.
+Why not push revokes to the target instead: a push (a `revoke` frame from the parent, refs
+remembered on the target, families closed when the session ended) cannot reach a link that is down
+when the grant is revoked, a session waiting out its resume grace, or a chain of computers, and it
+would run a network call while the outside-agent admission gate is held. Asking at admission covers
+all of these at once. The cost is one round trip before each grant-bound write, and a refusal when
+the parent's computer cannot be reached, which then needs a follow-up from there.
+
+The confirmation is the network half of an admission, so it never holds the session lock: it is
+asked before the session is locked (a Stop, or anything else needing the session, never waits on
+another computer), with one 5 s budget across every session to the parent's computer, and only the
+cheap check that the family is still open runs under the lock. A revoke after the answer counts as
+after admission, as above.
+
+**The grant binds the thread, not the call.** A thread a peer's run started (or followed up) under a
+vouched grant is bound to that `peer:` grant for its whole life in this daemon; a helper started
+under it is bound the same way. The binding is memory only, since a peer's run never continues
+after a restart. Every turn on a bound thread runs under the latest such grant, whoever starts it:
+the run itself, the person's own message, a queued one, or a turn the provider starts by itself
+when a background task wakes it. Every tool call on it reads that grant as its admission, between
+turns as well as during one. So the confirmation, no chains and the family's end all hold for work
+nothing in the call names: once the family closed, delegation of any kind is refused with the
+unconfirmed message, and a turn the provider starts by itself is stopped with that message.
 
 **No chains.** A child running on one computer for another under a vouched grant cannot delegate
 to a third computer: a spawn or a follow-up to another computer under a `peer:` grant is refused
@@ -12739,8 +12755,24 @@ close its parent's grant.
 **A peer's run is never continued after a restart.** A child thread with a subagent id and no
 parent here (a run another computer asked for) leaves no restart mark. So neither rein nor the
 person's Continue resumes it, whatever its harness could do. Its record is folded into failed with
-the reason, any resume a usage limit armed is cancelled, and the parent's computer sees that on its
-next `watch`. Continuing it takes a follow-up from the parent, which vouches and confirms anew.
+the reason, and the parent's computer sees that on its next `watch`. Whatever a usage limit left
+for it, an armed schedule or a prompt the limit parked, is dropped without running
+(`ThreadManager::discard_resume`): the person's cancel would release a parked prompt to run at once,
+which is right for their own thread and wrong for one whose run has ended. A peer child stopped
+during a usage pause drops it the same way, so nothing starts at the reset; a restart drops it for
+a peer child that already ended. Continuing it takes a follow-up from the parent, which vouches and
+confirms anew. A stop made while the child's computer was out of reach belongs to that run: the
+follow-up starts unstopped (and a rollback puts the flag back), so the parent confirms its grant.
+
+**Every copy of a thread's output that leaves is scrubbed.** Main's redactor (ADR-151) cleans a
+thread family's events before they are journaled or sent. Subagents add copies that leave another
+way, and each goes through the same family's redactor: a harness subagent's transcript read from the
+harness's own file (on the first read and each carried-on one), the approval snapshot another
+computer follows (prompt, options, questions), and the stopped records a session's end journals for
+the harness's own subagents (they join the batch before it is scrubbed). An id is never masked, so
+nothing secret may be one: Claude's question card names its questions and buttons by place (`q1`,
+`q1.o1`) instead of by their text, and the adapter maps them back to Claude's own keys when it
+answers.
 
 **The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
 agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
@@ -12749,8 +12781,9 @@ installed harness and its models with their effort levels, default effort and kn
 from the harnesses' own model lists (`HarnessModelService`; no id is hard-coded), plus the mode
 every child runs in. `spawn_subagent` takes the whole target: `harness`, `model`, `effort`, `fast`,
 `host`, `workspace`, `isolation`. Omitted fields keep the documented defaults (the parent's harness;
-the parent's model, effort and fast on the parent's harness, else the harness's own); the
-permission mode is never a field. The computer that runs the child checks what the agent named
+on this computer, the parent's model, effort and fast on the parent's harness, else the harness's
+own; on another computer with no model chosen, that computer's own default model, effort and fast);
+the permission mode is never a field. The computer that runs the child checks what the agent named
 (not what it inherited, so a parent's own setting never blocks its child) against its lists and
 refuses a model it does not list, an effort the model does not take, or fast where the
 model is known to lack it, naming what it does offer. `get_subagent_result` waits with a bounded

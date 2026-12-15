@@ -114,15 +114,15 @@ impl ToolProvider for SubagentProvider {
                         },
                         "model": {
                             "type": "string",
-                            "description": "A model id from subagent_capabilities for that harness and computer; omit it to use this thread's model (on this thread's harness; another harness runs its own default). `default` runs the harness's own default model."
+                            "description": "A model id from subagent_capabilities for that harness and computer; omit it to use this thread's model (on this computer and this thread's harness; another harness here runs its own default, and another computer runs its own default). `default` runs the harness's own default model."
                         },
                         "effort": {
                             "type": "string",
-                            "description": "Reasoning effort, one of the model's levels in subagent_capabilities; omit it for this thread's (on this thread's harness) or the harness's default."
+                            "description": "Reasoning effort, one of the model's levels in subagent_capabilities; omit it for this thread's (on this thread's harness; on another computer only when you name a model) or the harness's default."
                         },
                         "fast": {
                             "type": "boolean",
-                            "description": "The harness's fast tier, where subagent_capabilities does not say the model lacks it; omit it for this thread's setting (on this thread's harness) or off."
+                            "description": "The harness's fast tier, where subagent_capabilities does not say the model lacks it; omit it for this thread's setting (on this thread's harness; on another computer only when you name a model) or off."
                         },
                         "host": {
                             "type": "string",

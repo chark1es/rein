@@ -48,11 +48,15 @@ Spawn arguments:
 }
 ```
 
-`harness` defaults to the parent's harness; `model` defaults to the parent's
-model when it is absent or blank and the child runs on the parent's harness (on
-another harness it runs that harness's own default), while `"default"` runs the
-harness's own default model, as it does for a thread; `effort` and `fast` default to the parent's on the
-parent's harness and to the harness's own otherwise. A model, effort or fast
+`harness` defaults to the parent's harness. On this computer, `model` defaults
+to the parent's model when it is absent or blank and the child runs on the
+parent's harness (on another harness it runs that harness's own default), and
+`effort` and `fast` default to the parent's on the parent's harness and to the
+harness's own otherwise. A child on another computer with no model chosen
+runs that computer's default model with that computer's default effort and
+fast; with a model chosen on the parent's harness, it takes the parent's effort
+and fast unless you choose them. `"default"` runs the harness's own default
+model, as it does for a thread. A model, effort or fast
 tier you name that the target harness does not list is refused with what it
 does list (inherited settings are not checked)
 (models come from `subagent_capabilities`, never a fixed list). There is no
@@ -140,9 +144,19 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   - *No chains:* a child working under this sign-in on another computer cannot
     send work on to a third computer. It can still start helpers on its own
     computer.
+  - *The whole thread:* the child's thread there stays under this sign-in for
+    as long as it exists, whoever starts a turn on it: you, its own background
+    task waking it, or a helper. Once its run has ended, nothing on it can
+    delegate, and a turn its agent starts by itself is stopped and says why.
+  - *Usage limits:* if the child hits a usage limit there and you stop it, or
+    that computer restarts, the paused work is dropped rather than resumed.
   - *One run only:* the sign-in covers the run it was sent with. A resume
     after a usage limit, or a restart of that computer, does not continue it
     there. The run ends as failed saying why; continue it with a follow-up.
+- **Secrets.** A value an agent got from a secret card or 1Password is masked
+  everywhere a subagent's work is shown: the thread, a harness subagent's
+  transcript, and the approvals and questions another computer shows. Claude's
+  question cards name their questions `q1`, `q2` rather than by their text.
 - **Naming a computer or project.** An exact host id, machine id, project id
   or path wins; a name is used only when one computer or project has it, and
   a shared name is refused with the ids to choose from. This computer's own
