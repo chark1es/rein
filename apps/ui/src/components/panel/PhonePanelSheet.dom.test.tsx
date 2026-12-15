@@ -4,8 +4,10 @@ import { waitFor } from "@testing-library/react";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { DIALOG_NAMESPACES } from "@/components/shell/lazyDialogs";
 import type { ServersState } from "@/features/servers/serversStore";
 import type { LocalServersView, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview } from "@/lib/store/appStore";
 import { PhonePanelSheet } from "./PhonePanelSheet";
 
@@ -107,8 +109,11 @@ async function sheet(initialTab: "changes" | "preview") {
 }
 
 // The Preview tab and its Servers list load on first use; loaded here,
-// React's lazy parts resolve within a tick.
+// React's lazy parts resolve within a tick. The sheet's loader awaits these
+// namespaces before its first frame, so the Preview strings are in from the
+// start, as in the app, rather than whenever their import lands.
 beforeAll(async () => {
+  await ensureNamespaces(DIALOG_NAMESPACES.phonePanelSheet);
   await import("@/features/preview/PreviewPanel");
   await import("@/features/servers/ServersList");
 });
@@ -122,11 +127,7 @@ const settle = () =>
 const tab = (label: string) =>
   [...document.querySelectorAll("[role=tab]")].find((element) => element.textContent === label);
 
-/**
- * Waits until the sheet shows `text`. The Preview strings live in a namespace
- * that loads on first use, so a fixed number of ticks can still see the raw
- * keys on a loaded machine.
- */
+/** Waits until the sheet shows `text`, once its lazy parts have landed. */
 const shows = (text: string) =>
   waitFor(() => expect(container.textContent).toContain(text), { timeout: 5000 });
 
