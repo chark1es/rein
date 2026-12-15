@@ -790,6 +790,168 @@ async fn a_background_task_asks_from_the_root_after_its_remote_child_answered() 
     b.stop().await;
 }
 
+/// The approval requests a parent's computer has received from its children.
+async fn parent_cards(manager: &ThreadManager, parent: &ThreadId, id: &SubagentId) -> usize {
+    manager
+        .get_thread(parent, 0)
+        .await
+        .expect("parent")
+        .events
+        .iter()
+        .filter(|wire| {
+            matches!(&wire.event, Event::ApprovalRequested { subagent_id: Some(owner), .. }
+                if owner == id)
+        })
+        .count()
+}
+
+/// Everything `thread`'s journal holds on `manager`'s computer, as one string.
+async fn journaled(manager: &ThreadManager, thread: &ThreadId) -> String {
+    let snapshot = manager.get_thread(thread, 0).await.expect("thread");
+    serde_json::to_string(
+        &snapshot
+            .events
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json")
+}
+
+/// GPT P0 r6: a background task's prompt and its hand are scrubbed when
+/// they happen, and only that copy is exported. Once the 1Password process
+/// that held the value ends, neither the parent's resync after its restart
+/// (the child's approval snapshot) nor the child's shutdown (the stopped
+/// task's record) can write the value into a journal.
+#[tokio::test]
+async fn a_background_tasks_masked_value_stays_out_of_both_journals_after_the_mask_ends() {
+    let secret = ["bg", &"R8m".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let background = NativeSubagent {
+        task_id: "agent_bg".into(),
+        title: format!("Watch the build with {secret}"),
+        prompt: Some(format!("deploy --key {secret}")),
+        activity: Some(format!("running deploy --key {secret}")),
+        status: NativeSubagentStatus::Running,
+        background: true,
+        ..explorer()
+    };
+    let (fake, injector) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(background),
+        },
+        HarnessEvent::TextDelta {
+            text: "started the watcher".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: rein_protocol::TurnStatus::Completed,
+            usage: Default::default(),
+        },
+    ])
+    .with_kind(HarnessKind::Antigravity)
+    .with_event_injector();
+    let (a, b, a_dir, b_dir) = pair_with(vec![fake]).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn(spawn_on(
+            &parent,
+            "Studio",
+            HarnessKind::Antigravity,
+            "start a watcher",
+        ))
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    wait_for(&b.subagents, &id, "the child's answer", |view| {
+        view.is_terminal()
+            && view.remote.as_ref().is_some_and(|remote| {
+                remote
+                    .native_subagents
+                    .iter()
+                    .any(|native| native.task_id == "agent_bg")
+            })
+    })
+    .await;
+
+    // The background task asks about the value while it is masked.
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "bg1".into(),
+        kind: ApprovalKind::Command,
+        prompt: format!("run deploy --key {secret}"),
+        options: vec![ApprovalOption {
+            id: "allow".into(),
+            label: format!("Allow {secret}"),
+            decision: Some(ApprovalDecision::Approve),
+        }],
+        native_subagent: Some("agent_bg".into()),
+        questions: Vec::new(),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while parent_cards(&b.manager, &parent, &id).await == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no card");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for (manager, thread, side) in [
+        (&b.manager, &parent, "parent"),
+        (&a.manager, &child, "child"),
+    ] {
+        let stored = journaled(manager, thread).await;
+        assert!(!stored.contains(&secret), "{side}, while masked: {stored}");
+    }
+
+    // The process holding the value ends. Then the parent's computer
+    // restarts, and the resync raises the child's hand on its card again.
+    drop(held);
+    let raised = parent_cards(&b.manager, &parent, &id).await;
+    let identity = b.identity.clone();
+    b.stop().await;
+    let b = boot("Laptop", b_dir.path().to_path_buf(), identity).await;
+    link(&a, &b);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while parent_cards(&b.manager, &parent, &id).await <= raised {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the resync never raised the hand again: {}",
+            journaled(&b.manager, &parent).await
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let stored = journaled(&b.manager, &parent).await;
+    assert!(
+        !stored.contains(&secret),
+        "the resync wrote it into the parent's journal: {stored}"
+    );
+    assert!(stored.contains("[redacted]"), "{stored}");
+
+    // The child's computer shuts down while the task still runs: its
+    // stopped record is made from the copy scrubbed when it was reported.
+    let identity = a.identity.clone();
+    b.stop().await;
+    a.stop().await;
+    let a = boot("Studio", a_dir.path().to_path_buf(), identity).await;
+    let snapshot = a.manager.get_thread(&child, 0).await.expect("child");
+    assert!(
+        snapshot.events.iter().any(|wire| matches!(
+            &wire.event,
+            Event::NativeSubagentUpdated { subagent, .. }
+                if subagent.task_id == "agent_bg"
+                    && subagent.status == NativeSubagentStatus::Stopped
+        )),
+        "the shutdown recorded the task as stopped"
+    );
+    let stored = journaled(&a.manager, &child).await;
+    assert!(
+        !stored.contains(&secret),
+        "the shutdown wrote it into the child's journal: {stored}"
+    );
+    a.stop().await;
+}
+
 /// A child sent to another computer with no model runs on that computer's
 /// own default, never on the parent's model: the two computers' catalogues
 /// for the same harness need not share a model.

@@ -1016,16 +1016,23 @@ async fn every_exported_copy_of_a_thread_is_scrubbed() {
     let shown = serde_json::to_string(&cues).expect("json");
     assert!(!shown.contains(&secret), "a peer would see it: {shown}");
     assert!(shown.contains("[redacted]"), "{shown}");
-    // The hand kept here is the harness's own, to be answered.
-    assert!(
-        handle
-            .lock()
-            .await
-            .pending_approvals
-            .values()
-            .any(|pending| pending.prompt == asked),
-        "the hand lost the harness's words"
-    );
+    // The hand kept here answers by the harness's own options; what it
+    // shows was scrubbed as it was raised.
+    {
+        let record = handle.lock().await;
+        let pending = record.pending_approvals.values().next().expect("the hand");
+        assert_eq!(pending.options[0].label, secret, "the harness's answers");
+        assert!(
+            !pending.shown.prompt.contains(&secret),
+            "{:?}",
+            pending.shown
+        );
+        assert!(
+            pending.shown.prompt.contains("[redacted]"),
+            "{:?}",
+            pending.shown
+        );
+    }
 
     // The session ends while the subagent still works: its stopped record
     // is journaled with the next append.

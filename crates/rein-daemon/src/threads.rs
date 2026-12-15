@@ -1843,6 +1843,8 @@ struct ThreadRecord {
     native_subagent_turns: HashMap<String, TurnId>,
     /// The harness's own subagents still working, as last reported, with
     /// their turn (ADR-156). When the session ends they cannot outlive it.
+    /// Each is the copy scrubbed when its update came (ADR-157), the one a
+    /// stopped record is made from.
     native_live: HashMap<String, (TurnId, rein_protocol::NativeSubagent)>,
     /// Their final `stopped` records, written with the record's next append.
     native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
@@ -3510,19 +3512,31 @@ struct PendingApproval {
     /// `provider_id` is then that computer's approval id, and an answer
     /// travels there instead of into a session here.
     remote: Option<SubagentId>,
-    /// What the hand asks, kept so a peer following this thread's subagent
-    /// can show it on its parent's card (ADR-157).
-    prompt: String,
-    /// The answers it offers.
+    /// The answers it offers, as the harness gave them: what an answer's
+    /// option id is matched against. Never sent anywhere from here.
     options: Vec<rein_protocol::ApprovalOption>,
-    /// The structured questions it asks (ADR-156), so a peer's card can
-    /// answer them too.
-    questions: Vec<rein_protocol::ApprovalQuestion>,
-    /// The harness's own subagent that asked, when one did (ADR-155).
+    /// The harness's own subagent that asked, when one did (ADR-155), by its
+    /// task id: what keeps the hand up while that subagent runs.
     native_subagent: Option<String>,
+    /// What the hand shows, scrubbed once when it was raised, while its
+    /// family's mask was live (ADR-157). The only copy a peer following
+    /// this thread's subagent is sent, whatever is masked later.
+    shown: ShownHand,
     /// The rein subagent whose hand this is, when a subagent's: the thread's
     /// own one, or a child mirrored onto it.
     subagent_id: Option<SubagentId>,
+}
+
+/// What a hand shows another computer (ADR-157): its prompt, answers,
+/// questions and the harness subagent that asked. Made once, scrubbed, when
+/// the hand is raised (see [`Inner::shown_hand`]), so a later export never
+/// depends on the mask that is live then.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ShownHand {
+    prompt: String,
+    options: Vec<rein_protocol::ApprovalOption>,
+    questions: Vec<rein_protocol::ApprovalQuestion>,
+    native_subagent: Option<String>,
 }
 
 /// A mirrored approval that lets the parent inbox and the child session answer
@@ -6350,36 +6364,21 @@ impl ThreadManager {
             .map(|(approval_id, pending)| RemoteApprovalCue {
                 approval_id: approval_id.clone(),
                 kind: pending.kind,
-                prompt: pending.prompt.clone(),
-                options: pending.options.clone(),
-                questions: pending.questions.clone(),
-                native_subagent: pending.native_subagent.clone(),
+                prompt: pending.shown.prompt.clone(),
+                options: pending.shown.options.clone(),
+                questions: pending.shown.questions.clone(),
+                native_subagent: pending.shown.native_subagent.clone(),
                 subagent_id: pending
                     .subagent_id
                     .clone()
                     .filter(|subagent| Some(subagent) != own),
             })
             .collect();
-        // A hand is kept here as the harness asked it, so it can be answered;
-        // the copy another computer shows is scrubbed like the thread's own
-        // events (ADR-151): prompts, options and questions alike.
+        // Only the copy scrubbed when each hand was raised is sent (ADR-157):
+        // a mask that ended since (a secret file expired, a 1Password
+        // process stopped) cannot bring the harness's words back. It is
+        // scrubbed again with what is masked now, which only takes more out.
         Ok(self.inner.redact_exported(&record, cues))
-    }
-
-    /// `value`, a copy of something `thread_id` produced that leaves by
-    /// another way than its events (a harness's own subagent transcript),
-    /// scrubbed of what its thread family must not show (ADR-151).
-    pub async fn redact_for_thread<T>(&self, thread_id: &ThreadId, value: T) -> T
-    where
-        T: serde::Serialize + serde::de::DeserializeOwned,
-    {
-        match self.inner.handle(thread_id).await {
-            Ok(handle) => {
-                let record = handle.lock().await;
-                self.inner.redact_exported(&record, value)
-            }
-            Err(_) => value,
-        }
     }
 
     /// A harness subagent's transcript, read raw from the harness's own
@@ -6609,6 +6608,17 @@ impl ThreadManager {
                     native_subagent: asker.clone(),
                 });
             }
+            // The peer sent its scrubbed copy; this family's mask is
+            // applied too, now, for whoever follows this thread in turn.
+            let shown = self.inner.shown_hand(
+                &record,
+                ShownHand {
+                    prompt: cue.prompt.clone(),
+                    options: cue.options.clone(),
+                    questions: cue.questions.clone(),
+                    native_subagent: cue.native_subagent.clone(),
+                },
+            );
             record.pending_approvals.insert(
                 approval_id.clone(),
                 PendingApproval {
@@ -6622,10 +6632,9 @@ impl ThreadManager {
                     provider_id: cue.approval_id.clone(),
                     generation: 0,
                     remote: Some(subagent.clone()),
-                    prompt: cue.prompt.clone(),
                     options: cue.options.clone(),
-                    questions: cue.questions.clone(),
                     native_subagent: cue.native_subagent.clone(),
+                    shown,
                     subagent_id: Some(subagent.clone()),
                 },
             );
@@ -15877,11 +15886,6 @@ impl Inner {
             .insert(thread_id.clone(), parent.clone());
     }
 
-    /// The top ancestor of `thread_id`'s family: the thread itself when it
-    /// has no parent. Secret values are delivered, restored and redacted in
-    /// this one scope, however deep the subagents go (ADR-151).
-    /// `value` scrubbed of the secret values `record`'s thread family must
-    /// not show, by the rule its events are scrubbed with (ADR-151).
     /// Records that `family` had a value masked (ADR-157): from now on a
     /// harness subagent's transcript in it is served only from scrubbed
     /// copies. Written once per family per run.
@@ -15901,6 +15905,8 @@ impl Inner {
         }
     }
 
+    /// `value` scrubbed of the secret values `record`'s thread family must
+    /// not show, by the rule its events are scrubbed with (ADR-151).
     fn redact_exported<T>(&self, record: &ThreadRecord, value: T) -> T
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
@@ -15915,6 +15921,16 @@ impl Inner {
         redactor.redact_family_value(&scope, value)
     }
 
+    /// What a hand raised on `record` shows another computer, scrubbed now,
+    /// as it is raised, while the family's mask is live (ADR-157). The copy
+    /// is kept with the hand and is the only one ever exported.
+    fn shown_hand(&self, record: &ThreadRecord, hand: ShownHand) -> ShownHand {
+        self.redact_exported(record, hand)
+    }
+
+    /// The top ancestor of `thread_id`'s family: the thread itself when it
+    /// has no parent. Secret values are delivered, restored and redacted in
+    /// this one scope, however deep the subagents go (ADR-151).
     fn family_root(&self, thread_id: &ThreadId, parent: Option<&ThreadId>) -> ThreadId {
         let Some(parent) = parent else {
             return thread_id.clone();
@@ -15968,6 +15984,15 @@ impl Inner {
                 break;
             };
             let mut record = parent.lock().await;
+            let shown = self.shown_hand(
+                &record,
+                ShownHand {
+                    prompt: request.prompt.clone(),
+                    options: request.options.clone(),
+                    questions: request.questions.clone(),
+                    native_subagent: request.native_subagent.clone(),
+                },
+            );
             record.pending_approvals.insert(
                 approval_id.clone(),
                 PendingApproval {
@@ -15981,10 +16006,9 @@ impl Inner {
                     // names the child's generation rather than this thread's.
                     generation: request.generation,
                     remote: None,
-                    prompt: request.prompt.clone(),
                     options: request.options.clone(),
-                    questions: request.questions.clone(),
                     native_subagent: request.native_subagent.clone(),
+                    shown,
                     subagent_id: request.subagent_id.clone(),
                 },
             );
@@ -21657,6 +21681,17 @@ impl Inner {
                     let owner = WaitOwner::Turn(
                         record.active.as_ref().map(|active| active.turn_id.clone()),
                     );
+                    // Scrubbed now, while the family's mask is live: the
+                    // copy a peer is sent later, after the mask may be gone.
+                    let shown = self.shown_hand(
+                        &record,
+                        ShownHand {
+                            prompt: prompt.clone(),
+                            options: options.clone(),
+                            questions: questions.clone(),
+                            native_subagent: native_subagent.clone(),
+                        },
+                    );
                     record.pending_approvals.insert(
                         cue_id.clone(),
                         PendingApproval {
@@ -21668,10 +21703,9 @@ impl Inner {
                             provider_id: provider_id.clone(),
                             generation,
                             remote: None,
-                            prompt: prompt.clone(),
                             options: options.clone(),
-                            questions: questions.clone(),
                             native_subagent: native_subagent.clone(),
+                            shown,
                             subagent_id: subagent_id.clone(),
                         },
                     );
@@ -21768,18 +21802,23 @@ impl Inner {
                     if let Some(active) = record.active.as_mut() {
                         active.saw_work = true;
                     }
+                    // Scrubbed now, while the family's mask is live: the
+                    // stopped record a shutdown or a restart writes later is
+                    // made from this copy, never from the harness's words
+                    // scrubbed against whatever is masked then (ADR-157).
+                    let task_id = subagent.task_id.clone();
+                    let subagent = self.redact_exported(&record, *subagent);
                     if subagent.status.is_terminal() {
-                        record.native_live.remove(&subagent.task_id);
+                        record.native_live.remove(&task_id);
                     } else {
-                        record.native_live.insert(
-                            subagent.task_id.clone(),
-                            (turn_id.clone(), (*subagent).clone()),
-                        );
+                        record
+                            .native_live
+                            .insert(task_id, (turn_id.clone(), subagent.clone()));
                     }
                     wire.push(Event::NativeSubagentUpdated {
                         thread_id: thread_id.clone(),
                         turn_id,
-                        subagent: *subagent,
+                        subagent,
                     });
                 }
                 HarnessEvent::Usage { usage } => {
@@ -53167,10 +53206,9 @@ mod tests {
                     provider_id: "7".into(),
                     generation: 0,
                     remote: None,
-                    prompt: String::new(),
                     options: Vec::new(),
-                    questions: Vec::new(),
                     native_subagent: None,
+                    shown: ShownHand::default(),
                     subagent_id: None,
                 },
             );
@@ -57621,10 +57659,9 @@ mod tests {
                 provider_id: "approval_1".into(),
                 generation,
                 remote: None,
-                prompt: String::new(),
                 options: Vec::new(),
-                questions: Vec::new(),
                 native_subagent: None,
+                shown: ShownHand::default(),
                 subagent_id: None,
             },
         );
