@@ -725,8 +725,9 @@ async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
             prompt: "parent thread".into(),
             attachments: Vec::new(),
             runtime_mode: RuntimeMode::FullAccess,
-            reasoning_effort: None,
-            fast: false,
+            // An effort and speed picked for that model.
+            reasoning_effort: Some("high".into()),
+            fast: true,
             worktree: None,
             start_from_origin: false,
             chat: false,
@@ -753,6 +754,10 @@ async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
         .await
         .expect("the child there");
     assert_eq!(meta.model, "default", "Studio's own default");
+    // The parent's effort and speed were for its own model: the child takes
+    // Studio's defaults for its default model instead.
+    assert_eq!(meta.reasoning_effort, None, "{meta:?}");
+    assert!(!meta.fast, "{meta:?}");
     let started = models.get();
     assert!(!started.is_empty(), "Studio's Codex started a session");
     assert!(

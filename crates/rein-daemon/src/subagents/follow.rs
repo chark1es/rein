@@ -445,13 +445,21 @@ impl Inner {
         // No model named means that computer's own default (`default`), never
         // the parent's: the same harness there may offer other models, and
         // its catalogue is the one that decides.
+        let model_chosen = request
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
         let model = child_model(request.model, &parent.model, false);
-        // The other computer checks these against its own model lists.
+        // The other computer checks what was chosen against its own model
+        // lists. With no model chosen the child runs that computer's default
+        // model, so it takes that computer's own effort and speed too: the
+        // parent's were picked for the parent's model, which the default
+        // there may not offer.
         let (reasoning_effort, fast) = child_options(
             request.reasoning_effort.clone(),
             request.fast,
             (&parent.reasoning_effort, parent.fast),
-            same_harness,
+            same_harness && model_chosen,
         );
         // The files a files context names are read here, from the parent's
         // workspace, and travel as text: the other computer never opens a
