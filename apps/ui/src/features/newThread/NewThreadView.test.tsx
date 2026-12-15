@@ -81,8 +81,16 @@ const mock = vi.hoisted(() => {
     /** What Start captures and confirms; null when the check found a file gone. */
     prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
   };
+  const request = vi.fn(async (_body: unknown): Promise<unknown> => undefined);
   return {
     submissionOf,
+    /** The front computer's client: one object, as the store keeps it. */
+    client: { request },
+    /** The store's subscribers (window capture's chooser wait). */
+    storeListeners: new Set<() => void>(),
+    addAttachmentFiles: vi.fn((_tray: string, files: readonly File[], _client: unknown) =>
+      files.map((_, index) => `item-${index}`),
+    ),
     projects: [] as Array<{ host: string; path: string; git: boolean }>,
     home: null as string | null,
     state,
@@ -96,7 +104,7 @@ const mock = vi.hoisted(() => {
     /** The store's `openNewThreadOn`: the draft it opens becomes the one shown. */
     openNewThreadOn: vi.fn(),
     pushToast: vi.fn(),
-    request: vi.fn(async (_body: unknown): Promise<unknown> => undefined),
+    request,
     /** Whether the daemon takes start ids (`thread_lifecycle` 5). */
     startIds: true,
     startCounter: 0,
@@ -134,7 +142,16 @@ vi.mock("./DraftMachineChip", async (importOriginal) => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mock.request }),
+  getClient: () => mock.client,
+  clientFor: () => mock.client,
+  frontMachine: () => mock.state.focus ?? "local",
+  store: {
+    subscribe: (listener: () => void) => {
+      mock.storeListeners.add(listener);
+      return () => mock.storeListeners.delete(listener);
+    },
+  },
+  navigate: vi.fn(),
   getState: () => mock.state,
   pushToast: mock.pushToast,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
@@ -154,7 +171,7 @@ vi.mock("@/lib/store/appStore", () => ({
   openNewThread: mock.openNewThread,
   // The heading's project list (`useProjectChooser`) with one computer.
   connectedMachines: () => [],
-  sliceFor: (_key: string | null, state: unknown) => state,
+  sliceFor: (_key: string | null, state: unknown = mock.state) => state,
   openNewThreadOn: mock.openNewThreadOn,
   openNewChat: vi.fn(),
   openAddProject: vi.fn(),
@@ -221,9 +238,16 @@ vi.mock("@/features/attachments/use-attachments", () => ({
     mock.discarded.push({ key, keys });
   },
   useAttachShortcut: () => undefined,
+  addAttachmentFiles: mock.addAttachmentFiles,
 }));
 
 import { newThreadTrayKey } from "@/features/attachments/persistence";
+import { handleCaptureEvent, resetCaptureFlow } from "@/features/capture/flow";
+import {
+  activeCaptureSlot,
+  registerCaptureSlot,
+  resetCaptureSlots,
+} from "@/features/capture/target";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
@@ -242,8 +266,10 @@ import {
   writeNewThreadDraft,
 } from "@/lib/drafts";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
+import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
 import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
+import { chooserOpened, reportChooser } from "./chooserOutcome";
 import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
@@ -3717,6 +3743,174 @@ describe("NewThreadView drafts", () => {
       await ready();
       expect(requestComposerPicker("workspaceMode")).toBe(false);
       expect(requestComposerPicker("branch")).toBe(false);
+    });
+  });
+  describe("a window capture with no draft on screen (ADR-154)", () => {
+    /** Tells the store's subscribers that the state changed. */
+    const changed = () => {
+      for (const listener of [...mock.storeListeners]) listener();
+    };
+
+    /** The shell's side of one finished capture, id 7. */
+    function shell(): WindowCaptureBridge {
+      return {
+        take: vi.fn(async (id: number) =>
+          id === 7
+            ? {
+                id,
+                app_name: "Terminal",
+                window_title: "build",
+                app_text: { state: "off" },
+                image_bytes: 4,
+              }
+            : null,
+        ),
+        image: vi.fn(async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer),
+      } as unknown as WindowCaptureBridge;
+    }
+
+    /**
+     * A capture starts on another app's window and finishes; the chooser
+     * opens. `ready` settles once the capture is attached or given up.
+     */
+    async function captureWithNoDraft(
+      bridge: WindowCaptureBridge,
+    ): Promise<{ ready: Promise<void> }> {
+      await handleCaptureEvent({ phase: "started", id: 7 }, bridge);
+      const ready = handleCaptureEvent({ phase: "ready", id: 7 }, bridge);
+      await waitFor(() => expect(mock.state.ui.newThreadChooserOpen).toBe(true));
+      return { ready };
+    }
+
+    beforeEach(() => {
+      resetCaptureFlow();
+      resetCaptureSlots();
+      mock.addAttachmentFiles.mockClear();
+      mock.storeListeners.clear();
+      // Settings is on screen: no draft, no chooser.
+      mock.state.ui.newThreadOpen = false;
+      mock.state.ui.newThreadPreset = null;
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.openNewThread.mockImplementation(() => {
+        chooserOpened();
+        mock.state.ui.newThreadChooserOpen = true;
+        changed();
+      });
+    });
+
+    afterEach(() => {
+      resetCaptureFlow();
+      resetCaptureSlots();
+    });
+
+    it("waits through the picked draft's disabled first slot and attaches to that project", async () => {
+      // No host has answered yet, so the draft opens without one.
+      mock.state.hosts = {};
+      mock.state.localHostId = null;
+      const view = render(<NewThreadView />);
+      const bridge = shell();
+      const { ready } = await captureWithNoDraft(bridge);
+
+      // The person picks ~/site in the chooser; the draft opens for it.
+      Object.assign(mock.state.ui, {
+        newThreadOpen: true,
+        newThreadChooserOpen: false,
+        newThreadPreset: { host: "host_a", workspace: "~/site" },
+      });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
+      changed();
+      view.rerender(<NewThreadView />);
+      await act(async () => undefined);
+      // Its first slot cannot take files: the capture keeps waiting.
+      expect(activeCaptureSlot()).toMatchObject({ enabled: false, ready: false });
+      expect(mock.addAttachmentFiles).not.toHaveBeenCalled();
+
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      view.rerender(<NewThreadView />);
+      await ready;
+
+      expect(mock.addAttachmentFiles).toHaveBeenCalledTimes(1);
+      const [trayKey, files, client] = mock.addAttachmentFiles.mock.calls[0] ?? [];
+      expect(trayKey).toBe(newThreadTrayKey("host_a", "~/site"));
+      expect((files as File[]).map((file) => file.name)).toEqual(["Terminal – build.png"]);
+      expect(client).toBe(mock.client);
+    });
+
+    it("ignores a thread's composer that takes the screen while the chooser is open", async () => {
+      const view = render(<NewThreadView />);
+      const { ready } = await captureWithNoDraft(shell());
+      // A thread opens underneath (a notification click): its composer registers.
+      const thread = registerCaptureSlot({
+        trayKey: "thread-tray",
+        host: "host_a",
+        enabled: true,
+        reason: null,
+      });
+      expect(mock.addAttachmentFiles).not.toHaveBeenCalled();
+
+      Object.assign(mock.state.ui, {
+        newThreadOpen: true,
+        newThreadChooserOpen: false,
+        newThreadPreset: { host: "host_a", workspace: "~/site" },
+      });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
+      changed();
+      view.rerender(<NewThreadView />);
+      await ready;
+      thread();
+      expect(mock.addAttachmentFiles.mock.calls.map((call) => call[0])).toEqual([
+        newThreadTrayKey("host_a", "~/site"),
+      ]);
+    });
+
+    it("attaches nothing after Escape, even to a draft opened within two minutes", async () => {
+      const view = render(<NewThreadView />);
+      const { ready } = await captureWithNoDraft(shell());
+
+      // Escape closes the chooser without a pick.
+      reportChooser({ kind: "dismissed" });
+      mock.state.ui.newThreadChooserOpen = false;
+      changed();
+      await ready;
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Capture not attached",
+          description: "The project chooser closed without a pick.",
+        }),
+      );
+
+      // A minute later the person opens an unrelated draft.
+      Object.assign(mock.state.ui, {
+        newThreadOpen: true,
+        newThreadPreset: { host: "host_a", workspace: "~/private" },
+      });
+      changed();
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(activeCaptureSlot()).toMatchObject({ enabled: true }));
+      expect(mock.addAttachmentFiles).not.toHaveBeenCalled();
+    });
+
+    it("attaches nothing when capture is turned off while the chooser is open", async () => {
+      const view = render(<NewThreadView />);
+      const bridge = shell();
+      const { ready } = await captureWithNoDraft(bridge);
+      await handleCaptureEvent({ phase: "revoked", capture: true, text: true }, bridge);
+      await ready;
+      Object.assign(mock.state.ui, {
+        newThreadOpen: true,
+        newThreadChooserOpen: false,
+        newThreadPreset: { host: "host_a", workspace: "~/site" },
+      });
+      reportChooser({ kind: "picked", selection: mock.state.ui.newThreadPreset as object });
+      changed();
+      view.rerender(<NewThreadView />);
+      await waitFor(() => expect(activeCaptureSlot()).toMatchObject({ enabled: true }));
+      expect(mock.addAttachmentFiles).not.toHaveBeenCalled();
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ description: "Window capture was turned off." }),
+      );
     });
   });
 });

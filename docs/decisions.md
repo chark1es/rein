@@ -11922,6 +11922,190 @@ the devices beside its own thread and never another computer's.
 - Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
   are listed in the pull request; this box has no Android SDK.
 
+## ADR-154: Window capture: the shell captures, the view binds the capture to the draft and computer in front when it starts
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code's SnapShots capture another app's window, with its app name, title and
+accessibility text, into the active draft from a global shortcut. rein's agents could only see a
+window if the person took a screenshot, found the file and attached it. Capturing another app
+needs OS powers the view does not have (a global hot key, window lists, Screen Recording and
+Accessibility on macOS, UI Automation on Windows, portals on Wayland), and rein's view can be
+connected to several computers, so "the active draft" also has to mean one computer.
+
+### Decision
+
+**The desktop shell owns everything the OS gates** (`apps/desktop/src-tauri/src/capture/`):
+
+- the saved choices (`window-capture.json` in the app's config folder: on/off, app text, the
+  chord), off by default, read at startup;
+- the global shortcut: Tauri's global-shortcut plugin on macOS and Windows; on Linux the Wayland
+  GlobalShortcuts portal (ashpd on the async-io zbus already in the tree), so the X11 hot-key
+  backend never loads. The portal session is tracked from bind to close: it is closed on every
+  way out (replaced, turned off, declined, ended by the portal, an error), the answer counts only
+  if it binds rein's own shortcut id to a trigger the desktop describes, a `ShortcutsChanged` or
+  a closed session updates that, and an unchanged trigger is never bound again (so toggling app
+  text does not ask the desktop again). The status tells "pending" (asked, no answer, nothing
+  live) from "bound", and on every bind and change reads the keys the desktop's description names
+  (`lifecycle::effective_chord`: `Ctrl+Alt+M`, `<Control><Alt>m`): a chord in rein's form, keys
+  no rein command can use (Super, or no Ctrl or Alt), or "unreadable". Settings and the Shortcuts dialog
+  hear every change through `rein://window-capture-status`. A second launch with exactly
+  `rein --capture-window` (nothing else on the command line) triggers a capture too, through the
+  single-instance plugin, for Wayland desktops without that portal; on macOS, Windows and X11 the
+  flag is an ordinary launch, and no deep link can trigger a capture;
+- on macOS and Windows a chord is forgotten only once unregistering it worked
+  (`lifecycle::ShortcutSlot`); one the OS will not release stays tracked, is retried, and is
+  reported ("restart rein to free its keys", shown in Settings even with capture off, and beside
+  a taken new chord rather than hidden by it: `CaptureStatus.shortcut_stuck` is its own field,
+  `lifecycle::ShortcutReport`), and every
+  OS callback carries its registration's generation, so a callback from a replaced or dropped
+  registration does nothing. global-hotkey 0.8.0 on macOS drops its handle before it asks the OS
+  to unregister, so there a retry would "succeed" without releasing anything: a failed unregister
+  on macOS is never retried or adopted, and stays reported until rein restarts
+  (`Registrar::keeps_failed`);
+- the capture itself, on a worker thread, which fails closed (`select.rs`, pure and tested):
+  macOS takes the frontmost app's pid from `NSWorkspace` and only that app's layer-0 windows
+  with alpha above zero and a real frame, skipping helper strips and the sharing indicator; an
+  app with no such window gives "no window", never another app's window. The picture is taken
+  first, with `CGWindowListCreateImage` (ImageIO encodes the PNG). Windows takes
+  `GetForegroundWindow` unless it is minimized, cloaked or rein's, draws it with
+  `PrintWindow(PW_RENDERFULLCONTENT)` cropped to the DWM frame and encodes it with the `png`
+  crate; when `PrintWindow` fails the capture fails, since a copy of the screen at the window's
+  place could show whatever covers it. Wayland asks the Screenshot portal with `interactive` and
+  reads the PNG it names (bounded, magic-checked), giving up after five minutes; the desktop's
+  picker decides the scope (window, area or screen). rein's own window in front is refused
+  ("switch to the window first"). `busy` is released by a guard on every way out, and a
+  cancelled picker leaves rein where it was;
+- app text, after the picture, decided in one pure module over readers the platforms supply
+  (`reader.rs`, tested with fake readers):
+  - **the same window, before and after.** The captured window's identity is recorded when the
+    picture is taken: pid, OS window (the Quartz window number; the HWND), the full title
+    (normalized, never shortened) and the frame. On macOS it comes from the same Quartz list as
+    the picture, on Windows it is read before `PrintWindow`. The window the text is read from must
+    match it before the walk and again after it (`reader::read_window_text`): on macOS the app's
+    AX focused window, by `AXUIElementGetPid`, `_AXUIElementGetWindow` (private but stable since
+    10.6; a failure drops the text), `AXTitle` and its AX frame, and still the app's focused
+    window; on Windows the HWND's owner, text and rect, and the UIA root's native handle. A
+    change (a tab switch mid-walk), a missing title, another window of the app with the same
+    title, or any lookup that fails drops all of the text and keeps the picture. A window list
+    the OS could not give (`EnumWindows` failing, no or a failed `AXWindows`) is such a failed
+    lookup, never "no other window" (`reader::same_title_count`). Two tabs with exactly the same
+    title remain indistinguishable;
+  - **classify before reading.** Each element is classified before any of its strings is
+    collected (`reader::classify_ax`, `reader::classify_uia`). A secure field
+    (`CurrentIsPassword`, `AXSecureTextField` role or subrole) and an element whose
+    classification failed, timed out or is missing (no AX role, a failed subrole lookup, a failed
+    `IsPassword`, TextPattern or control-type query) give nothing, and neither does anything under
+    them. A document (a UIA TextPattern, an `AXTextArea`) gives its labels and only what it shows
+    (`GetVisibleRanges`, `AXVisibleCharacterRange` with `AXStringForRange`, never a terminal's
+    scrollback); a whole value is read only from a control positively identified as a short field
+    (UIA Edit or ComboBox without a TextPattern, `AXTextField`, `AXComboBox`); everything else
+    gives its labels (an `AXStaticText`'s value is its label, as a UIA element's name is).
+  Each walk runs on its own thread through one pure collector (`text.rs`) with a node, character,
+  depth and time budget, plus per-call timeouts (`AXUIElementSetMessagingTimeout`, UIA connection
+  and transaction timeouts). The walk keeps to the deadline: children are fetched one at a time
+  (`AXUIElementCopyAttributeValues` for one index, UIA `GetFirstChildElement` and
+  `GetNextSiblingElement`) and classified only when the walk reaches them, and the collector is
+  asked between native calls (`TextCollector::alive`), so nothing more is asked of the app once
+  the time is up. One walk runs at a time per platform (`reader::OneWalk`): a capture that comes
+  while a slow app's walk is still running attaches the picture alone rather than start a second.
+  The view waits at most the budget plus half a second; a slow app gives the picture alone;
+- permissions: macOS Screen Recording and Accessibility state, their prompts, and their System
+  Settings panes. Windows and Wayland need none.
+
+App names, titles and every string read for app text lose control, zero-width and
+direction-override characters before they leave the shell (app text keeps its tabs and line
+breaks), so a window title cannot disguise the file name it becomes.
+
+**Consent is checked when a capture starts and again when it ends** (`lifecycle::Gate`). Turning
+capture off drops a capture in flight and the one waiting to be taken, and emits `revoked`, which
+ends every capture the view holds (including one waiting on the chooser); turning app text off
+drops text not yet attached. A save that fails is reported as a failure, never a success: turning
+something off still applies at once (and Settings says it may come back after a restart), turning
+something on waits for a save that works.
+
+**A capture runs in three steps.** The shell emits `rein://window-capture` `started`, captures,
+brings rein to the front (only now, so rein never covers what it captures), stores the one result
+and emits `ready` (or `failed` with a kind the view words; a cancelled Wayland picker does not
+bring rein forward). The view takes the labels and text with
+`window_capture_take` and the PNG as raw bytes with `window_capture_image`, which hands it over
+once; a newer capture replaces an untaken one.
+
+**The view binds the capture when it starts** (`apps/ui/src/features/capture/`). The composer that
+owns the screen registers its tray (the New thread draft while open, else the thread's or start
+screen's composer, the same rule as the attach shortcut). The startup listener, synchronously on
+`started`, records that tray, the computer in front and that computer's client. On `ready` the
+files go to that tray through `addAttachmentFiles`, whose uploader uses the bound client, and only
+if that computer is still online with the same client and still in front, and the tray's own host
+on it (bound with the tray) is still online and turned on, checked right before the upload; a host
+can go away while its computer stays connected. Otherwise nothing is added and a toast says why. This is the rule #266's review set for its browser captures: a capture
+is for the computer it started on, never whichever is in front when it ends. A `ready` the view
+never saw start is dropped, since its draft and computer are not known.
+
+With no draft on screen the view opens the project chooser, and the capture **waits for a
+project pick there**. The pick is what the chooser says it picked, never inferred from the store
+(the chooser closing and Add project opening are two separate updates, and other screens change
+presets): `features/newThread/chooserOutcome.ts` carries one decision per opening of the chooser,
+`picked` with the draft's preset object, `adding`, or `dismissed`, the first one winning, and
+`closeAddProject` reports the draft "Add project…" continued into, or none. Each Add project
+opening is numbered (`openAddProject` reports `addOpened`, `closeAddProject` reports `added` for
+that opening), and every way the dialog closes, its lazy loading and failed frames included, goes
+through `closeAddProject`. A capture continues only through the first opening after `adding`; a
+later, separate opening (the sidebar's) ends the wait, and the pending "Add project…" continuation
+(`continueAfterAdd`) belongs to that one opening too, so a later add never opens a draft for it. A draft another
+screen opens over the chooser closes it as a dismissal, since only the chooser's own picks run
+inside `whilePicking`. The capture attaches only once the picked draft's slot shows that
+selection's own host and folder and can take files. The draft's first, disabled render, a
+thread's composer that takes the screen meanwhile, and any other draft are ignored. The wait
+ends with nothing, and a toast saying why, when the chooser or Add project closes without a
+draft, when the picked draft closes or is replaced before it is ready, after two minutes, or when
+capture is turned off. No computer was chosen before the pick, so the binding is made when the person makes
+it. The listener, the slot registry and the bridge are in the startup bundle; the flow (which pulls
+in the uploader), the Settings page and a development stand-in (`?mock=1&capture=<kind>`) load on
+use.
+
+**The shortcut is one global chord, registered with the OS, not a registry command.** It is Cmd/Ctrl plus Shift or
+Alt and a letter, digit or F1–F12 (checked by the view and again by the shell), never macOS's
+`⌘⇧3`–`⌘⇧6`, and never a chord one of rein's commands uses, because the OS takes a global chord
+before rein's window sees it. It is not a registry command: the registry's bindings are per-device
+`localStorage` matched in the page, and this one is the shell's, registered with the OS. While it
+is on, the registry reserves its chord in both directions: capture cannot be turned on or moved
+onto a chord a command uses, a command cannot be rebound onto it, and Reset moves a command whose
+default it is to its next fallback (Settings names window capture as the holder). On Wayland the
+registry reserves the keys the desktop says it bound, never the ones rein asked for, and nothing
+while the bind is pending; keys a rein command uses (checked as if nothing were reserved, so the
+answer does not depend on what is reserved already) or keys rein cannot read are explained in
+Settings and the dialog and not claimed. The Keyboard shortcuts dialog lists it under "In any
+app": its keys while it works (the desktop's own description, alone, on Wayland), or why not
+(waiting for the desktop, a clash, unchecked keys, not set). On Windows, Ctrl+Alt is AltGr on many layouts, so the default can take a
+typed character there; Settings says so next to the recorder rather than changing the default,
+because the alternative (the Windows key) is outside rein's chord form and many of its chords
+belong to Windows. T3's default (both Shift
+keys) is a modifier-only gesture rein's keyboard rule does not allow, so rein defaults to
+`mod+shift+alt+c`.
+
+### Consequences
+
+- Off by default; with it off nothing is registered and the shell refuses captures.
+- macOS uses `CGWindowListCreateImage`, deprecated for ScreenCaptureKit and obsoleted for apps that
+  target macOS 15. rein targets macOS 11, where it still links and runs; moving to
+  ScreenCaptureKit's `SCScreenshotManager` (macOS 14) is the follow-up once rein's minimum allows
+  linking the framework.
+- Wayland gives no app name, title or app text, and GNOME's portal keeps its own copy of each
+  screenshot in Pictures; rein leaves that file (it is the person's, not rein's) and Settings
+  says so. X11 is unsupported, as in T3.
+- App text can still hold text the picture does not show (off-screen links on a page, a hidden
+  tab's title), and every capture uploads to the draft's computer as soon as it is added, before
+  sending, like any attachment; Settings says both.
+- The desktop crate gains `png`, `windows` (UI Automation, same version as the tree), the
+  global-shortcut plugin on macOS and Windows, `ashpd` and `futures-util` on Linux, and
+  CoreFoundation/CoreGraphics features on macOS. None of it is in the phone or the web app.
+- The decisions are pure and tested off-device (settings and chord rules, the text budget, labels,
+  the reader's classification, walk and same-window checks over fake readers, the window choice
+  and capture identity, consent, the shortcut slot including a registrar that forgets a failed
+  chord, the portal's answer and effective chord, the second-launch flag, the PNG encoder); every
+  native capture path still needs a device test on macOS, Windows, GNOME and KDE.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

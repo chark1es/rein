@@ -1,4 +1,5 @@
 import {
+  AppWindowIcon,
   BellIcon,
   BookMarkedIcon,
   CalendarClockIcon,
@@ -35,6 +36,7 @@ export type SettingsSectionKey =
   | "notifications"
   | "chat"
   | "voice"
+  | "capture"
   | "shortcuts"
   | "threads"
   | "schedules"
@@ -61,6 +63,8 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "notifications", icon: BellIcon },
   { key: "chat", icon: MessageSquareIcon },
   { key: "voice", icon: MicIcon },
+  // Desktop only (ADR-154); the sidebar lists it only in the desktop app.
+  { key: "capture", icon: AppWindowIcon },
   { key: "shortcuts", icon: CommandIcon },
   { key: "threads", icon: InboxIcon },
   { key: "schedules", icon: CalendarClockIcon },

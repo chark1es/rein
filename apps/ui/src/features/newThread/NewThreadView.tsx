@@ -38,6 +38,7 @@ import {
   useAttachmentDrafts,
   useAttachShortcut,
 } from "@/features/attachments/use-attachments";
+import { useCaptureSlot } from "@/features/capture/target";
 import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpForm";
 import {
   probeAcpAgent,
@@ -86,7 +87,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
-import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";
+import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
@@ -763,6 +764,22 @@ export function NewThreadView() {
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
+  // A window capture (ADR-154) goes to this draft while it is open. One
+  // waiting on the chooser takes it only once the draft shows the picked
+  // project's own host and folder, never the placeholder of its first render.
+  const captureReady =
+    boundHost !== "" &&
+    (preset === null ||
+      (boundHost === preset.host &&
+        workspace === (normalizeWorkspace(presetWorkspace ?? "") || DEFAULT_NEW_THREAD_WORKSPACE)));
+  useCaptureSlot(
+    newThreadTrayKey(boundHost, workspace),
+    boundHost,
+    open,
+    !offline && Boolean(boundHost),
+    offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
+    { selection: preset, ready: captureReady },
+  );
   // Files dragged onto the draft attach, as in a thread's composer.
   const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
 

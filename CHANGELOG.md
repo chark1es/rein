@@ -142,6 +142,22 @@ All notable changes to rein are recorded here. The format follows
   computer in **Settings → Threads → Suggest next prompt**. It needs Claude Code 2.1.341 or Codex
   0.165 or newer; older versions don't suggest. Suggestions stay in the computer's memory and
   are never saved to disk.
+- **Capture a window into your draft (desktop).** Turn on **Settings → Window capture**, switch
+  to any app and press `⌘⇧⌥C` (`Ctrl+Shift+Alt+C` off a Mac, or a chord you choose): rein
+  captures that window, comes to the front and attaches the picture, named after the app and
+  window, to the draft on screen. Optionally it also attaches the text the app shares with
+  accessibility tools, bounded in size and time. On macOS, Settings shows whether Screen Recording
+  and Accessibility are allowed and opens System Settings for them; Windows needs nothing; on
+  Wayland Linux each capture goes through your desktop's window picker and the shortcut through
+  its GlobalShortcuts portal (or a desktop shortcut that runs `rein --capture-window`). X11 is not
+  supported. A capture only ever goes to the draft and computer that were in front when you
+  pressed the shortcut, or, with no draft on screen, to the project you pick in the chooser; when
+  rein can't be sure of the window, the draft, the computer, its host or your consent, it attaches
+  nothing and says why. App text comes only from the window in the picture (a tab switch while it
+  is read drops it), skips password fields and anything an app can't classify, and reads only what
+  documents show; turning capture off drops captures still on their way. On Wayland, Settings
+  shows the keys your desktop actually bound and says when they clash with a rein command
+  (ADR-154).
 
 ### Changed
 

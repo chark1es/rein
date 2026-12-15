@@ -6,7 +6,14 @@ import {
   noteHostLoadConnection,
   wireHostLoad,
 } from "@/features/hostLoad/hostLoadStore";
-import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
+import {
+  chooserClosedByDraft,
+  chooserOpened,
+  reportAdded,
+  reportAddOpened,
+  reportChooser,
+} from "@/features/newThread/chooserOutcome";
+import { bindPendingAdd, clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
   clearActiveRemote,
@@ -1063,6 +1070,7 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     // The chooser lists every connected computer's projects (ADR-134): the
     // computer is chosen with the project, so nothing moves to the front
     // before the person picks one.
+    chooserOpened();
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
     return true;
   }
@@ -1077,6 +1085,12 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     newThreadChooserOpen: false,
     paletteOpen: false,
   } as const;
+  // A draft opened over the chooser closes it: unless the chooser itself
+  // picked it, that is no pick (ADR-154).
+  const placed = (): true => {
+    if (state.ui.newThreadChooserOpen) chooserClosedByDraft();
+    return true;
+  };
   if (state.focus !== null) {
     const place = draftPlaceOf(preset, state);
     if (place === null) {
@@ -1091,7 +1105,7 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
       // move the front again under the draft (ADR-134).
       if (!moveFrontNow(place.machine, { ui: { ...open, newThreadPreset: target } })) return false;
       writeLastNewThreadMachine(place.machine);
-      return true;
+      return placed();
     }
     if (chosen) {
       // On the computer in front: the same choice, in one update, so a
@@ -1103,11 +1117,11 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
         chosenMachine: null,
         ui: { ...state.ui, ...open, newThreadPreset: target },
       });
-      return true;
+      return placed();
     }
   }
   setUi({ ...open, newThreadPreset: target });
-  return true;
+  return placed();
 }
 
 /**
@@ -1205,7 +1219,12 @@ export function openNewChat(
   return openNewThreadOn(place, { places, ...carried?.(place.machine) });
 }
 
+/**
+ * Closes the project chooser. A close that follows a pick reports nothing
+ * new: the pick already said what happened (`reportChooser`).
+ */
 export function closeNewThreadChooser(): void {
+  reportChooser({ kind: "dismissed" });
   setUi({ newThreadChooserOpen: false });
 }
 
@@ -1228,8 +1247,19 @@ export function openAddProject(): void {
   const state = getState();
   const inUse = machineInUse(state);
   if (inUse !== null && inUse !== state.focus) moveFrontNow(inUse, { park: true });
+  // Each opening is its own: an add begun for a new thread belongs to this
+  // one, and a capture waiting through it hears which opening it is
+  // (ADR-154), so a later, separate add never continues either.
+  addProjectOpenings += 1;
+  addProjectOpening = addProjectOpenings;
+  bindPendingAdd(addProjectOpening);
+  reportAddOpened(addProjectOpening);
   setUi({ addProjectOpen: true, paletteOpen: false });
 }
+
+/** How many times Add project opened, and which opening is showing. */
+let addProjectOpenings = 0;
+let addProjectOpening = 0;
 
 /**
  * Closes Add project. An add made to start a thread ("Add project…" in the
@@ -1239,21 +1269,25 @@ export function openAddProject(): void {
  * underneath opens again.
  */
 export function closeAddProject(): void {
+  const opening = addProjectOpening;
   setUi({ addProjectOpen: false });
   const waiting = pendingAdd();
   if (waiting) {
     clearPendingAdd(waiting);
-    if (waiting.added) {
+    if (waiting.added && waiting.opening === opening) {
       forgetParked();
-      waiting.continueInto({
+      const opened = waiting.continueInto({
         host: waiting.added.host,
         workspace: waiting.added.path,
         machine: waiting.machine ?? null,
       });
+      // Said explicitly, for a capture waiting on the chooser (ADR-154).
+      reportAdded(opening, opened ? getState().ui.newThreadPreset : null);
       return;
     }
   }
   returnToParked();
+  reportAdded(opening, null);
 }
 
 export function closeNewThread(): void {
