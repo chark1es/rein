@@ -273,9 +273,14 @@ pub fn limit_alert(auto_resume: bool) -> Option<AgentAlertState> {
 
 /// A secret card waits for the person like a question does (ADR-151), so it
 /// alerts as "needs input" and settles like an answered one. Only the state
-/// leaves the daemon, never the card's text.
-fn secret_card_as_hand(event: Event) -> Event {
-    match event {
+/// leaves the daemon, never the card's text. The second value is whether the
+/// card is a subagent's shown on this thread: one that outlives its turns.
+fn secret_card_as_hand(event: Event) -> (Event, bool) {
+    let shown = matches!(
+        &event,
+        Event::SecretRequested { request, .. } if request.asked_in.is_some()
+    );
+    let event = match event {
         Event::SecretRequested {
             thread_id,
             turn_id,
@@ -300,7 +305,8 @@ fn secret_card_as_hand(event: Event) -> Event {
             by_device: None,
         },
         other => other,
-    }
+    };
+    (event, shown)
 }
 
 /// Which alertable state an approval hand is.
@@ -438,6 +444,10 @@ struct ThreadAlerts {
     running: bool,
     /// Hands raised in the running turn that nobody has answered yet.
     open_hands: HashSet<String>,
+    /// Subagents' secret cards this thread shows that nobody has answered
+    /// yet (ADR-151). They outlive the thread's own turns, so a turn
+    /// boundary keeps them, and the thread is not done while one is open.
+    shown_hands: HashSet<String>,
     /// The phone was told this turn is waiting on the person, so answering
     /// the last open hand must tell it the agent is working again.
     told_waiting: bool,
@@ -763,7 +773,8 @@ impl AgentAlertService {
         if !self.settings.get().await.enabled {
             return;
         }
-        match secret_card_as_hand(wire.event) {
+        let (event, shown) = secret_card_as_hand(wire.event);
+        match event {
             Event::ThreadUpserted(summary) => {
                 self.release_deferred_finish(&summary).await;
                 if summary.lifecycle.working {
@@ -819,13 +830,15 @@ impl AgentAlertService {
                 let Some(thread) = self.alertable_thread(&thread_id, true).await else {
                     return;
                 };
-                self.published
-                    .lock()
-                    .await
-                    .entry(thread_id.clone())
-                    .or_default()
-                    .open_hands
-                    .insert(approval_id);
+                {
+                    let mut published = self.published.lock().await;
+                    let alerts = published.entry(thread_id.clone()).or_default();
+                    if shown {
+                        alerts.shown_hands.insert(approval_id);
+                    } else {
+                        alerts.open_hands.insert(approval_id);
+                    }
+                }
                 let state = approval_state(kind);
                 if self.publish(&thread, state, Utc::now()).await
                     && let Some(alerts) = self.published.lock().await.get_mut(&thread_id)
@@ -849,7 +862,8 @@ impl AgentAlertService {
                     alerts.published = None;
                     alerts.limit_alerted = false;
                     alerts.open_hands.remove(&approval_id);
-                    let settled = alerts.open_hands.is_empty();
+                    alerts.shown_hands.remove(&approval_id);
+                    let settled = alerts.open_hands.is_empty() && alerts.shown_hands.is_empty();
                     let resume = alerts.running && alerts.told_waiting && settled;
                     if resume {
                         alerts.told_waiting = false;
@@ -923,14 +937,18 @@ impl AgentAlertService {
                     return;
                 };
                 // A turn that ended into a wait (a watched PR, a background
-                // task, a wake-up) did not finish the work: say nothing now,
-                // and say it once the wait ends without waking the thread.
+                // task, a wake-up, a subagent's card still shown here) did
+                // not finish the work: say nothing now, and say it once the
+                // wait ends without waking the thread.
                 if state == AgentAlertState::Completed
-                    && let Some(manager) = self.manager.as_ref()
-                    && manager
-                        .thread_summary(&thread_id)
-                        .await
-                        .is_some_and(|summary| is_waiting(&summary))
+                    && (self.shows_a_hand(&thread_id).await
+                        || match self.manager.as_ref() {
+                            Some(manager) => manager
+                                .thread_summary(&thread_id)
+                                .await
+                                .is_some_and(|summary| is_waiting(&summary)),
+                            None => false,
+                        })
                 {
                     self.published
                         .lock()
@@ -964,6 +982,10 @@ impl AgentAlertService {
             let Some(alerts) = published.get_mut(&summary.thread_id) else {
                 return;
             };
+            // A subagent's card still shown here: the thread waits on it.
+            if !alerts.shown_hands.is_empty() {
+                return;
+            }
             if !std::mem::take(&mut alerts.deferred_finish) {
                 return;
             }
@@ -987,6 +1009,15 @@ impl AgentAlertService {
         };
         self.publish(&thread, AgentAlertState::Completed, Utc::now())
             .await;
+    }
+
+    /// Whether a subagent's card is still shown on the thread (ADR-151).
+    async fn shows_a_hand(&self, thread_id: &ThreadId) -> bool {
+        self.published
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|alerts| !alerts.shown_hands.is_empty())
     }
 
     /// Whether the thread is a side chat (ADR-112).
@@ -1660,6 +1691,103 @@ mod tests {
                 .get(&thread_id)
                 .is_none_or(|alerts| alerts.open_hands.is_empty()),
             "the card's hand stayed open"
+        );
+    }
+
+    /// GPT P1 (ADR-151): a subagent's card shown on its parent outlives the
+    /// parent's turn. When the parent finishes first, the phone keeps
+    /// "needs input" and hears "completed" only once the card is answered.
+    #[tokio::test]
+    async fn a_parent_that_finishes_under_a_shown_card_completes_after_it() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let parent = ThreadId::new("th_test");
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(parent.clone(), summary(&parent, None));
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        let states = || async {
+            recorder
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|activity| activity.state)
+                .collect::<Vec<_>>()
+        };
+        let turn = rein_protocol::TurnId::new("turn_1");
+        let now = Utc::now();
+        observe(&service, turn_started("turn_1")).await;
+        observe(
+            &service,
+            Event::SecretRequested {
+                thread_id: parent.clone(),
+                turn_id: turn.clone(),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_child".into(),
+                    label: "Deploy token".into(),
+                    reason: "The deploy needs it".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                    asked_in: Some(ThreadId::new("th_child")),
+                },
+            },
+        )
+        .await;
+        // The parent's own turn ends first; the child still waits.
+        observe(
+            &service,
+            Event::TurnCompleted {
+                thread_id: parent.clone(),
+                turn_id: turn,
+                usage: rein_protocol::Usage::default(),
+                status: TurnStatus::Completed,
+                changes: None,
+            },
+        )
+        .await;
+        let mut waiting = summary(&parent, None);
+        waiting.lifecycle.working = false;
+        waiting.agent_state = rein_protocol::AgentState::AwaitingApproval;
+        observe(&service, Event::ThreadUpserted(waiting)).await;
+        assert_eq!(
+            states().await,
+            vec![AgentAlertState::Working, AgentAlertState::Input],
+            "the phone heard the parent finish while the child still waits"
+        );
+
+        // The child's card is answered: now the parent is done.
+        observe(
+            &service,
+            Event::SecretRequestResolved {
+                thread_id: parent.clone(),
+                request_id: "sr_child".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+        )
+        .await;
+        let mut done = summary(&parent, None);
+        done.lifecycle.working = false;
+        observe(&service, Event::ThreadUpserted(done)).await;
+        assert_eq!(
+            states().await,
+            vec![
+                AgentAlertState::Working,
+                AgentAlertState::Input,
+                AgentAlertState::Completed
+            ]
         );
     }
 

@@ -1076,6 +1076,13 @@ fn partial_name(name: &str) -> String {
 /// The file is created new (never through an existing path or link), made
 /// owner-only before the value goes in, filled, and only then renamed into
 /// place, so a reader never sees half a value.
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread between a secret file's write and its rename, so
+    /// a test can make the rest of the write fail for real.
+    static BEFORE_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 fn write_private_file(dir: &Path, name: &str, value: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let path = dir.join(name);
@@ -1094,6 +1101,10 @@ fn write_private_file(dir: &Path, name: &str, value: &str) -> std::io::Result<Pa
         file.write_all(value.as_bytes())?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RENAME.with(std::cell::Cell::get) {
+            hook(dir);
+        }
         std::fs::rename(&partial, &path)
     })();
     if let Err(error) = result {
@@ -1588,6 +1599,51 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         service.sweep();
         assert!(!partial.exists());
+        assert_eq!(service.delivered().count(), 0);
+    }
+
+    /// GPT P2 r3: a write that fails half way, whose partial file cannot be
+    /// deleted either, leaves that partial tracked and redacted by the same
+    /// running service, which deletes it once it can. The folder turns
+    /// read-only between the write and the rename, so both really fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_whose_partial_cannot_be_deleted_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let service = SecretRequests::open(data.path()).unwrap();
+        let dir = files_dir(data.path());
+        let thread = ThreadId::new("th_1");
+        let _waiting = register(&service, &thread, "sr_1", &fields(&["token"]));
+        let secret = value("partial");
+        fn lock(dir: &Path) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        BEFORE_RENAME.with(|hook| hook.set(Some(lock)));
+        let answered = service.answer(&thread, "sr_1", save(&[("token", &secret)]));
+        BEFORE_RENAME.with(|hook| hook.set(None));
+        assert_eq!(answered.unwrap_err(), AnswerError::Storage);
+        let partials: Vec<String> = names(&dir)
+            .into_iter()
+            .filter(|name| name.ends_with(".partial"))
+            .collect();
+        assert_eq!(partials.len(), 1, "the failed write left no partial");
+        assert_eq!(service.delivered().count(), 1, "the partial was forgotten");
+        assert_eq!(
+            service
+                .delivered()
+                .redact_in(&thread, &format!("echo {secret}")),
+            "echo [redacted]"
+        );
+        // Still locked: the sweep keeps it. Unlocked: the sweep deletes it.
+        service.sweep();
+        assert_eq!(service.delivered().count(), 1);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        service.sweep();
+        assert!(names(&dir).iter().all(|name| !name.ends_with(".partial")));
         assert_eq!(service.delivered().count(), 0);
     }
 

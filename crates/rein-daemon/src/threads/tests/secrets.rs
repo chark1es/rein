@@ -5,6 +5,7 @@
 
 use super::*;
 use rein_core::lifecycle::Phase;
+use rein_protocol::AgentState;
 
 use crate::secret_requests::{Answered, SecretRequests};
 
@@ -339,4 +340,340 @@ async fn cards_a_restart_cut_short_are_resolved_at_startup() {
             });
         assert!(resolved, "{thread} never heard its card ended");
     }
+}
+
+/// GPT P1 r3: waits overlap. A parent running its own turn has its own
+/// secret card open and shows a subagent's ordinary question. Whichever is
+/// answered first, the parent keeps waiting on the other, and only the last
+/// answer returns it to its turn.
+#[tokio::test]
+async fn an_answer_leaves_the_other_wait_open_in_either_order() {
+    for question_first in [true, false] {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        // Turns that never complete, with a pump free to take the child's
+        // question.
+        let (harness, injector) = FakeHarness::with_events(running_script()).with_event_injector();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let data = tempfile::tempdir().expect("data");
+        let service = SecretRequests::open(data.path()).expect("service");
+        let parent = running(&manager, &host, workspace.path(), None).await;
+        let mut events = manager.subscribe();
+        let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
+        // The child's session is the one started last once it streams.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let wire = events.recv().await.expect("event");
+                if matches!(&wire.event, Event::MessageDelta { .. }) && wire.thread_id == child {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the child's session streamed");
+
+        // The child (the session started last) asks an ordinary question,
+        // shown on its parent too; the parent asks for its own secret.
+        injector
+            .send(HarnessEvent::ApprovalRequested {
+                approval_id: "q1".into(),
+                kind: ApprovalKind::Question,
+                prompt: "Which branch?".into(),
+                options: Vec::new(),
+            })
+            .await;
+        let _child_cue =
+            approval_cue(&manager.inner.handle(&child).await.expect("child"), "q1").await;
+        let parent_handle = manager.inner.handle(&parent).await.expect("parent");
+        let cue = approval_cue(&parent_handle, "q1").await;
+        let _answer = open(&manager, &service, &parent, "sr_own").await;
+        assert!(state_of(&manager, &parent).await.pending_question);
+
+        let answer_question = || async {
+            manager
+                .respond_approval(&parent, &cue, ApprovalDecision::Approve, None, None)
+                .await
+                .expect("answer the child's question");
+        };
+        let resolve_card = || async {
+            manager
+                .record_secret_resolution(
+                    &parent,
+                    None,
+                    "sr_own",
+                    rein_protocol::SecretRequestStatus::Saved,
+                )
+                .await
+                .expect("resolve the parent's card");
+        };
+        if question_first {
+            answer_question().await;
+        } else {
+            resolve_card().await;
+        }
+        let one_left = state_of(&manager, &parent).await;
+        assert!(
+            one_left.pending_question,
+            "question_first={question_first}: the parent stopped waiting on its other wait"
+        );
+        assert_eq!(
+            one_left.phase,
+            Phase::AwaitingApproval,
+            "question_first={question_first}"
+        );
+        if question_first {
+            resolve_card().await;
+        } else {
+            answer_question().await;
+        }
+        let answered = state_of(&manager, &parent).await;
+        assert!(
+            !answered.pending_question,
+            "question_first={question_first}"
+        );
+        assert_eq!(
+            answered.phase,
+            Phase::Running,
+            "question_first={question_first}"
+        );
+        manager.shutdown().await;
+    }
+}
+
+/// GPT P1 r3: a parent's usage pause under a subagent's card. The pause
+/// ends the parent's turn while the card is shown; the card keeps it
+/// waiting on the person, and the child's answer returns it to the pause
+/// (not to a run with no turn), the same after a replay of its journal.
+#[tokio::test]
+async fn a_pause_under_a_shown_card_comes_back_with_the_last_answer() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let data = tempfile::tempdir().expect("data");
+    let service = SecretRequests::open(data.path()).expect("service");
+    let parent = running(&manager, &host, workspace.path(), None).await;
+    let child = running(&manager, &host, workspace.path(), Some(&parent)).await;
+    let _answer = open(&manager, &service, &child, "sr_1").await;
+
+    // The parent's turn ends on its usage limit, with no schedule to resume.
+    {
+        let handle = manager.inner.handle(&parent).await.expect("thread");
+        let mut record = handle.lock().await;
+        let turn_id = record.turn_id_for_event();
+        let now = manager.now();
+        manager
+            .inner
+            .emit(
+                &mut record,
+                vec![
+                    ThreadEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        at: now,
+                    },
+                    ThreadEvent::UsageLimitHit {
+                        reset_at: None,
+                        auto_resume: false,
+                        at: now,
+                    },
+                ],
+                vec![
+                    Event::TurnCompleted {
+                        thread_id: parent.clone(),
+                        turn_id,
+                        usage: Usage::default(),
+                        status: TurnStatus::Failed,
+                        changes: None,
+                    },
+                    Event::UsageLimitHit {
+                        thread_id: parent.clone(),
+                        reset_at: None,
+                        auto_resume: false,
+                    },
+                ],
+            )
+            .await
+            .expect("the limit");
+    }
+    let paused = state_of(&manager, &parent).await;
+    assert!(
+        paused.pending_question,
+        "the card stopped holding the parent"
+    );
+    assert_eq!(paused.phase, Phase::AwaitingApproval);
+
+    manager
+        .record_secret_resolution(
+            &child,
+            Some(&parent),
+            "sr_1",
+            rein_protocol::SecretRequestStatus::Saved,
+        )
+        .await
+        .expect("resolve");
+    let back = state_of(&manager, &parent).await;
+    assert!(!back.pending_question);
+    assert_eq!(back.phase, Phase::RateLimited, "the pause was lost");
+    assert_eq!(back.agent_state, AgentState::RateLimited);
+    assert!(!back.phase.is_active(), "the parent cannot be settled");
+
+    // The journal replays to the same place.
+    let meta = manager.thread_meta(&parent).await.expect("thread");
+    let domain = journal.read_domain(&parent).await.expect("journal");
+    let replayed = apply_all(ThreadState::new(meta.created_at), &domain);
+    assert_eq!(replayed.phase, back.phase);
+    assert_eq!(replayed.agent_state, back.agent_state);
+    assert_eq!(replayed.pending_question, back.pending_question);
+    gate.release();
+    manager.shutdown().await;
+}
+
+/// GPT P1 r3: a crash while a top-level turn waits on its own secret card.
+/// Recovery ends the card, but the restart mark still says the turn waited
+/// on the person, so nothing continues it on its own.
+#[tokio::test]
+async fn a_turn_a_crash_cut_short_while_its_card_waited_is_not_continued() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, _gate) = FakeHarness::new().with_completion_gate();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let data = tempfile::tempdir().expect("data");
+    let service = SecretRequests::open(data.path()).expect("service");
+    let root = running(&manager, &host, workspace.path(), None).await;
+    let _answer = open(&manager, &service, &root, "sr_1").await;
+    assert!(state_of(&manager, &root).await.pending_question);
+    // A crash: nothing ends the turn or the card.
+    drop(manager);
+
+    let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+    let reopened = open_test_manager_with_journal(fake, host, Arc::clone(&journal)).await;
+    let mark = persisted_meta(&journal, &root)
+        .await
+        .restart
+        .interrupted
+        .expect("the restart marked the turn");
+    assert!(mark.awaiting_person, "the mark forgot the card");
+    let cancelled = journal
+        .read_wire_since(&root, 0)
+        .await
+        .expect("journal")
+        .into_iter()
+        .any(|wire| {
+            matches!(
+                wire.event,
+                Event::SecretRequestResolved {
+                    status: rein_protocol::SecretRequestStatus::Cancelled,
+                    ..
+                }
+            )
+        });
+    assert!(cancelled, "recovery left the card open");
+    assert_eq!(reopened.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty(), "a prompt was sent on its own");
+}
+
+/// GPT P2 r3: an ACP agent configured with an `op://` reference, started by
+/// the manager. Its value never reaches the transcript, the journal or the
+/// device that asked for a model switch the agent refused while quoting it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_acp_agent_started_with_a_1password_value_never_hands_it_back() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = tempfile::tempdir().expect("bin");
+    let value = ["acp", &"K8m".repeat(8)].concat();
+    let op = bin.path().join("op");
+    std::fs::write(
+        &op,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"--cache=false\" ] || exit 9\nshift\n\
+             [ \"$1\" = read ] && {{ printf '%s' '{value}'; exit 0; }}\nexit 2\n"
+        ),
+    )
+    .expect("op");
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let harness = FakeHarness::with_events(vec![
+        HarnessEvent::TextDelta {
+            text: format!("my key is {value}"),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])
+    .with_kind(HarnessKind::Acp)
+    .with_instance("demo")
+    .with_agent_env(
+        [("AGENT_KEY".to_owned(), "op://Private/Agent/key".to_owned())]
+            .into_iter()
+            .collect(),
+    );
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = ThreadManager::open(
+        Arc::clone(&journal),
+        Arc::new(StaticHarnessCatalog::with(Arc::new(harness))),
+        host.clone(),
+        ThreadManagerOptions {
+            tick_interval: Duration::from_secs(3600),
+            ..ThreadManagerOptions::default()
+        },
+        None,
+    )
+    .await
+    .expect("manager");
+    manager.set_one_password(Arc::new(rein_mcp::references::OnePassword::with_program(
+        op.as_os_str(),
+    )));
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut events = manager.subscribe();
+    let mut request = new_thread(host, workspace.path(), "deploy");
+    request.harness = HarnessKind::Acp;
+    request.agent_id = Some("demo".into());
+    request.model = "default".into();
+    let created = manager.create_thread(request).await.expect("create");
+    let mut published = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = events.recv().await.expect("event");
+            let done = matches!(wire.event, Event::TurnCompleted { .. });
+            published.push(format!("{:?}", wire.event));
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the turn finished");
+    let published = published.join("\n");
+    assert!(
+        published.contains("my key is"),
+        "the agent's text never came"
+    );
+    assert!(!published.contains(&value), "a client saw the value");
+    let journaled = journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .expect("journal")
+        .into_iter()
+        .map(|wire| format!("{:?}", wire.event))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!journaled.contains(&value), "the journal kept the value");
+
+    // The agent refuses a model switch and quotes its key: the device that
+    // asked gets the refusal without it.
+    let refused = manager
+        .set_thread_model(&created.thread_id, "other-model".into())
+        .await
+        .expect_err("the agent refused")
+        .to_string();
+    assert!(refused.contains("refused for key"), "{refused}");
+    assert!(!refused.contains(&value), "{refused}");
+    manager.shutdown().await;
 }
