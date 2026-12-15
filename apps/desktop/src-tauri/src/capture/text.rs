@@ -1,11 +1,11 @@
 //! Bounds on a window's accessibility text, and the labels a capture carries
 //! (ADR-154).
 //!
-//! Pure: std and serde only. The platform walkers (macOS AX, Windows UI
-//! Automation) feed strings in and stop when [`TextCollector::visit`] says
-//! so: a node budget, a character budget and a deadline. Some apps expose
-//! huge or cyclic trees, and a slow app must never hold the capture up, so
-//! whatever was read by then is kept and marked.
+//! Pure: std and serde only. The walk in `reader` feeds strings in and
+//! stops when [`TextCollector::visit`] says so: a node budget, a character
+//! budget and a deadline. Some apps expose huge or cyclic trees, and a slow
+//! app must never hold the capture up, so whatever was read by then is kept
+//! and marked.
 
 // Linux has no app-text reader; only `clean_label` is used there.
 #![cfg_attr(target_os = "linux", allow(dead_code))]
@@ -74,6 +74,11 @@ impl TextCollector {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn room(&self) -> usize {
         self.max_chars.saturating_sub(self.chars)
+    }
+
+    /// How many more nodes the walk may visit.
+    pub fn nodes_left(&self) -> usize {
+        self.max_nodes.saturating_sub(self.nodes)
     }
 
     /// Counts one node; false when the walk must stop before reading it.
@@ -166,7 +171,7 @@ pub fn clean_label(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn is_hidden(c: char) -> bool {
+pub(super) fn is_hidden(c: char) -> bool {
     (c.is_control() && !c.is_whitespace()) || is_invisible_format(c)
 }
 
@@ -180,29 +185,6 @@ fn is_invisible_format(c: char) -> bool {
 /// breaks stay, since they carry the text's layout.
 fn is_hidden_in_text(c: char) -> bool {
     c != '\n' && c != '\t' && (c.is_control() || is_invisible_format(c))
-}
-
-/// How a walker reads one element's value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueRead {
-    /// A password or secure field: its value is never read.
-    Skip,
-    /// A document (a text area, a terminal, an editor): only the part the
-    /// window shows, never the whole buffer with its scrollback.
-    VisibleOnly,
-    /// A short control (a label, a button, a one-line field): its value.
-    Whole,
-}
-
-/// Decides how to read an element's value before anything is read.
-pub fn value_read(secure: bool, document: bool) -> ValueRead {
-    if secure {
-        ValueRead::Skip
-    } else if document {
-        ValueRead::VisibleOnly
-    } else {
-        ValueRead::Whole
-    }
 }
 
 #[cfg(test)]
@@ -264,14 +246,6 @@ mod tests {
         assert!(collector.visit());
         collector.push("pay\u{202E}fdp.exe\u{200B}\tnow\r\nline\u{2066}two\u{FEFF}");
         assert_eq!(collector.finish().text, "payfdp.exe\tnow\nlinetwo");
-    }
-
-    #[test]
-    fn secure_fields_are_skipped_and_documents_read_only_what_shows() {
-        assert_eq!(value_read(true, true), ValueRead::Skip);
-        assert_eq!(value_read(true, false), ValueRead::Skip);
-        assert_eq!(value_read(false, true), ValueRead::VisibleOnly);
-        assert_eq!(value_read(false, false), ValueRead::Whole);
     }
 
     #[test]

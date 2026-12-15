@@ -23,6 +23,7 @@
 
 pub mod image;
 pub mod lifecycle;
+mod reader;
 mod select;
 pub mod settings;
 pub mod text;

@@ -7,10 +7,12 @@
 //! `CGWindowListCreateImage` (needs Screen Recording), encoded to PNG with
 //! ImageIO; its name and title come from the same list. App text is read
 //! afterwards with the Accessibility API (needs Accessibility) on its own
-//! thread, within `text::TEXT_BUDGET`, and only when the app's focused
-//! window is, beyond doubt, the captured one (`select::ax_window_matches`).
-//! Text areas give only the characters they show, and secure fields
-//! nothing.
+//! thread, within `text::TEXT_BUDGET`, by `reader::read_window_text`: only
+//! when the app's focused window is, beyond doubt, the captured one (the
+//! same pid, Quartz window number, full title and frame, checked before and
+//! after the walk), classifying each element before reading it. Text areas
+//! give only the characters they show; secure fields, and elements whose
+//! role could not be read, give nothing.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -25,8 +27,9 @@ use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 
-use super::select::{self, AxWindow, Bounds, WindowRow};
-use super::text::{self, TextCollector, ValueRead};
+use super::reader::{self, Ax, AxElement, Failed, Identity, Lookup, Observation, Unread};
+use super::select::{self, Bounds, WindowRow};
+use super::text::{self, TextCollector};
 use super::{
     CaptureError, Permission, PermissionKind, Platform, RawCapture, ShortcutRegistrar, TextOutcome,
 };
@@ -57,8 +60,18 @@ unsafe extern "C" {
     fn AXUIElementSetMessagingTimeout(element: *const c_void, seconds: f32) -> i32;
     fn AXValueGetValue(value: *const c_void, kind: u32, out: *mut c_void) -> u8;
     fn AXValueCreate(kind: u32, value: *const c_void) -> *mut c_void;
+    fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
+    /// The Quartz window number behind an AX window. Not in the public
+    /// headers, but stable since Mac OS X 10.6 and used by every window
+    /// manager; when it fails, app text is left out.
+    fn _AXUIElementGetWindow(element: *const c_void, window: *mut u32) -> i32;
     static kAXTrustedCheckOptionPrompt: *const c_void;
 }
+
+/// `kAXErrorAttributeUnsupported` and `kAXErrorNoValue`: the element has no
+/// such attribute, which is an answer, unlike every other error.
+const AX_ERROR_UNSUPPORTED: i32 = -25205;
+const AX_ERROR_NO_VALUE: i32 = -25212;
 
 /// `AXValueType`s this file reads.
 const AX_VALUE_CG_POINT: u32 = 1;
@@ -206,6 +219,9 @@ fn window_rows() -> Vec<WindowRow> {
             bounds,
             owner: string(entry, "kCGWindowOwnerName"),
             title: string(entry, "kCGWindowName"),
+            full_title: dictionary_value(entry, "kCGWindowName")
+                .and_then(|value| value.downcast_ref::<CFString>())
+                .and_then(|value| reader::normalize_title(&value.to_string())),
         });
     }
     rows
@@ -259,7 +275,10 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     if !CGPreflightScreenCaptureAccess() {
         return Err(CaptureError::ScreenPermission);
     }
-    let window = select::front_window(&window_rows(), frontmost_pid(), std::process::id() as i32)?;
+    let rows = window_rows();
+    let window = select::front_window(&rows, frontmost_pid(), std::process::id() as i32)?;
+    // Who the window is, from the same list the picture is taken from.
+    let identity = select::capture_identity(&rows, &window);
     // The picture first, before anything (the text walk) takes time in
     // which the window could change.
     let image = image_of(window.id).ok_or_else(|| {
@@ -273,10 +292,19 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     if png.len() > super::image::MAX_IMAGE_BYTES {
         return Err(CaptureError::Failed);
     }
-    let app_text = if include_text {
-        app_text(&window)
-    } else {
-        TextOutcome::Off
+    let app_text = match (include_text, identity) {
+        (false, _) => TextOutcome::Off,
+        (true, Some(identity)) => app_text(identity),
+        (true, None) => {
+            diagnostics::info(
+                "window capture: the window's title is missing or shared; no app text",
+            );
+            if accessibility() == Permission::Granted {
+                TextOutcome::Unavailable
+            } else {
+                TextOutcome::NotPermitted
+            }
+        }
     };
     Ok(RawCapture {
         png,
@@ -286,7 +314,8 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     })
 }
 
-fn copy_attribute(element: &CFType, name: &str) -> Option<CFRetained<CFType>> {
+/// One attribute lookup, telling "no such attribute" from a failure.
+fn lookup_attribute(element: &CFType, name: &str) -> Lookup<CFRetained<CFType>> {
     let attribute = CFString::from_str(name);
     let attribute_raw: *const CFString = &*attribute;
     let element_raw: *const CFType = element;
@@ -295,16 +324,28 @@ fn copy_attribute(element: &CFType, name: &str) -> Option<CFRetained<CFType>> {
     let error = unsafe {
         AXUIElementCopyAttributeValue(element_raw.cast(), attribute_raw.cast(), &mut value)
     };
-    if error != 0 {
-        return None;
+    match error {
+        0 => {}
+        AX_ERROR_UNSUPPORTED | AX_ERROR_NO_VALUE => return Ok(None),
+        _ => return Err(Failed),
     }
     // SAFETY: the copy rule gives us the reference.
-    NonNull::new(value as *mut CFType).map(|value| unsafe { CFRetained::from_raw(value) })
+    Ok(NonNull::new(value as *mut CFType).map(|value| unsafe { CFRetained::from_raw(value) }))
 }
 
-fn copy_string(element: &CFType, name: &str) -> Option<String> {
-    let value = copy_attribute(element, name)?;
-    value.downcast_ref::<CFString>().map(ToString::to_string)
+fn copy_attribute(element: &CFType, name: &str) -> Option<CFRetained<CFType>> {
+    lookup_attribute(element, name).ok().flatten()
+}
+
+/// A string attribute; a value of another type is a failure.
+fn lookup_string(element: &CFType, name: &str) -> Lookup<String> {
+    match lookup_attribute(element, name)? {
+        None => Ok(None),
+        Some(value) => value
+            .downcast_ref::<CFString>()
+            .map(|value| Some(value.to_string()))
+            .ok_or(Failed),
+    }
 }
 
 /// Reads an `AXValue` of `kind` into `out`.
@@ -331,6 +372,42 @@ fn ax_bounds(window: &CFType) -> Option<Bounds> {
         width: size.width,
         height: size.height,
     })
+}
+
+/// The Quartz window number behind an AX window element.
+fn window_number(element: &CFType) -> Option<u32> {
+    let raw: *const CFType = element;
+    let mut number = 0u32;
+    // SAFETY: a live element and an out-parameter of the right size.
+    let error = unsafe { _AXUIElementGetWindow(raw.cast(), &mut number) };
+    (error == 0 && number != 0).then_some(number)
+}
+
+/// The process an AX element belongs to, as AX reports it.
+fn element_pid(element: &CFType) -> Option<i32> {
+    let raw: *const CFType = element;
+    let mut pid = 0i32;
+    // SAFETY: a live element and an out-parameter of the right size.
+    let error = unsafe { AXUIElementGetPid(raw.cast(), &mut pid) };
+    (error == 0 && pid > 0).then_some(pid)
+}
+
+/// The elements of an AX array attribute, each retained.
+fn elements(element: &CFType, name: &str) -> Lookup<Vec<CFRetained<CFType>>> {
+    let Some(value) = lookup_attribute(element, name)? else {
+        return Ok(None);
+    };
+    let array = value.downcast_ref::<CFArray>().ok_or(Failed)?;
+    let mut out = Vec::new();
+    for index in 0..array.count() {
+        // SAFETY: an array of AX elements, kept alive by it while we retain
+        // each one.
+        let child = unsafe { array.value_at_index(index) } as *mut CFType;
+        if let Some(child) = NonNull::new(child) {
+            out.push(unsafe { CFRetained::retain(child) });
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The characters a text area shows now, never its whole buffer.
@@ -368,65 +445,88 @@ fn visible_string(element: &CFType) -> Option<String> {
     value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
-fn walk(element: &CFType, depth: usize, collector: &mut TextCollector) {
-    if !collector.visit() {
-        return;
+/// An AX element, as `reader` reads it.
+struct Element(CFRetained<CFType>);
+
+impl AxElement for Element {
+    fn role(&self) -> Lookup<String> {
+        lookup_string(&self.0, "AXRole")
     }
-    let role = copy_string(element, "AXRole");
-    let subrole = copy_string(element, "AXSubrole");
-    let secure = [role.as_deref(), subrole.as_deref()].contains(&Some("AXSecureTextField"));
-    for name in ["AXTitle", "AXDescription"] {
-        if let Some(value) = copy_string(element, name) {
-            collector.push(&value);
-        }
+
+    fn subrole(&self) -> Lookup<String> {
+        lookup_string(&self.0, "AXSubrole")
     }
-    // Decided before any value is read.
-    match text::value_read(secure, role.as_deref() == Some("AXTextArea")) {
-        ValueRead::Skip => return,
-        ValueRead::VisibleOnly => {
-            if let Some(shown) = visible_string(element) {
-                collector.push(&shown);
-            }
-        }
-        ValueRead::Whole => {
-            if let Some(value) = copy_string(element, "AXValue") {
-                collector.push(&value);
-            }
-        }
+
+    fn string(&self, attribute: &str) -> Option<String> {
+        lookup_string(&self.0, attribute).ok().flatten()
     }
-    if depth >= text::MAX_DEPTH || collector.done() {
-        return;
+
+    fn visible_string(&self) -> Option<String> {
+        visible_string(&self.0)
     }
-    let Some(children) = copy_attribute(element, "AXChildren") else {
-        return;
-    };
-    let Some(children) = children.downcast_ref::<CFArray>() else {
-        return;
-    };
-    for index in 0..children.count() {
-        if collector.done() {
-            return;
-        }
-        // SAFETY: AXChildren is an array of AX elements, kept alive by it.
-        let child = unsafe { children.value_at_index(index) } as *const CFType;
-        if let Some(child) = unsafe { child.as_ref() } {
-            walk(child, depth + 1, collector);
-        }
+
+    fn children(&self, limit: usize) -> Vec<Self> {
+        let mut children = elements(&self.0, "AXChildren")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        children.truncate(limit);
+        children.into_iter().map(Element).collect()
     }
 }
 
-/// Why the walk produced nothing.
-enum Unread {
-    /// The focused window is not, beyond doubt, the captured one.
-    OtherWindow,
-    Failed,
+/// The app's focused window when the walk began, as `reader` checks it.
+struct FocusedWindow {
+    app: CFRetained<CFType>,
+    window: CFRetained<CFType>,
 }
 
-fn app_text(captured: &WindowRow) -> TextOutcome {
+impl reader::Window for FocusedWindow {
+    type Node = Ax<Element>;
+
+    fn observe(&self) -> Option<Observation> {
+        let number = window_number(&self.window)?;
+        // Still the app's focused window: the app has not moved on.
+        let focused = copy_attribute(&self.app, "AXFocusedWindow")?;
+        if window_number(&focused)? != number {
+            return None;
+        }
+        let title = lookup_string(&self.window, "AXTitle")
+            .ok()?
+            .and_then(|title| reader::normalize_title(&title));
+        let mut same_title = 0;
+        for other in elements(&self.app, "AXWindows").ok()?.unwrap_or_default() {
+            if window_number(&other) == Some(number) {
+                continue;
+            }
+            let other_title = lookup_string(&other, "AXTitle").ok()?;
+            if title.is_some() && other_title.and_then(|t| reader::normalize_title(&t)) == title {
+                same_title += 1;
+            }
+        }
+        Some(Observation {
+            identity: Identity {
+                pid: i64::from(element_pid(&self.window)?),
+                window: u64::from(number),
+                title,
+                frame: ax_bounds(&self.window),
+            },
+            same_title,
+        })
+    }
+
+    fn root(&self) -> Option<Self::Node> {
+        Some(Ax::new(Element(self.window.clone())))
+    }
+}
+
+fn app_text(captured: Identity) -> TextOutcome {
     if accessibility() != Permission::Granted {
         return TextOutcome::NotPermitted;
     }
-    let captured = captured.clone();
+    let Ok(pid) = i32::try_from(captured.pid) else {
+        return TextOutcome::Unavailable;
+    };
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("rein-capture-ax".to_owned())
@@ -439,7 +539,7 @@ fn app_text(captured: &WindowRow) -> TextOutcome {
                     AXUIElementSetMessagingTimeout(system.as_ptr().cast(), 0.25);
                     drop(CFRetained::from_raw(system));
                 }
-                NonNull::new(AXUIElementCreateApplication(captured.pid) as *mut CFType)
+                NonNull::new(AXUIElementCreateApplication(pid) as *mut CFType)
                     .map(|app| CFRetained::from_raw(app))
             };
             let Some(app) = app else {
@@ -450,18 +550,12 @@ fn app_text(captured: &WindowRow) -> TextOutcome {
                 let _ = sender.send(Err(Unread::Failed));
                 return;
             };
-            let focused = AxWindow {
-                pid: captured.pid,
-                title: copy_string(&window, "AXTitle").and_then(|title| text::clean_label(&title)),
-                bounds: ax_bounds(&window),
-            };
-            if !select::ax_window_matches(&captured, &focused) {
-                let _ = sender.send(Err(Unread::OtherWindow));
-                return;
-            }
-            let mut collector = TextCollector::standard();
-            walk(&window, 0, &mut collector);
-            let _ = sender.send(Ok(collector.finish()));
+            let focused = FocusedWindow { app, window };
+            let _ = sender.send(reader::read_window_text(
+                &captured,
+                &focused,
+                TextCollector::standard(),
+            ));
         });
     if spawned.is_err() {
         return TextOutcome::Unavailable;
@@ -471,7 +565,7 @@ fn app_text(captured: &WindowRow) -> TextOutcome {
         Ok(Ok(found)) if !found.text.is_empty() => TextOutcome::Included(found),
         Ok(Err(Unread::OtherWindow)) => {
             diagnostics::info(
-                "window capture: the focused window is not the captured one; no app text",
+                "window capture: the focused window is not, or is no longer, the captured one; no app text",
             );
             TextOutcome::Unavailable
         }

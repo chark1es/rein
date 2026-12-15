@@ -7,15 +7,20 @@
 //! borders are left out. When `PrintWindow` fails the capture fails: rein
 //! never copies the screen, which could show whatever is over the window.
 //! Its app name is the executable's FileDescription (or its file name); its
-//! title is the window's text. App text comes from UI Automation on its own
-//! thread within `text::TEXT_BUDGET`: what documents show (their visible
-//! ranges, never the whole buffer), and nothing from password fields.
+//! title is the window's text, read before the picture is drawn. App text
+//! comes from UI Automation on its own thread within `text::TEXT_BUDGET`, by
+//! `reader::read_window_text`: only while the window is, beyond doubt, the
+//! one drawn (the same HWND, process, full title and frame, and no other
+//! window of the app with that title, checked before and after the walk),
+//! classifying each element before reading it. Documents give what they
+//! show (their visible ranges, never the whole buffer); password fields, and
+//! elements whose classification failed or timed out, give nothing.
 //! Windows asks for no permission.
 
 use std::ffi::c_void;
 use std::sync::mpsc;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -32,12 +37,13 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, PW_RENDERFULLCONTENT,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT,
 };
 
 use super::image::{self, Rect};
-use super::select::{self, Foreground};
+use super::reader::{Identity, Observation, normalize_title};
+use super::select::{self, Bounds, Foreground};
 use super::text;
 use super::{
     CaptureError, Permission, PermissionKind, Platform, RawCapture, ShortcutRegistrar, TextOutcome,
@@ -79,7 +85,8 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn window_title(hwnd: HWND) -> Option<String> {
+/// The window's whole text, as it is now.
+fn raw_title(hwnd: HWND) -> Option<String> {
     // SAFETY: a window handle and a buffer of the length we pass.
     unsafe {
         let length = GetWindowTextLengthW(hwnd);
@@ -88,8 +95,80 @@ fn window_title(hwnd: HWND) -> Option<String> {
         }
         let mut buffer = vec![0u16; length as usize + 1];
         let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-        text::clean_label(&wide_to_string(&buffer[..copied.max(0) as usize]))
+        Some(wide_to_string(&buffer[..copied.max(0) as usize]))
     }
+}
+
+fn owner_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: an out-parameter of the right size; a stale handle gives 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
+/// Counts the app's other visible top-level windows with `title`.
+fn windows_titled(hwnd: HWND, pid: u32, title: &str) -> usize {
+    struct Search<'a> {
+        hwnd: HWND,
+        pid: u32,
+        title: &'a str,
+        found: usize,
+    }
+    unsafe extern "system" fn each(window: HWND, data: LPARAM) -> i32 {
+        // SAFETY: `data` is the `Search` below, alive for the whole call.
+        let search = unsafe { &mut *(data as *mut Search<'_>) };
+        // SAFETY: plain queries of a window handle Windows just gave us.
+        let visible = unsafe { IsWindowVisible(window) } != 0;
+        if window != search.hwnd
+            && visible
+            && owner_pid(window) == search.pid
+            && raw_title(window)
+                .and_then(|raw| normalize_title(&raw))
+                .as_deref()
+                == Some(search.title)
+        {
+            search.found += 1;
+        }
+        1
+    }
+    let mut search = Search {
+        hwnd,
+        pid,
+        title,
+        found: 0,
+    };
+    // SAFETY: the callback reads `search` only during this call.
+    unsafe { EnumWindows(Some(each), (&mut search as *mut Search<'_>) as LPARAM) };
+    search.found
+}
+
+/// Who the window is now, for `reader::same_window`. None when it is gone
+/// or its frame cannot be read.
+fn observe(hwnd: HWND) -> Option<Observation> {
+    // SAFETY: a plain query of a window handle.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    let pid = owner_pid(hwnd);
+    let (window, _) = bounds(hwnd)?;
+    let title = raw_title(hwnd).and_then(|raw| normalize_title(&raw));
+    let same_title = title
+        .as_deref()
+        .map_or(0, |title| windows_titled(hwnd, pid, title));
+    Some(Observation {
+        identity: Identity {
+            pid: i64::from(pid),
+            window: hwnd as usize as u64,
+            title,
+            frame: Some(Bounds {
+                x: f64::from(window.left),
+                y: f64::from(window.top),
+                width: f64::from(window.right - window.left),
+                height: f64::from(window.bottom - window.top),
+            }),
+        },
+        same_title,
+    })
 }
 
 fn process_path(pid: u32) -> Option<String> {
@@ -286,10 +365,7 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     // SAFETY: plain queries of the foreground window and this process.
     let (hwnd, pid) = unsafe {
         let hwnd = GetForegroundWindow();
-        let mut pid = 0u32;
-        if !hwnd.is_null() {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-        }
+        let pid = if hwnd.is_null() { 0 } else { owner_pid(hwnd) };
         select::foreground_window(Foreground {
             present: !hwnd.is_null(),
             minimized: !hwnd.is_null() && IsIconic(hwnd) != 0,
@@ -299,37 +375,57 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
         })?;
         (hwnd, pid)
     };
+    // Who the window is, read before it is drawn: its title names the
+    // picture, and app text must come from this same window and tab.
+    let title = raw_title(hwnd);
+    let identity = observe(hwnd).filter(|seen| {
+        seen.identity.pid == i64::from(pid)
+            && seen.same_title == 0
+            && seen.identity.title.is_some()
+            && seen.identity.title == title.as_deref().and_then(normalize_title)
+    });
     let (window, frame) = bounds(hwnd).ok_or(CaptureError::NoWindow)?;
     let png = picture(hwnd, window, frame).map_err(|error| {
         diagnostics::warn(&format!("window capture failed: {error}"));
         CaptureError::Failed
     })?;
-    let app_text = if include_text {
-        app_text(hwnd as isize)
-    } else {
-        TextOutcome::Off
+    let app_text = match (include_text, identity) {
+        (false, _) => TextOutcome::Off,
+        (true, Some(seen)) => app_text(hwnd as isize, seen.identity),
+        (true, None) => {
+            diagnostics::info(
+                "window capture: the window's title is missing or shared; no app text",
+            );
+            TextOutcome::Unavailable
+        }
     };
     Ok(RawCapture {
         png,
         app_name: app_name(pid),
-        window_title: window_title(hwnd),
+        window_title: title.as_deref().and_then(text::clean_label),
         app_text,
     })
 }
 
-fn app_text(hwnd: isize) -> TextOutcome {
+fn app_text(hwnd: isize, captured: Identity) -> TextOutcome {
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("rein-capture-uia".to_owned())
         .spawn(move || {
-            let _ = sender.send(uia::read(hwnd));
+            let _ = sender.send(uia::read(hwnd, &captured));
         });
     if spawned.is_err() {
         return TextOutcome::Unavailable;
     }
     let wait = text::TEXT_BUDGET + std::time::Duration::from_millis(500);
     match receiver.recv_timeout(wait) {
-        Ok(Some(found)) if !found.text.is_empty() => TextOutcome::Included(found),
+        Ok(Ok(found)) if !found.text.is_empty() => TextOutcome::Included(found),
+        Ok(Err(super::reader::Unread::OtherWindow)) => {
+            diagnostics::info(
+                "window capture: the window changed while its text was read; no app text",
+            );
+            TextOutcome::Unavailable
+        }
         _ => TextOutcome::Unavailable,
     }
 }
@@ -345,89 +441,149 @@ mod uia {
         IUIAutomationTextPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
         UIA_TextPatternId, UIA_ValuePatternId,
     };
-    use windows::core::Interface;
+    use windows::core::{HRESULT, Interface};
 
-    use super::super::text::{self, AppText, TextCollector, ValueRead};
+    use super::super::reader::{
+        self, Failed, Identity, Lookup, Observation, Uia, UiaElement, Unread,
+    };
+    use super::super::text::{AppText, TextCollector};
 
     /// Milliseconds UI Automation waits on a slow app per call.
     const CALL_TIMEOUT_MS: u32 = 400;
 
-    /// The text a document shows now: its visible ranges, never the whole
-    /// buffer (a terminal's scrollback, a file's other pages).
-    unsafe fn visible_text(document: &IUIAutomationTextPattern, collector: &mut TextCollector) {
-        // SAFETY: COM calls on live interfaces; failures read nothing.
-        unsafe {
-            let Ok(ranges) = document.GetVisibleRanges() else {
-                return;
+    /// A COM answer as a lookup: an empty success (a pattern the element
+    /// does not have) is `Ok(None)`; any failure, a timeout included, is
+    /// `Err`.
+    fn lookup<T>(result: windows::core::Result<T>) -> Lookup<T> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.code() == HRESULT(0) => Ok(None),
+            Err(_) => Err(Failed),
+        }
+    }
+
+    struct Element {
+        element: IUIAutomationElement,
+        walker: IUIAutomationTreeWalker,
+    }
+
+    impl Element {
+        fn text_pattern(&self) -> Lookup<IUIAutomationTextPattern> {
+            // SAFETY: a COM call on a live interface.
+            lookup(unsafe {
+                self.element
+                    .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            })
+        }
+    }
+
+    impl UiaElement for Element {
+        fn is_password(&self) -> Lookup<bool> {
+            // SAFETY: a COM call on a live interface.
+            lookup(unsafe { self.element.CurrentIsPassword() })
+                .map(|flag| flag.map(|f| f.as_bool()))
+        }
+
+        fn has_text_pattern(&self) -> Lookup<()> {
+            self.text_pattern().map(|pattern| pattern.map(|_| ()))
+        }
+
+        fn control_type(&self) -> Lookup<i32> {
+            // SAFETY: a COM call on a live interface.
+            lookup(unsafe { self.element.CurrentControlType() }).map(|kind| kind.map(|k| k.0))
+        }
+
+        fn name(&self) -> Option<String> {
+            // SAFETY: a COM call on a live interface.
+            unsafe { self.element.CurrentName() }
+                .ok()
+                .map(|name| name.to_string())
+        }
+
+        fn value(&self) -> Option<String> {
+            // SAFETY: COM calls on live interfaces.
+            unsafe {
+                let pattern = self
+                    .element
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok()?;
+                pattern.CurrentValue().ok().map(|value| value.to_string())
+            }
+        }
+
+        fn visible_ranges(&self, room: usize) -> Vec<String> {
+            let Ok(Some(document)) = self.text_pattern() else {
+                return Vec::new();
             };
-            let count = ranges.Length().unwrap_or(0);
-            for index in 0..count {
-                if collector.done() {
-                    return;
-                }
-                let room = i32::try_from(collector.room()).unwrap_or(i32::MAX);
-                if let Ok(range) = ranges.GetElement(index) {
-                    if let Ok(body) = range.GetText(room) {
-                        collector.push(&body.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    fn walk(
-        walker: &IUIAutomationTreeWalker,
-        element: &IUIAutomationElement,
-        depth: usize,
-        collector: &mut TextCollector,
-    ) {
-        if !collector.visit() {
-            return;
-        }
-        // SAFETY: COM calls on live interfaces; failures are skipped.
-        unsafe {
-            if let Ok(name) = element.CurrentName() {
-                collector.push(&name.to_string());
-            }
-            // Decided before any value is read: a password field's value
-            // never is, even when the control does not mask it.
-            let secure = element
-                .CurrentIsPassword()
-                .map_or(true, |flag| flag.as_bool());
-            let document =
-                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
-            match text::value_read(secure, document.is_ok()) {
-                ValueRead::Skip => {}
-                ValueRead::VisibleOnly => {
-                    if let Ok(document) = &document {
-                        visible_text(document, collector);
-                    }
-                }
-                ValueRead::Whole => {
-                    if let Ok(value) =
-                        element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            let mut out = Vec::new();
+            let room = i32::try_from(room).unwrap_or(i32::MAX);
+            // SAFETY: COM calls on live interfaces; failures read nothing.
+            unsafe {
+                let Ok(ranges) = document.GetVisibleRanges() else {
+                    return out;
+                };
+                for index in 0..ranges.Length().unwrap_or(0) {
+                    if let Ok(body) = ranges
+                        .GetElement(index)
+                        .and_then(|range| range.GetText(room))
                     {
-                        if let Ok(value) = value.CurrentValue() {
-                            collector.push(&value.to_string());
-                        }
+                        out.push(body.to_string());
                     }
                 }
             }
-            if depth >= text::MAX_DEPTH || collector.done() {
-                return;
-            }
-            let mut child = walker.GetFirstChildElement(element).ok();
-            while let Some(current) = child {
-                if collector.done() {
-                    return;
+            out
+        }
+
+        fn children(&self, limit: usize) -> Vec<Self> {
+            let mut out = Vec::new();
+            // SAFETY: COM calls on live interfaces; the walk stops at the
+            // first failure.
+            unsafe {
+                let mut child = self.walker.GetFirstChildElement(&self.element).ok();
+                while let Some(current) = child {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    child = self.walker.GetNextSiblingElement(&current).ok();
+                    out.push(Element {
+                        element: current,
+                        walker: self.walker.clone(),
+                    });
                 }
-                walk(walker, &current, depth + 1, collector);
-                child = walker.GetNextSiblingElement(&current).ok();
             }
+            out
         }
     }
 
-    pub fn read(hwnd: isize) -> Option<AppText> {
+    /// The captured window, as `reader` checks and walks it.
+    struct Captured {
+        hwnd: isize,
+        root: IUIAutomationElement,
+        walker: IUIAutomationTreeWalker,
+    }
+
+    impl reader::Window for Captured {
+        type Node = Uia<Element>;
+
+        fn observe(&self) -> Option<Observation> {
+            // The tree is this HWND's, and the HWND is still who it was.
+            // SAFETY: a COM call on a live interface.
+            let native = unsafe { self.root.CurrentNativeWindowHandle() }.ok()?;
+            if native.0 as isize != self.hwnd {
+                return None;
+            }
+            super::observe(self.hwnd as super::HWND)
+        }
+
+        fn root(&self) -> Option<Self::Node> {
+            Some(Uia::new(Element {
+                element: self.root.clone(),
+                walker: self.walker.clone(),
+            }))
+        }
+    }
+
+    pub fn read(hwnd: isize, captured: &Identity) -> Result<AppText, Unread> {
         // SAFETY: COM is set up on this thread for the walk and torn down
         // after; every interface is dropped before CoUninitialize.
         unsafe {
@@ -436,18 +592,17 @@ mod uia {
                 let automation: IUIAutomation =
                     CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                         .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
-                        .ok()?;
+                        .map_err(|_| Unread::Failed)?;
                 if let Ok(timeouts) = automation.cast::<IUIAutomation2>() {
                     let _ = timeouts.SetConnectionTimeout(CALL_TIMEOUT_MS);
                     let _ = timeouts.SetTransactionTimeout(CALL_TIMEOUT_MS);
                 }
                 let root = automation
                     .ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void))
-                    .ok()?;
-                let walker = automation.ControlViewWalker().ok()?;
-                let mut collector = TextCollector::standard();
-                walk(&walker, &root, 0, &mut collector);
-                Some(collector.finish())
+                    .map_err(|_| Unread::Failed)?;
+                let walker = automation.ControlViewWalker().map_err(|_| Unread::Failed)?;
+                let window = Captured { hwnd, root, walker };
+                reader::read_window_text(captured, &window, TextCollector::standard())
             })();
             if initialized {
                 CoUninitialize();

@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use super::CaptureError;
+use super::reader::Identity;
 
 /// A window's frame in screen points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,7 +48,11 @@ pub struct WindowRow {
     pub alpha: f64,
     pub bounds: Bounds,
     pub owner: Option<String>,
+    /// The title as a label: cleaned and at most 200 characters.
     pub title: Option<String>,
+    /// The whole title, normalized but never shortened, to tell the window
+    /// apart when its app text is read (`reader::same_window`).
+    pub full_title: Option<String>,
 }
 
 /// A strip helper (a tab or toolbar strip that some apps draw as its own
@@ -124,30 +129,26 @@ pub fn front_window(
         .ok_or(CaptureError::NoWindow)
 }
 
-/// What the Accessibility API says the app's focused window is.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AxWindow {
-    pub pid: i32,
-    pub title: Option<String>,
-    pub bounds: Option<Bounds>,
-}
-
-fn same_title(a: Option<&str>, b: Option<&str>) -> bool {
-    let a = a.map(str::trim).filter(|value| !value.is_empty());
-    let b = b.map(str::trim).filter(|value| !value.is_empty());
-    a == b
-}
-
-/// Whether the app's AX focused window is, beyond doubt, the window whose
-/// picture was taken: the same app, title and frame. Otherwise the app text
-/// is left out, so it can never come from another window or tab.
-pub fn ax_window_matches(captured: &WindowRow, ax: &AxWindow) -> bool {
-    let Some(bounds) = ax.bounds else {
-        return false;
-    };
-    ax.pid == captured.pid
-        && same_title(captured.title.as_deref(), ax.title.as_deref())
-        && bounds.same_as(&captured.bounds)
+/// Who the captured window is, for checking where its app text comes from:
+/// None when its title is missing, or another window of the same app has
+/// the same title, since then a title cannot tell them apart.
+pub fn capture_identity(rows: &[WindowRow], captured: &WindowRow) -> Option<Identity> {
+    let title = captured.full_title.clone()?;
+    let twins = rows.iter().any(|row| {
+        row.id != captured.id
+            && row.pid == captured.pid
+            && row.layer == 0
+            && row.full_title.as_deref() == Some(title.as_str())
+    });
+    if twins {
+        return None;
+    }
+    Some(Identity {
+        pid: i64::from(captured.pid),
+        window: u64::from(captured.id),
+        title: Some(title),
+        frame: Some(captured.bounds),
+    })
 }
 
 /// The foreground window as Windows reports it.
@@ -209,6 +210,7 @@ mod tests {
             bounds: frame,
             owner: Some(format!("app {pid}")),
             title: title.map(str::to_owned),
+            full_title: title.map(str::to_owned),
         }
     }
 
@@ -286,39 +288,30 @@ mod tests {
     }
 
     #[test]
-    fn ax_text_needs_the_same_app_title_and_frame() {
+    fn the_capture_identity_needs_a_title_no_other_window_of_the_app_shares() {
         let captured = row(1, 7, Some("Notes — Draft"), big());
-        let same = AxWindow {
-            pid: 7,
-            title: Some("Notes — Draft".to_owned()),
-            bounds: Some(bounds(0.4, 25.0, 1200.0, 800.6)),
-        };
-        assert!(ax_window_matches(&captured, &same));
-        let other_tab = AxWindow {
-            title: Some("Notes — Secrets".to_owned()),
-            ..same.clone()
-        };
-        assert!(!ax_window_matches(&captured, &other_tab));
-        let moved = AxWindow {
-            bounds: Some(bounds(40.0, 25.0, 1200.0, 800.0)),
-            ..same.clone()
-        };
-        assert!(!ax_window_matches(&captured, &moved));
-        let unknown_frame = AxWindow {
-            bounds: None,
-            ..same.clone()
-        };
-        assert!(!ax_window_matches(&captured, &unknown_frame));
-        let other_app = AxWindow { pid: 8, ..same };
-        assert!(!ax_window_matches(&captured, &other_app));
-        // Both untitled is the same title.
-        let untitled = row(1, 7, None, big());
-        let ax = AxWindow {
-            pid: 7,
-            title: Some(String::new()),
-            bounds: Some(big()),
-        };
-        assert!(ax_window_matches(&untitled, &ax));
+        let identity = capture_identity(std::slice::from_ref(&captured), &captured).unwrap();
+        assert_eq!(identity.pid, 7);
+        assert_eq!(identity.window, 1);
+        assert_eq!(identity.title.as_deref(), Some("Notes — Draft"));
+        assert_eq!(identity.frame, Some(big()));
+        // Two windows of the app with one title: which one AX names is a guess.
+        let twin = row(
+            2,
+            7,
+            Some("Notes — Draft"),
+            bounds(40.0, 60.0, 900.0, 700.0),
+        );
+        assert_eq!(capture_identity(&[captured.clone(), twin], &captured), None);
+        // Another app's window with that title does not matter.
+        let other = row(3, 8, Some("Notes — Draft"), big());
+        assert!(capture_identity(&[captured.clone(), other], &captured).is_some());
+        // No title, nothing to check against.
+        let untitled = row(4, 7, None, big());
+        assert_eq!(
+            capture_identity(std::slice::from_ref(&untitled), &untitled),
+            None
+        );
     }
 
     #[test]
