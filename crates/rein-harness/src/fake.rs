@@ -1955,13 +1955,16 @@ impl TaggedPrompts {
     }
 }
 
-/// The approval answers sessions received: approval id, decision and option.
+/// One approval answer a session received: approval id, decision and option.
+pub type ApprovalAnswer = (String, ApprovalDecision, Option<String>);
+
+/// The approval answers sessions received.
 #[derive(Clone, Debug, Default)]
-pub struct ApprovalAnswers(Arc<Mutex<Vec<(String, ApprovalDecision, Option<String>)>>>);
+pub struct ApprovalAnswers(Arc<Mutex<Vec<ApprovalAnswer>>>);
 
 impl ApprovalAnswers {
     /// Every answer, oldest first.
-    pub fn get(&self) -> Vec<(String, ApprovalDecision, Option<String>)> {
+    pub fn get(&self) -> Vec<ApprovalAnswer> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
