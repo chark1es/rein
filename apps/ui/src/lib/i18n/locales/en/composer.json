@@ -290,7 +290,7 @@
     "describe": "{{state}}: {{objective}}",
     "command": {
       "hint": "Keep working until a goal is met",
-      "argument": "<what done looks like> | clear | pause | resume"
+      "argument": "<what done looks like>"
     }
   }
 }

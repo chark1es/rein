@@ -34,6 +34,8 @@ export function GoalChip({
     }
   };
   const halt = goalHaltLabel(goal.halt);
+  // "Goal paused" already says the person paused it.
+  const why = goal.halt === "paused" ? null : halt;
   const pausable = goalCanPause(goal);
   const needsYou = goal.status === "stopped";
   const turns =
@@ -53,8 +55,8 @@ export function GoalChip({
       <span className="obj" title={detail ? `${goal.objective}\n${detail}` : goal.objective}>
         {goal.objective}
       </span>
-      {halt ? <span className="why">{halt}</span> : null}
-      {turns ? <span className="n">{turns}</span> : null}
+      {why ? <span className="why">{why}</span> : null}
+      {turns ? <span className="turns">{turns}</span> : null}
       {pausable && goal.status === "active" ? (
         <button
           type="button"

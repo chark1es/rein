@@ -1737,12 +1737,12 @@ body {
   white-space: nowrap;
 }
 .q-goal .why,
-.q-goal .n {
+.q-goal .turns {
   flex: none;
   color: var(--fg-3);
   white-space: nowrap;
 }
-.q-goal .n {
+.q-goal .turns {
   font-variant-numeric: tabular-nums;
 }
 .q-goal[data-status="paused"] .obj,
@@ -1756,6 +1756,11 @@ body {
 .q-ph-composer .q-goal {
   margin: 0;
   padding: 0 4px 6px 8px;
+}
+/* At phone width a halted goal keeps the objective readable: its reason
+   matters more than the turn count. */
+.q-ph-composer .q-goal:not([data-status="active"]) .turns {
+  display: none;
 }
 
 .q-edit-bar {

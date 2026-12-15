@@ -288,7 +288,7 @@
     "describe": "{{state}}：{{objective}}",
     "command": {
       "hint": "ゴールを達成するまで作業を続ける",
-      "argument": "<完了の基準> | clear | pause | resume"
+      "argument": "<完了の基準>"
     }
   }
 }

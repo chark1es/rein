@@ -288,7 +288,7 @@
     "describe": "{{state}}：{{objective}}",
     "command": {
       "hint": "持续工作直到达成目标",
-      "argument": "<完成的标准> | clear | pause | resume"
+      "argument": "<完成的标准>"
     }
   }
 }

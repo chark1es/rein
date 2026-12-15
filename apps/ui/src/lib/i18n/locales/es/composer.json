@@ -292,7 +292,7 @@
     "describe": "{{state}}: {{objective}}",
     "command": {
       "hint": "Seguir trabajando hasta cumplir un objetivo",
-      "argument": "<cómo se ve terminado> | clear | pause | resume"
+      "argument": "<cómo se ve terminado>"
     }
   }
 }
