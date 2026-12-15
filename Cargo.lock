@@ -3356,7 +3356,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rein-connect"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "rein-core"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "rein-daemon"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "rein-forge"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "rein-harness"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3531,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "rein-mcp"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "rein-memory"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "rein-meter"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "chrono",
  "rein-protocol",
@@ -3598,14 +3598,14 @@ dependencies = [
 
 [[package]]
 name = "rein-port-forward"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "rein-protocol",
 ]
 
 [[package]]
 name = "rein-protocol"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "rein-proxy"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "chrono",
  "futures",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "rein-skills"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "rein-test-fixtures"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "rein-transport"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3699,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "rein-transport-wasm"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "rein-vt"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "alacritty_terminal",
  "rein-protocol",

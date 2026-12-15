@@ -2,7 +2,7 @@
 name = "rein-port-forward"
 # Spelled out rather than inherited: the desktop and phone shells are not in
 # this workspace and use this crate by path.
-version = "2.6.0"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
