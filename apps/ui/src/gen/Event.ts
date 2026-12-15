@@ -33,6 +33,9 @@ import type { TransportStatus } from "./TransportStatus";
 import type { TurnId } from "./TurnId";
 import type { TurnStatus } from "./TurnStatus";
 import type { Usage } from "./Usage";
+import type { WorkflowAsk } from "./WorkflowAsk";
+import type { WorkflowChangeReason } from "./WorkflowChangeReason";
+import type { WorkflowRunId } from "./WorkflowRunId";
 
 /**
  * One ordered event.
@@ -375,7 +378,23 @@ name: string,
 /**
  * Where it could not go back to.
  */
-path: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "memory_changed", 
+path: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "workflow_changed", 
+/**
+ * What happened.
+ */
+reason: WorkflowChangeReason, 
+/**
+ * The workflow involved, when one is.
+ */
+workflow: string | null, 
+/**
+ * The run involved, when one is.
+ */
+run_id: WorkflowRunId | null, 
+/**
+ * The question a run just opened, for a notification.
+ */
+ask: WorkflowAsk | null, } | { "type": "memory_changed", 
 /**
  * The memories that changed; empty when settings changed.
  */

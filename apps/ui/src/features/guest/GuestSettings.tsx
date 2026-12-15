@@ -5,6 +5,7 @@ import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
 import { DevicesLabsGroup } from "@/features/devices/DevicesLabsGroup";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
 import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
+import { WorkflowsLabsGroup } from "@/features/workflows/WorkflowsLabs";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
 import { loadOutsideAgentSettings, setOutsideAgentEnabled, useAccess } from "../access/store";
@@ -90,6 +91,7 @@ export function GuestSettingsForm() {
         <p className="q-field-note">{t("labs.rewindOffNote")}</p>
       </div>
       <MemoryLabsGroup />
+      <WorkflowsLabsGroup />
       <BrowserAgentSetting />
       <DevicesLabsGroup />
       <div className="q-group">

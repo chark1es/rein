@@ -146,6 +146,7 @@ export const PANE_NAMESPACES = {
   issues: ["issues", "dialogs"],
   mcpPage: ["library", "dialogs", "settings"],
   skillsPage: ["library", "dialogs", "settings"],
+  workflowsPage: ["workflows", "settings"],
   memory: ["memory", "dialogs", "settings"],
   pairing: ["pairing", "settings"],
   addComputer: ["pairing", "settings"],
@@ -215,6 +216,10 @@ const mcpPage = lazyPane(
 const skillsPage = lazyPane(
   () => import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
   PANE_NAMESPACES.skillsPage,
+);
+const workflowsPage = lazyPane<{ path: string }>(
+  () => import("@/features/workflows/WorkflowsPage").then((module) => module?.WorkflowsPage),
+  PANE_NAMESPACES.workflowsPage,
 );
 const memory = lazyPane<{ path: string }>(
   () => import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
@@ -848,7 +853,23 @@ export function IssuesPage() {
 
 export function LibraryPage({ path }: { path?: string }) {
   const { t } = useTranslation("sidebar");
-  const skillsPath = path?.replace(/\/+$/, "").endsWith("/skills") ?? false;
+  const clean = path?.replace(/\/+$/, "") ?? "";
+  // Workflows (ADR-152) load on first open, with their strings.
+  if (clean === "/library/workflows" || clean.startsWith("/library/workflows/")) {
+    return (
+      <LazyMainPage
+        pane={workflowsPage}
+        props={{ path: clean }}
+        label={t("settingsNav.workflows")}
+        skeleton={
+          <div className="q-page">
+            <FormArriving />
+          </div>
+        }
+      />
+    );
+  }
+  const skillsPath = clean.endsWith("/skills");
   return (
     <LazyMainPage
       pane={skillsPath ? skillsPage : mcpPage}

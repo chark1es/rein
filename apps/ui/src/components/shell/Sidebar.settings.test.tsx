@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { installPopupStubs } from "@/test/popups";
@@ -9,6 +9,11 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
   return { ...actual, useHarnessVersions: () => undefined, useHarnesses: () => 3 };
 });
 
+import {
+  applyWorkflowEvent,
+  resetWorkflowsForTests,
+  setWorkflowRequesterForTests,
+} from "@/features/workflows/store";
 import { getState, store } from "@/lib/store/appStore";
 import { Sidebar } from "./Sidebar";
 
@@ -16,6 +21,66 @@ beforeAll(installPopupStubs);
 afterEach(cleanup);
 
 describe("settings sidebar", () => {
+  it("lists Workflows under Tools only while that Labs switch is on, with open questions", async () => {
+    store.setState({
+      ...getState(),
+      ui: {
+        ...getState().ui,
+        route: { kind: "placeholder", surface: "settings", path: "/settings/general" },
+      },
+    });
+    let enabled = false;
+    setWorkflowRequesterForTests(async (request) => {
+      if (request.type === "asks") {
+        return {
+          type: "workflow_asks",
+          asks: [
+            {
+              run_id: "wfr_1",
+              workflow: "release",
+              workflow_title: "Release",
+              step_id: "ship",
+              title: "Ship?",
+              body: null,
+              choices: ["Ship", "Hold"],
+              asked_at: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+      return {
+        type: "workflow_settings",
+        settings: { settings: { enabled }, dir: "/data/workflows", editable: true, can_run: true },
+      };
+    });
+    resetWorkflowsForTests();
+    const { loadWorkflowSettings } = await import("@/features/workflows/store");
+    await act(async () => {
+      await loadWorkflowSettings();
+    });
+    render(<Sidebar />);
+    expect(screen.queryByRole("button", { name: /^Workflows/ })).toBeNull();
+    enabled = true;
+    await act(async () => {
+      applyWorkflowEvent({
+        type: "workflow_changed",
+        reason: "settings",
+        workflow: null,
+        run_id: null,
+        ask: null,
+      });
+    });
+    expect(await screen.findByRole("button", { name: /^Workflows\s*1$/ })).toBeTruthy();
+    // When Workflows is the only match, Enter opens it.
+    const search = screen.getByLabelText("Search settings");
+    fireEvent.change(search, { target: { value: "workflows" } });
+    expect(screen.queryByText("No matching settings")).toBeNull();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(getState().ui.route).toMatchObject({ surface: "library", path: "/library/workflows" });
+    setWorkflowRequesterForTests(null);
+    resetWorkflowsForTests();
+  });
+
   it("shows how many harness updates are available", () => {
     store.setState({
       ...getState(),

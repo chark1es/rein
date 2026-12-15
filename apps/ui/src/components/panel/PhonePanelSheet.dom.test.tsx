@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { waitFor } from "@testing-library/react";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -121,6 +122,14 @@ const settle = () =>
 const tab = (label: string) =>
   [...document.querySelectorAll("[role=tab]")].find((element) => element.textContent === label);
 
+/**
+ * Waits until the sheet shows `text`. The Preview strings live in a namespace
+ * that loads on first use, so a fixed number of ticks can still see the raw
+ * keys on a loaded machine.
+ */
+const shows = (text: string) =>
+  waitFor(() => expect(container.textContent).toContain(text), { timeout: 5000 });
+
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   closePreview();
@@ -137,15 +146,17 @@ afterEach(() => {
 describe("the phone sheet's Preview segment", () => {
   it("is there with no file open and no servers", async () => {
     await sheet("changes");
-    expect(tab("Preview")).toBeDefined();
+    await waitFor(() => expect(tab("Preview")).toBeDefined(), { timeout: 5000 });
   });
 
   it("says when nothing runs, when the computer needs an update, and when the tunnel is off", async () => {
-    expect((await sheet("preview")).textContent).toContain("No servers running");
+    await sheet("preview");
+    await shows("No servers running");
     act(() => root?.unmount());
 
     servers.state = { status: "unsupported", view: null, error: null };
-    expect((await sheet("preview")).textContent).toContain("Update rein on this computer");
+    await sheet("preview");
+    await shows("Update rein on this computer");
     act(() => root?.unmount());
 
     servers.state = view({
@@ -160,19 +171,25 @@ describe("the phone sheet's Preview segment", () => {
         },
       ],
     });
-    expect((await sheet("preview")).textContent).toContain("preview tunnel is off");
+    await sheet("preview");
+    await shows("preview tunnel is off");
   });
 
   it("goes back from an open file to the thread's servers", async () => {
     act(() => openPreview("site/index.html", "t1"));
     const body = await sheet("preview");
+    const back = await waitFor(
+      () => {
+        const found = body.querySelector<HTMLButtonElement>('button[aria-label="Back to servers"]');
+        expect(found).not.toBeNull();
+        return found;
+      },
+      { timeout: 5000 },
+    );
     expect(body.textContent).not.toContain("No servers running");
-    const back = body.querySelector<HTMLButtonElement>('button[aria-label="Back to servers"]');
-    expect(back).not.toBeNull();
     act(() => back?.click());
     expect(getState().ui.preview).toBeNull();
-    await settle();
-    expect(container.textContent).toContain("No servers running");
+    await shows("No servers running");
   });
 });
 

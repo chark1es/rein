@@ -471,7 +471,8 @@
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",
-    "skills": "スキル"
+    "skills": "スキル",
+    "workflows": "ワークフロー"
   },
   "mcpStatus": {
     "unreachable": "到達できません",

@@ -1055,6 +1055,15 @@ pub enum ClientRequest {
         /// Operation to perform.
         request: crate::memory::MemoryRequest,
     },
+    /// One workflow operation (ADR-152).
+    ///
+    /// Like [`Self::Memory`], workflows ride one envelope instead of a
+    /// top-level variant per operation. A daemon that predates workflows does
+    /// not set `workflows` in its handshake, and a client asks it nothing.
+    Workflow {
+        /// Operation to perform.
+        request: crate::workflows::WorkflowRequest,
+    },
     /// List skills, the install matrix and per-harness directories.
     SkillsList {
         /// Host to inspect.
@@ -3153,6 +3162,7 @@ impl ClientRequest {
                 _ => Admin,
             },
             Self::Memory { request } => request.required_scope(),
+            Self::Workflow { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
             Self::Browser { request } => request.required_scope(),
             Self::Devices { request } => request.required_scope(),

@@ -53,6 +53,7 @@ in the [root README](../README.md).
 - [subagents.md](subagents.md): child threads, delegation and the subagent tree.
 - [guest-links.md](guest-links.md): let one teammate follow one thread in a browser.
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
+- [workflows.md](workflows.md): multi-step runs from TOML files, resumed after a restart (Labs, off by default).
 - [text-generation.md](text-generation.md): thread titles written by a model.
 - [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
 - [window-capture.md](window-capture.md): capture another app's window (and its app text) into

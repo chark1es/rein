@@ -71,7 +71,10 @@ pub fn render_prompt(template: &str, request: &WebhookRequest) -> Result<String,
 }
 
 /// Replaces secrecy-bearing parts of a request with inert text.
-fn sanitize(request: &WebhookRequest) -> WebhookRequest {
+///
+/// Workflow webhooks (ADR-152) store the sanitized request as a run's
+/// payload, so the same redaction applies before anything is kept.
+pub fn sanitize(request: &WebhookRequest) -> WebhookRequest {
     let mut safe = request.clone();
     safe.secret = None;
     let secret = request
@@ -208,6 +211,13 @@ fn request_summary(request: &WebhookRequest) -> String {
         out.push_str(&request.body);
     }
     out
+}
+
+/// Wraps an untrusted value for an agent prompt, as webhook prompts do.
+///
+/// Workflow prompts (ADR-152) use it for a webhook run's payload values.
+pub fn wrap_untrusted(name: &str, value: &str) -> String {
+    wrap(name, value)
 }
 
 /// Wraps a value so it cannot close its own element.

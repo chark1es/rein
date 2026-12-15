@@ -171,6 +171,13 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::service::ServiceCommand,
     },
+    /// List, start, follow and cancel workflows (Settings → Labs →
+    /// Workflows must be on to start one).
+    Workflow {
+        /// What to do.
+        #[command(subcommand)]
+        command: crate::workflows::cli::WorkflowCommand,
+    },
     /// Print the id this computer's daemon journal was created with, as its
     /// hello reports it (ADR-094), or nothing when there is no journal yet.
     /// The desktop app runs this to tell its own daemon apart (ADR-142).

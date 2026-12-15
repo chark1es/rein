@@ -501,7 +501,8 @@
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
-    "skills": "Skills"
+    "skills": "Skills",
+    "workflows": "Flujos de trabajo"
   },
   "mcpStatus": {
     "unreachable": "Inaccesible",

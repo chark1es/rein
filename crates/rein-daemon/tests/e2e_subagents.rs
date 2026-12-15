@@ -724,7 +724,13 @@ async fn subagent_usage_is_metered_and_rolls_up_into_the_parent() {
 
 #[tokio::test]
 async fn a_subagent_limit_follows_auto_resume_and_the_parent_sees_scheduled() {
-    let reset_at = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+    // The reset is far off, so the resume waits until the parent has seen the
+    // child as Scheduled and the test fires the armed schedule itself. A near
+    // reset is already due once the daemon has booted, and the ticker's
+    // once-a-second scan then fires it anywhere from at once to a second
+    // after the limit: whether the parent ever saw Scheduled depended on
+    // where boot left that scan, not on the subagent.
+    let reset_at = chrono::Utc::now() + chrono::Duration::minutes(30);
     let daemon = boot_with_catalog(catalog_with_child(limit_then_resume_child(reset_at))).await;
     daemon.manager.set_auto_resume_policy(AutoResumePolicy {
         failover: false,
@@ -775,6 +781,18 @@ async fn a_subagent_limit_follows_auto_resume_and_the_parent_sees_scheduled() {
             .any(|limit| limit.thread_id.as_ref() == scheduled.child_thread_id.as_ref()),
         "the child's limit is recorded in the ledger"
     );
+
+    // The armed auto-resume is what continues the child: firing it now goes
+    // through the same claim and delivery as a due schedule on the ticker.
+    let child = scheduled
+        .child_thread_id
+        .clone()
+        .expect("a scheduled child has a thread");
+    daemon
+        .manager
+        .resume_now(&child)
+        .await
+        .expect("the child's armed auto-resume fires");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {

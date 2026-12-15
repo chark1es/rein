@@ -486,7 +486,8 @@
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",
-    "skills": "Skills"
+    "skills": "Skills",
+    "workflows": "Workflows"
   },
   "mcpStatus": {
     "unreachable": "Unreachable",

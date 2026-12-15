@@ -471,7 +471,8 @@
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",
-    "skills": "技能"
+    "skills": "技能",
+    "workflows": "工作流"
   },
   "mcpStatus": {
     "unreachable": "无法访问",

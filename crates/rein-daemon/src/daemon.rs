@@ -597,11 +597,10 @@ impl DaemonBuilder {
         // A price saved just before the daemon stopped may not have reached
         // every thread's cost yet; finish that before clients read them.
         manager.resume_pending_reprice().await;
-        // The ticker starts only after the resync: a fire checks that the
-        // thread's record names the schedule before claiming it, and a record
-        // that has not learned its ledger schedule would leave that attempt
-        // consumed without a delivery.
-        manager.start_ticker();
+        // The ticker starts once Workflows is open (below), never before the
+        // resync: a fire checks that the thread's record names the schedule
+        // before claiming it, and a record that has not learned its ledger
+        // schedule would leave that attempt consumed without a delivery.
 
         let fs = Arc::new(
             FsService::new(&self.config.data_dir)
@@ -1015,6 +1014,28 @@ impl DaemonBuilder {
         worktrees.start();
         schedules.start();
 
+        // Durable workflows (ADR-152): definitions in `<data dir>/workflows`,
+        // runs in their own `workflows.db`. A Labs feature, off by default;
+        // the service opens either way so the page can show the folder.
+        let workflows = Arc::new(
+            crate::workflows::WorkflowService::open(
+                &self.config.data_dir,
+                Arc::new(crate::workflows::ManagerAgentHost::new(
+                    Arc::clone(&manager),
+                    hosts.local_id().clone(),
+                )),
+                Arc::new(crate::threads::SystemClock),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("open workflows: {error}"))?,
+        );
+        // The ticker fires due auto-resumes, so it starts only once a
+        // cancelled run's turn has been held: an auto-resume that turn left
+        // armed across the restart is cancelled before the first tick, and
+        // its restart mark dropped before any continuation (ADR-152).
+        workflows.start_ticker_after_held_turns(&manager).await;
+        workflows.start();
+
         let harness_versions = Arc::new(crate::harness_versions::HarnessVersionService::new(
             Arc::clone(&catalog),
             self.harness_registry
@@ -1151,6 +1172,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            workflows,
             browser_agent,
             device_hub,
         })
@@ -1213,6 +1235,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Durable workflows (ADR-152).
+    workflows: Arc<crate::workflows::WorkflowService>,
     /// Agents using a desktop app's built-in browser (ADR-148).
     browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
     /// Simulators, emulators and Android phones (ADR-153).
@@ -1372,6 +1396,11 @@ impl Daemon {
     /// Cross-harness memory (tests and diagnostics).
     pub fn memory(&self) -> Arc<crate::memory::MemoryService> {
         Arc::clone(&self.memory)
+    }
+
+    /// Durable workflows (tests and diagnostics).
+    pub fn workflows(&self) -> Arc<crate::workflows::WorkflowService> {
+        Arc::clone(&self.workflows)
     }
 
     /// Binds the primary and optional extra listener.
@@ -1555,6 +1584,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            workflows: Arc::clone(&self.workflows),
             device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),
             local_servers: {
@@ -1854,7 +1884,10 @@ impl BoundDaemon {
         };
         // Turns the last stop or crash cut short continue now that every
         // service a session needs is up (ADR-117). In the background: a
-        // session start must never hold the listener back.
+        // session start must never hold the listener back. A cancelled
+        // workflow run's turn is not continued: its stop was cut short, not
+        // its work, and its restart mark was dropped before the ticker
+        // started (ADR-152).
         {
             let manager = Arc::clone(&manager);
             tokio::spawn(async move {
@@ -1883,6 +1916,9 @@ impl BoundDaemon {
             task.abort();
         }
         schedules.shutdown().await;
+        // Before the thread manager: a driver aborted here records nothing,
+        // so its run resumes on the next start.
+        state.workflows.shutdown().await;
         forge.shutdown();
         pr_links.shutdown();
         mcp.shutdown().await;

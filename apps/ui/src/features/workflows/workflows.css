@@ -1,0 +1,594 @@
+/* ── Workflows (ADR-152) ──────────────────────────────────────────────────
+   Loaded with the page, not at startup. One column: the questions waiting
+   for the person, the definition files, recent runs; a run opens in place.
+   Rows are hairline-separated, the only raised object is a question (it
+   answers like an agent's approval), and blue appears only on questions. */
+
+.q-wf {
+  --wf-gap: 12px;
+}
+.q-wf code.q-mono {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.q-wf-path {
+  color: var(--fg);
+}
+.q-wf-lead {
+  margin: 0 0 24px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+  text-wrap: pretty;
+}
+
+/* A whole-page notice: off, unsupported, unreadable. */
+.q-wf-notice {
+  max-width: 560px;
+  padding: 8px 0 0;
+}
+.q-wf-notice h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.q-wf-notice p {
+  margin: 0 0 12px;
+  color: var(--fg-2);
+  line-height: 20px;
+  text-wrap: pretty;
+}
+.q-wf-dir span {
+  color: var(--fg-3);
+}
+
+.q-wf-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-wf-note {
+  margin: 8px 0 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 18px;
+  text-wrap: pretty;
+}
+.q-wf-none {
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.q-wf-empty {
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.q-wf-empty p {
+  margin: 0;
+  line-height: 20px;
+}
+
+/* Lists: hairlines between rows, one above the first. */
+.q-wf-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.q-wf-list > li {
+  border-bottom: 1px solid var(--line);
+}
+
+.q-wf-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 2px;
+  min-width: 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.q-wf-file {
+  color: var(--fg-2);
+}
+
+/* State: a glyph and a word. */
+.q-wf-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+.q-wf-state .q-icon {
+  color: var(--fg-3);
+}
+.q-wf-state.busy .q-icon {
+  color: var(--fg-2);
+}
+.q-wf-state.you {
+  color: var(--accent-tx);
+}
+.q-wf-state.danger,
+.q-wf-state.danger .q-icon {
+  color: var(--danger);
+}
+
+/* A definition. */
+.q-wf-def {
+  padding: 14px 0;
+}
+.q-wf-def-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+.q-wf-def-text {
+  flex: 1;
+  min-width: 0;
+}
+.q-wf-def-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+}
+.q-wf-def-title > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-wf-version {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.q-wf-def-desc {
+  margin: 2px 0 4px;
+  color: var(--fg-2);
+  line-height: 20px;
+  max-width: 64ch;
+  text-wrap: pretty;
+}
+.q-wf-def-error {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-wf-def-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+/* The start form opens under its definition. */
+.q-wf-start,
+.q-wf-hook {
+  margin: 12px 0 2px;
+  padding: 12px 0 0 16px;
+  border-left: 1px solid var(--line-2);
+}
+.q-wf-field {
+  display: grid;
+  gap: 6px;
+  max-width: 480px;
+  margin: 0 0 12px;
+}
+.q-wf-field .t {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+.q-wf-start-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: 480px;
+  margin-top: 12px;
+}
+.q-wf-hook .q-wf-note {
+  margin: 0 0 8px;
+}
+.q-wf-hook-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.q-wf-hook-path {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+}
+
+/* A run row. */
+.q-wf-run {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px;
+  margin: 0 -8px;
+  width: calc(100% + 16px);
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: default;
+  transition: background-color var(--duration-micro) var(--ease-enter);
+}
+@media (hover: hover) {
+  .q-wf-run:hover {
+    background: var(--hover);
+  }
+}
+.q-wf-run:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-wf-run-text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.q-wf-run-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.q-wf-run-title .nm {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  line-height: 20px;
+}
+.q-wf-run-line {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+
+/* A question: raised, like an agent's approval. */
+.q-wf-asks {
+  display: grid;
+  gap: var(--wf-gap);
+  margin: 0 0 32px;
+}
+.q-wf-ask {
+  max-width: 640px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--bg-raised);
+  box-shadow:
+    inset 0 0 0 1px var(--line-2),
+    var(--shadow-popup);
+}
+.q-wf-ask-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-wf-ask-head .who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-wf-ask-head .when {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.q-wf-ask-title {
+  margin: 8px 0 0;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.q-wf-ask-body {
+  margin-top: 8px;
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--fg-2);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.q-wf-ask-body > :first-child {
+  margin-top: 0;
+}
+.q-wf-ask-body > :last-child {
+  margin-bottom: 0;
+}
+.q-wf-ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+.q-wf-ask-actions .grow {
+  flex: 1;
+}
+.q-wf-ask-open {
+  margin-inline-start: -8px;
+}
+
+/* Run detail. */
+.q-wf-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 12px -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: default;
+}
+@media (hover: hover) {
+  .q-wf-crumb:hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+}
+.q-wf-crumb:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.q-wf-run-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin: 0 0 28px;
+}
+.q-wf-run-head-text {
+  flex: 1;
+  min-width: 0;
+}
+.q-wf-run-head h1 {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+.q-wf-run-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+.q-wf-detail {
+  margin: -12px 0 28px;
+  max-width: 72ch;
+  color: var(--fg-2);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.q-wf-detail.danger {
+  color: var(--danger);
+}
+
+.q-wf-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.q-wf-step {
+  display: flex;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.q-wf-step-glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 20px;
+  color: var(--fg-3);
+}
+.q-wf-step-glyph.danger {
+  color: var(--danger);
+}
+.q-wf-step-body {
+  flex: 1;
+  min-width: 0;
+}
+.q-wf-step-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  line-height: 20px;
+}
+.q-wf-step-line .nm {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.q-wf-step-line .kind {
+  flex: none;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-wf-step-line .grow {
+  flex: 1;
+}
+.q-wf-step-status {
+  flex: none;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.q-wf-step-status.danger {
+  color: var(--danger);
+}
+.q-wf-step-took {
+  flex: none;
+  color: var(--fg-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.q-wf-step-summary {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-wf-step-answer {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+.q-wf-step-error {
+  margin: 6px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-wf-step-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 4px;
+}
+.q-wf-step-links:empty {
+  display: none;
+}
+.q-wf-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+  cursor: default;
+}
+@media (hover: hover) {
+  .q-wf-link:hover {
+    color: var(--fg);
+    text-decoration-color: currentColor;
+  }
+}
+.q-wf-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.q-wf-output {
+  margin: 8px 0 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.q-wf-step.pending .nm,
+.q-wf-step.pending .q-wf-step-summary {
+  color: var(--fg-3);
+}
+
+.q-wf-payload {
+  margin: 0 0 32px;
+}
+.q-wf-payload summary {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: default;
+}
+.q-wf-payload pre {
+  margin: 8px 0 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Narrow: actions drop under the text; nothing runs past the screen. */
+@media (max-width: 639px) {
+  .q-wf-def-main,
+  .q-wf-run-head {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .q-wf-def-actions,
+  .q-wf-run-actions {
+    flex-wrap: wrap;
+  }
+  .q-wf-start,
+  .q-wf-hook {
+    padding-left: 12px;
+  }
+  .q-wf-run {
+    padding: 12px 8px;
+    min-height: 56px;
+  }
+  .q-wf-ask {
+    max-width: none;
+  }
+  .q-wf-ask-actions .q-btn:not(.q-wf-ask-open) {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  .q-wf-ask-actions .grow {
+    flex-basis: 100%;
+    height: 0;
+  }
+}

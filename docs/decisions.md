@@ -11988,6 +11988,123 @@ fold of the two events, the hello check and one error string.
 - **A timed-out check caches its timeout.** The check's deadline is passed into the read, so an
   attempted lookup always records how it ended.
 
+## ADR-152: Durable workflows are TOML files the daemon runs step by step, checkpointed in their own SQLite file
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code's workflows chain agents, code steps, schedules, webhooks and human approvals
+into runs that survive a restart. rein had scheduled tasks (one prompt per run) and subagents (one
+delegated thread), but nothing that strings several steps together, waits for the person in the
+middle, and picks up after the daemon restarts. T3's definitions are TypeScript run by its Node
+server; rein's daemon is Rust, and embedding a JavaScript runtime would add a large, hard-to-sandbox
+dependency for the sake of a definition language.
+
+### Decision
+
+**Definitions are TOML files in `<data dir>/workflows/`, hot-reloaded.** TOML, not YAML: rein
+already reads TOML, it has comments and literal multi-line strings that keep a command or prompt
+exactly as written, no indentation-sensitive structure and no implicit typing, and `toml` is a
+maintained workspace dependency. The file stem is the workflow's name. Each file declares a
+`version`, an optional start form (`[[payload]]`), an optional `[trigger]` and `[[steps]]` of four
+kinds: `agent` (a real thread through the thread manager; its final reply is the output), `shell`
+(a command in a project folder, exit code and output tail captured), `ask` (2–6 choices for the
+person) and `stop`. Any step may carry an `if` that compares rendered values. Steps run in order
+with no loops, so every run terminates. Parsing is strict (`deny_unknown_fields`) and checks every
+placeholder against the start form and the steps before it, so a broken file is listed with its
+error and line number before anything runs. The daemon watches the folder with `notify` and also
+re-reads it on every `List`.
+
+**A run executes the definition text it started with.** The source is stored on the run. An edit, a
+version bump or a deleted file never changes a run in progress, and `version` labels which
+definition a run used. This replaces T3's "keep old versions defined while runs are unfinished".
+
+**Checkpoints live in `workflows.db`, separate from the journal.** Like memory (ADR-085), a
+workflow write never waits on a thread write, and the feature can be removed by deleting one file.
+Every step is written when it starts and again when it ends, together with the run's next position,
+in one transaction. Every write that moves a run is conditional on the run still being active, so a
+cancel that lands while a step finishes wins and the late result is dropped. After a restart, a run
+between steps continues, a question keeps waiting, and an agent step waits again for its thread,
+whose id was chosen and checkpointed before the thread was created (turns a stop cut short continue
+by themselves, ADR-117). A shell step that was running is marked **Interrupted** and the run
+**Failed**: whether the command finished is unknown, so rein never runs it twice on its own, and
+**Retry** runs it again on the person's word, keeping every earlier checkpoint. All writes go
+through one writer connection, and every read-then-write transaction opens with `BEGIN IMMEDIATE`,
+so overlapping writers queue instead of failing with `SQLITE_BUSY_SNAPSHOT`. A checkpoint that
+still fails is retried a few times; if it never lands, the run is left as stored for the next
+start. It is not read back until the next start or until Workflows is turned back on (which resume
+it as a restart would, so a shell step left running shows as interrupted), and never counts as ended.
+
+**Concurrency is per workflow.** `concurrency` (1–20, default 1) caps running and waiting runs;
+later runs queue, at most 50. Every start and every retry goes through one queue, in the order runs
+were queued, under one lock, so two starts never share the last slot and a new start never jumps a
+waiting run. A run that ends hands its slot to the oldest queued one, and raising `concurrency`
+admits waiting runs at once. A cancelled run is cancelled immediately but keeps its slot until its
+driver has ended the command or the agent's turn has really ended: a harness may only queue the
+stop (Claude Code hands it to its writer task), so the driver watches the step's own turn until it
+has ended, sends the stop again every ten seconds while it runs, and writes into the run's detail why
+it is still stopping. A step owns its turn, never its thread: the thread's first turn, followed only
+through rein's own continuations of it, which the thread log names (a restart's continuation, ADR-117,
+and the auto-resume after a usage limit, whose prompt carries an `item_resume_` id). A follow-up the
+person queued starts the moment that turn ends, under the same lock; it is never stopped, waited on or
+counted against the slot. A turn paused at a usage limit with an auto-resume armed is still the step's
+work, so the step waits for the resume; cancelling or timing out disarms that resume, and then the
+paused thread no longer holds the slot. A timed-out agent step does the same before its run fails. Cancellation is
+never cleared once set.
+
+**Triggers reuse what exists.** A schedule is the scheduled-task engine's `ScheduleSpec` and
+`next_after` (cron, `every`, `daily`, time zone); a slot missed by more than ten minutes is skipped,
+as T3 does, rather than run late. A due slot's run and the schedule's next slot are saved in one
+transaction; a slot that cannot start because the queue is full is saved as a failed run that says
+so (and old rows are pruned right then, so a schedule blocked for a night stays within the
+200-run history), and a start that cannot be saved is tried again until the slot is too late. Schedule writes
+touch only the schedule columns, so they can never undo a webhook rotation, and a schedule that
+never comes round (`0 0 31 2 *`) is a definition error. A webhook reuses the scheduled-task path
+rules (path checked and rate slot taken before the body is read, 64 KiB cap, 30 deliveries a
+minute, the same listeners) under `/webhooks/workflows/{secret}`, with the request sanitized by the
+same redaction before it is stored as the payload. After the body arrives the path and
+`webhook = true` are checked again against the exact definition being admitted.
+
+**Commands come only from files on the computer; values are data.** A client starts a run by name
+with string values; a webhook supplies a payload. Neither can send a step. A `shell` command is
+never a template: the parser refuses `{{` in it, and values reach the command as environment
+variables or standard input, which the shell reads as data. `cmd.exe` is not offered because it
+expands `%NAME%` before parsing; Windows defaults to PowerShell. In agent prompts a webhook run's
+payload values are wrapped in `<webhook-data>` with the untrusted-data notice, as webhook prompts
+are. Shell steps run with the daemon user's rights, as any command the person writes in a file in
+their own data directory would.
+
+**Labs, per computer, off by default.** The switch is `<data dir>/workflow-settings.json`. Off,
+nothing starts or advances, schedules do not fire and webhook paths answer 404, while reads still
+answer so the page can show the folder. Scopes: reads need `view`; start, answer, cancel and retry
+need `approve` (the steps are fixed by a file, the request supplies only data or a decision, like
+answering an agent's approval); the switch and the webhook secret need `admin`.
+
+**One protocol envelope.** `ClientRequest::Workflow { request }` with twelve operations, six
+`ResponseBody` variants, a transient `Event::WorkflowChanged` on the new `workflows` topic (the
+event carries a newly opened question so a client can notify without a read), and
+`hello.workflows`. A client never sends a workflow request to a daemon that did not set it.
+
+**The page is Settings → Tools → Workflows (`/library/workflows`), loaded on first open with its
+strings.** The startup bundle holds only a small store (the switch, open questions, the event feed
+and the notification); the page, its data store, its stylesheet and the `workflows` namespace load
+together. A question is the page's one raised object and its only blue, and raises a desktop or
+browser notification under the Approvals choice. `reind workflow list|run|runs|cancel` talks to the
+running daemon over its local socket, so the daemon stays the only writer.
+
+### Not done
+
+- Phone push notifications for questions: the Connect alert payload is per thread and carries no
+  workflow fields. The phone shows open questions in the app.
+- T3's issue and pull request triggers, signals, channel waits, the shared store, step pools
+  (`within`), automatic retries of failed code steps, and editing definitions in the app.
+- A run cannot call another workflow.
+
+### Consequences
+
+- The daemon gains a `workflows` module, a `toml` dependency and `workflows.db`.
+- The protocol gains the envelope above; every new field is optional for older peers.
+- Agent-step threads are ordinary threads: they show in the inbox and count toward usage.
+
 ## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
 
 **Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).

@@ -386,6 +386,10 @@
       "message": "Este daemon no tiene memoria.",
       "hint": "Actualiza rein en esa máquina para usar la memoria compartida entre agentes."
     },
+    "workflowsUnsupported": {
+      "message": "Este ordenador no puede ejecutar flujos de trabajo.",
+      "hint": "Actualiza rein en ese ordenador para usar flujos de trabajo."
+    },
     "threadSearchUnsupported": {
       "message": "Este daemon no puede buscar en los mensajes.",
       "hint": "Actualiza rein en esa máquina para buscar en el texto de los mensajes y en las pull requests vinculadas."
@@ -426,6 +430,9 @@
       "message": "Este ordenador todavía no puede mostrar dispositivos.",
       "hint": "Actualiza rein en ese ordenador para ver sus simuladores, emuladores y teléfonos Android."
     }
+  },
+  "workflowAsk": {
+    "title": "{{workflow}} te necesita"
   },
   "notifications": {
     "untitledThread": "Un hilo",

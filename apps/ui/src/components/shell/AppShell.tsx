@@ -54,6 +54,7 @@ import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
+import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -166,6 +167,9 @@ function ShellLayout() {
     // Memory's entry points appear once the daemon says it has memory and
     // Labs → Memory is on; the settings read after each handshake says both.
     ensureMemoryEvents();
+    // Workflow questions raise a notification and a count while the page is
+    // closed (ADR-152); the settings read after each handshake gates them.
+    ensureWorkflowEvents();
   }, []);
   // Every connected computer's projects load as it connects and stay loaded
   // (ADR-134), whether or not the sidebar is open: the thread header and the

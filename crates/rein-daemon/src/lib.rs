@@ -101,6 +101,7 @@ pub mod thread_waits;
 pub mod threads;
 pub mod update;
 pub mod uptime;
+pub mod workflows;
 pub mod worktrees;
 
 pub use cli::{Cli, Command};
@@ -245,6 +246,10 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             out,
         } => ssh_pair::fetch_command(&target, version.as_deref(), out.as_deref()).await,
         Command::Service { command } => service::run(&config, command),
+        Command::Workflow { command } => {
+            println!("{}", workflows::cli::run(&config, command).await?);
+            Ok(())
+        }
         Command::Update {
             check,
             version,

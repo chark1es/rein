@@ -47,6 +47,7 @@ export const NAMESPACES = [
   "thread",
   "usage",
   "welcome",
+  "workflows",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 

@@ -818,6 +818,15 @@ struct SendWork {
     restart_of: Option<TurnId>,
 }
 
+/// A thread's running turn and its armed auto-resume, read together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadTurnState {
+    /// The turn running now, including one still waiting for its session.
+    pub active: Option<TurnId>,
+    /// Whether an auto-resume after a usage limit is armed.
+    pub resume_armed: bool,
+}
+
 /// Result of one queue change or read.
 #[derive(Clone, Debug)]
 pub struct QueueUpdate {
@@ -1187,6 +1196,10 @@ struct Inner {
     /// name it), so the resync is retried on the next ticks until both reads
     /// succeed instead of leaving every restored pause `Unnamed` forever.
     resync_pending: AtomicBool,
+    /// Threads whose auto-resume must not be delivered: a cancelled workflow
+    /// run's saved stop names them (ADR-152). A fire leaves their attempt
+    /// unclaimed, so whoever holds the thread cancels it instead.
+    held_resumes: std::sync::Mutex<HashSet<String>>,
     /// When the failed startup resync may be retried, and how long to wait.
     ///
     /// A ledger read that keeps failing must not clear every thread's cached
@@ -2236,6 +2249,22 @@ const RESTART_CONTINUE_SUPERSEDED: &str =
 /// turn: its receipt is what makes every ask after the first a no-op.
 fn restart_continue_id(turn_id: &TurnId) -> String {
     format!("restart-continue-{turn_id}")
+}
+
+/// The item id of the message that continues `turn_id` after a restart
+/// (ADR-117). A workflow step follows its own turn through it (ADR-152).
+pub(crate) fn restart_continue_item_id(turn_id: &TurnId) -> String {
+    client_item_id(&restart_continue_id(turn_id))
+}
+
+/// The item id of the prompt an auto-resume after a usage limit starts
+/// `turn_id` with.
+///
+/// It marks the turn as rein's resume of the paused turn just before it,
+/// not a message the person sent, so a workflow step can follow its own turn
+/// through the pause without adopting the person's next turn (ADR-152).
+pub(crate) fn resume_item_id(turn_id: &TurnId) -> String {
+    format!("item_resume_{}", turn_suffix(turn_id))
 }
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
@@ -5755,6 +5784,7 @@ impl ThreadManager {
             title_settled: tokio::sync::Notify::new(),
             last_schedule_check: std::sync::Mutex::new(None),
             resync_pending: AtomicBool::new(false),
+            held_resumes: std::sync::Mutex::new(HashSet::new()),
             resync_retry: std::sync::Mutex::new(ResyncRetry::default()),
             clock,
             append_pause: std::sync::Mutex::new(None),
@@ -6695,6 +6725,102 @@ impl ThreadManager {
         )
     }
 
+    /// The turn a thread is running, if any, and whether an auto-resume is
+    /// armed to start the next one. `None` when the thread does not exist.
+    ///
+    /// A caller that owns one turn (a workflow step, ADR-152) reads this
+    /// rather than [`Self::thread_is_busy`]: whatever the thread does after
+    /// that turn, such as a queued follow-up, is not the caller's.
+    pub async fn thread_turn_state(&self, thread_id: &ThreadId) -> Option<ThreadTurnState> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        Some(ThreadTurnState {
+            active: record.active.as_ref().map(|active| active.turn_id.clone()),
+            resume_armed: record.auto_resume_armed(),
+        })
+    }
+
+    /// Whether nothing on the thread can still run or continue `turn_id`: no
+    /// turn is running or waiting for its session, no auto-resume is armed,
+    /// and no restart mark names it (ADR-117). Read under the record lock,
+    /// where a resume clears its pause and begins its turn in one step.
+    /// `None` when the thread does not exist.
+    ///
+    /// A crash can leave a turn without its completion (a pause the turn
+    /// armed while still running is not settled as interrupted on restore),
+    /// so a caller waiting on that turn to end (a workflow stop, ADR-152)
+    /// asks this instead of waiting for an event that never comes.
+    ///
+    /// Never "over" while the startup read of the auto-resume schedules has
+    /// not landed: a record left unarmed by a failed read may still have a
+    /// resume in the ledger, which the ticker's retry would restore.
+    pub async fn turn_is_over(&self, thread_id: &ThreadId, turn_id: &TurnId) -> Option<bool> {
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let marked = record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_some_and(|mark| &mark.turn_id == turn_id);
+        Some(
+            self.resume_schedules_known()
+                && record.active.is_none()
+                && !record.auto_resume_armed()
+                && !marked,
+        )
+    }
+
+    /// Whether every thread's armed auto-resume is known: the startup read
+    /// of the ledger's schedules has landed, or there is no ledger. After a
+    /// failed read, a thread that shows no resume may still have one, until
+    /// the ticker's retry restores it.
+    pub fn resume_schedules_known(&self) -> bool {
+        !self.inner.resync_pending.load(Ordering::Relaxed)
+    }
+
+    /// Keeps every auto-resume on `thread_id` from being delivered until
+    /// [`Self::release_resumes`]: a cancelled workflow run's saved stop names
+    /// the thread, and a resume restored by a resync retry must not continue
+    /// that work before the stop cancels it (ADR-152). A due fire leaves the
+    /// attempt armed and unclaimed.
+    pub fn hold_resumes(&self, thread_id: &ThreadId) {
+        self.inner
+            .held_resumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(thread_id.as_str().to_owned());
+    }
+
+    /// Lets `thread_id`'s auto-resumes be delivered again.
+    pub fn release_resumes(&self, thread_id: &ThreadId) {
+        self.inner
+            .held_resumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(thread_id.as_str());
+    }
+
+    /// Stops `turn_id` if it is the thread's running turn. `Ok(false)` when
+    /// another turn, or none, is running: that one is left alone.
+    pub async fn interrupt_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<bool, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let dispatch = {
+            let record = handle.lock().await;
+            match record.active.as_ref() {
+                Some(active) if active.turn_id == *turn_id => Arc::clone(&active.dispatch),
+                _ => return Ok(false),
+            }
+        };
+        self.stop_turn(handle, turn_id.clone(), dispatch)
+            .await
+            .map(|()| true)
+    }
+
     /// The turn a thread would attach a new item to.
     pub async fn thread_turn_id(&self, thread_id: &ThreadId) -> Option<TurnId> {
         let handle = self.inner.handle(thread_id).await.ok()?;
@@ -7026,7 +7152,7 @@ impl ThreadManager {
     }
 
     /// Runs one placement tick now (tests outside this module).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn tick_now(&self) {
         self.inner.tick().await;
     }
@@ -12054,6 +12180,36 @@ impl ThreadManager {
             Ok((summary, _)) => Ok(summary),
             Err(error) => {
                 record.meta.restart.opt_out = enabled;
+                Err(error)
+            }
+        }
+    }
+
+    /// Forgets that a restart cut `turn_id` short, so nothing continues it
+    /// (ADR-117): a cancelled workflow step's turn whose stop the restart
+    /// interrupted (ADR-152). `Ok(false)` when the mark names another turn,
+    /// or none.
+    pub async fn drop_restart_mark(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<bool, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        if record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_none_or(|mark| &mark.turn_id != turn_id)
+        {
+            return Ok(false);
+        }
+        let before = record.meta.restart.interrupted.take();
+        match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                record.meta.restart.interrupted = before;
                 Err(error)
             }
         }
@@ -21748,6 +21904,7 @@ impl Inner {
         enum Claim {
             Closed,
             Active,
+            Held,
             Unnamed,
             Stale,
             Claimed,
@@ -21756,6 +21913,16 @@ impl Inner {
             let record = handle.lock().await;
             if record.closed {
                 Claim::Closed
+            } else if self
+                .held_resumes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(thread_id.as_str())
+            {
+                // A cancelled workflow run's saved stop names this thread
+                // (ADR-152): the resume would continue cancelled work. The
+                // attempt stays armed and unclaimed for the stop to cancel.
+                Claim::Held
             } else if record.active.is_some() && !record.parks_active_turn() {
                 // The only active turn a fire may release is the pending one
                 // this pause parks. Anything else (a manual Send's startup, or
@@ -21794,6 +21961,14 @@ impl Inner {
                 tracing::debug!(
                     thread_id = %thread_id,
                     "auto-resume due while the thread is active; waiting"
+                );
+                return Ok(None);
+            }
+            Claim::Held => {
+                tracing::debug!(
+                    thread_id = %thread_id,
+                    schedule = %schedule.schedule_id,
+                    "a cancelled workflow run holds this thread; not delivering its resume"
                 );
                 return Ok(None);
             }
@@ -22026,7 +22201,11 @@ impl Inner {
             grant,
         );
         let turn_id = dispatch.turn_id.clone();
-        let item_id = user_item_id(&turn_id);
+        // Named as a resume, so the turn reads as rein's continuation of the
+        // paused one rather than a message the person sent (ADR-152). The
+        // dispatch names the same item for its undelivered marker.
+        let item_id = resume_item_id(&turn_id);
+        dispatch.set_prompt_item_id(item_id.clone());
         let domain = vec![
             ThreadEvent::MessageReceived {
                 source: rein_core::MessageSource::Automatic,
@@ -32312,6 +32491,69 @@ mod tests {
             AgentState::Scheduled,
             "the cancelled resume left the thread scheduled"
         );
+    }
+
+    /// The auto-resume's prompt is named as a resume, not as a message the
+    /// person sent: a workflow step follows its own turn through it, and never
+    /// through the person's next turn (ADR-152).
+    #[tokio::test]
+    async fn an_auto_resume_names_its_prompt_as_a_resume() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, harness_events) = FakeHarness::new().with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        harness_events.emit(HarnessEvent::LimitHit {
+            reset_at: Some(chrono::Utc::now() + chrono::Duration::minutes(15)),
+            auto_resume: true,
+        });
+        loop {
+            let wire = tokio::time::timeout(Duration::from_secs(10), next_event(&mut events))
+                .await
+                .expect("the limit row arrived");
+            if matches!(wire.event, Event::UsageLimitHit { .. }) {
+                break;
+            }
+        }
+        let state = manager
+            .thread_turn_state(&created.thread_id)
+            .await
+            .expect("thread");
+        assert!(state.resume_armed && state.active.is_none());
+
+        manager
+            .resume_now(&created.thread_id)
+            .await
+            .expect("the armed schedule fires");
+        let (turn, item_id) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::ItemCompleted {
+                    turn_id,
+                    item:
+                        Item::Message {
+                            role: MessageRole::User,
+                            item_id,
+                            ..
+                        },
+                    ..
+                } = next_event(&mut events).await.event
+                    && turn_id != created.turn_id
+                {
+                    return (turn_id, item_id);
+                }
+            }
+        })
+        .await
+        .expect("the resume's prompt");
+        assert_eq!(item_id, resume_item_id(&turn));
+        assert_ne!(item_id, user_item_id(&turn));
     }
 
     /// A cancelled resume stays cancelled even when the idle exit report is the

@@ -1416,6 +1416,36 @@ describe("ReinClient", () => {
     ]);
   });
 
+  it("delivers every workflow change that reuses the current sequence, including sequence 0", async () => {
+    const transport = new FakeTransport();
+    const { client, events } = harness(() => transport);
+
+    client.start();
+    await settle();
+
+    const changed = (run: string) =>
+      ({
+        type: "workflow_changed",
+        reason: "ask",
+        workflow: "release",
+        run_id: run,
+        ask: null,
+      }) as const;
+    // A caught-up connection on a fresh daemon: the watermark is still 0.
+    transport.emit(0, changed("wfr_a"));
+    transport.emit(0, changed("wfr_b"));
+    transport.emit(7, { type: "agent_state_changed", thread_id: "t1", state: "thinking" });
+    // Two changes at the same watermark both arrive.
+    transport.emit(7, changed("wfr_c"));
+    transport.emit(7, changed("wfr_d"));
+
+    expect(
+      events.map((envelope) =>
+        envelope.event.type === "workflow_changed" ? envelope.event.run_id : envelope.event.type,
+      ),
+    ).toEqual(["wfr_a", "wfr_b", "agent_state_changed", "wfr_c", "wfr_d"]);
+  });
+
   it("joins a frame the daemon split for the transport", async () => {
     const transport = new FakeTransport();
     const { client, events } = harness(() => transport);

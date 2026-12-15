@@ -70,6 +70,7 @@ mod terminal;
 mod text_generation;
 mod transport;
 mod usage;
+pub mod workflows;
 mod worktrees;
 
 pub use acp_agent::{
@@ -247,6 +248,12 @@ pub use transport::{
     TransportStatus,
 };
 pub use usage::*;
+pub use workflows::{
+    WORKFLOW_RUNS_PAGE_MAX, WorkflowAsk, WorkflowChangeReason, WorkflowDefinition,
+    WorkflowPayloadField, WorkflowRequest, WorkflowRunDetail, WorkflowRunId, WorkflowRunStatus,
+    WorkflowRunSummary, WorkflowSettings, WorkflowSettingsView, WorkflowStepInfo, WorkflowStepKind,
+    WorkflowStepRun, WorkflowStepStatus, WorkflowTrigger,
+};
 pub use worktrees::{
     DEFAULT_BRANCH_PREFIX, SkippedWorktree, TrackedWorktree, WorktreeAccess, WorktreeOrigin,
     WorktreeSettings, WorktreeStatus,

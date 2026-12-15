@@ -59,6 +59,15 @@ All notable changes to rein are recorded here. The format follows
   Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
   tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
   tab is open. See [docs/devices.md](docs/devices.md).
+- **Workflows (Labs).** Chain agent turns, shell commands and questions for you in a TOML file in
+  the daemon's `workflows` folder, then start it from **Settings → Tools → Workflows**, on a
+  schedule, from a webhook or with `reind workflow run`. Each finished step is saved, so a restart
+  picks the run up where it was; a command that was running when the computer stopped is marked
+  Interrupted and runs again only when you choose **Retry step**. Questions show at the top of the
+  page and raise a notification. Values from a form or a webhook reach commands as environment
+  variables, never as command text. A message you send to a step's thread is yours: the step waits
+  only for its own turn, and cancelling the run never stops your turn. Turn it on per computer in
+  **Settings → Labs → Workflows**. See [docs/workflows.md](docs/workflows.md) (ADR-152).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it

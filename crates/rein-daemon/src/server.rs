@@ -162,6 +162,8 @@ pub struct AppState {
     pub schedules: Arc<crate::schedules::ScheduleService>,
     /// Cross-harness memory (ADR-085).
     pub memory: Arc<crate::memory::MemoryService>,
+    /// Durable multi-stage workflows (ADR-152).
+    pub workflows: Arc<crate::workflows::WorkflowService>,
     /// Whether this machine is usually on (ADR-115).
     pub uptime: Arc<crate::uptime::UptimeTracker>,
     /// Dev servers threads started, and the preview tunnel setting (ADR-158).
@@ -259,6 +261,7 @@ pub fn router(state: AppState) -> Router {
     let mcp = mcp_router(state.clone());
     core_routes()
         .route("/webhooks/{secret}", post(webhook_post))
+        .route("/webhooks/workflows/{secret}", post(workflow_webhook_post))
         .merge(guest_router())
         .with_state(state)
         .merge(mcp)
@@ -309,7 +312,9 @@ fn mcp_router(state: AppState) -> Router {
 /// repeat the check on the peer address, so a wildcard bind still refuses a LAN
 /// peer.
 fn operator_router(state: AppState, bound: SocketAddr) -> Router {
-    let app = core_routes().route("/webhooks/{secret}", post(webhook_post));
+    let app = core_routes()
+        .route("/webhooks/{secret}", post(webhook_post))
+        .route("/webhooks/workflows/{secret}", post(workflow_webhook_post));
     let app = if serves_direct_guest(bound) {
         app.merge(guest_router())
     } else {
@@ -835,6 +840,108 @@ pub(crate) async fn serve_webhook_request(
         crate::schedules::WebhookOutcome::Rejected(reason) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response()
         }
+    }
+}
+
+/// One workflow webhook delivery (ADR-152).
+///
+/// Same shape as a scheduled task's: the secret path is checked and a rate
+/// slot taken before the body is read, the body is capped, and the answer is
+/// 202 as soon as the run is recorded. A run that cannot start (the workflow
+/// is full) answers 429 so a sender retries later.
+async fn workflow_webhook_post(
+    State(state): State<AppState>,
+    Path(secret): Path<String>,
+    request: axum::http::Request<axum::body::Body>,
+) -> Response {
+    serve_workflow_webhook(&state.workflows, secret, request).await
+}
+
+/// The workflow webhook handler's logic, without axum's shared state.
+pub(crate) async fn serve_workflow_webhook(
+    workflows: &crate::workflows::WorkflowService,
+    secret: String,
+    request: axum::http::Request<axum::body::Body>,
+) -> Response {
+    let workflow = match workflows.begin_webhook(&secret).await {
+        crate::workflows::WebhookStart::Start(workflow) => workflow,
+        crate::workflows::WebhookStart::NotFound => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "no workflow owns this path" })),
+            )
+                .into_response();
+        }
+        crate::workflows::WebhookStart::RateLimited => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "too many deliveries; try again later" })),
+            )
+                .into_response();
+        }
+    };
+    let query: std::collections::BTreeMap<String, String> = request
+        .uri()
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let headers = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
+        })
+        .collect();
+    let body = match axum::body::to_bytes(request.into_body(), MAX_WEBHOOK_BODY_BYTES + 1).await {
+        Ok(body) if body.len() <= MAX_WEBHOOK_BODY_BYTES => {
+            String::from_utf8_lossy(&body).into_owned()
+        }
+        _ => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "the body is larger than the webhook allows" })),
+            )
+                .into_response();
+        }
+    };
+    let request = crate::schedules::WebhookRequest {
+        method: "POST".to_owned(),
+        path: format!("{}{secret}", crate::workflows::WEBHOOK_PREFIX),
+        query,
+        headers,
+        body,
+        secret: Some(secret),
+    };
+    match workflows.deliver_webhook(&workflow, &request).await {
+        Ok(run) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "status": "accepted", "run": run.run_id.0 })),
+        )
+            .into_response(),
+        Err(crate::workflows::WorkflowError::Conflict(reason)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": reason })),
+        )
+            .into_response(),
+        Err(
+            crate::workflows::WorkflowError::Off | crate::workflows::WorkflowError::NotFound(_),
+        ) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no workflow owns this path" })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -2091,6 +2198,7 @@ impl Connection {
                             usage_prices: true,
                             usage_hidden_models: true,
                             memory: true,
+                            workflows: true,
                             usage_model_merges: true,
                             journal_id: self.state.manager.journal_id().await,
                             self_update: Some(
