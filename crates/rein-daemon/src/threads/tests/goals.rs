@@ -1884,20 +1884,23 @@ async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed()
             "clearing the {halt:?} goal cancelled the message's resume"
         );
         assert!(!setup.manager.turn_in_flight(&setup.thread_id).await);
-        let queued: Vec<String> = setup
-            .manager
-            .thread_queue(&setup.thread_id, 0)
-            .await
-            .expect("queue")
-            .queued
-            .into_iter()
-            .map(|message| message.text)
-            .collect();
+        // The clear waits in the goal-control slot, never in the queue
+        // (round 5).
+        assert!(
+            queued_texts(&setup.manager, &setup.thread_id)
+                .await
+                .is_empty(),
+            "{halt:?}"
+        );
         let expected: &[&str] = match halt {
             GoalHalt::Blocked => &["/goal clear"],
             _ => &[],
         };
-        assert_eq!(queued, expected, "{halt:?}");
+        assert_eq!(
+            waiting_controls(&setup.manager, &setup.thread_id).await,
+            expected,
+            "{halt:?}"
+        );
         assert!(!prompts.get().iter().any(|prompt| prompt == "/goal clear"));
         let before = prompts.get().len();
 
@@ -2084,4 +2087,456 @@ async fn claudes_clear_answer_never_erases_the_goal_that_replaced_it() {
         .await
         .expect("the new goal survived the clear's answer");
     assert_eq!(now.objective, "ship v2");
+}
+
+/// The commands waiting in the thread's goal-control slot (ADR-144).
+async fn waiting_controls(manager: &ThreadManager, thread_id: &ThreadId) -> Vec<String> {
+    let handle = manager.inner.handle(thread_id).await.expect("thread");
+    let record = handle.lock().await;
+    record
+        .meta
+        .goal_controls
+        .iter()
+        .map(|control| control.message.text.clone())
+        .collect()
+}
+
+/// The texts in the thread's queue, in order.
+async fn queued_texts(manager: &ThreadManager, thread_id: &ThreadId) -> Vec<String> {
+    manager
+        .thread_queue(thread_id, 0)
+        .await
+        .expect("queue")
+        .queued
+        .into_iter()
+        .map(|message| message.text)
+        .collect()
+}
+
+/// Waits until the running turn's prompt was taken by the harness, so a
+/// Stop never races its write.
+async fn wait_for_accepted(manager: &ThreadManager, thread_id: &ThreadId) {
+    let handle = manager.inner.handle(thread_id).await.expect("thread");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let accepted = handle
+                .lock()
+                .await
+                .active
+                .as_ref()
+                .is_some_and(|active| active.dispatch.write_accepted());
+            if accepted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the running turn's prompt reached the harness");
+}
+
+/// Stops the running turn once its prompt reached the harness.
+async fn stop_running_turn(setup: &mut Setup) {
+    wait_for_accepted(&setup.manager, &setup.thread_id).await;
+    setup
+        .manager
+        .interrupt(&setup.thread_id)
+        .await
+        .expect("stop");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Interrupted
+    );
+}
+
+/// GPT's round 5 setup: Claude's goal stopped (blocked), then a message ran
+/// into a usage limit with a resume armed and, when `follow_up`, "B
+/// follow-up" queued behind it. Clearing the stopped goal then leaves
+/// `/goal clear` waiting in the goal-control slot, not the queue, because
+/// the resume belongs to the message. `then` are the scripts of the turns
+/// after that.
+async fn limited_with_a_waiting_clear(
+    follow_up: bool,
+    then: Vec<Vec<HarnessEvent>>,
+) -> (
+    Setup,
+    rein_harness::SentPrompts,
+    Arc<rein_meter::MeterHub>,
+    usize,
+) {
+    let reset_at = Utc::now() + chrono::Duration::hours(2);
+    let mut scripts = vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "ship it".into(),
+                },
+            },
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Paused {
+                    reason: Some("needs an API key".into()),
+                },
+            },
+            text("stuck"),
+            completed(TurnStatus::Completed),
+        ],
+        vec![
+            text("halfway"),
+            HarnessEvent::LimitHit {
+                reset_at: Some(reset_at),
+                auto_resume: true,
+            },
+            completed(TurnStatus::TokenLimit),
+        ],
+    ];
+    scripts.extend(then);
+    // The third prompt (the message the limit stops) waits in its write, so
+    // the follow-up queues behind it deterministically.
+    let (harness, gate) = FakeHarness::with_session_scripts(scripts).with_send_gate_after(2);
+    let (harness, prompts) = harness.with_sent_prompts();
+    let mut setup = thread_on(harness).await;
+    let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+    setup.manager.set_meter(Arc::clone(&meter));
+    setup
+        .manager
+        .thread_goal(&setup.thread_id, set("ship it"), Some(GoalDriver::Harness))
+        .await
+        .expect("set");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+    setup
+        .manager
+        .send_message(&setup.thread_id, "A long task".into(), Vec::new())
+        .await
+        .expect("send A");
+    wait_for_prompts(&prompts, 3).await;
+    if follow_up {
+        setup
+            .manager
+            .send_message(&setup.thread_id, "B follow-up".into(), Vec::new())
+            .await
+            .expect("queue B");
+    }
+    gate.release();
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::TokenLimit
+    );
+    assert!(armed(&meter, &setup.thread_id).await, "the limit armed");
+    setup
+        .manager
+        .thread_goal(
+            &setup.thread_id,
+            GoalCommand::Clear,
+            Some(GoalDriver::Harness),
+        )
+        .await
+        .expect("clear");
+    assert_eq!(goal(&setup.manager, &setup.thread_id).await, None);
+    assert!(armed(&meter, &setup.thread_id).await, "the message's resume");
+    assert_eq!(
+        waiting_controls(&setup.manager, &setup.thread_id).await,
+        ["/goal clear"]
+    );
+    let expected: &[&str] = if follow_up { &["B follow-up"] } else { &[] };
+    assert_eq!(
+        queued_texts(&setup.manager, &setup.thread_id).await,
+        expected
+    );
+    let before = prompts.get().len();
+    assert_eq!(before, 3, "{:?}", prompts.get());
+    (setup, prompts, meter, before)
+}
+
+/// GPT P1 (round 5): queue edits never put work ahead of a waiting clear.
+/// With a resume armed and a follow-up queued, the person clears Claude's
+/// stopped goal, moves the follow-up up, and sets a new goal. The gate runs
+/// the clear first, then the new goal's prompt, then the follow-up, and the
+/// person stopping the first two never lets the stale clear reach Claude
+/// after the new goal.
+#[tokio::test]
+async fn a_moved_follow_up_and_a_new_goal_never_run_ahead_of_a_waiting_clear() {
+    let (mut setup, prompts, _meter, before) = limited_with_a_waiting_clear(
+        true,
+        vec![
+            // The clear's turn runs until the person stops it.
+            vec![text("clearing")],
+            // The new goal's turn: Claude takes it and keeps working.
+            vec![
+                HarnessEvent::Goal {
+                    report: NativeGoalReport::Set {
+                        objective: "ship v2".into(),
+                    },
+                },
+                text("on v2"),
+            ],
+            reply("B done"),
+        ],
+    )
+    .await;
+    let follow_up = setup
+        .manager
+        .thread_queue(&setup.thread_id, 0)
+        .await
+        .expect("queue")
+        .queued[0]
+        .message_id
+        .clone();
+    setup
+        .manager
+        .queue_message(
+            &setup.thread_id,
+            &follow_up,
+            QueueAction::Move {
+                direction: QueueDirection::Up,
+            },
+        )
+        .await
+        .expect("move up");
+    assert_eq!(
+        waiting_controls(&setup.manager, &setup.thread_id).await,
+        ["/goal clear"],
+        "a queue edit touched the waiting clear"
+    );
+
+    setup
+        .manager
+        .thread_goal(&setup.thread_id, set("ship v2"), Some(GoalDriver::Harness))
+        .await
+        .expect("set the new goal");
+    wait_for_prompts(&prompts, before + 1).await;
+    assert_eq!(prompts.get()[before], "/goal clear");
+    stop_running_turn(&mut setup).await;
+    wait_for_prompts(&prompts, before + 2).await;
+    stop_running_turn(&mut setup).await;
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+    assert_eq!(
+        prompts.get()[before..],
+        ["/goal clear", "/goal ship v2", "B follow-up"],
+        "the stale clear reached Claude after the new goal"
+    );
+    assert_eq!(
+        goal(&setup.manager, &setup.thread_id)
+            .await
+            .expect("the new goal")
+            .objective,
+        "ship v2"
+    );
+    assert!(waiting_controls(&setup.manager, &setup.thread_id).await.is_empty());
+    setup.manager.shutdown().await;
+}
+
+/// GPT P1 (round 5): Send now on the follow-up, with a clear waiting and
+/// the resume armed, starts the clear first and the follow-up right after.
+#[tokio::test]
+async fn send_now_runs_a_waiting_clear_first() {
+    let (mut setup, prompts, meter, before) = limited_with_a_waiting_clear(
+        true,
+        vec![
+            vec![
+                HarnessEvent::Goal {
+                    report: NativeGoalReport::Cleared,
+                },
+                completed(TurnStatus::Completed),
+            ],
+            reply("B done"),
+        ],
+    )
+    .await;
+    let follow_up = setup
+        .manager
+        .thread_queue(&setup.thread_id, 0)
+        .await
+        .expect("queue")
+        .queued[0]
+        .message_id
+        .clone();
+    setup
+        .manager
+        .queue_message(
+            &setup.thread_id,
+            &follow_up,
+            QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .expect("send now");
+    for _ in 0..2 {
+        assert_eq!(
+            next_turn_status(&mut setup.events).await,
+            TurnStatus::Completed
+        );
+    }
+    assert_eq!(
+        prompts.get()[before..],
+        ["/goal clear", "B follow-up"],
+        "Send now ran ahead of the waiting clear"
+    );
+    assert!(!armed(&meter, &setup.thread_id).await);
+    assert!(waiting_controls(&setup.manager, &setup.thread_id).await.is_empty());
+    setup.manager.shutdown().await;
+}
+
+/// GPT P1 (round 5): a successful clear's turn that leads straight into the
+/// new goal's prompt is not the end of the work. Its completion says the
+/// work goes on, so the phone hears no "Finished" until the new goal's
+/// turn ends.
+#[tokio::test]
+async fn a_clear_that_leads_into_a_new_goal_is_not_a_finish() {
+    let (mut setup, prompts, _meter, before) = limited_with_a_waiting_clear(
+        false,
+        vec![
+            vec![
+                HarnessEvent::Goal {
+                    report: NativeGoalReport::Cleared,
+                },
+                completed(TurnStatus::Completed),
+            ],
+            vec![
+                HarnessEvent::Goal {
+                    report: NativeGoalReport::Set {
+                        objective: "ship v2".into(),
+                    },
+                },
+                text("shipped v2"),
+                completed(TurnStatus::Completed),
+            ],
+        ],
+    )
+    .await;
+    setup
+        .manager
+        .thread_goal(&setup.thread_id, set("ship v2"), Some(GoalDriver::Harness))
+        .await
+        .expect("set the new goal");
+    let mut completions = Vec::new();
+    while completions.len() < 2 {
+        if let Event::TurnCompleted {
+            status,
+            goal_continues,
+            ..
+        } = next_event(&mut setup.events).await.event
+        {
+            completions.push((status, goal_continues));
+        }
+    }
+    assert_eq!(
+        prompts.get()[before..],
+        ["/goal clear", "/goal ship v2"]
+    );
+    assert_eq!(
+        completions,
+        [
+            // The clear's turn: the new goal's prompt starts right after it.
+            (TurnStatus::Completed, true),
+            // The new goal's turn is the real finish.
+            (TurnStatus::Completed, false),
+        ],
+        "the clear's turn alerted as a finish"
+    );
+    setup.manager.shutdown().await;
+}
+
+/// GPT P1 (round 5): restart Continue never runs ahead of a waiting clear.
+/// A clear issued while a turn runs waits in the journaled goal-control slot
+/// across the restart; Continue starts it first and continues right after.
+#[tokio::test]
+async fn restart_continue_runs_a_waiting_clear_first() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let harness = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "ship it".into(),
+                },
+            },
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Paused {
+                    reason: Some("needs an API key".into()),
+                },
+            },
+            text("stuck"),
+            completed(TurnStatus::Completed),
+        ],
+        // The long task runs until the restart cuts it short.
+        vec![text("working on A")],
+    ]);
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Harness))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&thread_id, "A long task".into(), Vec::new())
+        .await
+        .expect("send A");
+    wait_for_prompts(&prompts, 3).await;
+    wait_for_accepted(&manager, &thread_id).await;
+    manager
+        .thread_goal(&thread_id, GoalCommand::Clear, Some(GoalDriver::Harness))
+        .await
+        .expect("clear");
+    assert_eq!(waiting_controls(&manager, &thread_id).await, ["/goal clear"]);
+    manager.shutdown().await;
+    drop(manager);
+
+    let (harness, prompts) = FakeHarness::with_session_scripts(vec![
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Cleared,
+            },
+            completed(TurnStatus::Completed),
+        ],
+        reply("carried on"),
+    ])
+    .with_sent_prompts();
+    let reopened = open_test_manager_with_journal(harness, host, Arc::clone(&journal)).await;
+    assert_eq!(
+        waiting_controls(&reopened, &thread_id).await,
+        ["/goal clear"],
+        "the waiting clear did not survive the restart"
+    );
+    let cut = {
+        let handle = reopened.inner.handle(&thread_id).await.expect("thread");
+        let record = handle.lock().await;
+        record
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .expect("the restart marked the turn")
+            .turn_id
+            .clone()
+    };
+    let mut events = reopened.subscribe();
+    reopened
+        .continue_thread(&thread_id, &cut)
+        .await
+        .expect("continue");
+    for _ in 0..2 {
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    }
+    let sent = prompts.get();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "/goal clear", "Continue ran ahead of the waiting clear");
+    assert!(sent[1].contains(RESTART_CONTINUE_PROMPT), "{sent:?}");
+    assert!(waiting_controls(&reopened, &thread_id).await.is_empty());
+    reopened.shutdown().await;
 }
