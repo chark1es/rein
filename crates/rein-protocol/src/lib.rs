@@ -104,7 +104,7 @@ pub use connect::*;
 pub use devices::{
     DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceInput,
     DeviceKey, DeviceKind, DevicePlatform, DeviceState, DeviceStreamEnd, DeviceSummary, DeviceTool,
-    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesView,
+    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesSettingsView, DevicesView,
 };
 pub use forge::*;
 pub use fs::{

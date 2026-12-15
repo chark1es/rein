@@ -5,6 +5,9 @@
 //! serving frames; unwatching answers at once. The scope a request needs is
 //! checked centrally before it gets here.
 //!
+//! Reading and saving the Labs switches answer at once and never wait on a
+//! listing, so a stalled tool cannot hold the Settings page.
+//!
 //! An input joins its device's queue while the loop still holds it, so the
 //! inputs of one connection run in the order they arrived. A watch's reply
 //! is queued before any still on its stream.
@@ -12,8 +15,8 @@
 use std::sync::Arc;
 
 use rein_protocol::{
-    ClientRequest, DevicesRequest, DevicesView, PairScope, ProtoError, ProtoErrorCode,
-    ResponseBody, ServerFrame, Topic,
+    ClientRequest, DevicesRequest, DevicesSettingsView, DevicesView, PairScope, ProtoError,
+    ProtoErrorCode, ResponseBody, ServerFrame, Topic,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -40,7 +43,6 @@ pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
                 | DevicesRequest::Stop { .. }
                 | DevicesRequest::Watch { .. }
                 | DevicesRequest::Input { .. }
-                | DevicesRequest::SetSettings { .. }
         }
     )
 }
@@ -56,21 +58,38 @@ pub(in crate::server) struct Deferred {
 
 async fn view(deferred: &Deferred) -> DevicesView {
     let service = &deferred.state.device_hub;
-    let settings = service.settings();
     let listing = service.list().await;
-    let allowed = |scope| {
-        crate::remote::authorize_scope(&deferred.state.devices, &deferred.origin, scope).is_ok()
-    };
+    // Read after the listing, which is empty if Devices went off during it.
+    let enabled = service.settings().enabled;
     DevicesView {
-        enabled: settings.enabled,
-        agent_tools: settings.agent_tools,
-        tools: if settings.enabled {
+        enabled,
+        tools: if enabled {
             listing.tools.statuses()
         } else {
             Vec::new()
         },
         devices: listing.devices,
         problems: listing.problems,
+        control: crate::remote::authorize_scope(
+            &deferred.state.devices,
+            &deferred.origin,
+            PairScope::Terminal,
+        )
+        .is_ok(),
+    }
+}
+
+/// The switches as `origin` sees them, at `revision`.
+fn settings_view(
+    state: &AppState,
+    origin: &SessionOrigin,
+    (settings, revision): (crate::devices::DeviceSettings, u64),
+) -> DevicesSettingsView {
+    let allowed = |scope| crate::remote::authorize_scope(&state.devices, origin, scope).is_ok();
+    DevicesSettingsView {
+        enabled: settings.enabled,
+        agent_tools: settings.agent_tools,
+        revision,
         control: allowed(PairScope::Terminal),
         editable: allowed(PairScope::Admin),
     }
@@ -143,20 +162,48 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
             view: view(deferred).await,
         }),
         DevicesRequest::Start { device_id } => {
-            service.start(&device_id).await?;
+            service.start(&device_id, InputOrigin::Person).await?;
             audit("device.start", Some(&device_id), serde_json::json!({}));
             Ok(ResponseBody::Ack)
         }
         DevicesRequest::Stop { device_id } => {
-            service.stop(&device_id).await?;
+            service.stop(&device_id, InputOrigin::Person).await?;
             audit("device.stop", Some(&device_id), serde_json::json!({}));
             Ok(ResponseBody::Ack)
         }
-        DevicesRequest::SetSettings {
-            enabled,
-            agent_tools,
+        DevicesRequest::Unwatch { .. }
+        | DevicesRequest::Watch { .. }
+        | DevicesRequest::Input { .. }
+        | DevicesRequest::Settings
+        | DevicesRequest::SetSettings { .. } => {
+            Err(crate::server::not_implemented(&ClientRequest::Devices {
+                request,
+            }))
+        }
+    }
+}
+
+/// Handles the requests that answer at once: unwatching, and reading or
+/// saving the switches, which never wait on a device tool.
+pub(super) async fn handle(
+    conn: &Connection,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let service = &conn.state.device_hub;
+    match request {
+        ClientRequest::Devices {
+            request: DevicesRequest::Settings,
+        } => Ok(ResponseBody::DevicesSettings {
+            settings: settings_view(&conn.state, &conn.origin, service.versioned()),
+        }),
+        ClientRequest::Devices {
+            request:
+                DevicesRequest::SetSettings {
+                    enabled,
+                    agent_tools,
+                },
         } => {
-            service
+            let saved = service
                 .set_settings(enabled, agent_tools)
                 .map_err(|error| {
                     ProtoError::new(
@@ -165,31 +212,18 @@ async fn answer(deferred: &Deferred, request: DevicesRequest) -> Result<Response
                         "Check that rein can write its data folder, then try again",
                     )
                 })?;
-            audit(
+            record_audit(
+                &conn.state,
+                &conn.origin,
                 "devices.settings",
+                None,
                 None,
                 serde_json::json!({ "enabled": enabled, "agent_tools": agent_tools }),
             );
-            Ok(ResponseBody::Devices {
-                view: view(deferred).await,
+            Ok(ResponseBody::DevicesSettings {
+                settings: settings_view(&conn.state, &conn.origin, saved),
             })
         }
-        DevicesRequest::Unwatch { .. }
-        | DevicesRequest::Watch { .. }
-        | DevicesRequest::Input { .. } => {
-            Err(crate::server::not_implemented(&ClientRequest::Devices {
-                request,
-            }))
-        }
-    }
-}
-
-/// Handles the requests that answer at once.
-pub(super) async fn handle(
-    conn: &Connection,
-    request: ClientRequest,
-) -> Result<ResponseBody, ProtoError> {
-    match request {
         ClientRequest::Devices {
             request: DevicesRequest::Unwatch { stream_id },
         } => {
@@ -216,9 +250,11 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             full: FullPolicy::Drop,
             after_replay: false,
         },
-        |settings, _last| {
+        |(settings, revision), _last| {
             Some(ForwardFrame::transient(ServerFrame::DevicesEnabled {
                 enabled: settings.enabled,
+                agent_tools: settings.agent_tools,
+                revision,
             }))
         },
     ))

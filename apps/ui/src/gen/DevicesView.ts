@@ -3,19 +3,18 @@ import type { DeviceSummary } from "./DeviceSummary";
 import type { DeviceToolStatus } from "./DeviceToolStatus";
 
 /**
- * The devices one connection sees, and the switches around them.
+ * The devices one connection sees.
+ *
+ * The Labs switches are not part of it: a listing can take seconds, and a
+ * switch read before it started would be stale when it ends. They come
+ * from [`DevicesRequest::Settings`] and the `devices_enabled` push.
  */
 export type DevicesView = { 
 /**
- * Settings → Labs → **Devices** on this computer. While off nothing is
+ * Whether Devices was on when the listing ran. While off nothing is
  * listed and no tool runs.
  */
 enabled: boolean, 
-/**
- * Settings → Labs → **Agents can use devices**: the agents rein runs on
- * this computer see the `device_*` tools.
- */
-agent_tools: boolean, 
 /**
  * Each tool and whether it is there; empty while off.
  */
@@ -33,8 +32,4 @@ problems: Array<string>,
  * Whether this connection may start, stop and send input to devices
  * (it holds the `terminal` scope).
  */
-control: boolean, 
-/**
- * Whether this connection may change the switches (`admin`).
- */
-editable: boolean, };
+control: boolean, };

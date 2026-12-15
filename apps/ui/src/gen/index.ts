@@ -74,6 +74,7 @@ export type * from "./DeviceTool";
 export type * from "./DeviceToolState";
 export type * from "./DeviceToolStatus";
 export type * from "./DevicesRequest";
+export type * from "./DevicesSettingsView";
 export type * from "./DevicesView";
 export type * from "./DictationSettings";
 export type * from "./DiffAgainst";

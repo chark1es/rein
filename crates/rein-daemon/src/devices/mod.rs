@@ -211,8 +211,12 @@ pub struct DeviceService {
     env: ToolEnv,
     timing: Timing,
     settings: watch::Sender<DeviceSettings>,
-    /// Each change of the switches, for every connection's forwarder.
-    changes: broadcast::Sender<DeviceSettings>,
+    /// Each change of the switches and its revision, for every
+    /// connection's forwarder.
+    changes: broadcast::Sender<(DeviceSettings, u64)>,
+    /// Counts the changes since the daemon started; written with the
+    /// settings, under `settings_write`.
+    revision: AtomicU64,
     settings_write: Mutex<()>,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
     /// Each device's screen size in device pixels, from its newest still.
@@ -269,6 +273,7 @@ impl DeviceService {
             timing,
             settings: watch::Sender::new(settings),
             changes: broadcast::channel(8).0,
+            revision: AtomicU64::new(0),
             settings_write: Mutex::new(()),
             streams: Mutex::new(HashMap::new()),
             screens: Mutex::new(HashMap::new()),
@@ -283,18 +288,29 @@ impl DeviceService {
         *self.settings.borrow()
     }
 
+    /// The Labs switches and the number of the change that set them, read
+    /// together.
+    pub fn versioned(&self) -> (DeviceSettings, u64) {
+        let _write = self
+            .settings_write
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (self.settings(), self.revision.load(Ordering::SeqCst))
+    }
+
     /// Whether the agents rein runs here see the `device_*` tools.
     pub fn agent_tools_enabled(&self) -> bool {
         let settings = self.settings();
         settings.enabled && settings.agent_tools
     }
 
-    /// Changes the Labs switches. Turning Devices off ends every stream.
+    /// Changes the Labs switches and answers what they are now, with the
+    /// change's revision. Turning Devices off ends every stream.
     pub fn set_settings(
         &self,
         enabled: Option<bool>,
         agent_tools: Option<bool>,
-    ) -> Result<DeviceSettings, String> {
+    ) -> Result<(DeviceSettings, u64), String> {
         let _write = self
             .settings_write
             .lock()
@@ -309,26 +325,20 @@ impl DeviceService {
         let bytes = serde_json::to_vec_pretty(&next)
             .map_err(|error| format!("could not encode the device settings: {error}"))?;
         crate::rewind::write_atomic(&self.settings_path, &bytes)?;
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.settings.send_replace(next);
-        let _ = self.changes.send(next);
-        Ok(next)
+        let _ = self.changes.send((next, revision));
+        Ok((next, revision))
     }
 
-    /// Each later change of the switches.
-    pub fn subscribe(&self) -> broadcast::Receiver<DeviceSettings> {
+    /// Each later change of the switches, with its revision.
+    pub fn subscribe(&self) -> broadcast::Receiver<(DeviceSettings, u64)> {
         self.changes.subscribe()
     }
 
-    fn require_enabled(&self) -> Result<(), ProtoError> {
-        if self.settings().enabled {
-            Ok(())
-        } else {
-            Err(turned_off())
-        }
-    }
-
-    /// The switches `origin` needs, read now: checked again before every
-    /// command an input runs, so turning a switch off stops the rest.
+    /// The switches `origin` needs, read now. Checked again after every
+    /// wait (a listing, a tool) and before every command, so turning a
+    /// switch off stops whatever had not run yet.
     fn require_allowed(&self, origin: InputOrigin) -> Result<(), ProtoError> {
         let settings = self.settings();
         if !settings.enabled {
@@ -340,7 +350,21 @@ impl DeviceService {
         }
     }
 
-    /// Lists the tools and devices. Runs nothing while Devices is off.
+    /// Runs one listing tool, unless Devices went off in the meantime.
+    async fn list_tool(
+        &self,
+        program: &Path,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<command::ToolOutput, String> {
+        if !self.settings().enabled {
+            return Err("Devices was turned off".into());
+        }
+        command::run(program, args, timeout).await
+    }
+
+    /// Lists the tools and devices. Runs nothing while Devices is off, and
+    /// nothing more once it goes off part-way; such a listing is empty.
     pub async fn list(&self) -> Listing {
         if !self.settings().enabled {
             return Listing::default();
@@ -356,7 +380,7 @@ impl DeviceService {
         }
         if let Some(xcrun) = &tools.xcrun {
             let args = ["simctl", "list", "-j", "devices"].map(str::to_owned);
-            match command::run(xcrun, &args, LIST_TIMEOUT).await {
+            match self.list_tool(xcrun, &args, LIST_TIMEOUT).await {
                 Ok(output) => match parse::simctl_devices(&output.text()) {
                     Ok(devices) => listing.devices.extend(devices),
                     Err(error) => listing.problems.push(error),
@@ -373,6 +397,9 @@ impl DeviceService {
             };
             rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
         });
+        if !self.settings().enabled {
+            return Listing::default();
+        }
         *self.known.lock().unwrap_or_else(|p| p.into_inner()) = listing
             .devices
             .iter()
@@ -384,7 +411,7 @@ impl DeviceService {
     async fn list_android(&self, adb: &Path, emulator: Option<&Path>, listing: &mut Listing) {
         let args = ["devices", "-l"].map(str::to_owned);
         let mut running_avds = Vec::new();
-        match command::run(adb, &args, LIST_TIMEOUT).await {
+        match self.list_tool(adb, &args, LIST_TIMEOUT).await {
             Ok(output) => {
                 for device in parse::adb_devices(&output.text()) {
                     let kind = if device.is_emulator() {
@@ -406,14 +433,15 @@ impl DeviceService {
                         avd: None,
                     };
                     if device.state == DeviceState::Running {
-                        let props = command::run(
-                            adb,
-                            &command::adb_shell(&device.serial, &["getprop"]),
-                            QUERY_TIMEOUT,
-                        )
-                        .await
-                        .map(|output| parse::getprop(&output.text()))
-                        .unwrap_or_default();
+                        let props = self
+                            .list_tool(
+                                adb,
+                                &command::adb_shell(&device.serial, &["getprop"]),
+                                QUERY_TIMEOUT,
+                            )
+                            .await
+                            .map(|output| parse::getprop(&output.text()))
+                            .unwrap_or_default();
                         summary.os_version = props.get("ro.build.version.release").cloned();
                         if let Some(model) = props.get("ro.product.model") {
                             summary.name = model.clone();
@@ -425,7 +453,8 @@ impl DeviceService {
                             }
                             let args =
                                 ["-s", &device.serial, "emu", "avd", "name"].map(str::to_owned);
-                            if let Some(name) = command::run(adb, &args, QUERY_TIMEOUT)
+                            if let Some(name) = self
+                                .list_tool(adb, &args, QUERY_TIMEOUT)
                                 .await
                                 .ok()
                                 .and_then(|output| parse::emu_avd_name(&output.text()))
@@ -444,7 +473,10 @@ impl DeviceService {
         let Some(emulator) = emulator else {
             return;
         };
-        match command::run(emulator, &["-list-avds".to_owned()], LIST_TIMEOUT).await {
+        match self
+            .list_tool(emulator, &["-list-avds".to_owned()], LIST_TIMEOUT)
+            .await
+        {
             Ok(output) => {
                 for name in parse::avd_names(&output.text()) {
                     if running_avds.contains(&name) {
@@ -466,9 +498,10 @@ impl DeviceService {
         }
     }
 
-    /// The running device `id` names, from the newest listing or a fresh one.
-    async fn target(&self, id: &str) -> Result<Target, ProtoError> {
-        self.require_enabled()?;
+    /// The running device `id` names, from the newest listing or a fresh
+    /// one, for something `origin` asked for.
+    async fn target(&self, id: &str, origin: InputOrigin) -> Result<Target, ProtoError> {
+        self.require_allowed(origin)?;
         let not_found = || {
             proto(
                 ProtoErrorCode::NotFound,
@@ -497,6 +530,8 @@ impl DeviceService {
                 (device.platform, device.state, device.kind)
             }
         };
+        // A listing can take seconds: a switch may have gone off since.
+        self.require_allowed(origin)?;
         if state != DeviceState::Running {
             return Err(proto(
                 ProtoErrorCode::Conflict,
@@ -523,12 +558,13 @@ impl DeviceService {
     }
 
     /// Starts an AVD (`avd:<name>`) or boots a Simulator.
-    pub async fn start(&self, id: &str) -> Result<(), ProtoError> {
-        self.require_enabled()?;
+    pub async fn start(&self, id: &str, origin: InputOrigin) -> Result<(), ProtoError> {
+        self.require_allowed(origin)?;
         if let Some(name) = id.strip_prefix("avd:") {
-            return self.start_avd(name).await;
+            return self.start_avd(name, origin).await;
         }
         let listing = self.list().await;
+        self.require_allowed(origin)?;
         let device = listing
             .devices
             .iter()
@@ -549,13 +585,14 @@ impl DeviceService {
             .clone()
             .ok_or_else(|| tool_failed("xcrun is no longer installed".into()))?;
         let args = vec!["simctl".into(), "boot".into(), device.id.clone()];
+        self.require_allowed(origin)?;
         command::run(&xcrun, &args, BOOT_TIMEOUT)
             .await
             .map(|_| ())
             .map_err(tool_failed)
     }
 
-    async fn start_avd(&self, name: &str) -> Result<(), ProtoError> {
+    async fn start_avd(&self, name: &str, origin: InputOrigin) -> Result<(), ProtoError> {
         let tools = Toolchain::detect(&self.env);
         let emulator = tools.emulator.ok_or_else(|| {
             proto(
@@ -585,12 +622,14 @@ impl DeviceService {
         if !self.env.has_display {
             args.push("-no-window".to_owned());
         }
+        // Listing the AVDs took a while: the switch may have gone off.
+        self.require_allowed(origin)?;
         spawn_detached(&emulator, &args).map_err(tool_failed)
     }
 
     /// Stops a running emulator or Simulator.
-    pub async fn stop(&self, id: &str) -> Result<(), ProtoError> {
-        let target = self.target(id).await?;
+    pub async fn stop(&self, id: &str, origin: InputOrigin) -> Result<(), ProtoError> {
+        let target = self.target(id, origin).await?;
         let (program, args) = match &target {
             Target::Android { adb, serial, .. } => {
                 if !serial.starts_with("emulator-") {
@@ -610,6 +649,7 @@ impl DeviceService {
                 ["simctl", "shutdown", udid].map(str::to_owned).to_vec(),
             ),
         };
+        self.require_allowed(origin)?;
         command::run(program, &args, LIST_TIMEOUT)
             .await
             .map_err(tool_failed)?;
@@ -715,8 +755,7 @@ impl DeviceService {
         input: &DeviceInput,
         origin: InputOrigin,
     ) -> Result<(), ProtoError> {
-        self.require_allowed(origin)?;
-        let target = self.target(id).await?;
+        let target = self.target(id, origin).await?;
         let Target::Android {
             adb,
             serial,
@@ -764,8 +803,10 @@ impl DeviceService {
             let (width, height) = match self.screen(serial) {
                 Some(size) => size,
                 None => {
-                    self.require_allowed(origin)?;
-                    let still = capture(&target, &mut false).await.map_err(tool_failed)?;
+                    let allowed = || self.require_allowed(origin).map_err(|e| e.message);
+                    let still = capture(&target, &mut false, &allowed)
+                        .await
+                        .map_err(tool_failed)?;
                     self.remember_screen(serial, &still);
                     (still.screen_width, still.screen_height)
                 }
@@ -813,11 +854,15 @@ impl DeviceService {
             .insert(key.to_owned(), (still.screen_width, still.screen_height));
     }
 
-    /// Takes one still now, for an agent's screenshot.
+    /// Takes one still now, for an agent's screenshot. A still taken while
+    /// agent access went off is withheld.
     pub async fn screenshot(&self, id: &str) -> Result<Still, ProtoError> {
-        self.require_allowed(InputOrigin::Agent)?;
-        let target = self.target(id).await?;
-        let still = capture(&target, &mut false).await.map_err(tool_failed)?;
+        let origin = InputOrigin::Agent;
+        let target = self.target(id, origin).await?;
+        let allowed = || self.require_allowed(origin).map_err(|e| e.message);
+        let captured = capture(&target, &mut false, &allowed).await;
+        self.require_allowed(origin)?;
+        let still = captured.map_err(tool_failed)?;
         self.remember_screen(target.key(), &still);
         Ok(still)
     }
@@ -825,7 +870,7 @@ impl DeviceService {
     /// Follows a running device's screen. The capture loop starts with the
     /// first watcher and ends after the last.
     pub async fn watch(self: &Arc<Self>, id: &str) -> Result<Subscription, ProtoError> {
-        let target = self.target(id).await?;
+        let target = self.target(id, InputOrigin::Person).await?;
         let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(stream) = streams.get(target.key()) {
             return Ok(Subscription {
@@ -894,10 +939,17 @@ impl DeviceService {
             // would only replace it unseen.
             let watchers = stream.events.receiver_count();
             let all_full = watchers > 0 && stream.full.load(Ordering::SeqCst) >= watchers;
+            let allowed = || {
+                if self.settings().enabled {
+                    Ok(())
+                } else {
+                    Err("Devices was turned off".to_owned())
+                }
+            };
             let captured = if all_full {
                 None
             } else {
-                Some(capture(&target, &mut png_only).await)
+                Some(capture(&target, &mut png_only, &allowed).await)
             };
             match captured {
                 None => {}
@@ -983,12 +1035,19 @@ fn input_error(error: InputError) -> ProtoError {
 
 /// Takes one still of a running device. `png_only` says the raw reader
 /// already refused this device's screenshots; a refusal here sets it.
-async fn capture(target: &Target, png_only: &mut bool) -> Result<Still, String> {
+/// `allowed` is asked before each command, so a switch turned off during the
+/// first stops the retry.
+async fn capture(
+    target: &Target,
+    png_only: &mut bool,
+    allowed: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<Still, String> {
     let image = match target {
         Target::Android { adb, serial, .. } => {
             let raw = if *png_only {
                 None
             } else {
+                allowed()?;
                 let args = ["-s", serial, "exec-out", "screencap"].map(str::to_owned);
                 let raw = command::run(adb, &args, CAPTURE_TIMEOUT).await?.stdout;
                 tokio::task::spawn_blocking(move || frame::decode_raw_screencap(&raw))
@@ -1002,6 +1061,7 @@ async fn capture(target: &Target, png_only: &mut bool) -> Result<Still, String> 
                 // a PNG always works, only slower.
                 None => {
                     *png_only = true;
+                    allowed()?;
                     let args = ["-s", serial, "exec-out", "screencap", "-p"].map(str::to_owned);
                     let png = command::run(adb, &args, CAPTURE_TIMEOUT).await?.stdout;
                     tokio::task::spawn_blocking(move || image::load_from_memory(&png))
@@ -1025,6 +1085,7 @@ async fn capture(target: &Target, png_only: &mut bool) -> Result<Still, String> 
                 "--type=jpeg".to_owned(),
                 file.path().to_string_lossy().into_owned(),
             ];
+            allowed()?;
             command::run(xcrun, &args, CAPTURE_TIMEOUT).await?;
             let bytes = tokio::fs::read(file.path())
                 .await

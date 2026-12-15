@@ -4,6 +4,8 @@
 //! line after a `---` line, to a log when they start, and the whole call to
 //! a second log when they finish, and answer like the real tools from files
 //! the test controls. `input-delay` makes each `input` call sleep first.
+//! [`Fake::hold`] stops a named step until [`Fake::release`], so a test can
+//! act while a tool is part-way and know where it is.
 //! Unix only: they are `sh` scripts.
 
 use std::os::unix::fs::PermissionsExt;
@@ -47,6 +49,12 @@ impl Fake {
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' --- "$@" >> '{log}'
+{hold}
+case "$*" in
+  "devices -l") hold devices ;;
+  *" exec-out screencap") hold screencap ;;
+esac
+if [ "$4" = input ]; then hold "input-$5"; fi
 if [ "$4" = input ] && [ -f '{dir}/input-delay' ]; then sleep "$(cat '{dir}/input-delay')"; fi
 case "$*" in
   "devices -l") cat '{devices}' ;;
@@ -62,6 +70,7 @@ printf '%s\n' "$*" >> '{dir}/done.log'
                 dir = fake.dir.path().display(),
                 devices = devices.display(),
                 screen = screen.display(),
+                hold = fake.hold_fn(),
             ),
         );
         fake.script(
@@ -69,15 +78,42 @@ printf '%s\n' "$*" >> '{dir}/done.log'
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' --- emulator "$@" >> '{log}'
+{hold}
 case "$*" in
-  "-list-avds") printf 'INFO    | Storing crashdata in: /tmp/x\nPixel_8_API_35\nTablet_34\n' ;;
+  "-list-avds") hold list-avds; printf 'INFO    | Storing crashdata in: /tmp/x\nPixel_8_API_35\nTablet_34\n' ;;
 esac
 "#,
-                log = log.display()
+                log = log.display(),
+                hold = fake.hold_fn(),
             ),
         );
         fake.screen([10, 20, 30, 255]);
         fake
+    }
+
+    /// The fakes' `hold <step>`: while `hold-<step>` exists the call marks
+    /// itself `held-<step>` and waits.
+    fn hold_fn(&self) -> String {
+        let dir = self.dir.path().display();
+        format!(
+            r#"hold() {{ if [ -f '{dir}/hold-'"$1" ]; then : > '{dir}/held-'"$1"; while [ -f '{dir}/hold-'"$1" ]; do sleep 0.01; done; fi; }}"#
+        )
+    }
+
+    /// Stops the next calls of `step` (`devices`, `screencap`, `list-avds`,
+    /// `input-text`, `input-keyevent`, ...) until [`Self::release`].
+    fn hold(&self, step: &str) {
+        std::fs::write(self.dir.path().join(format!("hold-{step}")), "").unwrap();
+    }
+
+    /// Waits until a call of `step` is held.
+    async fn held(&self, step: &str) {
+        let marker = self.dir.path().join(format!("held-{step}"));
+        eventually(|| marker.exists()).await;
+    }
+
+    fn release(&self, step: &str) {
+        std::fs::remove_file(self.dir.path().join(format!("hold-{step}"))).unwrap();
     }
 
     fn script(&self, rel: &str, body: &str) {
@@ -167,7 +203,7 @@ esac
 }
 
 async fn eventually(mut check: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if check() {
             return;
         }
@@ -276,7 +312,7 @@ async fn the_settings_survive_a_restart() {
     let mut changes = service.subscribe();
     service.set_settings(Some(false), None).unwrap();
     assert!(
-        !changes.try_recv().unwrap().enabled,
+        !changes.try_recv().unwrap().0.enabled,
         "every connection hears it"
     );
     service.set_settings(Some(true), None).unwrap();
@@ -679,9 +715,9 @@ async fn the_switches_and_the_pairing_registry_keep_to_their_own_files() {
     );
 }
 
-// Multi-threaded like the daemon, so a forwarder that is not held back
-// races the reply on another worker.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// One thread, so a forwarder that is not held back runs to its send at
+// the first yield: nothing here depends on how tasks happen to be scheduled.
+#[tokio::test(flavor = "current_thread")]
 async fn a_viewer_joining_a_live_loop_gets_its_reply_before_its_first_still() {
     let fake = Fake::new();
     let data = tempfile::tempdir().unwrap();
@@ -691,14 +727,34 @@ async fn a_viewer_joining_a_live_loop_gets_its_reply_before_its_first_still() {
     watch_on(&first, &service, &mut rx).await;
     still(next_outbound(&mut rx).await);
 
-    // The loop runs and holds a still: a second viewer, on another
-    // connection and on the same one, is told its stream id first.
-    for _ in 0..20 {
-        let (tx2, mut rx2) = mpsc::channel(16);
-        let second = ConnectionDevices::new(tx2);
-        let id = watch_on(&second, &service, &mut rx2).await;
-        assert_eq!(still(next_outbound(&mut rx2).await).stream_id, id);
+    // The loop holds a still. A second viewer's watch starts, and its reply
+    // is held back: however long it waits, no still on its stream goes out.
+    let (tx2, mut rx2) = mpsc::channel(16);
+    let second = ConnectionDevices::new(tx2.clone());
+    let subscription = service.watch(EMULATOR).await.unwrap();
+    let (stream_id, gate) = second.start(subscription).unwrap();
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
     }
+    assert!(
+        rx2.try_recv().is_err(),
+        "a still went out before the reply that names its stream"
+    );
+    // The reply goes, then the gate opens, and the still follows it.
+    tx2.send(Outbound::Text(format!("reply {stream_id}")))
+        .await
+        .unwrap();
+    gate.open();
+    assert!(
+        matches!(next_outbound(&mut rx2).await, Outbound::Text(text) if text == format!("reply {stream_id}"))
+    );
+    assert_eq!(still(next_outbound(&mut rx2).await).stream_id, stream_id);
+
+    // The same through `open`, on another connection and on the first.
+    let (tx3, mut rx3) = mpsc::channel(16);
+    let third = ConnectionDevices::new(tx3);
+    let id = watch_on(&third, &service, &mut rx3).await;
+    assert_eq!(still(next_outbound(&mut rx3).await).stream_id, id);
     let again = watch_on(&first, &service, &mut rx).await;
     assert_eq!(still(next_outbound(&mut rx).await).stream_id, again);
     assert_eq!(service.active_streams(), 1);
@@ -800,9 +856,11 @@ async fn inputs_run_one_at_a_time_in_the_order_they_arrived() {
         )
         .await
         .unwrap();
-    fake.slow_input("0.3");
-    // Typing, a pause, more typing and Enter arrive back to back, the way
-    // the Device tab sends them; an agent's tap comes in between.
+    let before = fake.inputs().len();
+    // Typing, more typing and Enter arrive back to back, the way the Device
+    // tab sends them. Nobody waits on the typing: only Enter is awaited, so
+    // the typing runs first only because it arrived first.
+    fake.hold("input-text");
     let hello = service.input(
         EMULATOR,
         DeviceInput::Text {
@@ -817,21 +875,26 @@ async fn inputs_run_one_at_a_time_in_the_order_they_arrived() {
         },
         InputOrigin::Person,
     );
-    let enter = service.input(
+    let enter = tokio::spawn(service.input(
         EMULATOR,
         DeviceInput::Key {
             key: DeviceKey::Enter,
         },
         InputOrigin::Person,
+    ));
+    // The first text is held in adb; nothing after it has started.
+    fake.held("input-text").await;
+    let started: Vec<_> = fake.inputs()[before..].to_vec();
+    assert_eq!(
+        started,
+        vec![vec!["input", "text", "hello"]],
+        "only the first input started"
     );
-    let (a, b, c) = tokio::join!(
-        tokio::spawn(hello),
-        tokio::spawn(world),
-        tokio::spawn(enter)
-    );
-    a.unwrap().unwrap();
-    b.unwrap().unwrap();
-    c.unwrap().unwrap();
+    assert!(!enter.is_finished());
+    fake.release("input-text");
+    enter.await.unwrap().unwrap();
+    hello.await.unwrap();
+    world.await.unwrap();
     let finished: Vec<_> = fake
         .finished()
         .into_iter()
@@ -1023,4 +1086,144 @@ async fn an_agent_taps_against_its_own_threads_screenshot() {
         blind.is_err(),
         "another thread's screenshot says nothing about this agent's"
     );
+}
+
+/// A service whose device list is cold, so the next lookup lists first.
+fn cold(fake: &Fake, data: &Path, agent_tools: bool) -> Arc<DeviceService> {
+    let service = fake.service(data, true);
+    service.set_settings(None, Some(agent_tools)).unwrap();
+    service
+}
+
+#[tokio::test]
+async fn a_switch_turned_off_during_discovery_stops_what_waited_on_it() {
+    let fake = Fake::new();
+    let ran = |fake: &Fake, word: &str| fake.calls().iter().any(|c| c.iter().any(|a| a == word));
+
+    // An agent's screenshot on a cold list; agent access goes while adb lists.
+    let data = tempfile::tempdir().unwrap();
+    let service = cold(&fake, data.path(), true);
+    fake.hold("devices");
+    let shot = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.screenshot(EMULATOR).await }
+    });
+    fake.held("devices").await;
+    service.set_settings(None, Some(false)).unwrap();
+    fake.release("devices");
+    assert!(
+        shot.await.unwrap().is_err(),
+        "no image for an agent without access"
+    );
+    assert!(!ran(&fake, "screencap"), "nothing was captured");
+
+    // Stop, with Devices turned off while adb lists.
+    let data = tempfile::tempdir().unwrap();
+    let service = cold(&fake, data.path(), false);
+    std::fs::remove_file(fake.dir.path().join("held-devices")).unwrap();
+    fake.hold("devices");
+    let stop = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.stop(EMULATOR, InputOrigin::Person).await }
+    });
+    fake.held("devices").await;
+    service.set_settings(Some(false), None).unwrap();
+    fake.release("devices");
+    assert!(stop.await.unwrap().is_err());
+    assert!(!ran(&fake, "kill"), "the emulator was not stopped");
+
+    // Starting an AVD, with Devices turned off while the emulator lists them.
+    let data = tempfile::tempdir().unwrap();
+    let service = cold(&fake, data.path(), false);
+    fake.hold("list-avds");
+    let start = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.start("avd:Tablet_34", InputOrigin::Person).await }
+    });
+    fake.held("list-avds").await;
+    service.set_settings(Some(false), None).unwrap();
+    fake.release("list-avds");
+    assert!(start.await.unwrap().is_err(), "the AVD was not launched");
+
+    // A listing that Devices went off under runs nothing more and is empty.
+    let data = tempfile::tempdir().unwrap();
+    let service = cold(&fake, data.path(), false);
+    let before = fake.calls().len();
+    std::fs::remove_file(fake.dir.path().join("held-devices")).unwrap();
+    fake.hold("devices");
+    let listing = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.list().await }
+    });
+    fake.held("devices").await;
+    service.set_settings(Some(false), None).unwrap();
+    fake.release("devices");
+    let listing = listing.await.unwrap();
+    assert!(listing.devices.is_empty());
+    assert_eq!(
+        fake.calls().len(),
+        before + 1,
+        "only the held call ran: {:?}",
+        &fake.calls()[before..]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_screenshot_taken_as_access_ends_is_withheld() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = cold(&fake, data.path(), true);
+    service.list().await;
+
+    // Access goes while the screenshot is in adb: the image is not returned.
+    fake.hold("screencap");
+    let shot = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.screenshot(EMULATOR).await }
+    });
+    fake.held("screencap").await;
+    service.set_settings(None, Some(false)).unwrap();
+    fake.release("screencap");
+    assert!(shot.await.unwrap().is_err(), "the still was withheld");
+
+    // A raw screenshot the reader refuses is not retried as a PNG once
+    // access has gone.
+    let mut raw = raw_screencap(100, 200, [0, 0, 0, 255]);
+    raw[8] = 4;
+    std::fs::write(fake.dir.path().join("screen.raw"), raw).unwrap();
+    let png = image::RgbImage::from_pixel(100, 200, image::Rgb([10, 20, 30]));
+    png.save(fake.dir.path().join("screen.png")).unwrap();
+    service.set_settings(None, Some(true)).unwrap();
+    std::fs::remove_file(fake.dir.path().join("held-screencap")).unwrap();
+    fake.hold("screencap");
+    let shot = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.screenshot(EMULATOR).await }
+    });
+    fake.held("screencap").await;
+    service.set_settings(None, Some(false)).unwrap();
+    fake.release("screencap");
+    assert!(shot.await.unwrap().is_err());
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| call.last().map(String::as_str) != Some("-p")),
+        "no PNG retry: {:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn the_settings_carry_a_revision_that_grows_with_each_change() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), false);
+    let mut changes = service.subscribe();
+    let (_, first) = service.versioned();
+    let (_, saved) = service.set_settings(Some(true), None).unwrap();
+    assert!(saved > first);
+    assert_eq!(changes.recv().await.unwrap().1, saved);
+    let (settings, now) = service.set_settings(None, Some(true)).unwrap();
+    assert!(now > saved);
+    assert_eq!(service.versioned(), (settings, now));
 }

@@ -130,15 +130,16 @@ pub struct DeviceToolStatus {
     pub state: DeviceToolState,
 }
 
-/// The devices one connection sees, and the switches around them.
+/// The devices one connection sees.
+///
+/// The Labs switches are not part of it: a listing can take seconds, and a
+/// switch read before it started would be stale when it ends. They come
+/// from [`DevicesRequest::Settings`] and the `devices_enabled` push.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DevicesView {
-    /// Settings → Labs → **Devices** on this computer. While off nothing is
+    /// Whether Devices was on when the listing ran. While off nothing is
     /// listed and no tool runs.
     pub enabled: bool,
-    /// Settings → Labs → **Agents can use devices**: the agents rein runs on
-    /// this computer see the `device_*` tools.
-    pub agent_tools: bool,
     /// Each tool and whether it is there; empty while off.
     #[serde(default)]
     pub tools: Vec<DeviceToolStatus>,
@@ -153,8 +154,25 @@ pub struct DevicesView {
     /// (it holds the `terminal` scope).
     #[serde(default)]
     pub control: bool,
+}
+
+/// The Labs switches and what this connection may do with them, read
+/// without listing any device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DevicesSettingsView {
+    /// Settings → Labs → **Devices**.
+    pub enabled: bool,
+    /// Settings → Labs → **Agents can use devices**: the agents rein runs on
+    /// this computer see the `device_*` tools.
+    pub agent_tools: bool,
+    /// Counts the changes since the daemon started. An answer or push with a
+    /// lower number than one already seen on this connection is older.
+    #[ts(type = "number")]
+    pub revision: u64,
+    /// Whether this connection may start, stop, watch and drive devices
+    /// (`terminal`).
+    pub control: bool,
     /// Whether this connection may change the switches (`admin`).
-    #[serde(default)]
     pub editable: bool,
 }
 
@@ -269,8 +287,12 @@ pub enum DevicesRequest {
         /// The input.
         input: DeviceInput,
     },
+    /// Read the Labs switches, without listing anything. Answered with
+    /// [`crate::ResponseBody::DevicesSettings`] at once.
+    Settings,
     /// Change the Labs switches. A field left out stays as it is. Answered
-    /// with [`crate::ResponseBody::Devices`].
+    /// with [`crate::ResponseBody::DevicesSettings`] once saved, without
+    /// listing anything.
     SetSettings {
         /// Settings → Labs → **Devices**.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,7 +315,7 @@ impl DevicesRequest {
     pub fn required_scope(&self) -> crate::connect::PairScope {
         use crate::connect::PairScope::{Admin, Terminal, View};
         match self {
-            Self::List | Self::Unwatch { .. } => View,
+            Self::List | Self::Settings | Self::Unwatch { .. } => View,
             Self::Watch { .. } | Self::Start { .. } | Self::Stop { .. } | Self::Input { .. } => {
                 Terminal
             }
@@ -311,6 +333,7 @@ mod tests {
     fn driving_a_device_needs_the_terminal_scope() {
         let id = || "emulator-5554".to_owned();
         assert_eq!(DevicesRequest::List.required_scope(), PairScope::View);
+        assert_eq!(DevicesRequest::Settings.required_scope(), PairScope::View);
         assert_eq!(
             DevicesRequest::Watch { device_id: id() }.required_scope(),
             PairScope::Terminal,

@@ -10,6 +10,7 @@ import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
+import type { DevicesSettingsView } from "./DevicesSettingsView";
 import type { DevicesView } from "./DevicesView";
 import type { DictationSettings } from "./DictationSettings";
 import type { DirectDevice } from "./DirectDevice";
@@ -1401,7 +1402,11 @@ stream_id: number, } | { "type": "devices",
 /**
  * The list as this connection sees it.
  */
-view: DevicesView, } | { "type": "device_watch", 
+view: DevicesView, } | { "type": "devices_settings", 
+/**
+ * The switches as this connection sees them.
+ */
+settings: DevicesSettingsView, } | { "type": "device_watch", 
 /**
  * The binary stream id for this watch, unique on the connection.
  */

@@ -239,6 +239,10 @@ impl ToolProvider for DeviceToolsProvider {
         match tool {
             "device_list" => {
                 let listing = self.service.list().await;
+                // The listing can take seconds: agent access may have gone.
+                if let Some(reason) = self.refusal(&context.scope) {
+                    return Err(ToolError::tool(reason));
+                }
                 let mut lines: Vec<String> = listing
                     .devices
                     .iter()

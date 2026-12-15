@@ -126,7 +126,16 @@ reason: TunnelCloseReason, } | { "kind": "devices_enabled",
 /**
  * Whether it is on.
  */
-enabled: boolean, } | { "kind": "device_stream_ended", 
+enabled: boolean, 
+/**
+ * Settings → Labs → **Agents can use devices**.
+ */
+agent_tools: boolean, 
+/**
+ * The change's number, as in
+ * [`crate::devices::DevicesSettingsView::revision`].
+ */
+revision: number, } | { "kind": "device_stream_ended", 
 /**
  * The watch's stream id.
  */

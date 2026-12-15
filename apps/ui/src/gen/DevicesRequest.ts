@@ -28,7 +28,7 @@ device_id: string,
 /**
  * The input.
  */
-input: DeviceInput, } | { "type": "set_settings", 
+input: DeviceInput, } | { "type": "settings" } | { "type": "set_settings", 
 /**
  * Settings → Labs → **Devices**.
  */

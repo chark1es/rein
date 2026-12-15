@@ -214,6 +214,12 @@ pub enum ServerFrame {
     DevicesEnabled {
         /// Whether it is on.
         enabled: bool,
+        /// Settings → Labs → **Agents can use devices**.
+        agent_tools: bool,
+        /// The change's number, as in
+        /// [`crate::devices::DevicesSettingsView::revision`].
+        #[ts(type = "number")]
+        revision: u64,
     },
     /// A device screen this connection watched stopped coming (ADR-153). Its
     /// stream id is not reused on the connection.
@@ -1598,10 +1604,16 @@ pub enum ResponseBody {
         /// The binary stream id for this tunnel, unique on the connection.
         stream_id: u32,
     },
-    /// The devices and the switches around them (ADR-153).
+    /// The devices (ADR-153).
     Devices {
         /// The list as this connection sees it.
         view: crate::devices::DevicesView,
+    },
+    /// The Labs → Devices switches (ADR-153), answering `Devices`
+    /// `settings` and `set_settings`.
+    DevicesSettings {
+        /// The switches as this connection sees them.
+        settings: crate::devices::DevicesSettingsView,
     },
     /// A device's screen is being watched, answering `Devices` `watch`
     /// (ADR-153). Stills arrive as `device_frame` binary frames on
