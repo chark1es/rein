@@ -1820,17 +1820,35 @@ export function ensureDeviceIdentity(): Promise<string> {
 /**
  * An identity kept under `key`, apart from the device's own: a computer added
  * over SSH knows this device by one of its own (ADR-142). Made on first use.
+ *
+ * A kept identity that cannot be read throws, never reads as none. A new one
+ * goes to `beforeFirstUse` before it is kept or returned, so a caller can
+ * write it down durably first (the SSH key ledger); when that throws, the new
+ * identity is dropped unused and the error goes to the caller.
  */
-export function ensureNamedIdentity(key: string): Promise<string> {
+export function ensureNamedIdentity(
+  key: string,
+  beforeFirstUse?: (identity: string) => Promise<void>,
+): Promise<string> {
   if (key === IDENTITY_KEY) return ensureDeviceIdentity();
   return withIdentityLock(async () => {
     const existing = await getSecretStrict(key);
     if (existing) return existing;
     await loadTransportWasm();
     const identity = generate_identity();
+    await beforeFirstUse?.(identity);
     await setSecret(key, identity);
     return identity;
   });
+}
+
+/**
+ * The identity kept under `key` now, or null when none was ever kept; never
+ * makes one. Throws when the store cannot answer, so "unreadable" is never
+ * taken for "none".
+ */
+export function keptNamedIdentity(key: string): Promise<string | null> {
+  return withIdentityLock(() => getSecretStrict(key));
 }
 
 /** Forgets an identity {@link ensureNamedIdentity} made; the next use makes a new one. */

@@ -11,8 +11,8 @@ import { useSyncExternalStore } from "react";
 import type { DirectDevice, PairScope } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
-import { clientFor, connectedMachines } from "@/lib/store/appStore";
-import { LOCAL_MACHINE } from "@/lib/store/machines";
+
+import { ownDaemonClient } from "./ownDaemon";
 
 /** What another device on this network would dial. */
 export type NetworkAccessView = {
@@ -72,14 +72,13 @@ function describe(error: unknown): string {
 }
 
 /**
- * The client of this desktop's own daemon, whatever computer is in front;
- * null when it is not connected. Every request here, and every answer to a
- * pairing confirmation, is about this computer and goes to it alone: never
- * to a computer added over SSH or on the account that happens to be in
- * front (ADR-142).
+ * The client of this desktop's own daemon, proven by `ownDaemonClient`
+ * (ADR-142); null when it is not. Every request here is about this computer
+ * and goes to it alone: never to a direct pairing that is this device's way
+ * in, a computer added over SSH, or one on the account in front.
  */
 export function localClient(): ReinClient | null {
-  return connectedMachines().includes(LOCAL_MACHINE) ? clientFor(LOCAL_MACHINE) : null;
+  return ownDaemonClient();
 }
 
 export function getNetworkAccessState(): NetworkAccessState {

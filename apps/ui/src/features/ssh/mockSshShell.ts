@@ -78,6 +78,8 @@ export function installMockSshShell(): void {
   const progress = new Set<(event: { target: string; stage: SshStage }) => void>();
   const computers: SshComputer[] = name === "added" || name === "refused" ? [DEMO_COMPUTER] : [];
   const older = name === "older" || name === "busy";
+  // The demo's key ledger: what a real shell keeps in its config folder.
+  const ledger = new Map<string, string[]>();
   const shell: SshShell = {
     async check(target) {
       await wait(500);
@@ -143,6 +145,19 @@ export function installMockSshShell(): void {
     async remove(id) {
       const index = computers.findIndex((computer) => computer.id === id);
       if (index >= 0) computers.splice(index, 1);
+    },
+    async keys(id) {
+      return [...(ledger.get(id) ?? [])];
+    },
+    async recordKey(id, key) {
+      const keys = ledger.get(id) ?? [];
+      if (!keys.includes(key)) ledger.set(id, [...keys, key]);
+    },
+    async keyRevoked(id, key) {
+      ledger.set(
+        id,
+        (ledger.get(id) ?? []).filter((known) => known !== key),
+      );
     },
     async onProgress(listener) {
       progress.add(listener);

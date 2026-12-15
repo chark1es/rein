@@ -91,8 +91,23 @@ vi.mock("@/lib/store/appStore", () => ({
   },
 }));
 
-/** This device's keychain. */
-const keychain = vi.hoisted(() => ({ values: new Map<string, string>(), made: 0 }));
+/** This device's keychain; `locked` makes every strict read fail. */
+const keychain = vi.hoisted(() => ({
+  values: new Map<string, string>(),
+  made: 0,
+  locked: false,
+}));
+
+/**
+ * The shell's key ledger, keyed as the real one is: by the computer's
+ * destination (each test computer has its own daemon key), never by the id
+ * of one attempt at adding it. Survives the shell forgetting an id.
+ */
+const ledger = vi.hoisted(() => ({
+  entries: [] as { target: string; key: string }[],
+  unreadable: false,
+  targets: new Map<string, string>(),
+}));
 
 vi.mock("@/lib/platform/secrets", () => ({
   getSecret: async (key: string) => keychain.values.get(key) ?? null,
@@ -105,19 +120,33 @@ vi.mock("@/lib/platform/secrets", () => ({
   forgetSecret: () => undefined,
 }));
 
-vi.mock("@/lib/client/secure", () => ({
-  decodeDirectPairing: async () => ({ psk: "ps".repeat(32), daemonPublic: "da".repeat(32) }),
-  ensureNamedIdentity: async (key: string) => {
-    if (!keychain.values.has(key)) {
+vi.mock("@/lib/client/secure", () => {
+  const strict = (key: string) => {
+    if (keychain.locked) throw new Error("the keychain is locked");
+    return keychain.values.get(key) ?? null;
+  };
+  return {
+    decodeDirectPairing: async () => ({ psk: "ps".repeat(32), daemonPublic: "da".repeat(32) }),
+    // As `secure.ts` does: a new identity goes to `beforeFirstUse` first,
+    // and is kept only once that returned.
+    ensureNamedIdentity: async (
+      key: string,
+      beforeFirstUse?: (identity: string) => Promise<void>,
+    ) => {
+      const existing = strict(key);
+      if (existing) return existing;
       keychain.made += 1;
-      keychain.values.set(key, `identity-${keychain.made}`);
-    }
-    return keychain.values.get(key) as string;
-  },
-  forgetNamedIdentity: async (key: string) => {
-    keychain.values.delete(key);
-  },
-}));
+      const identity = `identity-${keychain.made}`;
+      await beforeFirstUse?.(identity);
+      keychain.values.set(key, identity);
+      return identity;
+    },
+    keptNamedIdentity: async (key: string) => strict(key),
+    forgetNamedIdentity: async (key: string) => {
+      keychain.values.delete(key);
+    },
+  };
+});
 
 vi.mock("./sshClient", () => ({ sshSessionKey: (id: string) => `session.${id}` }));
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
@@ -136,13 +165,14 @@ import {
   sshComputers,
   sshIdentity,
   sshIdentityKey,
-  sshKeyRecord,
 } from "./sshComputers";
 
 const ID = "0123456789abcdef";
 const KEY = `ssh:${ID}`;
 /** The same computer, added again under another alias. */
 const OTHER = "fedcba9876543210";
+/** The id a second attempt at adding `ID`'s computer gets. */
+const RETRY = "00112233445566ff";
 
 const online: Connection = { status: "online", error: null };
 const refused: Connection = {
@@ -153,7 +183,7 @@ const refused: Connection = {
 function computer(id: string) {
   return {
     id,
-    target: "me@box",
+    target: ledger.targets.get(id) ?? "me@box",
     label: "box",
     daemon_key: "",
     port: 52011,
@@ -170,6 +200,23 @@ function shell(overrides: Partial<SshShell> = {}): SshShell {
     computers: vi.fn(async () => [computer(ID), computer(OTHER)]),
     reconnect: vi.fn(),
     remove: vi.fn(async () => undefined),
+    keys: vi.fn(async (id: string) => {
+      if (ledger.unreadable) throw { kind: "keys_unreadable", detail: "the ledger is corrupt" };
+      const target = ledger.targets.get(id);
+      return ledger.entries.filter((entry) => entry.target === target).map((entry) => entry.key);
+    }),
+    recordKey: vi.fn(async (id: string, key: string) => {
+      const target = ledger.targets.get(id) as string;
+      if (!ledger.entries.some((entry) => entry.target === target && entry.key === key)) {
+        ledger.entries.push({ target, key });
+      }
+    }),
+    keyRevoked: vi.fn(async (id: string, key: string) => {
+      const target = ledger.targets.get(id);
+      ledger.entries = ledger.entries.filter(
+        (entry) => !(entry.target === target && entry.key === key),
+      );
+    }),
     onProgress: async () => () => undefined,
     onForward: async () => () => undefined,
     ...overrides,
@@ -180,6 +227,12 @@ function shell(overrides: Partial<SshShell> = {}): SshShell {
 
 /** The public key the host knows an identity by. */
 const publicOf = (identity: string) => `hex(${identity})`;
+
+/** The keys on the ledger for `id`'s computer. */
+const ledgerKeys = (id: string) =>
+  ledger.entries
+    .filter((entry) => entry.target === ledger.targets.get(id))
+    .map((entry) => entry.key);
 
 /**
  * `id`'s connection dials with the identity kept for it (made if there is
@@ -232,6 +285,14 @@ beforeEach(() => {
   fake.forgotThreads.mockClear();
   keychain.values.clear();
   keychain.made = 0;
+  keychain.locked = false;
+  ledger.entries = [];
+  ledger.unreadable = false;
+  ledger.targets = new Map([
+    [ID, "me@box"],
+    [OTHER, "box-alias"],
+    [RETRY, "me@box"],
+  ]);
   resetSshComputersForTests([computer(ID), computer(OTHER)]);
 });
 
@@ -291,6 +352,56 @@ describe("adding (ADR-142)", () => {
     expect(keychain.values.has(`rein.ssh.pending.${ID}`)).toBe(false);
     expect(keychain.values.has(sshIdentityKey(ID))).toBe(false);
   });
+
+  it("writes a new key to the ledger before its first use, and uses none it could not write", async () => {
+    const desktop = shell();
+    const key = publicOf(await sshIdentity(ID));
+    expect(ledgerKeys(ID)).toEqual([key]);
+    expect(desktop.recordKey).toHaveBeenCalledWith(ID, key);
+
+    shell({
+      recordKey: vi.fn(async () => {
+        throw { kind: "keys_unreadable", detail: "read-only file system" };
+      }),
+    });
+    await expect(sshIdentity(OTHER)).rejects.toMatchObject({ kind: "keys_unreadable" });
+    // No key the ledger does not know is ever kept, so none is ever sent.
+    expect(keychain.values.has(sshIdentityKey(OTHER))).toBe(false);
+  });
+
+  it("revokes the key of a first hello that timed out after the host accepted it, then the next one on Remove", async () => {
+    vi.useFakeTimers();
+    resetSshComputersForTests([]);
+    const desktop = shell();
+    // The first attempt: the transport dials with a fresh key, the host
+    // allowlists it, then the tunnel drops before the hello comes back.
+    const adding = adoptAdded(added as never);
+    const failed = expect(adding).rejects.toMatchObject({ kind: "pair_failed" });
+    await vi.waitFor(() => expect(sshComputers().map((known) => known.id)).toContain(ID));
+    const first = publicOf(await sshIdentity(ID));
+    fake.allowed.add(first);
+    await vi.advanceTimersByTimeAsync(45_001);
+    await failed;
+    expect(desktop.remove).toHaveBeenCalledWith(ID);
+    expect(keychain.values.has(sshIdentityKey(ID))).toBe(false);
+    // Forgotten here, but not on the ledger: the host may trust it.
+    expect(ledgerKeys(ID)).toEqual([first]);
+    vi.useRealTimers();
+
+    // Add again: a new id for the same computer, and a new key.
+    const retried = adoptAdded({ ...added, computer: computer(RETRY) } as never);
+    await vi.waitFor(() => expect(sshComputers().map((known) => known.id)).toContain(RETRY));
+    const second = await handshake(RETRY);
+    await retried;
+    // The earlier attempt's key is revoked over the new session.
+    await vi.waitFor(() => expect(fake.allowed.has(first)).toBe(false));
+    expect(fake.allowed.has(second)).toBe(true);
+
+    await expect(removeSshComputer(RETRY)).resolves.toEqual({ revoked: true });
+    expect(fake.allowed.has(first)).toBe(false);
+    expect(fake.allowed.has(second)).toBe(false);
+    expect(ledgerKeys(RETRY)).toEqual([]);
+  });
 });
 
 describe("pairing again (ADR-142)", () => {
@@ -300,8 +411,8 @@ describe("pairing again (ADR-142)", () => {
     const pairing = pairAgain(ID);
     await vi.waitFor(() => expect(fake.clientOf(KEY).reconnectNow).toHaveBeenCalled());
     expect(fake.clientOf(KEY).stop).toHaveBeenCalled();
-    // The old key is on record before it is dropped, and still allowed.
-    expect((await sshKeyRecord(ID)).retired).toEqual([first]);
+    // The old key is on the ledger before it is dropped, and still allowed.
+    expect(ledgerKeys(ID)).toEqual([first]);
     expect(keychain.values.has(sshIdentityKey(ID))).toBe(false);
     expect(fake.allowed.has(first)).toBe(true);
     // Nothing is reported before the new key's hello.
@@ -312,7 +423,7 @@ describe("pairing again (ADR-142)", () => {
     expect(second).not.toBe(first);
     expect(fake.allowed.has(first)).toBe(false);
     expect(fake.allowed.has(second)).toBe(true);
-    expect(await sshKeyRecord(ID)).toEqual({ retired: [], revoked: [first] });
+    expect(ledgerKeys(ID)).toEqual([second]);
   });
 
   it("fails on a refusal and puts the old key back", async () => {
@@ -325,9 +436,23 @@ describe("pairing again (ADR-142)", () => {
     fake.setConnection(KEY, { status: "connecting", error: null });
     fake.setConnection(KEY, refused);
     await expect(pairing).rejects.toMatchObject({ kind: "pair_failed" });
-    // The connection that worked keeps its key; it is no longer retired.
+    // The connection that worked keeps its key, and it is never revoked.
     expect(keychain.values.get(sshIdentityKey(ID))).toBe(before);
-    expect((await sshKeyRecord(ID)).retired).not.toContain(first);
+    expect(fake.allowed.has(first)).toBe(true);
+    fake.ready(KEY);
+    await Promise.resolve();
+    expect(fake.allowed.has(first)).toBe(true);
+    expect(ledgerKeys(ID)).toContain(first);
+  });
+
+  it("stops before changing anything when the kept key cannot be read", async () => {
+    const desktop = shell();
+    const first = await handshake(ID);
+    keychain.locked = true;
+    await expect(pairAgain(ID)).rejects.toMatchObject({ kind: "keys_unreadable" });
+    expect(desktop.pairAgain).not.toHaveBeenCalled();
+    keychain.locked = false;
+    expect(keychain.values.has(sshIdentityKey(ID))).toBe(true);
     expect(fake.allowed.has(first)).toBe(true);
   });
 
@@ -341,7 +466,7 @@ describe("pairing again (ADR-142)", () => {
     await handshake(ID);
     await expect(pairing).resolves.toBeUndefined();
     expect(fake.allowed.has(first)).toBe(true);
-    expect((await sshKeyRecord(ID)).retired).toEqual([first]);
+    expect(ledgerKeys(ID)).toContain(first);
   });
 });
 
@@ -367,7 +492,8 @@ describe("removing an SSH computer (ADR-142)", () => {
     expect(keychain.values.get(sshIdentityKey(OTHER))).toBeDefined();
     expect(desktop.remove).toHaveBeenCalledWith(ID);
     expect(keychain.values.has(sshIdentityKey(ID))).toBe(false);
-    expect(await sshKeyRecord(ID)).toEqual({ retired: [], revoked: [] });
+    expect(ledgerKeys(ID)).toEqual([]);
+    expect(ledgerKeys(OTHER)).toEqual([alias]);
     expect(fake.forgotThreads).toHaveBeenCalledWith(KEY);
     expect(sshComputers().map((known) => known.id)).toEqual([OTHER]);
   });
@@ -393,6 +519,37 @@ describe("removing an SSH computer (ADR-142)", () => {
     const first = await handshake(ID);
     fake.setConnection(KEY, refused);
     await expect(removeSshComputer(ID)).resolves.toEqual({ revoked: false });
+    expect(fake.allowed.has(first)).toBe(true);
+    // The row goes, but the ledger keeps the key for the next add.
+    expect(ledgerKeys(ID)).toEqual([first]);
+  });
+
+  it("keeps the row and sends nothing when the keychain refuses to be read", async () => {
+    const desktop = shell();
+    const first = await handshake(ID);
+    fake.clientOf(KEY).request.mockClear();
+    // Locked or denied: not the same as never paired.
+    keychain.locked = true;
+    await expect(removeSshComputer(ID)).rejects.toMatchObject({ kind: "keys_unreadable" });
+    expect(fake.clientOf(KEY).request).not.toHaveBeenCalled();
+    expect(desktop.remove).not.toHaveBeenCalled();
+    expect(sshComputers().map((known) => known.id)).toContain(ID);
+    expect(fake.allowed.has(first)).toBe(true);
+    expect(ledgerKeys(ID)).toEqual([first]);
+
+    keychain.locked = false;
+    await expect(removeSshComputer(ID)).resolves.toEqual({ revoked: true });
+    expect(fake.allowed.has(first)).toBe(false);
+  });
+
+  it("keeps the row and sends nothing when the ledger cannot be read", async () => {
+    const desktop = shell();
+    const first = await handshake(ID);
+    fake.clientOf(KEY).request.mockClear();
+    ledger.unreadable = true;
+    await expect(removeSshComputer(ID)).rejects.toMatchObject({ kind: "keys_unreadable" });
+    expect(fake.clientOf(KEY).request).not.toHaveBeenCalled();
+    expect(desktop.remove).not.toHaveBeenCalled();
     expect(fake.allowed.has(first)).toBe(true);
   });
 

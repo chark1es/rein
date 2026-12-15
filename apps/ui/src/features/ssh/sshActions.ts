@@ -4,10 +4,7 @@
  * screens, never at start.
  */
 
-import { base64UrlToHex } from "@/features/remote/connect";
-import { identity_public } from "@/gen/transport-wasm/rein_transport_wasm";
 import { decodeDirectPairing } from "@/lib/client/secure";
-import { loadTransportWasm } from "@/lib/client/wasm";
 import { forgetSecret } from "@/lib/platform/secrets";
 import { type SshAdded, type SshFailure, type SshShell, sshShell } from "@/lib/platform/sshShell";
 import {
@@ -26,18 +23,18 @@ import { sshSessionKey } from "./sshClient";
 import {
   forgetPendingPairing,
   forgetSshIdentity,
-  forgetSshKeyRecord,
+  holdRetiredRevokes,
   keptSshIdentity,
+  keysUnreadable,
   noteSshComputerAdded,
   noteSshComputerRemoved,
+  publicKeyOf,
   restoreSshIdentity,
-  retireSshKey,
   revokeRetiredSshKeys,
   revokeSshKeys,
   SSH_REFUSED_CODES,
   savePendingPairing,
-  sshKeyRecord,
-  unretireSshKey,
+  sshKeysToRevoke,
 } from "./sshComputers";
 
 /** How long a new pairing may take to finish its first authenticated hello. */
@@ -111,24 +108,30 @@ export function waitForSshHello(
   });
 }
 
-/** Forgets everything this device keeps for `id`, after the shell let it go. */
+/**
+ * Forgets everything this device keeps for `id`, after the shell let it go:
+ * its saved threads, secrets and identity. The keys it paired stay on the
+ * shell's ledger (ADR-142) until the computer confirms each revoke: adding
+ * the same computer again revokes them over the new session.
+ */
 async function forgetLocally(id: string): Promise<void> {
   const key = sshMachineKey(id);
   await forgetSavedThreadsOf(key);
   forgetPendingPairing(id);
   forgetSecret(sshSessionKey(id));
   await forgetSshIdentity(id).catch(() => undefined);
-  await forgetSshKeyRecord(id).catch(() => undefined);
   noteSshComputerRemoved(id);
 }
 
 /**
  * Keeps the pairing the shell minted, lists the computer so the connection
  * layer pairs on its first handshake, and resolves once that handshake's
- * authenticated hello arrived. A pairing the computer refuses leaves nothing
- * behind (the shell forgets the computer too), so trying again starts clean;
- * the failure goes to the caller. The secret is read from the link here and
- * never shown.
+ * authenticated hello arrived. The key that handshake uses is on the shell's
+ * ledger before it leaves this desktop, so a pairing the computer accepted
+ * but whose hello never came back is still revoked later: over the session
+ * of an Add tried again, or by Remove. A failed add leaves no row behind
+ * (the shell forgets the computer too); the failure goes to the caller. The
+ * secret is read from the link here and never shown.
  */
 export async function adoptAdded(added: SshAdded): Promise<void> {
   const id = added.computer.id;
@@ -148,13 +151,9 @@ export async function adoptAdded(added: SshAdded): Promise<void> {
     await forgetLocally(id);
     throw failure;
   }
-}
-
-/** The public key (hex) a device identity is known by: what a revoke names. */
-async function publicKeyOf(identity: string): Promise<string> {
-  await loadTransportWasm();
-  const own = JSON.parse(identity_public(identity)) as { noisePublic: string };
-  return base64UrlToHex(own.noisePublic);
+  // Keys an earlier attempt at this computer left on the ledger.
+  const client = clientFor(sshMachineKey(id));
+  if (client) void revokeRetiredSshKeys(id, client).catch(() => undefined);
 }
 
 /** Ends `id`'s session so the next dial uses the identity and secret kept now. */
@@ -170,47 +169,54 @@ function redial(id: string): void {
  * pairing's authenticated hello arrived and the computer was asked to revoke
  * the key it replaced.
  *
- * The replaced key is never just dropped (ADR-142): it goes on the
- * computer's record first, and is revoked over the new key's session once
- * that one works, on a later connect if that did not, and by Remove at the
- * latest. If the new pairing does not finish, the old key comes back, so a
- * connection that still worked keeps working, and a new key the computer may
- * have allowlisted meanwhile goes on the record instead.
+ * No key is ever just dropped (ADR-142): every one is on the shell's ledger
+ * before its first use, and leaves it only once the computer confirmed its
+ * revoke. The replaced one is revoked over the new key's session once that
+ * works, on a later connect if that did not, and by Remove at the latest. If
+ * the new pairing does not finish, the old key comes back, so a connection
+ * that still worked keeps working; the new key, which the computer may have
+ * allowlisted meanwhile, stays on the ledger to be revoked.
+ *
+ * Stops before changing anything when the kept key cannot be read: that is
+ * not "no key", and a key the computer trusts is never set aside unrecorded.
  */
 export async function pairAgain(id: string): Promise<void> {
   const shell = requireShell();
-  const uri = await shell.pairAgain(id);
-  const pairing = await decodeDirectPairing(uri);
-  const previous = await keptSshIdentity(id);
-  const previousKey = previous ? await publicKeyOf(previous) : null;
-  if (previousKey) await retireSshKey(id, previousKey);
-  // The next handshake makes a fresh key, which the computer never revoked.
-  await forgetSshIdentity(id);
-  await savePendingPairing(id, pairing.psk);
-  // A fresh session with the new secret.
-  forgetSecret(sshSessionKey(id));
-  const hello = waitForSshHello(id);
-  const list = await shell.computers();
-  const computer = list.find((candidate) => candidate.id === id);
-  if (computer) noteSshComputerAdded({ ...computer, daemon_key: pairing.daemonPublic });
-  // A session that still works holds the old key: end it, so the next one
-  // pairs with the new key and secret.
-  redial(id);
+  let previous: string | null;
   try {
-    await hello;
-  } catch (failure) {
-    const made = await keptSshIdentity(id);
-    if (made !== null && made !== previous) await retireSshKey(id, await publicKeyOf(made));
-    if (previous !== null && previousKey !== null) {
-      await restoreSshIdentity(id, previous);
-      await unretireSshKey(id, previousKey);
-    } else {
-      await forgetSshIdentity(id);
-    }
-    forgetPendingPairing(id);
+    previous = await keptSshIdentity(id);
+    if (previous !== null) await shell.recordKey(id, await publicKeyOf(previous));
+  } catch (error) {
+    throw keysUnreadable(error);
+  }
+  const release = holdRetiredRevokes(id);
+  try {
+    const uri = await shell.pairAgain(id);
+    const pairing = await decodeDirectPairing(uri);
+    // The next handshake makes a fresh key, written to the ledger first.
+    await forgetSshIdentity(id);
+    await savePendingPairing(id, pairing.psk);
+    // A fresh session with the new secret.
     forgetSecret(sshSessionKey(id));
+    const hello = waitForSshHello(id);
+    const list = await shell.computers();
+    const computer = list.find((candidate) => candidate.id === id);
+    if (computer) noteSshComputerAdded({ ...computer, daemon_key: pairing.daemonPublic });
+    // A session that still works holds the old key: end it, so the next one
+    // pairs with the new key and secret.
     redial(id);
-    throw failure;
+    try {
+      await hello;
+    } catch (failure) {
+      if (previous !== null) await restoreSshIdentity(id, previous);
+      else await forgetSshIdentity(id);
+      forgetPendingPairing(id);
+      forgetSecret(sshSessionKey(id));
+      redial(id);
+      throw failure;
+    }
+  } finally {
+    release();
   }
   const client = clientFor(sshMachineKey(id));
   if (client) await revokeRetiredSshKeys(id, client);
@@ -218,25 +224,31 @@ export async function pairAgain(id: string): Promise<void> {
 
 /**
  * Removes a computer added over SSH: revokes every key this desktop paired
- * with it there first, over its tunnel, while that still works; then the
- * shell stops the tunnel and forgets it. The computer answers a revoke before
- * it ends the session the revoke came over, so an answer is the
- * confirmation. Resolves whether every key is confirmed gone, counting
- * revokes an earlier attempt already confirmed. A shell that could not
- * forget it throws, and the computer stays listed so Remove can be tried
- * again.
+ * with it there first (every key on the shell's ledger, this device's current
+ * one last), over its tunnel, while that still works; then the shell stops
+ * the tunnel and forgets it. The computer answers a revoke before it ends the
+ * session the revoke came over, so an answer is the confirmation. Resolves
+ * whether every key is confirmed gone; one that is not stays on the ledger
+ * after the row goes, and is revoked when the computer is added again.
+ *
+ * Reads strictly first: a keychain or ledger that cannot be read stops Remove
+ * with a `keys_unreadable` failure before anything is sent or forgotten, and
+ * the row stays so it can be tried again. A shell that could not forget it
+ * throws too, and the computer stays listed.
  */
 export async function removeSshComputer(id: string): Promise<{ revoked: boolean }> {
   const shell = requireShell();
   const key = sshMachineKey(id);
-  const own = await keptSshIdentity(id);
-  const { retired } = await sshKeyRecord(id);
-  // This device's current key last: revoking it ends the session.
-  const keys = own === null ? retired : [...retired, await publicKeyOf(own)];
+  let keys: string[];
+  try {
+    ({ keys } = await sshKeysToRevoke(id));
+  } catch (error) {
+    throw keysUnreadable(error);
+  }
   const client = clientFor(key);
   const online = client !== null && sliceFor(key)?.connection.status === "online";
   // Removed here all the same when one is not confirmed; the person is told
-  // to revoke it there.
+  // to revoke it there, and the ledger keeps it.
   const revoked = await revokeSshKeys(id, keys, online ? client : null);
   await shell.remove(id);
   await forgetLocally(id);

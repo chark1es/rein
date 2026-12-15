@@ -28,8 +28,6 @@ import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
-import { sliceFor, useApp } from "@/lib/store/appStore";
-import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
   cancelDirectPairing,
@@ -44,6 +42,7 @@ import {
 import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
 import { DEFAULT_PAIR_SCOPES, SCOPE_OPTIONS, toggleScope } from "./pairingScopes";
 import { QrCode } from "./QrCode";
+import { useOwnDaemon } from "./ownDaemon";
 import { shellKind, useRemote } from "./remoteStore";
 
 export type Shell = "desktop" | "mobile" | "web";
@@ -318,25 +317,14 @@ export function DirectDevicesTable({
   );
 }
 
-/**
- * This desktop's own daemon's connection, wherever it is now: in front or
- * kept in the background while another computer is (ADR-142). Null when it
- * is not connected; "This computer" then has nothing to show.
- */
-export function useLocalConnection(): { transport: string; status: string } | null {
-  const transport = useApp((state) => sliceFor(LOCAL_MACHINE, state)?.connection.transport);
-  const status = useApp((state) => sliceFor(LOCAL_MACHINE, state)?.connection.status);
-  return transport === undefined || status === undefined ? null : { transport, status };
-}
-
 /** The "This computer" group on Settings → Hosts. */
 export function NetworkAccessSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const local = useLocalConnection();
+  // This desktop's own daemon, proven (ADR-142); the QR and its admin
+  // warning name the host its own hello reported, never the one in front.
+  const local = useOwnDaemon();
   const status = local?.status ?? "offline";
-  const hostName = useApp((state) =>
-    state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
-  );
+  const hostName = local?.hostName ?? null;
   const active = useRemote((state) => state.active);
   const state = useNetworkAccess();
   const [open, setOpen] = useState(false);

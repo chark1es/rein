@@ -129,6 +129,10 @@
       "title": "rein is busy on that computer",
       "hint": "A turn is running there, so rein didn't update or restart it. Add the computer again when the turn has finished."
     },
+    "keys_unreadable": {
+      "title": "rein couldn't read this computer's keys",
+      "hint": "Your keychain may be locked, or rein wasn't allowed to read it. Nothing was revoked or removed. Unlock it, then try again."
+    },
     "other": {
       "title": "Something went wrong",
       "hint": "Details says what."

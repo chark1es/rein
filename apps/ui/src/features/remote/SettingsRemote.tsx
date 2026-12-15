@@ -71,8 +71,9 @@ import { computerOfRow, entryHolds, entryLastSeen, groupDevices } from "./device
 import { UseThisMachineButton } from "./LocalMachineAction";
 import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
 import { machinesOverSsh, withoutSshTwins } from "./machineSync";
-import { NetworkAccessSettings, networkAccessVisible, useLocalConnection } from "./NetworkAccess";
+import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import { localClient } from "./networkAccessStore";
+import { useOwnDaemon } from "./ownDaemon";
 import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
 import {
   DEFAULT_PAIR_SCOPES,
@@ -1105,13 +1106,13 @@ function PairingConfirmations() {
   const { t } = useTranslation(["settings", "common"]);
   const isSignedIn = useRemote((state) => state.user !== null);
   const remoteActive = useRemote((state) => state.active !== null);
-  const localConnection = useLocalConnection();
+  const own = useOwnDaemon();
   // Only this computer's own daemon asks its owner to compare codes, and
   // only its local app may answer (`admin`), over its own connection even
-  // while another computer is in front. A phone or browser reaching a
-  // computer through the account would be refused every two seconds.
-  const local =
-    localConnection !== null && networkAccessVisible(localConnection.transport, remoteActive);
+  // while another computer is in front: proven, never assumed (ADR-142). A
+  // phone or browser reaching a computer through the account would be
+  // refused every two seconds.
+  const local = own !== null && networkAccessVisible(own.transport, remoteActive);
   const { entries: confirmations, decide: decidePairing } = usePairingConfirmations(
     isSignedIn && local,
   );

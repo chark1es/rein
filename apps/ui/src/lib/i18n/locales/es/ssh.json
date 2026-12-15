@@ -129,6 +129,10 @@
       "title": "rein está ocupado en ese ordenador",
       "hint": "Hay un turno en curso, así que rein no lo actualizó ni lo reinició. Vuelve a añadir el ordenador cuando termine el turno."
     },
+    "keys_unreadable": {
+      "title": "rein no pudo leer las claves de este ordenador",
+      "hint": "Puede que el llavero esté bloqueado o que rein no tenga permiso para leerlo. No se ha revocado ni eliminado nada. Desbloquéalo y vuelve a intentarlo."
+    },
     "other": {
       "title": "Algo salió mal",
       "hint": "Detalles explica qué."

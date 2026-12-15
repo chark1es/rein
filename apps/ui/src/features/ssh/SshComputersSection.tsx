@@ -109,7 +109,11 @@ function Row({ computer }: { computer: SshComputer }) {
       pushToast({
         variant: "error",
         title: t(`failure.${failure.kind}.title`),
-        description: failure.detail || t(`failure.${failure.kind}.hint`),
+        // A keychain that could not be read says what to do, not its error.
+        description:
+          failure.kind === "keys_unreadable"
+            ? t("failure.keys_unreadable.hint")
+            : failure.detail || t(`failure.${failure.kind}.hint`),
       });
       setBusy(false);
     }
@@ -130,7 +134,11 @@ function Row({ computer }: { computer: SshComputer }) {
       pushToast({
         variant: "error",
         title: t(`failure.${failure.kind}.title`),
-        description: failure.detail || t(`failure.${failure.kind}.hint`),
+        // A keychain that could not be read says what to do, not its error.
+        description:
+          failure.kind === "keys_unreadable"
+            ? t("failure.keys_unreadable.hint")
+            : failure.detail || t(`failure.${failure.kind}.hint`),
       });
     } finally {
       setBusy(false);

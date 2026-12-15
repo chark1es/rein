@@ -8,7 +8,8 @@
  * at start to keep each SSH computer connected.
  */
 
-import { MOCK_ALLOWED } from "@/lib/client/config";
+import { isDemoMode } from "@/features/demo/demoMode";
+import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { secretShell } from "@/lib/platform/secrets";
 import { listenOnShell, tauriInternals } from "@/lib/platform/tauri";
 
@@ -32,6 +33,7 @@ export type SshFailureKind =
   | "pair_failed"
   | "reind_too_old"
   | "daemon_busy"
+  | "keys_unreadable"
   | "other";
 
 /** A failed step: its kind, and `ssh`'s or reind's own text for Details. */
@@ -102,6 +104,17 @@ export type SshShell = {
   computers(): Promise<SshComputer[]>;
   reconnect(id: string): Promise<void>;
   remove(id: string): Promise<void>;
+  /**
+   * Every key (hex) computer `id` may still trust, from the shell's ledger:
+   * each attempt at adding it, until it confirmed each revoke (ADR-142).
+   * Rejects (`keys_unreadable`) when the ledger cannot be read; never empty
+   * on a bad read.
+   */
+  keys(id: string): Promise<string[]>;
+  /** Writes `key` (hex) to the ledger, durably, before it is used. */
+  recordKey(id: string, key: string): Promise<void>;
+  /** Drops `key` from the ledger: the computer confirmed its revoke. */
+  keyRevoked(id: string, key: string): Promise<void>;
   onProgress(
     listener: (progress: { target: string; stage: SshStage }) => void,
   ): Promise<() => void>;
@@ -127,10 +140,20 @@ export function isSshFailure(value: unknown): value is SshFailure {
   );
 }
 
+/**
+ * Whether this page may reach the desktop shell's real SSH bridge: never in
+ * demo mode or the dev mock, which show made-up computers and must not list,
+ * dial or forget the person's own (ADR-142).
+ */
+export function nativeSshAllowed(): boolean {
+  if (typeof window === "undefined" || isDemoMode()) return false;
+  return !readBootConfig().mock;
+}
+
 /** The desktop shell's SSH commands, or `null` where there are none. */
 export function sshShell(): SshShell | null {
   if (override) return override;
-  if (typeof window === "undefined" || secretShell() !== "desktop") return null;
+  if (!nativeSshAllowed() || secretShell() !== "desktop") return null;
   const shell = tauriInternals();
   if (!shell) return null;
   return {
@@ -141,6 +164,9 @@ export function sshShell(): SshShell | null {
     computers: () => shell.invoke<SshComputer[]>("ssh_computers"),
     reconnect: (id) => shell.invoke<void>("ssh_reconnect", { id }),
     remove: (id) => shell.invoke<void>("ssh_remove", { id }),
+    keys: (id) => shell.invoke<string[]>("ssh_keys", { id }),
+    recordKey: (id, key) => shell.invoke<void>("ssh_key_record", { id, key }),
+    keyRevoked: (id, key) => shell.invoke<void>("ssh_key_revoked", { id, key }),
     onProgress: (listener) => listenOnShell("rein://ssh-progress", listener),
     onForward: (listener) => listenOnShell("rein://ssh-forward", listener),
   };
