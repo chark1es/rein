@@ -10729,6 +10729,79 @@ per device; on a phone it names the button instead of Tab and Escape.
   turning the switch on reaches it without a restart.
 - The mock client offers demo suggestions after finished Claude Code and Codex turns.
 
+## ADR-144: `/goal` keeps the agent working until a goal is met; Claude Code pursues it itself, rein drives the rest
+
+**Status:** Accepted
+
+T3 Code's composer takes `/goal <criteria>`: the agent keeps working across turns until the goal is
+met, `/goal` shows it, `/goal clear` removes it, and Codex and OpenCode can pause and resume it.
+People asked for the same in rein, on the harnesses that can support it.
+
+### Decision
+
+**The daemon owns a thread's goal.** `ThreadMeta::goal` (`ThreadGoal`: objective, status `active`,
+`paused`, `met` or `stopped`, why it halted, the turns run toward it and their cap, the latest
+note) is saved with the thread's row (`goal_json`), so it survives a restart, and published as
+`ThreadSummary::goal`. A new `thread_goal` request applies `show`, `set`, `clear`, `pause` and
+`resume` at once, never queued, with T3's interruption rule: a new goal or a resume stops the
+running turn first; a clear or a pause stops it only while the goal is the work under way. The
+turn a command stops neither counts toward the goal nor pauses it. A fork does not copy the goal.
+
+**Two drivers.**
+
+- **Harness: Claude Code's own `/goal`.** Claude Code 2.1.3xx has `/goal`: a Stop hook asks a
+  model whether the goal is met each time the agent would stop, and keeps the turn going while it
+  is not. When the CLI lists `/goal` among its built-ins (the `--safe-mode` probe of ADR-119),
+  rein sends `/goal <criteria>` (or `/goal clear`) as the prompt and follows what the CLI reports
+  in its transcript: a synthetic `Goal set:`/`Goal cleared:`/`Goal paused:` reply, a Stop hook's
+  `Stop hook feedback:` message (the goal is not met yet, with the reason) and an informational
+  `Goal cleared after an unrecoverable error` line, read into `HarnessEvent::Goal`. A turn that
+  ends normally after the agent worked meets the goal; a stopped turn keeps it (as T3 does on
+  Claude). Claude's goal cannot be paused, so pause and resume are refused with a hint.
+- **Rein: Codex, OpenCode, and a Claude Code without `/goal`.** rein prompts the agent with the
+  goal and the rule for saying it is done: end the reply with a line that says only `GOAL MET`, or
+  `GOAL BLOCKED: <what it needs>`. After each turn that ends normally, the settlement that records
+  it also queues the next prompt and promotes it in the same append, so the thread never reads as
+  finished between two goal turns. Only the last non-empty line counts, so quoting the rule does
+  not end the goal. A message the person queued runs first and counts as a goal turn. The loop
+  stops when the agent says met or blocked, or at 20 turns (`GOAL_TURN_CAP`; resuming starts the
+  count again). Stopping a turn pauses the goal (as Codex does), a failed turn pauses it, and a
+  usage limit pauses it unless an automatic resume is armed: then the resumed turn goes on with
+  the goal and counts toward it.
+
+**Why rein drives Codex and OpenCode instead of their own goals.** Codex's `thread/goal/*` and
+OpenCode 2.2.5+'s goal both start their continuation turns by themselves. rein's Codex and
+OpenCode adapters do not attribute a turn the harness started on its own (only Claude Code reports
+one, ADR-078), so those turns would land outside any rein turn: unsettled, unmetered, and
+invisible to stop. Driving the loop from the daemon gives the same behaviour (pause, resume,
+stopping pauses) with a turn cap and a clear stop on every harness. Using their native goals is a
+follow-up once those adapters report provider-started turns.
+
+**Notifications follow the goal, not each turn.** `Event::TurnCompleted` carries
+`goal_continues` when the next goal turn started in the same step. The phone alert publisher says
+nothing for such a turn, and the clients' "finished" notification never fires because the thread
+stays working. The goal's last turn (met, blocked, capped) alerts as usual.
+
+**A reply Claude writes without echoing the prompt is that prompt's turn.** `/goal` and `/goal
+clear` are answered with a synthetic reply and no echo of the prompt. In a session that echoes
+prompts, the background tracker took such a reply for a turn Claude started by itself, and the
+prompt's own turn never settled; a goal reply now opens the oldest waiting prompt's turn.
+
+**The composer.** `list_harness_commands` answers `goals` (`GoalSupport`: driver and whether pause
+works) for a harness that takes goals; the menu then lists rein's `/goal` and drops the harness's
+own entry, and sending `/goal …` calls `thread_goal` instead of messaging the agent. An older
+daemon sends no `goals`, so `/goal` stays hidden and the text goes as an ordinary message (Claude
+Code still runs it). A goal shows as one line at the top of the composer: its state, the
+objective, the turns for a rein goal, Pause or Resume where they apply, and Clear.
+
+### Consequences
+
+- A rein-driven goal's prompts are visible user messages in the thread, so the person can see
+  exactly what rein asked.
+- After a daemon restart an active goal stays active; Continue (ADR-117) or the next message picks
+  it up.
+- The mock client gives the demo's Codex thread an active goal and answers `thread_goal`.
+
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 
 **Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.

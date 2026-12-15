@@ -71,6 +71,28 @@ While either menu is open its arrows and accept keys belong to it; prompt histor
 
 `/btw <question>` and `/side <question>`, sent from a thread's composer, ask the question in a side chat instead of the thread, and **Ask a side question** in the `/` menu opens the same dialog ([thread-extras.md](thread-extras.md#side-chats)).
 
+## Goals
+
+With Claude Code, Codex and OpenCode, send `/goal <criteria>` (for example, `/goal all tests in
+packages/api pass`) and the agent keeps working across turns until the goal is met (ADR-144).
+`/goal` lists in the `/` menu only where it works, and only on a computer new enough to run it.
+
+- `/goal` alone shows the goal; `/goal clear` removes it.
+- With Codex and OpenCode, rein runs the turns: after each reply it starts the next one, until
+  the agent ends a reply with `GOAL MET`, or with `GOAL BLOCKED:` and what it needs, or 20 turns
+  pass. `/goal pause` and `/goal resume` work, stopping a turn pauses the goal, and resuming
+  starts the turn count again. A usage limit with an automatic resume keeps the goal going once
+  the limit resets; without one, the goal pauses.
+- With Claude Code, its own `/goal` does the work: Claude keeps the turn going until its own check
+  says the goal is met. Stopping ends the turn but keeps the goal for your next message, and the
+  goal cannot be paused (clear it instead).
+- A new goal or `/goal resume` sent while the agent works stops the running turn and starts the
+  goal's own; `/goal clear` and `/goal pause` stop it only while it is working on the goal.
+- While a thread has a goal, a line at the top of the composer shows it: active, paused, met or
+  stopped (with why), the turns so far for Codex and OpenCode, and Pause or Resume and Clear.
+- A thread working through a goal does not say "finished" after each turn; you hear once, when
+  the goal is met or the work stops.
+
 ## Threads, projects, models and pull requests
 
 The `@` menu also lists, after the files, other threads (most recent first), this host's projects and, once a word is typed, the models the host's harnesses listed. Every word typed must appear in a thread's title or folder, a project's name or path, or a model's name or id, so typing a path never fills the list with loosely matching titles; while those match, the files are cut to the first twelve so they stay in view. A project inserts its folder as a mention (`@/code/billing`) and a model its id.

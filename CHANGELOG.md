@@ -7,6 +7,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **`/goal` keeps the agent working until a goal is met.** In a Claude Code, Codex or OpenCode
+  thread, send `/goal <what done looks like>` and the agent keeps going across turns until it is:
+  Claude Code uses its own `/goal`, and for Codex and OpenCode rein starts each next turn itself,
+  up to 20, until the agent says the goal is met or what blocks it. `/goal` shows the goal,
+  `/goal clear` removes it, and Codex and OpenCode goals can be paused and resumed. A line above
+  the composer shows the goal with Pause, Resume and Clear, the goal survives a restart, and you
+  are notified once when it is met or stops, not after every turn. Claude Code's reply to `/goal`
+  no longer shows as an error. See [docs/composer.md](docs/composer.md#goals) (ADR-144).
 - **1Password references and private secret cards.** Write `op://vault/item/field` instead of a
   token in an MCP server's environment variables or headers, or an ACP agent's environment: your
   computer reads it with the 1Password CLI when that process starts and never stores the value.
