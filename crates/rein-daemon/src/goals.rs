@@ -89,6 +89,24 @@ pub fn is_control_item(item_id: &str) -> bool {
     item_id.starts_with(GOAL_CONTROL_PREFIX)
 }
 
+/// The goal a command for the harness's own goal feature was sent for, or
+/// `None` for any other item.
+pub fn goal_of_control_item(item_id: &str) -> Option<&str> {
+    item_id
+        .strip_prefix(GOAL_CONTROL_PREFIX)?
+        .split_once('_')
+        .map(|(goal_id, _)| goal_id)
+}
+
+/// Whether the harness itself still holds `goal`, so clearing it must reach
+/// the harness: Claude Code's own goal, unless it is met (the CLI forgets a
+/// met goal) or Claude dropped it after an error it cannot recover from.
+pub fn harness_holds(goal: &ThreadGoal) -> bool {
+    goal.driver == GoalDriver::Harness
+        && goal.status != GoalStatus::Met
+        && goal.halt != Some(GoalHalt::HarnessError)
+}
+
 /// Who would drive a goal on `harness`, or `None` when it has no goals.
 /// `native` is whether the harness lists its own `/goal` command.
 pub fn driver_for(harness: HarnessKind, native: bool) -> Option<GoalDriver> {
@@ -763,6 +781,41 @@ mod tests {
         assert_eq!(goal_of_item(&item), Some("abc123"));
         assert_ne!(item, prompt_item_id("abc123"));
         assert_eq!(goal_of_item("item_user_1"), None);
+    }
+
+    #[test]
+    fn a_goal_command_names_its_goal() {
+        let item = control_item_id("abc123");
+        assert_eq!(goal_of_control_item(&item), Some("abc123"));
+        assert_eq!(goal_of_item(&item), None);
+        assert_eq!(goal_of_control_item(&prompt_item_id("abc123")), None);
+    }
+
+    #[test]
+    fn only_a_goal_claude_still_holds_needs_its_clear() {
+        let goal = new_goal("ship".into(), GoalDriver::Harness, at());
+        assert!(harness_holds(&goal));
+        assert!(harness_holds(&halted(
+            &goal,
+            GoalStatus::Stopped,
+            GoalHalt::Blocked,
+            at()
+        )));
+        assert!(!harness_holds(&halted(
+            &goal,
+            GoalStatus::Stopped,
+            GoalHalt::HarnessError,
+            at()
+        )));
+        assert!(!harness_holds(&ThreadGoal {
+            status: GoalStatus::Met,
+            ..goal.clone()
+        }));
+        assert!(!harness_holds(&new_goal(
+            "ship".into(),
+            GoalDriver::Rein,
+            at()
+        )));
     }
 
     #[test]
