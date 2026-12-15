@@ -1810,6 +1810,13 @@ struct ThreadRecord {
     native_live: HashMap<String, (TurnId, rein_protocol::NativeSubagent)>,
     /// Their final `stopped` records, written with the record's next append.
     native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
+    /// The grant another computer vouched for the work that started this
+    /// thread here (ADR-157), held for the thread's whole life in this
+    /// daemon: every turn on it (the person's, a queued one, one the
+    /// provider starts by itself) runs under it, and every tool call reads it
+    /// as its grant between turns as well as during one. Daemon memory only:
+    /// a peer's run is never continued after a restart.
+    peer_bound: Option<WorkGrant>,
     /// Secret cards this thread shows that are still waiting (ADR-151), by
     /// request id. Each is tracked on its own, so answering one leaves the
     /// others' "Needs input" in place.
@@ -2376,7 +2383,7 @@ fn automatic_continue_block(
 const REVOKED_GRANT_MESSAGE: &str =
     "the outside agent's access was revoked before this turn could run";
 /// Why work another computer vouched for did not run here (ADR-157).
-const PEER_GRANT_UNCONFIRMED_MESSAGE: &str = "the computer that asked for this work did not \
+pub(crate) const PEER_GRANT_UNCONFIRMED_MESSAGE: &str = "the computer that asked for this work did not \
      confirm its sign-in before it could run: the sign-in was revoked there, or the link to it \
      dropped";
 /// Where the person re-approves the agent, when they still want the work.
@@ -4526,6 +4533,7 @@ impl ThreadRecord {
         {
             self.branch = branch;
         }
+        let (ceiling, grant) = self.bind_peer_grant(ceiling, grant);
         let item_id = assistant_item_id(&turn_id);
         let dispatch = Arc::new(TurnDispatch::new_for_work(
             turn_id.clone(),
@@ -4554,6 +4562,38 @@ impl ThreadRecord {
         });
         self.last_turn_id = Some(turn_id);
         dispatch
+    }
+
+    /// The ceiling and grant a new turn runs under, binding the thread to
+    /// another computer's grant (ADR-157).
+    ///
+    /// A turn that arrives under a `peer:` grant (the run that computer
+    /// vouched for, or a later one it vouched again) binds the thread to it.
+    /// Once bound, every turn runs under the latest such grant, whoever
+    /// started it, held to its ceiling: the binding belongs to the thread,
+    /// not to the call that started a turn.
+    fn bind_peer_grant(
+        &mut self,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> (Option<RuntimeMode>, Option<WorkGrant>) {
+        if let Some(grant) = grant
+            .as_ref()
+            .filter(|grant| is_peer_grant_family(&grant.family))
+        {
+            self.peer_bound = Some(grant.clone());
+            return (ceiling, Some(grant.clone()));
+        }
+        match &self.peer_bound {
+            Some(bound) => {
+                let ceiling = match (ceiling, bound.ceiling) {
+                    (Some(asked), Some(limit)) => Some(asked.clamped_to(limit)),
+                    (asked, limit) => asked.or(limit),
+                };
+                (ceiling, Some(bound.clone()))
+            }
+            None => (ceiling, grant),
+        }
     }
 
     /// Records that the queue's contents or order changed.
@@ -7021,9 +7061,30 @@ impl ThreadManager {
     /// A tool called inside the turn uses this to bind any work that outlives
     /// the turn (a PR watch) to the grant and its limit.
     pub async fn active_turn_grant(&self, thread_id: &ThreadId) -> Option<WorkGrant> {
-        self.active_turn_admission(thread_id)
-            .await
-            .and_then(|(_, grant)| grant)
+        self.tool_admission(thread_id).await.1
+    }
+
+    /// The running turn, if any, and the grant a tool call on `thread_id` is
+    /// admitted under: the grant another computer bound the thread to
+    /// (ADR-157), between turns as well as during one, else the running
+    /// turn's.
+    pub async fn tool_admission(&self, thread_id: &ThreadId) -> (Option<TurnId>, Option<WorkGrant>) {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return (None, None);
+        };
+        let record = handle.lock().await;
+        let turn = record.active.as_ref().map(|active| {
+            (
+                active.dispatch.turn_id.clone(),
+                active.dispatch.grant().cloned(),
+            )
+        });
+        let turn_id = turn.as_ref().map(|(turn_id, _)| turn_id.clone());
+        let grant = record
+            .peer_bound
+            .clone()
+            .or_else(|| turn.and_then(|(_, grant)| grant));
+        (turn_id, grant)
     }
 
     /// The running turn and its outside grant, read under one lock.
@@ -8100,6 +8161,7 @@ impl ThreadManager {
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
             native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -8403,6 +8465,7 @@ impl ThreadManager {
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
             native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -8972,6 +9035,7 @@ impl ThreadManager {
             native_subagent_turns: HashMap::new(),
             native_live: HashMap::new(),
             native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -16652,6 +16716,7 @@ impl Inner {
                 native_subagent_turns: HashMap::new(),
                 native_live: HashMap::new(),
                 native_orphans: Vec::new(),
+                peer_bound: None,
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
                 last_published: None,
@@ -21038,6 +21103,25 @@ impl Inner {
                             started_at: now,
                             harness: Some(record.meta.harness),
                         });
+                        // A thread bound to another computer's grant runs
+                        // nothing of its own once that grant closed here
+                        // (ADR-157): the turn is stopped and says why. Its
+                        // tool calls are refused meanwhile, as they read the
+                        // same closed grant.
+                        if !self.grant_allows(dispatch.grant()) {
+                            wire.push(Event::Error {
+                                thread_id: Some(thread_id.clone()),
+                                message: Self::refused_grant_message(dispatch.grant()).into(),
+                                hint: None,
+                                retryable: false,
+                            });
+                            let session = Arc::clone(&session);
+                            tokio::spawn(async move {
+                                if let Err(error) = session.lock().await.interrupt().await {
+                                    tracing::debug!(%error, "could not stop a refused turn");
+                                }
+                            });
+                        }
                     }
                 }
                 // Turned into a completion of the provider's own turn, or

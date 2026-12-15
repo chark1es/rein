@@ -493,16 +493,12 @@ impl SubagentManager {
         &self,
         request: rein_protocol::SpawnSubagentRequest,
     ) -> Result<SubagentView, SubagentError> {
-        let admission = self
+        let (turn_id, grant) = self
             .inner
             .threads
-            .active_turn_admission(&request.parent_thread)
-            .await
-            .map(|(turn_id, grant)| rein_mcp::provider::ToolAdmission {
-                turn_id: Some(turn_id),
-                grant,
-            })
-            .unwrap_or_default();
+            .tool_admission(&request.parent_thread)
+            .await;
+        let admission = rein_mcp::provider::ToolAdmission { turn_id, grant };
         self.spawn_admitted(request, admission).await
     }
 
@@ -976,6 +972,16 @@ impl Inner {
         // exists instead of failing later in `create_thread`.
         reject_bare_acp(harness)?;
 
+        // A thread bound to another computer's grant delegates nothing once
+        // that grant closed here, not even to a helper on this computer
+        // (ADR-157): the binding holds between turns as well.
+        if is_peer_grant(admission.grant.as_ref())
+            && !self.threads.grant_allows(admission.grant.as_ref())
+        {
+            return Err(SubagentError::Conflict(
+                crate::threads::PEER_GRANT_UNCONFIRMED_MESSAGE.into(),
+            ));
+        }
         // This computer named by its name or machine id is here.
         let mut request = request;
         if let Some(host) = &request.host

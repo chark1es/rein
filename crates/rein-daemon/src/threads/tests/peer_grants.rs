@@ -90,3 +90,87 @@ async fn a_stop_during_a_slow_confirmation_acts_at_once() {
     assert_eq!(sends.get(), 0, "the stopped prompt was written");
     manager.shutdown().await;
 }
+
+/// GPT P0 r4: a thread another computer's work started stays bound to that
+/// computer's grant for its whole life here. Once its run ended (the family
+/// closed), a tool call between turns still reads that grant, a turn the
+/// provider starts by itself is stopped and says why, and the person's own
+/// message is refused like any other write under it.
+#[tokio::test]
+async fn a_thread_a_peer_started_stays_under_its_grant_after_the_run() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (harness, injector) = FakeHarness::new().with_event_injector();
+    let (harness, interrupts) = harness.with_interrupt_count();
+    let (harness, sends) = harness.with_send_count();
+    let manager = open_test_manager_with_journal(harness, host.clone(), journal).await;
+    let confirmer = HeldConfirmer::new(true);
+    confirmer.release.add_permits(64);
+    manager.set_peer_confirmer(Arc::clone(&confirmer) as Arc<dyn PeerGrantConfirmer>);
+    let grant = open_family(&manager, "run-1");
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread_for_work(
+            new_thread(host, workspace.path(), "work for the laptop"),
+            Some(RuntimeMode::FullAccess),
+            Some(grant.clone()),
+        )
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    assert_eq!(sends.get(), 1);
+    assert_eq!(confirmer.asked(), 1, "the run's write was confirmed");
+    // The run ended: the family closes, as the supervisor closes it.
+    manager.close_peer_grant(&grant.family);
+
+    // Between turns a tool call still reads the thread's grant.
+    let (turn, admitted) = manager.tool_admission(&thread).await;
+    assert!(turn.is_none());
+    assert_eq!(
+        admitted.map(|admitted| admitted.family),
+        Some(grant.family.clone())
+    );
+
+    // A background task wakes the session: the provider's own turn is
+    // stopped, and says why.
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    let said = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Error { message, .. } = next_event(&mut events).await.event {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the provider's turn was refused");
+    assert!(said.contains("did not confirm"), "{said}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while interrupts.get() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the turn was not stopped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, admitted) = manager.tool_admission(&thread).await;
+    assert_eq!(
+        admitted.map(|admitted| admitted.family),
+        Some(grant.family.clone()),
+        "the provider's turn ran under the thread's grant"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(5), next_turn_status(&mut events))
+        .await
+        .expect("the provider's turn ended");
+    assert_eq!(stopped, TurnStatus::Interrupted);
+
+    // The person's own message runs under the same grant, so it is refused.
+    manager
+        .send_message(&thread, "and one more thing".into(), Vec::new())
+        .await
+        .expect("accepted");
+    let status = tokio::time::timeout(Duration::from_secs(5), next_turn_status(&mut events))
+        .await
+        .expect("the message's turn ended");
+    assert_eq!(status, TurnStatus::Failed);
+    assert_eq!(sends.get(), 1, "nothing more was written");
+    manager.shutdown().await;
+}

@@ -1314,13 +1314,10 @@ impl rein_mcp::provider::ToolAdmissionSource for ThreadToolAdmission {
         let Some(thread_id) = &scope.thread_id else {
             return rein_mcp::provider::ToolAdmission::default();
         };
-        match self.0.active_turn_admission(thread_id).await {
-            Some((turn_id, grant)) => rein_mcp::provider::ToolAdmission {
-                turn_id: Some(turn_id),
-                grant,
-            },
-            None => rein_mcp::provider::ToolAdmission::default(),
-        }
+        // A thread another computer's work started reads that computer's
+        // grant between turns too (ADR-157).
+        let (turn_id, grant) = self.0.tool_admission(thread_id).await;
+        rein_mcp::provider::ToolAdmission { turn_id, grant }
     }
 }
 

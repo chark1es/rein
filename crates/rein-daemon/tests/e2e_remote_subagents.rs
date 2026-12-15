@@ -40,6 +40,10 @@ struct TestDaemon {
     manager: Arc<ThreadManager>,
     subagents: Arc<SubagentManager>,
     mcp: Arc<rein_daemon::mcp::McpService>,
+    /// Outside agents' sign-ins on this computer (ADR-157's grants).
+    outside: Arc<rein_daemon::mcp_server::OutsideAgents>,
+    /// The secure transport this computer serves its peers on.
+    secure: Arc<SecureService>,
     /// A project on this computer, so a child never makes a folder in the
     /// real home's chats folder.
     project: tempfile::TempDir,
@@ -192,7 +196,7 @@ async fn boot_with(
         .without_title_agents()
         .with_catalog(catalog(name, extra))
         .with_lifecycle(options)
-        .with_secure(secure)
+        .with_secure(Arc::clone(&secure))
         .with_local_host(host.clone(), name)
         .build()
         .await
@@ -213,6 +217,7 @@ async fn boot_with(
         .await
         .expect("register the project");
     let bound = daemon.bind().await.expect("bind daemon");
+    let outside = bound.outside_agents();
     let addr = bound.local_addr();
     let (shutdown, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -230,9 +235,93 @@ async fn boot_with(
         manager,
         subagents,
         mcp,
+        outside,
+        secure,
         project,
         shutdown: Some(shutdown),
         task,
+    }
+}
+
+/// A live sign-in of an outside agent on `daemon`, approved at full access,
+/// as the grant a turn it started runs under; with its client, to revoke.
+fn live_grant(daemon: &TestDaemon) -> (String, rein_protocol::WorkGrant) {
+    let store = daemon.outside.store();
+    store.set_enabled(true).expect("enable outside agents");
+    let redirect = "http://localhost:1455/callback".to_owned();
+    let client = store
+        .register_client(Some("Claude Code"), std::slice::from_ref(&redirect))
+        .expect("register");
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = rein_daemon::mcp_server::url::s256(verifier);
+    let pending = store
+        .begin_authorization(&client.client_id, &redirect, Some("s"), &challenge, None)
+        .expect("authorize");
+    let approved = store
+        .approve(&pending.id, rein_protocol::OutsideAgentLevel::FullAccess)
+        .expect("approve");
+    let code = approved
+        .location
+        .split(['?', '&'])
+        .find_map(|part| part.strip_prefix("code="))
+        .expect("a code")
+        .to_owned();
+    let tokens = store
+        .exchange_code(&code, verifier, &client.client_id, Some(&redirect), None)
+        .expect("exchange");
+    let family = store
+        .token_family(&tokens.access_token)
+        .expect("a token family");
+    assert!(store.grant_is_live(&family));
+    (
+        client.client_id.clone(),
+        rein_protocol::WorkGrant {
+            client_id: client.client_id,
+            family,
+            ceiling: None,
+        },
+    )
+}
+
+/// What a tool call from a turn under `grant` is admitted with.
+fn under(grant: &rein_protocol::WorkGrant) -> rein_mcp::provider::ToolAdmission {
+    rein_mcp::provider::ToolAdmission {
+        turn_id: None,
+        grant: Some(grant.clone()),
+    }
+}
+
+/// An MCP client authenticated as `thread`'s harness session on `daemon`.
+fn thread_rpc(
+    daemon: &TestDaemon,
+    thread: &ThreadId,
+) -> impl Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
+{
+    let token = daemon
+        .mcp
+        .hub()
+        .issue_session(McpScope::harness(
+            HarnessKind::ClaudeCode,
+            daemon.host.clone(),
+            Some(thread.clone()),
+        ))
+        .token;
+    let url = format!("http://{}/mcp", daemon.addr);
+    let http = reqwest::Client::new();
+    move |method: &str, params: Value| {
+        let request = http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+        Box::pin(async move {
+            request
+                .send()
+                .await
+                .expect("MCP request")
+                .json::<Value>()
+                .await
+                .expect("MCP body")
+        })
     }
 }
 
@@ -1569,6 +1658,86 @@ async fn a_computer_that_does_not_know_this_one_refuses_its_subagents() {
         "nothing started on Studio"
     );
     assert!(b.subagents.list(Some(&parent), true).await.is_empty());
+
+    a.stop().await;
+    b.stop().await;
+}
+
+/// GPT P0 r4: a child running on Studio under the laptop's sign-in stays
+/// bound to it for its whole life there. After its result, a background task
+/// wakes its session: that turn is stopped, and nothing it (or any other
+/// caller with the child's own MCP token) asks to delegate is admitted,
+/// neither a helper on Studio nor work on another computer.
+#[tokio::test]
+async fn a_peer_child_delegates_nothing_after_its_run() {
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let (a, b, _a_dir, _b_dir) = pair_with(vec![claude]).await;
+    let (_client, grant) = live_grant(&b);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&b, workspace.path()).await;
+    let view = b
+        .subagents
+        .spawn_admitted(
+            spawn_on(&parent, "Studio", HarnessKind::ClaudeCode, "reply"),
+            under(&grant),
+        )
+        .await
+        .expect("spawn on Studio");
+    let id = view.subagent_id.clone();
+    let child = view.child_thread_id.clone().expect("child thread");
+    let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
+        view.is_terminal()
+    })
+    .await;
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    // A background task wakes the child's session by itself.
+    let mut events = a.manager.subscribe();
+    injector.emit(HarnessEvent::ProviderTurnStarted);
+    let said = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = events.recv().await.expect("events");
+            if wire.thread_id == child
+                && let Event::Error { message, .. } = wire.event
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the provider's own turn was refused");
+    assert!(said.contains("did not confirm"), "{said}");
+
+    // The child's own MCP token, between or during its turns.
+    let rpc = thread_rpc(&a, &child);
+    let before = a.subagents.list(None, true).await.len();
+    for (host, what) in [(None, "a helper on Studio"), (Some("Laptop"), "the laptop")] {
+        let mut arguments = json!({"task": "help", "harness": "claude_code"});
+        if let Some(host) = host {
+            arguments["host"] = json!(host);
+            arguments["workspace"] = json!("api");
+        }
+        let answer = rpc(
+            "tools/call",
+            json!({"name": "rein__spawn_subagent", "arguments": arguments}),
+        )
+        .await;
+        assert!(
+            answer["result"]["structuredContent"]["subagent"].is_null(),
+            "{what} was started: {answer}"
+        );
+        assert!(
+            answer.to_string().contains("did not confirm"),
+            "{what}: {answer}"
+        );
+    }
+    assert_eq!(a.subagents.list(None, true).await.len(), before);
+    assert_eq!(
+        b.subagents.list(None, true).await.len(),
+        1,
+        "nothing reached the laptop"
+    );
+    drop(rpc);
 
     a.stop().await;
     b.stop().await;

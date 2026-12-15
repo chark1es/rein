@@ -99,7 +99,14 @@ impl SubagentManager {
             })?;
         let grant = admission.and_then(|admission| admission.grant);
         if !self.inner.threads.grant_allows(grant.as_ref()) {
-            return Err(SubagentError::Conflict(super::REVOKED_GRANT.into()));
+            return Err(SubagentError::Conflict(
+                if super::is_peer_grant(grant.as_ref()) {
+                    crate::threads::PEER_GRANT_UNCONFIRMED_MESSAGE
+                } else {
+                    super::REVOKED_GRANT
+                }
+                .into(),
+            ));
         }
         let authority = RunAuthority {
             mode: super::inherited_mode(parent.runtime_mode, grant.as_ref()),
