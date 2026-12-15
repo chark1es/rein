@@ -1984,6 +1984,26 @@ async fn clearing_an_inactive_claude_goal_leaves_a_later_messages_resume_armed()
 /// runs before the follow-up.
 #[tokio::test]
 async fn claudes_clear_answer_never_erases_the_goal_that_replaced_it() {
+    clear_answered_while_a_new_goal_waits(false).await;
+}
+
+/// The same, with the clear's turn settled in the window after its write's
+/// acceptance released Claude's answer and before the write itself went on.
+/// The harness took the clear, so it is not put back in the goal-control
+/// slot to run again, and the new goal's prompt and the follow-up still
+/// start: a clear sent back there was held out of that settlement's
+/// promotion and left both waiting on an idle thread.
+#[tokio::test]
+async fn a_clear_answered_before_its_write_returns_still_starts_what_waits() {
+    clear_answered_while_a_new_goal_waits(true).await;
+}
+
+/// Clears a stopped Claude goal during an ordinary turn, queues a follow-up
+/// and sets a new goal while that turn runs, then checks Claude's "Goal
+/// cleared" leaves the new goal and its prompt runs before the follow-up.
+/// `hold_clear_write` settles the clear's turn while its write is held just
+/// after the harness accepted it.
+async fn clear_answered_while_a_new_goal_waits(hold_clear_write: bool) {
     let mut parser = rein_harness::ClaudeStreamParser::new();
     parser.note_prompt_sent();
     let cleared: Vec<HarnessEvent> = parser
@@ -2068,6 +2088,19 @@ async fn claudes_clear_answer_never_erases_the_goal_that_replaced_it() {
         .send_message(&setup.thread_id, "B follow-up".into(), Vec::new())
         .await
         .expect("queue B");
+    let pause = hold_clear_write.then(|| {
+        let pause = Arc::new(crate::threads::AcceptedPause {
+            prompt: "/goal clear".into(),
+            ..Default::default()
+        });
+        *setup
+            .manager
+            .inner
+            .accepted_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    });
     setup
         .manager
         .thread_goal(&setup.thread_id, set("ship v2"), Some(GoalDriver::Harness))
@@ -2077,6 +2110,23 @@ async fn claudes_clear_answer_never_erases_the_goal_that_replaced_it() {
         next_turn_status(&mut setup.events).await,
         TurnStatus::Interrupted
     );
+    if let Some(pause) = pause {
+        tokio::time::timeout(Duration::from_secs(10), pause.released.notified())
+            .await
+            .expect("the clear's write was accepted");
+        // Claude's answer settles the clear's turn while its write waits.
+        assert_eq!(
+            next_turn_status(&mut setup.events).await,
+            TurnStatus::Completed
+        );
+        assert!(
+            waiting_controls(&setup.manager, &setup.thread_id)
+                .await
+                .is_empty(),
+            "the clear Claude answered went back to the slot to run again"
+        );
+        pause.resume.notify_one();
+    }
     wait_for_prompts(&prompts, 6).await;
     assert_eq!(
         prompts.get()[3..6],

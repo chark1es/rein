@@ -1361,6 +1361,13 @@ struct Inner {
     /// must then be released before the event that followed it.
     #[cfg(test)]
     held_release_pause: std::sync::Mutex<Option<Arc<HeldReleasePause>>>,
+    /// Pauses a write the harness accepted once its acceptance is recorded
+    /// and the turn's held output released.
+    ///
+    /// Test-only: the pump can settle the turn in that window, and nothing
+    /// the write does after it may decide what that settlement reads.
+    #[cfg(test)]
+    accepted_pause: std::sync::Mutex<Option<Arc<AcceptedPause>>>,
     /// Signalled whenever a claim refuses a prompt a pause now owns.
     ///
     /// Test-only: a test that must observe the refusal without a wall-clock
@@ -2549,6 +2556,18 @@ struct HeldReleasePause {
     /// Signalled once the pump has read an event while output is held.
     read: tokio::sync::Notify,
     /// The test's permission to apply it.
+    resume: tokio::sync::Notify,
+}
+
+/// A test's hold on an accepted write, after its held output is released.
+#[cfg(test)]
+#[derive(Default)]
+struct AcceptedPause {
+    /// The prompt whose write is held; any other write passes.
+    prompt: String,
+    /// Signalled once that write reached the window.
+    released: tokio::sync::Notify,
+    /// The test's permission to go on.
     resume: tokio::sync::Notify,
 }
 
@@ -6087,6 +6106,8 @@ impl ThreadManager {
             deliver_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             held_release_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            accepted_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             fire_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -15758,6 +15779,21 @@ impl Inner {
         }
     }
 
+    /// Waits after an accepted write released its turn's held output, when a
+    /// test installed a hold for its prompt.
+    #[cfg(test)]
+    async fn pause_accepted(&self, prompt: &str) {
+        let pause = self
+            .accepted_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(pause) = pause.filter(|pause| pause.prompt == prompt) {
+            pause.released.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+
     /// Waits after the pump read an event while a promoted turn's write is
     /// held, when a test installed one.
     #[cfg(test)]
@@ -19266,19 +19302,13 @@ impl Inner {
                 // calls the person's prompt undelivered. The handoff would then
                 // contain the reply without the request that produced it.
                 dispatch.accept_write(attempt);
+                // It also ends a promoted claim, before the turn's held
+                // completion is released.
                 self.record_accepted_write(&handle, &dispatch, attempt)
                     .await;
-                // Record the acceptance before the claim is cleared, so a crash
-                // in between shows "may have been delivered" rather than
-                // queuing the text for a second run.
+                #[cfg(test)]
+                self.pause_accepted(&dispatch.original_text()).await;
                 let mut record = handle.lock().await;
-                if record.mark_promoted_claim(&turn_id, QueuedClaimState::Delivered) {
-                    self.save_claim_change(&mut record, "a delivered promoted prompt")
-                        .await;
-                    record.clear_promoted_claim(&turn_id);
-                    self.save_claim_change(&mut record, "a cleared promoted claim")
-                        .await;
-                }
                 // The accepted prompt carried the rewind's handoff, so a later
                 // turn resumes the new session instead of sending it again. A
                 // prompt that did not carry it must not clear a handoff a newer
@@ -19539,6 +19569,10 @@ impl Inner {
     /// hand the reply over without the request that produced it. Both writes
     /// only change state the journal owns, so retrying them is safe; the retry
     /// ends when they land or the turn stops being the one this write owns.
+    ///
+    /// A promoted prompt's claim ends here too, after the acceptance is
+    /// recorded and before anything is released (see
+    /// [`Self::deliver_promoted_claim`]).
     async fn record_accepted_write(
         &self,
         handle: &ThreadHandle,
@@ -19554,6 +19588,9 @@ impl Inner {
                 // set for it. A pump whose stream already ended may be parked
                 // on this write, though, and nothing else will wake it, so the
                 // wait is still released: the Stop is then what settles it.
+                // The harness took the prompt all the same, so its claim
+                // ends before that settlement can read it.
+                self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_settled();
                 return;
             }
@@ -19567,6 +19604,7 @@ impl Inner {
                 accepted
             };
             if cleared {
+                self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_durable(attempt);
                 dispatch.note_write_settled();
                 return;
@@ -19577,6 +19615,28 @@ impl Inner {
             // Stop still ends the turn).
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(ACCEPTED_WRITE_RETRY_MAX);
+        }
+    }
+
+    /// Ends the claim of a promoted prompt the harness accepted: `delivered`,
+    /// then cleared, so a restart never sends it again.
+    ///
+    /// This runs before the write's durable mark releases the turn's held
+    /// completion. Marked after it, the pump could settle the turn first and
+    /// read the claim as still `sending`: a delivered queue message would come
+    /// back as a **May have been delivered** row, and a delivered `/goal clear`
+    /// would go back to the goal-control slot, held out of that settlement's
+    /// promotion, leaving everything queued behind it waiting on an idle
+    /// thread (ADR-144). A turn that already settled has no claim left, so
+    /// this does nothing then.
+    async fn deliver_promoted_claim(&self, handle: &ThreadHandle, turn_id: &TurnId) {
+        let mut record = handle.lock().await;
+        if record.mark_promoted_claim(turn_id, QueuedClaimState::Delivered) {
+            self.save_claim_change(&mut record, "a delivered promoted prompt")
+                .await;
+            record.clear_promoted_claim(turn_id);
+            self.save_claim_change(&mut record, "a cleared promoted claim")
+                .await;
         }
     }
 
