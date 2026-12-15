@@ -14,7 +14,8 @@ All notable changes to rein are recorded here. The format follows
   keeps a newer one), starts it (an older one is replaced and restarted only while no turn runs
   there), and connects through an SSH tunnel the app keeps open and reconnects after sleep.
   **Pair again** shows when the computer refused this app. **Remove** revokes every key this app
-  paired with the computer and closes the tunnel.
+  paired with the computer and closes the tunnel; a key it couldn't revoke is remembered and
+  revoked when you add the computer again.
   It says when rein would stop while you're signed out of the computer (`loginctl
   enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. Linux and
   macOS computers. See docs/computers.md (ADR-142).

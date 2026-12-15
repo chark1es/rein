@@ -114,7 +114,8 @@ phone and the web app don't offer this.
   or, when it can't download one, asks you to update reind on that computer. If an older reind
   is running there, rein replaces and restarts it only while no turn is running there, as
   `reind update` does; if one is (or reind doesn't say), rein leaves it as it is and asks you to
-  add the computer again when the turn has finished. Otherwise this app downloads the release,
+  add the computer again when the turn has finished. reind on that computer checks this itself,
+  again right before it restarts, and finds a service you set up on another port. Otherwise this app downloads the release,
   checks its signature exactly as `reind update` does, copies it to `~/.rein/bin` and checks it
   again there. It never
   installs a binary that isn't signed, so a development build of the app can only add computers
@@ -135,7 +136,12 @@ phone and the web app don't offer this.
   saved threads included; rein stays installed there. A computer that is also signed in to your
   account shows and connects once, as the one added over SSH. Settings → Hosts → This computer
   is always about the desktop you're on, even while a computer added over SSH is in front. If the computer can't be reached, remove this app from its paired
-  devices under Settings → Hosts → This computer on that computer.
+  devices under Settings → Hosts → This computer on that computer. This app remembers every key
+  it paired there until that computer confirms the revoke, so adding it again later revokes any
+  key a Remove couldn't. If your keychain is locked or won't let rein read a key, **Remove** and
+  **Pair again** stop and change nothing: unlock it and try again.
+- **This computer** shows only once rein has checked that the connection is to the desktop
+  you're on. It never shows for a computer you paired on your network or one added over SSH.
 
 ## Naming a computer
 

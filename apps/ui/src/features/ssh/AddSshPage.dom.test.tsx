@@ -66,6 +66,9 @@ function fakeShell(overrides: Partial<SshShell> = {}) {
     computers: vi.fn(async () => []),
     reconnect: vi.fn(async () => undefined),
     remove: vi.fn(async () => undefined),
+    keys: vi.fn(async () => []),
+    recordKey: vi.fn(async () => undefined),
+    keyRevoked: vi.fn(async () => undefined),
     onProgress: async (listener) => {
       progress.add(listener);
       return () => progress.delete(listener);

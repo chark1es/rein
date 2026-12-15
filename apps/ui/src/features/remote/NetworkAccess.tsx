@@ -39,10 +39,10 @@ import {
   setNetworkAccess,
   useNetworkAccess,
 } from "./networkAccessStore";
+import { useOwnDaemon } from "./ownDaemon";
 import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
 import { DEFAULT_PAIR_SCOPES, SCOPE_OPTIONS, toggleScope } from "./pairingScopes";
 import { QrCode } from "./QrCode";
-import { useOwnDaemon } from "./ownDaemon";
 import { shellKind, useRemote } from "./remoteStore";
 
 export type Shell = "desktop" | "mobile" | "web";

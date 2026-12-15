@@ -10707,18 +10707,23 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
    `reind.staged`; it replaces `~/.rein/bin/reind` only in step 5, once nothing it replaces is
    busy. x86_64
    Linux takes the static musl build; aarch64 Linux the gnu build; macOS the universal archive.
-5. **Start it.** `reind pair --ssh --wait-secs 0` answers at once if a daemon runs; otherwise
-   `reind service install` (systemd user unit or launch agent), or `nohup reind serve` where no
-   service manager runs (a container), and the pairing is asked again with a 30 s wait. When the
-   daemon that answers is older than the reind asked (the staged release, or a newer binary the
-   person put there), `pair --ssh` mints nothing, prints the daemon's version and turns in flight
-   from its health check, and exits 4. The desktop restarts it only while it is idle, by the rule
-   `reind update` uses (`state_refusal`): a turn in flight, or a daemon that does not say, is left
-   running on its binary, the staged release is deleted, and the add fails as `daemon_busy`
-   ("add it again when the turn has finished"). Otherwise the staged release goes into place, the
-   desktop points the service at it and restarts it (`service install` then `service restart`,
-   or replaces the background one), then asks again. A daemon still old after that is reported,
-   never paired.
+5. **Start it, on the host, in one step.** The desktop makes one SSH call: `reind pair --ssh
+   --upgrade`, run by the reind it chose (the staged release with `--install-to
+   ~/.rein/bin/reind`, or one already there). reind on the host resolves the daemon that would
+   restart the way `reind update` does (`UpdateTarget`: the registered unit, plist or task and
+   its own bind, a custom `--bind` included; with no service, the command's bind), and the
+   pairing is minted for that endpoint. A daemon at least as new answers and is left alone. A
+   stopped one is started (`reind service install`, or `nohup reind serve` where no service
+   manager runs). An older one is restarted only while it is idle, by the rule `reind update`
+   uses (`state_refusal`): a turn in flight, a health answer that does not say, an active service
+   that does not answer, or a service that cannot be verified is busy. The daemon is probed
+   before the staged release moves into place and probed again right before the start or
+   restart, in the same process, so a turn that began in between is never cut off: nothing is
+   restarted on an answer read by an earlier call. A busy daemon prints `daemon_busy` (and
+   whether the binary already moved) and exits 5; the desktop deletes a staged release that did
+   not move and fails the add as `daemon_busy` ("add it again when the turn has finished"). A
+   daemon still old after a restart exits 4 and is reported, never paired; none answering exits
+   3.
 6. **Pair over the tunnel.** `reind pair --ssh`, run on the host over SSH, writes a direct
    pairing (ADR-010) whose only endpoint is the daemon's own loopback listener and prints one JSON
    line: the `rein://pair` link with its one-time secret, the loopback host and port, the
@@ -10762,31 +10767,50 @@ phone, the hosted web app and a daemon-served page have no SSH (the option is no
    add that fails there leaves nothing behind. **Pair again** is offered only on a computer that
    refused this device (its connection stopped on `unauthorized`, `forbidden` or `unsupported`
    while the tunnel is up; the row says so instead of "Connecting"). It mints a new pairing with
-   a fresh key and a fresh session; a new daemon key starts a new session. The key it replaces is
-   never just dropped: its public half goes on the computer's record (`rein.ssh.keys.<id>`,
-   `retired`) before the identity is, and is revoked over the new key's session once that one
-   said hello, on every later connect until the computer confirms it (`not_found` counts), and by
-   Remove at the latest. A Pair again that does not finish puts the old identity back, so a
-   connection that still worked keeps working, and records any new key the computer may have
-   allowlisted meanwhile. Its threads are never read from or
+   a fresh key and a fresh session; a new daemon key starts a new session.
+
+   **Every key a computer may trust is on a ledger** (`ssh-keys.json` in the shell's config
+   folder, `ssh/ledger.rs`). A new key's public half is written there, durably (a synced file,
+   renamed into place, the folder synced), before the handshake that uses it leaves the desktop:
+   `ensureNamedIdentity` hands a new identity to the ledger before it keeps or returns it, and a
+   ledger that cannot be written fails the dial. Entries belong to the computer, its destination
+   and its daemon's key, not to one attempt's id, so an Add tried again after a first hello that
+   timed out (the host may already trust that key) finds the earlier key and revokes it over the
+   new session. An entry leaves only once the computer answered its revoke (`not_found`
+   counts). Reads are strict: a ledger that cannot be read or parsed, or a kept key the keychain
+   will not give (locked, denied), is an error, never "none"; Remove and Pair again then stop
+   with `keys_unreadable` before sending or forgetting anything, and the row stays. Keys other
+   than the one this device uses now are revoked over that key's session after its hello, on
+   every later connect until confirmed, and by Remove at the latest. A Pair again that does not
+   finish puts the old identity back, so a connection that still worked keeps working; the new
+   key stays on the ledger to be revoked. Its threads are never read from or
    written to this device's offline cache, in front or in the background, and Remove clears what
    an older build saved under its journal. It is never "this computer": automatic sign-in
-   approval and local-machine reporting require the desktop's own daemon in front, and Settings →
-   Hosts → This computer (network access, direct pairings, pairing confirmations) sends every
-   request to the desktop's own daemon's client, whatever is in front, and hides when that client
-   is not connected. A computer that is also on the account (its daemon's hello names the same
+   approval and local-machine reporting require the desktop's own daemon in front. Settings →
+   Hosts → This computer (network access, direct pairings, pairing confirmations, the QR and its
+   admin warning) uses `ownDaemonClient()` alone, which is proven, not assumed: the client must be
+   the local connector's (the daemon token over a loopback WebSocket, never a pairing, so a
+   pinned LAN pairing that is this device's way in never counts), and its hello's journal id
+   (ADR-094) must be the one the desktop shell reads from the daemon it runs (`own_daemon`,
+   through `reind journal-id`, which opens the journal read-only). Otherwise, or while either
+   side cannot say, the controls hide and nothing is sent. The host name the QR and its warning
+   show comes from that same connection's hello. Demo mode and the dev mock never reach the
+   native SSH bridge: there `sshShell()` is the mock or nothing, so no real computer is listed,
+   dialed or forgotten. A computer that is also on the account (its daemon's hello names the same
    machine) is listed and connected once, as the SSH computer: when the account's copy is in
    front, the SSH connection comes to the front and the account's goes.
-9. **Removing it.** Settings → Hosts → Over SSH → **Remove** first revokes on the computer,
-   over the tunnel while it still works, every key this desktop paired with it (`retired` ones
-   first, this device's current Noise key last), then the shell stops the tunnel and forgets the
-   computer. Each revoke the computer confirmed is recorded (`revoked`), so a Remove tried again
-   after the store write failed reports the revoke as done. The daemon answers a
-   device revoking its own key before it ends that device's sessions (half a second later; the
-   registry refuses it everything meanwhile), so a revocation that worked is never reported as
-   unconfirmed. If the computer cannot be reached, the message says so and where to revoke it on
-   that computer. A store that cannot be written keeps the computer and its tunnel and returns
-   the error, so Remove can be tried again. rein stays installed there.
+9. **Removing it.** Settings → Hosts → Over SSH → **Remove** reads the ledger and the kept key
+   strictly first, then revokes on the computer, over the tunnel while it still works, every key
+   on the ledger for it (this device's current Noise key last), then the shell stops the tunnel
+   and forgets the computer. A confirmed revoke leaves the ledger, so a Remove tried again after
+   the store write failed has nothing left to revoke and reports it as done; one that is not
+   confirmed stays on the ledger after the row goes, and is revoked when the computer is added
+   again. The daemon answers a device revoking its own key before it ends that device's
+   sessions (half a second later; the registry refuses it everything meanwhile), so a revocation
+   that worked is never reported as unconfirmed. If the computer cannot be reached, the message
+   says so and where to revoke it on that computer. A store that cannot be written keeps the
+   computer and its tunnel and returns the error, so Remove can be tried again. rein stays
+   installed there.
 
 **Testing.** No SSH server runs in CI: the shell's tests point `Programs` at fake `ssh` and
 `ssh-keygen` scripts (argument building, BatchMode and strict options, failure kinds, the key scan
@@ -10798,6 +10822,14 @@ with a test minisign key and check that another key, a missing signature, a tamp
 an unsigned build all refuse; the transport checks a loopback-only secret is refused over a
 remote link and kept armed; and an end-to-end test revokes a device's own key over its session,
 gets the answer, keeps another device's pairing, refuses the revoked key and pairs a fresh one.
+The host-side upgrade runs against a fake host that answers each probe in turn: an active service
+that does not answer, a daemon that turns busy between the binary's move and the restart, a
+service on a custom bind and one that cannot be verified. The ledger's tests cover a corrupt or
+unreadable file (an error, never empty, never overwritten); the app's cover a locked keychain
+(Remove keeps the row and sends nothing), a first hello that timed out after the host took the
+key followed by Add and Remove (both keys revoked), a pinned LAN pairing labelled local with an
+SSH computer in front (nothing sent, the controls hidden), distinct host names, and demo mode
+issuing no SSH command.
 
 **Rejected.** Downloading on the host with `curl` and verifying there (the host has no trusted
 reind yet to verify with); accepting new host keys with `accept-new` in the person's own file

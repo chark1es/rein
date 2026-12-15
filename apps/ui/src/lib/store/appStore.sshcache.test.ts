@@ -138,6 +138,8 @@ const fake = vi.hoisted(() => {
 
 vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.makeClient("local", fake.answerFor("local")),
+  // Only the desktop's own way in is the loopback connector's (ADR-142).
+  isLoopbackConnector: (client: { name?: string }) => client.name === "local",
   readBootConfig: () => ({
     remote: false,
     secure: false,
@@ -382,6 +384,13 @@ describe("This computer's controls reach this desktop's own daemon alone (ADR-14
     );
     connectClient("box", journalReady("host_box", null, "jrn_box"));
     await flush();
+    // The desktop shell names the journal its own daemon keeps, and the
+    // local connector's hello names the same one: proven (ADR-142).
+    const own = await import("@/features/remote/ownDaemon");
+    own.setOwnDaemonShellForTests(async () => ({ journal_id: "jrn_desk" }));
+    clientNamed("local").cursor = () => ({ journalId: "jrn_desk", seq: 0 });
+    clientNamed("box").cursor = () => ({ journalId: "jrn_desk", seq: 0 });
+    await own.proveOwnDaemon();
   });
 
   it("while an SSH computer is in front, and after this one is back", async () => {

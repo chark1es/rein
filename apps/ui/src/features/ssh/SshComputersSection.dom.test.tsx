@@ -67,6 +67,9 @@ function shell(): void {
     computers: vi.fn(async () => [box]),
     reconnect: vi.fn(async () => undefined),
     remove: vi.fn(async () => undefined),
+    keys: vi.fn(async () => []),
+    recordKey: vi.fn(async () => undefined),
+    keyRevoked: vi.fn(async () => undefined),
     onProgress: async () => () => undefined,
     onForward: async () => () => undefined,
   } as SshShell);
