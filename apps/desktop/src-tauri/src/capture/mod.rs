@@ -150,22 +150,7 @@ pub enum ShortcutRegistrar {
     None,
 }
 
-/// Why the shortcut is not active although capture is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-// Each platform builds only the variants it can produce.
-#[allow(dead_code)]
-pub enum ShortcutError {
-    /// Another app or the system already holds the chord.
-    Taken,
-    /// The desktop has no GlobalShortcuts portal, or it failed.
-    PortalUnavailable,
-    /// The desktop answered without binding rein's shortcut.
-    Declined,
-    /// An earlier shortcut could not be released; it does nothing, but the
-    /// OS may keep its keys until rein restarts.
-    Stuck,
-}
+pub use lifecycle::ShortcutError;
 
 /// Everything Settings shows.
 #[derive(Clone, Debug, Serialize)]
@@ -176,6 +161,10 @@ pub struct CaptureStatus {
     pub settings: CaptureSettings,
     pub registrar: ShortcutRegistrar,
     pub shortcut_error: Option<ShortcutError>,
+    /// An earlier shortcut could not be released: it does nothing, but the
+    /// OS may keep its keys until rein restarts. Reported on its own, beside
+    /// any `shortcut_error`, and while capture is off too.
+    pub shortcut_stuck: bool,
     /// Wayland: where the desktop's binding stands, and the keys it bound,
     /// which may differ from the ones rein offered. None elsewhere, and
     /// while capture is off or the portal said no.
@@ -267,7 +256,7 @@ pub struct CaptureState {
     consent: Mutex<Consent>,
     /// The portal keeps its own answer on Linux.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    shortcut_error: Mutex<Option<ShortcutError>>,
+    shortcut_error: Mutex<lifecycle::ShortcutReport>,
     /// The chord held with the OS, and any it could not release.
     #[cfg(any(target_os = "macos", windows))]
     slot: Mutex<lifecycle::ShortcutSlot>,
@@ -326,12 +315,12 @@ pub fn init(app: &AppHandle) {
 /// records whether that worked. `label` is the portal's description of it.
 fn apply_shortcut(app: &AppHandle, settings: &CaptureSettings, label: Option<String>) {
     let state = app.state::<CaptureState>();
-    let error = if settings.enabled && platform::supported() {
+    let report = if settings.enabled && platform::supported() {
         register(app, &state, settings, label)
     } else {
         unregister(app, &state)
     };
-    *lock(&state.shortcut_error) = error;
+    *lock(&state.shortcut_error) = report;
 }
 
 /// The global-shortcut plugin, as the shortcut slot drives it.
@@ -371,7 +360,7 @@ impl lifecycle::Registrar for OsRegistrar<'_> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn hold(app: &AppHandle, state: &CaptureState, want: Option<&str>) -> Option<ShortcutError> {
+fn hold(app: &AppHandle, state: &CaptureState, want: Option<&str>) -> lifecycle::ShortcutReport {
     let mut slot = lock(&state.slot);
     // Nothing may capture while the slot changes hands.
     state.live_shortcut.store(0, Ordering::Release);
@@ -382,13 +371,7 @@ fn hold(app: &AppHandle, state: &CaptureState, want: Option<&str>) -> Option<Sho
     for problem in &applied.problems {
         diagnostics::warn(&format!("window capture shortcut: {problem}"));
     }
-    if applied.taken {
-        Some(ShortcutError::Taken)
-    } else if applied.stuck {
-        Some(ShortcutError::Stuck)
-    } else {
-        None
-    }
+    lifecycle::ShortcutReport::of(&applied)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -397,17 +380,20 @@ fn register(
     state: &CaptureState,
     settings: &CaptureSettings,
     _label: Option<String>,
-) -> Option<ShortcutError> {
+) -> lifecycle::ShortcutReport {
     let Ok(chord) = settings::parse_shortcut(&settings.shortcut, Os::current()) else {
         // `sanitized` keeps saved settings valid; nothing to register.
-        hold(app, state, None);
-        return Some(ShortcutError::Taken);
+        let released = hold(app, state, None);
+        return lifecycle::ShortcutReport {
+            error: Some(ShortcutError::Taken),
+            ..released
+        };
     };
     hold(app, state, Some(&settings::accelerator(&chord)))
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn unregister(app: &AppHandle, state: &CaptureState) -> Option<ShortcutError> {
+fn unregister(app: &AppHandle, state: &CaptureState) -> lifecycle::ShortcutReport {
     hold(app, state, None)
 }
 
@@ -417,22 +403,22 @@ fn register(
     state: &CaptureState,
     settings: &CaptureSettings,
     label: Option<String>,
-) -> Option<ShortcutError> {
+) -> lifecycle::ShortcutReport {
     let Ok(chord) = settings::parse_shortcut(&settings.shortcut, Os::Linux) else {
         state.portal.close(app);
-        return None;
+        return lifecycle::ShortcutReport::default();
     };
     state
         .portal
         .bind(app, settings::portal_trigger(&chord), label);
     // The portal answers later; `status` reports what it said.
-    None
+    lifecycle::ShortcutReport::default()
 }
 
 #[cfg(target_os = "linux")]
-fn unregister(app: &AppHandle, state: &CaptureState) -> Option<ShortcutError> {
+fn unregister(app: &AppHandle, state: &CaptureState) -> lifecycle::ShortcutReport {
     state.portal.close(app);
-    None
+    lifecycle::ShortcutReport::default()
 }
 
 /// Tells Settings and the Shortcuts dialog to read the status again.
@@ -532,6 +518,8 @@ fn finish(app: &AppHandle, id: u64, ticket: Ticket, result: Result<RawCapture, C
 fn status_of(state: &CaptureState) -> CaptureStatus {
     let settings = lock(&state.consent).settings.clone();
     #[cfg(target_os = "linux")]
+    let shortcut_stuck = false;
+    #[cfg(target_os = "linux")]
     let (shortcut_error, portal) = match state.portal.state() {
         _ if !settings.enabled => (None, None),
         lifecycle::PortalState::Bound { trigger, chord } => {
@@ -543,12 +531,16 @@ fn status_of(state: &CaptureState) -> CaptureStatus {
         lifecycle::PortalState::Idle => (None, None),
     };
     #[cfg(not(target_os = "linux"))]
-    let (shortcut_error, portal) = (*lock(&state.shortcut_error), None);
+    let (shortcut_error, shortcut_stuck, portal) = {
+        let report = *lock(&state.shortcut_error);
+        (report.error, report.stuck, None)
+    };
     CaptureStatus {
         platform: platform::platform(),
         supported: platform::supported(),
         registrar: platform::registrar(),
         shortcut_error,
+        shortcut_stuck,
         portal,
         screen_recording: platform::screen_recording(),
         accessibility: platform::accessibility(),

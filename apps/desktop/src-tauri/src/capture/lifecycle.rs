@@ -159,6 +159,37 @@ pub struct Applied {
     pub problems: Vec<String>,
 }
 
+/// Why the shortcut is not active although capture is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutError {
+    /// Another app or the system already holds the chord.
+    Taken,
+    /// The desktop has no GlobalShortcuts portal, or it failed.
+    PortalUnavailable,
+    /// The desktop answered without binding rein's shortcut.
+    Declined,
+}
+
+/// What Settings is told after the slot changed hands: whether the wanted
+/// chord could be registered and, on its own, whether an older chord is
+/// stuck. Neither hides the other: a stuck chord needs a restart, a taken
+/// one another choice, and both can happen in one change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutReport {
+    pub error: Option<ShortcutError>,
+    pub stuck: bool,
+}
+
+impl ShortcutReport {
+    pub fn of(applied: &Applied) -> Self {
+        Self {
+            error: applied.taken.then_some(ShortcutError::Taken),
+            stuck: applied.stuck,
+        }
+    }
+}
+
 /// The one chord rein holds, and any it could not let go of.
 #[derive(Debug, Default)]
 pub struct ShortcutSlot {
@@ -604,6 +635,34 @@ mod tests {
         let applied = slot.apply(Some("A"), &mut os);
         assert!(applied.stuck && !applied.taken);
         assert!(slot.is_live("A", 3));
+    }
+
+    #[test]
+    fn a_stuck_chord_and_a_taken_replacement_are_both_reported() {
+        let mut os = FakeRegistrar::default();
+        let mut slot = ShortcutSlot::default();
+        slot.apply(Some("A"), &mut os);
+        // macOS cannot release A, and B belongs to another app.
+        os.refuse_unregister.push("A".to_owned());
+        os.refuse_register.push("B".to_owned());
+        let report = ShortcutReport::of(&slot.apply(Some("B"), &mut os));
+        assert_eq!(
+            report,
+            ShortcutReport {
+                error: Some(ShortcutError::Taken),
+                stuck: true,
+            }
+        );
+        // B freed up: the taken error goes, the stuck A is still reported.
+        os.refuse_register.clear();
+        let report = ShortcutReport::of(&slot.apply(Some("B"), &mut os));
+        assert_eq!(
+            report,
+            ShortcutReport {
+                error: None,
+                stuck: true,
+            }
+        );
     }
 
     #[test]

@@ -97,7 +97,7 @@ function ShortcutField({
   const state = captureShortcutState(status);
   const taken = status.settings.enabled && status.shortcut_error === "taken";
   // A chord that would not let go keeps its keys while capture is off too.
-  const stuck = status.shortcut_error === "stuck";
+  const stuck = status.shortcut_stuck === true;
   // The Wayland desktop's own words for the keys it bound, shown alone.
   const desktop =
     state.kind === "live" || state.kind === "clash" || state.kind === "unverified"
@@ -108,6 +108,9 @@ function ShortcutField({
   let hint: string;
   if (error) hint = error;
   else if (recording) hint = t("shortcuts.pressNew");
+  // A taken chord and a stuck older one are said together: each needs its
+  // own fix (another choice, a restart).
+  else if (taken && stuck) hint = `${t("capture.shortcut.taken")} ${t("capture.shortcut.stuck")}`;
   else if (taken) hint = t("capture.shortcut.taken");
   else if (stuck) hint = t("capture.shortcut.stuck");
   else if (state.kind === "pending") hint = t("capture.shortcut.pending");

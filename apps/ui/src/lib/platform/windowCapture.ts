@@ -19,10 +19,11 @@ export type CapturePermissionKind = "screen_recording" | "accessibility";
 export type ShortcutRegistrar = "system" | "portal" | "none";
 /**
  * Why the shortcut is not active although capture is on: another app holds
- * it (`taken`), the desktop has no portal (`portal_unavailable`) or did not
- * bind it (`declined`), or an older shortcut could not be released (`stuck`).
+ * it (`taken`), or the desktop has no portal (`portal_unavailable`) or did
+ * not bind it (`declined`). An older shortcut that could not be released is
+ * `CaptureStatus.shortcut_stuck`, on its own.
  */
-export type ShortcutError = "taken" | "portal_unavailable" | "declined" | "stuck";
+export type ShortcutError = "taken" | "portal_unavailable" | "declined";
 /** Why the shell refused a shortcut (settings.rs `ShortcutProblem`). */
 export type ShortcutProblem =
   | "malformed"
@@ -53,6 +54,12 @@ export type CaptureStatus = {
   settings: CaptureSettings;
   registrar: ShortcutRegistrar;
   shortcut_error: ShortcutError | null;
+  /**
+   * An earlier shortcut could not be released: it does nothing, but its
+   * keys may stay taken until rein restarts. Reported beside any
+   * `shortcut_error`, never instead of it, and while capture is off too.
+   */
+  shortcut_stuck?: boolean;
   /**
    * Wayland: where the desktop's binding stands. Null elsewhere, while
    * capture is off, and when the portal said no (`shortcut_error`).

@@ -67,7 +67,8 @@ function initialStatus(kind: string): CaptureStatus {
     },
     registrar:
       mac || platform === "windows" ? "system" : platform === "wayland" ? "portal" : "none",
-    shortcut_error: kind === "mac-stuck" ? "stuck" : null,
+    shortcut_error: null,
+    shortcut_stuck: kind === "mac-stuck",
     portal:
       kind === "wayland-on"
         ? { state: "bound", trigger: "Ctrl+Shift+Alt+C", chord: "mod+shift+alt+c", verified: true }

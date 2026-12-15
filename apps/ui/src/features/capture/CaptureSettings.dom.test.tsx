@@ -243,7 +243,7 @@ describe("Settings → Window capture", () => {
   });
 
   it("warns about a shortcut that would not let go even while capture is off", async () => {
-    fakeBridge(status({ shortcut_error: "stuck" }));
+    fakeBridge(status({ shortcut_stuck: true }));
     render(<CaptureSettings />);
     expect((await screen.findByRole("alert")).textContent).toBe(
       "rein couldn't release an earlier shortcut. It does nothing now, but its keys may stay taken until you restart rein.",
@@ -251,6 +251,20 @@ describe("Settings → Window capture", () => {
     expect(
       screen.getByRole("switch", { name: "Capture windows" }).getAttribute("aria-checked"),
     ).toBe("false");
+  });
+
+  it("says both a taken shortcut and an older one that would not let go", async () => {
+    fakeBridge(
+      status({
+        settings: { ...status().settings, enabled: true },
+        shortcut_error: "taken",
+        shortcut_stuck: true,
+      }),
+    );
+    render(<CaptureSettings />);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Another app already uses this shortcut. Choose another. rein couldn't release an earlier shortcut. It does nothing now, but its keys may stay taken until you restart rein.",
+    );
   });
 
   it("says a failed save may not last, and shows what the shell runs with", async () => {
