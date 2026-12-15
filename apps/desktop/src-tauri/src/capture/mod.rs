@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::diagnostics;
 use lifecycle::{Gate, Keep, Revoked, Ticket};
@@ -424,15 +424,17 @@ fn unregister(app: &AppHandle, state: &CaptureState) -> lifecycle::ShortcutRepor
 /// Tells Settings and the Shortcuts dialog to read the status again.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn status_changed(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit(STATUS_EVENT, ());
-    }
+    // To the main view by label: once the built-in browser adds a child
+    // webview, `get_webview_window("main")` finds nothing (see main_view).
+    let _ = app.emit_to(
+        EventTarget::webview(crate::main_view::MAIN),
+        STATUS_EVENT,
+        (),
+    );
 }
 
 fn emit(app: &AppHandle, event: CaptureEvent) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit(EVENT, event);
-    }
+    let _ = app.emit_to(EventTarget::webview(crate::main_view::MAIN), EVENT, event);
 }
 
 /// Starts a capture of the window in front, unless capture is off or one
