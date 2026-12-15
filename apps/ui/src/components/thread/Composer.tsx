@@ -26,6 +26,9 @@ import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
+import { loadHarnessCommandList } from "@/features/composer/menuSources";
+import { GoalChip } from "@/features/goals/GoalChip";
+import { sendAsGoal } from "@/features/goals/goals";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import {
   clampToLines,
@@ -525,8 +528,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       await saveEdit();
       return;
     }
-    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
+    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112);
+    // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
     if (attachments.attachments.length === 0 && references.length === 0) {
+      const goal = await sendAsGoal(
+        summary,
+        text,
+        async () => (await loadHarnessCommandList(commandTarget)).goals,
+      );
+      if (goal === "done") {
+        editor.closeMenu(false);
+        update("");
+      }
+      if (goal !== "none") return;
       const side = await sendAsSideChat(summary, text, threadExtras);
       if (side === "asked") update("");
       if (side !== "none") return;
@@ -970,6 +984,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     </button>
   );
 
+  const goalChip = summary.goal ? (
+    <GoalChip threadId={summary.thread_id} goal={summary.goal} disabled={!writable} />
+  ) : null;
+
   const editBar = editing ? (
     <div className="q-edit-bar">
       <span className="t">{running && !canSteer ? t("edit.titleNoSteer") : t("edit.title")}</span>
@@ -1003,6 +1021,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+        {goalChip}
         {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
         <div className="q-ph-comp">
           <button
@@ -1061,6 +1080,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRemove={attachments.remove}
           onRetry={attachments.retry}
         />
+
+        {goalChip}
 
         {editBar}
 

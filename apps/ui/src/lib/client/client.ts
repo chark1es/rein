@@ -536,6 +536,8 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
           ? Extract<ResponseBody, { type: "project_action_runs" }>
           : T extends "list_harness_commands"
             ? Extract<ResponseBody, { type: "harness_commands" }>
+            : T extends "thread_goal"
+            ? Extract<ResponseBody, { type: "thread_goal" }>
             : T extends "list_worktrees"
               ? Extract<ResponseBody, { type: "worktrees" }>
               : T extends "clear_worktrees"

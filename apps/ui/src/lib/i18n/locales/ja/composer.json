@@ -261,5 +261,34 @@
     "useTitle": "候補のプロンプトを使う（Tab）",
     "announce": "次のプロンプトの候補：{{text}}。Tab で使用、Escape で閉じます。",
     "announcePhone": "次のプロンプトの候補：{{text}}。「候補を使う」をタップすると入力されます。"
+  },
+  "goal": {
+    "label": "ゴール",
+    "state": {
+      "active": "ゴール",
+      "paused": "ゴール一時停止中",
+      "met": "ゴール達成",
+      "stopped": "ゴール停止"
+    },
+    "halt": {
+      "paused": "一時停止しました",
+      "interrupted": "ターンを停止しました",
+      "failed": "ターンが失敗しました",
+      "usage_limit": "使用量の上限に達しました",
+      "turn_cap": "ターン数の上限に達しました",
+      "blocked": "対応が必要です",
+      "harness_error": "ハーネスが破棄しました"
+    },
+    "turns": "{{turns}}/{{cap}} ターン",
+    "pause": "ゴールを一時停止",
+    "resume": "ゴールを再開",
+    "clear": "ゴールを解除",
+    "failed": "ゴールは変更されませんでした",
+    "none": "このスレッドにゴールはありません",
+    "describe": "{{state}}：{{objective}}",
+    "command": {
+      "hint": "ゴールを達成するまで作業を続ける",
+      "argument": "<完了の基準> | clear | pause | resume"
+    }
   }
 }

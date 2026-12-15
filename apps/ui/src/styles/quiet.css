@@ -1701,6 +1701,63 @@ body {
     justify-content: center;
   }
 }
+/* The thread's goal (ADR-144): one line at the top of the composer. */
+.q-goal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: -4px 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-goal > .q-icon {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-goal > .q-icon.ok {
+  color: var(--ok);
+}
+.q-goal .st {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-goal .st.you {
+  color: var(--accent-tx);
+}
+.q-goal .obj {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-goal .why,
+.q-goal .n {
+  flex: none;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-goal .n {
+  font-variant-numeric: tabular-nums;
+}
+.q-goal[data-status="paused"] .obj,
+.q-goal[data-status="met"] .obj {
+  color: var(--fg-3);
+}
+.q-goal .q-ibtn {
+  width: 24px;
+  height: 24px;
+}
+.q-ph-composer .q-goal {
+  margin: 0;
+  padding: 0 4px 6px 8px;
+}
+
 .q-edit-bar {
   display: flex;
   align-items: center;

@@ -9,11 +9,13 @@ import { useEffect, useState } from "react";
 import type {
   ClientRequest,
   ForgePrSummary,
+  GoalSupport,
   HarnessCommand,
   HarnessKind,
   HostId,
   ResponseBody,
 } from "@/gen";
+import { goalCommandRow } from "@/features/goals/goals";
 import { setBounded } from "@/lib/boundedMap";
 import { getClient } from "@/lib/store/appStore";
 
@@ -31,7 +33,10 @@ export type CommandTarget = {
 
 type Cached<T> = { at: number; value: T } | { at: number; pending: Promise<T> };
 
-const commandCache = new Map<string, Cached<HarnessCommand[]>>();
+/** What one `list_harness_commands` answered: the rows and goal support (ADR-144). */
+export type HarnessCommandList = { commands: HarnessCommand[]; goals: GoalSupport | null };
+
+const commandCache = new Map<string, Cached<HarnessCommandList>>();
 const pullCache = new Map<string, Cached<ForgePrSummary[]>>();
 
 /** Harness command lists and pull request lists kept, per cache. */
@@ -79,6 +84,14 @@ function cachedValue<T>(cache: Map<string, Cached<T>>, key: string): T | null {
  * nothing: the menu never makes commands up.
  */
 export async function loadHarnessCommands(target: CommandTarget): Promise<HarnessCommand[]> {
+  return (await loadHarnessCommandList(target)).commands;
+}
+
+/**
+ * The harness's commands and whether it takes `/goal` here. A daemon from
+ * before goals answers no `goals`, so `/goal` stays hidden (ADR-144).
+ */
+export async function loadHarnessCommandList(target: CommandTarget): Promise<HarnessCommandList> {
   return readCached(commandCache, commandKey(target), COMMANDS_TTL_MS, async () => {
     const response = await getClient().request({
       type: "list_harness_commands",
@@ -88,7 +101,9 @@ export async function loadHarnessCommands(target: CommandTarget): Promise<Harnes
       ...(target.workspace ? { workspace_path: target.workspace } : {}),
       ...(target.threadId ? { thread_id: target.threadId } : {}),
     });
-    return response.type === "harness_commands" ? response.commands : [];
+    return response.type === "harness_commands"
+      ? { commands: response.commands, goals: response.goals ?? null }
+      : { commands: [], goals: null };
   });
 }
 
@@ -102,7 +117,7 @@ export function useHarnessCommands(
   const key = target ? commandKey(target) : null;
   const [state, setState] = useState<{ key: string | null; items: HarnessCommand[] }>(() => ({
     key,
-    items: key ? (cachedValue(commandCache, key) ?? []) : [],
+    items: key ? withGoal(cachedValue(commandCache, key)) : [],
   }));
   const [loading, setLoading] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `target`.
@@ -110,11 +125,11 @@ export function useHarnessCommands(
     if (!enabled || !target || !key) return;
     let live = true;
     const cached = cachedValue(commandCache, key);
-    if (cached) setState({ key, items: cached });
+    if (cached) setState({ key, items: withGoal(cached) });
     setLoading(cached === null);
-    loadHarnessCommands(target)
-      .then((items) => {
-        if (live) setState({ key, items });
+    loadHarnessCommandList(target)
+      .then((list) => {
+        if (live) setState({ key, items: withGoal(list) });
       })
       .catch(() => {
         if (live) setState({ key, items: [] });
@@ -127,6 +142,15 @@ export function useHarnessCommands(
     };
   }, [enabled, key]);
   return { items: state.key === key ? state.items : [], loading: enabled && loading };
+}
+
+/**
+ * The rows a list shows: rein's `/goal` first where the daemon says goals
+ * work on this harness (ADR-144), then what the harness reported.
+ */
+function withGoal(list: HarnessCommandList | null): HarnessCommand[] {
+  if (!list) return [];
+  return list.goals ? [goalCommandRow(), ...list.commands] : list.commands;
 }
 
 /** A forge request, typed by its reply tag (as `ForgeApi` reads them). */

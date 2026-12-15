@@ -265,5 +265,34 @@
     "useTitle": "Usar la indicación sugerida (Tab)",
     "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla.",
     "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia para escribirla."
+  },
+  "goal": {
+    "label": "Objetivo",
+    "state": {
+      "active": "Objetivo",
+      "paused": "Objetivo en pausa",
+      "met": "Objetivo cumplido",
+      "stopped": "Objetivo detenido"
+    },
+    "halt": {
+      "paused": "Lo pausaste",
+      "interrupted": "Detuviste el turno",
+      "failed": "Falló un turno",
+      "usage_limit": "Límite de uso alcanzado",
+      "turn_cap": "Límite de turnos alcanzado",
+      "blocked": "Te necesita",
+      "harness_error": "El harness lo abandonó"
+    },
+    "turns": "{{turns}}/{{cap}} turnos",
+    "pause": "Pausar el objetivo",
+    "resume": "Reanudar el objetivo",
+    "clear": "Quitar el objetivo",
+    "failed": "El objetivo no cambió",
+    "none": "Este hilo no tiene objetivo",
+    "describe": "{{state}}: {{objective}}",
+    "command": {
+      "hint": "Seguir trabajando hasta cumplir un objetivo",
+      "argument": "<cómo se ve terminado> | clear | pause | resume"
+    }
   }
 }

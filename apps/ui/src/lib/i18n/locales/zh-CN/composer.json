@@ -261,5 +261,34 @@
     "useTitle": "使用建议的提示词（Tab）",
     "announce": "建议的下一条提示词：{{text}}。按 Tab 使用，按 Escape 忽略。",
     "announcePhone": "建议的下一条提示词：{{text}}。轻点“使用建议”即可填入。"
+  },
+  "goal": {
+    "label": "目标",
+    "state": {
+      "active": "目标",
+      "paused": "目标已暂停",
+      "met": "目标已达成",
+      "stopped": "目标已停止"
+    },
+    "halt": {
+      "paused": "你暂停了它",
+      "interrupted": "你停止了这一轮",
+      "failed": "有一轮失败了",
+      "usage_limit": "已达到用量限制",
+      "turn_cap": "已达到轮数上限",
+      "blocked": "需要你处理",
+      "harness_error": "执行器放弃了它"
+    },
+    "turns": "{{turns}}/{{cap}} 轮",
+    "pause": "暂停目标",
+    "resume": "继续目标",
+    "clear": "清除目标",
+    "failed": "目标未更改",
+    "none": "此会话没有目标",
+    "describe": "{{state}}：{{objective}}",
+    "command": {
+      "hint": "持续工作直到达成目标",
+      "argument": "<完成的标准> | clear | pause | resume"
+    }
   }
 }
