@@ -266,6 +266,7 @@ impl ToolProvider for DeviceToolsProvider {
                     content: vec![Content::text(lines.join("\n"))],
                     structured_content: Some(json!({ "devices": listing.devices })),
                     is_error: false,
+                    meta: None,
                 })
             }
             "device_screenshot" => {
@@ -288,6 +289,7 @@ impl ToolProvider for DeviceToolsProvider {
                     ],
                     structured_content: None,
                     is_error: false,
+                    meta: None,
                 })
             }
             "device_tap" => {
