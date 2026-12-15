@@ -60,18 +60,34 @@ pub(super) fn from_system(content: &str) -> Option<NativeGoalReport> {
         })
 }
 
-/// A synthetic user message: the Stop hook's feedback when the goal is not
-/// met yet, `[<objective>]: <reason>`.
-pub(super) fn from_hook_feedback(text: &str) -> Option<NativeGoalReport> {
-    let feedback = text.strip_prefix(STOP_HOOK)?;
-    let feedback = feedback.trim();
-    let reason = match feedback.strip_prefix('[') {
-        Some(rest) => rest.split_once("]:").map(|(_, reason)| reason.trim()),
-        None => Some(feedback),
+/// A synthetic user message: the goal Stop hook's feedback when the goal is
+/// not met yet, `[<objective>]: <reason>`. Only feedback that names the goal
+/// in that prefix is the goal's check (T3 Code's rule): a project's own Stop
+/// hook (a lint gate) says something else and stays an ordinary message.
+///
+/// `known` is the objective the session's last goal report named; with it
+/// the prefix must name exactly that goal. Without it (a session resumed
+/// after a restart) the objective is read from the prefix, and the daemon
+/// compares it with the thread's goal.
+pub(super) fn from_hook_feedback(text: &str, known: Option<&str>) -> Option<NativeGoalReport> {
+    let feedback = text.strip_prefix(STOP_HOOK)?.trim_start();
+    let inside = feedback.strip_prefix('[')?;
+    let (objective, reason) = match known {
+        Some(objective) => {
+            let rest = inside.strip_prefix(objective)?.strip_prefix("]:")?;
+            (objective, rest)
+        }
+        None => inside.split_once("]:")?,
+    };
+    let objective = objective.trim();
+    if objective.is_empty() {
+        return None;
     }
-    .filter(|reason| !reason.is_empty())
-    .map(str::to_owned);
-    Some(NativeGoalReport::NotMet { reason })
+    let reason = reason.trim();
+    Some(NativeGoalReport::NotMet {
+        objective: objective.to_owned(),
+        reason: (!reason.is_empty()).then(|| reason.to_owned()),
+    })
 }
 
 fn reason_line(text: &str) -> Option<String> {
@@ -137,12 +153,41 @@ mod tests {
     #[test]
     fn hook_feedback_names_why_the_goal_is_not_met() {
         assert_eq!(
-            from_hook_feedback("Stop hook feedback:\n[ship it]: two tests still fail"),
+            from_hook_feedback("Stop hook feedback:\n[ship it]: two tests still fail", None),
             Some(NativeGoalReport::NotMet {
+                objective: "ship it".into(),
                 reason: Some("two tests still fail".into())
             })
         );
-        assert_eq!(from_hook_feedback("hello"), None);
+        assert_eq!(
+            from_hook_feedback(
+                "Stop hook feedback:\n[a [b]: c]: still red",
+                Some("a [b]: c")
+            ),
+            Some(NativeGoalReport::NotMet {
+                objective: "a [b]: c".into(),
+                reason: Some("still red".into())
+            })
+        );
+        assert_eq!(from_hook_feedback("hello", None), None);
+    }
+
+    #[test]
+    fn another_stop_hooks_feedback_is_not_the_goals_check() {
+        // A project's lint gate: no objective prefix at all.
+        assert_eq!(
+            from_hook_feedback("Stop hook feedback:\nlint failed in src/a.rs", Some("ship it")),
+            None
+        );
+        // Feedback naming another objective while this goal is known.
+        assert_eq!(
+            from_hook_feedback("Stop hook feedback:\n[deploy]: not yet", Some("ship it")),
+            None
+        );
+        assert_eq!(
+            from_hook_feedback("Stop hook feedback:\nlint failed", None),
+            None
+        );
     }
 
     #[test]

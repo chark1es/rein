@@ -212,6 +212,14 @@ impl Harness for ClaudeCodeHarness {
         install: &HarnessInstall,
         workspace: Option<&std::path::Path>,
     ) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
+        Ok(self.list_command_set(install, workspace).await?.commands)
+    }
+
+    async fn list_command_set(
+        &self,
+        install: &HarnessInstall,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<crate::commands::CommandSet, HarnessError> {
         // Built-ins from the CLI; a failed read still lists the files.
         let builtin = match crate::models::probe_claude_commands(&install.path, SCRUBBED_ENV).await
         {
@@ -221,6 +229,9 @@ impl Harness for ClaudeCodeHarness {
                 Vec::new()
             }
         };
+        // Only the CLI's own list says it has `/goal`: a project command file
+        // named `goal` on an older CLI is not the goal feature (ADR-144).
+        let native_goal = crate::commands::has_native_goal(&builtin);
         let config = crate::commands::user_home().and_then(|home| {
             crate::homes::harness_home(HarnessKind::ClaudeCode, &home)
                 .ok()
@@ -233,7 +244,10 @@ impl Harness for ClaudeCodeHarness {
         // Project files first, then the person's own, then the CLI's.
         let mut lists = files;
         lists.push(builtin);
-        Ok(crate::commands::merge(lists))
+        Ok(crate::commands::CommandSet {
+            commands: crate::commands::merge(lists),
+            native_goal,
+        })
     }
 
     async fn read_account_limits(

@@ -63,11 +63,20 @@ pub enum GoalHalt {
     Blocked,
     /// The harness dropped the goal after an error it cannot recover from.
     HarnessError,
+    /// rein restarted while the goal was active and nothing was left to
+    /// continue it. Resuming keeps its turn count.
+    Restarted,
 }
 
 /// A thread's goal as its summary carries it (ADR-144).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadGoal {
+    /// This goal's identity: a new one each time a goal is set or resumed,
+    /// so a prompt rein queued for an earlier one is never delivered for it.
+    /// An older daemon's goal has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
     /// What "done" means, in the person's words.
     pub objective: String,
     /// Where it stands.
@@ -202,6 +211,7 @@ mod tests {
     fn only_a_new_goal_or_resume_always_stops_the_running_turn() {
         let at = Utc::now();
         let mut goal = ThreadGoal {
+            id: None,
             objective: "ship".into(),
             status: GoalStatus::Active,
             driver: GoalDriver::Rein,
@@ -229,6 +239,7 @@ mod tests {
     fn a_summary_goal_round_trips_and_omits_empty_fields() {
         let at = Utc::now();
         let goal = ThreadGoal {
+            id: Some("goal_1".into()),
             objective: "ship".into(),
             status: GoalStatus::Paused,
             driver: GoalDriver::Harness,

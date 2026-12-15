@@ -408,6 +408,7 @@ async fn claude_codes_own_goal_is_sent_as_its_command_and_followed() {
             text("running the tests"),
             HarnessEvent::Goal {
                 report: NativeGoalReport::NotMet {
+                    objective: "all tests pass".into(),
                     reason: Some("two tests fail".into()),
                 },
             },
@@ -469,6 +470,730 @@ async fn a_harness_without_goals_is_refused_and_show_answers_none() {
         .thread_goal(&setup.thread_id, set("   "), Some(GoalDriver::Rein))
         .await;
     assert!(matches!(empty, Err(ManagerError::InvalidRequest(_))));
+}
+
+/// The goal's own prompts in what a harness was sent.
+fn goal_prompts(prompts: &rein_harness::SentPrompts, start: &str) -> usize {
+    prompts
+        .get()
+        .iter()
+        .filter(|prompt| prompt.starts_with(start))
+        .count()
+}
+
+/// Waits until `prompts` holds `count` prompts.
+async fn wait_for_prompts(prompts: &rein_harness::SentPrompts, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while prompts.get().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} prompts were sent: {:?}", prompts.get()));
+}
+
+/// GPT P0: a blocked reply that repeats a value the person gave a secret
+/// card is redacted before the goal keeps any of it, in the goal a client
+/// reads, the summary it is published on and the row a restart reads back.
+#[tokio::test]
+async fn a_goal_note_never_keeps_a_secret_card_value() {
+    use crate::secret_requests::{Answered, SecretRequests};
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    // Every turn runs until the gate opens: the first turn takes the card.
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let manager =
+        open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let data = tempfile::tempdir().expect("data");
+    let service = SecretRequests::open(data.path()).expect("service");
+    let redactor = Arc::new(crate::mcp_server::Redactor::new());
+    redactor.set_delivered(service.delivered());
+    manager.set_redactor(Arc::clone(&redactor));
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "deploy it"))
+        .await
+        .expect("create")
+        .thread_id;
+    wait_for_turn(&manager, &thread_id).await;
+    let turn = manager
+        .active_turn_admission(&thread_id)
+        .await
+        .expect("a running turn")
+        .0;
+    let now = Utc::now();
+    let card = rein_protocol::SecretRequest {
+        request_id: "sr_goal".into(),
+        label: "Deploy key".into(),
+        reason: "The deploy needs it.".into(),
+        url: None,
+        fields: vec![rein_protocol::SecretRequestField {
+            name: "value".into(),
+            label: "Deploy key".into(),
+            placeholder: None,
+            secret: true,
+        }],
+        delivery: rein_protocol::SecretDelivery::File,
+        created_at: now,
+        expires_at: now + chrono::TimeDelta::minutes(10),
+        asked_in: None,
+    };
+    let mut answer = match manager
+        .open_secret_request(&thread_id, Some(&turn), &service, None, card)
+        .await
+        .expect("open")
+    {
+        OpenedSecret::Opened { answer, .. } => answer,
+        _ => panic!("the card did not open"),
+    };
+    let secret = ["gk", &"Q7v".repeat(9)].concat();
+    service
+        .answer(
+            &thread_id,
+            "sr_goal",
+            rein_protocol::SecretAnswer::Save {
+                values: rein_protocol::SecretValues(
+                    [("value".to_owned(), secret.clone())].into_iter().collect(),
+                ),
+            },
+        )
+        .expect("answer");
+    assert!(matches!(answer.try_recv(), Ok(Answered::Saved(_))));
+
+    // The goal stops the first turn and starts its own; the person's next
+    // message (the echo harness repeats it) ends with a blocked line that
+    // quotes the value, and its turn counts toward the goal.
+    manager
+        .thread_goal(&thread_id, set("deploy"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    manager
+        .send_message(
+            &thread_id,
+            format!("status?\nGOAL BLOCKED: the key {secret} is refused"),
+            Vec::new(),
+        )
+        .await
+        .expect("send");
+    let mut events = manager.subscribe();
+    gate.release();
+    let published = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::ThreadUpserted(summary) = next_event(&mut events).await.event
+                && let Some(goal) = summary.goal
+                && goal.status == GoalStatus::Stopped
+            {
+                return goal;
+            }
+        }
+    })
+    .await
+    .expect("the goal stopped");
+    let expected = "the key [redacted] is refused";
+    assert_eq!(published.note.as_deref(), Some(expected));
+    let shown = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(shown.halt, Some(GoalHalt::Blocked));
+    assert_eq!(shown.note.as_deref(), Some(expected));
+    manager.shutdown().await;
+    drop(manager);
+    let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    let stored = goal(&reopened, &thread_id).await.expect("goal");
+    assert_eq!(stored.note.as_deref(), Some(expected));
+    assert!(!format!("{stored:?}").contains(&secret));
+}
+
+/// A thread on the scripted harness whose goal turn hit a usage limit that
+/// armed a resume, with the meter that holds the schedule.
+async fn limited_goal(
+    journal: Arc<dyn Journal>,
+    meter: Arc<rein_meter::MeterHub>,
+) -> (ThreadManager, ThreadId, HostId, tempfile::TempDir) {
+    let reset_at = Utc::now() + chrono::Duration::hours(2);
+    let harness = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            text("halfway"),
+            HarnessEvent::LimitHit {
+                reset_at: Some(reset_at),
+                auto_resume: true,
+            },
+            completed(TurnStatus::TokenLimit),
+        ],
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let manager = open_test_manager_with_journal(harness, host.clone(), journal).await;
+    manager.set_meter(meter);
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::TokenLimit);
+    (manager, thread_id, host, workspace)
+}
+
+async fn armed(meter: &rein_meter::MeterHub, thread_id: &ThreadId) -> bool {
+    meter
+        .schedules()
+        .await
+        .expect("schedules")
+        .iter()
+        .any(|schedule| {
+            &schedule.thread_id == thread_id
+                && matches!(
+                    schedule.state,
+                    ResumeState::Scheduled | ResumeState::Waiting
+                )
+        })
+}
+
+/// GPT P0: pausing or clearing a goal whose turn ended on a usage limit
+/// cancels the resume armed for it, durably: neither the timer nor a restart
+/// starts a paid turn for a goal the person stopped.
+#[tokio::test]
+async fn pausing_or_clearing_a_goal_cancels_its_armed_resume_across_a_restart() {
+    for command in [GoalCommand::Pause, GoalCommand::Clear] {
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        let (manager, thread_id, host, _workspace) =
+            limited_goal(Arc::clone(&journal), Arc::clone(&meter)).await;
+        assert!(armed(&meter, &thread_id).await, "the limit armed a resume");
+
+        manager
+            .thread_goal(&thread_id, command.clone(), Some(GoalDriver::Rein))
+            .await
+            .expect("goal command");
+        assert!(
+            !armed(&meter, &thread_id).await,
+            "{command:?} left the resume armed"
+        );
+        assert!(manager.resume_now(&thread_id).await.is_err());
+        manager.shutdown().await;
+        drop(manager);
+
+        let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        reopened.set_meter(Arc::clone(&meter));
+        assert!(!armed(&meter, &thread_id).await);
+        assert!(reopened.resume_now(&thread_id).await.is_err());
+        assert!(!reopened.thread_is_busy(&thread_id).await);
+        reopened.shutdown().await;
+    }
+}
+
+/// Opus P2: cancelling the armed resume leaves nothing to go on with the
+/// goal, so it pauses with the limit as its reason.
+#[tokio::test]
+async fn cancelling_the_armed_resume_pauses_the_goal() {
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+    let (manager, thread_id, _host, _workspace) = limited_goal(journal, Arc::clone(&meter)).await;
+    assert_eq!(
+        goal(&manager, &thread_id).await.map(|goal| goal.status),
+        Some(GoalStatus::Active)
+    );
+    manager.cancel_resume(&thread_id).await.expect("cancel");
+    let paused = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(paused.status, GoalStatus::Paused);
+    assert_eq!(paused.halt, Some(GoalHalt::UsageLimit));
+    let summary = manager.thread_summary(&thread_id).await.expect("summary");
+    assert_eq!(
+        summary.goal.map(|goal| goal.status),
+        Some(GoalStatus::Paused)
+    );
+}
+
+/// GPT P0: with A running and B queued, a new goal stops A and starts the
+/// goal's prompt, not B. Clearing the goal then stops the goal's turn and B
+/// runs; no goal prompt is left to run after it.
+#[tokio::test]
+async fn a_new_goal_runs_ahead_of_the_queue_and_a_clear_leaves_no_goal_prompt() {
+    let (harness, gate) = FakeHarness::new().with_later_completion_gate();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let mut setup = thread_on(harness).await;
+    setup
+        .manager
+        .send_message(&setup.thread_id, "A long task".into(), Vec::new())
+        .await
+        .expect("send A");
+    wait_for_turn(&setup.manager, &setup.thread_id).await;
+    setup
+        .manager
+        .send_message(&setup.thread_id, "B follow-up".into(), Vec::new())
+        .await
+        .expect("queue B");
+    let sent_before = prompts.get().len();
+
+    setup
+        .manager
+        .thread_goal(&setup.thread_id, set("ship it"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Interrupted
+    );
+    wait_for_prompts(&prompts, sent_before + 1).await;
+    assert!(
+        prompts.get()[sent_before].starts_with("Goal: ship it"),
+        "the goal's prompt did not start next: {:?}",
+        prompts.get()
+    );
+    assert_eq!(
+        setup.manager.thread_queue_len(&setup.thread_id).await,
+        Some(1),
+        "B waits behind the goal's turn"
+    );
+
+    // Clearing while the goal's turn runs stops it; B runs next, and no goal
+    // prompt is queued after B.
+    setup
+        .manager
+        .thread_goal(&setup.thread_id, GoalCommand::Clear, None)
+        .await
+        .expect("clear");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Interrupted
+    );
+    wait_for_prompts(&prompts, sent_before + 2).await;
+    assert_eq!(prompts.get()[sent_before + 1], "B follow-up");
+    gate.release();
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+    assert_eq!(goal(&setup.manager, &setup.thread_id).await, None);
+    assert_eq!(
+        setup.manager.thread_queue_len(&setup.thread_id).await,
+        Some(0)
+    );
+    assert_eq!(goal_prompts(&prompts, "Continue working toward the goal"), 0);
+}
+
+/// GPT P0: the goal and its first prompt are one write. A refused write
+/// leaves no goal behind, whichever write storage refuses.
+#[tokio::test]
+async fn a_refused_goal_send_leaves_no_goal() {
+    for skip in [0, 1] {
+        let journal = FlakyJournal::in_memory().await;
+        let workspace = tempfile::tempdir().expect("workspace");
+        let host = HostId::new("host_goals");
+        let (harness, _gate) = FakeHarness::new().with_later_completion_gate();
+        let manager = open_test_manager_with_journal(
+            harness,
+            host.clone(),
+            Arc::clone(&journal) as Arc<dyn Journal>,
+        )
+        .await;
+        let mut events = manager.subscribe();
+        let thread_id = manager
+            .create_thread(new_thread(host, workspace.path(), "hello"))
+            .await
+            .expect("create")
+            .thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        journal.fail_appends_after(skip, 1);
+        let outcome = manager
+            .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Rein))
+            .await;
+        let stored = goal(&manager, &thread_id).await;
+        match outcome {
+            Err(_) => assert_eq!(stored, None, "a refused send left its goal (skip {skip})"),
+            // The send was accepted, and its goal with it.
+            Ok(goal) => assert_eq!(stored, goal),
+        }
+    }
+}
+
+/// Both seats P1, on a rein-driven goal: a turn that ends while the thread
+/// waits on CI counts nothing and starts nothing. Once the wait ends with
+/// nothing running, rein starts the goal's next turn exactly once.
+#[tokio::test]
+async fn a_goal_waits_out_ci_without_using_turns_and_goes_on_once_it_ends() {
+    let clock = Arc::new(ManualClock::new());
+    let (harness, prompts) = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        reply("pushed the fix; CI is running"),
+        reply("CI is green\nGOAL MET"),
+    ])
+    .with_kind(HarnessKind::Codex)
+    .with_sent_prompts();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_clock(
+        harness,
+        host.clone(),
+        journal,
+        Some(Arc::clone(&clock) as Arc<dyn Clock>),
+    )
+    .await;
+    let mut events = manager.subscribe();
+    let mut request = new_thread(host, workspace.path(), "hello");
+    request.harness = HarnessKind::Codex;
+    let thread_id = manager
+        .create_thread(request)
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    // The agent marked its CI run with `background_wait`.
+    let marked = manager
+        .mark_background_wait(&thread_id, &["ci-run".into()], true, Some("CI".into()), Some(30))
+        .await
+        .expect("thread");
+    assert_eq!(marked.matched, ["ci-run"]);
+
+    manager
+        .thread_goal(&thread_id, set("CI green"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let held = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(held.status, GoalStatus::Active);
+    assert_eq!(held.turns, 0, "a turn that ended into a wait was counted");
+    assert_eq!(manager.thread_queue_len(&thread_id).await, Some(0));
+    assert!(!manager.thread_is_busy(&thread_id).await);
+    // The tick leaves it alone while it waits.
+    manager.inner.tick().await;
+    clock.advance(chrono::Duration::seconds(10));
+    manager.inner.tick().await;
+    assert!(manager.thread_turn_id(&thread_id).await.is_none());
+
+    // CI finished: the mark ends, and once the thread stayed released rein
+    // starts the goal's next turn, once.
+    manager
+        .mark_background_wait(&thread_id, &["ci-run".into()], false, None, None)
+        .await
+        .expect("thread");
+    manager.inner.tick().await;
+    assert!(manager.thread_turn_id(&thread_id).await.is_none());
+    clock.advance(chrono::Duration::seconds(10));
+    manager.inner.tick().await;
+    manager.inner.tick().await;
+    let continues = completions_until_goal_ends(&manager, &thread_id, &mut events).await;
+    assert_eq!(continues, vec![false]);
+    let met = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(met.status, GoalStatus::Met);
+    assert_eq!(met.turns, 1);
+    assert_eq!(goal_prompts(&prompts, "Continue working toward the goal"), 1);
+}
+
+/// Both seats P1, on Claude's own goal: a turn that ends while a background
+/// agent runs is not the goal met; the turn after the work ends is.
+#[tokio::test]
+async fn a_claude_goal_is_not_met_while_background_work_runs() {
+    let agent = rein_harness::NativeBackgroundTask {
+        task_id: "bg_1".into(),
+        kind: rein_protocol::WaitTaskKind::Agent,
+        label: Some("run the suite".into()),
+    };
+    let harness = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "all tests pass".into(),
+                },
+            },
+            HarnessEvent::BackgroundWork {
+                tasks: vec![agent],
+                wakeup_at: None,
+            },
+            text("started the suite in the background"),
+            completed(TurnStatus::Completed),
+        ],
+        vec![
+            HarnessEvent::BackgroundWork {
+                tasks: Vec::new(),
+                wakeup_at: None,
+            },
+            text("all green"),
+            completed(TurnStatus::Completed),
+        ],
+    ]);
+    let mut setup = thread_on(harness).await;
+    setup
+        .manager
+        .thread_goal(
+            &setup.thread_id,
+            set("all tests pass"),
+            Some(GoalDriver::Harness),
+        )
+        .await
+        .expect("set");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+    let waiting = goal(&setup.manager, &setup.thread_id)
+        .await
+        .expect("goal");
+    assert_eq!(
+        waiting.status,
+        GoalStatus::Active,
+        "met while a background agent ran"
+    );
+    setup
+        .manager
+        .send_message(&setup.thread_id, "go on".into(), Vec::new())
+        .await
+        .expect("send");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Completed
+    );
+    let met = goal(&setup.manager, &setup.thread_id)
+        .await
+        .expect("goal");
+    assert_eq!(met.status, GoalStatus::Met);
+}
+
+/// GPT P1: Claude's usage limit is a limit and then a failed turn (see the
+/// parser's `a_usage_limit_result_is_a_limit_then_a_failed_turn`). With the
+/// resume armed the goal stays active, and the resumed turn counts.
+#[tokio::test]
+async fn a_claude_goal_waits_out_a_limit_the_parser_reports_as_a_failed_turn() {
+    let reset_at = Utc::now() + chrono::Duration::hours(2);
+    let harness = FakeHarness::with_session_scripts(vec![
+        reply("hi"),
+        vec![
+            HarnessEvent::Goal {
+                report: NativeGoalReport::Set {
+                    objective: "ship it".into(),
+                },
+            },
+            text("halfway"),
+            HarnessEvent::LimitHit {
+                reset_at: Some(reset_at),
+                auto_resume: true,
+            },
+            completed(TurnStatus::Failed),
+        ],
+        reply("finished"),
+    ]);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+    manager.set_meter(Arc::clone(&meter));
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host, workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Harness))
+        .await
+        .expect("set");
+    next_turn_status(&mut events).await;
+    let waiting = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(waiting.status, GoalStatus::Active);
+    assert_eq!(waiting.halt, None);
+    manager.resume_now(&thread_id).await.expect("resume now");
+    completions_until_goal_ends(&manager, &thread_id, &mut events).await;
+    let met = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(met.status, GoalStatus::Met);
+    assert_eq!(met.turns, 1);
+}
+
+/// Both seats P1: a planned stop mid-turn is not the person stopping the
+/// goal. The goal stays active with its count, and Continue after the
+/// restart counts once: here it is the goal's last turn.
+#[tokio::test]
+async fn a_restart_mid_goal_turn_keeps_the_goal_and_continue_counts_once() {
+    for crash in [false, true] {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let host = HostId::new("host_goals");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let (harness, _gate) = FakeHarness::new().with_later_completion_gate();
+        let manager =
+            open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+        let mut events = manager.subscribe();
+        let thread_id = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "hello"))
+            .await
+            .expect("create")
+            .thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        manager
+            .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Rein))
+            .await
+            .expect("set");
+        wait_for_turn(&manager, &thread_id).await;
+        // Near the cap: the goal has run all but its last turn.
+        {
+            let handle = manager.inner.handle(&thread_id).await.expect("thread");
+            let mut record = handle.lock().await;
+            if let Some(goal) = record.meta.goal.as_mut() {
+                goal.turns = GOAL_TURN_CAP - 1;
+            }
+            manager
+                .inner
+                .emit(&mut record, Vec::new(), Vec::new())
+                .await
+                .expect("save");
+        }
+        if crash {
+            drop(manager);
+        } else {
+            manager.shutdown().await;
+            drop(manager);
+        }
+
+        let reopened =
+            open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        let kept = goal(&reopened, &thread_id).await.expect("goal");
+        assert_eq!(kept.status, GoalStatus::Active, "crash {crash}");
+        assert_eq!(kept.halt, None, "crash {crash}");
+        assert_eq!(kept.turns, GOAL_TURN_CAP - 1, "crash {crash}");
+        let cut = {
+            let handle = reopened.inner.handle(&thread_id).await.expect("thread");
+            let record = handle.lock().await;
+            record
+                .meta
+                .restart
+                .interrupted
+                .as_ref()
+                .expect("the restart marked the turn")
+                .turn_id
+                .clone()
+        };
+        let mut events = reopened.subscribe();
+        reopened
+            .continue_thread(&thread_id, &cut)
+            .await
+            .expect("continue");
+        completions_until_goal_ends(&reopened, &thread_id, &mut events).await;
+        let capped = goal(&reopened, &thread_id).await.expect("goal");
+        assert_eq!(capped.status, GoalStatus::Stopped, "crash {crash}");
+        assert_eq!(capped.halt, Some(GoalHalt::TurnCap), "crash {crash}");
+        assert_eq!(capped.turns, GOAL_TURN_CAP, "crash {crash}");
+        reopened.shutdown().await;
+    }
+}
+
+/// An active goal a restart left with nothing to continue it (here, held
+/// on a wait the restart ended) is paused as "rein restarted", and resuming
+/// it keeps its count.
+#[tokio::test]
+async fn a_goal_a_restart_left_idle_is_paused_and_keeps_its_count() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let harness = FakeHarness::with_session_scripts(vec![reply("hi"), reply("waiting on CI")])
+        .with_kind(HarnessKind::Codex);
+    let manager =
+        open_test_manager_with_journal(harness, host.clone(), Arc::clone(&journal)).await;
+    let mut events = manager.subscribe();
+    let mut request = new_thread(host.clone(), workspace.path(), "hello");
+    request.harness = HarnessKind::Codex;
+    let thread_id = manager
+        .create_thread(request)
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .mark_background_wait(&thread_id, &["ci".into()], true, None, Some(30))
+        .await
+        .expect("thread");
+    manager
+        .thread_goal(&thread_id, set("CI green"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    {
+        let handle = manager.inner.handle(&thread_id).await.expect("thread");
+        let mut record = handle.lock().await;
+        if let Some(goal) = record.meta.goal.as_mut() {
+            goal.turns = 5;
+        }
+        manager
+            .inner
+            .emit(&mut record, Vec::new(), Vec::new())
+            .await
+            .expect("save");
+    }
+    manager.shutdown().await;
+    drop(manager);
+
+    let reopened = open_test_manager_with_journal(
+        FakeHarness::new().with_kind(HarnessKind::Codex),
+        host,
+        journal,
+    )
+    .await;
+    let halted = goal(&reopened, &thread_id).await.expect("goal");
+    assert_eq!(halted.turns, 5);
+    assert_eq!(halted.status, GoalStatus::Paused);
+    assert_eq!(halted.halt, Some(GoalHalt::Restarted));
+    let resumed = reopened
+        .thread_goal(&thread_id, GoalCommand::Resume, Some(GoalDriver::Rein))
+        .await
+        .expect("resume")
+        .expect("goal");
+    assert_eq!(resumed.status, GoalStatus::Active);
+    assert_eq!(resumed.turns, halted.turns);
+    reopened.shutdown().await;
+}
+
+/// GPT + Opus P1: the settlement of the turn a new goal stopped is retried
+/// when storage refuses it once. The retry still skips that turn: the new
+/// goal stays active with no turn counted, and its prompt starts.
+#[tokio::test]
+async fn a_refused_settlement_still_skips_the_turn_a_new_goal_stopped() {
+    let journal = FlakyJournal::in_memory().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_goals");
+    let (harness, gate) = FakeHarness::new().with_later_completion_gate();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager_with_journal(
+        harness,
+        host.clone(),
+        Arc::clone(&journal) as Arc<dyn Journal>,
+    )
+    .await;
+    let mut events = manager.subscribe();
+    let thread_id = manager
+        .create_thread(new_thread(host, workspace.path(), "hello"))
+        .await
+        .expect("create")
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&thread_id, "long task".into(), Vec::new())
+        .await
+        .expect("send");
+    wait_for_turn(&manager, &thread_id).await;
+    journal.fail_next_settlements(1);
+    manager
+        .thread_goal(&thread_id, set("ship it"), Some(GoalDriver::Rein))
+        .await
+        .expect("set");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while goal_prompts(&prompts, "Goal: ship it") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the goal's own turn started");
+    let after = goal(&manager, &thread_id).await.expect("goal");
+    assert_eq!(after.status, GoalStatus::Active);
+    assert_eq!(after.halt, None);
+    assert_eq!(after.turns, 0);
+    gate.release();
 }
 
 /// Waits until the thread runs a turn.

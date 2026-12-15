@@ -817,6 +817,21 @@ struct SendWork {
     /// stale "continue". It goes ahead of a queue left by the restart, which
     /// was waiting for the turn it continues.
     restart_of: Option<TurnId>,
+    /// This send is a goal's prompt (ADR-144): the goal is stored with it in
+    /// the append that accepts it, so a refused send leaves the goal as it
+    /// was.
+    goal: Option<GoalDispatch>,
+}
+
+/// The goal a goal prompt carries into its send (ADR-144).
+#[derive(Clone, Debug)]
+struct GoalDispatch {
+    /// The thread's goal once the prompt is accepted.
+    goal: Option<rein_protocol::ThreadGoal>,
+    /// Sent only while the thread is idle with nothing queued and still
+    /// pursues this same goal: a held goal's next turn, which a turn that
+    /// started meanwhile already drives.
+    only_when_idle: bool,
 }
 
 /// Result of one queue change or read.
@@ -1938,6 +1953,14 @@ struct ThreadRecord {
     /// A turn a `/goal` command is stopping to start the goal's own turn: it
     /// neither counts toward the goal nor pauses it (ADR-144). Memory only.
     goal_skip_turn: Option<TurnId>,
+    /// The goal waits with the thread (ADR-144, ADR-078): its last turn ended
+    /// while the thread waited on something, so nothing was counted or
+    /// started. The next turn that starts ends the hold; a wait that is
+    /// released with no turn lets the tick start the goal's next one. Memory
+    /// only: a restart ends the waits it describes.
+    goal_held: bool,
+    /// When a held goal's thread stopped waiting with nothing running.
+    goal_released_at: Option<DateTime<Utc>>,
     /// The person's own words in the last message the harness took (a
     /// turn's prompt or a steer), when it carried attachments; `None` after
     /// one without. A suggestion that repeats them is not offered: taking it
@@ -2240,6 +2263,23 @@ const MAX_RESTART_CHAIN: u32 = 3;
 /// A continuation for a turn the thread has already moved past.
 const RESTART_CONTINUE_SUPERSEDED: &str =
     "another turn started since the restart; nothing was sent";
+
+/// A held goal's next turn when another turn already drives it (ADR-144).
+const GOAL_ALREADY_ON: &str = "the goal already went on; nothing was sent";
+
+/// Whether a held goal's next turn is still due: the thread is idle with
+/// nothing queued and still pursues the same goal (ADR-144).
+fn held_goal_still_due(record: &ThreadRecord, dispatch: &GoalDispatch) -> bool {
+    let current = record.meta.goal.as_ref();
+    record.active.is_none()
+        && record.meta.queued.is_empty()
+        && !record.closed
+        && current.is_some_and(|goal| {
+            goal.is_active()
+                && goal.driver == rein_protocol::GoalDriver::Rein
+                && Some(&goal.id) == dispatch.goal.as_ref().map(|goal| &goal.id)
+        })
+}
 
 /// The client message id a continuation is sent under, one per cut-short
 /// turn: its receipt is what makes every ask after the first a no-op.
@@ -4298,7 +4338,48 @@ impl ThreadRecord {
             last_reply: String::new(),
         });
         self.last_turn_id = Some(turn_id);
+        // The turn that starts now drives a held goal on (ADR-144).
+        self.goal_held = false;
+        self.goal_released_at = None;
         dispatch
+    }
+
+    /// Removes every prompt rein queued for a goal (ADR-144): a pause, a
+    /// clear or a new goal makes them obsolete. Answers whether any went.
+    fn drop_goal_prompts(&mut self) -> bool {
+        let before = self.meta.queued.len();
+        self.meta.queued.retain(|entry| {
+            entry
+                .item_id
+                .as_deref()
+                .and_then(crate::goals::goal_of_item)
+                .is_none()
+        });
+        before != self.meta.queued.len()
+    }
+
+    /// Removes goal prompts that no longer belong to the thread's active
+    /// goal, so a promotion never delivers one (ADR-144). Answers whether any
+    /// went.
+    fn drop_stale_goal_prompts(&mut self) -> bool {
+        let current = self
+            .meta
+            .goal
+            .as_ref()
+            .filter(|goal| goal.is_active())
+            .and_then(|goal| goal.id.clone());
+        let before = self.meta.queued.len();
+        self.meta.queued.retain(|entry| {
+            match entry
+                .item_id
+                .as_deref()
+                .and_then(crate::goals::goal_of_item)
+            {
+                Some(goal_id) => current.as_deref() == Some(goal_id),
+                None => true,
+            }
+        });
+        before != self.meta.queued.len()
     }
 
     /// Records that the queue's contents or order changed.
@@ -7416,6 +7497,8 @@ impl ThreadManager {
             title_generating: false,
             suggested_prompt: None,
             goal_skip_turn: None,
+                goal_held: false,
+                goal_released_at: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -7718,6 +7801,8 @@ impl ThreadManager {
             title_generating: false,
             suggested_prompt: None,
             goal_skip_turn: None,
+                goal_held: false,
+                goal_released_at: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -8287,6 +8372,8 @@ impl ThreadManager {
             title_generating: false,
             suggested_prompt: None,
             goal_skip_turn: None,
+                goal_held: false,
+                goal_released_at: None,
             attachment_prompt: None,
             queue_waiting: Arc::new(AtomicBool::new(false)),
             rename_epoch: 0,
@@ -9274,6 +9361,7 @@ impl ThreadManager {
             hold_attachments,
             client_message_id,
             restart_of,
+            goal,
         } = work;
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
@@ -9687,6 +9775,12 @@ impl ThreadManager {
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
+        if let Some(dispatch) = goal.as_ref()
+            && dispatch.only_when_idle
+            && !held_goal_still_due(&record, dispatch)
+        {
+            return Err(ManagerError::Conflict(GOAL_ALREADY_ON.into()));
+        }
         if let Some(active_turn_id) = record.active.as_ref().map(|active| active.turn_id.clone()) {
             // A turn is running: the message waits its turn, and the thread
             // stays Working. `MessageReceived` records the user activity. Any
@@ -9717,13 +9811,25 @@ impl ThreadManager {
             };
             let previous_queue = record.meta.queued.clone();
             let previous_state = record.state.clone();
-            record.meta.queued.push(StoredQueuedMessage {
+            let previous_goal = record.meta.goal.clone();
+            let row = StoredQueuedMessage {
                 message: queued.clone(),
                 ceiling,
                 grant,
                 item_id,
                 automatic,
-            });
+            };
+            match goal.as_ref() {
+                // A goal's prompt replaces any earlier goal prompt and goes
+                // ahead of the queue: the command stops the running turn next,
+                // and this prompt is what starts then (ADR-144).
+                Some(dispatch) => {
+                    record.meta.goal = dispatch.goal.clone();
+                    record.drop_goal_prompts();
+                    record.meta.queued.insert(0, row);
+                }
+                None => record.meta.queued.push(row),
+            }
             record.note_queue_change();
             domain.push(ThreadEvent::MessageReceived { source, at: now });
             if released {
@@ -9744,6 +9850,12 @@ impl ThreadManager {
                 record.resume_at = previous_resume_at;
                 record.limit = previous_limit;
                 record.meta.parked = previous_parked;
+                record.meta.goal = previous_goal;
+            } else if goal.is_some() {
+                // The turn the goal's command stops next neither counts toward
+                // the goal nor pauses it. Noted only now that the goal is
+                // durable, so a refused send leaves no stale skip behind.
+                record.goal_skip_turn = Some(active_turn_id.clone());
             }
             drop(record);
             let (_, seq) = emitted?;
@@ -9799,10 +9911,17 @@ impl ThreadManager {
                     automatic,
                     hold_attachments,
                     client_message_id: client_message_id.clone(),
+                    goal,
                     ..SendWork::default()
                 },
             ))
             .await;
+        }
+        if let Some(dispatch) = goal.as_ref()
+            && dispatch.only_when_idle
+            && !held_goal_still_due(&record, dispatch)
+        {
+            return Err(ManagerError::Conflict(GOAL_ALREADY_ON.into()));
         }
 
         // A continuation needs the record to still name the turn it
@@ -9830,7 +9949,9 @@ impl ThreadManager {
         // resend, so it never starts automatically: this send starts instead
         // and the uncertain row stays for them. A continuation is the
         // exception: that queue was waiting for the very turn it continues.
+        // A goal's prompt goes ahead of that queue too (ADR-144).
         if continuation.is_none()
+            && goal.is_none()
             && record
                 .meta
                 .queued
@@ -9948,6 +10069,13 @@ impl ThreadManager {
         // already held from the selection above.
 
         let snapshot = record.start_snapshot();
+        // A goal's prompt starts with its goal, in this same append; the
+        // snapshot puts both back if the append is refused (ADR-144).
+        if let Some(dispatch) = goal.as_ref() {
+            record.meta.goal = dispatch.goal.clone();
+            record.drop_goal_prompts();
+            record.note_queue_change();
+        }
         // The turn's own prompt keeps a delivery claim even though this send
         // never waited in the queue: the adapter call and the turn start are
         // two steps, and a daemon that stops between them must still know the
@@ -13675,6 +13803,18 @@ impl ThreadManager {
                 record.meta.parked = None;
                 record.limit = None;
             }
+            // A goal rein drives was waiting for that resume; with it gone
+            // nothing goes on with the goal, so it pauses (ADR-144).
+            let goal_paused = was_paused
+                && !release_pending
+                && self
+                    .inner
+                    .pause_goal_for_cancelled_resume(record, self.now());
+            if goal_paused && !record.state.usage_paused() {
+                if let Err(error) = self.inner.emit(record, Vec::new(), Vec::new()).await {
+                    tracing::error!(%error, "could not record the goal a cancelled resume paused");
+                }
+            }
             // A pause shown or kept under a raised hand (ADR-151): either
             // way the cancellation must reach it, or the last answer brings
             // back a Scheduled that nothing will run.
@@ -15683,6 +15823,8 @@ impl Inner {
                 title_generating: false,
                 suggested_prompt: None,
                 goal_skip_turn: None,
+                goal_held: false,
+                goal_released_at: None,
                 attachment_prompt: None,
                 queue_waiting: Arc::new(AtomicBool::new(false)),
                 rename_epoch: 0,
@@ -15897,6 +16039,15 @@ impl Inner {
                 // them. The claim rows stay in storage until then, so a second
                 // restart still finds the message.
                 tracing::warn!(%error, "could not save a recovered steer claim");
+            }
+
+            // An active goal with nothing left to continue it is paused, not
+            // left reading active over an idle thread (ADR-144).
+            let now = self.now();
+            if self.halt_goal_after_restart(&mut record, now)
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not record a goal a restart halted");
             }
 
             record.last_signature = Some(record.signature(&self.options.settings, self.now()));
@@ -16136,7 +16287,13 @@ impl Inner {
         // The goal's next turn is queued here, so the promotion below starts
         // it in this same append and the thread never reads as finished
         // between two of its turns (ADR-144).
+        let goal_held = goal_step.as_ref().is_some_and(|step| step.held);
         let goal_goes_on = goal_step.is_some_and(|step| self.apply_goal_step(record, step, now));
+        // A goal prompt queued for a goal that was replaced, paused or
+        // cleared is never promoted (ADR-144).
+        if record.drop_stale_goal_prompts() {
+            record.note_queue_change();
+        }
         // The user item a promotion in this same append journaled, when there is
         // one. Its "undelivered" marker must land with the row.
         let mut pending_item: Option<String> = None;
@@ -16168,6 +16325,7 @@ impl Inner {
                 }
             }
         }
+        let promoted = promotable.is_some();
         if let Some(position) = promotable {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
@@ -16234,6 +16392,17 @@ impl Inner {
                 // The restored rows are durable now, so the hold that kept this
                 // settlement from promoting them is spent.
                 record.held_promotions.clear();
+                // The turn a `/goal` command stopped is settled for good; its
+                // skip is spent only now, so a refused append that is retried
+                // still skips it (ADR-144).
+                if record.goal_skip_turn.as_ref() == Some(turn_id) {
+                    record.goal_skip_turn = None;
+                }
+                // The goal waits with the thread until a turn drives it on.
+                if goal_held && !promoted {
+                    record.goal_held = true;
+                    record.goal_released_at = None;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -22759,6 +22928,32 @@ impl Inner {
     /// work on the record, and the working children the tick counted. Returns
     /// whether the thread was just released.
     fn compose_waits(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        let (waits, watched) = self.gather_waits(record, now);
+        // A settled thread waits on nothing: the person said it is done, and
+        // its watches are ending.
+        let settled = record.state.is_settled();
+        let waits = if settled { Vec::new() } else { waits };
+        let held = !settled && (watched || !waits.is_empty());
+        record.waits.publish(waits);
+        record.state.set_background_work(held, now) && !held
+    }
+
+    /// Whether the thread waits on something now (ADR-078), read fresh from
+    /// every source, plus a card a subagent shows here: what holds a goal
+    /// (ADR-144).
+    fn thread_waits_now(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        let (waits, watched) = self.gather_waits(record, now);
+        let cards = record.open_waits();
+        watched || !waits.is_empty() || cards.shown_question || cards.shown_approval
+    }
+
+    /// The thread's waits from every source, and whether a pull request
+    /// watch holds it.
+    fn gather_waits(
+        &self,
+        record: &mut ThreadRecord,
+        now: DateTime<Utc>,
+    ) -> (Vec<rein_protocol::ThreadWait>, bool) {
         let thread_id = record.meta.thread_id.clone();
         let live = match &record.session {
             SessionSlot::Live { generation, .. } => Some(*generation),
@@ -22785,15 +22980,7 @@ impl Inner {
         if children > 0 {
             waits.push(rein_protocol::ThreadWait::Subagents { count: children });
         }
-        // A settled thread waits on nothing: the person said it is done, and
-        // its watches are ending.
-        let settled = record.state.is_settled();
-        if settled {
-            waits.clear();
-        }
-        let held = !settled && (watched || !waits.is_empty());
-        record.waits.publish(waits);
-        record.state.set_background_work(held, now) && !held
+        (waits, watched)
     }
 
     /// Works out which threads wait on their own (a watch, a mark, the
@@ -22984,13 +23171,20 @@ impl Inner {
         // only; the first tick checks everything.
         let slow_lane = self.ticks.fetch_add(1, Ordering::Relaxed) % QUIET_RECHECK_TICKS == 0;
         let epoch = self.quiet_epoch.load(Ordering::SeqCst);
+        // Held goals whose threads stopped waiting with nothing running
+        // (ADR-144): each gets its next turn once this pass is done.
+        let mut goals_due: Vec<ThreadId> = Vec::new();
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
+                self.spawn_held_goal_resumes(goals_due);
                 return;
             }
             let mut record = handle.lock().await;
             let now = self.now();
+            if self.held_goal_due(&mut record, now) {
+                goals_due.push(record.meta.thread_id.clone());
+            }
             if !after_restart && !slow_lane && record.is_quiet(now, epoch) {
                 #[cfg(test)]
                 self.quiet_skips.fetch_add(1, Ordering::Relaxed);
@@ -23038,6 +23232,7 @@ impl Inner {
         for thread_id in settled {
             self.fire_settle_hooks(&thread_id, false).await;
         }
+        self.spawn_held_goal_resumes(goals_due);
 
         self.sweep_settlement_if_due().await;
         self.compact_journal_if_due().await;

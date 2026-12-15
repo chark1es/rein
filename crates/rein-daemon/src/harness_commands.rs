@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rein_harness::commands::CommandSet;
 use rein_protocol::HarnessCommand;
 use rein_protocol::HarnessKind;
 
@@ -29,7 +30,7 @@ type Key = (HarnessKind, Option<PathBuf>);
 /// Lists harness commands, with a short cache.
 pub struct HarnessCommandService {
     catalog: Arc<dyn HarnessCatalog>,
-    cache: Mutex<HashMap<Key, (Instant, Vec<HarnessCommand>)>>,
+    cache: Mutex<HashMap<Key, (Instant, CommandSet)>>,
 }
 
 impl HarnessCommandService {
@@ -51,14 +52,21 @@ impl HarnessCommandService {
         harness: HarnessKind,
         workspace: Option<PathBuf>,
     ) -> Vec<HarnessCommand> {
+        self.list_set(harness, workspace).await.commands
+    }
+
+    /// [`Self::list`] with whether the harness's own CLI has `/goal`
+    /// (ADR-144), from the same read: the menu and a `/goal` the person
+    /// sends always agree on who drives the goal.
+    pub async fn list_set(&self, harness: HarnessKind, workspace: Option<PathBuf>) -> CommandSet {
         let key = (harness, workspace.clone());
-        if let Some((at, commands)) = self.lock().get(&key)
+        if let Some((at, set)) = self.lock().get(&key)
             && at.elapsed() < FRESH_FOR
         {
-            return commands.clone();
+            return set.clone();
         }
         let Some(adapter) = self.catalog.get(harness) else {
-            return Vec::new();
+            return CommandSet::default();
         };
         let detector = Arc::clone(&adapter);
         let install = tokio::task::spawn_blocking(move || detector.detect())
@@ -66,13 +74,16 @@ impl HarnessCommandService {
             .ok()
             .flatten();
         let Some(install) = install else {
-            return Vec::new();
+            return CommandSet::default();
         };
-        let commands = match adapter.list_commands(&install, workspace.as_deref()).await {
-            Ok(commands) => commands,
+        let set = match adapter
+            .list_command_set(&install, workspace.as_deref())
+            .await
+        {
+            Ok(set) => set,
             Err(error) => {
                 tracing::debug!(%error, ?harness, "harness did not list its commands");
-                Vec::new()
+                CommandSet::default()
             }
         };
         let mut cache = self.lock();
@@ -85,11 +96,11 @@ impl HarnessCommandService {
         {
             cache.remove(&oldest);
         }
-        cache.insert(key, (Instant::now(), commands.clone()));
-        commands
+        cache.insert(key, (Instant::now(), set.clone()));
+        set
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (Instant, Vec<HarnessCommand>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (Instant, CommandSet)>> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

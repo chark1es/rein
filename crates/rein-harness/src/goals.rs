@@ -21,6 +21,9 @@ pub enum NativeGoalReport {
     },
     /// The goal check found the goal not met yet and kept the agent working.
     NotMet {
+        /// The goal the check named (`[<objective>]: `); the daemon ignores
+        /// feedback for any other.
+        objective: String,
         /// The check's reason, when it gave one.
         reason: Option<String>,
     },

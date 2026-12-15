@@ -24,6 +24,24 @@ use std::path::{Path, PathBuf};
 use rein_protocol::{HarnessCommand, HarnessCommandKind};
 use serde_json::Value;
 
+/// What a harness lists for the `/` menu, and whether its own CLI has the
+/// `/goal` command (ADR-144).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandSet {
+    /// Every command and skill, without duplicates by invocation.
+    pub commands: Vec<HarnessCommand>,
+    /// Whether the CLI's built-in commands (not a project or personal
+    /// command file) include `/goal`.
+    pub native_goal: bool,
+}
+
+/// Whether a CLI's built-in command list has its own `/goal`.
+pub fn has_native_goal(builtin: &[HarnessCommand]) -> bool {
+    builtin
+        .iter()
+        .any(|command| command.invocation == "/goal" && command.kind == HarnessCommandKind::Command)
+}
+
 /// Most entries read from one folder, so a huge tree cannot stall a read.
 const MAX_ENTRIES_PER_ROOT: usize = 400;
 /// How much of a `SKILL.md` or command file is read for its frontmatter.

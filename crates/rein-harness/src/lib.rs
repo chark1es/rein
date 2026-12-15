@@ -1094,6 +1094,24 @@ pub trait Harness: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// [`Self::list_commands`], with whether the harness's own CLI has a
+    /// `/goal` command (ADR-144).
+    ///
+    /// That answer comes from the CLI's built-in list alone: a project or
+    /// personal command file named `goal` is listed in the menu but is not
+    /// the CLI's goal feature, so it never counts. Adapters whose CLI has no
+    /// goal feature keep this default.
+    async fn list_command_set(
+        &self,
+        install: &HarnessInstall,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<commands::CommandSet, HarnessError> {
+        Ok(commands::CommandSet {
+            commands: self.list_commands(install, workspace).await?,
+            native_goal: false,
+        })
+    }
+
     /// Reads how much is left on the account this harness's CLI is signed
     /// in to (ADR-064), asking the CLI without a prompt.
     ///

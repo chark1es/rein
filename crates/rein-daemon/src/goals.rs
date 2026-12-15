@@ -15,7 +15,14 @@
 //! Codex and OpenCode have goal features of their own, but each starts its
 //! continuation turns by itself, which rein's adapters do not attribute to a
 //! turn yet (only Claude Code reports a turn it started itself, ADR-078), so
-//! rein drives the loop for them (see ADR-144).
+//! rein drives the loop for them (see ADR-144). Native Codex and OpenCode
+//! goals are a follow-up.
+//!
+//! A goal waits with its thread: while the thread waits on something
+//! (ADR-078: a watched pull request, a `background_wait` task, a wake-up, a
+//! subagent, Claude's background work), a turn that ends counts nothing,
+//! starts nothing and never meets the goal. The turn the wait wakes, or one
+//! rein starts once it is released, drives the goal on.
 
 use chrono::{DateTime, Utc};
 use rein_harness::NativeGoalReport;
@@ -32,6 +39,37 @@ pub const BLOCKED_LINE: &str = "GOAL BLOCKED:";
 
 /// The most characters of a note kept on a goal.
 const NOTE_MAX: usize = 500;
+
+/// Whether a thread can have a goal: one a person works in, not a subagent's
+/// thread or a side chat, which answer to their thread.
+pub fn takes_goals(meta: &crate::journal::ThreadMeta) -> bool {
+    meta.parent_thread_id.is_none() && meta.subagent_id.is_none() && meta.side_chat_of.is_none()
+}
+
+/// A new goal identity.
+pub fn new_goal_id() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
+const GOAL_ITEM_PREFIX: &str = "item_goal_";
+
+/// The transcript id of a prompt rein writes for the goal `goal_id`: the
+/// prompt carries its goal's identity in the queue and in the transcript, so
+/// an obsolete one is never delivered and a client shows it as rein's.
+pub fn prompt_item_id(goal_id: &str) -> String {
+    format!(
+        "{GOAL_ITEM_PREFIX}{goal_id}_{}",
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// The goal a prompt rein wrote belongs to, or `None` for any other item.
+pub fn goal_of_item(item_id: &str) -> Option<&str> {
+    item_id
+        .strip_prefix(GOAL_ITEM_PREFIX)?
+        .split_once('_')
+        .map(|(goal_id, _)| goal_id)
+}
 
 /// Who would drive a goal on `harness`, or `None` when it has no goals.
 /// `native` is whether the harness lists its own `/goal` command.
@@ -71,6 +109,7 @@ pub fn check_objective(objective: &str) -> Result<String, String> {
 /// A new active goal.
 pub fn new_goal(objective: String, driver: GoalDriver, now: DateTime<Utc>) -> ThreadGoal {
     ThreadGoal {
+        id: Some(new_goal_id()),
         objective,
         status: GoalStatus::Active,
         driver,
@@ -98,12 +137,19 @@ pub fn halted(
     }
 }
 
-/// `goal` worked on again, with its turn count started over.
+/// `goal` worked on again under a new identity, with its turn count started
+/// over. A goal a restart halted keeps its count: the person did not stop
+/// it, so the cap still counts the turns it already had.
 pub fn resumed(goal: &ThreadGoal, now: DateTime<Utc>) -> ThreadGoal {
     ThreadGoal {
+        id: Some(new_goal_id()),
         status: GoalStatus::Active,
         halt: None,
-        turns: 0,
+        turns: if goal.halt == Some(GoalHalt::Restarted) {
+            goal.turns
+        } else {
+            0
+        },
         note: None,
         updated_at: now,
         ..goal.clone()
@@ -137,13 +183,33 @@ pub enum Verdict {
 }
 
 /// Reads the verdict line from the end of the agent's last message. Only the
-/// last non-empty line counts, so quoting the instruction mid-reply does not.
+/// last non-empty line counts, so quoting the instruction mid-reply does not,
+/// and only as prose: a line in a code block (fenced or indented) or wrapped
+/// in inline code is an example, not the agent's verdict. Bold still counts.
 pub fn verdict(reply: &str) -> Option<Verdict> {
-    let line = reply.lines().rev().find(|line| !line.trim().is_empty())?;
-    let line = line
-        .trim()
-        .trim_matches(|c: char| c == '*' || c == '`' || c == '_')
-        .trim();
+    let lines: Vec<&str> = reply.lines().collect();
+    let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    let raw = lines[last];
+    // An indented line is a code block in Markdown.
+    if raw.starts_with("    ") || raw.starts_with('\t') {
+        return None;
+    }
+    // A line inside a fence: an odd number of fence lines before it.
+    let fences = lines[..last]
+        .iter()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("```") || line.starts_with("~~~")
+        })
+        .count();
+    if fences % 2 == 1 {
+        return None;
+    }
+    let line = raw.trim();
+    if line.starts_with('`') {
+        return None;
+    }
+    let line = line.trim_matches(|c: char| c == '*' || c == '_').trim();
     if line.eq_ignore_ascii_case(MET_LINE) || line.eq_ignore_ascii_case("GOAL MET.") {
         return Some(Verdict::Met);
     }
@@ -151,7 +217,7 @@ pub fn verdict(reply: &str) -> Option<Verdict> {
     if head.eq_ignore_ascii_case(BLOCKED_LINE) {
         let reason = line[BLOCKED_LINE.len()..]
             .trim()
-            .trim_matches(|c: char| c == '*' || c == '`')
+            .trim_matches(|c: char| c == '*' || c == '_')
             .trim();
         return Some(Verdict::Blocked((!reason.is_empty()).then(|| clip(reason))));
     }
@@ -169,6 +235,12 @@ pub struct TurnOutcome<'a> {
     pub worked: bool,
     /// Whether a usage limit armed an automatic resume for this thread.
     pub resume_armed: bool,
+    /// Whether the thread waits on something now (ADR-078): a watched pull
+    /// request, a `background_wait` task, a wake-up, a subagent, or the
+    /// harness's own background work.
+    pub held: bool,
+    /// Whether the turn raised a failure row, though it ended normally.
+    pub failure: bool,
 }
 
 /// What happens to a goal after a turn.
@@ -178,13 +250,18 @@ pub struct AfterTurn {
     pub goal: ThreadGoal,
     /// The prompt for the next turn, when rein starts one now.
     pub next_prompt: Option<String>,
+    /// The thread waits on something, so the goal waits too: nothing was
+    /// counted, and the turn the wait wakes (or one rein starts once it is
+    /// released) drives it on.
+    pub held: bool,
 }
 
 /// The goal after a turn on its thread ended.
 ///
 /// `None` when the turn does not touch the goal: no goal, or one that is not
 /// active. Every turn that ends while a goal is active counts toward it,
-/// including a person's own message in the middle of the work.
+/// including a person's own message in the middle of the work, unless the
+/// thread waits on something: then the goal waits with it.
 pub fn after_turn(
     goal: &ThreadGoal,
     outcome: &TurnOutcome<'_>,
@@ -193,35 +270,54 @@ pub fn after_turn(
     if !goal.is_active() {
         return None;
     }
+    // A usage limit with a resume armed: the resumed turn goes on with the
+    // goal, so nothing changes now. Checked before the turn's status, since
+    // Claude reports its limit as a failed turn.
+    if outcome.resume_armed {
+        return None;
+    }
     let done = |goal: ThreadGoal| AfterTurn {
         goal,
         next_prompt: None,
+        held: false,
+    };
+    let hold = || AfterTurn {
+        goal: goal.clone(),
+        next_prompt: None,
+        held: true,
     };
     match goal.driver {
-        GoalDriver::Harness => Some(done(match outcome.status {
+        GoalDriver::Harness => Some(match outcome.status {
+            // The thread waits on background work Claude's goal check defers
+            // to: the goal is not met yet, whatever the turn said.
+            TurnStatus::Completed if outcome.held => return None,
             // The CLI held the turn open until its check passed: a turn that
-            // ended normally after the agent worked met the goal.
-            TurnStatus::Completed if outcome.worked => ThreadGoal {
-                status: GoalStatus::Met,
-                halt: None,
-                turns: goal.turns + 1,
-                updated_at: now,
-                ..goal.clone()
-            },
+            // ended normally with a reply after the agent worked met the goal
+            // (T3 Code's rule: a qualifying root reply and nothing in the
+            // background).
+            TurnStatus::Completed
+                if outcome.worked && !outcome.failure && !outcome.reply.trim().is_empty() =>
+            {
+                ThreadGoal {
+                    status: GoalStatus::Met,
+                    halt: None,
+                    turns: goal.turns + 1,
+                    updated_at: now,
+                    ..goal.clone()
+                }
+            }
             // Claude keeps the goal when a turn is stopped (T3 Code's rule):
             // the next message goes on with it.
             TurnStatus::Completed | TurnStatus::Interrupted => return None,
             TurnStatus::Failed => halted(goal, GoalStatus::Paused, GoalHalt::Failed, now),
-            TurnStatus::TokenLimit | TurnStatus::TurnLimit if outcome.resume_armed => return None,
             TurnStatus::TokenLimit | TurnStatus::TurnLimit => {
                 halted(goal, GoalStatus::Paused, GoalHalt::UsageLimit, now)
             }
-        })),
+        })
+        .map(done),
         GoalDriver::Rein => {
-            // A usage limit with a resume armed: the resumed turn goes on with
-            // the goal, so nothing changes now.
-            if outcome.resume_armed {
-                return None;
+            if outcome.held && outcome.status == TurnStatus::Completed {
+                return Some(hold());
             }
             let counted = ThreadGoal {
                 turns: goal.turns + 1,
@@ -229,6 +325,11 @@ pub fn after_turn(
                 ..goal.clone()
             };
             Some(match outcome.status {
+                // A turn that did nothing, or raised a failure while ending
+                // normally, would only repeat: pause rather than go on.
+                TurnStatus::Completed if !outcome.worked || outcome.failure => {
+                    done(halted(&counted, GoalStatus::Paused, GoalHalt::Failed, now))
+                }
                 TurnStatus::Completed => match verdict(outcome.reply) {
                     Some(Verdict::Met) => done(ThreadGoal {
                         status: GoalStatus::Met,
@@ -245,6 +346,7 @@ pub fn after_turn(
                     None => AfterTurn {
                         next_prompt: Some(continue_prompt(&counted)),
                         goal: counted,
+                        held: false,
                     },
                 },
                 // Stopping pauses a goal rein drives (as Codex's does).
@@ -292,11 +394,16 @@ pub fn after_report(
                 _ => Some(Some(new_goal(objective, GoalDriver::Harness, now))),
             }
         }
-        NativeGoalReport::NotMet { reason } => {
-            let goal = current.filter(|goal| goal.driver == GoalDriver::Harness)?;
+        NativeGoalReport::NotMet { objective, reason } => {
+            // Only the check of this goal while it is pursued: a met goal is
+            // not taken back, and feedback naming another objective (a
+            // project's own Stop hook) says nothing about it.
+            let goal = current.filter(|goal| {
+                goal.driver == GoalDriver::Harness
+                    && goal.is_active()
+                    && goal.objective == clip_objective(&objective)
+            })?;
             Some(Some(ThreadGoal {
-                status: GoalStatus::Active,
-                halt: None,
                 note: reason
                     .map(|reason| clip(&reason))
                     .or_else(|| goal.note.clone()),
@@ -349,6 +456,8 @@ mod tests {
             reply,
             worked: true,
             resume_armed: false,
+            held: false,
+            failure: false,
         }
     }
 
@@ -492,6 +601,7 @@ mod tests {
         let checked = after_report(
             Some(&set),
             NativeGoalReport::NotMet {
+                objective: "ship".into(),
                 reason: Some("tests fail".into()),
             },
             at(),
@@ -509,6 +619,112 @@ mod tests {
             after_report(Some(&rein), NativeGoalReport::Cleared, at()),
             None
         );
+    }
+
+    #[test]
+    fn a_verdict_in_a_code_example_does_not_count() {
+        // GPT P2: inline code and indented or fenced code are examples.
+        assert_eq!(verdict("End with this line:\n`GOAL MET`"), None);
+        assert_eq!(verdict("Like so:\n\n    GOAL BLOCKED: reason"), None);
+        assert_eq!(verdict("Like so:\n\tGOAL MET"), None);
+        assert_eq!(verdict("Example:\n```\nGOAL MET\n"), None);
+        assert_eq!(verdict("Example:\n```\nGOAL MET\n```"), None);
+        // Prose after a closed fence still counts, and so does bold.
+        assert_eq!(
+            verdict("```\ncargo test\n```\nAll green.\nGOAL MET"),
+            Some(Verdict::Met)
+        );
+        assert_eq!(verdict("__GOAL MET__"), Some(Verdict::Met));
+    }
+
+    #[test]
+    fn a_held_thread_holds_the_goal_without_counting_or_meeting_it() {
+        let held = TurnOutcome {
+            held: true,
+            ..outcome(TurnStatus::Completed, "pushed; waiting on CI\nGOAL MET")
+        };
+        let rein = new_goal("ship".into(), GoalDriver::Rein, at());
+        let step = after_turn(&rein, &held, at()).unwrap();
+        assert!(step.held);
+        assert_eq!(step.goal, rein, "a held turn changed the goal");
+        assert_eq!(step.next_prompt, None);
+        // Claude's goal is not met while its check defers to background work.
+        let claude = new_goal("ship".into(), GoalDriver::Harness, at());
+        assert_eq!(after_turn(&claude, &held, at()), None);
+    }
+
+    #[test]
+    fn an_empty_or_failing_turn_pauses_a_rein_goal() {
+        let goal = new_goal("ship".into(), GoalDriver::Rein, at());
+        let empty = TurnOutcome {
+            worked: false,
+            ..outcome(TurnStatus::Completed, "")
+        };
+        let paused = after_turn(&goal, &empty, at()).unwrap();
+        assert_eq!(paused.goal.status, GoalStatus::Paused);
+        assert_eq!(paused.goal.halt, Some(GoalHalt::Failed));
+        assert_eq!(paused.next_prompt, None);
+        let failing = TurnOutcome {
+            failure: true,
+            ..outcome(TurnStatus::Completed, "the tool crashed")
+        };
+        let paused = after_turn(&goal, &failing, at()).unwrap();
+        assert_eq!(paused.goal.halt, Some(GoalHalt::Failed));
+    }
+
+    #[test]
+    fn claudes_limit_reported_as_a_failed_turn_waits_for_the_armed_resume() {
+        // The parser reports Claude's usage limit as a limit, then a failed
+        // turn; with the resume armed the goal waits for it (GPT P1).
+        let goal = new_goal("ship".into(), GoalDriver::Harness, at());
+        let limited = TurnOutcome {
+            resume_armed: true,
+            ..outcome(TurnStatus::Failed, "")
+        };
+        assert_eq!(after_turn(&goal, &limited, at()), None);
+    }
+
+    #[test]
+    fn a_claude_goal_needs_a_reply_to_be_met() {
+        let goal = new_goal("ship".into(), GoalDriver::Harness, at());
+        let silent = outcome(TurnStatus::Completed, "  ");
+        assert_eq!(after_turn(&goal, &silent, at()), None);
+    }
+
+    #[test]
+    fn a_stop_hooks_feedback_never_takes_back_a_met_goal_or_another_objective() {
+        let mut goal = new_goal("ship".into(), GoalDriver::Harness, at());
+        let other = NativeGoalReport::NotMet {
+            objective: "lint".into(),
+            reason: Some("lint failed".into()),
+        };
+        assert_eq!(after_report(Some(&goal), other, at()), None);
+        goal.status = GoalStatus::Met;
+        let late = NativeGoalReport::NotMet {
+            objective: "ship".into(),
+            reason: Some("not yet".into()),
+        };
+        assert_eq!(after_report(Some(&goal), late, at()), None);
+    }
+
+    #[test]
+    fn a_goal_a_restart_halted_keeps_its_count_on_resume() {
+        let mut goal = new_goal("ship".into(), GoalDriver::Rein, at());
+        goal.turns = 7;
+        let restarted = halted(&goal, GoalStatus::Paused, GoalHalt::Restarted, at());
+        let resumed_goal = resumed(&restarted, at());
+        assert_eq!(resumed_goal.turns, 7);
+        assert_ne!(resumed_goal.id, goal.id, "a resume keeps the old identity");
+        let paused = halted(&goal, GoalStatus::Paused, GoalHalt::Paused, at());
+        assert_eq!(resumed(&paused, at()).turns, 0);
+    }
+
+    #[test]
+    fn a_goal_prompt_names_its_goal() {
+        let item = prompt_item_id("abc123");
+        assert_eq!(goal_of_item(&item), Some("abc123"));
+        assert_ne!(item, prompt_item_id("abc123"));
+        assert_eq!(goal_of_item("item_user_1"), None);
     }
 
     #[test]

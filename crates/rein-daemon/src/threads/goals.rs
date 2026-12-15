@@ -1,23 +1,28 @@
 //! Thread goals on the thread manager (ADR-144). The rules live in
 //! [`crate::goals`]; this is where they meet the record, the queue and the
 //! running turn.
+//!
+//! A goal and the prompt that starts it are one write: the prompt goes
+//! through the ordinary send path with the goal attached, so a refused send
+//! leaves the goal as it was. Every prompt rein writes for a goal carries the
+//! goal's identity in its transcript id, so a pause, a clear or a new goal
+//! drops the ones still queued and a promotion never delivers an obsolete one.
 
 use super::*;
 use crate::goals;
 use rein_harness::NativeGoalReport;
 use rein_protocol::{GoalCommand, GoalDriver, GoalHalt, GoalStatus, ThreadGoal};
 
-/// What a settled turn did to the thread's goal: the goal now, and the
-/// prompt for the turn rein starts next, if any.
+/// What a settled turn did to the thread's goal: the goal now, the prompt
+/// for the turn rein starts next, if any, and whether the goal waits with the
+/// thread.
 pub(super) type GoalStep = goals::AfterTurn;
 
-/// A prompt a `/goal` command delivers once the record lock is released.
-enum Delivery {
-    /// Nothing to send.
-    None,
-    /// Queue this text as the person's message.
-    Send(String),
-}
+/// How long a held goal's thread must stay released, with nothing running,
+/// before rein starts the goal's next turn itself. A wait that wakes the
+/// thread (a watched pull request, a wake-up) starts a turn of its own within
+/// moments; that turn drives the goal, and this one is never sent.
+pub(super) const GOAL_RESUME_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
 
 impl ThreadManager {
     /// Applies a `/goal` command to a thread (ADR-144) and answers with its
@@ -26,8 +31,9 @@ impl ThreadManager {
     /// `driver` is who would pursue a goal set now on this thread's harness
     /// (the caller asks the harness whether it has `/goal`), or `None` for a
     /// harness without goals. A new goal or a resume stops the running turn
-    /// first and starts the goal's own; a clear or a pause stops it only while
-    /// the goal is the work under way.
+    /// and starts the goal's own prompt ahead of anything queued; a clear or a
+    /// pause stops it only while the goal is the work under way, drops the
+    /// goal's queued prompts and cancels a usage-limit resume armed for it.
     pub async fn thread_goal(
         &self,
         thread_id: &ThreadId,
@@ -45,21 +51,15 @@ impl ThreadManager {
         if command == GoalCommand::Show {
             return Ok(current);
         }
-        if record.meta.parent_thread_id.is_some()
-            || record.meta.subagent_id.is_some()
-            || record.meta.side_chat_of.is_some()
-        {
+        if !goals::takes_goals(&record.meta) {
             return Err(refused(
                 "Goals are for a thread you work in. Subagents and side chats answer to their thread.",
             ));
         }
         let now = self.now();
-        let running = record
-            .active
-            .as_ref()
-            .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
-        let stop_running = running.is_some() && command.stops_running_turn(current.as_ref());
-        let (next, delivery) = match command {
+        let stop_running = record.active.is_some() && command.stops_running_turn(current.as_ref());
+        // What the command makes of the goal, and the prompt it sends with it.
+        let (next, prompt) = match command {
             GoalCommand::Show => unreachable!("answered above"),
             GoalCommand::Set { objective } => {
                 let driver = driver.ok_or_else(no_goals)?;
@@ -69,10 +69,7 @@ impl ThreadManager {
                     GoalDriver::Harness => format!("/goal {objective}"),
                     GoalDriver::Rein => goals::start_prompt(&objective),
                 };
-                (
-                    Some(goals::new_goal(objective, driver, now)),
-                    Delivery::Send(prompt),
-                )
+                (Some(goals::new_goal(objective, driver, now)), Some(prompt))
             }
             GoalCommand::Clear => {
                 let Some(goal) = current.as_ref() else {
@@ -80,13 +77,10 @@ impl ThreadManager {
                 };
                 // Claude's own goal is cleared in Claude too, or its Stop
                 // hook would keep checking it.
-                let delivery =
-                    if goal.driver == GoalDriver::Harness && goal.status != GoalStatus::Met {
-                        Delivery::Send("/goal clear".into())
-                    } else {
-                        Delivery::None
-                    };
-                (None, delivery)
+                let prompt = (goal.driver == GoalDriver::Harness
+                    && goal.status != GoalStatus::Met)
+                    .then(|| "/goal clear".to_owned());
+                (None, prompt)
             }
             GoalCommand::Pause => {
                 let goal = current.as_ref().ok_or_else(no_goal)?;
@@ -103,7 +97,7 @@ impl ThreadManager {
                         GoalHalt::Paused,
                         now,
                     )),
-                    Delivery::None,
+                    None,
                 )
             }
             GoalCommand::Resume => {
@@ -122,36 +116,157 @@ impl ThreadManager {
                 }
                 let resumed = goals::resumed(goal, now);
                 let prompt = goals::continue_prompt(&resumed);
-                (Some(resumed), Delivery::Send(prompt))
+                (Some(resumed), Some(prompt))
             }
         };
-        // The turn this command stops neither counts toward the new goal nor
-        // pauses it.
-        let skip = if stop_running {
-            running.as_ref().map(|(turn_id, _)| turn_id.clone())
-        } else {
-            None
-        };
-        let previous_goal = std::mem::replace(&mut record.meta.goal, next.clone());
-        let previous_skip = record.goal_skip_turn.clone();
-        if skip.is_some() {
-            record.goal_skip_turn = skip;
+
+        if let Some(prompt) = prompt {
+            drop(record);
+            // The prompt carries the goal it was written for; with no goal
+            // left (a clear), it carries the one it ends.
+            let goal_id = next
+                .as_ref()
+                .or(current.as_ref())
+                .and_then(|goal| goal.id.clone())
+                .unwrap_or_else(goals::new_goal_id);
+            // The goal and its prompt are one append: queued ahead of
+            // everything while a turn runs, or started now on an idle thread.
+            let accepted = self
+                .send_message_with_work(
+                    thread_id,
+                    prompt,
+                    Vec::new(),
+                    SendWork {
+                        mode: SendMode::Queue,
+                        item_id: Some(goals::prompt_item_id(&goal_id)),
+                        goal: Some(GoalDispatch {
+                            goal: next.clone(),
+                            only_when_idle: false,
+                        }),
+                        ..SendWork::default()
+                    },
+                )
+                .await?;
+            // The prompt waits behind the turn that ran when it was accepted:
+            // that turn stops now, so the goal's own prompt starts next.
+            if stop_running && accepted.queued_message_id.is_some() {
+                self.stop_named_turn(&handle, &accepted.turn_id).await?;
+            }
+            return Ok(next);
         }
-        if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+
+        // No prompt: a pause, or a clear rein needs no harness for.
+        let running = record
+            .active
+            .as_ref()
+            .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
+        let previous_goal = std::mem::replace(&mut record.meta.goal, next.clone());
+        let previous_queue = record.meta.queued.clone();
+        if record.drop_goal_prompts() {
+            record.note_queue_change();
+        }
+        // A usage-limit resume armed while the goal ran would start a paid
+        // turn for a goal the person paused or cleared. It is cancelled the
+        // way the person's own Cancel does (ledger first, under this lock,
+        // so a firing either claimed first or finds it gone), but without
+        // releasing a parked prompt: the stop below ends that turn.
+        let mut domain = Vec::new();
+        if record.scheduled_limit.is_some() {
+            if let Some(meter) = self.inner.meter.get()
+                && let Err(error) = meter.cancel_schedule(thread_id).await
+            {
+                record.meta.goal = previous_goal;
+                record.meta.queued = previous_queue;
+                return Err(ManagerError::Internal(format!(
+                    "the usage-limit resume could not be cancelled, so the goal was not changed: {error}"
+                )));
+            }
+            record.scheduled_limit = None;
+            record.resume_at = None;
+            if record.state.usage_paused() {
+                domain.push(ThreadEvent::LimitAutoResumeSet {
+                    auto_resume: false,
+                    at: now,
+                });
+            }
+        }
+        if let Err(error) = self.inner.emit(&mut record, domain, Vec::new()).await {
+            // The cancelled resume stays cancelled (as Cancel's does); the
+            // goal and its prompts are put back for the person to try again.
             record.meta.goal = previous_goal;
-            record.goal_skip_turn = previous_skip;
+            record.meta.queued = previous_queue;
+            record.note_queue_change();
             return Err(error);
         }
         drop(record);
-        if let Delivery::Send(text) = delivery {
-            // Queued behind the running turn, which is stopped next, so the
-            // goal's own turn starts as soon as it ends.
-            self.send_message(thread_id, text, Vec::new()).await?;
-        }
         if stop_running && let Some((turn_id, dispatch)) = running {
             self.stop_turn(handle, turn_id, dispatch).await?;
         }
         Ok(next)
+    }
+
+    /// Stops `turn_id` when it is still the thread's running turn.
+    async fn stop_named_turn(
+        &self,
+        handle: &ThreadHandle,
+        turn_id: &TurnId,
+    ) -> Result<(), ManagerError> {
+        let dispatch = {
+            let record = handle.lock().await;
+            record
+                .active
+                .as_ref()
+                .filter(|active| &active.turn_id == turn_id)
+                .map(|active| Arc::clone(&active.dispatch))
+        };
+        match dispatch {
+            Some(dispatch) => {
+                self.stop_turn(handle.clone(), turn_id.clone(), dispatch)
+                    .await
+            }
+            // It ended meanwhile; the goal's prompt starts after it anyway.
+            None => Ok(()),
+        }
+    }
+
+    /// Starts a held goal's next turn once its thread stopped waiting with
+    /// nothing running (ADR-144). A turn that started meanwhile already drives
+    /// the goal, so the send is refused then and nothing is sent twice.
+    async fn resume_held_goal(&self, thread_id: &ThreadId) {
+        let goal = {
+            let Ok(handle) = self.inner.handle(thread_id).await else {
+                return;
+            };
+            let record = handle.lock().await;
+            match record.meta.goal.clone() {
+                Some(goal) if goal.is_active() && goal.driver == GoalDriver::Rein => goal,
+                _ => return,
+            }
+        };
+        let goal_id = goal.id.clone().unwrap_or_else(goals::new_goal_id);
+        let sent = self
+            .send_message_with_work(
+                thread_id,
+                goals::continue_prompt(&goal),
+                Vec::new(),
+                SendWork {
+                    mode: SendMode::Queue,
+                    item_id: Some(goals::prompt_item_id(&goal_id)),
+                    automatic: true,
+                    goal: Some(GoalDispatch {
+                        goal: Some(goal),
+                        only_when_idle: true,
+                    }),
+                    ..SendWork::default()
+                },
+            )
+            .await;
+        match sent {
+            Ok(_) | Err(ManagerError::Conflict(_)) => {}
+            Err(error) => {
+                tracing::warn!(%thread_id, %error, "could not start a held goal's next turn");
+            }
+        }
     }
 }
 
@@ -159,6 +274,10 @@ impl Inner {
     /// What the turn `turn_id` that is settling now does to the thread's goal
     /// (ADR-144), read before the settlement takes the active turn. `None`
     /// when it does nothing.
+    ///
+    /// The turn a `/goal` command stopped, and a turn a shutdown ends, do
+    /// nothing: the first gives way to the goal's own prompt, and the second
+    /// is continued after the restart (ADR-117), where it counts once.
     pub(super) fn goal_after_turn(
         &self,
         record: &mut ThreadRecord,
@@ -166,31 +285,45 @@ impl Inner {
         domain: &[ThreadEvent],
         now: DateTime<Utc>,
     ) -> Option<GoalStep> {
-        if record.goal_skip_turn.as_ref() == Some(turn_id) {
-            record.goal_skip_turn = None;
+        if record.closed || record.goal_skip_turn.as_ref() == Some(turn_id) {
             return None;
         }
-        let goal = record.meta.goal.as_ref()?;
+        if !record.meta.goal.as_ref()?.is_active() {
+            return None;
+        }
         let status = domain.iter().rev().find_map(|event| match event {
             ThreadEvent::TurnCompleted { status, .. } => Some(*status),
             _ => None,
         })?;
+        let failure = domain
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::FailureRaised { .. }));
+        // The waits read now, from every source, not as the last commit
+        // published them: a turn that just watched a pull request waits.
+        let held = self.thread_waits_now(record, now);
+        let resume_armed = record
+            .scheduled_limit
+            .as_ref()
+            .is_some_and(|scheduled| scheduled.auto_resume);
         let active = record.active.as_ref()?;
         let reply = if active.text.trim().is_empty() {
             active.last_reply.as_str()
         } else {
             active.text.as_str()
         };
+        // The reply is redacted before a note is read from it, as the
+        // transcript is (ADR-151), so a blocked reason never stores a value
+        // the agent got from a secret card.
+        let reply = self.redact_for_goal(record, reply);
         let outcome = goals::TurnOutcome {
             status,
-            reply,
+            reply: &reply,
             worked: active.saw_work,
-            resume_armed: record
-                .scheduled_limit
-                .as_ref()
-                .is_some_and(|scheduled| scheduled.auto_resume),
+            resume_armed,
+            held,
+            failure,
         };
-        goals::after_turn(goal, &outcome, now)
+        goals::after_turn(record.meta.goal.as_ref()?, &outcome, now)
     }
 
     /// Stores a settled turn's goal step and queues the goal's next prompt
@@ -206,6 +339,7 @@ impl Inner {
         now: DateTime<Utc>,
     ) -> bool {
         let goes_on = step.goal.is_active();
+        let goal_id = step.goal.id.clone().unwrap_or_else(goals::new_goal_id);
         record.meta.goal = Some(step.goal);
         let Some(prompt) = step.next_prompt else {
             return goes_on;
@@ -229,7 +363,7 @@ impl Inner {
                 },
                 ceiling: None,
                 grant: None,
-                item_id: None,
+                item_id: Some(goals::prompt_item_id(&goal_id)),
                 automatic: true,
             });
             record.note_queue_change();
@@ -244,10 +378,147 @@ impl Inner {
         record: &mut ThreadRecord,
         report: NativeGoalReport,
     ) -> bool {
+        // Redacted whole, before anything is clipped or stored (ADR-151).
+        let report = match report {
+            NativeGoalReport::Set { objective } => NativeGoalReport::Set {
+                objective: self.redact_for_goal(record, &objective),
+            },
+            NativeGoalReport::Active { objective } => NativeGoalReport::Active {
+                objective: self.redact_for_goal(record, &objective),
+            },
+            NativeGoalReport::NotMet { objective, reason } => NativeGoalReport::NotMet {
+                objective: self.redact_for_goal(record, &objective),
+                reason: reason.map(|reason| self.redact_for_goal(record, &reason)),
+            },
+            NativeGoalReport::Paused { reason } => NativeGoalReport::Paused {
+                reason: reason.map(|reason| self.redact_for_goal(record, &reason)),
+            },
+            NativeGoalReport::Dropped { message } => NativeGoalReport::Dropped {
+                message: self.redact_for_goal(record, &message),
+            },
+            NativeGoalReport::Cleared => NativeGoalReport::Cleared,
+        };
         let Some(next) = goals::after_report(record.meta.goal.as_ref(), report, self.now()) else {
             return false;
         };
         record.meta.goal = next;
+        true
+    }
+
+    /// `text` with every value this thread's family got from a secret card,
+    /// and every 1Password value a running process holds, removed: what the
+    /// transcript shows (ADR-151).
+    fn redact_for_goal(&self, record: &ThreadRecord, text: &str) -> String {
+        match self.redactor.get() {
+            Some(redactor) => {
+                let scope = self.family_root(
+                    &record.meta.thread_id,
+                    record.meta.parent_thread_id.as_ref(),
+                );
+                redactor.redact_transcript_text(&scope, text)
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// Whether the tick should start a held goal's next turn now: the thread
+    /// stopped waiting at least [`GOAL_RESUME_GRACE`] ago with nothing
+    /// running or queued. Called under the record lock after the waits were
+    /// worked out.
+    pub(super) fn held_goal_due(&self, record: &mut ThreadRecord, now: DateTime<Utc>) -> bool {
+        if !record.goal_held {
+            return false;
+        }
+        let pursued = record
+            .meta
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.is_active() && goal.driver == GoalDriver::Rein);
+        if !pursued || record.closed {
+            record.goal_held = false;
+            record.goal_released_at = None;
+            return false;
+        }
+        let idle = record.active.is_none()
+            && record.meta.queued.is_empty()
+            && !record.state.usage_paused()
+            && record.scheduled_limit.is_none();
+        if !idle || self.thread_waits_now(record, now) {
+            record.goal_released_at = None;
+            return false;
+        }
+        let released_at = *record.goal_released_at.get_or_insert(now);
+        if now - released_at < GOAL_RESUME_GRACE {
+            return false;
+        }
+        record.goal_held = false;
+        record.goal_released_at = None;
+        true
+    }
+
+    /// Starts each held goal's next turn on its own task.
+    pub(super) fn spawn_held_goal_resumes(self: &Arc<Self>, threads: Vec<ThreadId>) {
+        for thread_id in threads {
+            let manager = ThreadManager {
+                inner: Arc::clone(self),
+            };
+            tokio::spawn(async move {
+                manager.resume_held_goal(&thread_id).await;
+            });
+        }
+    }
+
+    /// After a restart, an active goal rein drives with nothing left to
+    /// continue it (no turn the restart cut short, nothing queued or running,
+    /// no usage-limit pause) is paused with a halt that says rein restarted,
+    /// so the chip never reads active over an idle thread. Resuming it keeps
+    /// its turn count. Answers whether the goal changed.
+    pub(super) fn halt_goal_after_restart(
+        &self,
+        record: &mut ThreadRecord,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(goal) = record.meta.goal.as_ref() else {
+            return false;
+        };
+        let continues = record.meta.restart.interrupted.is_some()
+            || record.active.is_some()
+            || !record.meta.queued.is_empty()
+            || record.meta.parked.is_some()
+            || record.state.usage_paused();
+        if !goal.is_active() || goal.driver != GoalDriver::Rein || continues {
+            return false;
+        }
+        record.meta.goal = Some(goals::halted(
+            goal,
+            GoalStatus::Paused,
+            GoalHalt::Restarted,
+            now,
+        ));
+        true
+    }
+
+    /// When the person cancels a usage-limit resume while a goal rein drives
+    /// waits for it, nothing would go on with the goal: it is paused with the
+    /// limit as its reason instead of reading active over an idle thread.
+    /// Answers whether the goal changed.
+    pub(super) fn pause_goal_for_cancelled_resume(
+        &self,
+        record: &mut ThreadRecord,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(goal) = record.meta.goal.as_ref() else {
+            return false;
+        };
+        if !goal.is_active() || goal.driver != GoalDriver::Rein || record.active.is_some() {
+            return false;
+        }
+        record.meta.goal = Some(goals::halted(
+            goal,
+            GoalStatus::Paused,
+            GoalHalt::UsageLimit,
+            now,
+        ));
         true
     }
 }
