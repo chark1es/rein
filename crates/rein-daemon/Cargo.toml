@@ -66,6 +66,7 @@ tracing-subscriber.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -77,6 +78,7 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",

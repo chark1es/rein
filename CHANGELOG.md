@@ -7,6 +7,30 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **1Password references and private secret cards.** Write `op://vault/item/field` instead of a
+  token in an MCP server's environment variables or headers, or an ACP agent's environment: your
+  computer reads it with the 1Password CLI when that process starts and never stores the value.
+  It works with the 1Password app, a service account or a Connect server. **Settings → Secrets**
+  shows whether `op` is installed and signed in, and tests a reference. When an agent needs a
+  value only you have, it now asks in a private card in its thread, on any of your devices:
+  what you type travels end-to-end encrypted to a private file on that computer for a day, and
+  never into the thread, its history or the logs. If the agent prints a masked value, even split
+  across pieces or inside a tool's arguments, its thread family shows `[redacted]`; other threads
+  are left alone. A computer whose secret folder is not private keeps running with cards off, and
+  Settings → Secrets says why. The thread shows **Needs
+  input** while it waits, until the last card or question it waits on is answered, and a
+  subagent's card shows on its parent too, through a restart, a snooze and your phone's alerts. See
+  [docs/secrets.md](docs/secrets.md) (ADR-151).
+- **Watch and drive a computer's emulators, phones and Simulators beside a thread (Labs).** Turn on
+  **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
+  Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
+  screen live. Click to tap, drag to swipe and type while the screen has focus, with Back, Home,
+  Recent apps (and Rotate for emulators) in the tool bar; on the phone it is view and tap. iOS
+  Simulators are view-only for now, and watching or driving needs a device paired with terminal
+  access. The tab says which tools the computer is missing (adb, the Android Emulator,
+  Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
+  tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
+  tab is open. See [docs/devices.md](docs/devices.md).
 - **Workflows (Labs).** Chain agent turns, shell commands and questions for you in a TOML file in
   the daemon's `workflows` folder, then start it from **Settings → Tools → Workflows**, on a
   schedule, from a webhook or with `reind workflow run`. Each finished step is saved, so a restart

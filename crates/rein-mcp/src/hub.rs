@@ -1182,6 +1182,24 @@ impl McpHub {
             .filter(|record| secret_kind(&record.transport) == kind)
             .map(|record| record.transport.secrets())
             .unwrap_or_default();
+        // An `op://` value is kept as the reference and read when the server
+        // starts (ADR-151); one that 1Password could never read is refused
+        // now rather than at the first start.
+        let secrets = match input {
+            McpTransportInput::Stdio { env, .. } => env,
+            McpTransportInput::Http { headers, .. } | McpTransportInput::Sse { headers, .. } => {
+                headers
+            }
+        };
+        for secret in secrets {
+            if let Some(value) = secret.value.as_deref()
+                && crate::references::is_reference(value)
+            {
+                crate::references::OpReference::parse(value).map_err(|error| {
+                    HubError::Invalid(format!("\"{}\": {}", secret.name.trim(), error.reason()))
+                })?;
+            }
+        }
         Ok(match input {
             McpTransportInput::Stdio {
                 command,
@@ -3008,6 +3026,48 @@ mod tests {
                 .get(&record.transport.secrets()[0].secret_id)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// ADR-151: an `op://` value is stored as the reference; one 1Password
+    /// could never read is refused when it is saved.
+    #[tokio::test]
+    async fn op_references_are_kept_and_malformed_ones_refused() {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let hub = Arc::new(
+            McpHub::open(
+                HostId::new("host_a"),
+                Arc::new(MemoryRegistry::new()),
+                secrets.clone(),
+                UpstreamLimits::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let input = |value: &str| McpServerInput {
+            name: "vaulted".into(),
+            transport: McpTransportInput::Http {
+                url: "https://example.invalid/mcp".into(),
+                headers: vec![McpSecretInput {
+                    name: "Authorization".into(),
+                    value: Some(value.into()),
+                }],
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        };
+        let error = hub.upsert(input("op://Private/item")).await.unwrap_err();
+        assert!(error.to_string().contains("1Password reference"), "{error}");
+        hub.upsert(input("op://Private/GitHub/token"))
+            .await
+            .unwrap();
+        let record = hub.registry().get("vaulted").await.unwrap().unwrap();
+        assert_eq!(
+            secrets
+                .get(&record.transport.secrets()[0].secret_id)
+                .unwrap()
+                .as_deref(),
+            Some("op://Private/GitHub/token")
         );
     }
 

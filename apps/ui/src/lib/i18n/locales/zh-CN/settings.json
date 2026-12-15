@@ -1485,7 +1485,14 @@
     "workflows": "工作流",
     "workflowsHint": "从这台电脑的数据文件夹运行多步骤 TOML 工作流：代理、shell 命令以及需要你回答的问题，重启后会接着运行。",
     "workflowsOpen": "打开",
-    "workflowsOffNote": "只作用于这台电脑。关闭期间不会启动或推进任何运行，计划不会触发，Webhook 路径返回 404；进行中的运行会在重新开启后继续。"
+    "workflowsOffNote": "只作用于这台电脑。关闭期间不会启动或推进任何运行，计划不会触发，Webhook 路径返回 404；进行中的运行会在重新开启后继续。",
+    "devices": "设备",
+    "devicesSwitch": "模拟器和 Android 手机",
+    "devicesHint": "在线程的“设备”标签页中查看并操作这台电脑的设备。需要这台电脑上有 adb、Android 模拟器或 Xcode。",
+    "deviceAgents": "智能体可以使用设备",
+    "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出设备、截图、轻触、滑动和输入的工具。",
+    "devicesOffNote": "关闭后会停止所有设备画面，也不再运行任何设备工具。设备本身会继续运行。",
+    "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。"
   },
   "access": {
     "title": "共享与访问",

@@ -209,6 +209,26 @@ pub enum ServerFrame {
         /// Why.
         reason: crate::local_servers::TunnelCloseReason,
     },
+    /// This machine's Labs → **Devices** switch changed (ADR-153), on the
+    /// `hosts` topic.
+    DevicesEnabled {
+        /// Whether it is on.
+        enabled: bool,
+        /// Settings → Labs → **Agents can use devices**.
+        agent_tools: bool,
+        /// The change's number, as in
+        /// [`crate::devices::DevicesSettingsView::revision`].
+        #[ts(type = "number")]
+        revision: u64,
+    },
+    /// A device screen this connection watched stopped coming (ADR-153). Its
+    /// stream id is not reused on the connection.
+    DeviceStreamEnded {
+        /// The watch's stream id.
+        stream_id: u32,
+        /// Why.
+        reason: crate::devices::DeviceStreamEnd,
+    },
 }
 
 /// A device paired directly (LAN/tailnet) with this computer.
@@ -437,6 +457,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
+        /// This machine's Labs → **Devices** switch, from a daemon that
+        /// answers `Devices` requests and sends `device_frame` binary frames
+        /// (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
+        /// the `hosts` topic. An older daemon omits it, and clients show no
+        /// Device tab for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        devices: Option<bool>,
         /// This machine's load warnings (ADR-140); later changes come as
         /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
         /// that predates them omits it, and answers no `ForceStopAgent`.
@@ -467,6 +495,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<crate::MachineAppearance>", optional)]
         appearance: crate::MachineAppearance,
+        /// Whether this daemon reads `op://` references and opens secret
+        /// cards (ADR-151). An older daemon omits it, and Settings → Secrets
+        /// says to update it.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        secrets: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -622,6 +656,16 @@ pub enum ResponseBody {
     MachineAppearance {
         /// What is saved now.
         appearance: crate::MachineAppearance,
+    },
+    /// Whether this computer can read `op://` references (ADR-151).
+    SecretsStatus {
+        /// What the daemon found.
+        status: crate::SecretsStatus,
+    },
+    /// Whether one `op://` reference could be read; never its value.
+    SecretReferenceChecked {
+        /// The outcome.
+        check: crate::SecretReferenceCheck,
     },
     /// This machine's Labs switch for git actions.
     GitSettings {
@@ -1617,6 +1661,24 @@ pub enum ResponseBody {
         /// The binary stream id for this tunnel, unique on the connection.
         stream_id: u32,
     },
+    /// The devices (ADR-153).
+    Devices {
+        /// The list as this connection sees it.
+        view: crate::devices::DevicesView,
+    },
+    /// The Labs → Devices switches (ADR-153), answering `Devices`
+    /// `settings` and `set_settings`.
+    DevicesSettings {
+        /// The switches as this connection sees them.
+        settings: crate::devices::DevicesSettingsView,
+    },
+    /// A device's screen is being watched, answering `Devices` `watch`
+    /// (ADR-153). Stills arrive as `device_frame` binary frames on
+    /// `stream_id`.
+    DeviceWatch {
+        /// The binary stream id for this watch, unique on the connection.
+        stream_id: u32,
+    },
     /// The preview tunnel setting (ADR-158).
     PreviewTunnelSettings {
         /// The setting.
@@ -2188,6 +2250,27 @@ pub enum Event {
         parent_thread_id: ThreadId,
         /// Final view, including the result.
         subagent: SubagentView,
+    },
+    /// An agent asked for a secret in a private card (ADR-151).
+    ///
+    /// The card holds what the agent wrote, never a value. A card whose turn
+    /// ended without [`Event::SecretRequestResolved`] is no longer waiting.
+    SecretRequested {
+        /// Thread.
+        thread_id: ThreadId,
+        /// Turn that asked.
+        turn_id: TurnId,
+        /// The card.
+        request: crate::SecretRequest,
+    },
+    /// A secret card was answered, declined, cancelled or timed out.
+    SecretRequestResolved {
+        /// Thread.
+        thread_id: ThreadId,
+        /// The card's id.
+        request_id: String,
+        /// How it ended; never [`crate::SecretRequestStatus::Pending`].
+        status: crate::SecretRequestStatus,
     },
 }
 

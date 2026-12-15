@@ -243,7 +243,49 @@ impl AcpAgentService {
             return Err(not_found(id));
         };
         let fingerprint = spec_fingerprint(&spec);
-        let probe = probe_acp_agent(&spec).await;
+        // The probe starts the agent, so its `op://` values are read for it
+        // like for a session (ADR-151); the saved spec keeps the references.
+        let probe = if spec
+            .env
+            .values()
+            .any(|value| rein_mcp::references::is_reference(value))
+        {
+            match rein_mcp::references::OnePassword::shared()
+                .resolve_map(&spec.env)
+                .await
+            {
+                Ok(env) => {
+                    let mut resolved = spec.clone();
+                    resolved.env = env.values;
+                    // The values stay held while the probe runs, and what it
+                    // reports (an error may quote the agent's stderr) is
+                    // scrubbed of them before it is kept or shown.
+                    let mut probe = probe_acp_agent(&resolved).await;
+                    if let Some(error) = probe.error.as_mut() {
+                        *error = rein_mcp::references::live_values()
+                            .redact(error)
+                            .into_owned();
+                    }
+                    drop(env.guard);
+                    probe
+                }
+                Err(error) => AcpAgentProbe {
+                    id: spec.id.clone(),
+                    installed: resolve_acp_command(&spec.command).is_some(),
+                    path: None,
+                    version: None,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    efforts: Vec::new(),
+                    current_model: None,
+                    current_effort: None,
+                    error: Some(error.to_string()),
+                    resumes: false,
+                },
+            }
+        } else {
+            probe_acp_agent(&spec).await
+        };
         let mut agents = lock(&self.agents);
         let mut next = agents.clone();
         let Some(agent) = next.iter_mut().find(|agent| agent.spec.id == id) else {
@@ -548,6 +590,16 @@ fn validated(mut spec: AcpAgentSpec) -> Result<AcpAgentSpec, ProtoError> {
                 "Remove the control character.",
             ));
         }
+        // An `op://` value is read when the agent starts (ADR-151); one
+        // 1Password could never read is refused now.
+        if rein_mcp::references::is_reference(value)
+            && let Err(error) = rein_mcp::references::OpReference::parse(value)
+        {
+            return Err(invalid(
+                format!("the value of `{key}`: {}", error.reason()),
+                "Write it as op://vault/item/field.",
+            ));
+        }
     }
 
     Ok(spec)
@@ -684,6 +736,19 @@ mod tests {
         let mut bad_key = spec("demo");
         bad_key.env.insert("1BAD".into(), "x".into());
         assert!(validated(bad_key).is_err());
+
+        // ADR-151: a 1Password reference is kept as written; a malformed
+        // one is refused when it is saved.
+        let mut referenced = spec("demo");
+        referenced
+            .env
+            .insert("API_KEY".into(), "op://Private/Agent/key".into());
+        assert!(validated(referenced).is_ok());
+        let mut malformed = spec("demo");
+        malformed
+            .env
+            .insert("API_KEY".into(), "op://Private".into());
+        assert!(validated(malformed).is_err());
 
         let mut relative = spec("demo");
         relative.working_dir = AcpWorkingDir::FixedPath {

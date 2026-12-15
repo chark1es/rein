@@ -8,6 +8,7 @@ import type { AutoResumePolicy } from "./AutoResumePolicy";
 import type { BlobRange } from "./BlobRange";
 import type { DeviceId } from "./DeviceId";
 import type { DeviceInfo } from "./DeviceInfo";
+import type { DevicesRequest } from "./DevicesRequest";
 import type { DictationSettings } from "./DictationSettings";
 import type { DiffAgainst } from "./DiffAgainst";
 import type { ForgeAgentTarget } from "./ForgeAgentTarget";
@@ -42,6 +43,7 @@ import type { QueuedMessageId } from "./QueuedMessageId";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDraft } from "./ScheduleDraft";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
+import type { SecretAnswer } from "./SecretAnswer";
 import type { SkillConflictResolution } from "./SkillConflictResolution";
 import type { SkillDisabledAction } from "./SkillDisabledAction";
 import type { SkillManagedChoice } from "./SkillManagedChoice";
@@ -2490,8 +2492,28 @@ thread_id: ThreadId | null, } | { "type": "local_servers",
 /**
  * The operation.
  */
-request: LocalServersRequest, } | { "type": "set_machine_appearance", 
+request: LocalServersRequest, } | { "type": "devices", 
+/**
+ * The operation.
+ */
+request: DevicesRequest, } | { "type": "set_machine_appearance", 
 /**
  * The new look.
  */
-appearance: MachineAppearance, };
+appearance: MachineAppearance, } | { "type": "get_secrets_status" } | { "type": "check_secret_reference", 
+/**
+ * The reference, such as `op://vault/item/field`.
+ */
+reference: string, } | { "type": "answer_secret_request", 
+/**
+ * Thread the card is in.
+ */
+thread_id: ThreadId, 
+/**
+ * The card's [`crate::SecretRequest::request_id`].
+ */
+request_id: string, 
+/**
+ * Save the values, or decline.
+ */
+answer: SecretAnswer, };

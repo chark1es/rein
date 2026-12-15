@@ -1506,7 +1506,14 @@
     "workflows": "Workflows",
     "workflowsHint": "Run multi-step TOML workflows from this computer's data folder: agents, shell commands and questions for you, resumed after a restart.",
     "workflowsOpen": "Open",
-    "workflowsOffNote": "Applies to this computer only. While off, no run starts or moves on, schedules do not fire and webhook paths answer 404; runs in progress continue when you turn it back on."
+    "workflowsOffNote": "Applies to this computer only. While off, no run starts or moves on, schedules do not fire and webhook paths answer 404; runs in progress continue when you turn it back on.",
+    "devices": "Devices",
+    "devicesSwitch": "Simulators, emulators and Android phones",
+    "devicesHint": "Watch and drive this computer's devices from a thread's Device tab. Needs adb, the Android Emulator or Xcode here.",
+    "deviceAgents": "Agents can use devices",
+    "deviceAgentsHint": "Agents rein runs on this computer get tools to list devices, take screenshots, tap, swipe and type.",
+    "devicesOffNote": "Off stops every device screen and runs no device tools. Devices keep running.",
+    "devicesNotAdmin": "Only a device with admin access can change these."
   },
   "access": {
     "title": "Sharing & access",

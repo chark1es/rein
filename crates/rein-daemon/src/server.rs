@@ -84,6 +84,8 @@ pub struct AppState {
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
     /// This computer's colour (ADR-150).
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    /// Secret cards and their delivered files (ADR-151).
+    pub secret_requests: Arc<crate::secret_requests::SecretRequests>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
     /// The computer's name on disk and on rein-connect (ADR-141).
@@ -166,6 +168,8 @@ pub struct AppState {
     pub uptime: Arc<crate::uptime::UptimeTracker>,
     /// Dev servers threads started, and the preview tunnel setting (ADR-158).
     pub local_servers: Arc<crate::local_servers::LocalServerService>,
+    /// Simulators, emulators and Android phones (ADR-153).
+    pub device_hub: Arc<crate::devices::DeviceService>,
     /// Server boot time, for `/healthz`.
     pub started: Instant,
 }
@@ -1014,7 +1018,11 @@ async fn ws_handler(
         Some(protocol) => ws.protocols([protocol]),
         None => ws,
     };
-    upgrade.on_upgrade(move |socket| handle_socket(socket, state, SessionOrigin::local()))
+    // The token was checked above, on a loopback peer: the same trust
+    // boundary as an encrypted session (ADR-151).
+    upgrade.on_upgrade(move |socket| {
+        handle_socket(socket, state, SessionOrigin::local_authenticated())
+    })
 }
 
 /// Upgrades to the Noise-encrypted multipath transport.
@@ -1242,6 +1250,8 @@ struct Connection {
     /// The preview tunnels this connection opened and the thread whose
     /// dev servers it follows (ADR-158).
     local_servers: Arc<crate::local_servers::ConnectionServers>,
+    /// The device screens this connection watches (ADR-153).
+    devices: Arc<crate::devices::ConnectionDevices>,
 }
 
 impl Connection {
@@ -1725,6 +1735,7 @@ where
         thread_watch: Arc::default(),
         setup_client,
         local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+        devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1774,6 +1785,9 @@ where
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
+    // Ends this connection's device watches, and with the last watcher a
+    // device's capture loop (ADR-153).
+    connection.devices.close();
     // Detaching a socket never kills a terminal; it only removes this
     // connection's viewers so the PTY keeps running for the next attach.
     connection
@@ -1978,6 +1992,22 @@ impl Connection {
             return None;
         }
 
+        // Device tools can take seconds (ADR-153); answer from their own task.
+        if handlers::devices::defers_reply(&body) {
+            handlers::devices::spawn_deferred(
+                id,
+                body,
+                handlers::devices::Deferred {
+                    state: self.state.clone(),
+                    origin: self.origin.clone(),
+                    watches: Arc::clone(&self.devices),
+                    tx: self.tx.clone(),
+                    frame_limit: self.frame_limit(),
+                },
+            );
+            return None;
+        }
+
         // Adding a skills.sh package runs the skills CLI, which downloads;
         // answer it from its own task so this socket keeps serving frames.
         if let Some(host) = handlers::skills::defers_reply(&body) {
@@ -2078,6 +2108,21 @@ impl Connection {
                 });
                 return None;
             }
+            // A 1Password status probe or reference check can wait on an
+            // approval prompt; it answers from its own task (ADR-151).
+            Some(_) if handlers::secrets::defers_reply(&body) => {
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame = match handlers::secrets::handle_deferred(&state, body).await {
+                        Ok(body) => response_frame(id, body, frame_limit),
+                        Err(error) => error_frame(id, error),
+                    };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
             Some(_) if handlers::acp_agents::defers_reply(&body) => {
                 let state = self.state.clone();
                 let tx = self.tx.clone();
@@ -2160,11 +2205,13 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
+                            devices: Some(self.state.device_hub.settings().enabled),
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
+                            secrets: true,
                         })
                     }
                 }
@@ -3273,12 +3320,19 @@ impl Connection {
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error))),
                 }
             }
+            // A client says it drew a device still (ADR-153): an empty
+            // `device_frame` whose seq is the newest still it drew. Stream ids
+            // are this connection's own.
+            BinaryKind::DeviceFrame if frame.payload.is_empty() => {
+                self.devices.ack(frame.stream_id, frame.seq);
+                None
+            }
             other => Some(Outbound::Text(binary_error_frame(
                 seq,
                 ProtoError::new(
                     ProtoErrorCode::InvalidRequest,
                     format!("binary {other:?} frames are not accepted from clients"),
-                    "Clients send only pty_input, blob_chunk, tunnel_data and tunnel_ack; output is daemon-to-client",
+                    "Clients send only pty_input, blob_chunk, tunnel_data, tunnel_ack and an empty device_frame; output is daemon-to-client",
                 ),
             ))),
         }
@@ -4501,8 +4555,89 @@ mod tests {
             thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+            devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
         };
         (connection, rx)
+    }
+
+    /// ADR-151 (GPT P0): a secret answer is taken only over a Noise session
+    /// or this computer's loopback socket after its token was checked. Any
+    /// other unencrypted path is refused and the card keeps waiting.
+    #[tokio::test]
+    async fn a_secret_answer_needs_a_private_channel() {
+        let (_data, state, thread) = replay_fixture().await;
+        let field = rein_protocol::SecretRequestField {
+            name: "value".into(),
+            label: "Token".into(),
+            placeholder: None,
+            secret: true,
+        };
+        let value = ["prv", &"W8q".repeat(6)].concat();
+        let frame = |request_id: &str| {
+            serde_json::to_string(&ClientFrame {
+                id: 1,
+                body: ClientRequest::AnswerSecretRequest {
+                    thread_id: thread.clone(),
+                    request_id: request_id.into(),
+                    answer: rein_protocol::SecretAnswer::Save {
+                        values: rein_protocol::SecretValues(
+                            [("value".to_owned(), value.clone())].into(),
+                        ),
+                    },
+                },
+            })
+            .expect("frame")
+        };
+        let reply = |text: Option<String>| -> ServerFrame {
+            serde_json::from_str(&text.expect("a reply")).expect("server frame")
+        };
+        // Noise sessions are private too; they also need a paired device's
+        // scopes, which other tests cover.
+        assert!(SessionOrigin::secure([3; 32]).private_channel);
+        assert!(SessionOrigin::relay(None, Some([4; 32])).private_channel);
+        let origins = [
+            ("plain loopback", SessionOrigin::local(), false),
+            (
+                "desktop loopback",
+                SessionOrigin::local_authenticated(),
+                true,
+            ),
+        ];
+        for (index, (name, origin, accepted)) in origins.into_iter().enumerate() {
+            let request_id = format!("sr_{index}");
+            let mut waiting = state.secret_requests.register(
+                &thread,
+                None,
+                thread.clone(),
+                &request_id,
+                std::slice::from_ref(&field),
+            );
+            let (mut connection, _rx) = replay_connection(&state, 8);
+            connection.origin = origin;
+            let ServerFrame::Response { result, .. } =
+                reply(connection.handle_frame(&frame(&request_id)).await)
+            else {
+                panic!("{name}: not a response");
+            };
+            if accepted {
+                assert_eq!(result, Ok(ResponseBody::Ack), "{name}");
+                assert!(
+                    matches!(
+                        waiting.try_recv(),
+                        Ok(crate::secret_requests::Answered::Saved(_))
+                    ),
+                    "{name}"
+                );
+            } else {
+                let error = result.expect_err(name);
+                assert_eq!(error.code, ProtoErrorCode::Unauthorized, "{name}");
+                assert!(waiting.try_recv().is_err(), "{name}: the agent was woken");
+                assert!(
+                    state.secret_requests.is_waiting(&thread, &request_id),
+                    "{name}: the card stopped waiting"
+                );
+            }
+        }
     }
 
     /// A listener that accepts and holds every connection, for tunnels.
