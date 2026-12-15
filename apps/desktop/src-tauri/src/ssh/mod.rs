@@ -650,12 +650,13 @@ pub async fn ssh_pair_again(app: AppHandle, id: String) -> Result<String, Failur
             stage: Stage::Starting,
         };
         let offer = start_and_mint(&ssh, &target, &binary, &mut steps)?;
+        // Only the daemon this computer was added with (ADR-142).
+        let paired = store::paired_again(&computer, &offer.daemon_key, &offer.host, offer.port)?;
         let moved = offer.port != computer.remote_port || offer.host != computer.remote_host;
         edit_store(&app, |computers| {
             if let Some(stored) = computers.iter_mut().find(|stored| stored.id == computer.id) {
-                stored.daemon_key = offer.daemon_key.clone();
-                stored.remote_host = offer.host.clone();
-                stored.remote_port = offer.port;
+                stored.remote_host = paired.remote_host.clone();
+                stored.remote_port = paired.remote_port;
             }
         })?;
         if moved

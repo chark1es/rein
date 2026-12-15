@@ -133,6 +133,10 @@
       "title": "rein no pudo leer las claves de este ordenador",
       "hint": "Puede que el llavero esté bloqueado o que rein no tenga permiso para leerlo. No se ha revocado ni eliminado nada. Desbloquéalo y vuelve a intentarlo."
     },
+    "daemon_changed": {
+      "title": "Responde otro rein en ese ordenador",
+      "hint": "Su clave no es la que tenía al añadir el ordenador, así que rein no se emparejó con él. Elimina el ordenador y vuelve a añadirlo."
+    },
     "other": {
       "title": "Algo salió mal",
       "hint": "Detalles explica qué."

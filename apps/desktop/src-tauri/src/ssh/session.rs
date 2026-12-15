@@ -76,10 +76,7 @@ mod tests {
         let ssh = dir.join("ssh");
         std::fs::write(
             &ssh,
-            format!(
-                "#!/bin/sh\necho $$ >> '{}'\nexec sleep 30\n",
-                log.display()
-            ),
+            format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 30\n", log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();

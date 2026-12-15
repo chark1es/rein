@@ -133,6 +133,10 @@
       "title": "rein couldn't read this computer's keys",
       "hint": "Your keychain may be locked, or rein wasn't allowed to read it. Nothing was revoked or removed. Unlock it, then try again."
     },
+    "daemon_changed": {
+      "title": "A different rein answers on that computer",
+      "hint": "Its key isn't the one this computer was added with, so rein didn't pair with it. Remove the computer, then add it again."
+    },
     "other": {
       "title": "Something went wrong",
       "hint": "Details says what."

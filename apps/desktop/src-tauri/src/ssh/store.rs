@@ -105,6 +105,34 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
+/// `computer` after Pair again minted a pairing on the daemon whose Noise key
+/// is `daemon_key`, now at `host`:`port`.
+///
+/// The keys this desktop paired with the computer are on the ledger under its
+/// destination and daemon key (ADR-142). A daemon with another key is a
+/// different rein (a second service, or a reset data folder): taking its key
+/// would leave the first daemon's keys out of reach, never revoked or shown,
+/// so it is refused and nothing changes. The person removes the computer,
+/// which revokes what it can, and adds it again.
+pub fn paired_again(
+    computer: &SshComputer,
+    daemon_key: &str,
+    host: &str,
+    port: u16,
+) -> Result<SshComputer, super::errors::Failure> {
+    if !computer.daemon_key.eq_ignore_ascii_case(daemon_key) {
+        return Err(super::errors::Failure::new(
+            super::errors::FailureKind::DaemonChanged,
+            "",
+        ));
+    }
+    Ok(SshComputer {
+        remote_host: host.to_owned(),
+        remote_port: port,
+        ..computer.clone()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +165,51 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "private: {mode:o}");
         }
+    }
+
+    #[test]
+    fn pair_again_keeps_every_key_reachable_and_refuses_another_daemon() {
+        use super::super::errors::FailureKind;
+        use super::super::ledger;
+        let dir = tempfile::tempdir().unwrap();
+        let path = ledger::ledger_path(dir.path());
+        let added = computer("0123456789abcdef");
+        let of = |computer: &SshComputer| -> Vec<String> {
+            ledger::keys(
+                &path,
+                ledger::Computer {
+                    target: &computer.target,
+                    daemon_key: &computer.daemon_key,
+                },
+            )
+            .unwrap()
+        };
+        // The key this desktop paired with the daemon it was added with.
+        let paired = "cd".repeat(32);
+        ledger::record(
+            &path,
+            ledger::Computer {
+                target: &added.target,
+                daemon_key: &added.daemon_key,
+            },
+            &paired,
+            1,
+        )
+        .unwrap();
+
+        // The same daemon, moved to another port: kept, and its keys with it.
+        let moved = paired_again(&added, &"AB".repeat(32), "127.0.0.1", 48123).unwrap();
+        assert_eq!(
+            (moved.remote_port, moved.daemon_key.as_str()),
+            (48123, added.daemon_key.as_str())
+        );
+        assert_eq!(of(&moved), [paired.clone()]);
+
+        // Another daemon answers there now: refused, so nothing it holds
+        // drops out of `keys`, revoke and Remove.
+        let refused = paired_again(&added, &"ef".repeat(32), "127.0.0.1", 47800).unwrap_err();
+        assert_eq!(refused.kind, FailureKind::DaemonChanged);
+        assert_eq!(of(&added), [paired]);
     }
 
     #[test]

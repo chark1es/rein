@@ -53,6 +53,10 @@ pub enum FailureKind {
     /// a key in the OS keychain) could not be read: nothing was changed, so
     /// a revoke is never skipped on a bad read. Trying again may work.
     KeysUnreadable,
+    /// Pair again reached a rein with another key than the one this computer
+    /// was added with: a different daemon answers there, and the keys paired
+    /// with the first one could no longer be revoked through this row.
+    DaemonChanged,
     /// Anything else; `detail` says what.
     Other,
 }
