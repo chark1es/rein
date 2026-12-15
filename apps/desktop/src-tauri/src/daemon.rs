@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 
@@ -463,13 +463,16 @@ pub async fn bootstrap(app: AppHandle) {
         endpoint.ws_url
     ));
 
-    let Some(window) = app.get_webview_window("main") else {
+    let (Some(window), Some(view)) = (
+        crate::main_view::window(&app),
+        crate::main_view::webview(&app),
+    ) else {
         diagnostics::warn("the main window is missing; not loading the UI");
         return;
     };
 
-    let url = ui_url(&app, &window, &endpoint);
-    if let Err(error) = window.navigate(url) {
+    let url = ui_url(&app, &view, &endpoint);
+    if let Err(error) = view.navigate(url) {
         diagnostics::warn(&format!(
             "could not load the UI at the daemon endpoint: {error}"
         ));
@@ -1117,8 +1120,8 @@ async fn wait_for_health(port: u16, timeout: Duration) -> bool {
 
 /// Builds `index.html?daemon=<ws_url>&token=<token>` on top of the shell's own
 /// origin, so the UI keeps loading from `frontendDist` and keeps its CSP.
-fn ui_url(app: &AppHandle, window: &WebviewWindow, endpoint: &DaemonEndpoint) -> tauri::Url {
-    let mut url = base_url(app, window);
+fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::Url {
+    let mut url = base_url(app, view);
     // Keep the root path: the UI's router treats `/` as the inbox and would
     // render a placeholder for `/index.html`. Both the Tauri asset protocol and
     // Vite serve `index.html` at `/`.
@@ -1137,8 +1140,8 @@ fn ui_url(app: &AppHandle, window: &WebviewWindow, endpoint: &DaemonEndpoint) ->
     url
 }
 
-fn base_url(app: &AppHandle, window: &WebviewWindow) -> tauri::Url {
-    if let Ok(url) = window.url() {
+fn base_url(app: &AppHandle, view: &Webview) -> tauri::Url {
+    if let Ok(url) = view.url() {
         if url.scheme() != "about" {
             return url;
         }

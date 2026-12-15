@@ -20,6 +20,10 @@
 //!    exit request during an update's handoff to the installer is deferred
 //!    (`lifecycle`).
 
+mod browser;
+#[cfg(any(target_os = "macos", windows))]
+mod browser_capture;
+mod browser_url;
 mod commands;
 mod control;
 mod daemon;
@@ -31,6 +35,7 @@ mod leftovers;
 mod legacy;
 mod lifecycle;
 mod log_file;
+mod main_view;
 mod platform;
 mod port_forward;
 mod preview;
@@ -60,7 +65,7 @@ pub use updates::UpdateState;
 fn stop_daemon_then_exit(handle: &tauri::AppHandle, code: i32) -> bool {
     // The person asked to quit: the window goes now, the process follows
     // within the stop budget.
-    if let Some(window) = handle.get_webview_window("main") {
+    if let Some(window) = main_view::window(handle) {
         let _ = window.hide();
     }
     let app = handle.clone();
@@ -159,7 +164,16 @@ pub fn run() {
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_opener::init())
+        // No click handler injected into pages: it would run in every
+        // webview, browser tabs too, and cancel their `target="_blank"` links
+        // before asking for a permission tabs lack (ADR-148). The main view
+        // hands its own new-window links to the opener itself
+        // (`installExternalLinks` in the view).
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_deep_link::init())
         // The OS notification channel. Clicks come back through
         // `rein://notification-click` below.
@@ -185,6 +199,7 @@ pub fn run() {
         .manage(Quitting::default())
         .manage(preview::PreviewStore::default())
         .manage(port_forward::Forwards::default())
+        .manage(browser::Browsers::default())
         .manage(remote_updates::RemoteUpdates::default())
         .manage(ssh::SshState::default())
         // A prepared preview gets its own origin, because a `srcdoc` frame
@@ -193,7 +208,8 @@ pub fn run() {
             let store = context.app_handle().state::<preview::PreviewStore>();
             preview::respond(&store, &request)
         })
-        .invoke_handler(tauri::generate_handler![
+        // Commands answer the main view only, never a browser tab (ADR-148).
+        .invoke_handler(main_view::only_main(tauri::generate_handler![
             commands::daemon_endpoints,
             commands::own_daemon,
             commands::open_external,
@@ -238,7 +254,19 @@ pub fn run() {
             ssh::ssh_keys,
             ssh::ssh_key_record,
             ssh::ssh_key_revoked,
-        ])
+            browser::browser_capabilities,
+            browser::browser_open,
+            browser::browser_layout,
+            browser::browser_navigate,
+            browser::browser_go,
+            browser::browser_reload,
+            browser::browser_focus,
+            browser::browser_eval,
+            browser::browser_screenshot,
+            browser::browser_close,
+            browser::browser_close_all,
+            browser::browser_policy,
+        ]))
         .setup(move |app| {
             let handle = app.handle().clone();
             diagnostics::init(&handle);
@@ -262,7 +290,7 @@ pub fn run() {
             // Windows and Linux draw their own title bar (ADR-131); the window
             // is still hidden here, so the native frame never shows. macOS
             // watches presses so its drag regions can move the window.
-            if let Some(window) = handle.get_webview_window("main") {
+            if let Some(window) = main_view::window(&handle) {
                 if let Err(error) = window_chrome::apply(&window) {
                     diagnostics::warn(&format!("could not set the window frame: {error}"));
                 }
@@ -315,14 +343,18 @@ pub fn run() {
                     // here, and a sign-in callback must not land behind a
                     // hidden window.
                     tray::show_main(&deep_link_handle);
-                    if let Some(window) = deep_link_handle.get_webview_window("main") {
-                        let urls: Vec<String> = event
-                            .urls()
-                            .into_iter()
-                            .map(|url| url.to_string())
-                            .collect();
-                        let _ = window.emit("rein://deep-link", urls);
-                    }
+                    // To the main view alone: a sign-in callback carries a
+                    // code no browser tab may hear (ADR-148).
+                    let urls: Vec<String> = event
+                        .urls()
+                        .into_iter()
+                        .map(|url| url.to_string())
+                        .collect();
+                    let _ = deep_link_handle.emit_to(
+                        tauri::EventTarget::webview(main_view::MAIN),
+                        "rein://deep-link",
+                        urls,
+                    );
                 });
 
                 // The notification plugin reports a tap here; the view opens
@@ -333,11 +365,15 @@ pub fn run() {
                     if action.action_id() != "tap" {
                         return;
                     }
-                    if let Some(window) = notification_handle.get_webview_window("main") {
+                    if let Some(window) = main_view::window(&notification_handle) {
                         let _ = window.show();
                         let _ = window.unminimize();
                         let _ = window.set_focus();
-                        let _ = window.emit("rein://notification-click", action.clone());
+                        let _ = notification_handle.emit_to(
+                            tauri::EventTarget::webview(main_view::MAIN),
+                            "rein://notification-click",
+                            action.clone(),
+                        );
                     }
                 }) {
                     diagnostics::warn(&format!(
@@ -373,6 +409,9 @@ pub fn run() {
         // old daemon. The updater's own relaunch (`RESTART_EXIT_CODE`) cannot
         // be prevented and is not asked to be.
         RunEvent::ExitRequested { code, api, .. } => {
+            // Browser tabs go first, so the window's state is saved for a
+            // plain webview window (ADR-148).
+            browser::close_all(handle, &handle.state::<browser::Browsers>());
             let restart = code == Some(tauri::RESTART_EXIT_CODE);
             match handle.state::<Quitting>().on_exit_requested(restart) {
                 lifecycle::ExitStep::Proceed => {}

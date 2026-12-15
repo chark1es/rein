@@ -29,6 +29,25 @@ import { useFrontClient, useThreadServers } from "./serversStore";
 export const SERVER_FRAME_SANDBOX =
   "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads";
 
+/**
+ * Where the frame loads: the server's address, at the page a link named.
+ * The route is a path on the server, never an address of its own: one that
+ * starts `//` or `/\` would otherwise name another site, so it is put after
+ * the server's origin, and anything that still lands elsewhere loads the
+ * server's own page.
+ */
+export function serverFrameUrl(server: ServerPreview): string {
+  if (!server.route) return server.url;
+  try {
+    const origin = new URL(server.url).origin;
+    const route = /^[/?#]/.test(server.route) ? server.route : `/${server.route}`;
+    const url = new URL(`${origin}${route}`);
+    return url.origin === origin ? url.href : server.url;
+  } catch {
+    return server.url;
+  }
+}
+
 /** The page and Reload a forwarded frame last opened a live forward for. */
 type Resolved = { page: string; revision: number; error: string | null };
 
@@ -83,7 +102,13 @@ export function ServerPage({
     serverPreview(client, threadId, stored, plan)
       .then((next) => {
         if (!current) return;
-        if (next.url !== stored.url) updateServerPreview(threadId, label, next);
+        if (next.url !== stored.url) {
+          updateServerPreview(
+            threadId,
+            label,
+            stored.route ? { ...next, route: stored.route } : next,
+          );
+        }
         setResolved({ page, revision, error: null });
       })
       .catch((caught) => {
@@ -116,7 +141,7 @@ export function ServerPage({
         className="q-pv-frame"
         title={title}
         sandbox={SERVER_FRAME_SANDBOX}
-        src={server.url}
+        src={serverFrameUrl(server)}
       />
     );
   }
@@ -154,7 +179,7 @@ export function ServerPage({
       className="q-pv-frame"
       title={title}
       sandbox={SERVER_FRAME_SANDBOX}
-      src={server.url}
+      src={serverFrameUrl(server)}
     />
   );
 }

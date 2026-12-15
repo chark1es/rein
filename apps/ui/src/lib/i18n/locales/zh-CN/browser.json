@@ -1,0 +1,113 @@
+{
+  "tab": "浏览器",
+  "tabs": "浏览器标签页",
+  "newTab": "新标签页",
+  "untitled": "新标签页",
+  "closeTab": "关闭 {{title}}",
+  "agentTab": "智能体的标签页",
+  "back": "后退",
+  "forward": "前进",
+  "reload": "重新加载",
+  "address": "地址",
+  "addressPlaceholder": "localhost:5173 或 example.com",
+  "frame": "{{title}} 中的页面",
+  "addressError": {
+    "notAddress": "请输入地址，例如 localhost:5173 或 example.com。浏览器不提供搜索。",
+    "scheme": "标签页只打开网页：http 和 https 地址。",
+    "full": "请先关闭一个标签页。最多可同时打开 12 个。"
+  },
+  "viewport": {
+    "label": "视口：{{name}}",
+    "title": "视口",
+    "fill": "填满面板",
+    "phone": "手机",
+    "tablet": "平板",
+    "desktop": "桌面",
+    "size": "{{width}} × {{height}}"
+  },
+  "pick": {
+    "start": "选取元素",
+    "picking": "在页面中点击一个元素。按 Esc 取消。",
+    "cancel": "取消",
+    "added": "已将该元素加入草稿。",
+    "failed": "无法选取该元素。请重新加载页面后再试。",
+    "draft": {
+      "heading": "{{url}} 上的一个元素：",
+      "headingTitled": "“{{title}}”（{{url}}）上的一个元素：",
+      "element": "元素",
+      "name": "名称",
+      "text": "文本",
+      "box": "位置",
+      "viewport": "视口大小"
+    }
+  },
+  "annotate": {
+    "start": "在截图上标注",
+    "failed": "无法截取页面。请重新加载后再试。"
+  },
+  "computerChanged": "截图完成前另一台电脑切换到了前台，因此没有添加任何内容。请重试。",
+  "agent": {
+    "using": "{{harness}} 正在使用此标签页。",
+    "usingUnnamed": "智能体正在使用此标签页。",
+    "take": "接管",
+    "yours": "现在由你控制。{{harness}} 正在等待。",
+    "yoursUnnamed": "现在由你控制。智能体正在等待。",
+    "give": "交还",
+    "lock": "{{harness}} 正在使用此标签页",
+    "lockUnnamed": "智能体正在使用此标签页"
+  },
+  "empty": {
+    "title": "打开一个页面",
+    "body": "在上方输入地址。这里的 localhost 指的是该线程所在的电脑 {{computer}}，无论你在哪里。",
+    "bodyLocal": "在上方输入地址，例如 localhost:5173 或 example.com。",
+    "servers": "此线程的服务器"
+  },
+  "problem": {
+    "retry": "重试",
+    "scheme": {
+      "title": "不是网页",
+      "body": "标签页只打开 http 和 https 页面。文件和其他类型的链接不会在这里打开。"
+    },
+    "app_origin": {
+      "title": "该地址属于 rein",
+      "body": "标签页从不打开 rein 自己的页面，因此网页永远无法访问应用。"
+    },
+    "invalid": {
+      "title": "不是有效地址",
+      "body": "请检查地址后再试。"
+    },
+    "private": {
+      "title": "该地址位于这台电脑的网络中",
+      "body": "此线程运行在 {{computer}} 上，因此它的标签页不会打开这台电脑自身网络中的地址。"
+    },
+    "private_storage": {
+      "title": "无法在此打开智能体的标签页",
+      "body": "这台电脑无法确保智能体的标签页不保存任何数据，因此不会打开它。"
+    },
+    "unreachable": {
+      "title": "无法在此打开 localhost:{{port}}",
+      "notListed": "localhost:{{port}} 不是此线程在 {{computer}} 上的服务器。其他设备上的标签页和智能体的标签页只能连接该线程启动的服务器，它们列在“预览”标签页中。",
+      "noList": "{{computer}} 没有列出此线程的服务器。它可能需要更新 rein，或者已离线。",
+      "https": "另一台电脑的 localhost 在这里只能通过 http 打开。请改用 http://localhost:{{port}}。",
+      "computerGone": "此线程的电脑已不再连接。请重新连接后再试。"
+    },
+    "form": {
+      "title": "未能打开 localhost:{{port}}",
+      "body": "该页面直接发送到了 localhost:{{port}}。rein 会通过线程的隧道重新发送链接，但无法重新提交表单。请从地址栏打开 localhost:{{port}}，然后在那里提交表单。"
+    },
+    "failed": {
+      "title": "页面未能打开"
+    }
+  },
+  "unsupported": {
+    "linuxTitle": "浏览器目前需要 macOS 或 Windows",
+    "linuxBody": "在 Linux 上，桌面应用暂时无法把页面放进面板。线程的开发服务器仍可在“预览”标签页中打开。",
+    "webTitle": "浏览器在桌面应用中",
+    "webBody": "标签页、元素选取和智能体访问需要 macOS 或 Windows 上的 rein 桌面应用。在这里，“预览”标签页会列出线程的开发服务器，手机应用可以打开它们。",
+    "openPreview": "打开预览"
+  },
+  "demo": {
+    "title": "演示页面",
+    "body": "演示模式不会加载真实网站。在桌面应用中，这个地址会真正打开。"
+  }
+}

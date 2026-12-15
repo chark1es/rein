@@ -1,5 +1,6 @@
 import "i18next";
 
+import type enBrowser from "./locales/en/browser.json";
 import type enCommands from "./locales/en/commands.json";
 import type enCommon from "./locales/en/common.json";
 import type enComposer from "./locales/en/composer.json";
@@ -28,6 +29,7 @@ declare module "i18next" {
   interface CustomTypeOptions {
     defaultNS: "common";
     resources: {
+      browser: typeof enBrowser;
       common: typeof enCommon;
       commands: typeof enCommands;
       composer: typeof enComposer;

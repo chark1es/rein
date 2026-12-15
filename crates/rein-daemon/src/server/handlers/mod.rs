@@ -14,6 +14,7 @@ use crate::server::Connection;
 pub(super) mod account_limits;
 pub(super) mod acp_agents;
 pub(super) mod alerts;
+pub(super) mod browser;
 pub(super) mod connect_sign_in;
 pub(super) mod devices;
 pub(super) mod forge;
@@ -126,6 +127,7 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     LocalServers => local_servers,
+    Browser => browser,
     Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,

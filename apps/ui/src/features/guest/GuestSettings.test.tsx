@@ -16,11 +16,15 @@ const { request, client } = vi.hoisted(() => {
       devicesSwitches: null,
       onDevicesSwitchesChanged: () => () => undefined,
       onSessionEnd: () => () => undefined,
+      onBrowserAgentChanged: () => () => undefined,
+      // The agent browser switch reads its setting again on every reconnect.
+      onReady: () => () => undefined,
     },
   };
 });
 
 vi.mock("@/lib/store/appStore", () => ({
+  // The agent browser switch (ADR-148) follows the client in front.
   getClient: () => client,
   onClientChange: () => () => undefined,
   getState: () => ({ localHostId: "atlas" }),
@@ -79,6 +83,13 @@ beforeEach(() => {
       }
       if (body.type === "skills_conflicts") {
         return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
+      }
+      if (body.type === "browser" && body.request?.type === "get_settings") {
+        return Promise.resolve({
+          type: "browser_settings",
+          settings: { agent_access: false },
+          editable: true,
+        });
       }
       if (body.type !== "mcp") throw new Error(`unexpected request ${body.type}`);
       switch (body.request?.type) {

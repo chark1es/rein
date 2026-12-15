@@ -20,6 +20,21 @@ All notable changes to rein are recorded here. The format follows
   enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. A rein
   service you set up there on another port or data folder is restarted as you set it up, and
   demo mode opens no tunnel. Linux and macOS computers. See docs/computers.md (ADR-142).
+- **A real browser beside the thread.** The desktop app on macOS and Windows has a **Browser** tab in
+  the right panel: tabs, an address bar, back, forward and reload, and Phone, Tablet and Desktop
+  viewports. `localhost` means the thread's computer, so a dev server on another computer opens
+  through the preview tunnel. **Pick an element** adds it to your draft with a picture of it, and
+  **Draw on a screenshot** opens the drawing editor on a capture of the page. Pages keep their own
+  cookies and storage and can never reach rein. `localhost` links in messages open there too. In
+  **Settings → Labs → Agent browser access** (off by default) a computer's agents get tools to open,
+  read, click and type in their own tabs while you watch; **Take control** pauses them until you
+  give the tab back. Linux, the phone and the web app say the browser is in the desktop app for now.
+  A page from another computer's thread is not sent to your own computer's `localhost` or network,
+  even by a redirect or a link: a link to one of the thread's servers goes through the tunnel
+  instead. This covers the pages a tab opens, not the images, scripts and frames inside them, and a
+  site name that points at your network is taken at its word ([known limits](docs/browser.md#known-limits)).
+  On the phone, a `localhost` link opens that server's page from the Preview tab's server list; the
+  hosted web app lists the thread's servers there and says where the page can open.
 - **1Password references and private secret cards.** Write `op://vault/item/field` instead of a
   token in an MCP server's environment variables or headers, or an ACP agent's environment: your
   computer reads it with the 1Password CLI when that process starts and never stores the value.

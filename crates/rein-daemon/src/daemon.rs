@@ -959,6 +959,17 @@ impl DaemonBuilder {
         outside.set_memory(Arc::clone(&memory));
         memory.start();
 
+        // Agents using a desktop app's built-in browser (ADR-148): the tools
+        // list only while Labs → Agent browser access is on.
+        let browser_agent =
+            crate::browser_agent::BrowserAgentService::new(self.config.data_dir.clone());
+        mcp.hub()
+            .register_provider(Arc::new(crate::browser_agent::BrowserToolsProvider::new(
+                Arc::clone(&browser_agent),
+                Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )));
+
         // Simulators, emulators and Android phones (ADR-153): a Labs
         // feature, off by default. Its agent tools are listed only while
         // both of its switches are on.
@@ -1140,6 +1151,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            browser_agent,
             device_hub,
         })
     }
@@ -1201,6 +1213,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Agents using a desktop app's built-in browser (ADR-148).
+    browser_agent: Arc<crate::browser_agent::BrowserAgentService>,
     /// Simulators, emulators and Android phones (ADR-153).
     device_hub: Arc<crate::devices::DeviceService>,
     /// The network-listener setting resolved at build time.
@@ -1554,6 +1568,7 @@ impl Daemon {
                 service.start();
                 service
             },
+            browser_agent: Arc::clone(&self.browser_agent),
         };
 
         // The network listener serves a restricted router: liveness and the
