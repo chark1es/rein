@@ -16,12 +16,14 @@ import { focusSubagent, subagentStore } from "./subagentStore";
 
 const request = vi.hoisted(() => vi.fn());
 const openThread = vi.hoisted(() => vi.fn());
+// One client for every call: the devices store reads it as a snapshot.
+const client = vi.hoisted(() => ({ request, onDevicesChanged: () => () => undefined }));
 vi.mock("@/lib/store/appStore", async (original) => {
   const actual = await original<typeof import("@/lib/store/appStore")>();
   return {
     ...actual,
     openThread,
-    getClient: () => ({ request }),
+    getClient: () => client,
     threadTarget: (id: string) => ({ key: null, threadId: id, client: { request } }),
   };
 });

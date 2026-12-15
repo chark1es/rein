@@ -6,11 +6,12 @@
 import "./servers.css";
 
 import { ExternalLinkIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
 import type { LocalServer, LocalServersView } from "@/gen";
+import { onServerLink, takeServerLink } from "@/lib/browserLinks";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { openExternalUrl } from "@/lib/platform/openExternal";
@@ -67,13 +68,27 @@ function ServerRow({
   const blocked = plan.kind === "blocked";
   const phone = isPhoneApp();
 
-  const open = async (where: "here" | "browser") => {
+  const open = async (
+    where: "here" | "browser",
+    link: { route: string; secure: boolean } = { route: "", secure: false },
+  ) => {
+    // Forwards carry plain HTTP: another computer's HTTPS page is never
+    // quietly opened over HTTP.
+    if (link.secure && plan.kind === "tunnel") {
+      setError(t("servers.https", { port: server.port }));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const preview = await serverPreview(getClient(), threadId, server, plan, where);
+      const opened = await serverPreview(getClient(), threadId, server, plan, where);
+      // On the same computer an HTTPS link opens over HTTPS.
+      const preview =
+        link.secure && plan.kind === "local"
+          ? { ...opened, url: `https://localhost:${server.port}/` }
+          : opened;
       if (where === "browser") await openExternalUrl(preview.url);
-      else openPreview(label, threadId, preview);
+      else openPreview(label, threadId, link.route ? { ...preview, route: link.route } : preview);
     } catch (caught) {
       const words = errorWords(toProtoError(caught));
       setError(words.hint ? `${words.message} ${words.hint}` : words.message);
@@ -81,6 +96,21 @@ function ServerRow({
       setBusy(false);
     }
   };
+
+  // A `localhost` link clicked in the thread opens its server here, at the
+  // link's own page, when it may open (ADR-148): on mount, and on every
+  // click while the list is already showing.
+  const openRef = useRef(open);
+  openRef.current = open;
+  useEffect(() => {
+    if (blocked) return;
+    const take = () => {
+      const link = takeServerLink(threadId, server.port);
+      if (link) void openRef.current("here", link);
+    };
+    take();
+    return onServerLink(take);
+  }, [blocked, threadId, server.port]);
 
   return (
     <li className="q-srv-row">

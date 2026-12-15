@@ -268,6 +268,7 @@
     "changes": "変更",
     "files": "ファイル",
     "preview": "プレビュー",
+    "browser": "ブラウザ",
     "previewHint": "HTML ファイルをプレビュー",
     "subagents": "サブエージェント",
     "needsYou": "対応待ち",
@@ -275,7 +276,8 @@
     "resize": "パネルのサイズを変更",
     "sideChat": "サイドチャット",
     "maximize": "パネルを最大化",
-    "restore": "パネルを元に戻す"
+    "restore": "パネルを元に戻す",
+    "device": "デバイス"
   },
   "changes": {
     "compare": "比較",

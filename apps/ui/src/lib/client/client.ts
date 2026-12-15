@@ -1,7 +1,10 @@
 import type {
+  BrowserAgentSettings,
+  BrowserOp,
   ClientFrame,
   ClientRequest,
   DeviceInfo,
+  DeviceStreamEnd,
   Event,
   HarnessUpdateEvent,
   HostLoad,
@@ -17,6 +20,10 @@ import type {
 } from "@/gen";
 
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
+
+/** An agent's call for a desktop app's browser tabs (ADR-148). */
+export type BrowserCall = { callId: number; threadId: string; op: BrowserOp };
+
 import {
   type ClientErrorKind,
   type ClientErrorSource,
@@ -82,6 +89,11 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** The Labs → Devices switches and the daemon's number for the change that set them (ADR-153). */
+export type DevicesSwitches = { enabled: boolean; agent_tools: boolean; revision: number };
+
+/** Requests only a daemon that reports `hello.devices` understands (ADR-153). */
+const DEVICE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["devices"]);
 /** Requests only a daemon that reports `hello.project_config` understands (ADR-147). */
 const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "get_project_config",
@@ -105,7 +117,18 @@ const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "set_machine_appearance"
   ? Extract<ResponseBody, { type: "machine_appearance" }>
-  : ResponseOfOthers<T>;
+  : T extends "get_secrets_status"
+    ? Extract<ResponseBody, { type: "secrets_status" }>
+    : T extends "check_secret_reference"
+      ? Extract<ResponseBody, { type: "secret_reference_checked" }>
+      : ResponseOfOthers<T>;
+
+/** Requests only a daemon that reports `hello.secrets` understands (ADR-151). */
+const SECRETS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "get_secrets_status",
+  "check_secret_reference",
+  "answer_secret_request",
+]);
 
 type ResponseOfOthers<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
@@ -868,6 +891,15 @@ export class ReinClient {
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
+  /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
+  private devicesNow: boolean | null = null;
+  private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
+  /** Both Labs → Devices switches and the change that set them, once heard this session. */
+  private devicesSwitchesNow: DevicesSwitches | null = null;
+  private readonly devicesSwitchesListeners = new Set<(switches: DevicesSwitches | null) => void>();
+  private readonly deviceStreamEndListeners = new Set<
+    (ended: { streamId: number; reason: DeviceStreamEnd }) => void
+  >();
   /**
    * Between a hello and the ready it leads to (the subscribe and its replay
    * run in between), an availability push is held here instead of heard
@@ -1040,6 +1072,10 @@ export class ReinClient {
   private promptEnhancementSupported = false;
   /** Whether the daemon lists dev servers and tunnels to them (`hello.local_servers`). */
   private localServersSupported = false;
+  /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
+  private browserAgentSupported = false;
+  private readonly browserCallListeners = new Set<(call: BrowserCall) => void>();
+  private readonly browserAgentListeners = new Set<(settings: BrowserAgentSettings) => void>();
   private readonly tunnelClosedListeners = new Set<
     (closed: { streamId: number; reason: TunnelCloseReason }) => void
   >();
@@ -1049,6 +1085,8 @@ export class ReinClient {
   private readonly stopListeners = new Set<() => void>();
   /** Whether the daemon stores a computer colour (ADR-150). */
   private machineAppearanceSupported = false;
+  /** Whether the daemon reads `op://` references and opens secret cards (ADR-151). */
+  private secretsSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1222,6 +1260,64 @@ export class ReinClient {
    * This machine's Thread groups switch changed after its hello (ADR-145),
    * from this device or another. An older daemon never sends it.
    */
+  /**
+   * This computer's Labs → Devices switch (ADR-153): `true` or `false` from a
+   * daemon with the device hub, `null` before the first hello and from an
+   * older daemon.
+   */
+  get devices(): boolean | null {
+    return this.devicesNow;
+  }
+
+  /** The Devices switch changed, by a push or a new hello. */
+  onDevicesChanged(listener: (enabled: boolean | null) => void): () => void {
+    this.devicesListeners.add(listener);
+    return () => this.devicesListeners.delete(listener);
+  }
+
+  /** Records the Devices switch this client set or heard, and tells listeners. */
+  noteDevicesEnabled(enabled: boolean | null): void {
+    if (this.devicesNow === enabled) return;
+    this.devicesNow = enabled;
+    for (const listener of [...this.devicesListeners]) listener(enabled);
+  }
+
+  /**
+   * Both Labs → Devices switches with the daemon's number for the change
+   * that set them, or `null` until this session heard them (ADR-153).
+   */
+  get devicesSwitches(): DevicesSwitches | null {
+    return this.devicesSwitchesNow;
+  }
+
+  /** The switches changed, or a new session forgot them. */
+  onDevicesSwitchesChanged(listener: (switches: DevicesSwitches | null) => void): () => void {
+    this.devicesSwitchesListeners.add(listener);
+    return () => this.devicesSwitchesListeners.delete(listener);
+  }
+
+  /**
+   * Records switches this client read, saved or was pushed, unless it has
+   * already heard a later change: answers and pushes can arrive out of
+   * order, and the older one must not win. Returns whether it applied.
+   */
+  noteDevicesSwitches(next: DevicesSwitches): boolean {
+    const now = this.devicesSwitchesNow;
+    if (now && next.revision < now.revision) return false;
+    this.devicesSwitchesNow = next;
+    this.noteDevicesEnabled(next.enabled);
+    for (const listener of [...this.devicesSwitchesListeners]) listener(next);
+    return true;
+  }
+
+  /** A device screen this client watched stopped coming (ADR-153). */
+  onDeviceStreamEnded(
+    listener: (ended: { streamId: number; reason: DeviceStreamEnd }) => void,
+  ): () => void {
+    this.deviceStreamEndListeners.add(listener);
+    return () => this.deviceStreamEndListeners.delete(listener);
+  }
+
   onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
     this.threadGroupsListeners.add(listener);
     return () => this.threadGroupsListeners.delete(listener);
@@ -1347,6 +1443,22 @@ export class ReinClient {
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
    */
+  get browserAgent(): boolean {
+    return this.browserAgentSupported;
+  }
+
+  /** An agent's call for the browser tabs this app hosts (ADR-148). */
+  onBrowserCall(listener: (call: BrowserCall) => void): () => void {
+    this.browserCallListeners.add(listener);
+    return () => this.browserCallListeners.delete(listener);
+  }
+
+  /** The computer's agent browser setting changed, from any device (ADR-148). */
+  onBrowserAgentChanged(listener: (settings: BrowserAgentSettings) => void): () => void {
+    this.browserAgentListeners.add(listener);
+    return () => this.browserAgentListeners.delete(listener);
+  }
+
   get localServers(): boolean {
     return this.localServersSupported;
   }
@@ -1439,16 +1551,25 @@ export class ReinClient {
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
     }
+    if (DEVICE_REQUESTS.has(body.type) && this.devicesNow === null) {
+      throw new ReinRequestError(clientProto("unsupported", "devicesUnsupported"));
+    }
     if (PROJECT_CONFIG_REQUESTS.has(body.type) && !this.projectConfigSupported) {
       throw new ReinRequestError(clientProto("unsupported", "projectConfigUnsupported"));
     }
     if (LOCAL_SERVER_REQUESTS.has(body.type) && !this.localServersSupported) {
       throw new ReinRequestError(clientProto("unsupported", "localServersUnsupported"));
     }
+    if (body.type === "browser" && !this.browserAgentSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "browserAgentUnsupported"));
+    }
     // Checked after the handshake, so a colour picked while a slow hello was
     // still on its way never reaches a daemon that cannot store it.
     if (body.type === "set_machine_appearance" && !this.machineAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "machineAppearanceUnsupported"));
+    }
+    if (SECRETS_REQUESTS.has(body.type) && !this.secretsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "secretsUnsupported"));
     }
     for (;;) {
       try {
@@ -1676,8 +1797,17 @@ export class ReinClient {
       this.projectConfigSupported = hello.project_config ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
       this.localServersSupported = hello.local_servers ?? false;
+      this.browserAgentSupported = hello.browser_agent ?? false;
+      // A new session (perhaps a restarted daemon, whose numbering starts
+      // again) is read afresh.
+      if (this.devicesSwitchesNow) {
+        this.devicesSwitchesNow = null;
+        for (const listener of [...this.devicesSwitchesListeners]) listener(null);
+      }
+      this.noteDevicesEnabled(hello.devices ?? null);
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
+      this.secretsSupported = hello.secrets ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;
@@ -2068,6 +2198,23 @@ export class ReinClient {
       return;
     }
 
+    // Labs → Devices was turned on or off on this computer, and a device
+    // screen this client watched ended (ADR-153); neither is replayed.
+    if (frame.kind === "devices_enabled") {
+      this.noteDevicesSwitches({
+        enabled: frame.enabled,
+        agent_tools: frame.agent_tools,
+        revision: frame.revision,
+      });
+      return;
+    }
+    if (frame.kind === "device_stream_ended") {
+      for (const listener of [...this.deviceStreamEndListeners]) {
+        listener({ streamId: frame.stream_id, reason: frame.reason });
+      }
+      return;
+    }
+
     // Thread groups was turned on or off on this machine (ADR-145); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "thread_groups_changed") {
@@ -2124,6 +2271,16 @@ export class ReinClient {
     // closes (ADR-158); neither is replayed.
     if (frame.kind === "local_servers_changed") {
       emitLocalServersFrame(this, frame.view);
+      return;
+    }
+    // An agent's browser call, for this app's hosted tabs (ADR-148).
+    if (frame.kind === "browser_call") {
+      const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
+      for (const listener of [...this.browserCallListeners]) listener(call);
+      return;
+    }
+    if (frame.kind === "browser_agent_changed") {
+      for (const listener of [...this.browserAgentListeners]) listener(frame.settings);
       return;
     }
     if (frame.kind === "tunnel_closed") {

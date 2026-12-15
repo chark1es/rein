@@ -276,6 +276,7 @@
     "changes": "Cambios",
     "files": "Archivos",
     "preview": "Vista previa",
+    "browser": "Navegador",
     "previewHint": "Previsualizar un archivo HTML",
     "subagents": "Subagentes",
     "needsYou": "te necesita",
@@ -283,7 +284,8 @@
     "resize": "Cambiar el tamaño del panel",
     "sideChat": "Chat lateral",
     "maximize": "Maximizar el panel",
-    "restore": "Restaurar el panel"
+    "restore": "Restaurar el panel",
+    "device": "Dispositivo"
   },
   "changes": {
     "compare": "Comparar",

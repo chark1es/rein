@@ -67,6 +67,7 @@
       "notPermitted": "このデバイスはターミナル権限なしでペアリングされています。サーバーを開くにはこの権限が必要です。ターミナル権限付きで再度ペアリングしてください。",
       "discoveryOff": "このコンピューターではサーバーの検出がオフです（REIN_PORT_DISCOVERY=0）。",
       "unsupportedOs": "rein はこのコンピューターの OS でリッスン中のポートを一覧できません。"
-    }
+    },
+    "https": "このリンクは https://localhost:{{port}} です。別のコンピューターの localhost は、ここでは http でのみ開けます。http://localhost:{{port}} を開いてください。"
   }
 }

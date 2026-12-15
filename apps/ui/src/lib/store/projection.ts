@@ -13,6 +13,8 @@ import type {
   MessageRole,
   NativeSubagent,
   PlanStep,
+  SecretRequest,
+  SecretRequestStatus,
   SubagentId,
   SubagentState,
   ToolCall,
@@ -114,6 +116,14 @@ export type ThreadMovedItem = {
   to: string;
 };
 
+/** A private card an agent opened for a secret (ADR-151); never a value. */
+export type SecretRequestItem = {
+  kind: "secret_request";
+  itemId: string;
+  request: SecretRequest;
+  status: SecretRequestStatus;
+};
+
 export type TurnItem =
   | ThreadMovedItem
   | MessageItem
@@ -124,7 +134,8 @@ export type TurnItem =
   | DelegatedItem
   | NativeSubagentItem
   | PlanItem
-  | HarnessSwitchItem;
+  | HarnessSwitchItem
+  | SecretRequestItem;
 
 export type StreamTurn = {
   id: TurnId;
@@ -850,6 +861,45 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         if (item?.kind === "message" && item.streaming) {
           turn.items[index] = { ...item, streaming: false };
         }
+        // A card cannot outlive the turn that asked (ADR-151). A subagent's
+        // card shown here was asked in the child's turn, not this one: it
+        // ends with its own resolution.
+        if (
+          item?.kind === "secret_request" &&
+          item.status === "pending" &&
+          !item.request.asked_in
+        ) {
+          turn.items[index] = { ...item, status: "cancelled" };
+        }
+      }
+      return;
+    }
+
+    case "secret_requested": {
+      const turn = ensureTurn(draft, event.turn_id, at);
+      const itemId = `secret:${event.request.request_id}`;
+      if (!turn.items.some((item) => item.itemId === itemId)) {
+        turn.items.push({
+          kind: "secret_request",
+          itemId,
+          request: event.request,
+          status: "pending",
+        });
+      }
+      return;
+    }
+
+    case "secret_request_resolved": {
+      const itemId = `secret:${event.request_id}`;
+      for (let index = draft.log.turns.length - 1; index >= 0; index -= 1) {
+        const at = (draft.log.turns[index] as StreamTurn).items.findIndex(
+          (item) => item.itemId === itemId,
+        );
+        if (at < 0) continue;
+        const turn = ownTurnAt(draft, index);
+        const item = turn.items[at] as SecretRequestItem;
+        turn.items[at] = { ...item, status: event.status };
+        return;
       }
       return;
     }

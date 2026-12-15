@@ -1522,7 +1522,20 @@
     "forkPrs": "Abrir los pull requests de un fork en el proyecto principal",
     "forkPrsHint": "Cuando una rama se envía a tu fork, el botón de git abre su pull request en el proyecto del que se hizo el fork, una vez que la forja confirma cuál es. Desactivado por defecto mientras se termina de pulir.",
     "forkPrsOffNote": "Mientras esté desactivado, cada pull request se abre en el repositorio al que se envía la rama, como antes, y rein nunca consulta a la forja sobre un fork.",
-    "forkPrsFailed": "No se pudo cambiar el interruptor de pull requests de forks"
+    "forkPrsFailed": "No se pudo cambiar el interruptor de pull requests de forks",
+    "browser": "Navegador",
+    "browserAgent": "Acceso de agentes al navegador",
+    "browserAgentHint": "Da a los agentes de este ordenador herramientas para abrir, leer, hacer clic y escribir en pestañas del navegador integrado de la aplicación de escritorio de rein, junto a su hilo. Cada agente usa solo las pestañas que abrió, y esas pestañas no guardan cookies ni almacenamiento.",
+    "browserAgentNote": "Los agentes usan el navegador de una aplicación de escritorio de rein (macOS o Windows) que tenga abierta su pestaña Navegador para este ordenador. Toma el control de la pestaña de un agente antes de escribir en ella; el agente espera hasta que se la devuelvas. Al desactivarlo, las herramientas desaparecen al momento.",
+    "browserAgentReach": "Las páginas que abre un agente aún pueden llegar a la red del propio escritorio mediante nombres de sitio que apuntan a ella y, en Windows, mediante marcos dentro de una página.",
+    "browserAgentUpdate": "Actualiza rein en este ordenador para que sus agentes puedan usar el navegador.",
+    "devices": "Dispositivos",
+    "devicesSwitch": "Simuladores, emuladores y teléfonos Android",
+    "devicesHint": "Ve y controla los dispositivos de este ordenador desde la pestaña Dispositivo de un hilo. Necesita adb, Android Emulator o Xcode aquí.",
+    "deviceAgents": "Los agentes pueden usar dispositivos",
+    "deviceAgentsHint": "Los agentes que rein ejecuta en este ordenador obtienen herramientas para listar dispositivos, hacer capturas, tocar, deslizar y escribir.",
+    "devicesOffNote": "Desactivado detiene todas las pantallas de dispositivos y no ejecuta herramientas de dispositivos. Los dispositivos siguen en marcha.",
+    "devicesNotAdmin": "Solo un dispositivo con acceso de administrador puede cambiar esto."
   },
   "access": {
     "title": "Compartir y acceso",

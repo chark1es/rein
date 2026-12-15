@@ -17,6 +17,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
+import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
@@ -333,6 +334,8 @@ function Item({
       return <HarnessSwitchLine item={item} />;
     case "thread_moved":
       return <ThreadMovedLine item={item} />;
+    case "secret_request":
+      return <SecretCard item={item} threadId={threadId} />;
   }
 }
 

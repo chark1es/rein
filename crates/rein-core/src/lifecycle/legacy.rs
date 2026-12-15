@@ -164,7 +164,7 @@ impl LegacyState {
                     self.phase = LegacyPhase::Running;
                 }
             }
-            ThreadEvent::QuestionAsked { at } => {
+            ThreadEvent::QuestionAsked { at, .. } => {
                 self.phase = LegacyPhase::AwaitingApproval;
                 self.pending_question = true;
                 self.acknowledged = false;

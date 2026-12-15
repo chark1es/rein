@@ -202,15 +202,29 @@ pub struct SessionOrigin {
     pub device_id: Option<String>,
     /// Authenticated device X25519 static key, when remote.
     pub device_key: Option<[u8; KEY_LEN]>,
+    /// Whether what the client sends is private to this daemon: a Noise
+    /// session, or this computer's own loopback socket authenticated with the
+    /// local token. Secret values are taken only on such a channel (ADR-151).
+    pub private_channel: bool,
 }
 
 impl SessionOrigin {
-    /// A loopback session.
+    /// A loopback session whose channel nothing vouches for.
     pub fn local() -> Self {
         Self {
             path: OriginPath::Local,
             device_id: None,
             device_key: None,
+            private_channel: false,
+        }
+    }
+
+    /// The loopback WebSocket of this computer, after the local token was
+    /// checked on a loopback peer: the desktop app's own connection.
+    pub fn local_authenticated() -> Self {
+        Self {
+            private_channel: true,
+            ..Self::local()
         }
     }
 
@@ -220,6 +234,7 @@ impl SessionOrigin {
             path: OriginPath::Secure,
             device_id: None,
             device_key: Some(device_key),
+            private_channel: true,
         }
     }
 
@@ -229,6 +244,7 @@ impl SessionOrigin {
             path: OriginPath::Relay,
             device_id,
             device_key,
+            private_channel: true,
         }
     }
 

@@ -8,8 +8,11 @@ import type { AgentAlertSettings } from "./AgentAlertSettings";
 import type { AgentToolSettings } from "./AgentToolSettings";
 import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
+import type { BrowserAgentSettings } from "./BrowserAgentSettings";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
+import type { DevicesSettingsView } from "./DevicesSettingsView";
+import type { DevicesView } from "./DevicesView";
 import type { DictationSettings } from "./DictationSettings";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
@@ -119,6 +122,8 @@ import type { RewoundPrompt } from "./RewoundPrompt";
 import type { ScheduleRun } from "./ScheduleRun";
 import type { ScheduleTask } from "./ScheduleTask";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
+import type { SecretReferenceCheck } from "./SecretReferenceCheck";
+import type { SecretsStatus } from "./SecretsStatus";
 import type { SelfUpdate } from "./SelfUpdate";
 import type { SeqEvent } from "./SeqEvent";
 import type { SkillConflict } from "./SkillConflict";
@@ -357,6 +362,20 @@ daemon_boot_id?: string,
  */
 local_servers?: boolean, 
 /**
+ * Whether the daemon answers `Browser` requests: the agent browser
+ * setting and hosting agents' tabs (ADR-148). An older daemon omits
+ * it (`false`); a client then says the computer needs an update.
+ */
+browser_agent?: boolean, 
+/**
+ * This machine's Labs → **Devices** switch, from a daemon that
+ * answers `Devices` requests and sends `device_frame` binary frames
+ * (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
+ * the `hosts` topic. An older daemon omits it, and clients show no
+ * Device tab for it.
+ */
+devices?: boolean, 
+/**
  * This machine's load warnings (ADR-140); later changes come as
  * [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
  * that predates them omits it, and answers no `ForceStopAgent`.
@@ -385,7 +404,13 @@ machine_appearance?: boolean,
 /**
  * This computer's look (ADR-150); default from an older daemon.
  */
-appearance?: MachineAppearance, } | { "type": "host_update", 
+appearance?: MachineAppearance, 
+/**
+ * Whether this daemon reads `op://` references and opens secret
+ * cards (ADR-151). An older daemon omits it, and Settings → Secrets
+ * says to update it.
+ */
+secrets?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -540,7 +565,15 @@ plan: RewindPlan, } | { "type": "machine_appearance",
 /**
  * What is saved now.
  */
-appearance: MachineAppearance, } | { "type": "git_settings", 
+appearance: MachineAppearance, } | { "type": "secrets_status", 
+/**
+ * What the daemon found.
+ */
+status: SecretsStatus, } | { "type": "secret_reference_checked", 
+/**
+ * The outcome.
+ */
+check: SecretReferenceCheck, } | { "type": "git_settings", 
 /**
  * The saved settings.
  */
@@ -1393,11 +1426,31 @@ view: LocalServersView, } | { "type": "tunnel_opened",
 /**
  * The binary stream id for this tunnel, unique on the connection.
  */
+stream_id: number, } | { "type": "devices", 
+/**
+ * The list as this connection sees it.
+ */
+view: DevicesView, } | { "type": "devices_settings", 
+/**
+ * The switches as this connection sees them.
+ */
+settings: DevicesSettingsView, } | { "type": "device_watch", 
+/**
+ * The binary stream id for this watch, unique on the connection.
+ */
 stream_id: number, } | { "type": "preview_tunnel_settings", 
 /**
  * The setting.
  */
 settings: PreviewTunnelSettings, 
+/**
+ * Whether this connection may change it.
+ */
+editable: boolean, } | { "type": "browser_settings", 
+/**
+ * The setting.
+ */
+settings: BrowserAgentSettings, 
 /**
  * Whether this connection may change it.
  */

@@ -140,7 +140,7 @@ export const PANE_NAMESPACES = {
   ide: ["ide", "dialogs", "composer", "memory", "pullRequests", "issues"],
   usage: ["usage", "dialogs"],
   terminal: ["commands"],
-  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage"],
+  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage", "secrets"],
   threadExtras: ["dialogs"],
   pullRequests: ["pullRequests", "dialogs"],
   issues: ["issues", "dialogs"],
@@ -153,6 +153,8 @@ export const PANE_NAMESPACES = {
   welcome: ["welcome", "settings", "dialogs"],
   rightPanel: ["ide", "preview", "dialogs"],
   previewPanel: ["preview", "ide"],
+  browser: ["browser", "preview", "composer"],
+  devicePanel: ["devices"],
   threadPane: [
     "composer",
     "dialogs",
@@ -162,6 +164,7 @@ export const PANE_NAMESPACES = {
     "pullRequests",
     "issues",
     "ide",
+    "secrets",
   ],
   newThreadView: ["composer", "dialogs", "commands"],
 } as const satisfies Record<string, readonly Namespace[]>;
@@ -239,6 +242,14 @@ const rightPanel = lazyPane(
 const previewPanel = lazyPane(
   () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
   PANE_NAMESPACES.previewPanel,
+);
+const browserPane = lazyPane(
+  () => import("@/features/browser/BrowserPane").then((module) => module?.BrowserPane),
+  PANE_NAMESPACES.browser,
+);
+const devicePanel = lazyPane(
+  () => import("@/features/devices/DevicePanel").then((module) => module?.DevicePanel),
+  PANE_NAMESPACES.devicePanel,
 );
 const threadPane = lazyPane(
   () => import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
@@ -954,6 +965,66 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
       {(attempt) => (
         <Suspense key={attempt} fallback={frame(<PageArriving />)}>
           <previewPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/** The Browser tab (ADR-148): its code, page runtime and words load on first use. */
+export function BrowserPane(props: ComponentProps<typeof browserPane.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <section className="flex min-h-0 flex-1 flex-col" aria-label={t("panel.browser")}>
+      {body}
+    </section>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={browserPane.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
+          <browserPane.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/** The Device tab arriving: its tool bar over a screen-shaped block. */
+function DeviceArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState
+      label={t("loading")}
+      className="flex min-h-0 flex-1 flex-col"
+      bodyClassName="flex min-h-0 flex-1 flex-col"
+    >
+      <div className="flex h-11 items-center px-3">
+        <Skeleton width={120} height={12} />
+      </div>
+      <div className="flex flex-1 items-center justify-center p-4">
+        <Skeleton shape="block" width={200} height={400} style={{ borderRadius: 12 }} />
+      </div>
+    </LoadingState>
+  );
+}
+
+/**
+ * The Device tab (ADR-153): its code and its strings load when the tab
+ * first opens, and a failed load stays inside the tab.
+ */
+export function DevicePanel(props: ComponentProps<typeof devicePanel.current>) {
+  return (
+    <PaneLoadBoundary
+      retry={devicePanel.retry}
+      failed={(retry, retrying) => <LoadFailed retry={retry} retrying={retrying} />}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={<DeviceArriving />}>
+          <devicePanel.current {...props} />
         </Suspense>
       )}
     </PaneLoadBoundary>

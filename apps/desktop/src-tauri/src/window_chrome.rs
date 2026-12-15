@@ -40,7 +40,7 @@
 //! never inside the page's request; a finger's move runs none and moves the
 //! window in its own command (`windows`).
 
-use tauri::{Runtime, WebviewWindow};
+use tauri::{Runtime, Window};
 use tauri_plugin_window_state::StateFlags;
 
 use crate::title_bar::{
@@ -65,7 +65,7 @@ pub fn remembered_state() -> StateFlags {
 /// outside the window; Linux has no such shadow (the call does nothing there)
 /// and Tauri resizes an undecorated window from a 5 px inset at its edges.
 /// macOS keeps its frame: its title bar comes from `tauri.macos.conf.json`.
-pub fn apply<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+pub fn apply<R: Runtime>(window: &Window<R>) -> tauri::Result<()> {
     if !CUSTOM_FRAME {
         return Ok(());
     }
@@ -172,11 +172,7 @@ fn send_keys(strokes: &[KeyStroke]) -> Result<(), String> {
 /// call has returned (`windows::request_menu`). Does nothing outside
 /// Windows.
 #[tauri::command]
-pub fn window_system_menu<R: Runtime>(
-    window: WebviewWindow<R>,
-    x: f64,
-    y: f64,
-) -> Result<(), String> {
+pub fn window_system_menu<R: Runtime>(window: Window<R>, x: f64, y: f64) -> Result<(), String> {
     #[cfg(windows)]
     {
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
@@ -231,7 +227,7 @@ fn macos_double_click_setting() -> DoubleClickAction {
 /// nothing, as the person set it in System Settings. Elsewhere it toggles
 /// maximize, which is what those platforms' title bars do.
 #[tauri::command]
-pub fn window_title_double_click<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+pub fn window_title_double_click<R: Runtime>(window: Window<R>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let action = macos_double_click_setting();
     #[cfg(not(target_os = "macos"))]
@@ -314,7 +310,7 @@ pub fn main_window_config(
 #[cfg(target_os = "macos")]
 pub fn build_macos_main_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
-) -> Result<(WebviewWindow<R>, String), String> {
+) -> Result<(tauri::WebviewWindow<R>, String), String> {
     let (config, note) = main_window_config(app.config(), macos::close_button_metrics())?;
     let window = tauri::WebviewWindowBuilder::from_config(app, &config)
         .map_err(|error| error.to_string())?
@@ -328,7 +324,7 @@ pub fn build_macos_main_window<R: Runtime>(
 /// subclasses the window so a drag runs from its own message loop, after
 /// the page's request has returned (`windows::install`). Does nothing on
 /// Linux.
-pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
+pub fn install_drag_monitor<R: Runtime>(window: &Window<R>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
@@ -377,7 +373,7 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// which drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
-    window: WebviewWindow<R>,
+    window: Window<R>,
     pressed_at: Option<f64>,
     page: Option<u32>,
     seq: Option<u64>,
@@ -424,7 +420,7 @@ pub fn window_start_drag<R: Runtime>(
 /// anything. Does nothing elsewhere.
 #[tauri::command]
 pub fn window_touch_move<R: Runtime>(
-    window: WebviewWindow<R>,
+    window: Window<R>,
     page: u32,
     seq: u64,
     x: f64,
@@ -455,7 +451,7 @@ pub fn window_touch_move<R: Runtime>(
 /// shell keeps one record of presses, the main window's. Does nothing
 /// elsewhere.
 #[tauri::command]
-pub fn window_press<R: Runtime>(window: WebviewWindow<R>, page: u32, seq: u64, down: bool) {
+pub fn window_press<R: Runtime>(window: Window<R>, page: u32, seq: u64, down: bool) {
     #[cfg(windows)]
     if window.label() == "main" {
         windows::report_press(crate::title_bar::PagePress { page, seq }, down);

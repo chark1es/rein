@@ -69,6 +69,7 @@
       "notPermitted": "Este dispositivo se vinculó sin acceso al terminal, que hace falta para abrir un servidor. Vincúlalo de nuevo con acceso al terminal.",
       "discoveryOff": "La detección de servidores está desactivada en este ordenador (REIN_PORT_DISCOVERY=0).",
       "unsupportedOs": "rein no puede mostrar los puertos en escucha en el sistema operativo de este ordenador."
-    }
+    },
+    "https": "Este enlace es https://localhost:{{port}}. El localhost de otro ordenador solo se abre aquí por http; abre http://localhost:{{port}}."
   }
 }

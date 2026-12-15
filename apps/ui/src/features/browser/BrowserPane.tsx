@@ -1,0 +1,719 @@
+/**
+ * The right panel's Browser tab (ADR-148): tabs, an address bar, back,
+ * forward and reload, viewport presets, the element picker and drawing on a
+ * screenshot, and the hand-over of an agent's tab.
+ *
+ * The page itself is not in this DOM: it is the desktop shell's own webview,
+ * placed over `.q-bw-page` (`controller.setStage`). It hides while one of
+ * rein's dialogs or menus is open, since a native page would draw on top.
+ * Demo mode draws its demo page into that same box instead.
+ */
+
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BotIcon,
+  CrosshairIcon,
+  MonitorIcon,
+  PencilLineIcon,
+  PlusIcon,
+  RotateCwIcon,
+  SmartphoneIcon,
+  SquareIcon,
+  TabletIcon,
+  XIcon,
+} from "lucide-react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useTranslation } from "react-i18next";
+
+import {
+  Menu,
+  MenuContent,
+  MenuGroupLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuTrigger,
+} from "@/components/ui/menu";
+import { Tip } from "@/components/ui/tooltip";
+import { BLOCKED } from "@/features/servers/ServersList";
+import { useFrontClient, useThreadServers } from "@/features/servers/serversStore";
+import type { ThreadSummary } from "@/gen";
+import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
+import { harnessLabel } from "@/lib/entities";
+import { setPanelTab, useApp } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
+import { hostLabel, loopbackPort } from "./address";
+import { startAgentHost } from "./agentHost";
+import {
+  annotatePage,
+  attachPicked,
+  browserBridge,
+  ComputerChanged,
+  closeTab,
+  goBack,
+  goForward,
+  navigateTab,
+  openTab,
+  pickElement,
+  releaseControl,
+  reloadTab,
+  selectTab,
+  setLockLabel,
+  setStage,
+  setViewport,
+  takeControl,
+} from "./controller";
+import { attachDemoHost, demoDocument, demoTabUrl, onDemoPages, shadowParts } from "./demoBridge";
+import { activeTab, type BrowserTab, type TabProblem, tabsOf, useTabsState } from "./tabs";
+import { placePage, presetSize, VIEWPORTS, type Viewport } from "./viewport";
+import "./browser.css";
+
+/** Overlays of rein's own that a native page would otherwise cover. */
+const OVERLAYS = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
+
+/** Whether one of rein's dialogs or menus is open (they render outside `#root`). */
+function overlayOpen(): boolean {
+  for (const node of document.querySelectorAll(OVERLAYS)) {
+    if (!node.closest("#root")) return true;
+  }
+  return false;
+}
+
+/**
+ * Calls `changed` when one of rein's overlays may have opened or closed: a
+ * portal added to or removed from `<body>`, or an overlay's role or open
+ * state changing. It does not watch the thread's own DOM, which changes with
+ * every streamed token and would force a layout each frame.
+ */
+export function watchOverlays(body: HTMLElement, changed: () => void): () => void {
+  const portals = new MutationObserver(changed);
+  portals.observe(body, { childList: true });
+  const states = new MutationObserver(changed);
+  states.observe(body, {
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["role", "data-open", "data-closed"],
+  });
+  return () => {
+    portals.disconnect();
+    states.disconnect();
+  };
+}
+
+const VIEWPORT_ICONS = {
+  fill: SquareIcon,
+  phone: SmartphoneIcon,
+  tablet: TabletIcon,
+  desktop: MonitorIcon,
+} as const;
+
+type Support = "loading" | "native" | "demo" | "linux" | "web";
+
+function useSupport(): Support {
+  const [support, setSupport] = useState<Support>("loading");
+  useEffect(() => {
+    const bridge = browserBridge();
+    if (!bridge) {
+      setSupport("web");
+      return;
+    }
+    if (bridge.kind === "demo") {
+      setSupport("demo");
+      return;
+    }
+    let live = true;
+    void bridge.capabilities().then((caps) => {
+      if (live) setSupport(caps.supported ? "native" : "linux");
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return support;
+}
+
+/** Reports where the page box is, so the shell can place the page over it. */
+function useStage(threadId: string, box: HTMLElement | null, enabled: boolean): void {
+  useLayoutEffect(() => {
+    if (!enabled || !box) {
+      setStage(null);
+      return;
+    }
+    let frame = 0;
+    const measure = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const rect = box.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) {
+          setStage(null);
+          return;
+        }
+        setStage({
+          threadId,
+          rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+          covered: overlayOpen(),
+        });
+      });
+    };
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(box);
+    const stopOverlays = watchOverlays(document.body, measure);
+    window.addEventListener("resize", measure);
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      stopOverlays();
+      window.removeEventListener("resize", measure);
+      setStage(null);
+    };
+  }, [threadId, box, enabled]);
+}
+
+function problemWords(
+  t: ReturnType<typeof useTranslation<["browser", "preview"]>>["t"],
+  problem: TabProblem,
+  computer: string,
+): { title: string; body: string } {
+  switch (problem.kind) {
+    case "refused":
+      return {
+        title: t(`browser:problem.${problem.reason}.title`),
+        body: t(`browser:problem.${problem.reason}.body`, { computer }),
+      };
+    case "unreachable": {
+      const title = t("browser:problem.unreachable.title", { port: problem.port });
+      if (
+        problem.reason === "notListed" ||
+        problem.reason === "noList" ||
+        problem.reason === "https" ||
+        problem.reason === "computerGone"
+      ) {
+        return {
+          title,
+          body: t(`browser:problem.unreachable.${problem.reason}`, {
+            port: problem.port,
+            computer,
+          }),
+        };
+      }
+      return { title, body: t(`preview:${BLOCKED[problem.reason]}`) };
+    }
+    case "form":
+      return {
+        title: t("browser:problem.form.title", { port: problem.port }),
+        body: t("browser:problem.form.body", { port: problem.port }),
+      };
+    case "failed":
+      return { title: t("browser:problem.failed.title"), body: problem.message };
+  }
+}
+
+/** A demo tab's page, drawn into the page box (demo mode only). */
+function DemoPage({ tab }: { tab: BrowserTab }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const [, setRevision] = useState(0);
+  const [room, setRoom] = useState<{ width: number; height: number } | null>(null);
+  useEffect(() => onDemoPages(() => setRevision((value) => value + 1)), []);
+  // The page box's size, for the viewport preset (the shell does this natively).
+  useLayoutEffect(() => {
+    const parent = host.current?.parentElement;
+    if (!parent) return;
+    const measure = () => setRoom({ width: parent.clientWidth, height: parent.clientHeight });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(parent);
+    return () => observer.disconnect();
+  }, []);
+  const place = room ? placePage({ x: 0, y: 0, ...room }, tab.viewport) : null;
+  const url = demoTabUrl(tab.id);
+  useLayoutEffect(() => {
+    const element = host.current;
+    if (!element || !url) return;
+    const root = element.shadowRoot ?? element.attachShadow({ mode: "open" });
+    const parts = shadowParts(demoDocument(url));
+    root.innerHTML = `<style>${parts.css}\n.page{min-height:100%}</style><div class="page">${parts.body}</div>`;
+    element.setAttribute("data-url", url);
+    element.setAttribute("data-title", parts.title);
+    attachDemoHost(tab.id, element, root);
+    return () => attachDemoHost(tab.id, null, null);
+  }, [tab.id, url]);
+  return (
+    <div
+      ref={host}
+      className="q-bw-demo"
+      style={
+        place && tab.viewport !== "fill"
+          ? {
+              left: place.x,
+              width: place.width / place.zoom,
+              height: place.height / place.zoom,
+              zoom: place.zoom,
+            }
+          : undefined
+      }
+    />
+  );
+}
+
+export function BrowserPane({ thread }: { thread: ThreadSummary }) {
+  const { t } = useTranslation(["browser", "preview", "common"]);
+  const support = useSupport();
+  const state = useTabsState();
+  const tabs = useMemo(() => tabsOf(state, thread.thread_id), [state, thread.thread_id]);
+  const tab = useMemo(() => activeTab(state, thread.thread_id), [state, thread.thread_id]);
+  const computer = useApp((app) => app.hosts[thread.host]?.name ?? thread.host);
+  const sameComputer = useFrontClient().sameComputer;
+  const harness = harnessLabel(thread.harness);
+  const [box, setBox] = useState<HTMLElement | null>(null);
+  const [address, setAddress] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [picking, setPicking] = useState<AbortController | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // "New tab": the empty page shows until the address bar opens one.
+  const [blank, setBlank] = useState(false);
+  const addressRef = useRef<HTMLInputElement | null>(null);
+  const usable = support === "native" || support === "demo";
+  const showingTab = blank ? null : tab;
+  const blocking =
+    !!showingTab?.problem && (!showingTab.live || showingTab.problem.kind === "unreachable");
+  useStage(thread.thread_id, box, support === "native" && !!showingTab && !blocking);
+  const servers = useThreadServers(usable && !showingTab ? thread.thread_id : null);
+
+  // A localhost link clicked in the thread opens here (ADR-148).
+  useEffect(() => {
+    if (!usable) return;
+    const take = () => {
+      const url = takeLocalLink(thread.thread_id);
+      if (!url) return;
+      setBlank(false);
+      openTab(thread.thread_id, url);
+    };
+    take();
+    return onLocalLink(take);
+  }, [usable, thread.thread_id]);
+
+  // Agents may use this app's tabs once the browser is open (ADR-148).
+  useEffect(() => {
+    if (support === "native") startAgentHost();
+  }, [support]);
+
+  useEffect(() => {
+    setLockLabel(harness ? t("browser:agent.lock", { harness }) : t("browser:agent.lockUnnamed"));
+  }, [harness, t]);
+
+  // The bar follows the page unless the person is typing in it.
+  const shownUrl = showingTab?.url ?? "";
+  useEffect(() => {
+    if (!editing) setAddress(shownUrl === "about:blank" ? "" : shownUrl);
+  }, [shownUrl, editing]);
+
+  // A pick in progress ends with its tab (or the pane).
+  const tabId = showingTab?.id ?? null;
+  const pickingRef = useRef<AbortController | null>(null);
+  pickingRef.current = picking;
+  useEffect(() => {
+    if (!tabId) return;
+    return () => pickingRef.current?.abort();
+  }, [tabId]);
+
+  if (support === "loading") return <div className="q-bw" />;
+  if (support === "linux" || support === "web") {
+    const linux = support === "linux";
+    return (
+      <div className="q-bw">
+        <div className="q-sub-empty q-bw-state" role="status">
+          <p className="q-bw-state-t">
+            {linux ? t("browser:unsupported.linuxTitle") : t("browser:unsupported.webTitle")}
+          </p>
+          <p>{linux ? t("browser:unsupported.linuxBody") : t("browser:unsupported.webBody")}</p>
+          <button type="button" className="q-btn secondary" onClick={() => setPanelTab("preview")}>
+            {t("browser:unsupported.openPreview")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    setAddressError(null);
+    const typed = address.trim();
+    if (!typed) return;
+    const result = showingTab
+      ? navigateTab(showingTab.id, typed)
+        ? { ok: true as const }
+        : { ok: false as const, reason: "address" as const }
+      : openTab(thread.thread_id, typed);
+    if (!result.ok) {
+      const scheme = /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(typed) && !/^https?:/i.test(typed);
+      setAddressError(
+        result.reason === "full"
+          ? t("browser:addressError.full")
+          : scheme
+            ? t("browser:addressError.scheme")
+            : t("browser:addressError.notAddress"),
+      );
+      return;
+    }
+    setBlank(false);
+    setEditing(false);
+    addressRef.current?.blur();
+  };
+
+  const onAddressKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      setEditing(false);
+      setAddressError(null);
+      setAddress(shownUrl);
+      event.currentTarget.blur();
+    }
+  };
+
+  const newTab = () => {
+    setBlank(true);
+    setAddress("");
+    setAddressError(null);
+    queueMicrotask(() => addressRef.current?.focus());
+  };
+
+  const startPick = async () => {
+    const tab = showingTab;
+    if (!tab) return;
+    if (picking) {
+      picking.abort();
+      setPicking(null);
+      return;
+    }
+    const controller = new AbortController();
+    setPicking(controller);
+    setNotice(null);
+    try {
+      const element = await pickElement(tab.id, controller.signal);
+      if (element) {
+        await attachPicked(tab.id, element);
+        setNotice(t("browser:pick.added"));
+      }
+    } catch (caught) {
+      setNotice(
+        caught instanceof ComputerChanged ? t("browser:computerChanged") : t("browser:pick.failed"),
+      );
+    } finally {
+      setPicking((current) => (current === controller ? null : current));
+    }
+  };
+
+  const annotate = async () => {
+    const tab = showingTab;
+    if (!tab) return;
+    setNotice(null);
+    try {
+      await annotatePage(tab.id);
+    } catch (caught) {
+      setNotice(
+        caught instanceof ComputerChanged
+          ? t("browser:computerChanged")
+          : t("browser:annotate.failed"),
+      );
+    }
+  };
+
+  const tabLabel = (item: BrowserTab) => item.title || hostLabel(item.url) || t("browser:untitled");
+  const agentTab = showingTab?.owner === "agent";
+  const controlBlocked = agentTab && showingTab?.control === "agent";
+  const viewport = showingTab?.viewport ?? "fill";
+  const ViewportIcon = VIEWPORT_ICONS[viewport];
+  const viewportName = (value: Viewport) => t(`browser:viewport.${value}`);
+  const problem = showingTab?.problem ?? null;
+  const problemText = problem ? problemWords(t, problem, computer) : null;
+
+  return (
+    <div className="q-bw">
+      {tabs.length > 0 ? (
+        <div className="q-bw-tabs" role="tablist" aria-label={t("browser:tabs")}>
+          {tabs.map((item) => {
+            const selected = !blank && item.id === tab?.id;
+            return (
+              <div key={item.id} className={cn("q-bw-tab", selected && "on")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  className="q-bw-tab-b"
+                  title={item.url}
+                  onClick={() => {
+                    setBlank(false);
+                    setEditing(false);
+                    setAddressError(null);
+                    selectTab(item.id);
+                  }}
+                >
+                  {item.owner === "agent" ? (
+                    <BotIcon
+                      className="q-icon s12 q-faint"
+                      strokeWidth={1.5}
+                      aria-label={t("browser:agentTab")}
+                    />
+                  ) : null}
+                  <span className="q-bw-tab-t">{tabLabel(item)}</span>
+                </button>
+                <button
+                  type="button"
+                  className="q-bw-tab-x"
+                  aria-label={t("browser:closeTab", { title: tabLabel(item) })}
+                  onClick={() => closeTab(item.id)}
+                >
+                  <XIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+                </button>
+              </div>
+            );
+          })}
+          <Tip label={t("browser:newTab")}>
+            <button
+              type="button"
+              className="q-ibtn q-bw-new"
+              aria-label={t("browser:newTab")}
+              onClick={newTab}
+            >
+              <PlusIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        </div>
+      ) : null}
+
+      <div className="q-rp-bar q-bw-bar">
+        <Tip label={t("browser:back")}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("browser:back")}
+            disabled={!showingTab?.live}
+            onClick={() => showingTab && void goBack(showingTab.id)}
+          >
+            <ArrowLeftIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+        <Tip label={t("browser:forward")}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("browser:forward")}
+            disabled={!showingTab?.live}
+            onClick={() => showingTab && void goForward(showingTab.id)}
+          >
+            <ArrowRightIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+        <Tip label={t("browser:reload")}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("browser:reload")}
+            disabled={!showingTab}
+            onClick={() => showingTab && void reloadTab(showingTab.id)}
+          >
+            <RotateCwIcon
+              className={cn("q-icon", showingTab?.loading && "q-bw-loading")}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          </button>
+        </Tip>
+        <form className="q-bw-addr" onSubmit={submit}>
+          <input
+            ref={addressRef}
+            className={cn("q-bw-addr-in q-mono", addressError && "bad")}
+            aria-label={t("browser:address")}
+            aria-invalid={addressError ? true : undefined}
+            aria-describedby={addressError ? "q-bw-addr-err" : undefined}
+            placeholder={t("browser:addressPlaceholder")}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            value={address}
+            onFocus={(event) => {
+              setEditing(true);
+              event.currentTarget.select();
+            }}
+            onBlur={() => setEditing(false)}
+            onKeyDown={onAddressKey}
+            onChange={(event) => {
+              setAddress(event.target.value);
+              setAddressError(null);
+            }}
+          />
+        </form>
+        <Menu>
+          <Tip label={t("browser:viewport.label", { name: viewportName(viewport) })}>
+            <MenuTrigger
+              className="q-ibtn"
+              aria-label={t("browser:viewport.label", { name: viewportName(viewport) })}
+              disabled={!showingTab}
+            >
+              <ViewportIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </MenuTrigger>
+          </Tip>
+          <MenuContent align="end" className="w-52">
+            <MenuRadioGroup
+              value={viewport}
+              onValueChange={(value: string) => {
+                if (showingTab && (VIEWPORTS as readonly string[]).includes(value)) {
+                  setViewport(showingTab.id, value as Viewport);
+                }
+              }}
+            >
+              <MenuGroupLabel>{t("browser:viewport.title")}</MenuGroupLabel>
+              {VIEWPORTS.map((value) => {
+                const size = presetSize(value);
+                return (
+                  <MenuRadioItem key={value} value={value} closeOnSelect>
+                    <span className="q-bw-vp">
+                      <span>{viewportName(value)}</span>
+                      {size ? (
+                        <span className="q-bw-vp-s">{t("browser:viewport.size", size)}</span>
+                      ) : null}
+                    </span>
+                  </MenuRadioItem>
+                );
+              })}
+            </MenuRadioGroup>
+          </MenuContent>
+        </Menu>
+        <Tip label={t("browser:pick.start")}>
+          <button
+            type="button"
+            className={cn("q-ibtn", picking && "on")}
+            aria-label={t("browser:pick.start")}
+            aria-pressed={!!picking}
+            disabled={!showingTab?.live || blocking || controlBlocked}
+            onClick={() => void startPick()}
+          >
+            <CrosshairIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+        <Tip label={t("browser:annotate.start")}>
+          <button
+            type="button"
+            className="q-ibtn"
+            aria-label={t("browser:annotate.start")}
+            disabled={!showingTab?.live || blocking || !!picking}
+            onClick={() => void annotate()}
+          >
+            <PencilLineIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      </div>
+
+      {addressError ? (
+        <p id="q-bw-addr-err" className="q-bw-line bad" role="alert">
+          {addressError}
+        </p>
+      ) : null}
+      {picking ? (
+        <div className="q-bw-line" role="status">
+          <span className="grow">{t("browser:pick.picking")}</span>
+          <button type="button" className="q-btn ghost" onClick={() => picking.abort()}>
+            {t("browser:pick.cancel")}
+          </button>
+        </div>
+      ) : agentTab && showingTab ? (
+        <div className="q-bw-line" role="status">
+          <span className="grow">
+            {showingTab.control === "agent"
+              ? harness
+                ? t("browser:agent.using", { harness })
+                : t("browser:agent.usingUnnamed")
+              : harness
+                ? t("browser:agent.yours", { harness })
+                : t("browser:agent.yoursUnnamed")}
+          </span>
+          {showingTab.control === "agent" ? (
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => void takeControl(showingTab.id)}
+            >
+              {t("browser:agent.take")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => void releaseControl(showingTab.id)}
+            >
+              {t("browser:agent.give")}
+            </button>
+          )}
+        </div>
+      ) : notice ? (
+        <p className="q-bw-line" role="status">
+          {notice}
+        </p>
+      ) : null}
+      {problemText && !blocking ? (
+        <p className="q-bw-line bad" role="alert">
+          {problemText.title}. {problemText.body}
+        </p>
+      ) : null}
+
+      <div className="q-bw-body">
+        {!showingTab ? (
+          <div className="q-sub-empty q-bw-state">
+            <p className="q-bw-state-t">{t("browser:empty.title")}</p>
+            <p>
+              {sameComputer ? t("browser:empty.bodyLocal") : t("browser:empty.body", { computer })}
+            </p>
+            {servers?.view && servers.view.servers.length > 0 ? (
+              <div className="q-bw-servers">
+                <p className="q-bw-servers-h">{t("browser:empty.servers")}</p>
+                {servers.view.servers.map((server) => (
+                  <button
+                    key={server.port}
+                    type="button"
+                    className="q-btn secondary q-mono"
+                    onClick={() => {
+                      setBlank(false);
+                      openTab(thread.thread_id, `http://localhost:${server.port}/`);
+                    }}
+                  >
+                    localhost:{server.port}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : blocking && problemText ? (
+          <div className="q-sub-empty q-bw-state" role="alert">
+            <p className="q-bw-state-t">{problemText.title}</p>
+            <p>{problemText.body}</p>
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => void reloadTab(showingTab.id)}
+            >
+              {t("browser:problem.retry")}
+            </button>
+          </div>
+        ) : (
+          <section
+            ref={setBox}
+            className={cn("q-bw-page", viewport !== "fill" && "preset")}
+            aria-label={t("browser:frame", { title: tabLabel(showingTab) })}
+            data-port={loopbackPort(showingTab.url) ?? undefined}
+          >
+            {support === "demo" ? <DemoPage tab={showingTab} /> : null}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}

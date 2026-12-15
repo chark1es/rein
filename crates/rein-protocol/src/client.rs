@@ -2809,6 +2809,18 @@ pub enum ClientRequest {
         /// The operation.
         request: crate::local_servers::LocalServersRequest,
     },
+    /// Agents using the built-in browser (ADR-148). Only a daemon whose
+    /// `hello` reports `browser_agent` understands it.
+    Browser {
+        /// The operation.
+        request: crate::browser::BrowserRequest,
+    },
+    /// Simulators, emulators and Android phones beside a thread (ADR-153).
+    /// Only a daemon whose `hello` reports `devices` understands it.
+    Devices {
+        /// The operation.
+        request: crate::devices::DevicesRequest,
+    },
     /// Sets this computer's colour (ADR-150), or clears it with `None`.
     ///
     /// Answered with [`crate::ResponseBody::MachineAppearance`]; every
@@ -2817,6 +2829,33 @@ pub enum ClientRequest {
     SetMachineAppearance {
         /// The new look.
         appearance: crate::MachineAppearance,
+    },
+    /// Whether this computer can read `op://` references (ADR-151).
+    ///
+    /// Answered with [`crate::ResponseBody::SecretsStatus`]. Only a daemon
+    /// whose hello says `secrets` understands it.
+    GetSecretsStatus,
+    /// Reads one `op://` reference now and says whether it worked, without
+    /// returning the value (ADR-151).
+    ///
+    /// Answered with [`crate::ResponseBody::SecretReferenceChecked`].
+    CheckSecretReference {
+        /// The reference, such as `op://vault/item/field`.
+        reference: String,
+    },
+    /// Answers a secret card an agent opened (ADR-151).
+    ///
+    /// The values go to an owner-only file for the agent and nowhere else:
+    /// not the journal, not a log, not another device. Answered with
+    /// [`crate::ResponseBody::Ok`]; every client hears
+    /// [`crate::Event::SecretRequestResolved`].
+    AnswerSecretRequest {
+        /// Thread the card is in.
+        thread_id: ThreadId,
+        /// The card's [`crate::SecretRequest::request_id`].
+        request_id: String,
+        /// Save the values, or decline.
+        answer: crate::SecretAnswer,
     },
 }
 
@@ -3090,6 +3129,12 @@ impl ClientRequest {
             | Self::RotateScheduleWebhook { .. }
             | Self::GetScheduleWebhookUrl { .. }
             | Self::SetMachineAppearance { .. } => Admin,
+            // Whether `op` is there is a view, like the rest of Settings;
+            // running it is the owner's. Giving an agent a value is the
+            // same act as answering its approval.
+            Self::GetSecretsStatus => View,
+            Self::CheckSecretReference { .. } => Admin,
+            Self::AnswerSecretRequest { .. } => Approve,
             Self::Mcp { request } => match request {
                 crate::mcp::McpRequest::ListServers
                 | crate::mcp::McpRequest::ListTools { .. }
@@ -3109,6 +3154,8 @@ impl ClientRequest {
             },
             Self::Memory { request } => request.required_scope(),
             Self::LocalServers { request } => request.required_scope(),
+            Self::Browser { request } => request.required_scope(),
+            Self::Devices { request } => request.required_scope(),
             Self::Subagent { request } => match request {
                 crate::subagents::SubagentRequest::ListSubagents { .. }
                 | crate::subagents::SubagentRequest::GetSubagent { .. }
@@ -3313,6 +3360,21 @@ mod tests {
                     appearance: crate::MachineAppearance::default(),
                 },
                 Admin,
+            ),
+            (ClientRequest::GetSecretsStatus, View),
+            (
+                ClientRequest::CheckSecretReference {
+                    reference: "op://vault/item/field".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::AnswerSecretRequest {
+                    thread_id: thread(),
+                    request_id: "sr_1".into(),
+                    answer: crate::SecretAnswer::Decline,
+                },
+                Approve,
             ),
             (
                 ClientRequest::InstallHarness {

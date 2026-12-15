@@ -21,8 +21,8 @@ use rein_protocol::{
 };
 
 use crate::{
-    Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession, LimitSignal, SessionSpec,
-    TransportCloseKind, TransportHealth, UserInput,
+    Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession, InstanceSnapshot,
+    LimitSignal, SessionSpec, TransportCloseKind, TransportHealth, UserInput,
 };
 
 /// How long a fake's failed native fork waits before it answers.
@@ -488,6 +488,9 @@ pub struct FakeHarness {
     generic_death_gate: Option<Gate>,
     /// A test's handle on the live session's event stream.
     event_injector: Option<EventInjector>,
+    /// The environment its configured ACP agents are launched with, as
+    /// configured (references and all): see [`Self::with_agent_env`].
+    agent_env: Option<BTreeMap<String, String>>,
     /// How this fake harness says it rewinds provider history.
     rewind_method: RewindMethod,
     /// Every rewind boundary a session was started with, when a test asked.
@@ -1036,6 +1039,7 @@ impl Default for FakeHarness {
             immediate_stream_end: false,
             generic_death_gate: None,
             event_injector: None,
+            agent_env: None,
             rewind_method: RewindMethod::Handoff,
             rewind_specs: None,
             tagged_prompts: None,
@@ -1648,6 +1652,15 @@ impl FakeHarness {
         self
     }
 
+    /// Configures every ACP agent it accepts with `env`, which the daemon may
+    /// resolve before launch (`op://` references). A session launched with
+    /// it behaves like an agent that quotes its environment back: a refused
+    /// model switch names every value it was started with.
+    pub fn with_agent_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.agent_env = Some(env);
+        self
+    }
+
     /// Accepts several configured ACP agents, so a switch between two of them
     /// is a real target on one adapter.
     pub fn with_instances(mut self, ids: impl IntoIterator<Item = String>) -> Self {
@@ -2075,6 +2088,46 @@ impl Harness for FakeHarness {
             .any(|configured| configured == instance)
     }
 
+    fn resolve_instance(&self, instance: &str, _workspace: &Path) -> Option<InstanceSnapshot> {
+        let env = self.agent_env.as_ref()?;
+        if !self
+            .instances
+            .iter()
+            .any(|configured| configured == instance)
+        {
+            return None;
+        }
+        Some(InstanceSnapshot::new(
+            format!("fake:{instance}"),
+            rein_protocol::AcpAgentSpec {
+                id: instance.to_owned(),
+                name: instance.to_owned(),
+                command: "fake-agent".into(),
+                args: Vec::new(),
+                env: env.clone(),
+                working_dir: rein_protocol::AcpWorkingDir::ThreadWorkspace,
+            },
+        ))
+    }
+
+    async fn start_session_with(
+        &self,
+        mut spec: SessionSpec,
+        snapshot: Option<InstanceSnapshot>,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        // A real adapter launches the snapshot's environment: the fake keeps
+        // it on the spec, where its session reads it.
+        if let Some(agent) = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.payload::<rein_protocol::AcpAgentSpec>())
+        {
+            for (key, value) in &agent.env {
+                spec.env_overrides.insert(key.clone(), value.clone());
+            }
+        }
+        self.start_session(spec).await
+    }
+
     async fn start_session(
         &self,
         spec: SessionSpec,
@@ -2389,6 +2442,14 @@ impl Harness for FakeHarness {
             deferred_fork,
             deferred_fork_failure,
             output_gate,
+            echoed_env: self.agent_env.as_ref().map(|configured| {
+                configured
+                    .keys()
+                    .filter_map(|key| spec.env_overrides.get(key))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
         }))
     }
 }
@@ -2520,6 +2581,9 @@ pub struct FakeSession {
     /// [`FakeHarness::with_session_started_gate_after`], where the report is
     /// deliberately late.
     output_gate: Option<Gate>,
+    /// The agent environment values it was launched with, quoted back in a
+    /// refused model switch (see [`FakeHarness::with_agent_env`]).
+    echoed_env: Option<String>,
 }
 
 /// What a fake session's cancel does.
@@ -3153,6 +3217,13 @@ impl HarnessSession for FakeSession {
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), HarnessError> {
+        if let Some(values) = &self.echoed_env {
+            // The shape an ACP adapter gives an agent's RPC error.
+            return Err(HarnessError::Protocol {
+                harness: self.kind,
+                message: format!("agent error -32602: {model} refused for key {values}"),
+            });
+        }
         if !self.switchable {
             return Err(HarnessError::Unsupported {
                 harness: self.kind,

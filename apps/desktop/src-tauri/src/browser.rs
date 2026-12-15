@@ -1,0 +1,734 @@
+//! The built-in browser's tabs (ADR-148).
+//!
+//! Each tab is a child webview of the main window, labelled `browser-<id>`,
+//! placed over the right panel's Browser tab by the view (`browser_layout`).
+//! Only macOS and Windows have them: Tauri 2.12 packs a Linux child webview
+//! into the window's `GtkBox`, where it cannot be placed, and building the
+//! main view as a child there drops its edge resizing (see ADR-148). On Linux
+//! `browser_capabilities` says so and every other command refuses.
+//!
+//! What keeps a page away from rein:
+//!
+//! - A tab loads only what [`crate::browser_url`] allows: `http:`/`https:` on
+//!   any origin but the app's own, and `about:blank`. Tauri treats the app's
+//!   own origin and the shell's schemes as local; a page there could reach
+//!   the shell's commands, so it never loads one. A page's own navigation to
+//!   anything else (a `file:` link, `javascript:`) is cancelled.
+//! - Each tab has a navigation policy ([`browser_url::Policy`]) held here and
+//!   checked on every top-level navigation, whoever starts it: a thread on
+//!   another computer never reaches this desktop's own loopback or private
+//!   network except through its forwards, and an agent reaches loopback only
+//!   on its thread's listed ports. A refusal is reported (`Blocked`) so the
+//!   view can route a listed port through the thread's forward.
+//! - The shell's commands answer the main webview only ([`crate::main_view::only_main`]),
+//!   and the capability is bound to the `main` webview, not the window. That
+//!   capability is what keeps a tab from hearing rein's events: `emit_to`
+//!   alone would not, since Tauri's JS filter lets an `Any` listener in every
+//!   webview hear it, but a tab may not call `plugin:event|listen` at all.
+//! - Storage is the browser's own: a profile folder (Windows) or data store
+//!   (macOS 14+) apart from the app's. An agent's tab keeps nothing: a
+//!   non-persistent store on macOS, and on Windows a private window in a
+//!   data folder of its own that is deleted when the tab closes.
+//! - Downloads are refused, a page cannot open windows (a popup becomes a new
+//!   tab the view decides on), and files dropped on a page never reach Tauri.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+#[cfg(any(target_os = "macos", windows))]
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Runtime};
+#[cfg(any(target_os = "macos", windows))]
+use tauri::{Emitter, EventTarget, Manager};
+
+#[cfg(any(target_os = "macos", windows))]
+use crate::browser_url;
+use crate::browser_url::Policy;
+
+/// Tabs one app may hold open at once.
+#[cfg(any(target_os = "macos", windows))]
+const MAX_TABS: usize = 12;
+
+/// How long a script may take before its answer is given up on.
+#[cfg(any(target_os = "macos", windows))]
+const EVAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Largest script the view may run in a tab, in bytes.
+#[cfg(any(target_os = "macos", windows))]
+const MAX_SCRIPT: usize = 256 * 1024;
+
+/// The event the view hears a tab's news on.
+#[cfg(any(target_os = "macos", windows))]
+pub const EVENT: &str = "rein://browser";
+
+/// Largest initialization script a tab may get, in bytes.
+#[cfg(any(target_os = "macos", windows))]
+const MAX_INIT_SCRIPT: usize = 64 * 1024;
+
+/// What the shell keeps about one open tab.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+struct Tab {
+    /// Where the tab's pages may go.
+    policy: Policy,
+    /// An agent's tab's own data folder (Windows), deleted when it closes.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    scratch: Option<std::path::PathBuf>,
+}
+
+/// The open tabs, by id.
+#[derive(Default)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct Browsers {
+    tabs: Mutex<HashMap<String, Tab>>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+impl Browsers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tab>> {
+        self.tabs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The tab's policy; a tab the record lost allows nothing local.
+    fn policy(&self, tab: &str) -> Policy {
+        self.lock()
+            .get(tab)
+            .map(|tab| tab.policy.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Where a tab's page sits, in the main view's CSS pixels.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct Layout {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Page zoom (a viewport preset larger than the panel shrinks the page).
+    pub zoom: f64,
+    pub visible: bool,
+}
+
+/// What this shell's browser can do.
+#[derive(Debug, Serialize)]
+pub struct Capabilities {
+    pub supported: bool,
+    /// Whether `browser_screenshot` works here.
+    pub screenshots: bool,
+    /// Whether an agent's tab can be kept from storing anything: the app
+    /// hosts agents' tabs only where it can.
+    pub private_tabs: bool,
+}
+
+/// News about a tab, sent to the main view only.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub enum TabEvent {
+    /// A page started loading.
+    Loading {
+        tab: String,
+        url: String,
+    },
+    /// A page finished loading.
+    Loaded {
+        tab: String,
+        url: String,
+    },
+    Title {
+        tab: String,
+        title: String,
+    },
+    /// The page asked for a new window; the view may open a tab for it.
+    NewWindow {
+        tab: String,
+        url: String,
+    },
+    /// A navigation was cancelled because a tab never loads that URL, or
+    /// its policy does not allow it (`not_forwarded`, `private`).
+    Blocked {
+        tab: String,
+        url: String,
+        reason: String,
+        /// Whether it was the page's own (top-level) navigation: always on
+        /// Windows, where only those are asked about; unknown (`None`) on
+        /// macOS, which asks about every frame's.
+        top: Option<bool>,
+    },
+}
+
+#[tauri::command]
+pub fn browser_capabilities<R: Runtime>(app: AppHandle<R>) -> Capabilities {
+    let _ = &app;
+    #[cfg(target_os = "macos")]
+    let private_tabs = true;
+    #[cfg(windows)]
+    let private_tabs = agent_scratch_root(&app).is_some();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let private_tabs = false;
+    Capabilities {
+        supported: cfg!(any(target_os = "macos", windows)),
+        screenshots: cfg!(any(target_os = "macos", windows)),
+        private_tabs,
+    }
+}
+
+/// Where agents' tabs keep their throwaway data folders (Windows).
+#[cfg(windows)]
+fn agent_scratch_root<R: Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .ok()?
+        .join("browser")
+        .join("agent");
+    std::fs::create_dir_all(&root).ok()?;
+    Some(root)
+}
+
+/// Deletes an agent tab's data folder. WebView2 may hold its files for a
+/// moment after the tab closes, so it is tried again for a few seconds;
+/// whatever is left is deleted the next time the view starts.
+#[cfg(windows)]
+fn delete_scratch(dir: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn unsupported<T>() -> Result<T, String> {
+    Err("the built-in browser is not available on this system".into())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn emit<R: Runtime>(app: &AppHandle<R>, event: TabEvent) {
+    let _ = app.emit_to(EventTarget::webview(crate::main_view::MAIN), EVENT, event);
+}
+
+/// The dev server the main view loads from, in a dev build only.
+#[cfg(any(target_os = "macos", windows))]
+fn dev_origin<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::Url> {
+    if tauri::is_dev() {
+        app.config().build.dev_url.clone()
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn checked<R: Runtime>(
+    app: &AppHandle<R>,
+    raw: &str,
+    policy: &Policy,
+) -> Result<tauri::Url, String> {
+    browser_url::check_with(raw, dev_origin(app).as_ref(), policy)
+        .map_err(|refused| format!("refused:{}", refused.code()))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn tab_webview<R: Runtime>(app: &AppHandle<R>, tab: &str) -> Result<tauri::Webview<R>, String> {
+    if !browser_url::valid_tab_id(tab) {
+        return Err("that is not a tab id".into());
+    }
+    app.get_webview(&browser_url::label(tab))
+        .ok_or_else(|| "that tab is closed".into())
+}
+
+/// The macOS major version, for the data store rule below.
+#[cfg(target_os = "macos")]
+fn macos_major() -> isize {
+    objc2_foundation::NSProcessInfo::processInfo()
+        .operatingSystemVersion()
+        .majorVersion
+}
+
+/// The browser's own persistent storage, apart from the app's.
+#[cfg(any(target_os = "macos", windows))]
+fn with_profile<R: Runtime>(
+    app: &AppHandle<R>,
+    builder: tauri::webview::WebviewBuilder<R>,
+) -> tauri::webview::WebviewBuilder<R> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        // A named data store needs macOS 14; before it WebKit would fall back
+        // to the app's own store, so an older Mac browses without keeping
+        // anything instead.
+        if macos_major() >= 14 {
+            builder.data_store_identifier(PROFILE_STORE)
+        } else {
+            builder.incognito(true)
+        }
+    }
+    #[cfg(windows)]
+    {
+        match app.path().app_local_data_dir() {
+            Ok(dir) => builder.data_directory(dir.join("browser").join("default")),
+            Err(_) => builder.incognito(true),
+        }
+    }
+}
+
+/// The macOS data store the browser's default profile keeps its pages' data
+/// in: a fixed identifier of its own, never the app's default store.
+#[cfg(target_os = "macos")]
+const PROFILE_STORE: [u8; 16] = [
+    0x72, 0x65, 0x69, 0x6e, 0x2d, 0x62, 0x72, 0x6f, 0x77, 0x73, 0x65, 0x72, 0x2d, 0x70, 0x31, 0x01,
+];
+
+/// Opens a tab on `url`, placed at `layout`, unfocused: a tab opened in the
+/// background (an agent's) must not take the keyboard. `ephemeral` keeps
+/// nothing (an agent's tab); otherwise the browser's own profile is used.
+/// `policy` is where its pages may go; `init_script` runs at the start of
+/// every document in every frame (an agent's tab's input lock).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn browser_open<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, Browsers>,
+    tab: String,
+    url: String,
+    ephemeral: bool,
+    layout: Layout,
+    policy: Policy,
+    init_script: Option<String>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        use tauri::WebviewUrl;
+        use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+
+        if !browser_url::valid_tab_id(&tab) {
+            return Err("that is not a tab id".into());
+        }
+        if init_script
+            .as_ref()
+            .is_some_and(|script| script.len() > MAX_INIT_SCRIPT)
+        {
+            return Err(format!(
+                "a tab's script may be at most {MAX_INIT_SCRIPT} bytes"
+            ));
+        }
+        let url = checked(&app, &url, &policy)?;
+        let label = browser_url::label(&tab);
+        // An agent's tab on Windows gets a data folder of its own, so even a
+        // WebView2 that cannot open a private window keeps nothing in the
+        // app's or the browser's profile. No folder, no agent's tab.
+        #[cfg(windows)]
+        let scratch = if ephemeral {
+            let dir = agent_scratch_root(&app)
+                .map(|root| root.join(&tab))
+                .ok_or_else(|| "refused:private_storage".to_owned())?;
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|_| "refused:private_storage".to_owned())?;
+            Some(dir)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let scratch: Option<std::path::PathBuf> = None;
+        {
+            let mut tabs = state.lock();
+            if tabs.contains_key(&tab) || app.get_webview(&label).is_some() {
+                return Err("that tab is already open".into());
+            }
+            if tabs.len() >= MAX_TABS {
+                return Err(format!("at most {MAX_TABS} tabs can be open"));
+            }
+            tabs.insert(
+                tab.clone(),
+                Tab {
+                    policy,
+                    scratch: scratch.clone(),
+                },
+            );
+        }
+        let window = match crate::main_view::window(&app) {
+            Some(window) => window,
+            None => {
+                forget(&state, &tab);
+                return Err("the main window is missing".into());
+            }
+        };
+
+        let nav_app = app.clone();
+        let nav_tab = tab.clone();
+        let popup_app = app.clone();
+        let popup_tab = tab.clone();
+        let load_tab = tab.clone();
+        let title_tab = tab.clone();
+        let dev = dev_origin(&app);
+        let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(url))
+            .on_navigation(move |target| {
+                let policy = nav_app.state::<Browsers>().policy(&nav_tab);
+                match browser_url::check_navigation(target.clone(), dev.as_ref(), &policy) {
+                    Ok(_) => true,
+                    Err(refused) => {
+                        emit(
+                            &nav_app,
+                            TabEvent::Blocked {
+                                tab: nav_tab.clone(),
+                                url: target.to_string(),
+                                reason: refused.code().to_owned(),
+                                // WebView2's NavigationStarting is top-level
+                                // only; WKWebView asks for every frame.
+                                top: if cfg!(windows) { Some(true) } else { None },
+                            },
+                        );
+                        false
+                    }
+                }
+            })
+            .on_new_window(move |target, _features| {
+                emit(
+                    &popup_app,
+                    TabEvent::NewWindow {
+                        tab: popup_tab.clone(),
+                        url: target.to_string(),
+                    },
+                );
+                NewWindowResponse::Deny
+            })
+            .on_download(|_webview, _event| false)
+            .on_page_load(move |webview, payload| {
+                let url = payload.url().to_string();
+                let tab = load_tab.clone();
+                let event = match payload.event() {
+                    PageLoadEvent::Started => TabEvent::Loading { tab, url },
+                    PageLoadEvent::Finished => TabEvent::Loaded { tab, url },
+                };
+                emit(webview.app_handle(), event);
+            })
+            .on_document_title_changed(move |webview, title| {
+                emit(
+                    webview.app_handle(),
+                    TabEvent::Title {
+                        tab: title_tab.clone(),
+                        title,
+                    },
+                );
+            })
+            .disable_drag_drop_handler()
+            .zoom_hotkeys_enabled(false)
+            .focused(false);
+        if let Some(script) = init_script {
+            builder = builder.initialization_script_for_all_frames(script);
+        }
+        builder = if ephemeral {
+            #[cfg(windows)]
+            if let Some(dir) = &scratch {
+                builder = builder.data_directory(dir.clone());
+            }
+            builder.incognito(true)
+        } else {
+            with_profile(&app, builder)
+        };
+
+        let (position, size) = placement(&layout);
+        match window.add_child(builder, position, size) {
+            Ok(webview) => {
+                apply_layout(&webview, &layout);
+                Ok(())
+            }
+            Err(error) => {
+                forget(&state, &tab);
+                Err(format!("could not open the tab: {error}"))
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state, tab, url, ephemeral, layout, policy, init_script);
+        unsupported()
+    }
+}
+
+/// Drops a tab's record, and deletes an agent tab's data folder.
+#[cfg(any(target_os = "macos", windows))]
+fn forget(state: &Browsers, tab: &str) {
+    let removed = state.lock().remove(tab);
+    #[cfg(windows)]
+    if let Some(dir) = removed.and_then(|tab| tab.scratch) {
+        delete_scratch(dir);
+    }
+    #[cfg(not(windows))]
+    let _ = removed;
+}
+
+/// Sets where a tab's pages may go from now on (the thread's forwards
+/// changed, or the view routed a page through one).
+#[tauri::command]
+pub fn browser_policy(
+    state: tauri::State<'_, Browsers>,
+    tab: String,
+    policy: Policy,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        match state.lock().get_mut(&tab) {
+            Some(open) => {
+                open.policy = policy;
+                Ok(())
+            }
+            None => Err("that tab is closed".into()),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (state, tab, policy);
+        unsupported()
+    }
+}
+
+/// A layout's position and size, at least one pixel each way.
+#[cfg(any(target_os = "macos", windows))]
+fn placement(layout: &Layout) -> (tauri::LogicalPosition<f64>, tauri::LogicalSize<f64>) {
+    fn finite(value: f64) -> f64 {
+        if value.is_finite() { value } else { 0.0 }
+    }
+    (
+        tauri::LogicalPosition::new(finite(layout.x).max(0.0), finite(layout.y).max(0.0)),
+        tauri::LogicalSize::new(
+            finite(layout.width).max(1.0),
+            finite(layout.height).max(1.0),
+        ),
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn apply_layout<R: Runtime>(webview: &tauri::Webview<R>, layout: &Layout) {
+    let (position, size) = placement(layout);
+    let _ = webview.set_position(position);
+    let _ = webview.set_size(size);
+    let zoom = if layout.zoom.is_finite() {
+        layout.zoom.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let _ = webview.set_zoom(zoom);
+    if layout.visible {
+        let _ = webview.show();
+    } else {
+        let _ = webview.hide();
+    }
+}
+
+/// Places, sizes, zooms and shows or hides a tab.
+#[tauri::command]
+pub fn browser_layout<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    layout: Layout,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        apply_layout(&tab_webview(&app, &tab)?, &layout);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, layout);
+        unsupported()
+    }
+}
+
+/// Loads `url` in a tab, within the tab's policy.
+#[tauri::command]
+pub fn browser_navigate<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, Browsers>,
+    tab: String,
+    url: String,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let webview = tab_webview(&app, &tab)?;
+        let url = checked(&app, &url, &state.policy(&tab))?;
+        webview.navigate(url).map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state, tab, url);
+        unsupported()
+    }
+}
+
+/// Goes back (`-1`) or forward (`1`) in a tab's history.
+#[tauri::command]
+pub fn browser_go<R: Runtime>(app: AppHandle<R>, tab: String, step: i8) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let step = match step {
+            -1 => -1,
+            1 => 1,
+            _ => return Err("a step is -1 or 1".into()),
+        };
+        tab_webview(&app, &tab)?
+            .eval(format!("history.go({step})"))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, step);
+        unsupported()
+    }
+}
+
+#[tauri::command]
+pub fn browser_reload<R: Runtime>(app: AppHandle<R>, tab: String) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        tab_webview(&app, &tab)?
+            .reload()
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab);
+        unsupported()
+    }
+}
+
+/// Gives a tab the keyboard.
+#[tauri::command]
+pub fn browser_focus<R: Runtime>(app: AppHandle<R>, tab: String) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        tab_webview(&app, &tab)?
+            .set_focus()
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab);
+        unsupported()
+    }
+}
+
+/// Runs one of the view's scripts (the element picker, the accessibility
+/// snapshot, an agent's click or typing) in a tab and answers with its
+/// result as JSON text. The script must return a JSON-serialisable value
+/// synchronously; the view's scripts catch their own errors and return them
+/// as values, because a thrown error comes back as nothing on Windows.
+#[tauri::command]
+pub async fn browser_eval<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+    script: String,
+) -> Result<String, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if script.len() > MAX_SCRIPT {
+            return Err(format!("a script may be at most {MAX_SCRIPT} bytes"));
+        }
+        let webview = tab_webview(&app, &tab)?;
+        let (send, answer) = tokio::sync::oneshot::channel::<String>();
+        let send = Mutex::new(Some(send));
+        webview
+            .eval_with_callback(script, move |result| {
+                if let Some(send) = send.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = send.send(result);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        match tokio::time::timeout(EVAL_WAIT, answer).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err("the tab closed".into()),
+            Err(_) => Err("the page did not answer in time".into()),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab, script);
+        unsupported()
+    }
+}
+
+/// A PNG of what a tab shows, at the screen's resolution.
+#[tauri::command]
+pub async fn browser_screenshot<R: Runtime>(
+    app: AppHandle<R>,
+    tab: String,
+) -> Result<tauri::ipc::Response, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let webview = tab_webview(&app, &tab)?;
+        let png = crate::browser_capture::capture(&webview).await?;
+        Ok(tauri::ipc::Response::new(png))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, tab);
+        unsupported()
+    }
+}
+
+#[tauri::command]
+pub fn browser_close<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, Browsers>,
+    tab: String,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        forget(&state, &tab);
+        if let Ok(webview) = tab_webview(&app, &tab) {
+            webview.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state, tab);
+        Ok(())
+    }
+}
+
+/// Closes every tab: the view calls it when it starts, so a reload or an
+/// interface update never leaves a page it no longer knows about.
+#[tauri::command]
+pub fn browser_close_all<R: Runtime>(app: AppHandle<R>, state: tauri::State<'_, Browsers>) {
+    close_all(&app, &state);
+}
+
+/// Closes every browser tab (also before the app exits, so the main window is
+/// a plain webview window again when its state is saved).
+pub fn close_all<R: Runtime>(app: &AppHandle<R>, state: &Browsers) {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let tabs: Vec<(String, Tab)> = state.lock().drain().collect();
+        for (tab, _) in &tabs {
+            if let Some(webview) = app.get_webview(&browser_url::label(tab)) {
+                let _ = webview.close();
+            }
+        }
+        // Agents' data folders go with them, and so does any an earlier run
+        // left behind. Each is named now, so a tab opened right after keeps
+        // its own.
+        #[cfg(windows)]
+        if let Some(entries) = agent_scratch_root(app).and_then(|root| std::fs::read_dir(root).ok())
+        {
+            for entry in entries.flatten() {
+                delete_scratch(entry.path());
+            }
+        }
+        // A tab the record lost (it never should) is closed by its label.
+        for (label, webview) in app.webviews() {
+            if browser_url::tab_of(&label).is_some() {
+                let _ = webview.close();
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, state);
+    }
+}

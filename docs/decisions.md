@@ -11081,6 +11081,218 @@ source of each value.
   `async: false`, opening `previewUrl`, per-computer local actions, per-action keybindings, and the
   icon in the sidebar.
 
+## ADR-148: The built-in browser is the desktop shell's own webviews, placed over the right panel; agents drive it through the hub, behind Labs
+
+**Status:** Accepted (2026-12-14). Builds on ADR-158 (dev servers and the preview tunnel), ADR-131 and
+ADR-137 (the title bar), ADR-114 (lazy panes) and ADR-036 (the MCP hub).
+
+**Problem.** The Preview tab shows workspace HTML in a sandboxed frame and, since ADR-158, a thread's
+dev server. That is not a browser: no address bar, no history, no tabs, no way to point at an element
+and say "this one", and no way for an agent to look at what it built. T3 Code has a built-in browser
+with tabs, viewport presets, an element picker and annotations, and tools that let agents open,
+read, click and type in a tab the person can watch and take over. rein needed the same, in its own
+terms: a desktop shell that is Tauri v2, a daemon that may run on another computer, and clients that
+are only views.
+
+### Decision
+
+**A tab is a child webview of the main window, on macOS and Windows.** The shell
+(`apps/desktop/src-tauri/src/browser.rs`) creates one webview per tab with Tauri's multiwebview API
+(`Window::add_child`, the `unstable` feature), labelled `browser-<id>`, and the view places it over
+the Browser tab's page box (`browser_layout`, CSS pixels, re-measured on resize and when the panel
+moves). A viewport preset (Phone 390 × 844, Tablet 820 × 1180, Desktop 1440 × 900) sizes the page and
+shrinks it with page zoom when the panel is narrower, so the page still lays out at the preset's CSS
+width. The alternatives were worse: an `<iframe>` is refused by most sites (`X-Frame-Options`,
+`frame-ancestors`), cannot be picked from or captured across origins, and is what the Preview tab
+already is; a separate borderless window per tab cannot follow the panel cleanly (focus moves to it,
+the app's shortcuts stop, it lags a moving window, and Wayland does not let a window place itself).
+
+- **Linux has no browser tabs yet.** Tauri 2.12 packs a Linux child webview into the window's
+  `GtkBox`, where it cannot be placed, and building the main view as a child there drops the edge
+  resizing the undecorated window relies on (ADR-131). The `unstable` feature is therefore enabled
+  for macOS and Windows targets only (target-specific features in `Cargo.toml`), and on Linux the
+  tab says so and points to the Preview tab. Windows keeps its edge resizing: rein takes the frame
+  off with `set_decorations(false)`, which re-attaches Tauri's resize handler whatever the view's kind.
+- **The main window is looked up by label.** With a tab open the window holds two webviews and Tauri
+  stops counting it as a webview window (`get_webview_window("main")` answers `None`). The shell now
+  finds the window and its view separately (`main_view.rs`), and the title-bar commands take a
+  `Window`.
+- **Every page load is reported to the view** (`rein://browser`: loading, loaded, title, a popup
+  asking for a new window, a navigation that was refused) and only to the main view.
+
+**A page can never reach rein.** Tauri decides a webview is "local", and lets it call the shell's
+commands, by its URL: the app's own origin, the dev server's origin in a dev build, and the shell's
+own schemes (`tauri:`, `rein-preview:`, on Windows `http://<scheme>.localhost`). So:
+
+- a tab loads only `http:` and `https:` pages on any other origin, plus `about:blank`
+  (`browser_url.rs`); `file:`, `data:`, `blob:`, `javascript:` and every other scheme are refused
+  when the app asks and when a page navigates there. Files are not opened at all for now: a picked
+  `file:` URL would need its own trust decision;
+- the shell's command handler answers the `main` webview only (`main_view::only_main`), whatever
+  Tauri's origin rule says, and the capability file is bound to the `main` webview rather than the
+  window, so a tab gets no plugin permission either. That capability, not `emit_to`, is what keeps
+  a tab from hearing rein's events: Tauri's JS event filter lets an `Any` listener in every webview
+  hear an `emit_to(main)` event, but a tab may not call `plugin:event|listen` at all. Events with
+  codes (deep links, notification taps) still go to `main` alone;
+- a page's own frames may load `data:`, `blob:` and `about:srcdoc` (a PDF preview, a widget):
+  macOS asks the shell about every frame's navigation without saying which frame asked, and
+  refusing those would break ordinary pages. They never get a Tauri origin, and the capability above
+  keeps rein's commands away from whatever they load. A refusal is reported with `top` (true on
+  Windows, whose `NavigationStarting` is top-level only; unknown on macOS, where the view asks the
+  page whether one of its frames loads that URL) and only a top-level one becomes the tab's problem;
+- the opener plugin injects no click handler (`open_js_links_on_click(false)`): its script ran in
+  every webview and cancelled a tab's `target="_blank"` links before asking for a permission tabs
+  lack. The main view hands its own new-window links to the opener (`installExternalLinks`), and a
+  tab's popups reach the shell's new-window handler and become tabs;
+- storage is the browser's own: a profile folder on Windows, a named `WKWebsiteDataStore` on
+  macOS 14 and later. Before macOS 14 WebKit would fall back to the app's own store, so an older Mac
+  browses without keeping anything. An agent's tab never keeps anything: a non-persistent store on
+  macOS, and on Windows a private window in a data folder of its own (`browser/agent/<tab>`),
+  deleted when the tab closes and swept when the view starts, so even a WebView2 that cannot open a
+  private window keeps nothing in the app's or the browser's profile. A shell that cannot make that
+  folder reports `private_tabs: false`, refuses an agent's tab, and the app does not host;
+- downloads are refused, a popup becomes a new tab the view opens through the same rules, and files
+  dropped on a page never become Tauri drag-and-drop events (which would widen the asset scope).
+
+**A thread's `localhost` is its computer's.** The address bar takes a URL, a host or a bare port, and
+has no search. On the thread's own computer a `localhost` page loads directly; from another one it
+loads through ADR-158's local forward, only for a port the thread's server list names, and the bar
+(and the agent) keep reading `http://localhost:<port>/…`. A port the thread did not start is refused
+before anything is dialled, with the reason. A tab holds its forward's use while it shows the page:
+a load takes the use only if it is still the tab's current load once the forward opened (a tab
+closed or sent elsewhere meanwhile lets go at once), and the tab lets go when the shell reports a
+page off that forward (a link or redirect away), narrowing its policy to no forward. Forwards carry plain HTTP, so another computer's `https://localhost` is refused with that reason,
+never rewritten to `http`.
+
+This holds for every navigation, not only what is typed. Each tab has a **navigation policy** the
+shell holds and checks on every top-level navigation (`browser_url::Policy`, set by `browser_open`
+and `browser_policy`): which loopback ports may load (any, or a list) and whether private and
+link-local addresses may. Loopback is every name the desktop answers to (`localhost`, `*.localhost`,
+127/8, `0.0.0.0`, `::1`, `::`, IPv4-mapped forms), read the same way in the view and the shell.
+
+- a thread on another computer: none of this desktop's loopback except the tab's current forward,
+  and none of its private networks;
+- an agent's tab, on whichever computer: loopback only on the ports its thread's server list names;
+- a person's tab on a thread of this same computer: anything.
+
+A redirect, a clicked link, `history` or a popup's follow-up that the policy refuses comes back as
+`Blocked { reason: "not_forwarded" }`. The view reads it as the thread's address and, when the port
+is listed, routes it through the thread's forward, which also makes an absolute
+`http://localhost:5173/callback` link inside a forwarded app work. The view keeps each forward a tab
+used, so Back to a page on a forward that has since retired, or Reload after the tunnel was turned
+off and on, resolves a live forward instead of the old local port.
+
+Only a plain GET is sent again that way: neither engine tells the shell a navigation's method (wry's
+navigation handler gets the URL alone; WKWebView knows it in `WKNavigationAction.request` and
+WebView2's `NavigationStarting` does not carry it at all), and a fresh load would drop a form's
+body. So every tab runs a small document-start script (`formWatch`) that notes each form the page
+sends, with its method and address, and the view asks the page (`formSent`) before rerouting. A
+form sent there, or a page that does not answer, leaves the page where it is and the tab says the
+form can't be resent through the tunnel. The note is the page's word; a page that lies only changes
+how its own form fails, and the reroute still goes through the same checks.
+
+A page in an agent's tab opens no tabs: its popups (`window.open`, `target="_blank"`) are dropped,
+because WebView2 raises `NewWindowRequested` for script-opened windows without a user gesture and
+the computer knows only the tabs its agent opened. A person's tab's popups still become tabs.
+
+Each tab also belongs to its thread's computer. A capture for the draft (a picked element or a
+screenshot to draw on) is bound to that computer, its client and its thread's tray when it starts;
+if the computer disconnected, or another came to the front, nothing is added and the pane says so.
+
+**Picking and drawing attach to the draft.** The page runtime (`pageRuntime.ts`) is one
+self-contained function: the desktop sends its source text into the page through `browser_eval`
+(which returns a JSON-serialisable value synchronously; the view polls the picker every 200 ms while
+picking), and demo mode calls the same function on its demo page in a shadow root, with no `eval`,
+which the hosted app's policy forbids. A picked element adds a short block to the draft (page, CSS
+selector, accessible name, text, box and viewport) and a crop of a native screenshot around it
+(`WKWebView.takeSnapshot`, WebView2 `CapturePreview`). **Draw on a screenshot** adds the capture to
+the draft and opens the attachment's drawing editor (ImageAnnotator) on it. What a page answers is
+the page's own word: it can change what the runtime leaves on `window`, so a pick's text is data,
+never an instruction.
+
+**Agents drive tabs through the hub, behind Labs.** Settings → Labs → **Agent browser access**, per
+computer, off by default (`browser-agent.json`; a file that cannot be read is off; changing it needs
+`admin`). While it is on, harness sessions with a thread list `rein__browser_open`, `_navigate`,
+`_snapshot` (accessibility text with `[ref=eN]` handles), `_screenshot`, `_click`, `_type` and
+`_close`. The pages live in a desktop app, so the protocol runs the other way round:
+
+- a desktop app whose Browser tab has been opened offers the computer in front its tabs
+  (`browser` `host`, needing `terminal`); the daemon sends a new tab's `browser_call` to the newest
+  host, and every call on an existing tab to the connection that opened it, and waits up to 45 s for
+  that connection's `reply`. A reply from any other connection is ignored; a host that leaves fails
+  its waiting calls and loses its tabs; turning the switch off drops every host;
+- the app acts on a call only during a **hosting session**: after the computer accepted its offer,
+  until the connection drops, another computer comes to the front, or the setting turns off. Any
+  other call is answered with a refusal and never touches a tab. The daemon pushes
+  `browser_agent_changed` to every connection that read the setting or hosts, so turning it on from
+  the phone makes an open desktop offer again without a reconnect;
+- the daemon records the tabs each thread's agents opened, with the connection that holds each, and
+  refuses any other tab id (another thread's, or the person's own), up to four per thread. A tab the
+  person closes, or one whose page failed to open (the app closes it, its forward with it, before
+  answering), is reported (`tab_closed`), and a reload or disconnect drops all of that connection's
+  tabs, so a thread never stays "full" of tabs nobody has. The app checks the same rules, and that
+  the tab is on the call's computer, and refuses clicks, typing and navigation while the person has
+  taken control. Reading the page and screenshots stay allowed then;
+- an agent's tab opens unfocused and, out of sight, at the Browser tab's last page size (else
+  1280 × 800), so it lays out and captures at a real size before it is ever shown;
+- **Take control** in the tab's banner hands an agent's tab to the person; until they **Give back**,
+  the agent's input is refused. While the agent has the tab, the person's own (trusted) input is
+  held back from the start of every document, in every frame: the shell installs the lock
+  (`lockRuntime`) as an initialization script for all frames, before the page's own scripts, so a
+  slow page is never interactive under the agent's banner. The top frame draws a transparent cover
+  naming the agent; frames learn the state from their parent by `postMessage` with the tab's nonce.
+  Neither platform lets the shell refuse input to a child webview natively, so this is the page
+  world's lock (see Left for later). An agent's typing and clicks are script events (`isTrusted`
+  false): enough for forms and most apps, not for pages that insist on real input;
+- `hello.browser_agent` says a daemon understands all of this; the app never sends `browser` to one
+  that does not, and Labs says to update that computer.
+
+**Phone and web.** The full browser is desktop-only and says so: the hosted web app's Browser tab
+explains where it lives and opens the Preview tab, whose server list (ADR-158) opens pages in the
+phone app's in-app view. A `localhost` link in a thread's messages opens inside rein: in the Browser
+tab on the desktop, and in the Preview server list elsewhere.
+
+### Consequences
+
+- The Browser tab, its words and its page runtime load with the tab (`lazyPane` and
+  `PANE_NAMESPACES.browser`); a localhost link waits in a tiny module until the tab takes it.
+- A native page draws above the view. The pane hides it while one of rein's dialogs, menus or
+  listboxes is open (they render outside `#root`); a tooltip over the page edge can still sit under
+  it. Tabs are closed when the view starts (a reload or an interface update) and when the app quits,
+  so the window is a plain webview window again when its state is saved.
+- Tabs belong to the desktop app, not the computer: another device does not see them, and an agent
+  reaches only a desktop app that has opened its Browser tab this session for the computer in front.
+- The `unstable` feature builds the main view as a child webview on macOS and Windows too; the title
+  bar, window drags, resizing and fullscreen need a device test on both.
+
+### Left for later
+
+- Linux tabs, once Tauri places Linux child webviews (or a GtkFixed container is upstream).
+- Several named profiles and importing a desktop browser's cookies; a default viewport, zoom and
+  appearance in Settings; recordings with key and pointer presses; find on page.
+- Tabs owned by the computer and streamed to the phone and the web (T3's headless host browser).
+- Floating an agent's tab over the conversation when its thread is in front but the panel is closed;
+  hosting for every connected computer rather than the one in front.
+- A proxy for agents' tabs only (their own WebView2 environment's `--proxy-server`, and
+  `WKWebsiteDataStore.proxyConfigurations` on macOS 14+) that resolves each request and refuses
+  loopback and private addresses that are not the thread's forwards. Until then, Labs says that
+  pages an agent opens can reach the desktop's network through DNS names and, on Windows, frames.
+- Real (trusted) input for agents, through the platforms' own input APIs.
+- The navigation policy covers top-level navigations only. A page's subresources and iframes (an
+  `<img src="http://localhost:8384/...">`, a `fetch`) can still reach the desktop's loopback and
+  network, subject to the browser's own rules (CORS, Private Network Access); and a DNS name that
+  resolves to a private or loopback address is taken at its word. An agent on another computer
+  could aim a page at those. Closing it needs a proxy or the platforms' request interception.
+- On macOS a refused navigation is matched to a frame by URL (`frameOf`, the `src` of the top
+  document's frames): a link clicked inside a frame, a frame's redirect or a nested frame's load
+  reads as the page's own navigation, so a frame's link to an unlisted port replaces the tab with
+  "not listed". Recording each frame's outgoing navigations from the all-frames script, or
+  `targetFrame.isMainFrame` once wry passes it, would fix it.
+- The input lock lives in the page's world: a page can remove its own cover or call the lock
+  itself, which only lets the person's input reach that page. A native input block needs
+  per-platform view code (an `NSView` hit-test override, a WebView2 input filter).
+- `file:` pages chosen explicitly by the person.
+
 ## ADR-149: MCP Apps render inline through the hub; math in replies loads lazily
 
 **Status:** Accepted (2026-12-14).
@@ -11400,6 +11612,315 @@ make the app change colour as the person moves between threads.
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
+
+## ADR-151: Secret references are read at start, and secret cards deliver to owner-only files
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** Every credential rein used had to be pasted into it: MCP server tokens and ACP agent
+keys sat in the keychain as values, and an agent that needed a one-off secret (a deploy token, a
+sign-in) could only ask in chat, where the value stayed in the transcript, the journal, the
+relay's encrypted cache and every device's saved threads. T3 Code reads 1Password references and
+lets an agent ask for a secret in a private card.
+
+### Decision
+
+**A reference is a value that starts with `op://`.** In an MCP server's environment or headers and
+in an ACP agent's environment, such a value is checked against 1Password's reference grammar when
+it is saved and stored as written, in the same place a value would be. The daemon reads it with
+`op --cache=false read --no-newline` when the process that needs it starts: the hub's upstream
+factory resolves a server's environment or headers right before it spawns or connects (not when
+the registry is loaded, which would run `op` for every server at every reload), and the thread
+manager resolves an ACP agent's snapshot after its fingerprint is taken, so the stored fingerprint
+names the reference, not the value. The value goes to the child and into a short in-memory cache
+(ten minutes; two for a failure, so a server retrying its start with backoff does not raise a new
+1Password prompt each time), never to disk, the journal, a log or the protocol. `op` runs with the
+daemon's environment, so the 1Password app, a service account (`OP_SERVICE_ACCOUNT_TOKEN`) and
+Connect (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) work as 1Password documents them; both set at once
+is refused. Errors are classified from `op`'s output and worded by rein (not signed in, not found,
+not approved, unreachable, timed out after 45 seconds), naming the reference and never echoing
+what `op` printed. `GetSecretsStatus` (view) reports whether `op` is installed and signed in
+without reading a secret; `CheckSecretReference` (admin) reads one reference and returns only
+whether it worked.
+
+We chose a value prefix over T3's per-field source picker and provider list: rein's secret inputs
+are free-form name/value rows, `op` already selects an account (`OP_ACCOUNT`), and a reference
+then works everywhere a value does, including sync between computers, where each computer reads it
+with its own `op`.
+
+**A secret card is a tool call that waits.** `request_secret` is a built-in tool for sessions rein
+runs (not for outside agents). It journals `SecretRequested` (label, reason, link, fields, expiry:
+what the agent wrote) on the running turn and waits for the person's answer, the deadline, the
+turn's end or the call being dropped. The card is bound to the turn that is running, checked under
+the thread's lock; a retry key (`client_request_id`) is reserved in the same step and held until
+the call ends, so a second call with it in that turn waits for the first card, and an answer is
+reused only within its own turn: a later turn, or another harness in the thread, asks again.
+
+**A value exists in three places only:** the channel it travels on, the daemon's memory, and its
+owner-only file. The answer, `AnswerSecretRequest` (approve scope, like an approval), is accepted
+only on a private channel: a Noise session (direct or relayed), or the desktop's own loopback
+WebSocket after the local token was checked on a loopback peer. That loopback socket already carries
+everything else the desktop shows (transcripts, terminals, files), so it is the same trust
+boundary; any other unencrypted path is refused. The daemon checks the values (one non-empty value
+per field, at most 64 KiB) and writes each to a new file with a random name in a private folder
+before it wakes the agent; a failure leaves the card waiting, and an agent that stopped meanwhile
+gets nothing and the files are deleted. The folder is refused if it is a link or junction (or, on
+Unix, owned by another account), made `0700` through a handle that does not follow links, and only
+files with names this module writes are ever read or deleted in it. On Windows it lives under the
+local profile (`data_local_dir`), not the roaming one, and the folder and each file get an explicit
+owner-only access list (protected, so nothing is inherited) before a value is written; if that
+cannot be set, nothing is written. Programs running as the same account can still read the files;
+the card says so. The agent receives the paths. `SecretRequestResolved` records only how the card
+ended (saved, declined, cancelled, timed out). `SecretValues` has a `Debug` that prints field names
+only. Files last 24 hours; a file whose deletion fails (Windows refuses while a process holds it
+open) stays tracked and redacted, and the sweep, a rollback and the next daemon start retry it.
+
+We deliver only files. T3 Code's default is a one-use reference that its own tools redeem; rein has
+no tool that takes one, so it would be an answer nothing can use.
+
+**A delivered value is redacted while its file lives.** Only fields the agent marked secret are
+redacted, and only in the asking thread's family: the thread, or for a subagent its parent, and
+their subagents. A plain field (an email address) is never rewritten anywhere, and a secret never
+rewrites another thread's text. The file name records the scope, so a restart keeps both rules.
+The daemon's one redactor scrubs every transcript-bearing event before the journal or any client
+sees it: it serialises the event, rewrites every string that is not structure (ids, times, enum
+tags), and deserialises it, so messages, tool calls, approval prompts and options, plans, errors
+and a later card's text are all covered without a list to keep current. Streamed text is held back
+while its end could be the start of a value (at most one byte less than the longest value), joined
+to the next piece, and released at the item's or turn's end, so a value split across pieces never
+leaves in part, live, in the journal or in a replay. Values under four characters are not redacted
+(they would blank ordinary words); the card says so. Outside agents' reads remove every live secret
+value, whatever the thread.
+
+**1Password values are held while their process runs.** Each MCP server or ACP agent started with
+`op://` values registers them until the process ends; its RPC results, errors, stderr log lines,
+probe errors and transcript are scrubbed of them.
+
+**Nothing else may print one.** A filter separate from the level filter caps `tungstenite` and
+`tokio_tungstenite` (every module inside them) at `info`, so no directive (`trace`,
+`tungstenite::protocol=trace`, `RUST_LOG`) can lift it: their `debug` and `trace` output prints
+whole WebSocket frames, which would include an answer verbatim.
+
+**A card is a raised hand.** Opening a card records `QuestionAsked` in the thread's lifecycle and
+its end `QuestionAnswered`, so the thread shows "Needs input" on every device and a restart's
+continuation sees the wait; phone alerts treat the events as a question and its answer, with the
+thread's title and never the card's text. A subagent's card is shown on its parent too, which waits
+on the person the same way, while the answer (from either copy) is delivered to the child that
+asked. Guest links do not receive card events. A client folds a card into its turn, closes a
+still-waiting card when the turn completes, and saves a card for offline as its label and state
+only. The two 1Password requests run off the connection's request loop; a check ends within 45
+seconds, waiting behind another read included, and the app waits that long plus transit. A
+timeout is remembered like any failed read.
+
+**The UI loads with the screens that show it.** The card is part of the thread pane and Settings →
+Secrets part of Settings, both loaded on demand since ADR-114's lazy panes, with their own styles
+and a `secrets` namespace each pane's loader awaits. The startup bundle gains only the client-side
+fold of the two events, the hello check and one error string.
+
+### Consequences
+
+- The protocol gains `GetSecretsStatus`, `CheckSecretReference`, `AnswerSecretRequest`, two
+  responses, two events and `hello.secrets`; an older client ignores the events and an older daemon
+  is told apart by the hello flag.
+- `ToolDefinition` carries `_meta`, so `request_secret` asks Claude Code to keep it loaded.
+- Agents inherit the daemon's 1Password environment, as in T3 Code; docs/secrets.md says to grant a
+  service account only the vaults agents may read.
+- A thread shows a pending card where the agent asked. Typed values live only in the card's own
+  component state.
+
+### Amendments (review rounds)
+
+- **Free-form JSON is text.** The transcript walker keeps a string unchanged only for a structural
+  key (ids, times, enum tags) of rein's own event schema. Inside a free-form field (a tool call's
+  `input`) every string is scrubbed, whatever its key, so a value passed as `session_id` is caught.
+- **Discovery is scrubbed before it is cached.** A server started with 1Password values has the
+  tools, resources and prompts it listed while connecting, and its instructions, scrubbed of them
+  before the hub caches or lists them; a definition that cannot be rebuilt after scrubbing is
+  dropped.
+- **An ACP session is scrubbed at its boundary.** The daemon wraps a session started with
+  1Password values: every error and its stderr tail lose that agent's values, and the wrapper holds
+  them for the session's life. A control's error goes straight to a device, never through the
+  transcript.
+- **Held values need eight characters.** They are removed from every thread, and a reference can
+  name a plain field, so the floor is higher than a card's four.
+- **A card binds to the admitted turn and the family root.** MCP captures the calling turn before
+  any await; the card opens only if that turn still runs, checked under the thread lock. A thread's
+  family root (the top ancestor, found through a parent map filled at restore and on every emit)
+  scopes delivery, the files' names and publication, at any depth.
+- **Each card is its own wait, and one place decides waiting.** A thread keeps its open waits by id:
+  its cards and approvals, each owned by the turn that raised it (open only while that turn runs) or
+  by the subagent whose card or approval it shows (open across the parent's turns). Every emit reads
+  that set: a lowering event (`QuestionAnswered`, `ApprovalResolved`) is dropped while another wait
+  of its kind is open, whichever path sent it (an answer, a subagent's cleanup, a switch, a card's
+  end), and a subagent's wait re-raises the hand when the parent's own turn ends or starts. The
+  lifecycle keeps the phase underneath a hand when no turn runs (idle, finished or paused); the last
+  hand returns there, and a pause comes back as Scheduled or RateLimited from the auto-resume
+  setting of that moment. A pause or its release while a hand is up goes underneath too. Cards still
+  open in the journal at startup are closed as cancelled, and the restart mark keeps whether the
+  turn waited on the person from before they closed, so it is not continued on its own. Phone
+  alerts keep a subagent's card shown on its parent across the parent's turns and hold the parent's
+  "completed" until the last one ends.
+- **The waits' edges go through the same model.** At startup every wait still open in the journal
+  closes, approvals and questions (the thread's own and a subagent's shown on it) as well as cards,
+  before the interrupted-turn check: a parent whose own turn had finished returns to it and is not
+  reported as interrupted. rein closing a question by itself (a timeout, a subagent's cleanup, a
+  switch, a restart) is marked `automatic` on `QuestionAnswered` and does not end a snooze; a
+  re-raise over a turn boundary carries `first_asked_at`, so it is the same question, not a newer
+  one. A pause kept under a hand is still a pause: cancelling auto-resume reaches it. Progress (a
+  delta, a tool update) under a hand stays underneath, so the thread keeps showing "Needs input".
+  Phone alerts track a subagent's forwarded approval like its card, keep both across the parent's
+  turns, and hold "working" as well as "completed" until the last one is answered. Both new event
+  fields are left out of the JSON when unset, so older journals read as before.
+- **Files that cannot be read or deleted stay tracked**, at start and after a failed write, and each
+  sweep reads them again and then deletes them.
+- **A folder problem turns secret cards off, not the daemon.** `SecretsStatus.files_problem` says
+  why; the tool is not offered and answers are refused.
+- **A timed-out check caches its timeout.** The check's deadline is passed into the read, so an
+  attempted lookup always records how it ended.
+
+## ADR-153: Simulators, emulators and Android phones stream beside a thread as JPEG stills, driven through adb, behind a Labs switch
+
+**Status:** Accepted (2026-12-14). Amends ADR-007 (binary frames) and ADR-046 (rein's own agent tools).
+
+**Problem.** An agent building a mobile app can run it, but nobody can see it: the emulator or
+Simulator runs on the computer, and from the desk's other screen, the phone or the hosted web app
+there was no way to look at it, tap through it, or let the agent check its own work. T3 Code
+streams iOS Simulators, Android Emulators and physical Android devices in a right-panel **Device**
+tab and gives agents `device_*` tools. rein needed the same in its own terms: the Rust daemon owns
+the tools, one typed protocol carries everything over the existing (possibly relayed) encrypted
+connection, and the clients are views.
+
+### Decision
+
+**The daemon owns a device hub** (`crates/rein-daemon/src/devices`). It finds `adb` (on `PATH`
+first, then `ANDROID_HOME`, `ANDROID_SDK_ROOT` and the usual SDK folder; inside WSL also the
+Windows `adb.exe`, on `PATH` or under each Windows user's SDK folder), the Android Emulator (the
+SDK's `emulator/` first, since an `emulator` on `PATH` is often the old stub) and, on macOS,
+`xcrun`, again on every listing, so a tool installed while the daemon runs is found without a
+restart. It lists Android devices with `adb devices -l` (plus `getprop` for the model, OS version
+and whether an emulator finished booting, and `emu avd name` to match a running emulator to its
+AVD), AVDs that can start with `emulator -list-avds`, and iOS Simulators with
+`xcrun simctl list -j devices`. Each parser is pure and tested with fixtures. The view reports each
+tool as found, missing or not on this OS, and the tools' own words when a listing fails.
+
+**Every command is an argument vector, never a shell string.** `adb shell` is the one place a shell
+runs: `adb` joins the words after `shell` and the device's `sh` parses them, so each word is quoted
+for that shell (`android_shell_word`, the rule T3 uses). Text for `input text` must be printable
+ASCII (that is all `input text` types), spaces become `%s`, and a new line is a separate
+`KEYCODE_ENTER`. A device id must look like an `adb` serial or a UDID (no leading dash, no spaces)
+and must be named by a listing before any input, watch or stop reaches it; an AVD must be one the
+emulator itself lists. Tests drive the hub against a fake `adb` and `emulator` on `PATH` and check
+the exact argv each call received.
+
+**The screen is JPEG stills, not video.** T3 runs `scrcpy-server` plus `ffmpeg` for Android and a
+native helper (`serve-sim`) for iOS. rein streams stills instead: Android's `adb exec-out
+screencap` raw framebuffer (much faster for the phone than a PNG, with `-p` as the fallback for a
+pixel format the reader does not know) and `xcrun simctl io <udid> screenshot --type=jpeg`, scaled
+to at most 1280 px on the long side and encoded as a JPEG under 400 KB. One capture loop runs per
+watched device, shared by every connection that watches it. Captures start at most four times a
+second, whatever wakes the loop (an input takes the next still soon, but never sooner than that);
+a capture is skipped while every watcher already has a still waiting for room. Nothing is sent for
+an unchanged screen: the fingerprint is a hash of every byte of the scaled still, since a sample at
+a fixed stride can miss a colour channel entirely. A device whose raw screenshot the reader refuses
+gets `-p` PNGs for the rest of that loop rather than both on every capture. The loop stops as soon
+as its last watcher leaves. Stills travel as a new binary kind,
+`device_frame` (9), on the stream id `DevicesRequest::Watch` returned. **The client says when it has
+drawn a still** by sending an empty `device_frame` with that seq; the daemon keeps at most two
+stills in flight per watch and then sends only the newest, so a slow link or a hidden window drops
+stills rather than queueing them. A stream that ends (Labs turned off, the device gone, captures
+failing three times) sends `device_stream_ended` with the reason. Video (H.264 through
+`screenrecord` or scrcpy, decoded with WebCodecs) can replace the stills later behind the same
+request; stills need no new dependency on the computer and decode everywhere the app runs.
+
+**A watch's reply comes before its first still.** The forwarder that sends a watch's stills waits
+until the `DeviceWatch` reply naming its stream is queued on the connection, so a viewer that joins
+a running loop gets its first still after it knows the stream id (a client also holds a still for an
+unnamed stream until the answer comes). Credit counts only stills actually sent: an acknowledgement
+past the last one sent, or one that carries a payload, is ignored. A watch whose client never draws
+its first still within 30 seconds (its request timed out, so it will never unwatch) ends. The client
+watches again once, at the next handshake, when the connection that held a watch ends, also if it
+ended while the watch was being set up, and unwatches while its page is hidden. **Input waits for a
+live screen**: from the moment a connection ends until the new watch shows its first still, the
+last still stays on screen, dimmed, and taps, swipes and typing are dropped, with a press under way
+and typing not yet sent; over a relay the device may show something else by then. A phone's tool
+bar keys stay (a phone is known by its serial, and Home is Home on any screen); an emulator's wait
+for its identity, below.
+
+**Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
+Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
+through `adb shell input` and `settings`. Rotate is for emulators only: it turns auto-rotate off,
+which a person's own phone would keep. Each device has one input queue in the daemon, shared by
+every client and agent: an input joins it when its request arrives and runs after the ones before
+it, so typed text, a pause, more text and Enter land in that order. The switches an input needs
+(Devices; for an agent also Agents can use devices) are checked again before each command it runs,
+so turning one off stops the rest of a multi-line paste and everything still queued. The same holds
+for everything that waits on a tool first: the switches are read again after a listing (which can
+take seconds) and before each command of a start, stop, screenshot or PNG retry, a listing runs no
+further tool once Devices goes off (and comes back empty), and an agent's screenshot finished after
+its access ended is withheld. Positions are fractions of the screen as drawn, mapped to
+device pixels with the newest still's size, so a client never needs the device's resolution. iOS
+input needs an XCTest runner build on the Mac (what T3's `agent-device` does), so iOS Simulators are
+view-only here and the view says so.
+
+**It is Labs, per computer, off by default.** `device-tools.json` in the data folder holds
+**Devices** and **Agents can use devices**; `devices.json` is the paired-device registry and is not
+touched. While Devices is off nothing is listed and no tool runs;
+turning it off ends every stream. `hello.devices` reports the switch (absent from an older daemon,
+whose clients show no Device tab and refuse a `devices` request with "update this computer"), and
+`devices_enabled` pushes a change on the `hosts` topic. **The switches never ride on a listing**:
+`settings` reads them and `set_settings` saves them, both answered at once without running a tool,
+so a stalled `adb` cannot hold the Settings page or make a save time out after it took effect.
+Every answer and push carries the daemon's number for the change (`revision`, counted from the
+daemon's start); a client keeps the highest it heard in a session, so an answer that left before a
+newer push, or a listing that started before a change, never undoes it. Listing needs the `view` scope; watching
+needs `terminal`, like reading a terminal's output, since a screen can show the person's own USB
+phone; start, stop and input need `terminal`, like a shell; the switches need `admin`. The Device
+tab shows a device without terminal access the list but no screen. Start, stop and the
+switches are written to the remote audit trail.
+
+**The Device tab is a lazy pane.** `DevicePanel` and its `devices` namespace load through
+`lazyPane` and `PANE_NAMESPACES.devicePanel` when the tab first opens; the right panel shows the
+tab while the computer's switch is on (with tighter tab gaps, so five labels fit the default
+400 px panel), and the phone's panel sheet gets a Device segment on the same terms. The tab lists
+again four seconds after each listing finishes while open and visible, and never while closed; one
+listing runs per client at a time and every caller shares its answer. The device shown is pinned
+once chosen, the first running one included. An emulator is known by its AVD, not its serial:
+`DeviceSummary.avd` names it, so `avd:<name>` follows to the serial it starts as and back, and a
+serial that now reports another AVD is not the picked device (serials are reused). A device that
+goes away makes the picker ask instead of falling back to another one (a person's phone, say).
+**An emulator is targeted only once its identity is confirmed.** Each client keeps one "identity
+confirmed" state per computer and session. Hiding or showing the page, closing the Device tab, the
+connection ending and another computer coming to the front invalidate it, since the cached list may
+name a serial another AVD has taken meanwhile. Only a listing that began after the invalidation and
+succeeded confirms it again; a failed one, or one already under way, does not (a refresh asks for a
+new listing instead of sharing one begun before). Until then the emulator is not watched (the watch
+checks at the moment it would ask, so a handshake that arrives before the view re-renders does not
+watch the cached serial), and screen input, Back, Home, Recents, Rotate and Stop are off and are
+checked again when sent. This replaces the earlier choice to keep an emulator's keys live through a
+reconnect. Start is not gated: it names the AVD, not a serial. Click taps, drag swipes,
+and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
+
+**Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its
+size), `device_tap`, `device_swipe` and `device_type`. Positions are pixels of the newest screenshot
+of that device taken by the same thread. They are listed only while both switches are on, the harness's
+rein-tools switch is on, and the session belongs to a thread on this computer, so an agent reaches
+the devices beside its own thread and never another computer's.
+
+### Not done
+
+- SSH device hosts, Simlock pools, Expo cloud simulators, the 3D view and the tools drawer (dark
+  mode, text size, location, permissions, push notifications).
+- iOS input, video streaming, and pairing an Android phone over Wi-Fi from the UI (`adb pair`
+  still works from a terminal).
+
+### Consequences
+
+- A computer with `adb` shows its emulators and phones, and with Xcode its Simulators, beside any
+  of its threads, on every device, including the hosted web app.
+- A still costs the computer a screenshot and a JPEG encode a few times a second per watched
+  device, and the link at most about 1.6 MB/s while the screen changes, less on a slow link.
+- Real-device checks (an Android emulator and phone, a Mac with Simulators, Windows' `adb.exe`)
+  are listed in the pull request; this box has no Android SDK.
 
 ## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 

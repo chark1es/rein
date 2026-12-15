@@ -268,6 +268,7 @@
     "changes": "更改",
     "files": "文件",
     "preview": "预览",
+    "browser": "浏览器",
     "previewHint": "预览 HTML 文件",
     "subagents": "子智能体",
     "needsYou": "需要你处理",
@@ -275,7 +276,8 @@
     "resize": "调整面板大小",
     "sideChat": "旁聊",
     "maximize": "最大化面板",
-    "restore": "还原面板"
+    "restore": "还原面板",
+    "device": "设备"
   },
   "changes": {
     "compare": "比较",

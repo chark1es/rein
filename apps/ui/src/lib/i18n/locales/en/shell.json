@@ -406,9 +406,21 @@
       "message": "This computer can't list dev servers yet.",
       "hint": "Update rein on that computer to open the servers its threads start."
     },
+    "browserAgentUnsupported": {
+      "message": "This computer can't share its agents with this browser yet.",
+      "hint": "Update rein on that computer to let its agents use the browser."
+    },
     "machineAppearanceUnsupported": {
       "message": "This computer can't keep a color yet.",
       "hint": "Update rein on that computer, then pick its color again."
+    },
+    "secretsUnsupported": {
+      "message": "This computer can't read secrets yet.",
+      "hint": "Update rein on that computer to use 1Password references and secret cards."
+    },
+    "devicesUnsupported": {
+      "message": "This computer can't show devices yet.",
+      "hint": "Update rein on that computer to see its simulators, emulators and Android phones."
     }
   },
   "notifications": {

@@ -14,7 +14,9 @@ use crate::server::Connection;
 pub(super) mod account_limits;
 pub(super) mod acp_agents;
 pub(super) mod alerts;
+pub(super) mod browser;
 pub(super) mod connect_sign_in;
+pub(super) mod devices;
 pub(super) mod forge;
 pub(super) mod git_actions;
 pub(super) mod guest;
@@ -36,6 +38,7 @@ pub(super) mod projects;
 pub(super) mod proxy;
 pub(super) mod relay_status;
 pub(super) mod schedules;
+pub(super) mod secrets;
 pub(super) mod skills;
 pub(super) mod subagents;
 pub(super) mod text_generation;
@@ -124,8 +127,11 @@ declare_services! {
     ThreadExtras => thread_extras,
     Hosts => hosts,
     LocalServers => local_servers,
+    Browser => browser,
+    Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
+    Secrets => secrets,
 }
 
 /// Spawns every registered service's forwarder for one connection.

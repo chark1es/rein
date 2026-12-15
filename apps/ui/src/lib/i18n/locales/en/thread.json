@@ -272,6 +272,7 @@
     "changes": "Changes",
     "files": "Files",
     "preview": "Preview",
+    "browser": "Browser",
     "previewHint": "Preview an HTML file",
     "subagents": "Subagents",
     "needsYou": "needs you",
@@ -279,7 +280,8 @@
     "resize": "Resize panel",
     "sideChat": "Side chat",
     "maximize": "Maximize panel",
-    "restore": "Restore panel"
+    "restore": "Restore panel",
+    "device": "Device"
   },
   "changes": {
     "compare": "Compare",

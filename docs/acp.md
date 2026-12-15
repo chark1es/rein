@@ -182,7 +182,8 @@ terminal as the daemon user:
 - review the agent's source and license before adding it;
 - prefer an absolute path or a binary you installed and control;
 - environment overrides and the agent's own credential store are the only secret paths — rein never
-  puts a secret in argv;
+  puts a secret in argv. An environment value can be a 1Password reference (`op://vault/item/field`),
+  read when the agent starts or is checked and never stored ([secrets.md](secrets.md));
 - `ListAcpAgents` masks environment values and omits the argument list; only an admin-scoped
   `GetAcpAgent` returns them for the edit form, and `acp-agents.json` is readable by the daemon user
   alone;

@@ -17,6 +17,45 @@ All notable changes to rein are recorded here. The format follows
   agent, which can ask which harnesses and models each computer has. The child runs there as a
   thread of its own; its questions ask on your thread's card, and you can stop it or follow it up
   from here.
+- **A real browser beside the thread.** The desktop app on macOS and Windows has a **Browser** tab in
+  the right panel: tabs, an address bar, back, forward and reload, and Phone, Tablet and Desktop
+  viewports. `localhost` means the thread's computer, so a dev server on another computer opens
+  through the preview tunnel. **Pick an element** adds it to your draft with a picture of it, and
+  **Draw on a screenshot** opens the drawing editor on a capture of the page. Pages keep their own
+  cookies and storage and can never reach rein. `localhost` links in messages open there too. In
+  **Settings → Labs → Agent browser access** (off by default) a computer's agents get tools to open,
+  read, click and type in their own tabs while you watch; **Take control** pauses them until you
+  give the tab back. Linux, the phone and the web app say the browser is in the desktop app for now.
+  A page from another computer's thread is not sent to your own computer's `localhost` or network,
+  even by a redirect or a link: a link to one of the thread's servers goes through the tunnel
+  instead. This covers the pages a tab opens, not the images, scripts and frames inside them, and a
+  site name that points at your network is taken at its word ([known limits](docs/browser.md#known-limits)).
+  On the phone, a `localhost` link opens that server's page from the Preview tab's server list; the
+  hosted web app lists the thread's servers there and says where the page can open.
+- **1Password references and private secret cards.** Write `op://vault/item/field` instead of a
+  token in an MCP server's environment variables or headers, or an ACP agent's environment: your
+  computer reads it with the 1Password CLI when that process starts and never stores the value.
+  It works with the 1Password app, a service account or a Connect server. **Settings → Secrets**
+  shows whether `op` is installed and signed in, and tests a reference. When an agent needs a
+  value only you have, it now asks in a private card in its thread, on any of your devices:
+  what you type travels end-to-end encrypted to a private file on that computer for a day, and
+  never into the thread, its history or the logs. If the agent prints a masked value, even split
+  across pieces or inside a tool's arguments, its thread family shows `[redacted]`; other threads
+  are left alone. A computer whose secret folder is not private keeps running with cards off, and
+  Settings → Secrets says why. The thread shows **Needs
+  input** while it waits, until the last card or question it waits on is answered, and a
+  subagent's card shows on its parent too, through a restart, a snooze and your phone's alerts. See
+  [docs/secrets.md](docs/secrets.md) (ADR-151).
+- **Watch and drive a computer's emulators, phones and Simulators beside a thread (Labs).** Turn on
+  **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
+  Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
+  screen live. Click to tap, drag to swipe and type while the screen has focus, with Back, Home,
+  Recent apps (and Rotate for emulators) in the tool bar; on the phone it is view and tap. iOS
+  Simulators are view-only for now, and watching or driving needs a device paired with terminal
+  access. The tab says which tools the computer is missing (adb, the Android Emulator,
+  Xcode) and how to install them. **Agents can use devices** gives the agents on that computer
+  tools to list devices, take a screenshot, tap, swipe and type. The screen only streams while the
+  tab is open. See [docs/devices.md](docs/devices.md).
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
@@ -75,7 +114,6 @@ All notable changes to rein are recorded here. The format follows
   only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
   every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
   your other programs when memory runs out. See docs/load-warnings.md.
-
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.

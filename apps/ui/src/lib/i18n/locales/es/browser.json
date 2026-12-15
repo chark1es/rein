@@ -1,0 +1,113 @@
+{
+  "tab": "Navegador",
+  "tabs": "Pestañas del navegador",
+  "newTab": "Nueva pestaña",
+  "untitled": "Nueva pestaña",
+  "closeTab": "Cerrar {{title}}",
+  "agentTab": "Pestaña del agente",
+  "back": "Atrás",
+  "forward": "Adelante",
+  "reload": "Recargar",
+  "address": "Dirección",
+  "addressPlaceholder": "localhost:5173 o example.com",
+  "frame": "Página en {{title}}",
+  "addressError": {
+    "notAddress": "Escribe una dirección, como localhost:5173 o example.com. El navegador no busca.",
+    "scheme": "Una pestaña solo abre páginas web: direcciones http y https.",
+    "full": "Cierra antes una pestaña. Puede haber hasta 12 abiertas."
+  },
+  "viewport": {
+    "label": "Ventana: {{name}}",
+    "title": "Ventana",
+    "fill": "Llenar el panel",
+    "phone": "Teléfono",
+    "tablet": "Tableta",
+    "desktop": "Escritorio",
+    "size": "{{width}} × {{height}}"
+  },
+  "pick": {
+    "start": "Elegir un elemento",
+    "picking": "Haz clic en un elemento de la página. Esc cancela.",
+    "cancel": "Cancelar",
+    "added": "Se añadió el elemento al borrador.",
+    "failed": "No se pudo elegir el elemento. Recarga la página e inténtalo de nuevo.",
+    "draft": {
+      "heading": "Un elemento de {{url}}:",
+      "headingTitled": "Un elemento de «{{title}}» ({{url}}):",
+      "element": "Elemento",
+      "name": "Nombre",
+      "text": "Texto",
+      "box": "Caja",
+      "viewport": "en una ventana de"
+    }
+  },
+  "annotate": {
+    "start": "Dibujar sobre una captura",
+    "failed": "No se pudo capturar la página. Recárgala e inténtalo de nuevo."
+  },
+  "computerChanged": "Otro ordenador pasó al frente antes de terminar la captura, así que no se añadió nada. Inténtalo de nuevo.",
+  "agent": {
+    "using": "{{harness}} está usando esta pestaña.",
+    "usingUnnamed": "El agente está usando esta pestaña.",
+    "take": "Tomar el control",
+    "yours": "Tienes el control. {{harness}} espera.",
+    "yoursUnnamed": "Tienes el control. El agente espera.",
+    "give": "Devolver",
+    "lock": "{{harness}} está usando esta pestaña",
+    "lockUnnamed": "El agente está usando esta pestaña"
+  },
+  "empty": {
+    "title": "Abre una página",
+    "body": "Escribe una dirección arriba. Aquí localhost es {{computer}}, el equipo del hilo, estés donde estés.",
+    "bodyLocal": "Escribe una dirección arriba, como localhost:5173 o example.com.",
+    "servers": "Servidores de este hilo"
+  },
+  "problem": {
+    "retry": "Reintentar",
+    "scheme": {
+      "title": "No es una página web",
+      "body": "Una pestaña solo abre páginas http y https. Los archivos y otros tipos de enlaces no se abren aquí."
+    },
+    "app_origin": {
+      "title": "Esa dirección es de rein",
+      "body": "Una pestaña nunca abre las páginas de rein, así que ninguna página puede llegar a la aplicación."
+    },
+    "invalid": {
+      "title": "No es una dirección",
+      "body": "Revisa la dirección e inténtalo de nuevo."
+    },
+    "private": {
+      "title": "Esa dirección está en la red de este ordenador",
+      "body": "Este hilo se ejecuta en {{computer}}, así que sus pestañas no abren direcciones de la red de este ordenador."
+    },
+    "private_storage": {
+      "title": "La pestaña de un agente no se puede abrir aquí",
+      "body": "Este ordenador no puede impedir que la pestaña de un agente guarde datos, así que no la abre."
+    },
+    "unreachable": {
+      "title": "localhost:{{port}} no se puede abrir aquí",
+      "notListed": "localhost:{{port}} no es uno de los servidores de este hilo en {{computer}}. Una pestaña desde otro dispositivo, y la pestaña de un agente, solo llegan a los servidores que inició el hilo. Aparecen en la pestaña Vista previa.",
+      "noList": "{{computer}} no ha listado los servidores de este hilo. Puede que necesite una versión más reciente de rein o que esté desconectado.",
+      "https": "El localhost de otro ordenador solo se abre aquí por http. Prueba http://localhost:{{port}}.",
+      "computerGone": "El ordenador de este hilo ya no está conectado. Vuelve a conectarlo e inténtalo de nuevo."
+    },
+    "form": {
+      "title": "localhost:{{port}} no se abrió",
+      "body": "La página lo envió directamente a localhost:{{port}}. rein vuelve a enviar los enlaces por el túnel del hilo, pero no puede reenviar un formulario. Abre localhost:{{port}} desde la barra de direcciones y envía el formulario desde ahí."
+    },
+    "failed": {
+      "title": "La página no se abrió"
+    }
+  },
+  "unsupported": {
+    "linuxTitle": "Por ahora el navegador necesita macOS o Windows",
+    "linuxBody": "En Linux la aplicación de escritorio aún no puede colocar una página dentro del panel. Los servidores de desarrollo de un hilo siguen abriéndose en la pestaña Vista previa.",
+    "webTitle": "El navegador está en la aplicación de escritorio",
+    "webBody": "Las pestañas, el selector de elementos y el acceso de agentes necesitan la aplicación de escritorio de rein en macOS o Windows. Aquí, la pestaña Vista previa lista los servidores de desarrollo de un hilo y la aplicación del teléfono los abre.",
+    "openPreview": "Abrir Vista previa"
+  },
+  "demo": {
+    "title": "Una página de demostración",
+    "body": "El modo demostración no carga sitios reales. En la aplicación de escritorio esta dirección se abre de verdad."
+  }
+}

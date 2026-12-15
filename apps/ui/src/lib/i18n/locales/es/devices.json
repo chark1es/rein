@@ -1,0 +1,98 @@
+{
+  "loading": "Buscando dispositivos…",
+  "picker": {
+    "label": "Elegir un dispositivo",
+    "lost": "{{name}} ya no está en este ordenador. Elige un dispositivo para ver."
+  },
+  "kind": {
+    "emulator": "Emulador",
+    "simulator": "Simulador",
+    "physical": "Teléfono"
+  },
+  "state": {
+    "running": "En marcha",
+    "booting": "Iniciando",
+    "off": "Apagado",
+    "unauthorized": "Esperando permiso",
+    "offline": "Sin conexión"
+  },
+  "platform": {
+    "android": "Android",
+    "ios": "iOS",
+    "androidVersion": "Android {{version}}"
+  },
+  "keys": {
+    "back": "Atrás",
+    "home": "Inicio",
+    "recents": "Apps recientes",
+    "rotate": "Girar"
+  },
+  "actions": {
+    "start": "Iniciar",
+    "stop": "Detener"
+  },
+  "stream": {
+    "connecting": "Conectando con la pantalla…",
+    "failed": "La pantalla dejó de llegar.",
+    "turnedOff": "Se desactivó Dispositivos en este ordenador.",
+    "gone": "El dispositivo se detuvo o se desconectó.",
+    "again": "Ver de nuevo"
+  },
+  "screen": {
+    "role": "pantalla del dispositivo",
+    "label": "Pantalla de {{name}}. {{hint}}",
+    "hint": "Haz clic para tocar, arrastra para deslizar y escribe con la pantalla enfocada.",
+    "hintPhone": "Toca o arrastra en la pantalla para usar el dispositivo.",
+    "viewOnly": "Solo ver. Usa la app Simulator en ese Mac para tocar y escribir.",
+    "viewOnlyAndroid": "Solo ver. Este dispositivo no acepta entradas de rein."
+  },
+  "tools": {
+    "label": "Herramientas en este ordenador",
+    "state": {
+      "found": "Encontrada",
+      "missing": "No encontrada",
+      "unsupported": "No existe en este sistema"
+    },
+    "adb": {
+      "name": "Android SDK Platform-Tools (adb)",
+      "install": "Instala Platform-Tools y añade adb al PATH o define ANDROID_HOME. Hace falta para emuladores y teléfonos.",
+      "unsupported": "No disponible en este ordenador."
+    },
+    "emulator": {
+      "name": "Android Emulator",
+      "install": "Instálalo desde el SDK Manager de Android Studio y crea un dispositivo virtual para iniciar emuladores aquí.",
+      "unsupported": "No disponible en este ordenador."
+    },
+    "simctl": {
+      "name": "Xcode Simulator (simctl)",
+      "install": "Instala Xcode para usar los simuladores de iOS.",
+      "unsupported": "Los simuladores de iOS necesitan un Mac."
+    }
+  },
+  "setup": {
+    "title": "Configurar dispositivos",
+    "body": "{{computer}} no tiene ninguna de las herramientas que rein usa para llegar a los dispositivos. Instala una y vuelve a comprobar.",
+    "checkAgain": "Comprobar de nuevo"
+  },
+  "empty": {
+    "title": "Aún no hay dispositivos",
+    "body": "Crea un dispositivo virtual en Android Studio, conecta un teléfono con la depuración USB activada o añade un simulador de iOS en Xcode en {{computer}}."
+  },
+  "unsupported": {
+    "title": "Actualiza este ordenador",
+    "body": "rein en {{computer}} es demasiado antiguo para mostrar dispositivos. Actualízalo y vuelve a conectar."
+  },
+  "off": {
+    "title": "Dispositivos está desactivado",
+    "body": "Activa Labs → Dispositivos en {{computer}} para ver aquí sus simuladores, emuladores y teléfonos Android.",
+    "open": "Abrir Labs",
+    "device": "{{name}} está apagado."
+  },
+  "booting": "{{name}} se está iniciando. Puede tardar un minuto.",
+  "unauthorized": "Permite la depuración USB en el teléfono y aparecerá aquí.",
+  "offline": "adb ve este dispositivo pero no puede comunicarse con él. Vuelve a conectarlo y comprueba de nuevo.",
+  "noControl": "Ver y controlar dispositivos necesita acceso al terminal. Para usarlos, vuelve a emparejar esta app con el ordenador e incluye el acceso al terminal.",
+  "problems_one": "{{count, number}} problema al buscar dispositivos",
+  "problems_many": "{{count, number}} problemas al buscar dispositivos",
+  "problems_other": "{{count, number}} problemas al buscar dispositivos"
+}

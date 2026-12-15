@@ -32,10 +32,12 @@ mod acp_agent;
 mod appearance;
 mod binary;
 mod blob;
+pub mod browser;
 mod client;
 mod common;
 pub mod computer_name;
 pub mod connect;
+pub mod devices;
 pub mod forge;
 mod fs;
 mod git_actions;
@@ -60,6 +62,7 @@ mod proxy;
 mod relay_status;
 mod rewind;
 mod schedules;
+mod secrets;
 mod server;
 pub mod skills;
 mod subagents;
@@ -83,6 +86,10 @@ pub use blob::{
     AGENT_DISPLAY_INSTRUCTIONS, Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage,
     MessageImageUnavailable, UploadState, UploadTicket,
 };
+pub use browser::{
+    BrowserAgentSettings, BrowserCallError, BrowserCallResult, BrowserOp, BrowserRequest,
+    MAX_BROWSER_IMAGE, MAX_BROWSER_TEXT,
+};
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion,
@@ -100,6 +107,11 @@ pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
 };
 pub use connect::*;
+pub use devices::{
+    DEVICE_FRAME_MAX_BYTES, DEVICE_FRAME_MAX_SIDE, DEVICE_MAX_FPS, DEVICE_TEXT_MAX, DeviceInput,
+    DeviceKey, DeviceKind, DevicePlatform, DeviceState, DeviceStreamEnd, DeviceSummary, DeviceTool,
+    DeviceToolState, DeviceToolStatus, DevicesRequest, DevicesSettingsView, DevicesView,
+};
 pub use forge::*;
 pub use fs::{
     DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsChangeKind, FsCreateKind,
@@ -193,6 +205,10 @@ pub use schedules::{
     IntervalUnit, MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_PLACEHOLDERS, ScheduleDestination,
     ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
     WEBHOOK_RATE_LIMIT_PER_MINUTE, parse_once_date, parse_schedule_time,
+};
+pub use secrets::{
+    OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
+    SecretRequest, SecretRequestField, SecretRequestStatus, SecretValues, SecretsStatus,
 };
 pub use server::{
     DirectDevice, Event, ProtoError, ProtoErrorCode, ResponseBody, SeqEvent, ServerFrame,

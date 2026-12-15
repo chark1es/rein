@@ -1,10 +1,11 @@
-import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import { GlobeIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
-
+import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
+import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { SideChatPanel } from "@/features/sideChats/SideChatPanel";
 import { sideChatsOf } from "@/features/sideChats/sideChats";
@@ -20,6 +21,7 @@ import {
   togglePanelMaximized,
   useApp,
 } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
@@ -43,7 +45,10 @@ function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-/** The one right panel: Changes, Files, Preview, Subagents and Side chat for the active thread. */
+/**
+ * The one right panel: Changes, Files, Preview, Subagents, Side chat and,
+ * while the computer's Labs → Devices is on, Device for the active thread.
+ */
 export function RightPanel({
   thread,
   ide = false,
@@ -65,6 +70,7 @@ export function RightPanel({
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
   const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
+  const devicesOn = useDevicesEnabled(useFrontClient()) === true;
 
   return (
     <aside className="q-rp" aria-label={t("panel.label")}>
@@ -80,7 +86,12 @@ export function RightPanel({
         <div className="q-rp-head">
           <TabsList
             aria-label={t("panel.tabs")}
-            className="-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-2.5 @max-[440px]/rp:[:lang(es)_&]:gap-2.5"
+            className={cn(
+              "-mb-px h-auto min-w-0 flex-1 gap-4.5 @max-[380px]/rp:gap-2.5 @max-[440px]/rp:[:lang(es)_&]:gap-2.5",
+              // A fifth tab (ADR-153) fits the default 400 px panel with
+              // tighter gaps, rather than cutting every label.
+              (devicesOn || tab === "device") && "@max-[520px]/rp:gap-2.5",
+            )}
           >
             <TabsTab value="changes" className="shrink" title={t("panel.changes")}>
               <span className="min-w-0 truncate">{t("panel.changes")}</span>
@@ -96,6 +107,13 @@ export function RightPanel({
             >
               <span className="min-w-0 truncate">{t("panel.preview")}</span>
             </TabsTab>
+            {/* The built-in browser (ADR-148); it says itself where it cannot run. */}
+            {/* An icon, so five text tabs keep their words at the panel's width. */}
+            <Tip label={t("panel.browser")}>
+              <TabsTab value="browser" className="shrink-0" aria-label={t("panel.browser")}>
+                <GlobeIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+              </TabsTab>
+            </Tip>
             <TabsTab value="subagents" className="shrink" title={t("panel.subagents")}>
               <span className="min-w-0 truncate">{t("panel.subagents")}</span>
               {subagentTotal > 0 ? <TabsCount>{formatNumber(subagentTotal)}</TabsCount> : null}
@@ -109,6 +127,13 @@ export function RightPanel({
               <TabsTab value="side-chat" className="shrink" title={t("panel.sideChat")}>
                 <span className="min-w-0 truncate">{t("panel.sideChat")}</span>
                 {sideChatCount > 0 ? <TabsCount>{formatNumber(sideChatCount)}</TabsCount> : null}
+              </TabsTab>
+            ) : null}
+            {/* Devices (ADR-153) is a Labs feature: the tab is there while the
+                computer's switch is on, or while it is the open tab. */}
+            {devicesOn || tab === "device" ? (
+              <TabsTab value="device" className="shrink" title={t("panel.device")}>
+                <span className="min-w-0 truncate">{t("panel.device")}</span>
               </TabsTab>
             ) : null}
           </TabsList>
@@ -165,6 +190,9 @@ export function RightPanel({
             server={previewServer}
           />
         </TabsPanel>
+        <TabsPanel value="browser">
+          <BrowserPane thread={thread} />
+        </TabsPanel>
         <TabsPanel value="subagents">
           <Suspense fallback={<SubagentsArriving />}>
             <SubagentsPanel thread={thread} />
@@ -172,6 +200,9 @@ export function RightPanel({
         </TabsPanel>
         <TabsPanel value="side-chat">
           <SideChatPanel thread={thread} />
+        </TabsPanel>
+        <TabsPanel value="device" className="flex min-h-0 flex-1 flex-col">
+          {tab === "device" ? <DevicePanel thread={thread} /> : null}
         </TabsPanel>
       </Tabs>
     </aside>
