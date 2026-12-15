@@ -36,14 +36,7 @@ import {
 } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { onAgentSettingChange } from "./agentSetting";
-import {
-  browserBridge,
-  capture,
-  closeTab,
-  navigateTab,
-  openTab,
-  requestOf,
-} from "./controller";
+import { browserBridge, capture, closeTab, navigateTab, openTab, requestOf } from "./controller";
 import { type BrowserTab, findTab, getTabs, subscribeTabs } from "./tabs";
 
 /** Longest a page may take to load before the agent hears what it has. */
@@ -288,7 +281,8 @@ function settled(tabId: string, request: number | undefined): Promise<Settled> {
 const SUPERSEDED = "superseded";
 
 function loadedResult(done: Settled): BrowserCallResult {
-  if (done === "closed") return err("no_tab", `${SUPERSEDED}: the tab was closed before its page loaded`);
+  if (done === "closed")
+    return err("no_tab", `${SUPERSEDED}: the tab was closed before its page loaded`);
   if (done === "superseded") {
     return err(
       "failed",
