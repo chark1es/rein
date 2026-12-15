@@ -48,6 +48,7 @@ const fake = vi.hoisted(() => {
       return true;
     },
     noteDevicesEnabled: () => undefined,
+    onSessionEnd: () => () => undefined,
     request(body: Body) {
       state.requests.push(body);
       switch (body.request.type) {
@@ -131,5 +132,21 @@ describe("DevicesLabsGroup", () => {
     // What was saved is what shows.
     expect(fake.switches).toMatchObject({ agent_tools: true, revision: 2 });
     expect(agents().hasAttribute("data-checked")).toBe(true);
+  });
+
+  it("reads whether it may change the switches when a push already brought them", async () => {
+    // Another client changed a switch before Labs first opened: the push
+    // carries the switches but not whether this connection may edit them.
+    act(() => {
+      client.noteDevicesSwitches({ enabled: true, agent_tools: true, revision: 3 });
+    });
+    await act(async () => {
+      root.render(<DevicesLabsGroup />);
+    });
+    await flush();
+    expect(fake.requests.map((r) => r.request.type)).toEqual(["settings"]);
+    // An admin can change them.
+    expect(agents().hasAttribute("data-disabled")).toBe(false);
+    expect(container.textContent).not.toContain("Only a device with admin access");
   });
 });

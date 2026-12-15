@@ -14,14 +14,20 @@
  * (`devices_enabled`), each with the daemon's number for that change, so an
  * older answer never undoes a newer one (see `ReinClient.noteDevicesSwitches`).
  *
- * When the page was hidden, the list is old: an emulator serial may have
- * been reused by another AVD meanwhile. `current` is false from then until a
- * listing that started after the page showed again finishes.
+ * Emulator identities are confirmed per client and session. An emulator
+ * serial can be reused by another AVD while nobody looks, so when the page
+ * hides or shows, the Device tab closes, the connection ends or another
+ * computer comes to the front, the identities in the cached list are no
+ * longer trusted (`confirmed` turns false). Only a listing that began after
+ * that and succeeded confirms them again; a failed one does not. Everything
+ * that targets an emulator (its watch, screen input, the tool bar's keys,
+ * Rotate and Stop) waits for that, through {@link emulatorConfirmed}.
  */
 
 import { useEffect, useSyncExternalStore } from "react";
 import type {
   DeviceInput,
+  DeviceSummary,
   DevicesSettingsView,
   DevicesView,
   ProtoError,
@@ -37,8 +43,11 @@ export type DevicesState = {
   error: ProtoError | null;
   /** Device ids with a start or stop under way. */
   pending: ReadonlySet<string>;
-  /** False while the list may be older than the page's last return from hidden. */
-  current: boolean;
+  /**
+   * Whether the emulators' identities in `view` are confirmed: a listing that
+   * began after the last invalidation succeeded.
+   */
+  confirmed: boolean;
 };
 
 const LOADING: DevicesState = {
@@ -46,7 +55,7 @@ const LOADING: DevicesState = {
   view: null,
   error: null,
   pending: new Set(),
-  current: true,
+  confirmed: false,
 };
 
 /** What Settings → Labs → Devices needs beside the switches themselves. */
@@ -71,6 +80,12 @@ const scans = new WeakMap<ReinClient, Promise<void>>();
 const rescans = new WeakMap<ReinClient, Promise<void>>();
 /** Bumped by a reset, so a listing from before it is dropped. */
 const resets = new WeakMap<ReinClient, number>();
+/** Bumped by every invalidation of emulator identities. */
+const epochs = new WeakMap<ReinClient, number>();
+/** The epoch the listing under way began in. */
+const scanEpochs = new WeakMap<ReinClient, number>();
+/** Clients whose session end this store follows. */
+const tracked = new WeakSet<ReinClient>();
 
 function notify(): void {
   for (const listener of [...listeners]) listener();
@@ -90,9 +105,57 @@ function patch(client: ReinClient, next: Partial<DevicesState>): void {
   notify();
 }
 
-function applyView(client: ReinClient, view: DevicesView): void {
+function epochOf(client: ReinClient): number {
+  return epochs.get(client) ?? 0;
+}
+
+/**
+ * Stops trusting the emulator identities `client` has cached, until a
+ * listing that begins after this call succeeds.
+ */
+export function invalidateDevices(client: ReinClient): void {
+  epochs.set(client, epochOf(client) + 1);
+  if (stateOf(client).confirmed) patch(client, { confirmed: false });
+}
+
+/**
+ * Follows `client`'s connection: a session end invalidates the emulator
+ * identities and forgets whether this connection may edit the switches.
+ */
+function track(client: ReinClient): void {
+  if (tracked.has(client)) return;
+  tracked.add(client);
+  client.onSessionEnd(() => {
+    invalidateDevices(client);
+    const known = labs.get(client);
+    if (known && known.editable !== null) {
+      labs.set(client, { ...known, editable: null });
+      notify();
+    }
+  });
+}
+
+/**
+ * Whether input, Stop or a watch may target `device` now. A device known by
+ * its serial alone (a phone, a Simulator) always may; an emulator only once
+ * its identity is confirmed. Read at the moment of sending, so a connection
+ * that just ended blocks it before the view re-renders.
+ */
+export function emulatorConfirmed(
+  client: ReinClient,
+  device: { kind: DeviceSummary["kind"] },
+): boolean {
+  return device.kind !== "emulator" || stateOf(client).confirmed;
+}
+
+function applyView(client: ReinClient, view: DevicesView, confirmed: boolean): void {
   // The switches are left alone: they come with their own revision.
-  patch(client, { status: "ready", view, error: null });
+  patch(client, {
+    status: "ready",
+    view,
+    error: null,
+    ...(confirmed ? { confirmed: true } : {}),
+  });
 }
 
 function applySettings(client: ReinClient, settings: DevicesSettingsView): void {
@@ -105,8 +168,24 @@ function applySettings(client: ReinClient, settings: DevicesSettingsView): void 
   notify();
 }
 
-/** Reads the Labs switches of `client`'s computer, without listing anything. */
-export async function loadDevicesSettings(client: ReinClient): Promise<void> {
+/** The settings read under way for each client. */
+const settingsReads = new WeakMap<ReinClient, Promise<void>>();
+
+/**
+ * Reads the Labs switches of `client`'s computer, without listing anything.
+ * A read already under way answers this call too.
+ */
+export function loadDevicesSettings(client: ReinClient): Promise<void> {
+  const running = settingsReads.get(client);
+  if (running) return running;
+  const read = readDevicesSettings(client).finally(() => {
+    if (settingsReads.get(client) === read) settingsReads.delete(client);
+  });
+  settingsReads.set(client, read);
+  return read;
+}
+
+async function readDevicesSettings(client: ReinClient): Promise<void> {
   try {
     const answer = (await client.request({
       type: "devices",
@@ -121,16 +200,19 @@ export async function loadDevicesSettings(client: ReinClient): Promise<void> {
 
 async function scan(client: ReinClient): Promise<void> {
   const reset = resets.get(client) ?? 0;
+  const epoch = epochOf(client);
   try {
     const answer = (await client.request({
       type: "devices",
       request: { type: "list" },
     })) as ResponseBody;
     if ((resets.get(client) ?? 0) !== reset || answer.type !== "devices") return;
-    applyView(client, answer.view);
+    // Only a listing that began after the last invalidation confirms.
+    applyView(client, answer.view, epochOf(client) === epoch);
   } catch (error) {
     if ((resets.get(client) ?? 0) !== reset) return;
-    // A failed refresh keeps the last list on screen and says why.
+    // A failed refresh keeps the last list on screen and says why; it
+    // confirms nothing.
     patch(client, {
       status: stateOf(client).view ? "ready" : "error",
       error: toProtoError(error),
@@ -139,6 +221,8 @@ async function scan(client: ReinClient): Promise<void> {
 }
 
 function startScan(client: ReinClient): Promise<void> {
+  track(client);
+  scanEpochs.set(client, epochOf(client));
   const run = scan(client).finally(() => {
     if (scans.get(client) === run) scans.delete(client);
   });
@@ -148,8 +232,9 @@ function startScan(client: ReinClient): Promise<void> {
 
 /**
  * Lists the devices of `client`'s computer again. A listing already under
- * way answers this call too; with `fresh`, the answer comes from a listing
- * that starts after this call, such as after a start or stop.
+ * way answers this call too, unless it began before the emulator identities
+ * were last invalidated; with `fresh`, the answer comes from a listing that
+ * starts after this call, such as after a start or stop.
  */
 export function refreshDevices(
   client: ReinClient,
@@ -157,7 +242,8 @@ export function refreshDevices(
 ): Promise<void> {
   const running = scans.get(client);
   if (!running) return startScan(client);
-  if (!options.fresh) return running;
+  const stale = scanEpochs.get(client) !== epochOf(client);
+  if (!options.fresh && !stale) return running;
   const queued = rescans.get(client);
   if (queued) return queued;
   const next = running.then(() => {
@@ -276,10 +362,16 @@ export function useDevicesSettings(
     () => labs.get(client) ?? LABS_UNREAD,
     () => LABS_UNREAD,
   );
-  // Read again whenever a session forgot them (`switches` back to null).
+  useEffect(() => track(client), [client]);
+  // Read whenever this session does not know them, or does not know whether
+  // it may change them: a push carries the switches but not that.
+  // Both are dependencies, so a session that forgets either reads again.
+  const editable = state.editable;
   useEffect(() => {
-    if (enabled !== null && switches === null) void loadDevicesSettings(client);
-  }, [client, enabled, switches]);
+    if (enabled !== null && (switches === null || editable === null)) {
+      void loadDevicesSettings(client);
+    }
+  }, [client, enabled, switches, editable]);
   return { ...state, switches };
 }
 
@@ -290,12 +382,14 @@ function hidden(): boolean {
 /**
  * `client`'s devices, listed now and again {@link DEVICES_POLL_MS} after each
  * listing finishes while `live` (the tab is open) and the page is visible.
- * When the page shows again it lists at once, and `current` stays false
- * until that listing is in.
+ * Hiding or showing the page, closing the tab, a connection's end and
+ * another computer coming to the front invalidate the emulator identities;
+ * showing the page and a new handshake list again at once.
  */
 export function useDevices(client: ReinClient, live = true): DevicesState {
   useEffect(() => {
     if (!live) return;
+    track(client);
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
@@ -304,23 +398,22 @@ export function useDevices(client: ReinClient, live = true): DevicesState {
       if (!stopped) timer = setTimeout(() => void tick(), DEVICES_POLL_MS);
     };
     const onVisibility = () => {
-      if (hidden()) {
-        if (stateOf(client).current) patch(client, { current: false });
-        return;
-      }
-      const reset = resets.get(client) ?? 0;
-      void refreshDevices(client, { fresh: true }).then(() => {
-        if (!stopped && !hidden() && (resets.get(client) ?? 0) === reset) {
-          patch(client, { current: true });
-        }
-      });
+      invalidateDevices(client);
+      if (!hidden()) void refreshDevices(client);
     };
+    const offReady = client.onReady(() => {
+      if (!hidden()) void refreshDevices(client);
+    });
     void tick();
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
+      offReady();
+      // Closed, or another computer came to the front: whatever is cached
+      // for this one is unconfirmed until it is listed again.
+      invalidateDevices(client);
     };
   }, [client, live]);
   return useSyncExternalStore(
@@ -334,8 +427,11 @@ export function useDevices(client: ReinClient, live = true): DevicesState {
 export function resetDevicesStore(client: ReinClient): void {
   states.delete(client);
   labs.delete(client);
+  settingsReads.delete(client);
   scans.delete(client);
   rescans.delete(client);
+  scanEpochs.delete(client);
+  tracked.delete(client);
   resets.set(client, (resets.get(client) ?? 0) + 1);
   notify();
 }

@@ -11465,8 +11465,9 @@ watches again once, at the next handshake, when the connection that held a watch
 ended while the watch was being set up, and unwatches while its page is hidden. **Input waits for a
 live screen**: from the moment a connection ends until the new watch shows its first still, the
 last still stays on screen, dimmed, and taps, swipes and typing are dropped, with a press under way
-and typing not yet sent; over a relay the device may show something else by then. The tool bar's
-keys stay (Home is Home on any screen).
+and typing not yet sent; over a relay the device may show something else by then. A phone's tool
+bar keys stay (a phone is known by its serial, and Home is Home on any screen); an emulator's wait
+for its identity, below.
 
 **Input is Android only.** Tap, swipe (and long press, a swipe that does not move), text, Home,
 Back, Recents, Enter, Backspace and rotate (portrait and landscape through `user_rotation`) go
@@ -11510,8 +11511,16 @@ once chosen, the first running one included. An emulator is known by its AVD, no
 `DeviceSummary.avd` names it, so `avd:<name>` follows to the serial it starts as and back, and a
 serial that now reports another AVD is not the picked device (serials are reused). A device that
 goes away makes the picker ask instead of falling back to another one (a person's phone, say).
-After the page was hidden, an emulator is not watched again until a listing that started after it
-showed again is in. Click taps, drag swipes,
+**An emulator is targeted only once its identity is confirmed.** Each client keeps one "identity
+confirmed" state per computer and session. Hiding or showing the page, closing the Device tab, the
+connection ending and another computer coming to the front invalidate it, since the cached list may
+name a serial another AVD has taken meanwhile. Only a listing that began after the invalidation and
+succeeded confirms it again; a failed one, or one already under way, does not (a refresh asks for a
+new listing instead of sharing one begun before). Until then the emulator is not watched (the watch
+checks at the moment it would ask, so a handshake that arrives before the view re-renders does not
+watch the cached serial), and screen input, Back, Home, Recents, Rotate and Stop are off and are
+checked again when sent. This replaces the earlier choice to keep an emulator's keys live through a
+reconnect. Start is not gated: it names the AVD, not a serial. Click taps, drag swipes,
 and keys typed while the screen has focus are sent as text; on the phone it is view and tap.
 
 **Agents get five tools on rein's hub**: `device_list`, `device_screenshot` (the image and its

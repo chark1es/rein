@@ -16,6 +16,13 @@
  * watch has not drawn its first still on the new connection, the last still
  * stays on screen, dimmed, and taps, swipes and typing are dropped: the
  * device may show something else by now.
+ *
+ * An emulator is targeted only once its identity is confirmed
+ * (`emulatorConfirmed`): after the page hid or showed, the tab closed, the
+ * connection ended or another computer came to the front, its serial may
+ * belong to another AVD until a new listing says otherwise. Until then it is
+ * not watched, and screen input, the tool bar's keys, Rotate and Stop wait.
+ * A phone or Simulator is known by its serial and stays live.
  */
 
 import "./devices.css";
@@ -68,6 +75,7 @@ import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useDeviceStream } from "./deviceStream";
 import {
+  emulatorConfirmed,
   refreshDevices,
   sendDeviceInput,
   startDevice,
@@ -252,26 +260,29 @@ function Screen({
   client,
   device,
   canDrive,
-  paused,
+  confirmed,
   variant,
   onError,
 }: {
   client: ReinClient;
   device: DeviceSummary;
   canDrive: boolean;
-  /** Wait to watch: the list may name this serial for another device by now. */
-  paused: boolean;
+  /** Whether this device's identity is confirmed; an unconfirmed emulator is not watched or driven. */
+  confirmed: boolean;
   variant: Variant;
   onError: (error: ProtoError | null) => void;
 }) {
   const { t } = useTranslation("devices");
-  const stream = useDeviceStream(client, paused ? null : device.id);
+  const stream = useDeviceStream(client, device.id, confirmed, () =>
+    emulatorConfirmed(client, device),
+  );
   const imageRef = useRef<HTMLImageElement | null>(null);
   const press = useRef<{ x: number; y: number; at: number; id: number } | null>(null);
   const typed = useRef("");
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Only a screen this connection's watch has drawn takes input.
-  const live = stream.status === "live";
+  // Only a screen this connection's watch has drawn, of a device whose
+  // identity is confirmed, takes input.
+  const live = stream.status === "live" && confirmed;
   const canType = canDrive && device.accepts_input;
   const interactive = canType && live;
   const liveRef = useRef(live);
@@ -288,7 +299,7 @@ function Screen({
   }, [live]);
 
   const send = (input: DeviceInput) => {
-    if (!liveRef.current) return;
+    if (!liveRef.current || !emulatorConfirmed(client, device)) return;
     void sendDeviceInput(client, device.id, input).then(onError);
   };
 
@@ -625,10 +636,15 @@ export function DevicePanel({
 
   const busy = state.pending.has(device.id);
   const canDrive = view.control;
-  const drivable = canDrive && device.accepts_input && device.state === "running";
-  const press = (key: DeviceKey) => {
-    void sendDeviceInput(client, device.id, { type: "key", key }).then(setInputError);
+  // An emulator's serial may be another AVD's until a listing confirms it.
+  const confirmed = device.kind !== "emulator" || state.confirmed;
+  const drivable = canDrive && device.accepts_input && device.state === "running" && confirmed;
+  // Checked again when sent: a connection that just ended blocks it before a re-render.
+  const target = (input: DeviceInput) => {
+    if (!emulatorConfirmed(client, device)) return;
+    void sendDeviceInput(client, device.id, input).then(setInputError);
   };
+  const press = (key: DeviceKey) => target({ type: "key", key });
   const stoppable = device.kind !== "physical" && device.state === "running";
   const startable = device.state === "off";
 
@@ -640,14 +656,15 @@ export function DevicePanel({
           <button
             type="button"
             className={variant === "phone" ? "q-ibtn" : "q-btn ghost sm"}
-            disabled={busy}
+            disabled={busy || (stoppable && !confirmed)}
             // The phone's bar is narrow: the device's name keeps the room.
             aria-label={
               variant === "phone" ? (startable ? t("actions.start") : t("actions.stop")) : undefined
             }
-            onClick={() =>
-              void (startable ? startDevice(client, device.id) : stopDevice(client, device.id))
-            }
+            onClick={() => {
+              if (startable) void startDevice(client, device.id);
+              else if (emulatorConfirmed(client, device)) void stopDevice(client, device.id);
+            }}
           >
             <PowerIcon
               className={variant === "phone" ? "q-icon" : "q-icon s14"}
@@ -684,9 +701,7 @@ export function DevicePanel({
                 label={t("keys.rotate")}
                 icon={<RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />}
                 disabled={!drivable}
-                onPress={() =>
-                  void sendDeviceInput(client, device.id, { type: "rotate" }).then(setInputError)
-                }
+                onPress={() => target({ type: "rotate" })}
               />
             )}
           </span>
@@ -705,7 +720,7 @@ export function DevicePanel({
           client={client}
           device={device}
           canDrive={canDrive}
-          paused={device.kind === "emulator" && !state.current}
+          confirmed={confirmed}
           variant={variant}
           onError={setInputError}
         />

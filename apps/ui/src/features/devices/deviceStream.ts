@@ -10,7 +10,9 @@
  * gone with it, and the next handshake watches again, once: also when the
  * connection ended while the watch was still being set up. A still that
  * arrives before the watch's answer names its stream is held until it does.
- * While the page is hidden nothing is watched at all.
+ * While the page is hidden nothing is watched at all, and no watch is asked
+ * for while the caller's gate is shut: an emulator whose identity is not
+ * confirmed may be another AVD on a reused serial (ADR-153).
  */
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -61,6 +63,8 @@ export function ackStill(client: ReinClient, streamId: number, seq: number): voi
 export type DeviceWatch = {
   /** The view drew still `seq`. */
   drew: (seq: number) => void;
+  /** The gate opened: ask for the watch it held back. */
+  resume: () => void;
   /** Stops watching and releases every still. */
   stop: () => void;
 };
@@ -72,12 +76,14 @@ type WatchClient = Pick<
 
 /**
  * Watches `deviceId` on `client`'s computer until stopped, telling
- * `onChange` each new state.
+ * `onChange` each new state. Each watch request first asks `canWatch`; a
+ * refused one waits for `resume`.
  */
 export function watchDevice(
   client: WatchClient,
   deviceId: string,
   onChange: (stream: DeviceStream) => void,
+  canWatch: () => boolean = () => true,
 ): DeviceWatch {
   let active = true;
   let state: DeviceStream = { ...IDLE_STREAM, status: "connecting" };
@@ -91,6 +97,8 @@ export function watchDevice(
   let rewatch = false;
   /** Between a connection's end and the next handshake. */
   let down = false;
+  /** A watch was due but the gate was shut. */
+  let blocked = false;
   /** The newest still for a stream no answer has named yet. */
   let held: BinaryFrame | null = null;
   /** Object URLs made for this watch; all but the newest are released once it draws. */
@@ -117,8 +125,13 @@ export function watchDevice(
 
   const watch = async () => {
     if (asking || !active) return;
-    asking = true;
     rewatch = false;
+    if (!canWatch()) {
+      blocked = true;
+      return;
+    }
+    blocked = false;
+    asking = true;
     const mine = session;
     try {
       const answer = (await client.request({
@@ -187,6 +200,9 @@ export function watchDevice(
       }
       if (streamId !== null) ackStill(client as ReinClient, streamId, seq);
     },
+    resume() {
+      if (active && blocked && !down && !asking) void watch();
+    },
     stop() {
       if (!active) return;
       active = false;
@@ -221,15 +237,23 @@ export function usePageVisible(): boolean {
  * Watches `deviceId` on `client`'s computer while it is set and the page is
  * visible. `drew(seq)` is called by the view once a still is on screen.
  * `restart` watches again after an end or an error.
+ *
+ * While `allowed` is false, or `allowedNow()` (read at the moment of each
+ * request, ahead of any re-render) says no, no watch is asked for; the last
+ * still stays and the watch is asked for once both allow it.
  */
 export function useDeviceStream(
   client: ReinClient,
   deviceId: string | null,
+  allowed = true,
+  allowedNow: () => boolean = () => true,
 ): DeviceStream & { drew: (seq: number) => void; restart: () => void } {
   const [stream, setStream] = useState<DeviceStream>(IDLE_STREAM);
   const [attempt, setAttempt] = useState(0);
   const visible = usePageVisible();
   const watchRef = useRef<DeviceWatch | null>(null);
+  const gate = useRef({ allowed, allowedNow });
+  gate.current = { allowed, allowedNow };
 
   useEffect(() => {
     // `attempt` is read so Watch again starts a new watch.
@@ -239,13 +263,23 @@ export function useDeviceStream(
       return;
     }
     setStream({ ...IDLE_STREAM, status: "connecting" });
-    const watching = watchDevice(client, deviceId, setStream);
+    const watching = watchDevice(
+      client,
+      deviceId,
+      setStream,
+      () => gate.current.allowed && gate.current.allowedNow(),
+    );
     watchRef.current = watching;
     return () => {
       watching.stop();
       if (watchRef.current === watching) watchRef.current = null;
     };
   }, [client, deviceId, visible, attempt]);
+
+  // The gate opened after this render: ask for the watch it held back.
+  useEffect(() => {
+    if (allowed) watchRef.current?.resume();
+  }, [allowed]);
 
   const drew = useCallback((seq: number) => watchRef.current?.drew(seq), []);
   const restart = useCallback(() => setAttempt((value) => value + 1), []);

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
 import {
+  emulatorConfirmed,
   loadDevicesSettings,
   refreshDevices,
   resetDevicesStore,
@@ -761,6 +762,99 @@ describe("ReinClient", () => {
     } finally {
       URL.createObjectURL = createUrl;
       URL.revokeObjectURL = revokeUrl;
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds an emulator's watch back after a drop until a listing begun on the new connection is in (ADR-153)", async () => {
+    vi.useFakeTimers();
+    const createUrl = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:still");
+    try {
+      /** While set, a listing waits for it. */
+      let holdList: Promise<void> | null = null;
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                devices: true,
+              });
+              return true;
+            }
+            if (frame.body.type !== "devices") return false;
+            const request = frame.body.request.type;
+            if (request === "list") {
+              const answer = () =>
+                reply({
+                  type: "devices",
+                  view: { enabled: true, tools: [], devices: [], problems: [], control: true },
+                });
+              if (holdList) void holdList.then(answer);
+              else answer();
+              return true;
+            }
+            reply(request === "watch" ? { type: "device_watch", stream_id: 1 } : { type: "ack" });
+            return true;
+          }),
+      );
+      const watches = (index: number) =>
+        (transports[index]?.sent ?? []).filter(
+          (frame) => frame.body.type === "devices" && frame.body.request.type === "watch",
+        ).length;
+      const emulator = { kind: "emulator" } as const;
+      client.start();
+      await vi.advanceTimersByTimeAsync(5);
+      resetDevicesStore(client);
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      await refreshDevices(client);
+      expect(emulatorConfirmed(client, emulator)).toBe(true);
+      const watching = watchDevice(
+        client,
+        "emulator-5554",
+        () => undefined,
+        () => emulatorConfirmed(client, emulator),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+      expect(watches(0)).toBe(1);
+
+      // A listing is under way when the link drops: it began on the old
+      // connection, so it confirms nothing.
+      let release: () => void = () => undefined;
+      holdList = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const before = refreshDevices(client);
+      transports[0]?.drop();
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      await before;
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      // The next handshake does not watch the cached serial.
+      await vi.advanceTimersByTimeAsync(20);
+      expect(watches(1)).toBe(0);
+      // A listing on the new connection confirms it, and the watch goes out.
+      const after = refreshDevices(client);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(emulatorConfirmed(client, emulator)).toBe(false);
+      release();
+      holdList = null;
+      await after;
+      expect(emulatorConfirmed(client, emulator)).toBe(true);
+      watching.resume();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(watches(1)).toBe(1);
+      watching.stop();
+      client.stop();
+    } finally {
+      URL.createObjectURL = createUrl;
       vi.useRealTimers();
     }
   });

@@ -52,6 +52,12 @@ device keeps running. Taps and typing reach the device one at a time, in the ord
 If the connection drops, the last image stays, dimmed, and taps and typing are ignored until the
 screen is live again, so nothing lands on a screen you can no longer see.
 
+An emulator's serial (`emulator-5554`) can pass to another emulator while you are away. So after
+the window was hidden, the tab was closed, the connection dropped or you switched computers, rein
+lists the devices again before it shows that emulator's screen or lets its keys, Rotate or Stop
+act. Until then they are greyed out; if that listing fails, they stay that way until one succeeds.
+A phone plugged in by cable keeps its keys through a reconnect.
+
 ## Agents
 
 Turn on **Agents can use devices** in the same Labs group, and the agents rein runs on that
