@@ -3,6 +3,7 @@ import "i18next";
 import type enCommands from "./locales/en/commands.json";
 import type enCommon from "./locales/en/common.json";
 import type enComposer from "./locales/en/composer.json";
+import type enDevices from "./locales/en/devices.json";
 import type enDialogs from "./locales/en/dialogs.json";
 import type enIde from "./locales/en/ide.json";
 import type enIssues from "./locales/en/issues.json";
@@ -28,6 +29,7 @@ declare module "i18next" {
       common: typeof enCommon;
       commands: typeof enCommands;
       composer: typeof enComposer;
+      devices: typeof enDevices;
       dialogs: typeof enDialogs;
       ide: typeof enIde;
       issues: typeof enIssues;

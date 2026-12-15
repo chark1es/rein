@@ -1,0 +1,96 @@
+{
+  "loading": "正在查找设备…",
+  "picker": {
+    "label": "选择设备",
+    "lost": "{{name}} 已不在这台电脑上。请选择要查看的设备。"
+  },
+  "kind": {
+    "emulator": "模拟器",
+    "simulator": "模拟器",
+    "physical": "手机"
+  },
+  "state": {
+    "running": "运行中",
+    "booting": "正在启动",
+    "off": "已关闭",
+    "unauthorized": "等待授权",
+    "offline": "离线"
+  },
+  "platform": {
+    "android": "Android",
+    "ios": "iOS",
+    "androidVersion": "Android {{version}}"
+  },
+  "keys": {
+    "back": "返回",
+    "home": "主屏幕",
+    "recents": "最近使用的应用",
+    "rotate": "旋转"
+  },
+  "actions": {
+    "start": "启动",
+    "stop": "停止"
+  },
+  "stream": {
+    "connecting": "正在连接屏幕…",
+    "failed": "屏幕画面中断了。",
+    "turnedOff": "这台电脑关闭了“设备”。",
+    "gone": "设备已停止或已拔出。",
+    "again": "重新观看"
+  },
+  "screen": {
+    "role": "设备屏幕",
+    "label": "{{name}} 的屏幕。{{hint}}",
+    "hint": "点击即轻触，拖动即滑动；屏幕获得焦点时可直接输入。",
+    "hintPhone": "在屏幕上轻触或拖动即可操作设备。",
+    "viewOnly": "仅可查看。请在那台 Mac 上用 Simulator 应用轻触和输入。",
+    "viewOnlyAndroid": "仅可查看。此设备不接受来自 rein 的输入。"
+  },
+  "tools": {
+    "label": "这台电脑上的工具",
+    "state": {
+      "found": "已找到",
+      "missing": "未找到",
+      "unsupported": "此系统不支持"
+    },
+    "adb": {
+      "name": "Android SDK Platform-Tools (adb)",
+      "install": "安装 Platform-Tools，然后把 adb 加入 PATH 或设置 ANDROID_HOME。模拟器和手机都需要它。",
+      "unsupported": "这台电脑上不可用。"
+    },
+    "emulator": {
+      "name": "Android 模拟器",
+      "install": "在 Android Studio 的 SDK Manager 中安装它，并创建虚拟设备，即可在这里启动模拟器。",
+      "unsupported": "这台电脑上不可用。"
+    },
+    "simctl": {
+      "name": "Xcode Simulator (simctl)",
+      "install": "安装 Xcode 即可使用 iOS 模拟器。",
+      "unsupported": "iOS 模拟器需要 Mac。"
+    }
+  },
+  "setup": {
+    "title": "设置设备",
+    "body": "{{computer}} 上没有 rein 用来连接设备的任何工具。安装其中一个后再检查。",
+    "checkAgain": "重新检查"
+  },
+  "empty": {
+    "title": "还没有设备",
+    "body": "在 {{computer}} 上用 Android Studio 创建虚拟设备、接入开启 USB 调试的手机，或在 Xcode 中添加 iOS 模拟器。"
+  },
+  "unsupported": {
+    "title": "请更新这台电脑",
+    "body": "{{computer}} 上的 rein 版本太旧，无法显示设备。更新后重新连接。"
+  },
+  "off": {
+    "title": "“设备”已关闭",
+    "body": "在 {{computer}} 上打开“实验功能 → 设备”，即可在这里查看它的模拟器和 Android 手机。",
+    "open": "打开实验功能",
+    "device": "{{name}} 已关闭。"
+  },
+  "booting": "{{name}} 正在启动，可能需要一分钟。",
+  "unauthorized": "请在手机上允许 USB 调试，之后它会显示在这里。",
+  "offline": "adb 能看到这台设备，但无法与它通信。重新连接后再检查。",
+  "noControl": "查看和操作设备需要终端访问权限。如需使用，请将此应用与电脑重新配对，并包含终端访问权限。",
+  "problems_other": "查找设备时出现 {{count, number}} 个问题"
+}

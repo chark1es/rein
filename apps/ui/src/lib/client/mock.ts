@@ -105,6 +105,7 @@ import type {
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import type { MockComputer } from "./mockComputer";
+import { MockDevices } from "./mockDevices";
 import { MockForge } from "./mockForge";
 import {
   DEMO_APP,
@@ -2539,12 +2540,16 @@ class MockDaemon {
     },
   ];
 
+  /** Demo mode's simulators, emulators and Android phones (ADR-153). */
+  private readonly deviceHub: MockDevices;
+
   constructor(
     private readonly handlers: TransportHandlers,
     scenario: string,
     private readonly attempt = 0,
     private readonly computer?: MockComputer,
   ) {
+    this.deviceHub = new MockDevices(scenario);
     this.hosts = buildHosts(scenario);
     this.threads = buildThreads(scenario);
     if (scenario === GROUPS_SCENARIO) {
@@ -2709,6 +2714,7 @@ class MockDaemon {
 
   dispose(): void {
     this.disposed = true;
+    this.deviceHub.dispose();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
   }
@@ -2955,6 +2961,7 @@ class MockDaemon {
           memory: true,
           usage_model_merges: true,
           local_servers: true,
+          devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
@@ -3957,6 +3964,19 @@ class MockDaemon {
       }
       case "local_servers":
         this.handleLocalServers(frame.id, body.request);
+        return;
+      case "devices":
+        this.deviceHub.handle(body.request, {
+          ok: (response) => this.ok(frame.id, response),
+          err: (code, message, hint) => this.err(frame.id, code, message, hint),
+          transient: (pushed) => {
+            if (!this.disposed) this.handlers.onMessage(wire(pushed));
+          },
+          binary: (bytes) => {
+            if (!this.disposed) this.handlers.onBinary?.(bytes);
+          },
+          later: (ms, run) => this.later(ms, run),
+        });
         return;
       case "memory":
         this.memory.handle(body.request, {

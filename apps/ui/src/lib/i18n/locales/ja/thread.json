@@ -263,7 +263,8 @@
     "resize": "パネルのサイズを変更",
     "sideChat": "サイドチャット",
     "maximize": "パネルを最大化",
-    "restore": "パネルを元に戻す"
+    "restore": "パネルを元に戻す",
+    "device": "デバイス"
   },
   "changes": {
     "compare": "比較",
