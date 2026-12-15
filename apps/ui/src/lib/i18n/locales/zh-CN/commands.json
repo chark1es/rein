@@ -170,7 +170,7 @@
     "everywhere": "在任意应用中",
     "captureWindow": "截取窗口",
     "capturePending": "正在等待桌面",
-    "captureClash": "{{trigger}}（与“{{command}}”冲突）",
-    "captureUnverified": "{{trigger}}（未核对）"
+    "captureClash": "你的桌面设置的按键与 rein 的“{{command}}”相同。请在桌面的键盘设置中更改。",
+    "captureUnverified": "rein 无法读取这些按键，因此无法与自己的快捷键核对。"
   }
 }

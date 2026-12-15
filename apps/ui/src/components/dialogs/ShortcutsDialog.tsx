@@ -46,6 +46,22 @@ const TYPING: Array<[TypingKey, string[]]> = [
   ["dismissSuggestion", [ESC]],
 ];
 
+/** Why the desktop's capture keys are not rein's to claim, under the row. */
+function CaptureShortcutNote({ state }: { state: CaptureShortcutState }) {
+  const { t } = useTranslation("commands");
+  if (state.kind === "clash") {
+    return (
+      <p className="m-0 pb-2 text-xs" style={{ color: "var(--danger)" }}>
+        {t("shortcutsDialog.captureClash", { command: commandName(state.command) })}
+      </p>
+    );
+  }
+  if (state.kind === "unverified") {
+    return <p className="m-0 pb-2 text-xs text-fg-3">{t("shortcutsDialog.captureUnverified")}</p>;
+  }
+  return null;
+}
+
 /** The capture shortcut's row value: the keys when they work, else why not. */
 function CaptureShortcutValue({ state }: { state: CaptureShortcutState }) {
   const { t } = useTranslation(["commands", "settings"]);
@@ -56,25 +72,10 @@ function CaptureShortcutValue({ state }: { state: CaptureShortcutState }) {
       ) : (
         <KeyCaps value={chordKeys(state.chord).join(" ")} />
       );
-    case "clash": {
-      const text = t("shortcutsDialog.captureClash", {
-        trigger: state.desktop,
-        command: commandName(state.command),
-      });
-      return (
-        <span title={text} style={{ color: "var(--danger)" }}>
-          {text}
-        </span>
-      );
-    }
-    case "unverified": {
-      const text = t("shortcutsDialog.captureUnverified", { trigger: state.desktop });
-      return (
-        <span title={text} className="text-fg-3">
-          {text}
-        </span>
-      );
-    }
+    case "clash":
+      return <span style={{ color: "var(--danger)" }}>{state.desktop}</span>;
+    case "unverified":
+      return <span className="text-fg-2">{state.desktop}</span>;
     case "pending":
       return <span className="text-fg-3">{t("shortcutsDialog.capturePending")}</span>;
     default:
@@ -166,13 +167,16 @@ export function ShortcutsDialog() {
                 {t("shortcutsDialog.everywhere")}
               </h3>
               <dl className="m-0 divide-y divide-border">
-                <div className="flex h-8 items-center justify-between gap-2">
-                  <dt className="truncate text-sm text-fg-2">
-                    {t("shortcutsDialog.captureWindow")}
-                  </dt>
-                  <dd className="m-0 min-w-0 shrink truncate text-right text-sm">
-                    <CaptureShortcutValue state={captureShortcut} />
-                  </dd>
+                <div>
+                  <div className="flex h-8 items-center justify-between gap-2">
+                    <dt className="shrink-0 text-sm text-fg-2">
+                      {t("shortcutsDialog.captureWindow")}
+                    </dt>
+                    <dd className="m-0 min-w-0 truncate text-right text-sm">
+                      <CaptureShortcutValue state={captureShortcut} />
+                    </dd>
+                  </div>
+                  <CaptureShortcutNote state={captureShortcut} />
                 </div>
               </dl>
             </section>

@@ -170,7 +170,7 @@
     "everywhere": "In any app",
     "captureWindow": "Capture a window",
     "capturePending": "Waiting for your desktop",
-    "captureClash": "{{trigger}} (also {{command}})",
-    "captureUnverified": "{{trigger}} (unchecked)"
+    "captureClash": "Your desktop set keys rein uses for {{command}}. Change them in your desktop's keyboard settings.",
+    "captureUnverified": "rein can't read these keys, so it can't check them against its own."
   }
 }

@@ -6,6 +6,7 @@
  *
  * - `mac`: macOS, off, Screen Recording and Accessibility not yet allowed;
  * - `mac-on`: macOS, on, both allowed, app text on;
+ * - `mac-stuck`: macOS, off, an earlier shortcut that would not let go;
  * - `windows`, `wayland`, `x11`: those platforms, off;
  * - `wayland-on`: Wayland, on, the desktop bound the shortcut;
  * - `wayland-pending`: Wayland, on, the desktop has not answered yet;
@@ -66,7 +67,7 @@ function initialStatus(kind: string): CaptureStatus {
     },
     registrar:
       mac || platform === "windows" ? "system" : platform === "wayland" ? "portal" : "none",
-    shortcut_error: null,
+    shortcut_error: kind === "mac-stuck" ? "stuck" : null,
     portal:
       kind === "wayland-on"
         ? { state: "bound", trigger: "Ctrl+Shift+Alt+C", chord: "mod+shift+alt+c", verified: true }

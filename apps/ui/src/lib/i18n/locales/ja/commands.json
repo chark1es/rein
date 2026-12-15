@@ -170,7 +170,7 @@
     "everywhere": "どのアプリでも",
     "captureWindow": "ウィンドウをキャプチャ",
     "capturePending": "デスクトップの確認待ち",
-    "captureClash": "{{trigger}}（「{{command}}」と重複）",
-    "captureUnverified": "{{trigger}}（未確認）"
+    "captureClash": "デスクトップが、rein が「{{command}}」に使うキーを設定しました。デスクトップのキーボード設定で変更してください。",
+    "captureUnverified": "rein はこのキーを読み取れないため、自身のショートカットと照合できません。"
   }
 }

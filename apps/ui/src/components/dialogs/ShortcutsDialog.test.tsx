@@ -107,7 +107,12 @@ describe("Keyboard shortcuts dialog", () => {
       portal: { state: "bound", trigger: "Ctrl+Alt+M", chord: "mod+alt+m", verified: true },
     });
     renderDialog();
-    expect(await screen.findByText("Ctrl+Alt+M (also Choose the model)")).toBeTruthy();
+    expect(await screen.findByText("Ctrl+Alt+M")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Your desktop set keys rein uses for Choose the model. Change them in your desktop's keyboard settings.",
+      ),
+    ).toBeTruthy();
   });
 
   it("never shows a pending or declined capture shortcut as live", async () => {
