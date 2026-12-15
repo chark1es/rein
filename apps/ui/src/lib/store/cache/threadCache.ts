@@ -210,6 +210,21 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         entries: item.entries.map((entry) => ({ ...entry, content: redactSecrets(entry.content) })),
       };
+    case "secret_request":
+      // A secret card (ADR-151) is saved as its label and state only: no
+      // reason, link or fields, so the offline copy can never become a form.
+      return {
+        ...item,
+        request: {
+          request_id: item.request.request_id,
+          label: redactSecrets(item.request.label),
+          reason: "",
+          fields: [],
+          delivery: item.request.delivery,
+          created_at: item.request.created_at,
+          expires_at: item.request.expires_at,
+        },
+      };
     default:
       return item;
   }

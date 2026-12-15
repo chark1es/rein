@@ -43,6 +43,7 @@ import type { QueuedMessageId } from "./QueuedMessageId";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { ScheduleDraft } from "./ScheduleDraft";
 import type { ScheduleTaskId } from "./ScheduleTaskId";
+import type { SecretAnswer } from "./SecretAnswer";
 import type { SkillConflictResolution } from "./SkillConflictResolution";
 import type { SkillDisabledAction } from "./SkillDisabledAction";
 import type { SkillManagedChoice } from "./SkillManagedChoice";
@@ -2494,4 +2495,20 @@ request: DevicesRequest, } | { "type": "set_machine_appearance",
 /**
  * The new look.
  */
-appearance: MachineAppearance, };
+appearance: MachineAppearance, } | { "type": "get_secrets_status" } | { "type": "check_secret_reference", 
+/**
+ * The reference, such as `op://vault/item/field`.
+ */
+reference: string, } | { "type": "answer_secret_request", 
+/**
+ * Thread the card is in.
+ */
+thread_id: ThreadId, 
+/**
+ * The card's [`crate::SecretRequest::request_id`].
+ */
+request_id: string, 
+/**
+ * Save the values, or decline.
+ */
+answer: SecretAnswer, };

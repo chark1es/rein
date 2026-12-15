@@ -465,6 +465,7 @@
       "access": "共有とアクセス",
       "memory": "メモリ",
       "voice": "音声",
+      "secrets": "シークレット",
       "projects": "プロジェクト",
       "capture": "ウィンドウのキャプチャ"
     },

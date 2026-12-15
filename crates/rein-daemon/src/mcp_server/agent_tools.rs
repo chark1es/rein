@@ -31,6 +31,7 @@ use super::settings::AgentToolSettingsStore;
 use crate::forge::{ForgeService, ForgeServiceError};
 use crate::pr_links::{PrLinkError, PrLinkService, WatchGrant};
 use crate::schedules::ScheduleService;
+use crate::secret_requests::{Answered, Remembered, SecretRequests, Shared};
 use crate::threads::ThreadManager;
 
 /// Tools every harness session can use against its own thread.
@@ -48,6 +49,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_scheduled_tasks",
     "delete_scheduled_task",
     "run_scheduled_task_now",
+    "request_secret",
 ];
 
 /// The scheduler tools; listed only when the provider has the scheduler.
@@ -74,6 +76,8 @@ pub struct AgentToolsProvider {
     host: HostId,
     /// The scheduler behind the wake-up and scheduled-task tools.
     schedules: Option<Arc<ScheduleService>>,
+    /// Secret cards behind `request_secret` (ADR-151).
+    secret_requests: Option<Arc<SecretRequests>>,
 }
 
 impl AgentToolsProvider {
@@ -94,7 +98,18 @@ impl AgentToolsProvider {
             redactor,
             host,
             schedules: None,
+            secret_requests: None,
         }
+    }
+
+    /// Adds `request_secret`, backed by `secret_requests` (ADR-151). A
+    /// computer whose secret files folder is not private offers no tool, so
+    /// no agent asks for a card nobody could answer.
+    pub fn with_secret_requests(mut self, secret_requests: Arc<SecretRequests>) -> Self {
+        if secret_requests.unavailable().is_none() {
+            self.secret_requests = Some(secret_requests);
+        }
+        self
     }
 
     /// Adds the wake-up and scheduled-task tools, backed by `schedules`.
@@ -411,6 +426,9 @@ impl ToolProvider for AgentToolsProvider {
         if self.schedules.is_some() {
             tools.extend(schedule_tools());
         }
+        if self.secret_requests.is_some() {
+            tools.push(request_secret_tool());
+        }
         tools
     }
 
@@ -626,6 +644,7 @@ impl ToolProvider for AgentToolsProvider {
                     }),
                 ))
             }
+            "request_secret" => self.request_secret(thread_id, &arguments, context).await,
             "background_wait" => {
                 let task_ids = string_list(&arguments, "task_ids")?;
                 let waiting = arguments
@@ -1106,6 +1125,455 @@ fn pr_state(summary: &rein_protocol::ForgePrSummary) -> &'static str {
     }
 }
 
+/// The longest a card waits, and the default (as in T3 Code).
+const SECRET_TIMEOUT_MAX_MS: u64 = 60 * 60 * 1000;
+const SECRET_TIMEOUT_DEFAULT_MS: u64 = 10 * 60 * 1000;
+
+/// What the agent reads when its card ends without a secret.
+const SECRET_DECLINED_NOTE: &str = "The person declined. Don't ask for it in chat or another way; say what is blocked and go on without it.";
+const SECRET_CANCELLED_NOTE: &str = "The card closed with the run. Ask again with a new client_request_id only if the secret is still needed.";
+const SECRET_TIMED_OUT_NOTE: &str = "No answer in time. Don't ask in chat; ask again with a new client_request_id only if it is still needed.";
+
+fn request_secret_tool() -> ToolDefinition {
+    let mut tool = write_tool(
+        "request_secret",
+        "Ask the person for secrets in a private card in this thread, one value per input; never combine values in one. Open it, don't offer it, and never ask for a secret in chat. The value never reaches the transcript or you: you get `file` (or `files` by field name), an owner-only file to read only inside a command, e.g. `gh auth login --with-token < \"$FILE\"` or `\"$(cat \"$FILE\")\"`. Never print it. Files are deleted after 24 hours. Sign-in or setup page: `url`.",
+        json!({
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Card title, such as 'GitHub webhook secret'."},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "What it is for and where to get it. A link goes in `url`."},
+                "url": {"type": "string", "description": "An http(s) sign-in or setup page, shown as a link."},
+                "placeholder": {"type": "string", "maxLength": 120},
+                "fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Several values in one card, e.g. email + password. Returns `files` by name.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"},
+                            "label": {"type": "string", "minLength": 1, "maxLength": 120},
+                            "placeholder": {"type": "string", "maxLength": 120},
+                            "secret": {"type": "boolean", "description": "false shows the typed value, e.g. an email."}
+                        },
+                        "required": ["name", "label"],
+                        "additionalProperties": false
+                    }
+                },
+                "delivery": {"type": "string", "enum": ["file"], "description": "Only `file`: rein hands values to commands through a file."},
+                "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": SECRET_TIMEOUT_MAX_MS, "description": "Default 10 minutes."},
+                "client_request_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Retry key: the same key gets the same answer."}
+            },
+            "required": ["label", "reason"],
+            "additionalProperties": false
+        }),
+    );
+    tool.annotations = Some(ToolAnnotations {
+        destructive_hint: Some(false),
+        ..ToolAnnotations::default()
+    });
+    // Claude Code hides MCP tools behind its tool search; an agent that never
+    // loads this one asks in chat instead.
+    tool.meta = Some(json!({"anthropic/alwaysLoad": true}));
+    tool
+}
+
+/// A checked `request_secret` call.
+#[derive(Debug, PartialEq)]
+struct SecretCardInput {
+    label: String,
+    reason: String,
+    url: Option<String>,
+    fields: Vec<rein_protocol::SecretRequestField>,
+    /// The caller named no fields: one value, returned as `file`.
+    single: bool,
+    timeout: std::time::Duration,
+    client_request_id: Option<String>,
+}
+
+fn text_arg(
+    arguments: &Value,
+    name: &str,
+    max_chars: usize,
+    required: bool,
+) -> Result<Option<String>, ToolError> {
+    let value = match arguments.get(name) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.trim().to_owned()),
+        Some(_) => return Err(ToolError::invalid(format!("`{name}` must be a string"))),
+    };
+    match value {
+        Some(value) if value.is_empty() && required => {
+            Err(ToolError::invalid(format!("`{name}` must not be empty")))
+        }
+        Some(value) if value.chars().count() > max_chars => Err(ToolError::invalid(format!(
+            "`{name}` is longer than {max_chars} characters"
+        ))),
+        None if required => Err(ToolError::invalid(format!("`{name}` is required"))),
+        Some(value) if value.is_empty() => Ok(None),
+        value => Ok(value),
+    }
+}
+
+impl SecretCardInput {
+    fn parse(arguments: &Value) -> Result<Self, ToolError> {
+        let label = text_arg(arguments, "label", 120, true)?.unwrap_or_default();
+        let reason = text_arg(arguments, "reason", 1000, true)?.unwrap_or_default();
+        let placeholder = text_arg(arguments, "placeholder", 120, false)?;
+        let url = text_arg(arguments, "url", 2048, false)?
+            .map(|url| {
+                url::Url::parse(&url)
+                    .ok()
+                    .filter(|parsed| {
+                        matches!(parsed.scheme(), "http" | "https")
+                            && parsed.host_str().is_some_and(|host| !host.is_empty())
+                    })
+                    .map(|_| url)
+                    .ok_or_else(|| ToolError::invalid("`url` must be an http(s) address"))
+            })
+            .transpose()?;
+        match arguments.get("delivery").and_then(Value::as_str) {
+            None | Some("file") => {}
+            Some(_) => {
+                return Err(ToolError::invalid(
+                    "rein delivers secrets as an owner-only file: leave `delivery` out or use \"file\"",
+                ));
+            }
+        }
+        let timeout_ms = match arguments.get("timeout_ms") {
+            None | Some(Value::Null) => SECRET_TIMEOUT_DEFAULT_MS,
+            Some(value) => value
+                .as_u64()
+                .filter(|ms| (1000..=SECRET_TIMEOUT_MAX_MS).contains(ms))
+                .ok_or_else(|| {
+                    ToolError::invalid("`timeout_ms` must be between 1000 and 3600000")
+                })?,
+        };
+        let client_request_id = text_arg(arguments, "client_request_id", 128, false)?;
+        let (fields, single) = match arguments.get("fields") {
+            None | Some(Value::Null) => (
+                vec![rein_protocol::SecretRequestField {
+                    name: "value".into(),
+                    label: label.clone(),
+                    placeholder: placeholder.clone(),
+                    secret: true,
+                }],
+                true,
+            ),
+            Some(Value::Array(items)) => {
+                if items.is_empty() || items.len() > 8 {
+                    return Err(ToolError::invalid("`fields` takes 1 to 8 fields"));
+                }
+                let mut fields = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = text_arg(item, "name", 32, true)?.unwrap_or_default();
+                    let mut chars = name.chars();
+                    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if !valid {
+                        return Err(ToolError::invalid(format!(
+                            "field name `{name}` must start with a letter and hold only letters, digits and _"
+                        )));
+                    }
+                    if fields
+                        .iter()
+                        .any(|field: &rein_protocol::SecretRequestField| field.name == name)
+                    {
+                        return Err(ToolError::invalid(format!(
+                            "field name `{name}` is used twice"
+                        )));
+                    }
+                    let secret = match item.get("secret") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(secret)) => *secret,
+                        Some(_) => {
+                            return Err(ToolError::invalid(
+                                "a field's `secret` must be true or false",
+                            ));
+                        }
+                    };
+                    fields.push(rein_protocol::SecretRequestField {
+                        name,
+                        label: text_arg(item, "label", 120, true)?.unwrap_or_default(),
+                        placeholder: text_arg(item, "placeholder", 120, false)?,
+                        secret,
+                    });
+                }
+                (fields, false)
+            }
+            Some(_) => return Err(ToolError::invalid("`fields` must be an array")),
+        };
+        Ok(Self {
+            label,
+            reason,
+            url,
+            fields,
+            single,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            client_request_id,
+        })
+    }
+}
+
+/// Withdraws a card whose call ended before it settled, for example because
+/// the harness dropped the request, and journals it as cancelled.
+struct SecretCardGuard {
+    service: Arc<SecretRequests>,
+    manager: Arc<ThreadManager>,
+    thread_id: ThreadId,
+    mirror: Option<ThreadId>,
+    request_id: String,
+    armed: bool,
+}
+
+impl Drop for SecretCardGuard {
+    fn drop(&mut self) {
+        if !self.armed || !self.service.withdraw(&self.request_id) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let manager = Arc::clone(&self.manager);
+        let thread_id = self.thread_id.clone();
+        let mirror = self.mirror.take();
+        let request_id = std::mem::take(&mut self.request_id);
+        runtime.spawn(async move {
+            let _ = manager
+                .record_secret_resolution(
+                    &thread_id,
+                    mirror.as_ref(),
+                    &request_id,
+                    rein_protocol::SecretRequestStatus::Cancelled,
+                )
+                .await;
+        });
+    }
+}
+
+fn secret_saved(
+    files: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    single: bool,
+) -> CallToolResult {
+    let path = |path: &std::path::PathBuf| path.display().to_string();
+    if single && let Some(file) = files.get("value") {
+        let file = path(file);
+        return structured(
+            format!(
+                "Saved. The value is in the owner-only file {file}. Read it only inside a command (for example \"$(cat {file})\") and never print it. It is deleted after 24 hours."
+            ),
+            json!({"status": "saved", "file": file}),
+        );
+    }
+    let files: serde_json::Map<String, Value> = files
+        .iter()
+        .map(|(name, file)| (name.clone(), Value::String(path(file))))
+        .collect();
+    structured(
+        format!(
+            "Saved. One owner-only file per field: {}. Read them only inside commands and never print them. They are deleted after 24 hours.",
+            files
+                .iter()
+                .map(|(name, file)| format!("{name} = {}", file.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        json!({"status": "saved", "files": files}),
+    )
+}
+
+fn secret_unsaved(status: rein_protocol::SecretRequestStatus) -> CallToolResult {
+    use rein_protocol::SecretRequestStatus as Status;
+    let (word, note) = match status {
+        Status::Declined => ("declined", SECRET_DECLINED_NOTE),
+        Status::TimedOut => ("timed_out", SECRET_TIMED_OUT_NOTE),
+        _ => ("cancelled", SECRET_CANCELLED_NOTE),
+    };
+    structured(
+        format!("No secret ({word}). {note}"),
+        json!({"status": word, "note": note}),
+    )
+}
+
+impl AgentToolsProvider {
+    /// `request_secret`: opens a card, waits for the person, and answers
+    /// with file paths, never a value (ADR-151).
+    ///
+    /// The card is bound to the turn MCP admitted the call under, and only
+    /// while that turn still runs. A retry key is held
+    /// by the first call until it ends: a second call with it in the same
+    /// turn waits for that card instead of opening another, and an answer is
+    /// reused only within its own turn, so a later turn or another harness
+    /// in the thread always asks the person again.
+    async fn request_secret(
+        &self,
+        thread_id: ThreadId,
+        arguments: &Value,
+        context: &ToolCallContext,
+    ) -> Result<CallToolResult, ToolError> {
+        use crate::threads::OpenedSecret;
+        use rein_protocol::SecretRequestStatus as Status;
+        let Some(service) = self.secret_requests.as_ref().map(Arc::clone) else {
+            return Err(ToolError::tool(
+                "secret cards are not available on this computer",
+            ));
+        };
+        let input = SecretCardInput::parse(arguments)?;
+        // Subscribed before the card exists, so a turn that ends while it
+        // opens is not missed.
+        let mut events = self.manager.subscribe();
+        let created_at = Utc::now();
+        let request = rein_protocol::SecretRequest {
+            request_id: format!("sr_{:032x}", rand::random::<u128>()),
+            label: input.label.clone(),
+            reason: input.reason.clone(),
+            url: input.url.clone(),
+            fields: input.fields.clone(),
+            delivery: rein_protocol::SecretDelivery::File,
+            created_at,
+            expires_at: created_at
+                + Duration::milliseconds(i64::try_from(input.timeout.as_millis()).unwrap_or(0)),
+            asked_in: None,
+        };
+        let request_id = request.request_id.clone();
+        let opened = self
+            .manager
+            .open_secret_request(
+                &thread_id,
+                context.admission.turn_id.as_ref(),
+                &service,
+                input.client_request_id.as_deref(),
+                request,
+            )
+            .await
+            .map_err(|error| ToolError::tool(format!("could not open the secret card: {error}")))?;
+        let (turn_id, mirror, ticket, mut answer) = match opened {
+            OpenedSecret::NoTurn => return Ok(secret_unsaved(Status::Cancelled)),
+            OpenedSecret::Recalled(Remembered::Saved(files)) => {
+                return Ok(secret_saved(&files, input.single));
+            }
+            OpenedSecret::Recalled(Remembered::Declined) => {
+                return Ok(secret_unsaved(Status::Declined));
+            }
+            OpenedSecret::Joined(done) => {
+                return Ok(self.join_secret_card(done, &input, context).await);
+            }
+            OpenedSecret::Opened {
+                turn_id,
+                mirror,
+                ticket,
+                answer,
+            } => (turn_id, mirror, ticket, answer),
+        };
+        let mut guard = SecretCardGuard {
+            service: Arc::clone(&service),
+            manager: Arc::clone(&self.manager),
+            thread_id: thread_id.clone(),
+            mirror: mirror.clone(),
+            request_id: request_id.clone(),
+            armed: true,
+        };
+        let deadline = tokio::time::sleep(input.timeout);
+        tokio::pin!(deadline);
+        let ended: Result<Answered, Status> = loop {
+            tokio::select! {
+                answered = &mut answer => break answered.map_err(|_| Status::Cancelled),
+                () = &mut deadline => break Err(Status::TimedOut),
+                () = context.cancel.cancelled() => break Err(Status::Cancelled),
+                event = events.recv() => match event {
+                    Ok(wire) => {
+                        if wire.thread_id == thread_id
+                            && matches!(
+                                &wire.event,
+                                rein_protocol::Event::TurnCompleted { turn_id: ended, .. }
+                                    if ended == &turn_id
+                            )
+                        {
+                            break Err(Status::Cancelled);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if !self.manager.turn_in_flight(&thread_id).await {
+                            break Err(Status::Cancelled);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break Err(Status::Cancelled);
+                    }
+                },
+            }
+        };
+        let ended = match ended {
+            Ok(answered) => Ok(answered),
+            // The card is ours to end only if no answer took it meanwhile;
+            // one that did has already sent its files.
+            Err(status) if service.withdraw(&request_id) => Err(status),
+            Err(status) => answer.await.map_err(|_| status),
+        };
+        guard.armed = false;
+        match ended {
+            Ok(Answered::Saved(files)) => {
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Saved(files.clone()));
+                }
+                Ok(secret_saved(&files, input.single))
+            }
+            Ok(Answered::Declined) => {
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Declined);
+                }
+                Ok(secret_unsaved(Status::Declined))
+            }
+            Err(status) => {
+                if let Some(ticket) = ticket {
+                    ticket.finish(Shared::Ended(status));
+                }
+                if let Err(error) = self
+                    .manager
+                    .record_secret_resolution(&thread_id, mirror.as_ref(), &request_id, status)
+                    .await
+                {
+                    tracing::warn!(%error, "could not journal how a secret card ended");
+                }
+                Ok(secret_unsaved(status))
+            }
+        }
+    }
+
+    /// Waits for the card an earlier call with the same retry key opened in
+    /// this turn, and answers like it.
+    async fn join_secret_card(
+        &self,
+        mut done: tokio::sync::watch::Receiver<Option<Shared>>,
+        input: &SecretCardInput,
+        context: &ToolCallContext,
+    ) -> CallToolResult {
+        use rein_protocol::SecretRequestStatus as Status;
+        let deadline = tokio::time::sleep(input.timeout);
+        tokio::pin!(deadline);
+        loop {
+            if let Some(outcome) = done.borrow_and_update().clone() {
+                return match outcome {
+                    Shared::Saved(files) => secret_saved(&files, input.single),
+                    Shared::Declined => secret_unsaved(Status::Declined),
+                    Shared::Ended(status) => secret_unsaved(status),
+                };
+            }
+            tokio::select! {
+                changed = done.changed() => {
+                    if changed.is_err() {
+                        return secret_unsaved(Status::Cancelled);
+                    }
+                }
+                () = &mut deadline => return secret_unsaved(Status::TimedOut),
+                () = context.cancel.cancelled() => return secret_unsaved(Status::Cancelled),
+            }
+        }
+    }
+}
+
 fn harness_label(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::ClaudeCode => "Claude Code",
@@ -1122,7 +1590,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 13);
+        assert_eq!(TOOL_NAMES.len(), 14);
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"

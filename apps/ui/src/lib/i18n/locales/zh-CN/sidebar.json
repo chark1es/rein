@@ -465,6 +465,7 @@
       "access": "共享与访问",
       "memory": "记忆",
       "voice": "语音",
+      "secrets": "密钥",
       "projects": "项目",
       "capture": "窗口截取"
     },

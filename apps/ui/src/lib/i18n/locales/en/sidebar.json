@@ -480,6 +480,7 @@
       "access": "Sharing & access",
       "memory": "Memory",
       "voice": "Voice",
+      "secrets": "Secrets",
       "projects": "Projects",
       "capture": "Window capture"
     },

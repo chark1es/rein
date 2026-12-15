@@ -67,6 +67,7 @@ import { ProxySettings } from "@/features/proxy/ProxySettings";
 import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
+import { SecretsSettings } from "@/features/secrets/SecretsSettings";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import {
@@ -1130,6 +1131,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   account: LiveAccountForm,
   labs: GuestSettingsForm,
   memory: MemorySettingsForm,
+  secrets: SecretsSettings,
 };
 
 /**

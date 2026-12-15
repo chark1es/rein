@@ -259,6 +259,14 @@ pub fn is_waiting(summary: &ThreadSummary) -> bool {
     summary.active_turn_id.is_none() && summary.lifecycle.working && !summary.waits.is_empty()
 }
 
+/// Whether a thread with no turn running still waits on the person: a
+/// subagent's card or approval it shows outlives its turns (ADR-151), and
+/// the daemon's one model of open waits keeps its hand up.
+pub fn holds_a_hand(summary: &ThreadSummary) -> bool {
+    summary.active_turn_id.is_none()
+        && summary.agent_state == rein_protocol::AgentState::AwaitingApproval
+}
+
 /// Which alertable state a provider pause is, if any.
 ///
 /// Auto-resume means the daemon will continue by itself, so the person is not
@@ -269,6 +277,48 @@ pub fn limit_alert(auto_resume: bool) -> Option<AgentAlertState> {
     } else {
         Some(AgentAlertState::Limit)
     }
+}
+
+/// A secret card waits for the person like a question does (ADR-151), so it
+/// alerts as "needs input" and settles like an answered one. Only the state
+/// leaves the daemon, never the card's text. The second value is whether the
+/// hand is a subagent's shown on this thread, a card or a forwarded approval
+/// or question: one that outlives the thread's own turns.
+fn secret_card_as_hand(event: Event) -> (Event, bool) {
+    let shown = match &event {
+        Event::SecretRequested { request, .. } => request.asked_in.is_some(),
+        // Only a subagent's thread has a subagent id, and only a parent's
+        // mirror of its hand names one on a thread that alerts.
+        Event::ApprovalRequested { subagent_id, .. } => subagent_id.is_some(),
+        _ => false,
+    };
+    let event = match event {
+        Event::SecretRequested {
+            thread_id,
+            turn_id,
+            request,
+        } => Event::ApprovalRequested {
+            thread_id,
+            turn_id,
+            approval_id: request.request_id,
+            subagent_id: None,
+            kind: rein_protocol::ApprovalKind::Question,
+            prompt: String::new(),
+            options: Vec::new(),
+        },
+        Event::SecretRequestResolved {
+            thread_id,
+            request_id,
+            ..
+        } => Event::ApprovalResolved {
+            thread_id,
+            approval_id: request_id,
+            option_id: None,
+            by_device: None,
+        },
+        other => other,
+    };
+    (event, shown)
 }
 
 /// Which alertable state an approval hand is.
@@ -406,6 +456,11 @@ struct ThreadAlerts {
     running: bool,
     /// Hands raised in the running turn that nobody has answered yet.
     open_hands: HashSet<String>,
+    /// Subagents' cards, approvals and questions this thread shows that
+    /// nobody has answered yet (ADR-151). They outlive the thread's own
+    /// turns, so a turn boundary keeps them: the thread is neither working
+    /// nor done while one is open.
+    shown_hands: HashSet<String>,
     /// The phone was told this turn is waiting on the person, so answering
     /// the last open hand must tell it the agent is working again.
     told_waiting: bool,
@@ -416,11 +471,14 @@ struct ThreadAlerts {
 }
 
 impl ThreadAlerts {
-    /// Forgets the per-turn hand tracking at a turn boundary.
+    /// Forgets the per-turn hand tracking at a turn boundary. A subagent's
+    /// hand shown here is not the turn's and stays; while one is open the
+    /// phone keeps waiting on the person, so the last answer is what puts a
+    /// running turn back to working.
     fn reset_turn(&mut self, running: bool) {
         self.running = running;
         self.open_hands.clear();
-        self.told_waiting = false;
+        self.told_waiting = !self.shown_hands.is_empty();
     }
 }
 
@@ -731,7 +789,8 @@ impl AgentAlertService {
         if !self.settings.get().await.enabled {
             return;
         }
-        match wire.event {
+        let (event, shown) = secret_card_as_hand(wire.event);
+        match event {
             Event::ThreadUpserted(summary) => {
                 self.release_deferred_finish(&summary).await;
                 if summary.lifecycle.working {
@@ -766,7 +825,10 @@ impl AgentAlertService {
                         false
                     } else {
                         alerts.working_turn = Some(turn_id.clone());
-                        true
+                        // A subagent's hand still up here: the phone keeps
+                        // asking for the person, and the last answer says
+                        // working instead.
+                        alerts.shown_hands.is_empty()
                     }
                 };
                 if !first_start {
@@ -787,13 +849,15 @@ impl AgentAlertService {
                 let Some(thread) = self.alertable_thread(&thread_id, true).await else {
                     return;
                 };
-                self.published
-                    .lock()
-                    .await
-                    .entry(thread_id.clone())
-                    .or_default()
-                    .open_hands
-                    .insert(approval_id);
+                {
+                    let mut published = self.published.lock().await;
+                    let alerts = published.entry(thread_id.clone()).or_default();
+                    if shown {
+                        alerts.shown_hands.insert(approval_id);
+                    } else {
+                        alerts.open_hands.insert(approval_id);
+                    }
+                }
                 let state = approval_state(kind);
                 if self.publish(&thread, state, Utc::now()).await
                     && let Some(alerts) = self.published.lock().await.get_mut(&thread_id)
@@ -817,7 +881,8 @@ impl AgentAlertService {
                     alerts.published = None;
                     alerts.limit_alerted = false;
                     alerts.open_hands.remove(&approval_id);
-                    let settled = alerts.open_hands.is_empty();
+                    alerts.shown_hands.remove(&approval_id);
+                    let settled = alerts.open_hands.is_empty() && alerts.shown_hands.is_empty();
                     let resume = alerts.running && alerts.told_waiting && settled;
                     if resume {
                         alerts.told_waiting = false;
@@ -891,14 +956,22 @@ impl AgentAlertService {
                     return;
                 };
                 // A turn that ended into a wait (a watched PR, a background
-                // task, a wake-up) did not finish the work: say nothing now,
-                // and say it once the wait ends without waking the thread.
+                // task, a wake-up, a subagent's card still shown here) did
+                // not finish the work: say nothing now, and say it once the
+                // wait ends without waking the thread.
                 if state == AgentAlertState::Completed
-                    && let Some(manager) = self.manager.as_ref()
-                    && manager
-                        .thread_summary(&thread_id)
-                        .await
-                        .is_some_and(|summary| is_waiting(&summary))
+                    && (self.shows_a_hand(&thread_id).await
+                        || match self.manager.as_ref() {
+                            Some(manager) => {
+                                manager
+                                    .thread_summary(&thread_id)
+                                    .await
+                                    .is_some_and(|summary| {
+                                        is_waiting(&summary) || holds_a_hand(&summary)
+                                    })
+                            }
+                            None => false,
+                        })
                 {
                     self.published
                         .lock()
@@ -932,6 +1005,11 @@ impl AgentAlertService {
             let Some(alerts) = published.get_mut(&summary.thread_id) else {
                 return;
             };
+            // A subagent's card or approval still shown here: the thread
+            // waits on it.
+            if !alerts.shown_hands.is_empty() || holds_a_hand(summary) {
+                return;
+            }
             if !std::mem::take(&mut alerts.deferred_finish) {
                 return;
             }
@@ -955,6 +1033,15 @@ impl AgentAlertService {
         };
         self.publish(&thread, AgentAlertState::Completed, Utc::now())
             .await;
+    }
+
+    /// Whether a subagent's card is still shown on the thread (ADR-151).
+    async fn shows_a_hand(&self, thread_id: &ThreadId) -> bool {
+        self.published
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|alerts| !alerts.shown_hands.is_empty())
     }
 
     /// Whether the thread is a side chat (ADR-112).
@@ -1562,6 +1649,320 @@ mod tests {
         assert!(
             recorder.sent.lock().await.is_empty(),
             "a subagent's own thread named itself instead of its parent"
+        );
+    }
+
+    /// ADR-151: a secret card alerts as needing input and settles when it
+    /// ends, like a question.
+    #[tokio::test]
+    async fn a_secret_card_alerts_as_needing_input() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let thread_id = ThreadId::new("th_test");
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(thread_id.clone(), summary(&thread_id, None));
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        let now = Utc::now();
+        observe(
+            &service,
+            Event::SecretRequested {
+                thread_id: thread_id.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_1".into(),
+                    label: "GitHub token".into(),
+                    reason: "To push".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                    asked_in: None,
+                },
+            },
+        )
+        .await;
+        let states: Vec<_> = recorder
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|activity| activity.state)
+            .collect();
+        assert_eq!(states, vec![AgentAlertState::Input]);
+        observe(
+            &service,
+            Event::SecretRequestResolved {
+                thread_id: thread_id.clone(),
+                request_id: "sr_1".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+        )
+        .await;
+        let published = service.published.lock().await;
+        assert!(
+            published
+                .get(&thread_id)
+                .is_none_or(|alerts| alerts.open_hands.is_empty()),
+            "the card's hand stayed open"
+        );
+    }
+
+    /// GPT P1 (ADR-151): a subagent's card shown on its parent outlives the
+    /// parent's turn. When the parent finishes first, the phone keeps
+    /// "needs input" and hears "completed" only once the card is answered.
+    #[tokio::test]
+    async fn a_parent_that_finishes_under_a_shown_card_completes_after_it() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let parent = ThreadId::new("th_test");
+        let mut lookup = Lookup::default();
+        lookup
+            .summaries
+            .insert(parent.clone(), summary(&parent, None));
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        let states = || async {
+            recorder
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|activity| activity.state)
+                .collect::<Vec<_>>()
+        };
+        let turn = rein_protocol::TurnId::new("turn_1");
+        let now = Utc::now();
+        observe(&service, turn_started("turn_1")).await;
+        observe(
+            &service,
+            Event::SecretRequested {
+                thread_id: parent.clone(),
+                turn_id: turn.clone(),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_child".into(),
+                    label: "Deploy token".into(),
+                    reason: "The deploy needs it".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                    asked_in: Some(ThreadId::new("th_child")),
+                },
+            },
+        )
+        .await;
+        // The parent's own turn ends first; the child still waits.
+        observe(
+            &service,
+            Event::TurnCompleted {
+                thread_id: parent.clone(),
+                turn_id: turn,
+                usage: rein_protocol::Usage::default(),
+                status: TurnStatus::Completed,
+                changes: None,
+            },
+        )
+        .await;
+        let mut waiting = summary(&parent, None);
+        waiting.lifecycle.working = false;
+        waiting.agent_state = rein_protocol::AgentState::AwaitingApproval;
+        observe(&service, Event::ThreadUpserted(waiting)).await;
+        assert_eq!(
+            states().await,
+            vec![AgentAlertState::Working, AgentAlertState::Input],
+            "the phone heard the parent finish while the child still waits"
+        );
+
+        // The child's card is answered: now the parent is done.
+        observe(
+            &service,
+            Event::SecretRequestResolved {
+                thread_id: parent.clone(),
+                request_id: "sr_child".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+        )
+        .await;
+        let mut done = summary(&parent, None);
+        done.lifecycle.working = false;
+        observe(&service, Event::ThreadUpserted(done)).await;
+        assert_eq!(
+            states().await,
+            vec![
+                AgentAlertState::Working,
+                AgentAlertState::Input,
+                AgentAlertState::Completed
+            ]
+        );
+    }
+
+    /// GPT P1 r4 (ADR-151): a subagent's hand shown on its parent outlives
+    /// the parent's turns, a forwarded approval as much as a card. A queued
+    /// second parent turn that starts under it does not tell the phone
+    /// "working": the phone asks for the person until the last answer, then
+    /// says working, and completed only when that turn ends.
+    #[tokio::test]
+    async fn a_queued_parent_turn_under_a_shown_hand_keeps_the_phone_waiting() {
+        use rein_protocol::AgentAlertState;
+
+        let now = Utc::now();
+        let parent = ThreadId::new("th_test");
+        let card = (
+            Event::SecretRequested {
+                thread_id: parent.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                request: rein_protocol::SecretRequest {
+                    request_id: "sr_child".into(),
+                    label: "Deploy token".into(),
+                    reason: "The deploy needs it".into(),
+                    url: None,
+                    fields: Vec::new(),
+                    delivery: rein_protocol::SecretDelivery::File,
+                    created_at: now,
+                    expires_at: now,
+                    asked_in: Some(ThreadId::new("th_child")),
+                },
+            },
+            Event::SecretRequestResolved {
+                thread_id: parent.clone(),
+                request_id: "sr_child".into(),
+                status: rein_protocol::SecretRequestStatus::Saved,
+            },
+            AgentAlertState::Input,
+        );
+        let forwarded = (
+            Event::ApprovalRequested {
+                thread_id: parent.clone(),
+                turn_id: rein_protocol::TurnId::new("turn_1"),
+                approval_id: "apr_child".into(),
+                subagent_id: Some(rein_protocol::SubagentId::new("sa_child")),
+                kind: rein_protocol::ApprovalKind::Command,
+                prompt: "[Subagent] Run the tests?".into(),
+                options: Vec::new(),
+            },
+            Event::ApprovalResolved {
+                thread_id: parent.clone(),
+                approval_id: "apr_child".into(),
+                option_id: None,
+                by_device: None,
+            },
+            AgentAlertState::Approval,
+        );
+        for (kind, (raise, answer, hand)) in [("card", card), ("forwarded approval", forwarded)] {
+            let recorder = Arc::new(Recorder::default());
+            // The manager already runs the queued second turn.
+            let mut next = summary(&parent, None);
+            next.active_turn_id = Some(rein_protocol::TurnId::new("turn_2"));
+            next.agent_state = rein_protocol::AgentState::AwaitingApproval;
+            let mut lookup = Lookup::default();
+            lookup.summaries.insert(parent.clone(), next);
+            let service = Arc::new(AgentAlertService::new(
+                Arc::new(AgentAlertSettingsStore::in_memory()),
+                Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+                Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+                None,
+            ));
+            service.set_enabled(true).await.expect("enable");
+            let states = || async {
+                recorder
+                    .sent
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|activity| activity.state)
+                    .collect::<Vec<_>>()
+            };
+
+            observe(&service, turn_started("turn_1")).await;
+            observe(&service, raise).await;
+            observe(&service, completion(TurnStatus::Completed)).await;
+            observe(&service, turn_started("turn_2")).await;
+            assert_eq!(
+                states().await,
+                vec![AgentAlertState::Working, hand],
+                "{kind}: the queued turn told the phone working over the child's hand"
+            );
+
+            observe(&service, answer).await;
+            assert_eq!(
+                states().await,
+                vec![AgentAlertState::Working, hand, AgentAlertState::Working],
+                "{kind}: the last answer did not put the running turn back to working"
+            );
+            observe(&service, completion(TurnStatus::Completed)).await;
+            assert_eq!(
+                states().await,
+                vec![
+                    AgentAlertState::Working,
+                    hand,
+                    AgentAlertState::Working,
+                    AgentAlertState::Completed
+                ],
+                "{kind}"
+            );
+        }
+    }
+
+    /// ADR-151: the daemon keeps a parent's hand up over its finished turn
+    /// while a subagent's approval is shown on it. The phone hears
+    /// "completed" only once the parent stops waiting.
+    #[tokio::test]
+    async fn a_parent_still_holding_a_subagents_hand_completes_after_it() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let parent = ThreadId::new("th_test");
+        let mut held = summary(&parent, None);
+        held.lifecycle.working = false;
+        held.agent_state = rein_protocol::AgentState::AwaitingApproval;
+        let mut lookup = Lookup::default();
+        lookup.summaries.insert(parent.clone(), held.clone());
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+        observe(&service, turn_started("turn_1")).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, Event::ThreadUpserted(held)).await;
+        let states = || async {
+            recorder
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|activity| activity.state)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states().await, vec![AgentAlertState::Working]);
+        let mut done = summary(&parent, None);
+        done.lifecycle.working = false;
+        observe(&service, Event::ThreadUpserted(done)).await;
+        assert_eq!(
+            states().await,
+            vec![AgentAlertState::Working, AgentAlertState::Completed]
         );
     }
 

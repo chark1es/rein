@@ -84,6 +84,8 @@ pub struct AppState {
     pub git_settings: Arc<crate::git_settings::GitSettingsStore>,
     /// This computer's colour (ADR-150).
     pub machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    /// Secret cards and their delivered files (ADR-151).
+    pub secret_requests: Arc<crate::secret_requests::SecretRequests>,
     /// Host inventory.
     pub hosts: Arc<HostInventory>,
     /// The computer's name on disk and on rein-connect (ADR-141).
@@ -909,7 +911,11 @@ async fn ws_handler(
         Some(protocol) => ws.protocols([protocol]),
         None => ws,
     };
-    upgrade.on_upgrade(move |socket| handle_socket(socket, state, SessionOrigin::local()))
+    // The token was checked above, on a loopback peer: the same trust
+    // boundary as an encrypted session (ADR-151).
+    upgrade.on_upgrade(move |socket| {
+        handle_socket(socket, state, SessionOrigin::local_authenticated())
+    })
 }
 
 /// Upgrades to the Noise-encrypted multipath transport.
@@ -1995,6 +2001,21 @@ impl Connection {
                 });
                 return None;
             }
+            // A 1Password status probe or reference check can wait on an
+            // approval prompt; it answers from its own task (ADR-151).
+            Some(_) if handlers::secrets::defers_reply(&body) => {
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let frame_limit = self.frame_limit();
+                tokio::spawn(async move {
+                    let frame = match handlers::secrets::handle_deferred(&state, body).await {
+                        Ok(body) => response_frame(id, body, frame_limit),
+                        Err(error) => error_frame(id, error),
+                    };
+                    let _ = tx.send(Outbound::Text(frame)).await;
+                });
+                return None;
+            }
             Some(_) if handlers::acp_agents::defers_reply(&body) => {
                 let state = self.state.clone();
                 let tx = self.tx.clone();
@@ -2082,6 +2103,7 @@ impl Connection {
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
+                            secrets: true,
                         })
                     }
                 }
@@ -4428,6 +4450,86 @@ mod tests {
             devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
         };
         (connection, rx)
+    }
+
+    /// ADR-151 (GPT P0): a secret answer is taken only over a Noise session
+    /// or this computer's loopback socket after its token was checked. Any
+    /// other unencrypted path is refused and the card keeps waiting.
+    #[tokio::test]
+    async fn a_secret_answer_needs_a_private_channel() {
+        let (_data, state, thread) = replay_fixture().await;
+        let field = rein_protocol::SecretRequestField {
+            name: "value".into(),
+            label: "Token".into(),
+            placeholder: None,
+            secret: true,
+        };
+        let value = ["prv", &"W8q".repeat(6)].concat();
+        let frame = |request_id: &str| {
+            serde_json::to_string(&ClientFrame {
+                id: 1,
+                body: ClientRequest::AnswerSecretRequest {
+                    thread_id: thread.clone(),
+                    request_id: request_id.into(),
+                    answer: rein_protocol::SecretAnswer::Save {
+                        values: rein_protocol::SecretValues(
+                            [("value".to_owned(), value.clone())].into(),
+                        ),
+                    },
+                },
+            })
+            .expect("frame")
+        };
+        let reply = |text: Option<String>| -> ServerFrame {
+            serde_json::from_str(&text.expect("a reply")).expect("server frame")
+        };
+        // Noise sessions are private too; they also need a paired device's
+        // scopes, which other tests cover.
+        assert!(SessionOrigin::secure([3; 32]).private_channel);
+        assert!(SessionOrigin::relay(None, Some([4; 32])).private_channel);
+        let origins = [
+            ("plain loopback", SessionOrigin::local(), false),
+            (
+                "desktop loopback",
+                SessionOrigin::local_authenticated(),
+                true,
+            ),
+        ];
+        for (index, (name, origin, accepted)) in origins.into_iter().enumerate() {
+            let request_id = format!("sr_{index}");
+            let mut waiting = state.secret_requests.register(
+                &thread,
+                None,
+                thread.clone(),
+                &request_id,
+                std::slice::from_ref(&field),
+            );
+            let (mut connection, _rx) = replay_connection(&state, 8);
+            connection.origin = origin;
+            let ServerFrame::Response { result, .. } =
+                reply(connection.handle_frame(&frame(&request_id)).await)
+            else {
+                panic!("{name}: not a response");
+            };
+            if accepted {
+                assert_eq!(result, Ok(ResponseBody::Ack), "{name}");
+                assert!(
+                    matches!(
+                        waiting.try_recv(),
+                        Ok(crate::secret_requests::Answered::Saved(_))
+                    ),
+                    "{name}"
+                );
+            } else {
+                let error = result.expect_err(name);
+                assert_eq!(error.code, ProtoErrorCode::Unauthorized, "{name}");
+                assert!(waiting.try_recv().is_err(), "{name}: the agent was woken");
+                assert!(
+                    state.secret_requests.is_waiting(&thread, &request_id),
+                    "{name}: the card stopped waiting"
+                );
+            }
+        }
     }
 
     /// A listener that accepts and holds every connection, for tunnels.
