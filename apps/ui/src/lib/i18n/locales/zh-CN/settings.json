@@ -1480,7 +1480,14 @@
     "forkPrs": "在主项目中打开复刻的拉取请求",
     "forkPrsHint": "当分支推送到你的复刻时，git 按钮会在复刻来源的项目上打开拉取请求，前提是代码托管平台确认了该项目。仍在完善中，默认关闭。",
     "forkPrsOffNote": "关闭时，每个拉取请求都会像以前一样在分支推送到的仓库中打开，rein 也不会向代码托管平台查询复刻信息。",
-    "forkPrsFailed": "无法更改复刻拉取请求开关"
+    "forkPrsFailed": "无法更改复刻拉取请求开关",
+    "devices": "设备",
+    "devicesSwitch": "模拟器和 Android 手机",
+    "devicesHint": "在线程的“设备”标签页中查看并操作这台电脑的设备。需要这台电脑上有 adb、Android 模拟器或 Xcode。",
+    "deviceAgents": "智能体可以使用设备",
+    "deviceAgentsHint": "rein 在这台电脑上运行的智能体可获得列出设备、截图、轻触、滑动和输入的工具。",
+    "devicesOffNote": "关闭后会停止所有设备画面，也不再运行任何设备工具。设备本身会继续运行。",
+    "devicesNotAdmin": "只有拥有管理权限的设备才能更改这些设置。"
   },
   "access": {
     "title": "共享与访问",

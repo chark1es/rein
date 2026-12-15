@@ -146,6 +146,9 @@ pub enum BinaryKind {
     /// Credit for a preview tunnel: `seq` is the total payload bytes of
     /// `tunnel_data` the receiver has consumed on that stream (ADR-158).
     TunnelAck = 8,
+    /// One JPEG still of a watched device's screen, daemon to client
+    /// (ADR-153); `seq` counts the stills on that stream.
+    DeviceFrame = 9,
 }
 
 impl BinaryKind {
@@ -160,6 +163,7 @@ impl BinaryKind {
             6 => Some(Self::Resize),
             7 => Some(Self::TunnelData),
             8 => Some(Self::TunnelAck),
+            9 => Some(Self::DeviceFrame),
             _ => None,
         }
     }
@@ -279,6 +283,7 @@ mod tests {
             BinaryKind::Resize,
             BinaryKind::TunnelData,
             BinaryKind::TunnelAck,
+            BinaryKind::DeviceFrame,
         ] {
             let frame = BinaryFrame {
                 kind,

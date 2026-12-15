@@ -101,6 +101,17 @@ passwords. You can export every note, turn memory off for a thread or a
 project, and delete one note or all of them in Settings → Memory; deleting a
 note does not touch your conversations.
 
+### Secrets you give an agent
+
+When an agent asks for a secret in a private card, what you type travels from
+your device to your computer end-to-end encrypted, like your prompts, so the
+relay cannot read it. Your computer writes it to a file only your account can
+read, for the agent's commands, and deletes it after 24 hours. It is not saved
+in the thread, its history or the logs, and a phone alert for the card carries
+only the thread's title and that it needs input. When you use a 1Password
+reference (`op://…`), your computer reads the value from 1Password when it needs
+it and keeps it only in memory; nothing about it reaches the rein server.
+
 ## What we don't collect
 
 - Your prompts, the agents' replies, their reasoning, tool output, diffs, file

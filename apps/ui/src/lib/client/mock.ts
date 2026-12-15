@@ -107,6 +107,7 @@ import type {
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
 import type { MockComputer } from "./mockComputer";
+import { MockDevices } from "./mockDevices";
 import { MockForge } from "./mockForge";
 import {
   DEMO_APP,
@@ -542,6 +543,35 @@ function buildHistory(thread: ThreadSummary): Event[] {
     return events;
   }
 
+  if (thread.thread_id === "thr_f") {
+    // A private secret card the agent is waiting on (ADR-151).
+    events.push(
+      assistantMessage(
+        thread.thread_id,
+        turnId,
+        `msg_${thread.thread_id}_a0`,
+        "The current pairing frames are in the design file, so I'll read them before drafting copy. That needs a Figma token.",
+      ),
+      {
+        type: "secret_requested",
+        thread_id: thread.thread_id,
+        turn_id: turnId,
+        request: {
+          request_id: "sr_f_figma",
+          label: "Figma personal access token",
+          reason:
+            "To read the pairing screen frames from the design file. Create one with read-only file access.",
+          url: "https://www.figma.com/settings",
+          fields: [{ name: "value", label: "Figma personal access token", secret: true }],
+          delivery: "file",
+          created_at: iso(-30_000),
+          expires_at: iso(9 * 60_000),
+        },
+      },
+    );
+    return events;
+  }
+
   // A reply with math and an MCP App under its tool call (ADR-149).
   if (thread.thread_id === "thr_i") {
     events[0] = userMessage(
@@ -827,7 +857,9 @@ function buildThreads(scenario: string): Map<string, MockThread> {
       title: "Draft pairing screen copy",
       model: "mock-gemini-a",
       tab: "working",
-      state: "thinking",
+      // Waiting on its secret card, like a question (ADR-151).
+      state: "awaiting_approval",
+      needsAttention: true,
       workspace: "/home/you/code/rein",
       lastActivityMs: 6 * 60_000,
       usage: usage(12_400, 2_800, 31_000, 26_000),
@@ -2569,12 +2601,16 @@ class MockDaemon {
     },
   ];
 
+  /** Demo mode's simulators, emulators and Android phones (ADR-153). */
+  private readonly deviceHub: MockDevices;
+
   constructor(
     private readonly handlers: TransportHandlers,
     scenario: string,
     private readonly attempt = 0,
     private readonly computer?: MockComputer,
   ) {
+    this.deviceHub = new MockDevices(scenario);
     this.hosts = buildHosts(scenario);
     this.threads = buildThreads(scenario);
     if (scenario === GROUPS_SCENARIO) {
@@ -2739,6 +2775,7 @@ class MockDaemon {
 
   dispose(): void {
     this.disposed = true;
+    this.deviceHub.dispose();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
   }
@@ -2985,6 +3022,7 @@ class MockDaemon {
           memory: true,
           usage_model_merges: true,
           local_servers: true,
+          devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
@@ -2998,6 +3036,7 @@ class MockDaemon {
           ...(this.hostLoad ? { host_load: this.hostLoad } : {}),
           machine_appearance: true,
           appearance: this.appearance,
+          secrets: true,
         });
         return;
       case "force_stop_agent": {
@@ -3744,6 +3783,55 @@ class MockDaemon {
         });
         return;
       }
+      case "get_secrets_status":
+        this.ok(frame.id, {
+          type: "secrets_status",
+          status: {
+            one_password: {
+              installed: true,
+              version: "2.31.0",
+              mode: "desktop",
+              signed_in: true,
+              account: "my.1password.com",
+            },
+            delivered_files: 1,
+          },
+        });
+        return;
+      case "check_secret_reference": {
+        const shape = /^op:\/\/[^/]+\/[^/]+\/[^/]+/.test(body.reference.trim());
+        this.later(200, () =>
+          this.ok(frame.id, {
+            type: "secret_reference_checked",
+            check: shape
+              ? { ok: true }
+              : {
+                  ok: false,
+                  problem: `1Password could not read ${body.reference.trim()}: it is not a 1Password reference like op://vault/item/field`,
+                },
+          }),
+        );
+        return;
+      }
+      case "answer_secret_request":
+        this.ok(frame.id, { type: "ack" });
+        this.later(60, () =>
+          this.emit(body.thread_id, {
+            type: "secret_request_resolved",
+            thread_id: body.thread_id,
+            request_id: body.request_id,
+            status: body.answer.type === "save" ? "saved" : "declined",
+          }),
+        );
+        // The thread stops waiting on the person, as the daemon records.
+        this.later(60, () =>
+          this.emit(body.thread_id, {
+            type: "agent_state_changed",
+            thread_id: body.thread_id,
+            state: "thinking",
+          }),
+        );
+        return;
       case "respond_approval": {
         const approval = this.approvals.get(body.approval_id);
         this.ok(frame.id, { type: "ack" });
@@ -4063,6 +4151,19 @@ class MockDaemon {
       }
       case "local_servers":
         this.handleLocalServers(frame.id, body.request);
+        return;
+      case "devices":
+        this.deviceHub.handle(body.request, {
+          ok: (response) => this.ok(frame.id, response),
+          err: (code, message, hint) => this.err(frame.id, code, message, hint),
+          transient: (pushed) => {
+            if (!this.disposed) this.handlers.onMessage(wire(pushed));
+          },
+          binary: (bytes) => {
+            if (!this.disposed) this.handlers.onBinary?.(bytes);
+          },
+          later: (ms, run) => this.later(ms, run),
+        });
         return;
       case "memory":
         this.memory.handle(body.request, {

@@ -413,6 +413,14 @@
     "machineAppearanceUnsupported": {
       "message": "Este ordenador todavía no puede guardar un color.",
       "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."
+    },
+    "secretsUnsupported": {
+      "message": "Este ordenador todavía no puede leer secretos.",
+      "hint": "Actualiza rein en ese ordenador para usar referencias de 1Password y tarjetas de secretos."
+    },
+    "devicesUnsupported": {
+      "message": "Este ordenador todavía no puede mostrar dispositivos.",
+      "hint": "Actualiza rein en ese ordenador para ver sus simuladores, emuladores y teléfonos Android."
     }
   },
   "notifications": {

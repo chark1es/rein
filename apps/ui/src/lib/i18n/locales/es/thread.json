@@ -271,7 +271,8 @@
     "resize": "Cambiar el tamaño del panel",
     "sideChat": "Chat lateral",
     "maximize": "Maximizar el panel",
-    "restore": "Restaurar el panel"
+    "restore": "Restaurar el panel",
+    "device": "Dispositivo"
   },
   "changes": {
     "compare": "Comparar",

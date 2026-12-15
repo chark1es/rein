@@ -501,6 +501,11 @@ impl DaemonBuilder {
         let machine_appearance = Arc::new(crate::machine_appearance::MachineAppearanceStore::open(
             &self.config.data_dir,
         ));
+        // Secret cards and the owner-only files they deliver (ADR-151).
+        // A folder that cannot be opened safely turns secret cards off on
+        // this computer, and Settings → Secrets says why; the daemon starts.
+        let secret_requests =
+            crate::secret_requests::SecretRequests::open_or_unavailable(&self.config.data_dir);
 
         // Scheduled tasks share the journal so the timer, secrets and run
         // history survive a restart. The runner starts once the worktree
@@ -891,6 +896,9 @@ impl DaemonBuilder {
         let redactor = Arc::new(crate::mcp_server::Redactor::new());
         // Titles are cleaned at the source, before the 80-character cut.
         manager.set_redactor(Arc::clone(&redactor));
+        // A value an agent got from a secret card is removed from the
+        // transcript and from outside reads (ADR-151).
+        redactor.set_delivered(secret_requests.delivered());
         // A thread waits on its scheduled wake-ups (ADR-078).
         manager.set_wakeup_source(Arc::clone(&schedules) as Arc<dyn crate::threads::WakeupSource>);
         mcp.hub().register_provider(Arc::new(
@@ -902,7 +910,8 @@ impl DaemonBuilder {
                 Arc::clone(&redactor),
                 hosts.local_id().clone(),
             )
-            .with_schedules(Arc::clone(&schedules)),
+            .with_schedules(Arc::clone(&schedules))
+            .with_secret_requests(Arc::clone(&secret_requests)),
         ));
 
         // Outside agents connect through OAuth to `/mcp`; they never
@@ -949,6 +958,21 @@ impl DaemonBuilder {
             )));
         outside.set_memory(Arc::clone(&memory));
         memory.start();
+
+        // Simulators, emulators and Android phones (ADR-153): a Labs
+        // feature, off by default. Its agent tools are listed only while
+        // both of its switches are on.
+        let device_hub = crate::devices::DeviceService::new(
+            &self.config.data_dir,
+            crate::devices::toolchain::ToolEnv::from_process(),
+            crate::devices::Timing::default(),
+        );
+        mcp.hub()
+            .register_provider(Arc::new(crate::devices::tools::DeviceToolsProvider::new(
+                Arc::clone(&device_hub),
+                Arc::clone(&agent_tool_settings),
+                hosts.local_id().clone(),
+            )));
 
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
@@ -1089,6 +1113,7 @@ impl DaemonBuilder {
             rewind_settings,
             git_settings,
             machine_appearance,
+            secret_requests,
             hosts,
             terminals,
             blobs,
@@ -1115,6 +1140,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            device_hub,
         })
     }
 }
@@ -1132,6 +1158,7 @@ pub struct Daemon {
     rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
     git_settings: Arc<crate::git_settings::GitSettingsStore>,
     machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    secret_requests: Arc<crate::secret_requests::SecretRequests>,
     hosts: Arc<HostInventory>,
     terminals: Arc<TerminalManager>,
     blobs: Arc<BlobStore>,
@@ -1174,6 +1201,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Simulators, emulators and Android phones (ADR-153).
+    device_hub: Arc<crate::devices::DeviceService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
 }
@@ -1466,6 +1495,7 @@ impl Daemon {
             rewind_settings: Arc::clone(&self.rewind_settings),
             git_settings: Arc::clone(&self.git_settings),
             machine_appearance: Arc::clone(&self.machine_appearance),
+            secret_requests: Arc::clone(&self.secret_requests),
             hosts,
             computer_names: Arc::clone(&computer_names),
             terminals: Arc::clone(&self.terminals),
@@ -1511,6 +1541,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),
             local_servers: {
                 let service = crate::local_servers::LocalServerService::new(
@@ -1561,6 +1592,17 @@ impl Daemon {
         // Marks every five minutes this daemon runs, so a client can tell a
         // machine that is usually on from one that is often offline (ADR-115).
         remote_tasks.push(tokio::spawn(Arc::clone(&uptime).run()));
+        // A secret card's file lasts a day (ADR-151).
+        remote_tasks.push(tokio::spawn({
+            let secret_requests = Arc::clone(&self.secret_requests);
+            async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    ticker.tick().await;
+                    secret_requests.sweep();
+                }
+            }
+        }));
         // Guest links expire after 24 hours. Sweeping keeps their waiting
         // files from outliving them even when nobody opens the page again.
         remote_tasks.push(tokio::spawn({

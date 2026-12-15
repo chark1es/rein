@@ -405,6 +405,14 @@
     "machineAppearanceUnsupported": {
       "message": "这台电脑还不能保存颜色。",
       "hint": "请在那台电脑上更新 rein，然后重新选择它的颜色。"
+    },
+    "secretsUnsupported": {
+      "message": "这台电脑还不能读取密钥。",
+      "hint": "请在那台电脑上更新 rein，以使用 1Password 引用和密钥卡片。"
+    },
+    "devicesUnsupported": {
+      "message": "这台电脑还不能显示设备。",
+      "hint": "在那台电脑上更新 rein，即可查看它的模拟器和 Android 手机。"
     }
   },
   "notifications": {

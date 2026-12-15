@@ -422,6 +422,8 @@ impl Client {
                 | ServerFrame::ProjectActionEvent { .. }
                 | ServerFrame::LocalServersChanged { .. }
                 | ServerFrame::TunnelClosed { .. }
+                | ServerFrame::DeviceStreamEnded { .. }
+                | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
