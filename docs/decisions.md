@@ -12574,12 +12574,19 @@ corrected by the UI.
 
 **Claude's `AskUserQuestion` and plan tools are on.** `--disallowedTools` is gone.
 `AskUserQuestion` becomes a `question` card: `ApprovalRequested` (harness and wire) gains
-`questions: Vec<ApprovalQuestion>` (`id` = the question text the answer is keyed by, `header`,
-`question`, `options` with descriptions, `multi_select`; left out when empty). The card shows each
-question with its suggestions as buttons and a field for the person's own words; a lone
-single-choice question is answered by one tap. The answer rides the existing `option_id`: a JSON
-object from question id to answer (a list for a multiple choice, joined as Claude joins it), or
-plain text for every question (Codex's request for input keeps working that way). Skip denies it
+`questions: Vec<ApprovalQuestion>` (`id`, `header`, `question`, `options` with an `id`, a label
+and a description, `multi_select`; left out when empty). Both ids are opaque: a question is `q1`,
+`q2`, … by its place, and a suggestion is `q1.o1`, `q1.o2`, …. Claude keys its answers by the
+question's own text, which the adapter keeps privately and never sends; a client never keys an
+answer by question text. The card shows each question with its suggestions as buttons and a
+field for the person's own words; a lone single-choice question is answered by one tap. The
+answer rides the existing `option_id`: a JSON object from question id to answer, where a picked
+suggestion is its id (a list for a multiple choice, with the person's own words alongside), or
+plain text for every question (Codex's request for input keeps working that way). The adapter
+maps each question id back to Claude's text and each suggestion id back to Claude's own label,
+for single and multiple choices alike, so a label shown masked on the card still answers with
+what Claude offered; anything else (the person's words, a label or a bare button id from an older
+client) goes as it is. Skip denies it
 and Claude carries on. `ExitPlanMode` becomes a `plan` card that renders the plan's Markdown, with
 **Approve plan** and **Keep planning** plus optional feedback, which goes back in the deny
 message. Approving hands the session back to the thread's own mode through `setMode` (accept-edits
@@ -12742,6 +12749,21 @@ turns as well as during one. So the confirmation, no chains and the family's end
 nothing in the call names: once the family closed, delegation of any kind is refused with the
 unconfirmed message, and a turn the provider starts by itself is stopped with that message.
 
+A run the parent's computer starts replaces the binding. That computer checks each run it sends
+before it sends it, so a follow-up from it re-binds the thread to the grant it vouches for, or,
+when it carries none (the person on that computer following up), clears the binding: such a run
+is checked there exactly as a spawn without a grant is, and the earlier run's closed family must
+not refuse it. The replacement travels with the message and happens when its turn starts (a
+queued row keeps it), and a start that fails puts the earlier binding back. Turns the provider
+starts, the person's own messages on the child's computer and a helper's turns keep the binding
+as it is.
+
+A steer is a write into a running turn, so it answers to the binding too. A direct steer and a
+queued message sent into the turn check the sender's own grant, with any restriction it carries,
+and the thread's binding: the family must be open and the parent's computer must confirm it,
+before the session lock as for any write. A refusal writes nothing, and a queued message stays
+where it was.
+
 **No chains.** A child running on one computer for another under a vouched grant cannot delegate
 to a third computer: a spawn or a follow-up to another computer under a `peer:` grant is refused
 with a message. Helpers on its own computer are still allowed, and are confirmed like the child.
@@ -12773,6 +12795,24 @@ the harness's own subagents (they join the batch before it is scrubbed). An id i
 nothing secret may be one: Claude's question card names its questions and buttons by place (`q1`,
 `q1.o1`) instead of by their text, and the adapter maps them back to Claude's own keys when it
 answers.
+
+A harness subagent's transcript is served only from a scrubbed copy once its family had a secret.
+Masking the answer alone is not enough: a mask lasts only while its value does (a secret file is
+deleted after a day, a 1Password value is held only while its process runs), and a transcript is
+read again from the harness's file, which still holds the value. So:
+- A family that had a value masked is recorded in the journal (`daemon_secret_families`), when its
+  events are scrubbed with a live mask or its transcript is read with one.
+- While the family's mask is live, each entry read is scrubbed and the scrubbed copy is kept in the
+  journal (`daemon_scrubbed_transcripts`, by thread, task and entry, against the offset of the
+  line that last changed the entry). It survives a restart. No secret value is stored.
+- A copy is made only when the mask covers everything written since the entry began: the entry is
+  newer than the last moment a masked value of the family stopped being masked (a file gone, a
+  process ended) and than this daemon's start, since a value masked before then is not known now.
+- Otherwise the kept copy is served, an older one included, and an entry with no copy is withheld:
+  the client gets an empty entry marked `withheld` and says it is hidden because it may hold a
+  secret. A raw entry is never the fallback.
+- A family that never had a value masked is shown as written. An entry older than the journal's
+  record of families, or undated, cannot be told apart and counts as one that may hold a secret.
 
 **The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
 agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's

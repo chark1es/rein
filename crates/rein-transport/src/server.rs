@@ -397,6 +397,7 @@ impl SecureService {
     /// through the same path tasks and liveness, so a session stays
     /// resumable and resumes once the hold is lifted. For tests of what an
     /// application does while its peer has no path.
+    #[doc(hidden)]
     pub fn hold_paths(&self, held: bool) {
         self.paths_held.store(held, Ordering::SeqCst);
         if held {
@@ -411,6 +412,7 @@ impl SecureService {
     }
 
     /// How many paths are attached across every session now.
+    #[doc(hidden)]
     pub fn attached_paths(&self) -> usize {
         self.sessions
             .lock()

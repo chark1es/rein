@@ -148,6 +148,15 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
     as long as it exists, whoever starts a turn on it: you, its own background
     task waking it, or a helper. Once its run has ended, nothing on it can
     delegate, and a turn its agent starts by itself is stopped and says why.
+  - *A run from this computer:* a follow-up you send from this computer takes
+    over the child's thread there. Under a sign-in, the thread is bound to
+    that sign-in from then on. Without one (you following up yourself), the
+    thread is no longer bound, because this computer already checked that
+    run, just as it checks a spawn of yours.
+  - *Steering:* a message steered into the child's running turn there, typed
+    or sent from its queue, needs the same confirmation as any other work
+    under the sign-in. If it is refused, nothing reaches the agent and a
+    queued message stays in the queue.
   - *Usage limits:* if the child hits a usage limit there and you stop it, or
     that computer restarts, the paused work is dropped rather than resumed.
   - *One run only:* the sign-in covers the run it was sent with. A resume
@@ -156,7 +165,14 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
 - **Secrets.** A value an agent got from a secret card or 1Password is masked
   everywhere a subagent's work is shown: the thread, a harness subagent's
   transcript, and the approvals and questions another computer shows. Claude's
-  question cards name their questions `q1`, `q2` rather than by their text.
+  question cards name their questions `q1`, `q2` and their suggestions
+  `q1.o1`, `q1.o2` rather than by their text; rein maps them back for Claude.
+  - *Transcripts keep their mask:* once a thread had a secret, a harness
+    subagent's transcript is only shown from a scrubbed copy that rein keeps.
+    A secret file expires after a day, and a 1Password value is held only
+    while its process runs. After that, and after a restart, what was read
+    stays scrubbed, and a step that was not read while the mask was live is
+    hidden, saying it may hold a secret. It is never shown raw.
 - **Naming a computer or project.** An exact host id, machine id, project id
   or path wins; a name is used only when one computer or project has it, and
   a shared name is refused with the ids to choose from. This computer's own
