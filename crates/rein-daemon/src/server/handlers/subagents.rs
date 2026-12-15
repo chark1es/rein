@@ -215,7 +215,16 @@ async fn native_transcript(
     })
     .await;
     match read {
-        Ok(Ok(transcript)) => Ok(ResponseBody::NativeSubagentTranscript { transcript }),
+        // Read straight from the harness's own record, so it is scrubbed here
+        // like the thread's own events (ADR-151), whether this read opened
+        // the file or carried on from a cached one.
+        Ok(Ok(transcript)) => Ok(ResponseBody::NativeSubagentTranscript {
+            transcript: conn
+                .state
+                .manager
+                .redact_for_thread(&thread_id, transcript)
+                .await,
+        }),
         Ok(Err(error)) => {
             tracing::warn!(%error, "could not read a subagent's transcript");
             TAILS

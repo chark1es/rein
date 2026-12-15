@@ -95,6 +95,15 @@ async fn boot_with_catalog(catalog: Arc<StaticHarnessCatalog>) -> TestDaemon {
 }
 
 async fn boot_in(data_dir: std::path::PathBuf, catalog: Arc<StaticHarnessCatalog>) -> TestDaemon {
+    boot_in_with(data_dir, catalog, None).await
+}
+
+/// [`boot_in`] that reads Claude Code's and Codex's own folders at `homes`.
+async fn boot_in_with(
+    data_dir: std::path::PathBuf,
+    catalog: Arc<StaticHarnessCatalog>,
+    homes: Option<(std::path::PathBuf, std::path::PathBuf)>,
+) -> TestDaemon {
     let config = Config {
         data_dir: data_dir.clone(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -110,14 +119,15 @@ async fn boot_in(data_dir: std::path::PathBuf, catalog: Arc<StaticHarnessCatalog
         tick_interval: Duration::from_millis(20),
         clock: None,
     };
-    let daemon = DaemonBuilder::new(config)
+    let mut builder = DaemonBuilder::new(config)
         // Titles never spawn the machine's own claude or codex.
         .without_title_agents()
         .with_catalog(catalog)
-        .with_lifecycle(options)
-        .build()
-        .await
-        .expect("build daemon");
+        .with_lifecycle(options);
+    if let Some((claude, codex)) = homes {
+        builder = builder.with_harness_homes(claude, codex);
+    }
+    let daemon = builder.build().await.expect("build daemon");
     let manager = daemon.manager();
     let subagents = daemon.subagents();
     let mcp = daemon.mcp();
@@ -1279,6 +1289,148 @@ async fn the_transcript_endpoint_reads_only_a_recorded_subagent() {
         }
         other => panic!("{other:?}"),
     }
+    daemon.stop().await;
+}
+
+/// A harness's own subagent transcript is read from the harness's file, not
+/// from the journal, so it is scrubbed on its way out like the thread's own
+/// events (ADR-151): on the read that opens the file and on one that carries
+/// on from it.
+#[tokio::test]
+async fn a_native_transcript_never_shows_a_masked_value() {
+    let secret = ["tx", &"Q7w".repeat(9)].concat();
+    let _held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let recorded = rein_protocol::NativeSubagent {
+        task_id: "agent_secret".into(),
+        tool_call_id: None,
+        title: "Explore".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Completed,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-secret".into()),
+    };
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(recorded),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let claude_home = homes.path().join("claude");
+    let mut daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        Arc::new(catalog),
+        Some((claude_home.clone(), homes.path().join("codex"))),
+    )
+    .await;
+    daemon._dir = Some(dir);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .manager
+        .native_subagents(&parent)
+        .await
+        .expect("journal")
+        .is_empty()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Claude's own record of the subagent, echoing the value in its prompt
+    // and in a tool's input.
+    let folder = claude_home
+        .join("projects")
+        .join("some-project")
+        .join("sess-secret")
+        .join("subagents");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let file = folder.join("agent-agent_secret.jsonl");
+    let line = |kind: &str, content: Value| {
+        json!({
+            "type": kind,
+            "agentId": "agent_secret",
+            "isSidechain": true,
+            "message": {"role": kind, "id": format!("msg_{kind}"), "content": content},
+            "timestamp": "2026-12-14T00:12:04.020Z",
+        })
+        .to_string()
+    };
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            line("user", json!(format!("deploy with {secret}"))),
+            line(
+                "assistant",
+                json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                        "input": {"command": format!("deploy --key {secret}")}}])
+            ),
+        ),
+    )
+    .expect("transcript");
+    let read = |after: Option<u64>| {
+        let body = rein_protocol::ClientRequest::Subagent {
+            request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
+                thread_id: parent.clone(),
+                task_id: "agent_secret".into(),
+                after,
+            },
+        };
+        let daemon = &daemon;
+        async move {
+            match ws_request(daemon, body).await.expect("read") {
+                rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => transcript,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let first = read(None).await;
+    assert!(first.found, "{first:?}");
+    assert!(!first.entries.is_empty(), "{first:?}");
+    let shown = serde_json::to_string(&first).expect("json");
+    assert!(!shown.contains(&secret), "the first read showed it: {shown}");
+    assert!(shown.contains("[redacted]"), "{shown}");
+
+    // The harness writes on; the next read carries on from the cached file.
+    let mut more = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .expect("append");
+    use std::io::Write as _;
+    writeln!(
+        more,
+        "{}",
+        line(
+            "assistant",
+            json!([{"type": "text", "text": format!("done, the key was {secret}")}])
+        )
+    )
+    .expect("write");
+    drop(more);
+    let next = read(Some(first.cursor)).await;
+    assert!(next.partial, "{next:?}");
+    assert!(!next.entries.is_empty(), "{next:?}");
+    let shown = serde_json::to_string(&next).expect("json");
+    assert!(!shown.contains(&secret), "the next read showed it: {shown}");
     daemon.stop().await;
 }
 

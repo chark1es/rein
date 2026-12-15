@@ -932,3 +932,145 @@ async fn a_snooze_over_a_shown_card_survives_the_turn_ending_and_a_timeout() {
     gate.release();
     manager.shutdown().await;
 }
+
+/// GPT P0 r4: every copy of a thread's output that leaves by another way
+/// than its events is scrubbed like them. A hand another computer follows
+/// (its prompt, buttons, questions and the asking subagent) and the stopped
+/// record a session's end journals for a harness's own subagent never carry
+/// a masked value, and neither does the replay; the hand kept here still
+/// has the harness's own words, so it can be answered.
+#[tokio::test]
+async fn every_exported_copy_of_a_thread_is_scrubbed() {
+    let secret = ["ex", &"P4z".repeat(9)].concat();
+    let _held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager.inner.handle(&thread).await.expect("handle");
+
+    // A background subagent of the harness's own, echoing the value.
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            task_id: "a1".into(),
+            tool_call_id: Some("toolu_A".into()),
+            title: format!("deploy {secret}"),
+            prompt: Some(format!("deploy with {secret}")),
+            agent_type: Some("general-purpose".into()),
+            model: None,
+            status: rein_protocol::NativeSubagentStatus::Running,
+            background: true,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: Some(format!("running deploy --key {secret}")),
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: Some(HarnessKind::ClaudeCode),
+            session_id: None,
+        }),
+    });
+    // It asks a question about the value.
+    let asked = format!("Which key, {secret}?");
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "req-1".into(),
+        kind: ApprovalKind::Question,
+        prompt: asked.clone(),
+        options: vec![rein_protocol::ApprovalOption {
+            id: "q1.o1".into(),
+            label: secret.clone(),
+            decision: None,
+        }],
+        native_subagent: Some("a1".into()),
+        questions: vec![rein_protocol::ApprovalQuestion {
+            id: "q1".into(),
+            header: None,
+            question: asked.clone(),
+            options: vec![rein_protocol::ApprovalQuestionOption {
+                label: secret.clone(),
+                description: Some(format!("the {secret} one")),
+            }],
+            multi_select: false,
+        }],
+    });
+    let _cue = approval_cue(&handle, "req-1").await;
+
+    // What another computer following this thread is sent.
+    let cues = manager
+        .pending_approval_cues(&thread)
+        .await
+        .expect("cues");
+    assert_eq!(cues.len(), 1, "{cues:?}");
+    assert_eq!(cues[0].questions[0].id, "q1");
+    let shown = serde_json::to_string(&cues).expect("json");
+    assert!(!shown.contains(&secret), "a peer would see it: {shown}");
+    assert!(shown.contains("[redacted]"), "{shown}");
+    // The hand kept here is the harness's own, to be answered.
+    assert!(
+        handle
+            .lock()
+            .await
+            .pending_approvals
+            .values()
+            .any(|pending| pending.prompt == asked),
+        "the hand lost the harness's words"
+    );
+
+    // The session ends while the subagent still works: its stopped record
+    // is journaled with the next append.
+    {
+        let mut record = handle.lock().await;
+        let generation = record.session.generation().expect("a live session");
+        assert!(record.detach_session(generation).is_some());
+        manager
+            .inner
+            .emit(&mut record, Vec::new(), Vec::new())
+            .await
+            .expect("append");
+    }
+    let journaled = journal
+        .read_wire_since(&thread, 0)
+        .await
+        .expect("journal");
+    assert!(
+        journaled.iter().any(|wire| matches!(
+            &wire.event,
+            Event::NativeSubagentUpdated { subagent, .. }
+                if subagent.status == rein_protocol::NativeSubagentStatus::Stopped
+        )),
+        "the stopped record was journaled"
+    );
+    let stored = serde_json::to_string(
+        &journaled
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    assert!(!stored.contains(&secret), "the journal kept it: {stored}");
+    // And a client replaying the thread reads the same.
+    let replay = manager.get_thread(&thread, 0).await.expect("replay");
+    let replayed = serde_json::to_string(
+        &replay
+            .events
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    assert!(!replayed.contains(&secret), "the replay showed it");
+    manager.shutdown().await;
+}

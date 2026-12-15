@@ -156,6 +156,10 @@ pub struct DaemonBuilder {
     shell_detector: Option<crate::terminal::ShellDetector>,
     /// Which home folder's skill folders the skill service manages.
     skills_home: SkillsHome,
+    /// Claude Code's and Codex's own folders, where imports and the
+    /// harnesses' own subagent transcripts are read; tests point them at a
+    /// sandbox. `None` resolves them from the home folder.
+    harness_homes: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// Which skill folders a daemon manages (ADR-130).
@@ -197,7 +201,20 @@ impl DaemonBuilder {
             linear_endpoint: None,
             shell_detector: None,
             skills_home: SkillsHome::Sandbox,
+            harness_homes: None,
         }
+    }
+
+    /// Reads Claude Code's and Codex's own folders at `claude` and `codex`
+    /// (imports, and the harnesses' own subagent transcripts), not the home
+    /// folder's.
+    pub fn with_harness_homes(
+        mut self,
+        claude: std::path::PathBuf,
+        codex: std::path::PathBuf,
+    ) -> Self {
+        self.harness_homes = Some((claude, codex));
+        self
     }
 
     /// Chooses which skill folders the daemon manages. The default is a
@@ -645,13 +662,25 @@ impl DaemonBuilder {
         );
         // Imports read the harnesses' own transcripts and turn selected
         // conversations into ordinary threads on this daemon.
-        let import = Arc::new(crate::import::ImportService::open(
-            Arc::clone(&journal),
-            Arc::clone(&projects),
-            Arc::clone(&manager),
-            hosts.local_id().clone(),
-            dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
-        ));
+        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let import = Arc::new(match self.harness_homes.clone() {
+            Some((claude, codex)) => crate::import::ImportService::with_homes(
+                Arc::clone(&journal),
+                Arc::clone(&projects),
+                Arc::clone(&manager),
+                hosts.local_id().clone(),
+                home,
+                claude,
+                codex,
+            ),
+            None => crate::import::ImportService::open(
+                Arc::clone(&journal),
+                Arc::clone(&projects),
+                Arc::clone(&manager),
+                hosts.local_id().clone(),
+                home,
+            ),
+        });
         let pr_links = crate::pr_links::PrLinkService::new(
             Arc::clone(&journal),
             Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge))),

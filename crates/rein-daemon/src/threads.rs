@@ -6178,7 +6178,7 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         let record = handle.lock().await;
         let own = record.meta.subagent_id.as_ref();
-        Ok(record
+        let cues: Vec<RemoteApprovalCue> = record
             .pending_approvals
             .iter()
             .map(|(approval_id, pending)| RemoteApprovalCue {
@@ -6193,7 +6193,27 @@ impl ThreadManager {
                     .clone()
                     .filter(|subagent| Some(subagent) != own),
             })
-            .collect())
+            .collect();
+        // A hand is kept here as the harness asked it, so it can be answered;
+        // the copy another computer shows is scrubbed like the thread's own
+        // events (ADR-151): prompts, options and questions alike.
+        Ok(self.inner.redact_exported(&record, cues))
+    }
+
+    /// `value`, a copy of something `thread_id` produced that leaves by
+    /// another way than its events (a harness's own subagent transcript),
+    /// scrubbed of what its thread family must not show (ADR-151).
+    pub async fn redact_for_thread<T>(&self, thread_id: &ThreadId, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        match self.inner.handle(thread_id).await {
+            Ok(handle) => {
+                let record = handle.lock().await;
+                self.inner.redact_exported(&record, value)
+            }
+            Err(_) => value,
+        }
     }
 
     /// Every one of the harness's own subagents `thread_id` has run, the
@@ -15433,6 +15453,22 @@ impl Inner {
     /// The top ancestor of `thread_id`'s family: the thread itself when it
     /// has no parent. Secret values are delivered, restored and redacted in
     /// this one scope, however deep the subagents go (ADR-151).
+    /// `value` scrubbed of the secret values `record`'s thread family must
+    /// not show, by the rule its events are scrubbed with (ADR-151).
+    fn redact_exported<T>(&self, record: &ThreadRecord, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let Some(redactor) = self.redactor.get() else {
+            return value;
+        };
+        let scope = self.family_root(
+            &record.meta.thread_id,
+            record.meta.parent_thread_id.as_ref(),
+        );
+        redactor.redact_family_value(&scope, value)
+    }
+
     fn family_root(&self, thread_id: &ThreadId, parent: Option<&ThreadId>) -> ThreadId {
         let Some(parent) = parent else {
             return thread_id.clone();
@@ -15763,17 +15799,9 @@ impl Inner {
         // or a client through the transcript of its thread family, and a
         // 1Password value a running process holds never does anywhere
         // (ADR-151).
-        if let Some(redactor) = self.redactor.get() {
-            let scope = self.family_root(
-                &record.meta.thread_id,
-                record.meta.parent_thread_id.as_ref(),
-            );
-            redactor.redact_transcript(&scope, &mut wire);
-        }
-        // A send's receipt belongs to this append only, written or not.
-        let receipt = record.next_receipt.take();
         // Subagents whose session ended are written as stopped first, so the
-        // journal never leaves one working forever (ADR-156).
+        // journal never leaves one working forever (ADR-156). They join the
+        // batch before it is scrubbed, like every other journaled event.
         if !record.native_orphans.is_empty() {
             let thread_id = record.meta.thread_id.clone();
             let orphans: Vec<Event> = record
@@ -15787,6 +15815,15 @@ impl Inner {
                 .collect();
             wire.splice(0..0, orphans);
         }
+        if let Some(redactor) = self.redactor.get() {
+            let scope = self.family_root(
+                &record.meta.thread_id,
+                record.meta.parent_thread_id.as_ref(),
+            );
+            redactor.redact_transcript(&scope, &mut wire);
+        }
+        // A send's receipt belongs to this append only, written or not.
+        let receipt = record.next_receipt.take();
         // The thread's open waits decide its hands, whichever call site
         // answered or ended what (ADR-151). A hand comes down only with the
         // last wait of its kind: answering a subagent's question leaves the

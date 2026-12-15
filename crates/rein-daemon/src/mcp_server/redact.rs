@@ -207,6 +207,44 @@ impl Redactor {
         *events = out;
     }
 
+    /// `value` with every string its thread family must not show scrubbed:
+    /// the same values [`Self::redact_transcript`] takes out of that
+    /// family's events, by the same walk. For a copy of the transcript that
+    /// leaves by another way (a harness's own subagent transcript, an
+    /// approval snapshot another computer follows): every exported copy is
+    /// cleaned by the one rule. `scope` is the thread family's root.
+    pub fn redact_family_value<T>(&self, scope: &ThreadId, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let values = self.transcript_values(scope);
+        if values.is_empty() {
+            return value;
+        }
+        let Ok(mut json) = serde_json::to_value(&value) else {
+            return value;
+        };
+        let mut changed = false;
+        redact_json_text(&mut json, None, false, &mut |text: &mut String| {
+            if let Cow::Owned(redacted) = redact_with(&values, text) {
+                *text = redacted;
+                changed = true;
+            }
+        });
+        if !changed {
+            return value;
+        }
+        match serde_json::from_value(json) {
+            Ok(redacted) => redacted,
+            Err(error) => {
+                // Only structural keys hold enum tags, and those are never
+                // rewritten, so this is not expected; say so if it happens.
+                tracing::warn!(%error, "a redacted copy no longer read back");
+                value
+            }
+        }
+    }
+
     /// Removes every credential-shaped value from `value`.
     pub fn redact(&self, value: &str) -> String {
         let mut output = self.redact_delivered(value).into_owned();
