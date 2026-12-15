@@ -309,9 +309,19 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       models,
       actions,
       harnessCommands: harnessCommands.items,
+      reinCommands: harnessCommands.rein,
       pulls: pulls.items,
     }),
-    [fileIndex.files, threads, projects, models, actions, harnessCommands.items, pulls.items],
+    [
+      fileIndex.files,
+      threads,
+      projects,
+      models,
+      actions,
+      harnessCommands.items,
+      harnessCommands.rein,
+      pulls.items,
+    ],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: language changes the headings.
   const labels: ComposerRowLabels = useMemo(

@@ -26,7 +26,7 @@ import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { loadHarnessCommandList } from "@/features/composer/menuSources";
 import { GoalChip } from "@/features/goals/GoalChip";
-import { sendAsGoal } from "@/features/goals/goals";
+import { parseGoalCommand, sendAsGoal } from "@/features/goals/goals";
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
@@ -135,6 +135,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const box = useComposerBox(() => readThreadDraft(summary.host, summary.thread_id));
   const text = box.text;
   const [sending, setSending] = useState(false);
+  /**
+   * A `/goal …` send waiting for its computer (ADR-144). A ref, so a second
+   * Enter pressed before the re-render that disables the box is refused too.
+   */
+  const goalSending = useRef(false);
   /**
    * The queued message open for editing, with the text it replaced.
    *
@@ -523,24 +528,55 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * the last (T3's "Send and go to next", ADR-110).
    */
   const submit = async (opposite = false, next = false) => {
-    if (!typable || sending || attachments.blockedReason || !sendable) return;
+    if (!typable || sending || goalSending.current || attachments.blockedReason || !sendable) {
+      return;
+    }
     if (editing) {
       await saveEdit();
       return;
     }
-    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112);
     // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
-    if (attachments.attachments.length === 0 && references.length === 0) {
-      const goal = await sendAsGoal(
-        summary,
-        text,
-        async () => (await loadHarnessCommandList(commandTarget)).goals,
-      );
+    // It is guarded like any send: one at a time, and only the draft that was
+    // sent is cleared, so words typed while the computer answers stay.
+    if (
+      attachments.attachments.length === 0 &&
+      references.length === 0 &&
+      parseGoalCommand(text) !== null
+    ) {
+      const typed = text;
+      const submitted = revision.current;
+      const submittedHost = summary.host;
+      const submittedThread = summary.thread_id;
+      editor.closeMenu(false);
+      flushDrafts();
+      goalSending.current = true;
+      setSending(true);
+      let goal: Awaited<ReturnType<typeof sendAsGoal>>;
+      try {
+        goal = await sendAsGoal(
+          summary,
+          typed,
+          async () => (await loadHarnessCommandList(commandTarget)).goals,
+        );
+      } finally {
+        goalSending.current = false;
+        setSending(false);
+      }
       if (goal === "done") {
-        editor.closeMenu(false);
-        update("");
+        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+        const stillShowing =
+          shownThread.current.host === submittedHost &&
+          shownThread.current.threadId === submittedThread;
+        if (cleared && stillShowing) {
+          revision.current = null;
+          box.show("");
+          requestAnimationFrame(autosize);
+        }
       }
       if (goal !== "none") return;
+    }
+    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
+    if (attachments.attachments.length === 0 && references.length === 0) {
       const side = await sendAsSideChat(summary, text, threadExtras);
       if (side === "asked") update("");
       if (side !== "none") return;

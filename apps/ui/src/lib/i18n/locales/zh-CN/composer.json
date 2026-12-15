@@ -277,7 +277,8 @@
       "usage_limit": "已达到用量限制",
       "turn_cap": "已达到轮数上限",
       "blocked": "需要你处理",
-      "harness_error": "执行器放弃了它"
+      "harness_error": "执行器放弃了它",
+      "restarted": "rein 已重启"
     },
     "turns": "{{turns}}/{{cap}} 轮",
     "pause": "暂停目标",
@@ -289,6 +290,8 @@
     "command": {
       "hint": "持续工作直到达成目标",
       "argument": "<完成的标准>"
-    }
+    },
+    "lookupFailed": "无法确认这台电脑是否支持目标。你的消息仍在输入框中。",
+    "unsupported": "这个会话不支持目标。"
   }
 }

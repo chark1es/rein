@@ -279,7 +279,8 @@
       "usage_limit": "Usage limit reached",
       "turn_cap": "Turn limit reached",
       "blocked": "Needs you",
-      "harness_error": "The harness dropped it"
+      "harness_error": "The harness dropped it",
+      "restarted": "rein restarted"
     },
     "turns": "{{turns}}/{{cap}} turns",
     "pause": "Pause the goal",
@@ -291,6 +292,8 @@
     "command": {
       "hint": "Keep working until a goal is met",
       "argument": "<what done looks like>"
-    }
+    },
+    "lookupFailed": "Couldn't check goals on this computer. Your message is still in the box.",
+    "unsupported": "Goals don't work in this thread."
   }
 }

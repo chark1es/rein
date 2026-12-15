@@ -33,6 +33,8 @@ export type ComposerRowSources = {
   models: readonly MentionModel[];
   actions: readonly ComposerCommand[];
   harnessCommands: readonly HarnessCommand[];
+  /** rein's own slash commands (`/goal`, ADR-144), listed with its actions. */
+  reinCommands?: readonly HarnessCommand[];
   pulls: readonly ForgePrSummary[];
 };
 
@@ -189,18 +191,30 @@ function commandRows(
     },
     pick: { type: "run", command },
   }));
-  const searchable = sources.harnessCommands.map((command) => ({
-    command,
-    label: command.invocation,
-    keywords: command.name,
-    ...(command.description ? { hint: command.description } : {}),
+  const searchableOf = (commands: readonly HarnessCommand[]) =>
+    commands.map((command) => ({
+      command,
+      label: command.invocation,
+      keywords: command.name,
+      ...(command.description ? { hint: command.description } : {}),
+    }));
+  // rein's own slash commands sit with its actions: they are rein's, not the
+  // harness's, whatever harness the thread runs.
+  const reinSearchable = searchableOf(sources.reinCommands ?? []);
+  const reinRows: ComposerRow[] = rankCommands(reinSearchable, query).map(({ command }) => ({
+    row: entityRow("slash", command.invocation, command.invocation, labels.actions, {
+      ...(command.description ? { hint: command.description } : {}),
+      ...(command.argument_hint ? { detail: command.argument_hint } : {}),
+    }),
+    pick: { type: "insert", text: command.invocation },
   }));
-  const ranked = rankCommands(searchable, query);
+  const ranked = rankCommands(searchableOf(sources.harnessCommands), query);
   const groups: Array<{ rows: ComposerRow[]; best: number }> = [
     {
-      rows: actionRows,
+      rows: [...reinRows, ...actionRows],
       best: Math.max(
         ...sources.actions.map((action) => commandScore(action, query) ?? Number.NEGATIVE_INFINITY),
+        ...reinSearchable.map((item) => commandScore(item, query) ?? Number.NEGATIVE_INFINITY),
       ),
     },
   ];

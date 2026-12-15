@@ -121,10 +121,22 @@ export async function sendGoalCommand(
 /**
  * What a send did with `/goal …`: `"none"` when the text is not a goal command
  * or goals do not work here (send it as usual), `"done"` when the computer
- * applied it (clear the box), `"kept"` when it refused (keep the text).
+ * applied it (clear the box), `"kept"` when it refused or could not be asked
+ * (keep the text).
  */
 export type GoalSend = "none" | "done" | "kept";
 
+/**
+ * Applies `/goal …` from the composer. `support` asks the thread's own
+ * computer whether its harness takes goals there.
+ *
+ * A thread that already has a goal is on a computer that takes goals, so its
+ * controls go straight to it, whatever a command list says. A lookup that
+ * fails keeps the draft and says so: a control is never sent to the agent as
+ * words. Where the computer answers that goals do not work, a new goal goes
+ * to the agent as before (Claude Code runs its own `/goal`), and so do
+ * `/goal` and `/goal clear` on Claude Code; pause and resume are refused.
+ */
 export async function sendAsGoal(
   thread: ThreadSummary,
   text: string,
@@ -132,15 +144,28 @@ export async function sendAsGoal(
 ): Promise<GoalSend> {
   const command = parseGoalCommand(text);
   if (command === null) return "none";
-  let goals: GoalSupport | null = null;
-  try {
-    goals = await support();
-  } catch {
-    goals = null;
+  if (!thread.goal) {
+    let goals: GoalSupport | null;
+    try {
+      goals = await support();
+    } catch (error) {
+      const proto = toProtoError(error);
+      pushToast({
+        variant: "error",
+        title: i18n.t("composer:goal.lookupFailed"),
+        description: joinSentences([proto.message, proto.hint]),
+      });
+      return "kept";
+    }
+    if (!goals) {
+      const native =
+        thread.harness === "claude_code" &&
+        (command.kind === "set" || command.kind === "show" || command.kind === "clear");
+      if (command.kind === "set" || native) return "none";
+      pushToast({ variant: "error", title: i18n.t("composer:goal.unsupported") });
+      return "kept";
+    }
   }
-  // An older computer, or a harness without goals: the words go to the agent
-  // as they always did (Claude Code still runs its own `/goal`).
-  if (!goals) return "none";
   const goal = await sendGoalCommand(thread.thread_id, command);
   if (goal === undefined) return "kept";
   if (command.kind === "show") {

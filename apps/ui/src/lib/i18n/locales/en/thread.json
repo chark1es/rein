@@ -117,7 +117,12 @@
       "offAfter": "Auto-resume is off. Resume manually after {{time}}."
     },
     "moved": "Moved from {{from}} to {{to}}",
-    "movedDetail": "Files stayed in {{from}}. Turns from here run in {{to}}."
+    "movedDetail": "Files stayed in {{from}}. Turns from here run in {{to}}.",
+    "goalPrompt": {
+      "by": "rein",
+      "show": "Show prompt",
+      "hide": "Hide prompt"
+    }
   },
   "rewind": {
     "notLoaded": "The thread is not loaded yet.",

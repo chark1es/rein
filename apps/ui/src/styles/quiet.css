@@ -1762,6 +1762,56 @@ body {
 .q-ph-composer .q-goal:not([data-status="active"]) .turns {
   display: none;
 }
+/* A prompt rein wrote for the thread's goal (ADR-144): rein's, not the
+   person's, so one quiet line instead of a bubble. */
+.q-goal-prompt {
+  min-width: 0;
+}
+.q-goal-prompt-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
+.q-goal-prompt-line > .q-icon {
+  flex: none;
+}
+.q-goal-prompt-line .who {
+  flex: none;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .what {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.q-goal-prompt-line .when {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.q-goal-prompt-toggle {
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+.q-goal-prompt-more {
+  margin: 4px 0 0 7px;
+  padding-left: 13px;
+  border-left: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-3);
+}
 
 .q-edit-bar {
   display: flex;

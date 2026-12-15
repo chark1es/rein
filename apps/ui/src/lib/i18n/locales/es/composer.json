@@ -281,7 +281,8 @@
       "usage_limit": "Límite de uso alcanzado",
       "turn_cap": "Límite de turnos alcanzado",
       "blocked": "Te necesita",
-      "harness_error": "El harness lo abandonó"
+      "harness_error": "El harness lo abandonó",
+      "restarted": "rein se reinició"
     },
     "turns": "{{turns}}/{{cap}} turnos",
     "pause": "Pausar el objetivo",
@@ -293,6 +294,8 @@
     "command": {
       "hint": "Seguir trabajando hasta cumplir un objetivo",
       "argument": "<cómo se ve terminado>"
-    }
+    },
+    "lookupFailed": "No se pudo comprobar los objetivos en este equipo. Tu mensaje sigue en el cuadro.",
+    "unsupported": "Los objetivos no funcionan en este hilo."
   }
 }
