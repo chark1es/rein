@@ -136,13 +136,13 @@ impl Inner {
             .await
             .map_err(|error| NativeTranscriptError::Failed(error.to_string()))?
             .into_iter()
-            .filter_map(|wire| match wire.event {
+            .rev()
+            .find_map(|wire| match wire.event {
                 Event::NativeSubagentUpdated { subagent, .. } if subagent.task_id == task_id => {
                     Some(subagent)
                 }
                 _ => None,
             })
-            .last()
             .ok_or_else(|| NativeTranscriptError::NotRecorded {
                 thread_id: thread_id.clone(),
                 task_id: task_id.to_owned(),
