@@ -562,6 +562,47 @@ describe("a localhost link clicked in a thread, in the Preview tab", () => {
     expect(frame(container)).toBe("https://localhost:5173/a");
   });
 
+  it("opens the browser at the page's route on the same computer, over HTTPS", async () => {
+    const container = render(<Live thread={thread} />);
+    await settle();
+    act(() => {
+      openLocalLink("https://localhost:5173/a?b=1#c");
+    });
+    await settle();
+    expect(frame(container)).toBe("https://localhost:5173/a?b=1#c");
+    act(() => button(container, "Open localhost:5173 in your browser")?.click());
+    await settle();
+    expect(browser.opened).toEqual(["https://localhost:5173/a?b=1#c"]);
+  });
+
+  it("opens the browser at the page's route on a live forward, and keeps the route when the forward changes", async () => {
+    vi.useFakeTimers();
+    client.sameComputer = false;
+    shell.present = true;
+    const container = render(<Live thread={thread} />);
+    await settle();
+    act(() => {
+      openLocalLink("http://localhost:5173/settings?tab=2#top");
+    });
+    await settle();
+    expect(frame(container)).toBe("http://127.0.0.1:60000/settings?tab=2#top");
+    const open = () => button(container, "Open localhost:5173 in your browser");
+    act(() => open()?.click());
+    await settle();
+    expect(browser.opened).toEqual(["http://127.0.0.1:60000/settings?tab=2#top"]);
+    // The server stops past the grace period and starts again: a new forward.
+    push({ listed: false });
+    await act(() => vi.advanceTimersByTimeAsync(GONE_GRACE_MS + 500));
+    push({ listed: true });
+    await settle();
+    act(() => open()?.click());
+    await settle();
+    expect(browser.opened.at(-1)).toBe("http://127.0.0.1:60001/settings?tab=2#top");
+    // The page in the app moves to the new forward at the same route.
+    expect(getState().ui.preview?.server?.route).toBe("/settings?tab=2#top");
+    expect(frame(container)).toBe("http://127.0.0.1:60001/settings?tab=2#top");
+  });
+
   it("says another computer's HTTPS link can't open over the tunnel, and opens nothing", async () => {
     client.sameComputer = false;
     shell.present = true;
