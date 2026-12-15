@@ -167,12 +167,16 @@
     "label": "Solicitud de aprobación",
     "theHost": "el host",
     "agent": "Agente",
+    "fromSubagent": "Lo pide el subagente «{{name}}»",
+    "fromSubagentUnnamed": "Lo pide un subagente",
+    "fromSubagentOn": "Lo pide el subagente «{{name}}» en {{computer}}",
+    "fromSubagentUnnamedOn": "Lo pide un subagente en {{computer}}",
     "wants": {
       "command": "{{harness}} en {{host}} quiere ejecutar un comando",
       "file_change": "{{harness}} en {{host}} quiere cambiar un archivo",
       "permission": "{{harness}} en {{host}} quiere usar un permiso",
-      "plan": "{{harness}} en {{host}} quiere revisar un plan",
-      "question": "{{harness}} en {{host}} quiere responder una pregunta",
+      "plan": "{{harness}} en {{host}} terminó un plan para que lo revises",
+      "question": "{{harness}} en {{host}} tiene una pregunta para ti",
       "commandShort": "{{harness}} en {{host}} quiere ejecutar"
     },
     "more_one": "+{{count, number}} más",
@@ -185,6 +189,14 @@
     "deny": "Denegar",
     "approve": "Aprobar",
     "approving": "Aprobando…",
+    "ownAnswer": "O responde con tus propias palabras",
+    "typeAnswer": "Escribe tu respuesta",
+    "answerTo": "Respuesta a: {{question}}",
+    "planFeedback": "¿Qué debería cambiar? (opcional)",
+    "skip": "Omitir",
+    "keepPlanning": "Seguir planificando",
+    "sendAnswer": "Enviar respuesta",
+    "approvePlan": "Aprobar plan",
     "phone": {
       "details": "Detalles",
       "review": "Revisar",
@@ -384,6 +396,31 @@
     "emptyBody": "Cuando {{harness}} pase trabajo a un subagente, aparecerá aquí con dónde se ejecuta, su presupuesto y qué está esperando.",
     "parent": "padre",
     "avatar": "subagente",
+    "finished_one": "Terminado · {{count, number}}",
+    "finished_many": "Terminados · {{count, number}}",
+    "finished_other": "Terminados · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "Estado",
+        "starting": "Iniciando",
+        "running": "En curso",
+        "waiting": "Necesita aprobación",
+        "scheduled": "Programado",
+        "completed": "Hecho",
+        "failed": "Falló",
+        "stopped": "Detenido"
+      },
+      "toolUses_one": "{{count, number}} llamada a herramienta",
+      "toolUses_many": "{{count, number}} llamadas a herramientas",
+      "toolUses_other": "{{count, number}} llamadas a herramientas",
+      "background": "en segundo plano",
+      "foreground": "en primer plano",
+      "type": "Tipo",
+      "approvals": "Se piden en este hilo",
+      "task": "Tarea",
+      "report": "Informe",
+      "stop": "Detener subagente"
+    },
     "details": {
       "runsOn": "Se ejecuta en",
       "model": "Modelo",
@@ -423,7 +460,40 @@
       "delegated": "Delegado a {{harness}}.",
       "delegateFailed": "No se pudo delegar.",
       "cancelled": "Subagente cancelado.",
-      "cancelFailed": "No se pudo cancelar."
+      "cancelFailed": "No se pudo cancelar.",
+      "stopped": "Subagente detenido.",
+      "stopFailed": "No se pudo detener el subagente.",
+      "notConnected": "No hay conexión con {{name}}.",
+      "followUpSent": "Seguimiento enviado.",
+      "followUpFailed": "No se pudo enviar el seguimiento."
+    },
+    "stopRow": "Detener {{name}}",
+    "liveLabel": "Subagentes en marcha",
+    "finishedLabel": "Subagentes terminados",
+    "hover": {
+      "now": "Ahora"
+    },
+    "transcript": {
+      "open": "Abrir transcripción",
+      "label": "Transcripción de {{name}}",
+      "back": "Subagentes",
+      "loading": "Cargando la transcripción",
+      "failed": "No se pudo leer la transcripción",
+      "starting": "El subagente todavía no ha escrito nada.",
+      "missing": "El arnés ya no tiene la transcripción de este subagente.",
+      "withheld": "Oculto: este paso puede contener un secreto que ya no se enmascara.",
+      "truncated": "Se omiten los pasos más antiguos.",
+      "empty": "Nada todavía.",
+      "unsupported": "OpenCode todavía no comparte con rein las transcripciones de sus subagentes. La fila conserva su tarea, progreso e informe."
+    },
+    "followUp": {
+      "label": "Seguimiento",
+      "placeholder": "¿Qué debe hacer ahora?",
+      "send": "Enviar seguimiento",
+      "native": "{{harness}} ejecuta sus propios subagentes dentro del hilo; para pedir más, escribe en el hilo."
+    },
+    "remote": {
+      "unreachable": "No se puede contactar con {{name}}"
     }
   },
   "terminal": {

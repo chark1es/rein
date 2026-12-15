@@ -3188,6 +3188,15 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Status, model and time: on a phone this moves under the title (phone.css). */
+.q-sub-row-meta {
+  font-size: 12px;
+  white-space: nowrap;
+}
+/* A subagent waiting on the person reads as the one to look at (ADR-155). */
+.q-sub-row.q-sub-row-wait {
+  background: var(--accent-soft);
+}
 
 .q-dock {
   flex: none;
@@ -3325,6 +3334,21 @@ dl.q-tool-io-in {
   margin: 2px 0 0 24px;
   overflow-wrap: anywhere;
 }
+/* The subagent that asks, named on the parent's card (ADR-155). Kept on
+   narrow screens, where the folder line is hidden. */
+.q-ask-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-2);
+  margin: 2px 0 6px 24px;
+}
+.q-ph-ask .q-ask-who,
+.q-ph-sheet-who {
+  margin-left: 0;
+}
 .q-cmd {
   font: 13px / 20px var(--mono);
   background: var(--fill);
@@ -3362,6 +3386,89 @@ dl.q-tool-io-in {
 .q-ask.gone {
   opacity: 0;
   transform: translateY(6px);
+}
+/* A question or a finished plan (ADR-156): the card scrolls as a command
+   card does, with its answer fields and buttons below. */
+.q-ask:has(> .q-ask-qs),
+.q-ask:has(> .q-ask-plan) {
+  display: flex;
+  flex-direction: column;
+  max-height: 60dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.q-ask-qs {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 12px;
+}
+.q-ask-q {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.q-ask-q-t {
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.q-ask-q-h {
+  display: inline-block;
+  margin-inline-end: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-2);
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--fill);
+}
+.q-ask-q-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-ask-opt {
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  padding-block: 5px;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.q-ask-opt .d {
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--fg-2);
+}
+.q-ask-opt[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--focus);
+}
+.q-ask-q-in {
+  height: 32px;
+}
+.q-ask-plan {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--fill);
+  min-height: 40px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dark .q-ask-plan {
+  background: var(--bg-sunk);
+}
+.q-ask-plan + .q-ask-q-in {
+  margin-top: 10px;
 }
 .q-resolved {
   display: flex;
@@ -3769,6 +3876,8 @@ dl.q-tool-io-in {
 .q-kids {
   padding-left: 30px;
   position: relative;
+  margin: 0;
+  list-style: none;
 }
 .q-kids > .q-node::before {
   content: "";
@@ -7421,6 +7530,12 @@ dl.q-tool-io-in {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A plan or a question previews as text in the body font. */
+.q-ph-ask-cmd.q-ph-ask-text {
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 20px;
+}
 .q-ph-ask-f {
   display: flex;
   gap: 12px;
@@ -9127,10 +9242,209 @@ html.q-scanning #root {
 .q-node.q-sub-node {
   min-width: 0;
 }
-/* Indented by a full step, so its elbow drops from its parent's glyph. */
+/* Indented a full step per level (at most two past the first, as T3 Code
+   clamps), so its elbow drops from its parent's glyph. */
 .q-node.q-sub-node.kid2 {
-  margin-left: 30px;
-  width: calc(100% - 30px);
+  margin-left: calc(30px * var(--d, 1));
+  width: calc(100% - 30px * var(--d, 1));
+}
+/* A row is the select button plus its actions (ADR-156). */
+.q-node.q-sub-node {
+  padding: 0;
+  align-items: stretch;
+}
+.q-sub-pick {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 10px 10px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: start;
+}
+.q-sub-pick:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-sub-pick .bd {
+  display: flex;
+  flex-direction: column;
+}
+.q-sub-acts {
+  display: flex;
+  align-items: flex-start;
+  padding: 8px 6px 0 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-micro) var(--ease-enter);
+}
+.q-node.q-sub-node:hover .q-sub-acts,
+.q-node.q-sub-node:focus-within .q-sub-acts {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (pointer: coarse) {
+  .q-sub-acts {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+/* A subagent's hover card, T3 Code's tooltip in Quiet's words (ADR-156). */
+.q-sub-hc-pop {
+  flex-direction: column;
+  align-items: stretch;
+  max-width: 320px;
+  padding: 8px 10px;
+}
+.q-sub-hc {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 220px;
+}
+.q-sub-hc-t {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.q-sub-hc-r {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.q-sub-hc-m {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-sub-hc-gap {
+  flex: 1;
+}
+.q-sub-hc-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.q-sub-hc-x {
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+/* A harness subagent's transcript in the tab (ADR-156). */
+.q-sub-tx {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.q-sub-tx-h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 0;
+}
+.q-sub-tx-gap {
+  flex: 1;
+}
+.q-sub-tx-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 16px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.q-sub-tx-title h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.q-sub-tx-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 24px;
+  min-width: 0;
+}
+.q-sub-tx-ask {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-2);
+  background: var(--fill);
+  border-radius: 8px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
+/* Finished subagents fold under one quiet line below the live ones (ADR-155). */
+.q-sub-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 8px 6px 22px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-3);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .q-sub-fold:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
+}
+.q-sub-fold .q-icon {
+  transition: transform 120ms ease;
+}
+/* A harness subagent's task and final report in its details. */
+.q-sub-text {
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-sub-text > summary {
+  cursor: pointer;
+  color: var(--fg-3);
+}
+.q-sub-text > .q-sub-body {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+}
+/* A follow-up for a finished subagent, and the note where none is possible. */
+.q-sub-follow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 12px;
+}
+.q-sub-follow-in {
+  height: auto;
+  min-height: 52px;
+  padding: 6px 8px;
+  resize: vertical;
+  line-height: 18px;
+}
+.q-sub-note {
+  margin: 12px 0 0;
+  font-size: 12px;
 }
 .q-spin {
   animation: q-spin 1s linear infinite;

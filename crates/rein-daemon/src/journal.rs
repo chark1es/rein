@@ -534,6 +534,12 @@ pub struct StoredQueuedMessage {
     /// before this field are the person's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
+    /// A run the computer that owns this peer child started (ADR-157): its
+    /// turn replaces the thread's peer binding with `grant` (or clears it
+    /// when the run carries none) as it starts, because that computer
+    /// checked the run itself. Rows written before this field never do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_binding: bool,
 }
 
 /// One message taken from the queue to steer into a running turn.
@@ -820,6 +826,31 @@ impl JournaledTurn {
             })
             .collect()
     }
+}
+
+/// A scrubbed copy of one entry of a harness's own subagent's transcript
+/// (ADR-157): the only form in which a transcript of a thread family that
+/// has had a secret is served.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrubbedTranscriptEntry {
+    /// The entry's item id, which names it across reads.
+    pub item_id: String,
+    /// The offset of the line that last changed the entry when it was
+    /// scrubbed: a raw entry changed after this has no clean copy yet.
+    pub touched: u64,
+    /// The entry, every value its family masked then taken out.
+    pub entry: rein_protocol::NativeTranscriptEntry,
+}
+
+/// What a journal knows about the secrets a thread family has had
+/// (ADR-157).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretFamilyRecord {
+    /// A value was masked in the family at some point.
+    pub marked: bool,
+    /// Since when this journal has recorded that: before it, a family's
+    /// secrets are not known. `None`: never, so nothing is known.
+    pub tracked_since: Option<DateTime<Utc>>,
 }
 
 /// One source conversation already imported, keyed by its identity.
@@ -1222,6 +1253,23 @@ pub trait Journal: Send + Sync {
             .into_iter()
             .rev()
             .find_map(|event| mcp_app_of(event.event, tool_call_id)))
+    }
+
+    /// Every record of the harness's own subagents `thread_id` journaled
+    /// (ADR-155), oldest first.
+    ///
+    /// A restart reads this for every thread, to stop the ones still marked
+    /// working, so the SQLite journal answers it from a partial index rather
+    /// than by reading each thread's whole log.
+    async fn read_native_subagent_updates(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(events
+            .into_iter()
+            .filter(|wire| matches!(wire.event, Event::NativeSubagentUpdated { .. }))
+            .collect())
     }
 
     /// Projected events across every thread with `seq > after`, in order.
@@ -1724,6 +1772,47 @@ pub trait Journal: Send + Sync {
         domain: &[ThreadEvent],
         wire: &[Event],
     ) -> Result<Option<Vec<u64>>, JournalError>;
+
+    /// Remembers that `family` (a thread family's root) had a value masked
+    /// (ADR-157). A journal without that record keeps nothing, and then
+    /// answers that it cannot tell.
+    async fn mark_secret_family(&self, family: &ThreadId) -> Result<(), JournalError> {
+        let _ = family;
+        Ok(())
+    }
+
+    /// Whether `family` had a value masked, as far as this journal knows.
+    async fn secret_family(&self, family: &ThreadId) -> Result<SecretFamilyRecord, JournalError> {
+        let _ = family;
+        Ok(SecretFamilyRecord {
+            marked: true,
+            tracked_since: None,
+        })
+    }
+
+    /// The scrubbed copies kept of one harness subagent's transcript
+    /// (ADR-157). A journal that keeps none answers none, so nothing of a
+    /// family with secrets is served from it.
+    async fn scrubbed_transcript(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+    ) -> Result<Vec<ScrubbedTranscriptEntry>, JournalError> {
+        let _ = (thread_id, task_id);
+        Ok(Vec::new())
+    }
+
+    /// Keeps scrubbed copies of entries of one harness subagent's
+    /// transcript, replacing older copies of the same entries.
+    async fn keep_scrubbed_transcript(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+        entries: &[ScrubbedTranscriptEntry],
+    ) -> Result<(), JournalError> {
+        let _ = (thread_id, task_id, entries);
+        Ok(())
+    }
 }
 
 /// What a journal has written since it opened (ADR-124).
@@ -2053,6 +2142,17 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        // A restart stops every harness subagent a lost session left marked
+        // working (ADR-156), in every thread, so their records are found
+        // without reading each thread's whole log.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_native_subagents
+             ON daemon_wire_events (thread_id, seq)
+             WHERE json_extract(event_json, '$.type') = 'native_subagent_updated'",
+        )
+        .execute(&self.pool)
+        .await?;
+
         // Thread search (ADR-110) walks completed messages newest first. Only
         // a small share of wire events are completed messages (most are
         // streamed deltas), so a partial index on the sequence lets a search
@@ -2283,6 +2383,40 @@ impl SqliteJournal {
                 thread_id   TEXT NOT NULL,
                 path        TEXT NOT NULL,
                 imported_at TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Thread families that had a value masked (ADR-157), and since when
+        // this journal has recorded them: a harness subagent's transcript of
+        // such a family is served only from the scrubbed copies below.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_secret_families (
+                family    TEXT PRIMARY KEY,
+                marked_at TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO daemon_journal_meta (key, value)
+             VALUES ('secret_families_since', ?)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        // Scrubbed copies of harness subagents' transcript entries (ADR-157),
+        // one row per entry, kept against the offset of the line that last
+        // changed it. No secret value is ever written here.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_scrubbed_transcripts (
+                thread_id  TEXT NOT NULL,
+                task_id    TEXT NOT NULL,
+                item_id    TEXT NOT NULL,
+                touched    INTEGER NOT NULL,
+                entry_json TEXT NOT NULL,
+                PRIMARY KEY (thread_id, task_id, item_id)
             )",
         )
         .execute(&self.pool)
@@ -3528,6 +3662,33 @@ impl Journal for SqliteJournal {
         Ok(events)
     }
 
+    async fn read_native_subagent_updates(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<WireEvent>, JournalError> {
+        // The same expression as the partial index, so it is the one read.
+        let rows = sqlx::query(
+            "SELECT seq, event_json FROM daemon_wire_events
+             WHERE thread_id = ?
+               AND json_extract(event_json, '$.type') = 'native_subagent_updated'
+             ORDER BY seq ASC",
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.reader)
+        .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let event_json: String = row.try_get("event_json")?;
+            events.push(WireEvent {
+                seq: seq as u64,
+                thread_id: thread_id.clone(),
+                event: serde_json::from_str(&event_json)?,
+            });
+        }
+        Ok(events)
+    }
+
     async fn find_mcp_app(
         &self,
         thread_id: &ThreadId,
@@ -4734,6 +4895,97 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(schedule_run_from_row).collect()
+    }
+
+    async fn mark_secret_family(&self, family: &ThreadId) -> Result<(), JournalError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO daemon_secret_families (family, marked_at) VALUES (?, ?)",
+        )
+        .bind(family.as_str())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn secret_family(&self, family: &ThreadId) -> Result<SecretFamilyRecord, JournalError> {
+        let marked: Option<String> =
+            sqlx::query_scalar("SELECT family FROM daemon_secret_families WHERE family = ?")
+                .bind(family.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        let since: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM daemon_journal_meta WHERE key = 'secret_families_since'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(SecretFamilyRecord {
+            marked: marked.is_some(),
+            tracked_since: since
+                .and_then(|since| DateTime::parse_from_rfc3339(&since).ok())
+                .map(|since| since.with_timezone(&Utc)),
+        })
+    }
+
+    async fn scrubbed_transcript(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+    ) -> Result<Vec<ScrubbedTranscriptEntry>, JournalError> {
+        let rows = sqlx::query(
+            "SELECT item_id, touched, entry_json FROM daemon_scrubbed_transcripts
+             WHERE thread_id = ? AND task_id = ?",
+        )
+        .bind(thread_id.as_str())
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let json: String = row.try_get("entry_json")?;
+            // A row that no longer reads is no copy: its entry is withheld.
+            let Ok(entry) = serde_json::from_str(&json) else {
+                continue;
+            };
+            entries.push(ScrubbedTranscriptEntry {
+                item_id: row.try_get("item_id")?,
+                touched: u64::try_from(row.try_get::<i64, _>("touched")?).unwrap_or(0),
+                entry,
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn keep_scrubbed_transcript(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+        entries: &[ScrubbedTranscriptEntry],
+    ) -> Result<(), JournalError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for kept in entries {
+            sqlx::query(
+                "INSERT INTO daemon_scrubbed_transcripts
+                    (thread_id, task_id, item_id, touched, entry_json)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(thread_id, task_id, item_id) DO UPDATE SET
+                    touched = excluded.touched,
+                    entry_json = excluded.entry_json
+                 WHERE excluded.touched >= daemon_scrubbed_transcripts.touched",
+            )
+            .bind(thread_id.as_str())
+            .bind(task_id)
+            .bind(&kept.item_id)
+            .bind(i64::try_from(kept.touched).unwrap_or(i64::MAX))
+            .bind(serde_json::to_string(&kept.entry)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn list_imported_sources(&self) -> Result<Vec<ImportedSourceRecord>, JournalError> {
@@ -8337,6 +8589,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
+            nested: None,
         }
     }
 

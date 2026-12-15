@@ -163,6 +163,17 @@ vi.mock("@/features/subagents/subagentStore", () => ({
   openDelegate: vi.fn(),
   useSubagentCount: () => ({ total: 0, waiting: 0 }),
   useSubagentViews: () => [],
+  useSubagentRows: () => ({ rows: [], active: [], finished: [], waiting: 0, total: 0 }),
+  useNow: () => Date.now(),
+  focusSubagent: vi.fn(),
+  clearSubagentFocus: vi.fn(),
+  cancelSubagent: vi.fn(),
+  stopNativeSubagent: vi.fn(),
+  stopNestedSubagent: vi.fn(),
+  useSubagentStore: (selector: (state: unknown) => unknown) =>
+    selector({ focus: null, focusTranscript: false, cancelling: null }),
+  useApprovalAsker: () => undefined,
+  approvalPromptText: (approval: { prompt: string }) => approval.prompt,
 }));
 
 vi.mock("@/components/panel/usePanelChanges", () => ({
@@ -228,7 +239,8 @@ describe("ThreadPane phone / commands", () => {
     const focus = vi.spyOn(input, "focus");
     fireEvent.keyDown(input, { key: "Enter" });
 
-    const dialog = await screen.findByRole("dialog", { name: "Thread panel" });
+    const dialog = // The sheet's code loads on first open.
+      await screen.findByRole("dialog", { name: "Thread panel" }, { timeout: 10_000 });
     expect(dialog).toBeTruthy();
     // The sheet is modal: focus moves into it, so typing no longer edits the
     // draft behind it.
@@ -250,7 +262,8 @@ describe("ThreadPane phone / commands", () => {
     typeInto("/chan");
     await waitFor(() => expect(screen.getByRole("option", { name: /Open changes/ })).toBeTruthy());
     fireEvent.keyDown(composer(), { key: "Enter" });
-    await screen.findByRole("dialog", { name: "Thread panel" });
+    // The sheet's code loads on first open.
+    await screen.findByRole("dialog", { name: "Thread panel" }, { timeout: 10_000 });
 
     typeInto("/sub");
     await waitFor(() =>

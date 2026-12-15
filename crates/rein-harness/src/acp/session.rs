@@ -1529,6 +1529,11 @@ fn register_approval(
         .map(|option| ApprovalOption {
             id: option.option_id.clone(),
             label: option.name.clone(),
+            decision: Some(if option.kind.starts_with("reject") {
+                ApprovalDecision::Deny
+            } else {
+                ApprovalDecision::Approve
+            }),
         })
         .collect();
     {
@@ -1547,6 +1552,8 @@ fn register_approval(
         kind,
         prompt,
         options,
+        native_subagent: None,
+        questions: Vec::new(),
     }
 }
 

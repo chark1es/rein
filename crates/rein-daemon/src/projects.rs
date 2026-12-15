@@ -186,6 +186,11 @@ impl ProjectService {
         &self.host
     }
 
+    /// The home folder projects are named relative to.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Registered projects, oldest first.
     pub async fn list(&self) -> Vec<Project> {
         self.projects.lock().await.clone()

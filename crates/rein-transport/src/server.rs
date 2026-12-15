@@ -366,6 +366,9 @@ pub struct SecureService {
     started: Instant,
     /// Timer wake-ups across every path task, for diagnostics and tests.
     timer_wakes: std::sync::atomic::AtomicU64,
+    /// While set, every path is cut and no new one attaches; see
+    /// [`SecureService::hold_paths`].
+    paths_held: AtomicBool,
 }
 
 impl SecureService {
@@ -385,7 +388,38 @@ impl SecureService {
             next_path: AtomicU32::new(1),
             started: Instant::now(),
             timer_wakes: std::sync::atomic::AtomicU64::new(0),
+            paths_held: AtomicBool::new(false),
         }
+    }
+
+    /// Cuts every attached path and refuses new ones while `held`, without
+    /// closing any logical session: the same detach a dropped network makes,
+    /// through the same path tasks and liveness, so a session stays
+    /// resumable and resumes once the hold is lifted. For tests of what an
+    /// application does while its peer has no path.
+    #[doc(hidden)]
+    pub fn hold_paths(&self, held: bool) {
+        self.paths_held.store(held, Ordering::SeqCst);
+        if held {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for endpoint in sessions.values() {
+                endpoint.notify.notify_waiters();
+            }
+        }
+    }
+
+    /// How many paths are attached across every session now.
+    #[doc(hidden)]
+    pub fn attached_paths(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|endpoint| endpoint.live_paths.load(Ordering::SeqCst))
+            .sum()
     }
 
     /// How many times path tasks woke on a timer rather than on a packet or a
@@ -734,6 +768,11 @@ impl SecureService {
         mut link: Box<dyn Link>,
         origin: LinkOrigin,
     ) -> Result<AcceptOutcome, SecureError> {
+        // A held service takes no path: the link drops as an unreachable
+        // network's would, and the client tries again later.
+        if self.paths_held.load(Ordering::SeqCst) {
+            return Err(SecureError::Link("paths are held".into()));
+        }
         let Some(first) = link
             .recv_packet()
             .await
@@ -1264,7 +1303,7 @@ impl SecureService {
             let notified = endpoint.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if endpoint.closed.load(Ordering::SeqCst) {
+            if endpoint.closed.load(Ordering::SeqCst) || self.paths_held.load(Ordering::SeqCst) {
                 break;
             }
             // The next retransmit or coalesced ack, or the idle cut, never
@@ -2384,6 +2423,49 @@ mod tests {
             Some(RejectReason::SessionExpired)
         );
         assert!(!handle.closed.load(Ordering::SeqCst));
+    }
+
+    /// A held service cuts every path and takes no new one, but keeps the
+    /// logical session: its liveness reads detached, and once the hold is
+    /// lifted the session resumes on a new path.
+    #[tokio::test(start_paused = true)]
+    async fn holding_paths_detaches_the_session_without_closing_it() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [41u8; SESSION_ID_LEN];
+        let (_client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("the first path must start a new session");
+        };
+        let token = welcome_token(&mut channel, &welcome.unwrap());
+        let liveness = handle.liveness();
+        settle().await;
+        assert!(liveness.attached());
+        assert_eq!(service.attached_paths(), 1);
+
+        service.hold_paths(true);
+        settle().await;
+        assert!(!liveness.attached(), "the path was cut");
+        assert_eq!(service.attached_path_count(&session), Some(0));
+        assert!(
+            !handle.closed.load(Ordering::SeqCst),
+            "the session lives on"
+        );
+        // No path attaches while held.
+        let (mut client, server) = mem_pair();
+        let refused = service.accept(Box::new(server)).await;
+        assert!(matches!(refused, Err(SecureError::Link(_))));
+        drop(client.recv_packet().await);
+
+        service.hold_paths(false);
+        let (_client, _channel, outcome, _) = attach(&service, &device, session, Some(token)).await;
+        assert!(
+            matches!(outcome, Ok(AcceptOutcome::Resumed { session_id }) if session_id == session),
+            "the session resumes once the hold is lifted"
+        );
+        settle().await;
+        assert!(liveness.attached());
     }
 
     #[tokio::test(start_paused = true)]

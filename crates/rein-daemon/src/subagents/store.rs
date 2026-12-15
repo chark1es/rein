@@ -37,6 +37,23 @@ pub struct StoredRecord {
     pub paused_ms: u64,
     /// When the current pause started, as Unix milliseconds.
     pub paused_since_ms: Option<i64>,
+    /// The computer that asked for this child, when it is another (ADR-157).
+    #[serde(default)]
+    pub origin: Option<super::RemoteOrigin>,
+    /// A stop decided here that the child's computer has not confirmed yet.
+    #[serde(default)]
+    pub stop_owed: bool,
+    /// The child thread's tokens before its current run (a follow-up).
+    #[serde(default)]
+    pub token_base: u64,
+    /// When the current run began, as Unix milliseconds, when a follow-up
+    /// began it after the record was created.
+    #[serde(default)]
+    pub run_since_ms: Option<i64>,
+    /// The child thread's last journal sequence before its current run (a
+    /// follow-up): the run's answer and usage are read after it.
+    #[serde(default)]
+    pub run_from_seq: Option<u64>,
 }
 
 impl StoredRecord {
@@ -191,6 +208,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
+            nested: None,
         };
         store
             .upsert(&StoredRecord {
@@ -204,6 +223,11 @@ mod tests {
                 worktree: None,
                 paused_ms: 0,
                 paused_since_ms: None,
+                origin: None,
+                stop_owed: false,
+                token_base: 0,
+                run_since_ms: None,
+                run_from_seq: None,
             })
             .await
             .expect("upsert");

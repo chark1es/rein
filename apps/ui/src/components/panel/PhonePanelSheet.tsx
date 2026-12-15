@@ -1,4 +1,12 @@
-import { CheckIcon, ChevronDownIcon, CircleXIcon, FileIcon, PlusIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CircleSlashIcon,
+  CircleXIcon,
+  FileIcon,
+  PlusIcon,
+} from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -18,18 +26,41 @@ import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
+import { NativeTranscript } from "@/features/subagents/NativeTranscript";
 import {
+  openSubagentThread,
+  readingThreadId,
+  subagentComputer,
+  subagentMachine,
+  unreachableLabel,
+} from "@/features/subagents/remoteSubagents";
+import { FollowUp } from "@/features/subagents/SubagentsPanel";
+import {
+  cancelSubagent,
+  stopNativeSubagent,
+  stopNestedSubagent,
+} from "@/features/subagents/subagentActions";
+import {
+  elapsedLabel,
+  type SubagentRow as Row,
+  rowFromView,
+  rowStatusLabel,
+} from "@/features/subagents/subagentRows";
+import {
+  clearSubagentFocus,
   loadSubagents,
   openDelegate,
+  useNow,
   useSubagentCount,
-  useSubagentViews,
+  useSubagentRows,
+  useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
 import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { openThread, setPanelTab, useApp } from "@/lib/store/appStore";
+import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import { usePanelChanges } from "./usePanelChanges";
 
@@ -109,17 +140,27 @@ function phoneState(view: SubagentView): string {
 
 function PhoneSubagent({
   view,
+  via,
   parentThreadId,
   onReview,
 }: {
   view: SubagentView;
+  /** The child on another computer this one is nested in (ADR-157). */
+  via?: SubagentView;
   parentThreadId: string;
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
-  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
+  const hosts = useApp((state) => state.hosts);
+  const machine = subagentMachine(view, via);
+  const computer = subagentComputer(machine, hosts);
+  const hostName = computer.name;
+  const unreachable = unreachableLabel(machine);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
+  const ended = failed || view.state === "completed" || view.state === "cancelled";
+  const cancelling = useSubagentStore((state) => state.cancelling);
+  const stopKey = via ? `sa:${view.subagent_id}` : view.subagent_id;
   return (
     <SubagentRow
       child
@@ -142,31 +183,121 @@ function PhoneSubagent({
             label={t("subagents.avatar")}
             size={14}
           />
-          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={hostName} size={14} />
+          <EntityAvatar seed={computer.seed} kind="machine" label={hostName} size={14} />
           {hostName} · {harnessLabel(view.harness)}
         </>
       }
-      status={phoneState(view)}
+      status={unreachable ? `${unreachable} · ${phoneState(view)}` : phoneState(view)}
       tone={waiting ? "accent" : failed ? "danger" : undefined}
     >
-      {waiting ? (
-        <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+      {/* The desktop's actions for each state: open, stop, follow up. */}
+      <div className="q-ph-sa-acts">
+        <button
+          type="button"
+          className="q-btn secondary sm"
+          disabled={!view.child_thread_id}
+          data-phone-subagent-open
+          onClick={() => {
+            openSubagentThread(view, via);
+          }}
+        >
+          {t("subagents.details.openThread")}
+        </button>
+        {ended ? null : (
           <button
             type="button"
-            className="q-btn secondary sm"
-            style={{ flex: 1 }}
-            disabled={!view.child_thread_id}
+            className="q-btn ghost sm"
+            disabled={cancelling === stopKey}
+            data-phone-subagent-stop
             onClick={() => {
-              if (view.child_thread_id) openThread(view.child_thread_id);
+              if (via) void stopNestedSubagent({ ...rowFromView(view), via });
+              else void cancelSubagent(view);
             }}
           >
-            {t("approval.phone.details")}
+            {t("subagents.details.cancel")}
           </button>
-          <button type="button" className="q-btn primary sm" style={{ flex: 1 }} onClick={onReview}>
+        )}
+        {waiting ? (
+          <button type="button" className="q-btn primary sm" onClick={onReview}>
             {t("approval.phone.review")}
           </button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
+      {ended && !via ? <FollowUp view={view} /> : null}
+    </SubagentRow>
+  );
+}
+
+/** One of the harness's own subagents on the phone (ADR-155). */
+function PhoneNativeSubagent({
+  row,
+  thread,
+  now,
+  onReview,
+  onTranscript,
+}: {
+  row: Row;
+  thread: ThreadSummary;
+  now: number;
+  onReview: () => void;
+  onTranscript: () => void;
+}) {
+  const { t } = useTranslation("thread");
+  const waiting = row.status === "waiting";
+  const failed = row.status === "failed";
+  const native = row.source.kind === "native" ? row.source.subagent : null;
+  const detail = native?.activity && row.active ? ` · ${native.activity}` : "";
+  return (
+    <SubagentRow
+      child
+      selected={waiting}
+      glyph={
+        failed ? (
+          <CircleXIcon className="q-icon q-danger" strokeWidth={1.5} aria-hidden />
+        ) : row.status === "completed" ? (
+          <CheckIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+        ) : row.status === "stopped" ? (
+          <CircleSlashIcon className="q-icon q-faint" strokeWidth={1.5} aria-hidden />
+        ) : (
+          <AgentGlyph
+            glyph={glyphForAgentState(waiting ? "awaiting_approval" : "thinking")}
+            size={14}
+          />
+        )
+      }
+      title={row.title}
+      byline={
+        <>
+          {harnessLabel(native?.harness ?? thread.harness)}
+          {row.model ? ` · ${row.model}` : ""} · {elapsedLabel(row, now)}
+        </>
+      }
+      status={`${rowStatusLabel(row)}${detail}`}
+      tone={waiting ? "accent" : failed ? "danger" : undefined}
+    >
+      <div className="q-ph-sa-acts">
+        <button type="button" className="q-btn secondary sm" onClick={onTranscript}>
+          {t("subagents.transcript.open")}
+        </button>
+        {row.active ? (
+          <button
+            type="button"
+            className="q-btn ghost sm"
+            data-phone-subagent-stop
+            onClick={() => {
+              if (row.via) void stopNestedSubagent(row);
+              else if (native) void stopNativeSubagent(thread.thread_id, native.task_id);
+            }}
+          >
+            {t("subagents.details.cancel")}
+          </button>
+        ) : null}
+        {waiting ? (
+          <button type="button" className="q-btn primary sm" onClick={onReview}>
+            {t("approval.phone.review")}
+          </button>
+        ) : null}
+      </div>
     </SubagentRow>
   );
 }
@@ -195,7 +326,12 @@ export function PhonePanelSheet({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const activeFile = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
   const subagents = useSubagentCount(thread.thread_id);
-  const views = useSubagentViews(thread.thread_id);
+  const { active, finished, total, rows } = useSubagentRows(thread.thread_id);
+  const [showFinished, setShowFinished] = useState(false);
+  // A harness subagent's transcript, shown in place of the list (ADR-156).
+  const [reading, setReading] = useState<string | null>(null);
+  const readingRow = reading ? rows.find((row) => row.key === reading) : undefined;
+  const now = useNow(tab === "subagents" && active.length > 0);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
   const previewServer = preview?.threadId === thread.thread_id ? (preview.server ?? null) : null;
@@ -205,6 +341,39 @@ export function PhonePanelSheet({
   useEffect(() => {
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
+  // A subagent line in the timeline asked for its transcript.
+  const focus = useSubagentStore((state) => state.focus);
+  const focusTranscript = useSubagentStore((state) => state.focusTranscript);
+  useEffect(() => {
+    if (!focus) return;
+    setTab("subagents");
+    setReading(focusTranscript ? focus : null);
+    clearSubagentFocus();
+  }, [focus, focusTranscript]);
+
+  const review = () => {
+    onClose();
+    onReview?.();
+  };
+  const renderRow = (row: Row) =>
+    row.source.kind === "rein" ? (
+      <PhoneSubagent
+        key={row.key}
+        view={row.source.view}
+        {...(row.via ? { via: row.via } : {})}
+        parentThreadId={thread.thread_id}
+        onReview={review}
+      />
+    ) : (
+      <PhoneNativeSubagent
+        key={row.key}
+        row={row}
+        thread={thread}
+        now={now}
+        onReview={review}
+        onTranscript={() => setReading(row.key)}
+      />
+    );
 
   const currentTurn = changes.turns.find((turn) => turn.id === changes.turnId);
   const turnLabel = currentTurn
@@ -281,6 +450,16 @@ export function PhonePanelSheet({
               server={previewServer}
               variant="phone"
             />
+          ) : tab === "subagents" && readingRow?.source.kind === "native" ? (
+            <div className="q-ph-body">
+              <NativeTranscript
+                thread={thread}
+                subagent={readingRow.source.subagent}
+                row={readingRow}
+                threadId={readingThreadId(thread, readingRow)}
+                onBack={() => setReading(null)}
+              />
+            </div>
           ) : tab === "subagents" ? (
             <div className="q-ph-body">
               <div className="q-ph-gh" style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -301,7 +480,7 @@ export function PhonePanelSheet({
                   {t("subagents.delegate")}
                 </button>
               </div>
-              {views.length === 0 ? (
+              {total === 0 ? (
                 <div className="q-empty q-sub-empty">
                   <h3>{t("subagents.emptyTitle")}</h3>
                   <p>{t("subagents.emptyBody", { harness: harnessLabel(thread.harness) })}</p>
@@ -333,17 +512,24 @@ export function PhonePanelSheet({
                         state: glyphForAgentState(thread.agent_state).label,
                       })}
                     />
-                    {views.map((view) => (
-                      <PhoneSubagent
-                        key={view.subagent_id}
-                        view={view}
-                        parentThreadId={thread.thread_id}
-                        onReview={() => {
-                          onClose();
-                          onReview?.();
-                        }}
-                      />
-                    ))}
+                    {active.map(renderRow)}
+                    {finished.length > 0 ? (
+                      <button
+                        type="button"
+                        className="q-ph-li q-sub-fold"
+                        aria-expanded={showFinished}
+                        onClick={() => setShowFinished(!showFinished)}
+                      >
+                        <ChevronRightIcon
+                          className="q-icon s14"
+                          strokeWidth={1.5}
+                          aria-hidden
+                          style={showFinished ? { transform: "rotate(90deg)" } : undefined}
+                        />
+                        {t("subagents.finished", { count: finished.length })}
+                      </button>
+                    ) : null}
+                    {showFinished ? finished.map(renderRow) : null}
                   </div>
                   <p className="q-ph-note" style={{ marginTop: -8 }}>
                     {t("subagents.phone.note")}

@@ -1,13 +1,14 @@
 import { GlobeIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { useDevicesEnabled, useFrontClient } from "@/features/devices/devicesStore";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { SideChatPanel } from "@/features/sideChats/SideChatPanel";
 import { sideChatsOf } from "@/features/sideChats/sideChats";
-import { SubagentsPanel } from "@/features/subagents/SubagentsPanel";
 import { useSubagentCount } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
@@ -24,6 +25,21 @@ import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
+
+/** The Subagents tab loads when it first opens, not at startup. */
+const SubagentsPanel = lazy(() =>
+  import("@/features/subagents/SubagentsPanel").then((module) => ({
+    default: module.SubagentsPanel,
+  })),
+);
+
+function SubagentsArriving() {
+  return (
+    <div className="q-insp-sec" aria-busy>
+      <Skeleton shape="block" className="w-full" height={30} />
+    </div>
+  );
+}
 
 function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
@@ -178,7 +194,9 @@ export function RightPanel({
           <BrowserPane thread={thread} />
         </TabsPanel>
         <TabsPanel value="subagents">
-          <SubagentsPanel thread={thread} />
+          <Suspense fallback={<SubagentsArriving />}>
+            <SubagentsPanel thread={thread} />
+          </Suspense>
         </TabsPanel>
         <TabsPanel value="side-chat">
           <SideChatPanel thread={thread} />

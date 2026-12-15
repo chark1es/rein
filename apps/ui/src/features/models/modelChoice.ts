@@ -116,12 +116,24 @@ export function choiceForTarget(
   return { model: preferredModel(models), picked: false };
 }
 
-/** The detected list changed: follow it unless the person already chose. */
+/**
+ * The detected list changed: follow it unless the person already chose. An
+ * `inherited` model that was held back until the list offered it (a parent's
+ * model on another computer, which may not run it) is taken once it does.
+ */
 export function choiceForCatalog(
   choice: ModelChoice,
   models: readonly HarnessModel[],
+  inherited?: string | null,
 ): ModelChoice {
   if (choice.picked) return choice;
+  if (
+    inherited &&
+    !isModelPlaceholder(inherited) &&
+    models.some((entry) => entry.id === inherited)
+  ) {
+    return pickModel(inherited);
+  }
   const model = preferredModel(models);
   return model === choice.model ? choice : { model, picked: false };
 }
@@ -148,6 +160,8 @@ export function useModelChoice(
   agentId: string | null,
   target: string,
   inherited?: string | null,
+  /** Another computer's list for this harness, when the choice runs there. */
+  listed?: HarnessModel[] | null,
 ): {
   model: string;
   picked: boolean;
@@ -158,7 +172,8 @@ export function useModelChoice(
    */
   pick: (model: string, forTarget?: string) => void;
 } {
-  const models = useHarnessModels(harness, agentId);
+  const here = useHarnessModels(harness, agentId);
+  const models = listed ?? here;
   const [held, setHeld] = useState(() => ({
     target,
     choice: choiceForTarget(models, inherited),
@@ -168,7 +183,7 @@ export function useModelChoice(
   if (held.target !== target) {
     current = { target, choice: choiceForTarget(models, inherited) };
   } else {
-    const next = choiceForCatalog(held.choice, models);
+    const next = choiceForCatalog(held.choice, models, inherited);
     if (next !== held.choice) current = { target, choice: next };
   }
   if (current !== held) setHeld(current);

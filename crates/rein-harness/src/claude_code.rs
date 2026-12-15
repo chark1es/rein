@@ -9,7 +9,7 @@
 //!        --verbose --include-partial-messages --replay-user-messages \
 //!        [--model <m>] [--resume <id>] \
 //!        [--mcp-config <0600 tempfile> --strict-mcp-config] \
-//!        [--permission-mode <m>] [--permission-prompt-tool <mcp tool>] \
+//!        [--permission-mode <m>] --permission-prompt-tool stdio \
 //!        [--prompt-suggestions]
 //! ```
 //!
@@ -27,17 +27,33 @@
 //! `REIN_MCP_BEARER_TOKEN`) entry of [`SessionSpec::env_overrides`] and never
 //! appears in argv or the child's environment.
 //!
-//! # Approvals
+//! # Approvals (ADR-155)
 //!
 //! Claude Code in print mode has no interactive prompt of its own: anything
-//! that would prompt is auto-denied unless a permission-prompt tool is
-//! configured. The daemon therefore sets
-//! `REIN_CLAUDE_PERMISSION_PROMPT_TOOL=mcp__rein__approval_prompt` once the
-//! hub exposes that tool, which the CLI calls on the rein MCP server; the
-//! hub owns the pending approval, so [`HarnessSession::respond_approval`]
-//! reports `Unsupported` rather than pretending it can answer. Without the
-//! override, Claude auto-denies the action and the adapter reports the denied
-//! `ToolCall` plus a diagnostic, which is honest about what happened.
+//! that would prompt is auto-denied unless a prompt handler is configured.
+//! rein answers prompts the way the Agent SDK does, over the stdio control
+//! channel (`--permission-prompt-tool stdio`): the CLI writes a
+//! `control_request` with subtype `can_use_tool` and waits for the matching
+//! `control_response`. The root agent and every subagent ask there, background
+//! ones included, and a subagent's request names it with `agent_id`, so a
+//! subagent blocks until the person answers on the parent thread's card.
+//! [`HarnessSession::respond_approval`] writes that answer. A Stop, or a
+//! stopped subagent, makes the CLI withdraw its prompts with a
+//! `control_cancel_request`, which the adapter reports as
+//! [`HarnessEvent::ApprovalWithdrawn`].
+//!
+//! With a prompt handler the CLI also offers `AskUserQuestion` and the plan
+//! tools (ADR-156). `AskUserQuestion` asks over the same channel and becomes
+//! a question card: its suggestions are buttons, and the person may answer
+//! in their own words; the answers go back in the call's `updatedInput`.
+//! `ExitPlanMode` becomes a plan card that shows the plan's Markdown: approve
+//! lets Claude start, with the thread's own mode restored through an
+//! `updatedPermissions` `setMode`; keep planning denies it with the person's
+//! feedback. `EnterPlanMode` is allowed, as T3 Code allows it; the CLI then
+//! reports `permissionMode: "plan"`, and the next prompt puts the thread's own
+//! mode back. `REIN_CLAUDE_PERMISSION_PROMPT_TOOL` still names a different
+//! handler (an MCP tool) when set; then the adapter cannot answer prompts
+//! itself.
 //!
 //! # Interrupt and shutdown
 //!
@@ -74,6 +90,7 @@ mod goal;
 mod limit;
 pub(crate) mod process;
 mod protocol;
+mod subagents;
 
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;
@@ -92,8 +109,12 @@ pub const ENV_MCP_AUTH_TOKEN: &str = "REIN_MCP_AUTH_TOKEN";
 pub const ENV_MCP_BEARER_TOKEN: &str = "REIN_MCP_BEARER_TOKEN";
 /// Overrides `--permission-mode` (`manual`, `acceptEdits`, `plan`, ...).
 pub const ENV_PERMISSION_MODE: &str = "REIN_CLAUDE_PERMISSION_MODE";
-/// Names the MCP tool the CLI calls for permission prompts.
+/// Names another handler for permission prompts (an MCP tool) instead of
+/// rein's own stdio answers.
 pub const ENV_PERMISSION_PROMPT_TOOL: &str = "REIN_CLAUDE_PERMISSION_PROMPT_TOOL";
+/// The permission-prompt handler rein uses unless told otherwise: the SDK
+/// control channel on the CLI's own stdin and stdout (ADR-155).
+const STDIO_PROMPT_TOOL: &str = "stdio";
 /// Claude Code gateway base URL, **without** a trailing `/v1`.
 pub const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 /// Bearer token Claude Code sends to a gateway.
@@ -429,6 +450,7 @@ impl Harness for ClaudeCodeHarness {
             prompt_id: None,
             prompt_boundary: None,
             fixed_permission_mode: spec.env_overrides.contains_key(ENV_PERMISSION_MODE),
+            thread_mode: permission_mode(&spec.env_overrides, spec.runtime_mode),
         }))
     }
 }
@@ -470,6 +492,10 @@ pub struct ClaudeCodeSession {
     /// The mode is pinned by an explicit environment override, so the thread
     /// control cannot change it.
     fixed_permission_mode: bool,
+    /// The CLI permission mode the thread asks for. Claude can leave it by
+    /// itself (`EnterPlanMode`, an approved plan); a plan approval and the
+    /// next prompt put it back (ADR-156).
+    thread_mode: Option<String>,
 }
 
 /// State the session exposes from the parser running on the stdout task.
@@ -509,6 +535,16 @@ struct SharedState {
     /// How many prompts rein has written, so the stdout task can tell its
     /// parser a turn of rein's is open before that turn's output arrives.
     prompts_sent: u64,
+    /// Permission prompts waiting for the person, by request id: the tool
+    /// that asks and the input an approval sends back.
+    pending_permissions: HashMap<String, (String, serde_json::Value)>,
+    /// Prompts rein answered since the stdout task last looked, so its parser
+    /// can mark the asking subagent as working again.
+    answered_permissions: Vec<String>,
+    /// A permission mode rein switched the CLI to, for the parser.
+    permission_mode: Option<String>,
+    /// The CLI's permission mode as the parser last knew it.
+    cli_mode: Option<String>,
 }
 
 impl SharedState {
@@ -525,6 +561,10 @@ impl SharedState {
             last_chain_uuid: None,
             control_closed: false,
             prompts_sent: 0,
+            pending_permissions: HashMap::new(),
+            answered_permissions: Vec::new(),
+            permission_mode: None,
+            cli_mode: None,
         }
     }
 }
@@ -676,6 +716,50 @@ impl ClaudeCodeSession {
 
 impl ClaudeCodeSession {
     /// Writes one prompt, tagging the user frame with the turn's prompt id.
+    /// The mode an approved plan hands back to: the thread's own, unless
+    /// that is plan mode or the CLI's `default`, which it goes to by itself.
+    fn mode_after_plan(&self) -> Option<String> {
+        self.thread_mode
+            .clone()
+            .filter(|mode| mode != "plan" && mode != "default")
+    }
+
+    /// Puts the thread's own mode back when Claude left it by itself: an
+    /// `EnterPlanMode` the person never chose, or a plan approved while the
+    /// thread is in plan mode. Only plan mode is undone, as T3 Code does, so
+    /// a mode the person's own settings chose is left alone.
+    async fn restore_thread_mode(&mut self) {
+        let Some(wanted) = self.thread_mode.clone() else {
+            return;
+        };
+        let Some(current) = lock(&self.shared).cli_mode.clone() else {
+            return;
+        };
+        if (current == "plan") == (wanted == "plan") {
+            return;
+        }
+        match self
+            .send_control_request(json!({
+                "subtype": "set_permission_mode",
+                "mode": wanted,
+            }))
+            .await
+        {
+            Ok(()) => {
+                let mut shared = lock(&self.shared);
+                shared.permission_mode = Some(wanted.clone());
+                shared.cli_mode = Some(wanted);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "rein_harness::claude",
+                    %error,
+                    "could not put the thread's permission mode back"
+                );
+            }
+        }
+    }
+
     async fn send_with_prompt(
         &mut self,
         input: UserInput,
@@ -687,6 +771,7 @@ impl ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
+        self.restore_thread_mode().await;
 
         let mut attachments = input.attachments;
         if self.first_send {
@@ -786,17 +871,61 @@ impl HarnessSession for ClaudeCodeSession {
 
     async fn respond_approval(
         &mut self,
-        _approval_id: &str,
-        _decision: ApprovalDecision,
-        _option_id: Option<&str>,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<&str>,
     ) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported {
-            harness: self.kind,
-            feature: format!(
-                "answering approvals in-process; configure {ENV_PERMISSION_PROMPT_TOOL} \
-                 with an MCP tool on the rein hub so the hub owns the pending decision"
-            ),
-        })
+        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
+            return Err(HarnessError::Transport {
+                harness: self.kind,
+                message: "session is shut down".into(),
+            });
+        }
+        let Some((tool, input)) = lock(&self.shared)
+            .pending_permissions
+            .get(approval_id)
+            .cloned()
+        else {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: format!(
+                    "answering approval {approval_id}: Claude is not waiting for it any more"
+                ),
+            });
+        };
+        let restore = self.mode_after_plan();
+        let frame = permission_answer(
+            approval_id,
+            decision,
+            &Ask {
+                tool: &tool,
+                input,
+                answer: option_id,
+                restore_mode: restore.as_deref(),
+            },
+        );
+        self.write_frame(encode_frame(&frame)?).await?;
+        let mut shared = lock(&self.shared);
+        shared.pending_permissions.remove(approval_id);
+        shared.answered_permissions.push(approval_id.to_owned());
+        Ok(())
+    }
+
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "stopping a subagent without an id".into(),
+            });
+        }
+        // Probed against 2.1.346: the CLI kills the task, withdraws its open
+        // prompts and reports it `stopped` in a `task_notification`.
+        self.send_control_request(json!({
+            "subtype": "stop_task",
+            "task_id": task_id,
+        }))
+        .await
     }
 
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
@@ -839,7 +968,10 @@ impl HarnessSession for ClaudeCodeSession {
             "subtype": "set_permission_mode",
             "mode": mode_for_runtime(mode),
         }))
-        .await
+        .await?;
+        lock(&self.shared).permission_mode = Some(mode_for_runtime(mode).to_owned());
+        self.thread_mode = Some(mode_for_runtime(mode).to_owned());
+        Ok(())
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), HarnessError> {
@@ -940,13 +1072,36 @@ fn spawn_stdout_reader(
                 }
             };
 
-            let prompts_sent = lock(&shared).prompts_sent;
+            let (prompts_sent, answered, mode) = {
+                let mut state = lock(&shared);
+                (
+                    state.prompts_sent,
+                    std::mem::take(&mut state.answered_permissions),
+                    state.permission_mode.take(),
+                )
+            };
             if prompts_sent != prompts_seen {
                 prompts_seen = prompts_sent;
                 parser.note_prompt_sent();
             }
+            if let Some(mode) = mode {
+                parser.set_permission_mode(&mode);
+            }
+            // A subagent rein answered for is working again.
+            let mut answered_events = Vec::new();
+            for request_id in answered {
+                answered_events.extend(parser.permission_answered(&request_id));
+            }
             let echoes_before = parser.prompt_turns_started();
-            let mut events = parser.push_line(&line);
+            let mut events = answered_events;
+            events.extend(parser.push_line(&line));
+            // Answers the parser decided by itself (a file change in plan
+            // mode) go straight back to the CLI.
+            for answer in parser.take_auto_answers() {
+                if let (Some(sender), Ok(bytes)) = (stdin.upgrade(), encode_frame(&answer)) {
+                    let _ = sender.try_send(bytes);
+                }
+            }
             let prompt_turn_started = parser.prompt_turns_started() > echoes_before;
             // A Stop that landed on a turn Claude started by itself, while a
             // prompt of rein's waited behind it, was meant for that prompt:
@@ -973,6 +1128,24 @@ fn spawn_stdout_reader(
             }
             {
                 let mut state = lock(&shared);
+                // Keep what an approval sends back; a withdrawn prompt can no
+                // longer be answered.
+                for event in &events {
+                    match event {
+                        HarnessEvent::ApprovalRequested { approval_id, .. } => {
+                            if let Some((tool, input)) = parser.permission_request(approval_id) {
+                                state
+                                    .pending_permissions
+                                    .insert(approval_id.clone(), (tool.to_owned(), input.clone()));
+                            }
+                        }
+                        HarnessEvent::ApprovalWithdrawn { approval_id } => {
+                            state.pending_permissions.remove(approval_id);
+                        }
+                        _ => {}
+                    }
+                }
+                state.cli_mode = parser.permission_mode().map(str::to_string);
                 state.session_id = parser.session_id().map(str::to_string);
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
@@ -1222,6 +1395,151 @@ fn encode_frame(frame: &serde_json::Value) -> Result<Vec<u8>, HarnessError> {
     Ok(bytes)
 }
 
+/// The `control_response` that answers one `can_use_tool` prompt.
+///
+/// An approval sends the tool input back unchanged; a denial tells the agent
+/// (or the subagent) the person refused, so it carries on without the tool;
+/// a cancel also stops the turn.
+/// One unanswered prompt and the person's answer to it.
+struct Ask<'a> {
+    /// The tool that asks.
+    tool: &'a str,
+    /// Its input, sent back with an approval.
+    input: serde_json::Value,
+    /// The answer the card sent: a question's answers, or the feedback for
+    /// a plan the person wants reworked.
+    answer: Option<&'a str>,
+    /// The mode an approved plan hands back to, when it is not the CLI's
+    /// own choice (`default`).
+    restore_mode: Option<&'a str>,
+}
+
+fn permission_answer(
+    request_id: &str,
+    decision: ApprovalDecision,
+    ask: &Ask<'_>,
+) -> serde_json::Value {
+    let input = if ask.input.is_object() {
+        ask.input.clone()
+    } else {
+        json!({})
+    };
+    let feedback = ask.answer.map(str::trim).filter(|text| !text.is_empty());
+    let response = match (decision, ask.tool) {
+        (ApprovalDecision::Approve, protocol::ASK_TOOL) => match question_answers(&input, feedback)
+        {
+            Some(answers) => {
+                let mut input = input;
+                input["answers"] = answers;
+                json!({ "behavior": "allow", "updatedInput": input })
+            }
+            None => json!({
+                "behavior": "deny",
+                "message": "The person closed the question without answering. Continue without their answer, or ask again more simply.",
+            }),
+        },
+        (ApprovalDecision::Deny, protocol::ASK_TOOL) => json!({
+            "behavior": "deny",
+            "message": "The person chose not to answer. Continue without their answer, or ask again more simply.",
+        }),
+        (ApprovalDecision::Approve, protocol::EXIT_PLAN_TOOL) => match ask.restore_mode {
+            Some(mode) => json!({
+                "behavior": "allow",
+                "updatedInput": input,
+                "updatedPermissions": [
+                    { "type": "setMode", "mode": mode, "destination": "session" }
+                ],
+            }),
+            None => json!({ "behavior": "allow", "updatedInput": input }),
+        },
+        (ApprovalDecision::Deny, protocol::EXIT_PLAN_TOOL) => json!({
+            "behavior": "deny",
+            "message": match feedback {
+                Some(feedback) => format!(
+                    "The person wants to keep planning. Revise the plan with their feedback and present it again with ExitPlanMode. Their feedback: {feedback}"
+                ),
+                None => "The person wants to keep planning. Ask what to change, or revise the plan and present it again with ExitPlanMode.".to_owned(),
+            },
+        }),
+        (ApprovalDecision::Approve, _) => json!({
+            "behavior": "allow",
+            "updatedInput": input,
+        }),
+        (ApprovalDecision::Deny, _) => json!({
+            "behavior": "deny",
+            "message": "The person denied this tool call. Do not retry it; continue without it or ask them.",
+        }),
+        (ApprovalDecision::Cancel, _) => json!({
+            "behavior": "deny",
+            "message": "The person stopped this turn.",
+            "interrupt": true,
+        }),
+    };
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response,
+        },
+    })
+}
+
+/// The `answers` map `AskUserQuestion` takes back: each question's text to
+/// the person's answer. The card sends a JSON object from each question's id
+/// to its answer (an array for a multiple choice, joined as Claude Code joins
+/// it); plain text answers every question. A picked suggestion is named by
+/// its id (`q1.o1`) and becomes Claude's own label, as a suggestion's label
+/// may be masked on the card; anything else (the person's own words, or a
+/// label an older card sent) goes as it is. `None` when nothing was
+/// answered.
+fn question_answers(input: &serde_json::Value, answer: Option<&str>) -> Option<serde_json::Value> {
+    let answer = answer?;
+    // The card names each question by its place (`q1`, `q2`); Claude reads
+    // the answer back under the question's own text. Only the adapter maps
+    // one to the other, so the text never travels as an id.
+    let questions = protocol::ask_questions_keyed(input);
+    // A button names its suggestion by id; Claude gets the suggestion.
+    let answer = match questions.as_slice() {
+        [(_, only)] => protocol::picked_option(only, answer).unwrap_or(answer),
+        _ => answer,
+    };
+    let mut answers = serde_json::Map::new();
+    match serde_json::from_str::<serde_json::Value>(answer) {
+        Ok(serde_json::Value::Object(given)) => {
+            for (key, question) in &questions {
+                // Claude's label for a suggestion the card names by id.
+                let label = |part: &str| {
+                    let part = part.trim();
+                    protocol::picked_option(question, part)
+                        .unwrap_or(part)
+                        .to_owned()
+                };
+                let text = match given.get(&question.id) {
+                    Some(serde_json::Value::String(text)) => label(text),
+                    Some(serde_json::Value::Array(parts)) => parts
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(label)
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => String::new(),
+                };
+                if !text.is_empty() {
+                    answers.insert(key.clone(), json!(text));
+                }
+            }
+        }
+        _ => {
+            for (key, _) in &questions {
+                answers.insert(key.clone(), json!(answer));
+            }
+        }
+    }
+    (!answers.is_empty()).then_some(serde_json::Value::Object(answers))
+}
+
 /// The optional CLI arguments one thread's Claude Code session is started with.
 ///
 /// Kept separate from the spawn so a test can prove the real flag each thread
@@ -1276,14 +1594,8 @@ fn session_args(
         args.push("--permission-mode".into());
         args.push(mode);
     }
-    if let Some(tool) = spec
-        .env_overrides
-        .get(ENV_PERMISSION_PROMPT_TOOL)
-        .filter(|tool| !tool.trim().is_empty())
-    {
-        args.push("--permission-prompt-tool".into());
-        args.push(tool.trim().to_string());
-    }
+    args.push("--permission-prompt-tool".into());
+    args.push(prompt_tool(&spec.env_overrides));
     // The CLI predicts the next prompt after each turn and writes it as a
     // `prompt_suggestion` frame (ADR-143). The spec only carries the gate on a
     // CLI that knows the flag.
@@ -1291,6 +1603,16 @@ fn session_args(
         args.push("--prompt-suggestions".into());
     }
     args
+}
+
+/// The permission-prompt handler for a session: rein's stdio answers, unless
+/// the environment names another one.
+fn prompt_tool(env: &BTreeMap<String, String>) -> String {
+    env.get(ENV_PERMISSION_PROMPT_TOOL)
+        .map(|tool| tool.trim())
+        .filter(|tool| !tool.is_empty())
+        .unwrap_or(STDIO_PROMPT_TOOL)
+        .to_owned()
 }
 
 fn permission_mode(env: &BTreeMap<String, String>, runtime_mode: RuntimeMode) -> Option<String> {
@@ -2105,6 +2427,7 @@ done
             prompt_id: None,
             prompt_boundary: None,
             fixed_permission_mode: false,
+            thread_mode: None,
         }
     }
 
@@ -2338,5 +2661,262 @@ done
         })
         .await
         .expect("the turn completed");
+    }
+
+    #[test]
+    fn every_session_answers_prompts_over_stdio_with_every_tool_on() {
+        let args = session_args(&spec(Path::new("/tmp")), None, None);
+        let pair = |flag: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+        };
+        assert_eq!(pair("--permission-prompt-tool").as_deref(), Some("stdio"));
+        // AskUserQuestion and the plan tools are answered now (ADR-156).
+        assert!(!args.iter().any(|arg| arg == "--disallowedTools"));
+    }
+
+    #[test]
+    fn a_named_prompt_tool_replaces_stdio() {
+        let mut spec = spec(Path::new("/tmp"));
+        spec.env_overrides.insert(
+            ENV_PERMISSION_PROMPT_TOOL.into(),
+            "mcp__rein__approval_prompt".into(),
+        );
+        let args = session_args(&spec, None, None);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--permission-prompt-tool"
+                    && pair[1] == "mcp__rein__approval_prompt")
+        );
+        assert!(!args.iter().any(|arg| arg == "--disallowedTools"));
+    }
+
+    fn ask<'a>(tool: &'a str, input: serde_json::Value, answer: Option<&'a str>) -> Ask<'a> {
+        Ask {
+            tool,
+            input,
+            answer,
+            restore_mode: None,
+        }
+    }
+
+    #[test]
+    fn permission_answers_match_the_sdk_shape() {
+        let input = json!({ "file_path": "/w/a", "content": "x" });
+        let approve = permission_answer(
+            "r1",
+            ApprovalDecision::Approve,
+            &ask("Write", input.clone(), None),
+        );
+        assert_eq!(approve["type"], "control_response");
+        assert_eq!(approve["response"]["subtype"], "success");
+        assert_eq!(approve["response"]["request_id"], "r1");
+        assert_eq!(approve["response"]["response"]["behavior"], "allow");
+        assert_eq!(approve["response"]["response"]["updatedInput"], input);
+        let deny = permission_answer(
+            "r1",
+            ApprovalDecision::Deny,
+            &ask("Write", input.clone(), None),
+        );
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(deny["response"]["response"].get("interrupt").is_none());
+        let cancel = permission_answer("r1", ApprovalDecision::Cancel, &ask("Write", input, None));
+        assert_eq!(cancel["response"]["response"]["interrupt"], true);
+    }
+
+    fn two_questions() -> serde_json::Value {
+        json!({ "questions": [
+            { "question": "Color?", "options": [{ "label": "red" }, { "label": "blue" }] },
+            { "question": "Name?", "options": [{ "label": "a.txt" }], "multiSelect": true }
+        ]})
+    }
+
+    #[test]
+    fn a_question_is_answered_in_the_input_claude_reads_back() {
+        // One answer for every question: a button or the person's own words.
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", two_questions(), Some("green, but dark")),
+        );
+        let response = &answer["response"]["response"];
+        assert_eq!(response["behavior"], "allow");
+        assert_eq!(
+            response["updatedInput"]["questions"],
+            two_questions()["questions"]
+        );
+        assert_eq!(
+            response["updatedInput"]["answers"],
+            json!({ "Color?": "green, but dark", "Name?": "green, but dark" })
+        );
+
+        // An answer per question, a multiple choice joined as Claude joins it.
+        // The card names the questions by place; Claude gets its own keys.
+        let per_question = r#"{"q1":"blue","q2":["a.txt","b.txt"]}"#;
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", two_questions(), Some(per_question)),
+        );
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"],
+            json!({ "Color?": "blue", "Name?": "a.txt, b.txt" })
+        );
+
+        // Nothing answered, or declined: Claude carries on without it.
+        for (decision, answer) in [
+            (ApprovalDecision::Approve, None),
+            (ApprovalDecision::Approve, Some("  ")),
+            (ApprovalDecision::Deny, None),
+        ] {
+            let reply = permission_answer(
+                "q",
+                decision,
+                &ask("AskUserQuestion", two_questions(), answer),
+            );
+            assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        }
+    }
+
+    #[test]
+    fn a_question_holding_a_secret_is_answered_under_its_own_text() {
+        // The card only ever saw `q1`; Claude still gets its own key back.
+        let input = json!({ "questions": [
+            { "question": "Use the key sk-live-123 for the upload?", "options": [{ "label": "yes" }] }
+        ]});
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", input, Some(r#"{"q1":"yes"}"#)),
+        );
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"],
+            json!({ "Use the key sk-live-123 for the upload?": "yes" })
+        );
+        // A button is named by its place too, and answers with its text.
+        let input = json!({ "questions": [
+            { "question": "Which key?", "options": [{ "label": "sk-live-123" }, { "label": "none" }] }
+        ]});
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", input, Some("q1.o1")),
+        );
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"],
+            json!({ "Which key?": "sk-live-123" })
+        );
+    }
+
+    /// Opus P2 r5: the card names a picked suggestion by its id, so a label
+    /// masked on the card still reaches Claude as its own text, for a single
+    /// and a multiple choice. Older cards keep working: a label, the
+    /// person's own words, and a bare button id.
+    #[test]
+    fn a_masked_suggestion_is_answered_by_its_id() {
+        let input = json!({ "questions": [
+            { "question": "Which key?", "options": [{ "label": "sk-live-123" }, { "label": "none" }] },
+            { "question": "Which files?", "multiSelect": true,
+              "options": [{ "label": "a-sk-live-123.txt" }, { "label": "b.txt" }] }
+        ]});
+        // The ids the card is given.
+        let questions = protocol::ask_questions_keyed(&input);
+        let ids: Vec<Vec<Option<String>>> = questions
+            .iter()
+            .map(|(_, question)| {
+                question
+                    .options
+                    .iter()
+                    .map(|option| option.id.clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                vec![Some("q1.o1".to_owned()), Some("q1.o2".to_owned())],
+                vec![Some("q2.o1".to_owned()), Some("q2.o2".to_owned())],
+            ]
+        );
+        let answers = |option_id: &str| {
+            permission_answer(
+                "q",
+                ApprovalDecision::Approve,
+                &ask("AskUserQuestion", input.clone(), Some(option_id)),
+            )["response"]["response"]["updatedInput"]["answers"]
+                .clone()
+        };
+        // Picked by id, with the person's own words alongside in a multiple
+        // choice.
+        assert_eq!(
+            answers(r#"{"q1":"q1.o1","q2":["q2.o1","q2.o2","c.txt"]}"#),
+            json!({ "Which key?": "sk-live-123", "Which files?": "a-sk-live-123.txt, b.txt, c.txt" })
+        );
+        // An older card's labels and the person's own words go as they are.
+        assert_eq!(
+            answers(r#"{"q1":"none","q2":["b.txt"]}"#),
+            json!({ "Which key?": "none", "Which files?": "b.txt" })
+        );
+        assert_eq!(
+            answers(r#"{"q1":"[redacted]","q2":"my own"}"#),
+            json!({ "Which key?": "[redacted]", "Which files?": "my own" })
+        );
+        // Another question's id names nothing here.
+        assert_eq!(
+            answers(r#"{"q1":"q2.o1","q2":"q2.o2"}"#),
+            json!({ "Which key?": "q2.o1", "Which files?": "b.txt" })
+        );
+        // Plain text answers every question.
+        assert_eq!(
+            answers("later"),
+            json!({ "Which key?": "later", "Which files?": "later" })
+        );
+    }
+
+    #[test]
+    fn an_approved_plan_hands_back_the_threads_mode() {
+        let plan = json!({ "plan": "# Plan" });
+        let mut answer = ask("ExitPlanMode", plan.clone(), None);
+        let plain = permission_answer("p", ApprovalDecision::Approve, &answer);
+        assert_eq!(plain["response"]["response"]["behavior"], "allow");
+        assert!(
+            plain["response"]["response"]
+                .get("updatedPermissions")
+                .is_none()
+        );
+
+        answer.restore_mode = Some("acceptEdits");
+        let restored = permission_answer("p", ApprovalDecision::Approve, &answer);
+        assert_eq!(
+            restored["response"]["response"]["updatedPermissions"],
+            json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }])
+        );
+        assert_eq!(restored["response"]["response"]["updatedInput"], plan);
+    }
+
+    #[test]
+    fn keep_planning_carries_the_persons_feedback() {
+        let reply = permission_answer(
+            "p",
+            ApprovalDecision::Deny,
+            &ask(
+                "ExitPlanMode",
+                json!({ "plan": "# Plan" }),
+                Some("also mention the size"),
+            ),
+        );
+        let response = &reply["response"]["response"];
+        assert_eq!(response["behavior"], "deny");
+        assert!(
+            response["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("keep planning")
+                    && message.ends_with("also mention the size"))
+        );
+        assert!(
+            response.get("interrupt").is_none(),
+            "Claude keeps working on the plan"
+        );
     }
 }

@@ -40,6 +40,7 @@ mod fake;
 mod goals;
 mod homes;
 pub mod models;
+pub mod native_transcript;
 mod opencode;
 pub mod process_job;
 pub mod prompt_suggestions;
@@ -319,6 +320,31 @@ pub enum HarnessEvent {
         prompt: String,
         /// Selectable answers, when the hand is a question.
         options: Vec<ApprovalOption>,
+        /// The harness's own subagent that asks, when one does (ADR-155):
+        /// the [`rein_protocol::NativeSubagent::task_id`] it was reported
+        /// under. `None` is the thread's own agent.
+        #[serde(default)]
+        native_subagent: Option<String>,
+        /// Structured questions, when the agent asked some (ADR-156).
+        #[serde(default)]
+        questions: Vec<rein_protocol::ApprovalQuestion>,
+    },
+    /// The harness withdrew an approval it raised before anyone answered it
+    /// (a Stop, or the subagent that asked was stopped).
+    ///
+    /// The daemon takes the card down on every client; an answer sent later
+    /// would reach nothing.
+    ApprovalWithdrawn {
+        /// The id the request was raised under.
+        approval_id: String,
+    },
+    /// A subagent the harness runs by itself started or changed (ADR-155).
+    ///
+    /// Carries the whole current view; the daemon journals it on the thread
+    /// so the Subagents tab can list it, past ones included.
+    NativeSubagent {
+        /// Current view, boxed so this rare event does not size every other.
+        subagent: Box<rein_protocol::NativeSubagent>,
     },
     /// Usage for the current turn or session.
     Usage {
@@ -811,6 +837,19 @@ pub trait HarnessSession: Send {
         decision: ApprovalDecision,
         option_id: Option<&str>,
     ) -> Result<(), HarnessError>;
+
+    /// Stops one subagent the harness runs by itself (ADR-155), leaving the
+    /// rest of the session running.
+    ///
+    /// `task_id` is the [`rein_protocol::NativeSubagent::task_id`] the
+    /// adapter reported. Adapters whose harness has no such control keep the
+    /// default.
+    async fn stop_native_subagent(&mut self, _task_id: &str) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported {
+            harness: self.kind(),
+            feature: "stopping one of the harness's own subagents".into(),
+        })
+    }
 
     /// Returns the normalized event stream.
     ///

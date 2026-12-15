@@ -29,4 +29,40 @@ subagent_id: SubagentId, } | { "type": "spawn_subagent",
 /**
  * Fields of the new child.
  */
-request: SpawnSubagentRequest, };
+request: SpawnSubagentRequest, } | { "type": "stop_native_subagent", 
+/**
+ * Thread whose harness session runs it.
+ */
+thread_id: ThreadId, 
+/**
+ * The harness's id for the subagent.
+ */
+task_id: string, } | { "type": "stop_nested_subagent", 
+/**
+ * The parent's subagent the nested one runs in.
+ */
+subagent_id: SubagentId, 
+/**
+ * The nested subagent: a harness task id or a rein subagent id.
+ */
+nested_id: string, } | { "type": "follow_up_subagent", 
+/**
+ * The finished subagent.
+ */
+subagent_id: SubagentId, 
+/**
+ * The message the child receives.
+ */
+message: string, } | { "type": "get_native_subagent_transcript", 
+/**
+ * Thread whose harness ran it.
+ */
+thread_id: ThreadId, 
+/**
+ * The harness's id for the subagent.
+ */
+task_id: string, 
+/**
+ * The `cursor` of the last answer: only what changed since is sent.
+ */
+after?: number, };

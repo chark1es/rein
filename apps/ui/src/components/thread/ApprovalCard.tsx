@@ -1,11 +1,23 @@
-import { ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
+import { BotIcon, ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { Tip } from "@/components/ui/tooltip";
-import { harnessLabel } from "@/lib/entities";
+import {
+  approvalPromptText,
+  useApprovalAskerLine,
+  useApprovalPlaceText,
+  useApprovalUnreachable,
+} from "@/features/subagents/subagentStore";
+import type { ApprovalDecision } from "@/gen";
+import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
+import type { ApprovalItem } from "@/lib/store/projection";
+
+import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
+import { useQuestionDraft } from "./questionDraft";
 
 /**
  * The pending approval or question of `threadId`. `shortcuts` shows the
@@ -18,11 +30,7 @@ export function ApprovalCard({
   threadId: string;
   shortcuts?: boolean;
 }) {
-  const { t } = useTranslation("thread");
   const log = useApp((state) => state.logs[threadId]);
-  const summary = useApp((state) => state.threads[threadId]);
-  const hosts = useApp((state) => state.hosts);
-  const connection = useApp((state) => state.connection.status);
   const pending = (log?.turns ?? [])
     .flatMap((turn) => turn.items)
     .filter((item) => item.kind === "approval")
@@ -33,20 +41,56 @@ export function ApprovalCard({
 
   const first = pending[0];
   if (first?.kind !== "approval") return null;
+  // Keyed by the approval: a question's typed answers belong to that question.
+  return (
+    <ApprovalCardBody
+      key={first.approvalId}
+      threadId={threadId}
+      approval={first}
+      more={pending.length - 1}
+      shortcuts={shortcuts}
+    />
+  );
+}
+
+function ApprovalCardBody({
+  threadId,
+  approval: first,
+  more,
+  shortcuts,
+}: {
+  threadId: string;
+  approval: ApprovalItem;
+  more: number;
+  shortcuts: boolean;
+}) {
+  const { t } = useTranslation("thread");
+  const log = useApp((state) => state.logs[threadId]);
+  const summary = useApp((state) => state.threads[threadId]);
+  const hosts = useApp((state) => state.hosts);
+  const connection = useApp((state) => state.connection.status);
+  const asker = useApprovalAskerLine(threadId, first);
+  const unreachable = useApprovalUnreachable(threadId, first);
+  const draft = useQuestionDraft(first);
+  const [feedback, setFeedback] = useState("");
 
   const status = log?.approvals?.[first.approvalId]?.status ?? "pending";
-  const more = pending.length - 1;
-  const hostName = hosts[summary?.host ?? ""]?.name ?? summary?.host ?? t("approval.theHost");
-  const harness = summary ? harnessLabel(summary.harness) : t("approval.agent");
+  // The asker's harness, computer and folder, not the parent's.
+  const place = useApprovalPlaceText(summary, first, threadId);
+  const hostName = place.host;
+  const harness = place.harness;
   const hostOnline = hosts[summary?.host ?? ""]?.online ?? false;
   const blocked = connection !== "online" || !hostOnline;
   const sending = status === "sending";
   const waiting = blocked || sending;
 
-  const respond = (kind: "approve" | "deny", optionId?: string) => {
+  const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
     void respondApproval(threadId, first.approvalId, kind, optionId);
   };
+  const isQuestion = first.approvalKind === "question";
+  const isPlan = first.approvalKind === "plan";
+  const keepPlanning = () => respond("deny", feedback.trim() || undefined);
 
   return (
     <section className="q-ask" aria-label={t("approval.label")}>
@@ -59,36 +103,69 @@ export function ApprovalCard({
           {more > 0 ? t("approval.more", { count: more }) : t("approval.now")}
         </span>
       </div>
-      {summary?.workspace_path ? (
+      {asker !== undefined ? (
+        <div className="q-ask-who" data-approval-asker>
+          <BotIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <span>{asker}</span>
+          {unreachable ? (
+            <span className="q-faint" data-approval-unreachable>
+              · {unreachable}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {place.workspace ? (
         <div className="q-ask-sub">
           <span className="q-mono" style={{ fontSize: 12 }}>
-            {tildePath(summary.workspace_path)}
+            {tildePath(place.workspace)}
           </span>
         </div>
       ) : null}
-      <div className="q-cmd">{first.prompt}</div>
-      {first.options.length > 0 ? (
-        <div className="q-ask-f" style={{ marginTop: 8 }}>
-          {first.options.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              className="q-btn secondary"
-              disabled={blocked}
-              aria-disabled={waiting || undefined}
-              onClick={() => respond("approve", option.id)}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      {isQuestion ? (
+        <QuestionFields
+          draft={draft}
+          disabled={blocked}
+          onSend={(optionId) => respond("approve", optionId)}
+        />
+      ) : isPlan ? (
+        <>
+          <PlanBody approval={first} />
+          <PlanFeedback
+            value={feedback}
+            onChange={setFeedback}
+            disabled={blocked}
+            onKeepPlanning={keepPlanning}
+          />
+        </>
+      ) : (
+        <>
+          <div className="q-cmd">{approvalPromptText(first)}</div>
+          {first.options.length > 0 ? (
+            <div className="q-ask-f" style={{ marginTop: 8 }}>
+              {first.options.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className="q-btn secondary"
+                  disabled={blocked}
+                  aria-disabled={waiting || undefined}
+                  // Each option sends its own decision: a harness's Deny
+                  // and Cancel options deny and cancel, from an older daemon too.
+                  onClick={() => respond(optionDecision(option), option.id)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
       <div className="q-ask-f">
         {blocked ? (
           <span className="q-faint" style={{ fontSize: 12 }}>
             {t("approval.reconnect")}
           </span>
-        ) : (
+        ) : isQuestion || isPlan ? null : (
           <Tip label={t("approval.notAvailable")}>
             <button
               type="button"
@@ -107,27 +184,40 @@ export function ApprovalCard({
           className="q-btn secondary"
           disabled={blocked}
           aria-disabled={waiting || undefined}
-          onClick={() => respond("deny")}
+          onClick={() => (isPlan ? keepPlanning() : respond("deny"))}
         >
-          {t("approval.deny")} {shortcuts ? <ShortcutCaps command="approval.deny" /> : null}
+          {isQuestion
+            ? t("approval.skip")
+            : isPlan
+              ? t("approval.keepPlanning")
+              : t("approval.deny")}{" "}
+          {shortcuts && !isQuestion ? <ShortcutCaps command="approval.deny" /> : null}
         </button>
-        <button
-          type="button"
-          className="q-btn primary"
-          data-approval-action="approve"
-          disabled={blocked}
-          aria-disabled={waiting || undefined}
-          onClick={() => respond("approve")}
-        >
-          {sending ? (
-            t("approval.approving")
-          ) : (
-            <>
-              {t("approval.approve")}{" "}
-              {shortcuts ? <ShortcutCaps command="approval.approve" /> : null}
-            </>
-          )}
-        </button>
+        {isQuestion && draft.oneTap ? null : (
+          <button
+            type="button"
+            className="q-btn primary"
+            data-approval-action="approve"
+            disabled={blocked || (isQuestion && !draft.complete)}
+            aria-disabled={waiting || undefined}
+            onClick={() => {
+              if (!isQuestion) return respond("approve");
+              const optionId = draft.optionId();
+              if (optionId !== null) respond("approve", optionId);
+            }}
+          >
+            {sending ? (
+              t("approval.approving")
+            ) : isQuestion ? (
+              t("approval.sendAnswer")
+            ) : (
+              <>
+                {isPlan ? t("approval.approvePlan") : t("approval.approve")}{" "}
+                {shortcuts ? <ShortcutCaps command="approval.approve" /> : null}
+              </>
+            )}
+          </button>
+        )}
       </div>
     </section>
   );

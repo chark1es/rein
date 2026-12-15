@@ -739,6 +739,8 @@ async fn a_pending_approval_and_an_armed_resume_each_refuse_the_rewind() {
         kind: ApprovalKind::Command,
         prompt: "run the tests".into(),
         options: Vec::new(),
+        native_subagent: None,
+        questions: Vec::new(),
     });
     tokio::time::timeout(TIMEOUT, async {
         loop {

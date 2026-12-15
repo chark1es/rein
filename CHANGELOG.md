@@ -7,6 +7,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Subagents everywhere, like T3 Code.** The Subagents tab lists every subagent of a thread,
+  rein's own and the harness's own (Claude's `Agent`, Codex's and OpenCode's subagents), with the
+  finished ones folded away. Hover a row for its task and progress, stop a running one, open a
+  harness subagent's transcript, and send a finished rein subagent a follow-up. A subagent's own
+  subagents are listed under it. On a phone the same rows have the same actions.
+- **Subagents on another computer.** A thread can hand work to another of your computers: from
+  the Delegate dialog (pick the computer first, then its harness, model and project) or by the
+  agent, which can ask which harnesses and models each computer has. The child runs there as a
+  thread of its own; its questions ask on your thread's card, and you can stop it or follow it up
+  from here.
 - **`/goal` keeps the agent working until a goal is met.** In a Claude Code, Codex or OpenCode
   thread, send `/goal <what done looks like>` and the agent keeps going across turns until it is:
   Claude Code uses its own `/goal`, and for Codex and OpenCode rein starts each next turn itself,
@@ -195,6 +205,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Claude's approvals ask instead of being refused.** A Claude subagent's permission request,
+  and Claude's own, used to be turned down at once ("Claude requested permissions … but you
+  haven't granted it yet"). They now wait on the thread's approval card, naming the subagent that
+  asks, and Claude carries on once you answer. Claude's questions and plans get their own cards.
+- **Subagents inherit the thread's permissions.** Every subagent runs in its parent thread's
+  permission mode as it is when the subagent starts or is followed up, on this computer or on
+  another one, full access included. There is no separate limit for other computers' subagents
+  yet.
+- **Deny and Cancel on an approval card mean deny and cancel.** A harness's Deny or Cancel button
+  (Codex's, for one) used to approve.
 - MCP tool hints (`readOnlyHint` and the rest) now use MCP's spelling: a server's read-only hint
   was being dropped, and harnesses never saw rein's own.
 - **The UI starts with half as much JavaScript.** Secondary screens (Pull requests, Issues, MCP

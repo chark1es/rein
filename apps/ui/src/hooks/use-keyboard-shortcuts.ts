@@ -29,6 +29,7 @@ import {
   openShortcuts,
   openThread,
   pendingApprovalIn,
+  pendingApprovalKind,
   pushToast,
   requestComposerFocus,
   requestFilesFocus,
@@ -164,6 +165,13 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       if (!openId) return false;
       const approvalId = pendingApprovalIn(state.logs[openId]);
       if (!approvalId) return false;
+      // A question is answered in its own fields (ADR-156); the approve
+      // chord has nothing to send for it.
+      if (
+        id === "approval.approve" &&
+        pendingApprovalKind(state.logs[openId], approvalId) === "question"
+      )
+        return false;
       void respondApproval(openId, approvalId, id === "approval.approve" ? "approve" : "deny");
       return true;
     }

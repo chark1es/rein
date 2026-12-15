@@ -44,6 +44,12 @@ function moveAcross(event: KeyboardEvent<HTMLDivElement>) {
   next.focus();
 }
 
+/** The modes whose hint the menu can show: every offered mode, and the current one. */
+function hintModes(modes: readonly ModeChoice[], value: RuntimeMode): RuntimeMode[] {
+  const offered = modes.map((mode) => mode.value);
+  return offered.includes(value) ? offered : [...offered, value];
+}
+
 /**
  * The composer's permission control: the mode's glyph (and its name when it
  * is not the default), opening one segmented row of the modes the harness
@@ -146,11 +152,24 @@ export function PermissionPicker({
                   );
                 })}
               </MenuRadioGroupPrimitive>
-              <div className="min-h-9" aria-hidden>
-                <div className="text-sm text-foreground">{modeLabel(shown)}</div>
-                <div className="text-xs text-muted-foreground">
-                  {t(`controls.modeHints.${shown}`)}
-                </div>
+              {/* Every mode's name and hint share one cell, so the box is always
+                  as tall as the longest hint. If it followed the hovered hint,
+                  a one-line hint (Plan) would shrink the menu, the row would
+                  slide out from under the pointer, the hint would switch back,
+                  and the menu would resize over and over. */}
+              <div className="grid min-h-9" aria-hidden data-mode-hints="">
+                {hintModes(modes, value).map((mode) => (
+                  <div
+                    key={mode}
+                    className={cn("col-start-1 row-start-1", mode !== shown && "invisible")}
+                    data-shown={mode === shown ? "" : undefined}
+                  >
+                    <div className="text-sm text-foreground">{modeLabel(mode)}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {t(`controls.modeHints.${mode}`)}
+                    </div>
+                  </div>
+                ))}
               </div>
               {/* Every segment's description, for its aria-describedby. */}
               <div className="sr-only">

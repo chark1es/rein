@@ -1,0 +1,406 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { subagentStore } from "@/features/subagents/subagentStore";
+import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { getState, store } from "@/lib/store/appStore";
+import { type ApprovalItem, createThreadLog } from "@/lib/store/projection";
+import { installPopupStubs } from "@/test/popups";
+
+import { ApprovalCard } from "./ApprovalCard";
+import { PhoneApprovalSheet } from "./PhoneApproval";
+
+const respondApproval = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("@/lib/store/appStore", async (original) => ({
+  ...(await original<typeof import("@/lib/store/appStore")>()),
+  respondApproval,
+}));
+
+// The answer fields load lazily in the app; here they are there at once.
+vi.mock("./lazyAnswers", async () => await import("./ApprovalAnswer"));
+
+const initial = getState();
+
+beforeAll(installPopupStubs);
+afterEach(() => {
+  cleanup();
+  store.setState(initial);
+  respondApproval.mockClear();
+});
+
+const thread = {
+  thread_id: "thr_ask",
+  host: "host_atlas",
+  harness: "claude_code",
+  title: "Pick a color",
+  workspace_path: "/home/you/site",
+  agent_state: "awaiting_approval",
+  active_turn_id: "turn_1",
+  waits: [],
+} as unknown as ThreadSummary;
+
+function seed(approval: ApprovalItem): void {
+  const log = createThreadLog();
+  log.loaded = true;
+  log.turns.push({
+    id: "turn_1",
+    startedAt: new Date().toISOString(),
+    status: "running",
+    items: [approval],
+    usage: null,
+    changes: null,
+  });
+  store.setState({
+    ...getState(),
+    connection: { ...getState().connection, status: "online" },
+    hosts: { host_atlas: { host_id: "host_atlas", name: "atlas", online: true } as HostSummary },
+    threads: { [thread.thread_id]: thread },
+    logs: { [thread.thread_id]: log },
+  });
+}
+
+const colorQuestion = {
+  id: "Which color do you prefer?",
+  header: "Color",
+  question: "Which color do you prefer?",
+  options: [
+    { label: "Red", description: "Write red" },
+    { label: "Blue", description: null },
+  ],
+  multi_select: false,
+};
+
+describe("ApprovalCard answers (ADR-156)", () => {
+  it("answers a lone question with one tap on a suggestion", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q1",
+      approvalId: "q1",
+      approvalKind: "question",
+      prompt: "Color: Which color do you prefer?",
+      options: [
+        { id: "Red", label: "Red" },
+        { id: "Blue", label: "Blue" },
+      ],
+      questions: [colorQuestion],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(screen.getByText("Which color do you prefer?")).toBeTruthy();
+    expect(screen.getByText("Write red")).toBeTruthy();
+    expect(screen.queryByText("Always allow")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q1",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "Blue" }),
+    );
+  });
+
+  it("sends the person's own words, and every question's answer at once", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q2",
+      approvalId: "q2",
+      approvalKind: "question",
+      prompt: "Color: Which color do you prefer?\nName?",
+      options: [],
+      questions: [
+        colorQuestion,
+        {
+          id: "Name?",
+          header: null,
+          question: "Name?",
+          options: [
+            { label: "a.txt", description: null },
+            { label: "b.txt", description: null },
+          ],
+          multi_select: true,
+        },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const send = screen.getByRole("button", { name: "Send answer" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Answer to: Which color do you prefer?" }),
+      {
+        target: { value: "dark green" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "a.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "b.txt" }));
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q2",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "dark green", "Name?": ["a.txt", "b.txt"] }),
+    );
+  });
+
+  it("skips a question as a denial", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q3",
+      approvalId: "q3",
+      approvalKind: "question",
+      prompt: "Color?",
+      options: [],
+      questions: [{ ...colorQuestion, options: [] }],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    expect(respondApproval).toHaveBeenCalledWith(thread.thread_id, "q3", "deny", undefined);
+  });
+
+  it("names a picked suggestion by its id, so a masked label still answers (Opus P2 r5)", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q5",
+      approvalId: "q5",
+      approvalKind: "question",
+      prompt: "Which key?\nWhich files?",
+      options: [],
+      questions: [
+        {
+          id: "q1",
+          header: null,
+          question: "Which key?",
+          options: [
+            { id: "q1.o1", label: "[redacted]", description: null },
+            { id: "q1.o2", label: "none", description: null },
+          ],
+          multi_select: false,
+        },
+        {
+          id: "q2",
+          header: null,
+          question: "Which files?",
+          options: [
+            { id: "q2.o1", label: "[redacted].txt", description: null },
+            { id: "q2.o2", label: "b.txt", description: null },
+          ],
+          multi_select: true,
+        },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "[redacted]" }));
+    fireEvent.click(screen.getByRole("button", { name: "[redacted].txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "b.txt" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Answer to: Which files?" }), {
+      target: { value: "c.txt" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q5",
+      "approve",
+      JSON.stringify({ q1: "q1.o1", q2: ["q2.o1", "q2.o2", "c.txt"] }),
+    );
+  });
+
+  it("answers by id from the phone sheet too, with one tap on a lone question", () => {
+    const approval: ApprovalItem = {
+      kind: "approval",
+      itemId: "approval:q6",
+      approvalId: "q6",
+      approvalKind: "question",
+      prompt: "Which key?",
+      options: [
+        { id: "q1.o1", label: "[redacted]" },
+        { id: "q1.o2", label: "none" },
+      ],
+      questions: [
+        {
+          id: "q1",
+          header: null,
+          question: "Which key?",
+          options: [
+            { id: "q1.o1", label: "[redacted]", description: null },
+            { id: "q1.o2", label: "none", description: null },
+          ],
+          multi_select: false,
+        },
+      ],
+    };
+    seed(approval);
+    render(
+      <PhoneApprovalSheet
+        thread={thread}
+        hostName="atlas"
+        approval={approval}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "[redacted]" }));
+    expect(respondApproval).toHaveBeenCalledWith(
+      thread.thread_id,
+      "q6",
+      "approve",
+      JSON.stringify({ q1: "q1.o1" }),
+    );
+  });
+
+  it("answers a question without structure in plain text (Codex)", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:q4",
+      approvalId: "q4",
+      approvalKind: "question",
+      prompt: "Which branch?",
+      options: [{ id: "main", label: "main" }],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "release" } });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(respondApproval).toHaveBeenCalledWith(thread.thread_id, "q4", "approve", "release");
+  });
+
+  it("shows a plan as Markdown with approve and keep planning", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:p1",
+      approvalId: "p1",
+      approvalKind: "plan",
+      prompt: "# Plan: create x.txt\n\n1. Write it.",
+      options: [],
+    });
+    const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(container.querySelector("[data-approval-plan] h1")?.textContent).toBe(
+      "Plan: create x.txt",
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "What should change? (optional)" }), {
+      target: { value: "also mention the size" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Keep planning" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "p1",
+      "deny",
+      "also mention the size",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Approve plan" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "p1", "approve", undefined);
+  });
+});
+
+describe("ApprovalCard options and asker", () => {
+  it("sends each option's own decision: Deny denies and Cancel cancels", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:c1",
+      approvalId: "c1",
+      approvalKind: "command",
+      prompt: "rm -rf build",
+      options: [
+        { id: "accept", label: "Approve", decision: "approve" },
+        { id: "decline", label: "Deny", decision: "deny" },
+        { id: "cancel", label: "Cancel", decision: "cancel" },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const option = (label: string) =>
+      screen
+        .getAllByRole("button", { name: label })
+        .find((button) => !button.hasAttribute("data-approval-action")) as HTMLButtonElement;
+    fireEvent.click(option("Cancel"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c1", "cancel", "cancel");
+    fireEvent.click(option("Deny"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c1", "deny", "decline");
+  });
+
+  it("never approves an older daemon's Deny or Cancel option, which names no decision", () => {
+    seed({
+      kind: "approval",
+      itemId: "approval:c2",
+      approvalId: "c2",
+      approvalKind: "command",
+      prompt: "rm -rf build",
+      options: [
+        { id: "accept", label: "Approve" },
+        { id: "decline", label: "Deny" },
+        { id: "cancel", label: "Cancel" },
+      ],
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const option = (label: string) =>
+      screen
+        .getAllByRole("button", { name: label })
+        .find((button) => !button.hasAttribute("data-approval-action")) as HTMLButtonElement;
+    fireEvent.click(option("Deny"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "deny", "decline");
+    fireEvent.click(option("Cancel"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "cancel", "cancel");
+    fireEvent.click(option("Approve"));
+    expect(respondApproval).toHaveBeenLastCalledWith(thread.thread_id, "c2", "approve", "accept");
+  });
+
+  it("names the asking child's harness, computer and folder, not the parent's", () => {
+    const child = {
+      subagent_id: "sa_child",
+      parent_thread_id: thread.thread_id,
+      child_thread_id: "thr_child",
+      task: "Run the migrations",
+      harness: "codex",
+      host: "host_studio",
+      workspace_path: "/srv/api",
+      state: "awaiting_approval",
+      remote: {
+        machine_id: null,
+        machine_name: "Studio",
+        reachable: true,
+        last_seen: null,
+      },
+    } as unknown as SubagentView;
+    subagentStore.setState({
+      ...subagentStore.getState(),
+      byThread: {
+        [thread.thread_id]: {
+          views: { [child.subagent_id]: child },
+          loading: false,
+          loaded: true,
+          error: null,
+        },
+      },
+    });
+    seed({
+      kind: "approval",
+      itemId: "approval:r1",
+      approvalId: "r1",
+      approvalKind: "command",
+      prompt: "[Subagent] npm run migrate",
+      options: [],
+      subagentId: "sa_child",
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const heading = document.querySelector(".q-ask-h .t")?.textContent ?? "";
+    expect(heading).toContain("Codex");
+    expect(heading).toContain("Studio");
+    expect(heading).not.toContain("atlas");
+    expect(screen.getByText("/srv/api")).toBeTruthy();
+    expect(screen.queryByText("~/site")).toBeNull();
+    expect(screen.queryByText("/home/you/site")).toBeNull();
+  });
+
+  it("leaves out what is not known yet about the asker", () => {
+    subagentStore.setState({ ...subagentStore.getState(), byThread: {} });
+    seed({
+      kind: "approval",
+      itemId: "approval:r2",
+      approvalId: "r2",
+      approvalKind: "command",
+      prompt: "[Subagent] npm test",
+      options: [],
+      subagentId: "sa_unknown",
+    });
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const heading = document.querySelector(".q-ask-h .t")?.textContent ?? "";
+    expect(heading).not.toContain("Claude");
+    expect(heading).not.toContain("atlas");
+    expect(document.querySelector(".q-ask-sub")).toBeNull();
+  });
+});

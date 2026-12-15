@@ -8,17 +8,24 @@ import "@/lib/i18n";
 import type { ThreadSummary } from "@/gen";
 
 const mock = vi.hoisted(() => {
-  const state = {
-    hosts: {} as Record<string, unknown>,
+  const state: Record<string, unknown> & { hosts: Record<string, unknown> } = {
+    hosts: {},
   };
   const subagents = {
     delegateOpen: true,
     spawning: false,
   };
-  return { state, subagents, closeDelegate: vi.fn(), spawnSubagent: vi.fn() };
+  const projects: { byMachine: Record<string, unknown> } = { byMachine: {} };
+  const request = vi.fn();
+  return { state, subagents, projects, closeDelegate: vi.fn(), spawnSubagent: vi.fn(), request };
 });
 
+vi.mock("@/features/projects/store", () => ({
+  useProjects: (selector: (state: unknown) => unknown) => selector(mock.projects),
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
+  clientFor: () => ({ request: mock.request }),
   onClientChange: () => () => undefined,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
 }));
@@ -26,6 +33,9 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("./subagentStore", () => ({
   useSubagentStore: (selector: (state: unknown) => unknown) => selector(mock.subagents),
   closeDelegate: mock.closeDelegate,
+}));
+
+vi.mock("./subagentActions", () => ({
   spawnSubagent: mock.spawnSubagent,
 }));
 
@@ -56,6 +66,7 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     context_fill_percent: null,
     needs_attention: false,
     unread: false,
+    runtime_mode: "full_access",
     ...overrides,
   } as ThreadSummary;
 }
@@ -63,9 +74,12 @@ function thread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
 describe("DelegateDialog draft", () => {
   beforeEach(() => {
     cleanup();
+    for (const key of Object.keys(mock.state)) delete mock.state[key];
     mock.state.hosts = {
       host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["claude_code"] },
     };
+    mock.spawnSubagent.mockReset();
+    mock.projects.byMachine = {};
     mock.subagents.delegateOpen = true;
     mock.subagents.spawning = false;
   });
@@ -90,6 +104,303 @@ describe("DelegateDialog draft", () => {
     fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
     await screen.findByRole("option", { name: /atlas/ });
     expect(screen.queryByRole("option", { name: /Ubuntu/ })).toBeNull();
+  });
+
+  it("offers another computer of the account and sends the child there", async () => {
+    Object.assign(mock.state, {
+      focus: "local",
+      daemonMachineId: "m_atlas",
+      machines: { "machine:m_studio": { name: "Studio" } },
+      elsewhere: {
+        "machine:m_studio": {
+          localHostId: "host_studio",
+          daemonMachineId: "m_studio",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_studio: {
+              host_id: "host_studio",
+              name: "studio",
+              online: true,
+              harnesses: ["claude_code", "codex"],
+            },
+          },
+        },
+        "machine:m_nas": {
+          localHostId: "host_nas",
+          daemonMachineId: "m_nas",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_nas: { host_id: "host_nas", name: "NAS", online: true, harnesses: ["opencode"] },
+          },
+        },
+      },
+    });
+    // The all-machines sidebar's project list for Studio (ADR-134).
+    mock.projects.byMachine = {
+      "machine:m_studio": {
+        loaded: true,
+        failed: false,
+        host: "host_studio",
+        home: null,
+        projects: [
+          { id: "prj_api", host: "host_studio", path: "/home/you/api", name: "api", git: true },
+          { id: "prj_web", host: "host_studio", path: "/home/you/web", name: "web", git: true },
+          { id: "prj_other", host: "host_other", path: "/srv/x", name: "elsewhere", git: false },
+        ],
+      },
+    };
+    mock.spawnSubagent.mockResolvedValue(true);
+    render(<DelegateDialog thread={thread()} />);
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Run the benchmarks" } });
+    const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+    fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    // NAS has no Claude: it is still offered; the harness follows the computer.
+    const nas = await screen.findByRole("option", { name: /NAS/ });
+    expect(nas.getAttribute("aria-disabled") ?? nas.getAttribute("data-disabled")).toBeNull();
+    fireEvent.click(await screen.findByRole("option", { name: /Studio/ }));
+    // A picker of Studio's projects on its host, its checkout and a new folder.
+    const folder = await screen.findByRole("combobox", { name: /Project on Studio/ });
+    fireEvent.pointerDown(folder, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    expect(
+      await screen.findByRole("option", { name: /Its checkout of this repository/ }),
+    ).toBeTruthy();
+    expect(screen.getByRole("option", { name: /New folder there/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /elsewhere/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /^api/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+    await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+    expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+      host: "host_studio",
+      workspace: "prj_api",
+      harness: "claude_code",
+    });
+  });
+
+  it("picks the computer first, then its own harnesses and models", async () => {
+    Object.assign(mock.state, {
+      focus: "local",
+      daemonMachineId: "m_atlas",
+      machines: { "machine:m_nas": { name: "NAS" } },
+      elsewhere: {
+        "machine:m_nas": {
+          localHostId: "host_nas",
+          daemonMachineId: "m_nas",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_nas: { host_id: "host_nas", name: "NAS", online: true, harnesses: ["codex"] },
+          },
+        },
+      },
+    });
+    // NAS's own Codex list, read from NAS.
+    mock.request.mockResolvedValue({
+      type: "harness_models",
+      catalogs: [
+        {
+          harness: "codex",
+          models: [{ id: "gpt-nas-only", label: "NAS only", default: true }],
+        },
+      ],
+    });
+    mock.projects.byMachine = {
+      "machine:m_nas": {
+        loaded: true,
+        failed: false,
+        host: "host_nas",
+        home: null,
+        projects: [],
+      },
+    };
+    mock.spawnSubagent.mockResolvedValue(true);
+    render(<DelegateDialog thread={thread()} />);
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Port it" } });
+    const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+    fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: /NAS/ }));
+    await waitFor(() =>
+      expect(mock.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "list_harness_models", harness: "codex" }),
+      ),
+    );
+    const harness = screen.getByRole("combobox", { name: /Harness/ });
+    expect(harness.textContent).toContain("Codex");
+    fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+    await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+    expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+      host: "host_nas",
+      harness: "codex",
+    });
+  });
+
+  describe("the model on another computer with the same harness", () => {
+    /**
+     * A Codex parent on atlas, and NAS, another Codex computer offering
+     * `models`, listed by its harness or by a CLIProxyAPI profile.
+     */
+    async function delegateToNas(
+      models: { id: string; is_default?: boolean }[],
+      source: { kind: "harness" } | { kind: "proxy"; profile_id: string } = { kind: "harness" },
+    ) {
+      mock.state.hosts = {
+        host_a: { host_id: "host_a", name: "atlas", online: true, harnesses: ["codex"] },
+      };
+      Object.assign(mock.state, {
+        focus: "local",
+        daemonMachineId: "m_atlas",
+        machines: { "machine:m_nas": { name: "NAS" } },
+        elsewhere: {
+          "machine:m_nas": {
+            localHostId: "host_nas",
+            daemonMachineId: "m_nas",
+            connection: { status: "online" },
+            daemonHosts: [],
+            hosts: {
+              host_nas: { host_id: "host_nas", name: "NAS", online: true, harnesses: ["codex"] },
+            },
+          },
+        },
+      });
+      mock.projects.byMachine = {
+        "machine:m_nas": {
+          loaded: true,
+          failed: false,
+          host: "host_nas",
+          home: null,
+          projects: [],
+        },
+      };
+      mock.request.mockResolvedValue({
+        type: "harness_models",
+        catalogs: [
+          {
+            harness: "codex",
+            source,
+            models: models.map((entry) => ({
+              display_name: null,
+              description: null,
+              efforts: [],
+              is_default: false,
+              ...entry,
+            })),
+          },
+        ],
+      });
+      mock.spawnSubagent.mockResolvedValue(true);
+      render(<DelegateDialog thread={thread({ harness: "codex", model: "gpt-atlas-only" })} />);
+      fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Port it" } });
+      const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+      fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("option", { name: /NAS/ }));
+      await waitFor(() =>
+        expect(mock.request).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "list_harness_models", harness: "codex" }),
+        ),
+      );
+    }
+
+    afterEach(() => mock.request.mockReset());
+
+    it("starts on that computer's default when it doesn't offer the parent's model", async () => {
+      await delegateToNas([{ id: "gpt-nas-a" }, { id: "gpt-nas-b", is_default: true }]);
+      // The list arrived: the field shows NAS's own default, not atlas's model.
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-nas-b"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      const sent = mock.spawnSubagent.mock.calls[0]?.[0];
+      expect(sent).toMatchObject({ host: "host_nas", harness: "codex" });
+      // Untouched: NAS's own default, said explicitly; never atlas's model.
+      expect(sent.model).not.toBe("gpt-atlas-only");
+      expect(sent.model).toBe("default");
+    });
+
+    it("sends the model it shows when that computer lists a proxy's catalogue", async () => {
+      // A CLIProxyAPI profile has no default of its own: that computer refuses
+      // the placeholder, so the model shown is the one sent.
+      await delegateToNas([{ id: "gpt-proxy-a" }, { id: "gpt-proxy-b" }], {
+        kind: "proxy",
+        profile_id: "prof_nas",
+      });
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-proxy-a"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+        host: "host_nas",
+        model: "gpt-proxy-a",
+      });
+    });
+
+    it("keeps the parent's model when that computer offers it", async () => {
+      await delegateToNas([{ id: "gpt-nas-a", is_default: true }, { id: "gpt-atlas-only" }]);
+      const field = await screen.findByLabelText(/Model/);
+      await waitFor(() => expect((field as HTMLInputElement).value).toBe("gpt-atlas-only"));
+      fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+      await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+      expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+        host: "host_nas",
+        model: "gpt-atlas-only",
+      });
+    });
+  });
+
+  it("asks another computer for a new folder, and runs it shared", async () => {
+    Object.assign(mock.state, {
+      focus: "local",
+      daemonMachineId: "m_atlas",
+      machines: { "machine:m_studio": { name: "Studio" } },
+      elsewhere: {
+        "machine:m_studio": {
+          localHostId: "host_studio",
+          daemonMachineId: "m_studio",
+          connection: { status: "online" },
+          daemonHosts: [],
+          hosts: {
+            host_studio: {
+              host_id: "host_studio",
+              name: "studio",
+              online: true,
+              harnesses: ["claude_code"],
+            },
+          },
+        },
+      },
+    });
+    mock.projects.byMachine = {
+      "machine:m_studio": {
+        loaded: true,
+        failed: false,
+        host: "host_studio",
+        home: null,
+        projects: [],
+      },
+    };
+    mock.spawnSubagent.mockResolvedValue(true);
+    render(<DelegateDialog thread={thread()} />);
+    fireEvent.change(screen.getByLabelText("Task"), { target: { value: "Scratch work" } });
+    const picker = await waitFor(() => screen.getByRole("combobox", { name: /Host/ }));
+    fireEvent.pointerDown(picker, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: /Studio/ }));
+    const folder = await screen.findByRole("combobox", { name: /Project on Studio/ });
+    fireEvent.pointerDown(folder, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: /New folder there/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
+    await waitFor(() => expect(mock.spawnSubagent).toHaveBeenCalled());
+    expect(mock.spawnSubagent.mock.calls[0]?.[0]).toMatchObject({
+      host: "host_studio",
+      workspace: ":new",
+      isolation: "shared",
+    });
+  });
+
+  it("shows the permission mode as inherited from the parent, not a choice", () => {
+    render(<DelegateDialog thread={thread({ runtime_mode: "auto_accept_edits" })} />);
+    const permissions = document.querySelector("[data-delegate-permissions]");
+    expect(permissions?.textContent).toContain("Inherited from this thread · Auto-accept edits");
+    expect(screen.queryByRole("combobox", { name: /Permissions/ })).toBeNull();
   });
 
   it("keeps the task, summary and budget when the parent summary refreshes", () => {

@@ -100,6 +100,28 @@ impl Redactor {
         values
     }
 
+    /// Whether `scope`'s thread family has a value masked now (ADR-151): a
+    /// secret delivered to it, or a 1Password value a process holds.
+    pub fn masks(&self, scope: &ThreadId) -> bool {
+        !rein_mcp::references::live_values().is_empty()
+            || self
+                .delivered
+                .get()
+                .is_some_and(|delivered| !delivered.values_in(scope).is_empty())
+    }
+
+    /// When a value `scope`'s family masked last stopped being masked (a
+    /// secret file gone, a 1Password process ended), if one ever did in this
+    /// daemon's life. A copy of text written before then, made now, could
+    /// keep that value (ADR-157).
+    pub fn mask_dropped_at(&self, scope: &ThreadId) -> Option<std::time::SystemTime> {
+        let delivered = self
+            .delivered
+            .get()
+            .and_then(|delivered| delivered.dropped_in(scope));
+        delivered.max(rein_mcp::references::live_values().last_release())
+    }
+
     fn carry(&self) -> std::sync::MutexGuard<'_, HashMap<(ThreadId, String), String>> {
         self.carry
             .lock()
@@ -205,6 +227,44 @@ impl Redactor {
             }
         }
         *events = out;
+    }
+
+    /// `value` with every string its thread family must not show scrubbed:
+    /// the same values [`Self::redact_transcript`] takes out of that
+    /// family's events, by the same walk. For a copy of the transcript that
+    /// leaves by another way (a harness's own subagent transcript, an
+    /// approval snapshot another computer follows): every exported copy is
+    /// cleaned by the one rule. `scope` is the thread family's root.
+    pub fn redact_family_value<T>(&self, scope: &ThreadId, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let values = self.transcript_values(scope);
+        if values.is_empty() {
+            return value;
+        }
+        let Ok(mut json) = serde_json::to_value(&value) else {
+            return value;
+        };
+        let mut changed = false;
+        redact_json_text(&mut json, None, false, &mut |text: &mut String| {
+            if let Cow::Owned(redacted) = redact_with(&values, text) {
+                *text = redacted;
+                changed = true;
+            }
+        });
+        if !changed {
+            return value;
+        }
+        match serde_json::from_value(json) {
+            Ok(redacted) => redacted,
+            Err(error) => {
+                // Only structural keys hold enum tags, and those are never
+                // rewritten, so this is not expected; say so if it happens.
+                tracing::warn!(%error, "a redacted copy no longer read back");
+                value
+            }
+        }
     }
 
     /// `text` as a transcript in `scope` shows it (ADR-151): every secret
@@ -701,6 +761,8 @@ mod tests {
                 kind: rein_protocol::ApprovalKind::Command,
                 prompt: format!("curl -H \"Authorization: Bearer {secret}\" https://x"),
                 options: Vec::new(),
+                native_subagent: None,
+                questions: Vec::new(),
             },
             Event::Error {
                 thread_id: Some(thread.clone()),
@@ -851,6 +913,8 @@ mod tests {
                     kind: rein_protocol::ApprovalKind::Command,
                     prompt: format!("export KEY={value}"),
                     options: Vec::new(),
+                    native_subagent: None,
+                    questions: Vec::new(),
                 },
             ]
         };

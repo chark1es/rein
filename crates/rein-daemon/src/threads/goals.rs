@@ -147,6 +147,7 @@ impl ThreadManager {
                     grant: None,
                     item_id: Some(goals::control_item_id(&goal_id)),
                     automatic: false,
+                    replaces_binding: false,
                 }
             })
         } else {
@@ -540,6 +541,7 @@ impl Inner {
                 grant: None,
                 item_id: Some(goals::prompt_item_id(&goal_id)),
                 automatic: true,
+                replaces_binding: false,
             });
             record.note_queue_change();
         }

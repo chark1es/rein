@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { optionKey } from "@/components/thread/questionDraft";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { fakeIndexedDb } from "@/test/indexedDb";
 
@@ -320,6 +321,42 @@ describe("savedLogFrom", () => {
     expect(items[0]).toMatchObject({ approvalKind: "command" });
     expect(JSON.stringify(saved?.log)).not.toContain(key);
     expect(saved?.log.turns[0]?.changes?.files[0]?.path).toBe("config/[redacted].env");
+  });
+
+  it("keeps a saved question's suggestion ids, so masked labels still answer apart", async () => {
+    const key = `ghp_${"aB3dE5fG7hJ9kL2mN4pQ".repeat(2)}`;
+    const question = {
+      kind: "approval",
+      itemId: "q",
+      approvalId: "q",
+      approvalKind: "question",
+      prompt: "Which key?",
+      options: [],
+      questions: [
+        {
+          id: "q1",
+          header: null,
+          question: "Which key?",
+          options: [
+            { id: "q1.o1", label: `use ${key}`, description: null },
+            { id: "q1.o2", label: `rotate ${key}`, description: `then ${key}` },
+          ],
+          multi_select: false,
+        },
+      ],
+    } as unknown as StreamTurn["items"][number];
+    const cache = new ThreadCache(memoryBackend());
+    await cache.saveHost("local", snapshot("journal:jrn_a"));
+    await cache.saveLogs("journal:jrn_a", [
+      { threadId: "t1", log: log([{ ...turn("a", ""), items: [question] }]) },
+    ]);
+
+    const saved = await cache.loadLog("journal:jrn_a", "t1");
+    expect(JSON.stringify(saved)).not.toContain(key);
+    const item = saved?.turns[0]?.items[0];
+    const options = item?.kind === "approval" ? (item.questions?.[0]?.options ?? []) : [];
+    expect(options.map((option) => option.label)).toEqual(["use [redacted]", "rotate [redacted]"]);
+    expect(options.map(optionKey)).toEqual(["q1.o1", "q1.o2"]);
   });
 
   it("redacts a summary's workspace path, project path and branch", async () => {

@@ -629,6 +629,17 @@ impl ImportService {
         }
     }
 
+    /// The folder a harness keeps its conversations in on this computer, as
+    /// the import reads it: where a subagent's transcript is looked up too
+    /// (ADR-156).
+    pub fn harness_home(&self, kind: rein_protocol::HarnessKind) -> Option<&std::path::Path> {
+        match kind {
+            rein_protocol::HarnessKind::ClaudeCode => Some(&self.claude_home),
+            rein_protocol::HarnessKind::Codex => Some(&self.codex_home),
+            _ => None,
+        }
+    }
+
     /// Progress frames for connected clients.
     pub fn subscribe(&self) -> broadcast::Receiver<ImportEvent> {
         self.events.subscribe()

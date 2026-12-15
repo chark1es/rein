@@ -75,6 +75,8 @@ fn catalog() -> Arc<StaticHarnessCatalog> {
             kind: ApprovalKind::Command,
             prompt: "run the child command".into(),
             options: Vec::<ApprovalOption>::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         }])
         .with_kind(HarnessKind::Opencode),
     ));
@@ -93,6 +95,15 @@ async fn boot_with_catalog(catalog: Arc<StaticHarnessCatalog>) -> TestDaemon {
 }
 
 async fn boot_in(data_dir: std::path::PathBuf, catalog: Arc<StaticHarnessCatalog>) -> TestDaemon {
+    boot_in_with(data_dir, catalog, None).await
+}
+
+/// [`boot_in`] that reads Claude Code's and Codex's own folders at `homes`.
+async fn boot_in_with(
+    data_dir: std::path::PathBuf,
+    catalog: Arc<StaticHarnessCatalog>,
+    homes: Option<(std::path::PathBuf, std::path::PathBuf)>,
+) -> TestDaemon {
     let config = Config {
         data_dir: data_dir.clone(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -108,14 +119,15 @@ async fn boot_in(data_dir: std::path::PathBuf, catalog: Arc<StaticHarnessCatalog
         tick_interval: Duration::from_millis(20),
         clock: None,
     };
-    let daemon = DaemonBuilder::new(config)
+    let mut builder = DaemonBuilder::new(config)
         // Titles never spawn the machine's own claude or codex.
         .without_title_agents()
         .with_catalog(catalog)
-        .with_lifecycle(options)
-        .build()
-        .await
-        .expect("build daemon");
+        .with_lifecycle(options);
+    if let Some((claude, codex)) = homes {
+        builder = builder.with_harness_homes(claude, codex);
+    }
+    let daemon = builder.build().await.expect("build daemon");
     let manager = daemon.manager();
     let subagents = daemon.subagents();
     let mcp = daemon.mcp();
@@ -565,6 +577,257 @@ async fn subagents_round_trip_through_the_mcp_hub() {
 }
 
 #[tokio::test]
+async fn the_parent_chooses_the_target_and_the_child_inherits_its_permissions() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent_with(
+        &daemon,
+        repo.path(),
+        "parent thread",
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let hub = HubClient::new(&daemon, &parent);
+
+    // The capabilities come from the harnesses' own model lists.
+    let capabilities = hub.call("rein__subagent_capabilities", json!({})).await;
+    let listed = &capabilities["structuredContent"];
+    assert_eq!(listed["runtime_mode"], "full_access", "{listed}");
+    assert_eq!(listed["parent"]["harness"], "claude-code", "{listed}");
+    let here = &listed["computers"][0];
+    assert_eq!(here["here"], true, "{here}");
+    let codex = here["harnesses"]
+        .as_array()
+        .expect("harnesses")
+        .iter()
+        .find(|harness| harness["harness"] == "codex")
+        .expect("codex is installed");
+    assert_eq!(codex["models_status"], "ready", "{codex}");
+    assert_eq!(codex["models"][0]["id"], "fake-model", "{codex}");
+    assert_eq!(codex["models"][0]["default"], true, "{codex}");
+
+    // A different harness, model and effort, as the parent chose; the
+    // permission mode is the parent's, full access included.
+    let spawned = hub
+        .spawn(json!({
+            "task": "reply with pong",
+            "harness": "codex",
+            "model": "fake-model",
+            "effort": "high"
+        }))
+        .await;
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.harness, HarnessKind::Codex);
+    assert_eq!(meta.model, "fake-model");
+    assert_eq!(meta.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(meta.runtime_mode, RuntimeMode::FullAccess);
+
+    // A follow-up takes the parent's mode as it is now, not the first run's:
+    // a supervised parent never resumes its child at full access.
+    let id = subagent_id(&spawned);
+    daemon
+        .subagents
+        .wait(&id, std::time::Duration::from_secs(10))
+        .await
+        .expect("the first run");
+    daemon
+        .manager
+        .set_thread_runtime_mode(&parent, RuntimeMode::ApprovalRequired)
+        .await
+        .expect("supervise the parent");
+    daemon
+        .subagents
+        .follow_up(&id, "again", None)
+        .await
+        .expect("follow up");
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+    daemon
+        .manager
+        .set_thread_runtime_mode(&parent, RuntimeMode::FullAccess)
+        .await
+        .expect("full access again");
+
+    // A target the harness does not list is refused with what it does list.
+    let error = |arguments: Value| {
+        let hub = &hub;
+        async move {
+            hub.rpc(
+                "tools/call",
+                json!({"name": "rein__spawn_subagent", "arguments": arguments}),
+            )
+            .await
+            .to_string()
+        }
+    };
+    let unknown = error(json!({"task": "x", "harness": "codex", "model": "gpt-nope"})).await;
+    assert!(unknown.contains("fake-model"), "{unknown}");
+    assert!(unknown.contains("subagent_capabilities"), "{unknown}");
+    let effort = error(json!({"task": "x", "harness": "codex", "effort": "max"})).await;
+    assert!(effort.contains("low, high"), "{effort}");
+    let fast = error(json!({"task": "x", "fast": "yes"})).await;
+    assert!(fast.contains("fast must be true or false"), "{fast}");
+
+    // A supervised parent's child is supervised too.
+    let supervised = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &supervised);
+    let spawned = hub.spawn(json!({"task": "reply with pong"})).await;
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child thread"));
+    let meta = daemon.manager.thread_meta(&child).await.expect("child");
+    assert_eq!(meta.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_finished_subagent_takes_a_follow_up_through_the_mcp_hub() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &parent);
+
+    let tools = hub.rpc("tools/list", json!({})).await;
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .expect("tool list")
+            .iter()
+            .any(|tool| tool["name"] == "rein__follow_up_subagent"),
+        "{tools}"
+    );
+
+    // A worktree child finishes; its worktree goes, its branch stays.
+    let spawned = hub
+        .spawn(json!({
+            "task": "reply with pong",
+            "harness": "codex",
+            "isolation": "worktree",
+            "budget": {"max_turns": 1}
+        }))
+        .await;
+    let id = subagent_id(&spawned);
+    let first = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": id, "wait_secs": 10}),
+        )
+        .await;
+    assert_eq!(
+        first["structuredContent"]["subagent"]["state"], "completed",
+        "{first}"
+    );
+    let worktree = daemon
+        .data_dir
+        .join("subagents")
+        .join(id.as_str())
+        .join("worktree");
+    assert!(!worktree.exists());
+
+    // The follow-up continues the same thread, in its worktree again, with a
+    // fresh budget (one turn was its whole budget the first time).
+    let followed = hub
+        .call(
+            "rein__follow_up_subagent",
+            json!({"subagent_id": id, "message": "now run the tests"}),
+        )
+        .await;
+    assert_eq!(followed["isError"], false, "{followed}");
+    let view = &followed["structuredContent"]["subagent"];
+    assert_ne!(view["state"], "completed", "{view}");
+    assert!(view["result"].is_null(), "{view}");
+    let done = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": id, "wait_secs": 10}),
+        )
+        .await;
+    let view = &done["structuredContent"]["subagent"];
+    assert_eq!(view["state"], "completed", "{view}");
+    assert_eq!(view["progress"]["turns_started"], 1, "{view}");
+    assert!(
+        view["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("echo: now run the tests")),
+        "{view}"
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree is removed again when the follow-up settles"
+    );
+    let child = ThreadId::new(view["child_thread_id"].as_str().expect("child thread"));
+    let child_events = daemon
+        .manager
+        .get_thread(&child, 0)
+        .await
+        .expect("child")
+        .events;
+    assert_eq!(
+        child_events
+            .iter()
+            .filter(|wire| matches!(wire.event, Event::TurnStarted { .. }))
+            .count(),
+        2,
+        "the follow-up is the child thread's second turn"
+    );
+    // The parent's journal saw it reopen and finish again.
+    let parent_events = daemon
+        .manager
+        .get_thread(&parent, 0)
+        .await
+        .expect("parent")
+        .events;
+    let finishes = parent_events
+        .iter()
+        .filter(|wire| {
+            matches!(&wire.event,
+            Event::SubagentFinished { subagent, .. } if subagent.subagent_id == id)
+        })
+        .count();
+    assert_eq!(finishes, 2, "one finish per run");
+
+    // Something else now at the worktree's path is not the child's checkout:
+    // the follow-up is refused and the folder is left exactly as it is.
+    std::fs::create_dir_all(&worktree).expect("a stranger's folder");
+    std::fs::write(worktree.join("keep.txt"), "not yours").expect("keep");
+    let refused = hub
+        .rpc(
+            "tools/call",
+            json!({"name": "rein__follow_up_subagent", "arguments": {
+                "subagent_id": id, "message": "one more"
+            }}),
+        )
+        .await;
+    assert!(
+        refused
+            .to_string()
+            .contains("is not the subagent's checkout"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("keep.txt")).expect("kept"),
+        "not yours"
+    );
+    std::fs::remove_dir_all(&worktree).expect("tidy");
+
+    // A subagent that is still working takes no follow-up.
+    let waiting = hub
+        .spawn(json!({"task": "ask first", "harness": "opencode"}))
+        .await;
+    let busy = hub
+        .rpc(
+            "tools/call",
+            json!({"name": "rein__follow_up_subagent", "arguments": {
+                "subagent_id": subagent_id(&waiting), "message": "hurry"
+            }}),
+        )
+        .await;
+    assert!(busy.to_string().contains("still working"), "{busy}");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_wall_time_budget_interrupts_the_child() {
     let daemon = boot().await;
     let parent = create_parent(&daemon, daemon.data_dir.as_path()).await;
@@ -609,6 +872,104 @@ fn catalog_with_child(child: FakeHarness) -> Arc<StaticHarnessCatalog> {
     Arc::new(catalog)
 }
 
+/// A child's harness raises a hand for a background task it started, then
+/// returns its answer while that task keeps working. The hand stays on the
+/// root's card after the child finished, and the root's answer reaches the
+/// task: a finished child keeps its live tasks' approval routes.
+#[tokio::test]
+async fn a_background_tasks_hand_outlives_its_childs_answer() {
+    let background = rein_protocol::NativeSubagent {
+        task_id: "agent_bg".into(),
+        tool_call_id: None,
+        title: "Watch the build".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: true,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::Codex),
+        session_id: None,
+    };
+    let (child, answers) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(background),
+        },
+        HarnessEvent::ApprovalRequested {
+            approval_id: "bg1".into(),
+            kind: ApprovalKind::Command,
+            prompt: "run the watcher's command".into(),
+            options: Vec::<ApprovalOption>::new(),
+            native_subagent: Some("agent_bg".into()),
+            questions: Vec::new(),
+        },
+        HarnessEvent::TextDelta {
+            text: "started the watcher".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])
+    .with_kind(HarnessKind::Codex)
+    .with_approval_answers();
+    let repo = git_repo();
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    let view = daemon
+        .subagents
+        .spawn(rein_protocol::SpawnSubagentRequest {
+            parent_thread: parent.clone(),
+            task: "start a watcher".into(),
+            harness: Some(HarnessKind::Codex),
+            host: None,
+            workspace: None,
+            model: None,
+            reasoning_effort: None,
+            fast: None,
+            isolation: rein_protocol::SubagentIsolation::Shared,
+            context: Default::default(),
+            budget: Default::default(),
+        })
+        .await
+        .expect("spawn");
+    let id = view.subagent_id.clone();
+    let card = wait_for_parent_approval(&daemon.manager, &parent, &id).await;
+    let done = daemon
+        .subagents
+        .wait(&id, Duration::from_secs(10))
+        .await
+        .expect("the child's answer");
+    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
+
+    daemon
+        .manager
+        .respond_approval(&parent, &card, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("the root answers the background task");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !answers
+        .get()
+        .iter()
+        .any(|(approval_id, _, _)| approval_id == "bg1")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never reached the background task: {:?}",
+            answers.get()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    daemon.stop().await;
+}
+
 fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarness {
     let first = vec![
         HarnessEvent::Usage {
@@ -641,6 +1002,708 @@ fn limit_then_resume_child(reset_at: chrono::DateTime<chrono::Utc>) -> FakeHarne
         },
     ];
     FakeHarness::with_session_scripts(vec![first, second]).with_kind(HarnessKind::Codex)
+}
+
+/// A local child's own subagents nest under it on the root's panel, and a
+/// grandchild's request asks on the root too, naming the grandchild; an
+/// answer there reaches the grandchild and takes every copy down.
+#[tokio::test]
+async fn a_grandchild_nests_under_its_child_and_asks_on_the_root() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let request = |parent: &ThreadId, harness: HarnessKind| rein_protocol::SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: "work".into(),
+        harness: Some(harness),
+        host: None,
+        workspace: None,
+        model: None,
+        reasoning_effort: None,
+        fast: None,
+        isolation: rein_protocol::SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    };
+    let child = daemon
+        .subagents
+        .spawn(request(&root, HarnessKind::Codex))
+        .await
+        .expect("child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let grandchild = daemon
+        .subagents
+        .spawn(request(&child_thread, HarnessKind::Opencode))
+        .await
+        .expect("grandchild");
+    let grandchild_thread = grandchild
+        .child_thread_id
+        .clone()
+        .expect("grandchild thread");
+
+    // It asks on its own thread, its parent's and the root's, as itself.
+    let own = wait_for_child_approval(&daemon.manager, &grandchild_thread).await;
+    let on_child =
+        wait_for_parent_approval(&daemon.manager, &child_thread, &grandchild.subagent_id).await;
+    let on_root = wait_for_parent_approval(&daemon.manager, &root, &grandchild.subagent_id).await;
+
+    // The root's list nests it under the child.
+    let listed = daemon.subagents.list(Some(&root), true).await;
+    let holder = listed
+        .iter()
+        .find(|view| view.subagent_id == child.subagent_id)
+        .expect("the child");
+    let nested = holder.nested.as_ref().expect("nested rows");
+    assert!(
+        nested
+            .subagents
+            .iter()
+            .any(|view| view.subagent_id == grandchild.subagent_id),
+        "{nested:?}"
+    );
+
+    // Answered on the root: the grandchild gets it, every copy comes down.
+    daemon
+        .manager
+        .respond_approval(&root, &on_root, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer on the root");
+    wait_for_mirrored_resolutions(&daemon.manager, &root, &on_root, 1).await;
+    wait_for_mirrored_resolutions(&daemon.manager, &child_thread, &on_child, 1).await;
+    wait_for_mirrored_resolutions(&daemon.manager, &grandchild_thread, &own, 1).await;
+    daemon.stop().await;
+}
+
+/// A grandchild that finishes after its child reaches a root that is
+/// already following: the child is sent again with the grandchild ended in
+/// its nested rows, with no list request and no other update to carry it.
+#[tokio::test]
+async fn a_root_following_along_sees_the_last_grandchild_finish() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let request = |parent: &ThreadId, harness: HarnessKind| rein_protocol::SpawnSubagentRequest {
+        parent_thread: parent.clone(),
+        task: "work".into(),
+        harness: Some(harness),
+        host: None,
+        workspace: None,
+        model: None,
+        reasoning_effort: None,
+        fast: None,
+        isolation: rein_protocol::SubagentIsolation::Shared,
+        context: Default::default(),
+        budget: Default::default(),
+    };
+    let child = daemon
+        .subagents
+        .spawn(request(&root, HarnessKind::Codex))
+        .await
+        .expect("child");
+    let child_thread = child.child_thread_id.clone().expect("child thread");
+    let grandchild = daemon
+        .subagents
+        .spawn(request(&child_thread, HarnessKind::Opencode))
+        .await
+        .expect("grandchild");
+    let on_root = wait_for_parent_approval(&daemon.manager, &root, &grandchild.subagent_id).await;
+    // The child's own run ends first.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !daemon
+        .subagents
+        .get(&child.subagent_id)
+        .await
+        .is_some_and(|view| view.is_terminal())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // From here the root only listens.
+    let mut updates = daemon.subagents.subscribe();
+    daemon
+        .manager
+        .respond_approval(&root, &on_root, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("answer on the root");
+    // Stop the grandchild so it ends now, whatever its harness does next.
+    daemon
+        .subagents
+        .cancel(&grandchild.subagent_id)
+        .await
+        .expect("stop the grandchild");
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rein_daemon::subagents::SubagentEvent::Updated(view) =
+                updates.recv().await.expect("updates");
+            if view.subagent_id != child.subagent_id {
+                continue;
+            }
+            let ended = view.nested.as_ref().is_some_and(|nested| {
+                nested.subagents.iter().any(|nested| {
+                    nested.subagent_id == grandchild.subagent_id && nested.is_terminal()
+                })
+            });
+            if ended {
+                return view;
+            }
+        }
+    })
+    .await;
+    assert!(
+        seen.is_ok(),
+        "the root never heard that the grandchild finished"
+    );
+    daemon.stop().await;
+}
+
+/// Sends one request over the websocket as a signed-in client.
+async fn ws_request(
+    daemon: &TestDaemon,
+    body: rein_protocol::ClientRequest,
+) -> Result<rein_protocol::ResponseBody, rein_protocol::ProtoError> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let token = rein_daemon::auth::TokenStore::new(&daemon.data_dir)
+        .load()
+        .expect("read token")
+        .expect("token exists");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws?token={token}", daemon.addr))
+            .await
+            .expect("connect");
+    let frames = [
+        rein_protocol::ClientRequest::Hello {
+            protocol_version: rein_protocol::PROTOCOL_VERSION,
+            device: rein_protocol::DeviceInfo {
+                device_id: rein_protocol::DeviceId::new("dev_transcripts"),
+                name: "test".into(),
+                platform: "linux".into(),
+                app_version: "0.0.0".into(),
+            },
+        },
+        body,
+    ];
+    let mut answer = None;
+    for (id, body) in frames.into_iter().enumerate() {
+        let frame = rein_protocol::ClientFrame {
+            id: id as u64,
+            body,
+        };
+        ws.send(Message::Text(
+            serde_json::to_string(&frame).expect("frame").into(),
+        ))
+        .await
+        .expect("send");
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), ws.next())
+                .await
+                .expect("a frame")
+                .expect("open")
+                .expect("websocket");
+            if let Message::Text(text) = message
+                && let rein_protocol::ServerFrame::Response { id: got, result } =
+                    serde_json::from_str(&text).expect("server frame")
+                && got == id as u64
+            {
+                answer = Some(result);
+                break;
+            }
+        }
+    }
+    answer.expect("an answer")
+}
+
+/// One read of a harness subagent's transcript over the client protocol.
+async fn read_transcript(
+    daemon: &TestDaemon,
+    thread_id: &ThreadId,
+    task_id: &str,
+    after: Option<u64>,
+) -> rein_protocol::NativeSubagentTranscript {
+    let body = rein_protocol::ClientRequest::Subagent {
+        request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
+            thread_id: thread_id.clone(),
+            task_id: task_id.into(),
+            after,
+        },
+    };
+    match ws_request(daemon, body).await.expect("read") {
+        rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => transcript,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A transcript is read only for a subagent the thread's journal records,
+/// and where to look comes from that record, never from the request.
+#[tokio::test]
+async fn the_transcript_endpoint_reads_only_a_recorded_subagent() {
+    let recorded = rein_protocol::NativeSubagent {
+        task_id: "agent_recorded".into(),
+        tool_call_id: None,
+        title: "Explore".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Completed,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: None,
+    };
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(recorded),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])));
+    let daemon = boot_with_catalog(Arc::new(catalog)).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .manager
+        .native_subagents(&parent)
+        .await
+        .expect("journal")
+        .is_empty()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let read = |task_id: &str| {
+        let body = rein_protocol::ClientRequest::Subagent {
+            request: rein_protocol::SubagentRequest::GetNativeSubagentTranscript {
+                thread_id: parent.clone(),
+                task_id: task_id.into(),
+                after: None,
+            },
+        };
+        let daemon = &daemon;
+        async move { ws_request(daemon, body).await }
+    };
+    // A task id the thread never ran (a Codex rollout id, say) is refused
+    // before anything on disk is looked at.
+    let refused = read("01a272a7-8f06-71b2-bc40-ec88dc0ae341")
+        .await
+        .expect_err("not this thread's");
+    assert_eq!(refused.code, rein_protocol::ProtoErrorCode::NotFound);
+    // The recorded one is looked up (and is simply not on this disk).
+    match read("agent_recorded").await.expect("read") {
+        rein_protocol::ResponseBody::NativeSubagentTranscript { transcript } => {
+            assert!(!transcript.found);
+        }
+        other => panic!("{other:?}"),
+    }
+    daemon.stop().await;
+}
+
+/// A harness's own subagent transcript is read from the harness's file, not
+/// from the journal, so it is scrubbed on its way out like the thread's own
+/// events (ADR-151): on the read that opens the file and on one that carries
+/// on from it. Once the family had a secret it is only ever shown from a
+/// scrubbed copy (ADR-157, GPT P0 r5): after the 1Password process that held
+/// the value ends, and after a restart, what was read is still scrubbed and
+/// what was not is withheld.
+#[tokio::test]
+async fn a_native_transcript_never_shows_a_masked_value() {
+    let secret = ["tx", &"Q7w".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let recorded = rein_protocol::NativeSubagent {
+        task_id: "agent_secret".into(),
+        tool_call_id: None,
+        title: "Explore".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Completed,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-secret".into()),
+    };
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(recorded),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let claude_home = homes.path().join("claude");
+    let catalog = Arc::new(catalog);
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        Arc::clone(&catalog),
+        Some((claude_home.clone(), homes.path().join("codex"))),
+    )
+    .await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .manager
+        .native_subagents(&parent)
+        .await
+        .expect("journal")
+        .is_empty()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Claude's own record of the subagent, echoing the value in its prompt
+    // and in a tool's input.
+    let folder = claude_home
+        .join("projects")
+        .join("some-project")
+        .join("sess-secret")
+        .join("subagents");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let file = folder.join("agent-agent_secret.jsonl");
+    // Written now, while the daemon runs; a moment ahead, so the copy made
+    // at the read is of text written after anything that stopped being
+    // masked before it.
+    let line = |kind: &str, content: Value| {
+        json!({
+            "type": kind,
+            "agentId": "agent_secret",
+            "isSidechain": true,
+            "message": {"role": kind, "id": format!("msg_{kind}"), "content": content},
+            "timestamp": (chrono::Utc::now() + chrono::TimeDelta::seconds(1)).to_rfc3339(),
+        })
+        .to_string()
+    };
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            line("user", json!(format!("deploy with {secret}"))),
+            line(
+                "assistant",
+                json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                        "input": {"command": format!("deploy --key {secret}")}}])
+            ),
+        ),
+    )
+    .expect("transcript");
+    let read = |after: Option<u64>| read_transcript(&daemon, &parent, "agent_secret", after);
+    let first = read(None).await;
+    assert!(first.found, "{first:?}");
+    assert!(!first.entries.is_empty(), "{first:?}");
+    let shown = serde_json::to_string(&first).expect("json");
+    assert!(
+        !shown.contains(&secret),
+        "the first read showed it: {shown}"
+    );
+    assert!(shown.contains("[redacted]"), "{shown}");
+
+    // The harness writes on; the next read carries on from the cached file.
+    let mut more = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .expect("append");
+    use std::io::Write as _;
+    writeln!(
+        more,
+        "{}",
+        line(
+            "assistant",
+            json!([{"type": "text", "text": format!("done, the key was {secret}")}])
+        )
+    )
+    .expect("write");
+    drop(more);
+    let next = read(Some(first.cursor)).await;
+    assert!(next.partial, "{next:?}");
+    assert!(!next.entries.is_empty(), "{next:?}");
+    let shown = serde_json::to_string(&next).expect("json");
+    assert!(!shown.contains(&secret), "the next read showed it: {shown}");
+
+    // The harness writes once more, and the process holding the value ends
+    // before anyone reads it.
+    let mut more = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .expect("append");
+    writeln!(
+        more,
+        "{}",
+        json!({
+            "type": "assistant",
+            "agentId": "agent_secret",
+            "isSidechain": true,
+            "message": {"role": "assistant", "id": "msg_last", "content": [{"type": "tool_use",
+                        "id": "toolu_2", "name": "Bash",
+                        "input": {"command": format!("verify --key {secret}")}}]},
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+    )
+    .expect("write");
+    drop(more);
+    drop(held);
+    let check = |transcript: &rein_protocol::NativeSubagentTranscript, when: &str| {
+        let shown = serde_json::to_string(transcript).expect("json");
+        assert!(!shown.contains(&secret), "{when}: {shown}");
+        assert!(
+            shown.contains("[redacted]"),
+            "{when}, the kept copy: {shown}"
+        );
+        assert!(
+            transcript.entries.iter().any(|entry| entry.withheld),
+            "{when}, the entry read only after: {shown}"
+        );
+    };
+    check(&read(None).await, "after the process ended");
+
+    // And after a restart.
+    daemon.stop().await;
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        catalog,
+        Some((claude_home.clone(), homes.path().join("codex"))),
+    )
+    .await;
+    check(
+        &read_transcript(&daemon, &parent, "agent_secret", None).await,
+        "after a restart",
+    );
+    daemon.stop().await;
+}
+
+/// GPT P0 + Opus P2 r6: a running harness subagent's transcript is copied,
+/// scrubbed, as its updates are journaled while the family's mask is live,
+/// not only when someone opens it. Nobody reads it, the 1Password process
+/// holding the value ends and the daemon restarts: every step is then shown
+/// from those copies, scrubbed, and none is withheld.
+#[tokio::test]
+async fn an_unread_native_transcript_is_shown_scrubbed_after_its_mask_ends() {
+    let secret = ["un", &"T5x".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let running = rein_protocol::NativeSubagent {
+        task_id: "agent_unread".into(),
+        tool_call_id: None,
+        title: "Deploy".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: false,
+        depth: 1,
+        parent_task_id: None,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-unread".into()),
+    };
+    let (fake, injector) = FakeHarness::with_events(vec![
+        HarnessEvent::NativeSubagent {
+            subagent: Box::new(running.clone()),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ])
+    .with_event_injector();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(fake));
+    let catalog = Arc::new(catalog);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let claude_home = homes.path().join("claude");
+    let codex_home = homes.path().join("codex");
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        Arc::clone(&catalog),
+        Some((claude_home.clone(), codex_home.clone())),
+    )
+    .await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = create_parent(&daemon, workspace.path()).await;
+    // The first update's copy found no file yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.manager.native_copies_made() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never copied");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Claude writes the subagent's steps, echoing the value; a moment ahead,
+    // so they are newer than anything another test stopped masking.
+    let folder = claude_home
+        .join("projects")
+        .join("some-project")
+        .join("sess-unread")
+        .join("subagents");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let at = (chrono::Utc::now() + chrono::TimeDelta::seconds(1)).to_rfc3339();
+    let line = |kind: &str, id: &str, content: Value| {
+        json!({
+            "type": kind,
+            "agentId": "agent_unread",
+            "isSidechain": true,
+            "message": {"role": kind, "id": id, "content": content},
+            "timestamp": at,
+        })
+        .to_string()
+    };
+    std::fs::write(
+        folder.join("agent-agent_unread.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            line("user", "msg_u", json!(format!("deploy with {secret}"))),
+            line(
+                "assistant",
+                "msg_a",
+                json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                        "input": {"command": format!("deploy --key {secret}")}}])
+            ),
+            line(
+                "assistant",
+                "msg_b",
+                json!([{"type": "text", "text": "all done"}])
+            ),
+        ),
+    )
+    .expect("transcript");
+    // The subagent reports progress; nobody opens its transcript.
+    let made = daemon.manager.native_copies_made();
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            status: rein_protocol::NativeSubagentStatus::Completed,
+            ..running
+        }),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.manager.native_copies_made() <= made {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the update was never copied"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // The value stops being masked, and the daemon restarts.
+    drop(held);
+    daemon.stop().await;
+    let daemon = boot_in_with(
+        dir.path().to_path_buf(),
+        catalog,
+        Some((claude_home, codex_home)),
+    )
+    .await;
+    let transcript = read_transcript(&daemon, &parent, "agent_unread", None).await;
+    let shown = serde_json::to_string(&transcript).expect("json");
+    assert!(transcript.found, "{shown}");
+    assert_eq!(transcript.entries.len(), 3, "{shown}");
+    assert!(
+        transcript.entries.iter().all(|entry| !entry.withheld),
+        "a step copied while masked was withheld: {shown}"
+    );
+    assert!(!shown.contains(&secret), "{shown}");
+    assert!(shown.contains("[redacted]"), "{shown}");
+    assert!(shown.contains("all done"), "{shown}");
+    daemon.stop().await;
+}
+
+/// A follow-up's result is that run's own: an answer of nothing when the
+/// run said nothing, and only the run's usage, never the run before's.
+#[tokio::test]
+async fn a_follow_up_result_is_only_that_runs() {
+    let first = vec![
+        HarnessEvent::TextDelta {
+            text: "first answer".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Usage::default()
+            },
+        },
+    ];
+    let quiet = vec![HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Usage::default()
+        },
+    }];
+    let daemon = boot_with_catalog(catalog_with_child(
+        FakeHarness::with_session_scripts(vec![first, quiet]).with_kind(HarnessKind::Codex),
+    ))
+    .await;
+    let repo = git_repo();
+    let parent = create_parent(&daemon, repo.path()).await;
+    let hub = HubClient::new(&daemon, &parent);
+    let id = subagent_id(
+        &hub.spawn(json!({"task": "answer", "harness": "codex"}))
+            .await,
+    );
+    let done = daemon
+        .subagents
+        .wait(&id, Duration::from_secs(10))
+        .await
+        .expect("first run");
+    let result = done.result.expect("a result");
+    assert_eq!(result.text, "first answer");
+
+    daemon
+        .subagents
+        .follow_up(&id, "now only use tools", None)
+        .await
+        .expect("follow up");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        let view = daemon.subagents.get(&id).await.expect("record");
+        if view.is_terminal() {
+            break view;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{view:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let result = again.result.expect("a result");
+    assert_eq!(result.text, "", "the run said nothing: {result:?}");
+    assert!(
+        result.usage.input_tokens < 100 && result.usage.output_tokens < 50,
+        "only the follow-up's usage: {:?}",
+        result.usage
+    );
+    daemon.stop().await;
 }
 
 async fn parent_usage(

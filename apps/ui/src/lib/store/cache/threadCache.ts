@@ -196,6 +196,19 @@ function savedItem(item: TurnItem): TurnItem {
             ? ""
             : redactSecrets(item.prompt),
         options: item.options.map((option) => ({ ...option, label: redactSecrets(option.label) })),
+        questions: (item.questions ?? []).map((question) => ({
+          ...question,
+          id: redactSecrets(question.id),
+          header: question.header === null ? null : redactSecrets(question.header),
+          question: redactSecrets(question.question),
+          options: question.options.map((option) => ({
+            // The opaque id (`q1.o1`) a pick answers with: without it a
+            // masked label would answer as the literal "[redacted]".
+            ...(option.id === undefined ? {} : { id: redactSecrets(option.id) }),
+            label: redactSecrets(option.label),
+            description: option.description === null ? null : redactSecrets(option.description),
+          })),
+        })),
       };
     case "error":
       return {
@@ -205,6 +218,19 @@ function savedItem(item: TurnItem): TurnItem {
       };
     case "delegated":
       return { ...item, task: redactSecrets(item.task) };
+    case "native_subagent":
+      // The prompt and report can quote anything; the saved copy keeps the
+      // row (title, status, timing) and drops them.
+      return {
+        ...item,
+        subagent: {
+          ...item.subagent,
+          title: redactSecrets(item.subagent.title),
+          prompt: null,
+          summary: null,
+          activity: item.subagent.activity === null ? null : redactSecrets(item.subagent.activity),
+        },
+      };
     case "plan":
       return {
         ...item,

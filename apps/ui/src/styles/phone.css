@@ -471,3 +471,50 @@
     padding: 0 10px;
   }
 }
+
+@media (max-width: 639px) {
+  /* A subagent row's actions in the phone sheet (open, stop, review): they
+     wrap under each other instead of running past a nested row's edge, and
+     each takes the width its label needs, so Spanish fits as English does. */
+  .q-ph-sa-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .q-ph-sa-acts > .q-btn {
+    flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A "Delegated …" line in the timeline: the title keeps the first line and
+     the status, model and time go under it, so the title is not cut to a
+     word while the meta takes the row. */
+  .q-sub-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 10px;
+    row-gap: 2px;
+    height: auto;
+    min-height: 32px;
+    padding: 6px 10px;
+  }
+  .q-sub-row > :first-child {
+    grid-row: 1 / 3;
+  }
+  .q-sub-row > .t {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .q-sub-row > .q-sub-row-meta {
+    grid-column: 2;
+    grid-row: 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-sub-row > .q-btn {
+    grid-column: 3;
+    grid-row: 1 / 3;
+  }
+}

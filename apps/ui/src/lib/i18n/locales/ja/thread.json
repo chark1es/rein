@@ -161,12 +161,16 @@
     "label": "承認リクエスト",
     "theHost": "ホスト",
     "agent": "エージェント",
+    "fromSubagent": "サブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamed": "サブエージェントからの確認",
+    "fromSubagentOn": "{{computer}} のサブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamedOn": "{{computer}} のサブエージェントからの確認",
     "wants": {
       "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
       "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
       "permission": "{{host}} の {{harness}} が権限の使用を求めています",
-      "plan": "{{host}} の {{harness}} がプランの確認を求めています",
-      "question": "{{host}} の {{harness}} が質問への回答を求めています",
+      "plan": "{{host}} の {{harness}} がプランを書き終えました。確認してください",
+      "question": "{{host}} の {{harness}} から質問があります",
       "commandShort": "{{host}} の {{harness}} が実行を求めています"
     },
     "more_other": "他 {{count, number}} 件",
@@ -177,6 +181,14 @@
     "deny": "拒否",
     "approve": "承認",
     "approving": "承認中…",
+    "ownAnswer": "または自分の言葉で回答",
+    "typeAnswer": "回答を入力",
+    "answerTo": "回答: {{question}}",
+    "planFeedback": "変更してほしい点(任意)",
+    "skip": "スキップ",
+    "keepPlanning": "計画を続ける",
+    "sendAnswer": "回答を送信",
+    "approvePlan": "プランを承認",
     "phone": {
       "details": "詳細",
       "review": "確認",
@@ -358,6 +370,27 @@
     "emptyBody": "{{harness}} がサブエージェントに作業を渡すと、実行場所、予算、何を待っているかとともにここに表示されます。",
     "parent": "親",
     "avatar": "サブエージェント",
+    "finished_other": "完了済み · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "状態",
+        "starting": "起動中",
+        "running": "実行中",
+        "waiting": "承認が必要",
+        "scheduled": "スケジュール済み",
+        "completed": "完了",
+        "failed": "失敗",
+        "stopped": "停止済み"
+      },
+      "toolUses_other": "ツール呼び出し {{count, number}} 回",
+      "background": "バックグラウンド",
+      "foreground": "フォアグラウンド",
+      "type": "種類",
+      "approvals": "このスレッドで確認",
+      "task": "タスク",
+      "report": "報告",
+      "stop": "サブエージェントを停止"
+    },
     "details": {
       "runsOn": "実行場所",
       "model": "モデル",
@@ -393,7 +426,40 @@
       "delegated": "{{harness}} に委任しました。",
       "delegateFailed": "委任できませんでした。",
       "cancelled": "サブエージェントをキャンセルしました。",
-      "cancelFailed": "キャンセルできませんでした。"
+      "cancelFailed": "キャンセルできませんでした。",
+      "stopped": "サブエージェントを停止しました。",
+      "stopFailed": "サブエージェントを停止できませんでした。",
+      "notConnected": "{{name}} に接続していません。",
+      "followUpSent": "フォローアップを送信しました。",
+      "followUpFailed": "フォローアップを送信できませんでした。"
+    },
+    "stopRow": "{{name}} を停止",
+    "liveLabel": "作業中のサブエージェント",
+    "finishedLabel": "完了したサブエージェント",
+    "hover": {
+      "now": "現在"
+    },
+    "transcript": {
+      "open": "記録を開く",
+      "label": "{{name}} の記録",
+      "back": "サブエージェント",
+      "loading": "記録を読み込み中",
+      "failed": "記録を読み込めませんでした",
+      "starting": "サブエージェントはまだ何も書いていません。",
+      "missing": "ハーネスにこのサブエージェントの記録が残っていません。",
+      "withheld": "非表示: このステップには、もうマスクされていないシークレットが含まれている可能性があります。",
+      "truncated": "古いステップは省略しています。",
+      "empty": "まだありません。",
+      "unsupported": "OpenCode はまだサブエージェントの記録を rein と共有していません。行にはタスク、進捗、報告が残ります。"
+    },
+    "followUp": {
+      "label": "フォローアップ",
+      "placeholder": "次に何をさせますか？",
+      "send": "フォローアップを送信",
+      "native": "{{harness}} は自身のサブエージェントをスレッド内で実行します。追加の依頼はスレッドにメッセージしてください。"
+    },
+    "remote": {
+      "unreachable": "{{name}} に接続できません"
     }
   },
   "terminal": {

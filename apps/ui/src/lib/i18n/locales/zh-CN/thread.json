@@ -161,12 +161,16 @@
     "label": "审批请求",
     "theHost": "主机",
     "agent": "智能体",
+    "fromSubagent": "由子智能体“{{name}}”请求",
+    "fromSubagentUnnamed": "由子智能体请求",
+    "fromSubagentOn": "由 {{computer}} 上的子智能体“{{name}}”请求",
+    "fromSubagentUnnamedOn": "由 {{computer}} 上的子智能体请求",
     "wants": {
       "command": "{{host}} 上的 {{harness}} 想要运行命令",
       "file_change": "{{host}} 上的 {{harness}} 想要修改文件",
       "permission": "{{host}} 上的 {{harness}} 想要使用一项权限",
-      "plan": "{{host}} 上的 {{harness}} 想要审阅计划",
-      "question": "{{host}} 上的 {{harness}} 想要回答一个问题",
+      "plan": "{{host}} 上的 {{harness}} 已完成计划,请审阅",
+      "question": "{{host}} 上的 {{harness}} 有一个问题要问你",
       "commandShort": "{{host}} 上的 {{harness}} 想要运行"
     },
     "more_other": "另有 {{count, number}} 个",
@@ -177,6 +181,14 @@
     "deny": "拒绝",
     "approve": "批准",
     "approving": "正在批准…",
+    "ownAnswer": "或用你自己的话回答",
+    "typeAnswer": "输入你的回答",
+    "answerTo": "回答:{{question}}",
+    "planFeedback": "需要修改什么?(可选)",
+    "skip": "跳过",
+    "keepPlanning": "继续规划",
+    "sendAnswer": "发送回答",
+    "approvePlan": "批准计划",
     "phone": {
       "details": "详情",
       "review": "查看",
@@ -358,6 +370,27 @@
     "emptyBody": "当 {{harness}} 把工作交给子智能体时，它会显示在这里，包括运行位置、预算以及正在等待什么。",
     "parent": "父对话",
     "avatar": "子智能体",
+    "finished_other": "已完成 · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "状态",
+        "starting": "正在启动",
+        "running": "运行中",
+        "waiting": "需要批准",
+        "scheduled": "已计划",
+        "completed": "已完成",
+        "failed": "失败",
+        "stopped": "已停止"
+      },
+      "toolUses_other": "{{count, number}} 次工具调用",
+      "background": "在后台",
+      "foreground": "在前台",
+      "type": "类型",
+      "approvals": "在此线程中询问",
+      "task": "任务",
+      "report": "报告",
+      "stop": "停止子智能体"
+    },
     "details": {
       "runsOn": "运行于",
       "model": "模型",
@@ -393,7 +426,40 @@
       "delegated": "已委派给 {{harness}}。",
       "delegateFailed": "无法委派。",
       "cancelled": "子智能体已取消。",
-      "cancelFailed": "无法取消。"
+      "cancelFailed": "无法取消。",
+      "stopped": "子智能体已停止。",
+      "stopFailed": "无法停止子智能体。",
+      "notConnected": "未连接到 {{name}}。",
+      "followUpSent": "已发送后续消息。",
+      "followUpFailed": "无法发送后续消息。"
+    },
+    "stopRow": "停止 {{name}}",
+    "liveLabel": "工作中的子代理",
+    "finishedLabel": "已完成的子代理",
+    "hover": {
+      "now": "当前"
+    },
+    "transcript": {
+      "open": "打开记录",
+      "label": "{{name}} 的记录",
+      "back": "子代理",
+      "loading": "正在加载记录",
+      "failed": "无法读取记录",
+      "starting": "子代理还没有写出任何内容。",
+      "missing": "该工具已不再保留这个子代理的记录。",
+      "withheld": "已隐藏：此步骤可能包含已不再遮盖的密钥。",
+      "truncated": "较早的步骤已省略。",
+      "empty": "暂无内容。",
+      "unsupported": "OpenCode 尚未与 rein 共享其子代理的记录。该行仍保留其任务、进度和报告。"
+    },
+    "followUp": {
+      "label": "后续",
+      "placeholder": "接下来让它做什么？",
+      "send": "发送后续消息",
+      "native": "{{harness}} 在线程内运行它自己的子代理；如需更多，请在线程中发送消息。"
+    },
+    "remote": {
+      "unreachable": "无法连接 {{name}}"
     }
   },
   "terminal": {

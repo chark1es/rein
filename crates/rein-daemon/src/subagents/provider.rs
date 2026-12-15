@@ -18,7 +18,7 @@ use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
 use rein_protocol::{
-    HarnessKind, SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentId,
+    HarnessKind, HostId, SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentId,
     SubagentIsolation, SubagentView, ThreadId,
 };
 use serde_json::{Value, json};
@@ -56,13 +56,50 @@ impl ToolProvider for SubagentProvider {
         // Delegation only makes sense for a thread-scoped harness session;
         // a CLI client testing tools can still see the definitions.
         let _ = scope;
+        let computers = self.manager().computers();
+        let host_description = if computers.is_empty() {
+            "Another computer on this account to run the child on, by name or host id. \
+             Omit it (or name this computer) to run here. No other computer is linked right now."
+                .to_owned()
+        } else {
+            format!(
+                "Another computer on this account to run the child on, by host id or name (an \
+                 exact id wins; a name two computers share is refused); omit it, or name this \
+                 computer, to run here. The child runs there as a thread of its own, in that \
+                 computer's checkout of this repository when it has one. Computers: {}.",
+                computers
+                    .iter()
+                    .map(|(name, host, online)| format!(
+                        "{name} ({host}, {})",
+                        if *online { "online" } else { "offline" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         vec![
+            read_only_tool(
+                "subagent_capabilities",
+                "List what spawn_subagent can run: this computer and each of the account's other \
+                 computers (reachable or not), their installed harnesses, and each harness's \
+                 models with the effort levels and fast tier they take, from the harnesses' own \
+                 lists. Call it before choosing a harness, model, effort or computer other than \
+                 your own. Every child runs in this thread's permission mode.",
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            ),
             tool(
                 "spawn_subagent",
-                "Delegate a task to a child thread on any harness this daemon can run. \
-                 Returns immediately with the subagent id; poll get_subagent_result for \
-                 the handoff. The child inherits this thread's approval policy and its \
-                 approvals appear on this thread.",
+                "Start one child agent with only `task`; it does not see this conversation. \
+                 Choose its harness, model, effort, fast tier, computer and isolation, or leave \
+                 them out for the defaults; call subagent_capabilities first for anything other \
+                 than your own harness and model. Separate checkout per child: \
+                 isolation 'worktree'. It runs in this thread's permission mode, and its \
+                 approvals appear on this thread. Returns at once with the subagent id; \
+                 get_subagent_result waits for its result.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -77,7 +114,23 @@ impl ToolProvider for SubagentProvider {
                         },
                         "model": {
                             "type": "string",
-                            "description": "Model slug for the child; omit it to use this thread's model (on this thread's harness; another harness runs its own default). `default` runs the harness's own default model."
+                            "description": "A model id from subagent_capabilities for that harness and computer; omit it to use this thread's model (on this computer and this thread's harness; another harness here runs its own default, and another computer runs its own default). `default` runs the harness's own default model."
+                        },
+                        "effort": {
+                            "type": "string",
+                            "description": "Reasoning effort, one of the model's levels in subagent_capabilities; omit it for this thread's (on this thread's harness; on another computer only when you name a model other than `default`) or the harness's default."
+                        },
+                        "fast": {
+                            "type": "boolean",
+                            "description": "The harness's fast tier, where subagent_capabilities does not say the model lacks it; omit it for this thread's setting (on this thread's harness; on another computer only when you name a model other than `default`) or off."
+                        },
+                        "host": {
+                            "type": "string",
+                            "description": host_description
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "description": "With host: a project's name or path on that computer to run in, or \":new\" for a new folder there. Without it the child runs in that computer's checkout of this repository, else in a new folder there."
                         },
                         "isolation": {
                             "type": "string",
@@ -110,7 +163,8 @@ impl ToolProvider for SubagentProvider {
             ),
             read_only_tool(
                 "get_subagent_status",
-                "Read one subagent's state, budget counters and last activity. Returns immediately.",
+                "Read one subagent you started: its state, budget counters, last activity and, \
+                 once it finished, its result. Returns at once; use get_subagent_result to wait.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -122,9 +176,10 @@ impl ToolProvider for SubagentProvider {
             ),
             read_only_tool(
                 "get_subagent_result",
-                "Wait up to wait_secs for a subagent to finish, then return its result text, \
-                 usage and changed files. When it is still running the answer says so; call \
-                 again to keep waiting.",
+                "Wait up to wait_secs for a subagent you started to finish, then return its \
+                 handoff: result text, usage and changed files. A question or approval it raises \
+                 shows on this thread for the person. A timed-out wait says wait_timed_out and \
+                 does not stop the child; call again to keep waiting.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -142,13 +197,32 @@ impl ToolProvider for SubagentProvider {
             ),
             tool(
                 "cancel_subagent",
-                "Cancel a running subagent, interrupt its turn and delete its worktree branch.",
+                "Stop one subagent you started: interrupt its turn, stop it on its computer and \
+                 delete its worktree branch. A finished subagent keeps its result.",
                 json!({
                     "type": "object",
                     "properties": {
                         "subagent_id": {"type": "string", "description": "Id returned by spawn_subagent."}
                     },
                     "required": ["subagent_id"],
+                    "additionalProperties": false
+                }),
+            ),
+            tool(
+                "follow_up_subagent",
+                "Send a finished subagent a follow-up message. Its thread continues where it \
+                 stopped, with a fresh budget, on the same harness and computer; poll \
+                 get_subagent_result for the new answer. Fails while it is still working.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "subagent_id": {"type": "string", "description": "Id returned by spawn_subagent."},
+                        "message": {
+                            "type": "string",
+                            "description": "What the subagent should do next. It remembers its own conversation, not this one."
+                        }
+                    },
+                    "required": ["subagent_id", "message"],
                     "additionalProperties": false
                 }),
             ),
@@ -178,6 +252,76 @@ impl ToolProvider for SubagentProvider {
         context.check_cancelled()?;
         let parent = caller_thread(context)?;
         match tool {
+            "subagent_capabilities" => {
+                let parent_meta = self.manager.inner.threads.thread_meta(&parent).await;
+                let computers = self.manager().capabilities().await;
+                let parent_json = parent_meta.as_ref().map(|meta| {
+                    json!({
+                        "thread_id": parent,
+                        "harness": meta.harness.slug(),
+                        "model": meta.model,
+                        "effort": meta.reasoning_effort,
+                        "fast": meta.fast,
+                        "runtime_mode": meta.runtime_mode,
+                        "host": meta.host,
+                    })
+                });
+                let structured = json!({
+                    "parent": parent_json,
+                    "runtime_mode": parent_meta.as_ref().map(|meta| meta.runtime_mode),
+                    "computers": computers,
+                });
+                let mut lines = vec![format!(
+                    "Children run in this thread's permission mode ({}).",
+                    parent_meta
+                        .as_ref()
+                        .map(|meta| format!("{:?}", meta.runtime_mode))
+                        .unwrap_or_else(|| "unknown".into())
+                )];
+                for computer in &computers {
+                    let place = if computer.here {
+                        "this computer".to_owned()
+                    } else {
+                        format!("{} (host {})", computer.name, computer.host)
+                    };
+                    if !computer.reachable {
+                        lines.push(format!(
+                            "{place}: not reachable now ({})",
+                            computer.error.as_deref().unwrap_or("no answer")
+                        ));
+                        continue;
+                    }
+                    for harness in &computer.harnesses {
+                        let models: Vec<String> = harness
+                            .models
+                            .iter()
+                            .map(|model| {
+                                let mut text = model.id.clone();
+                                if model.default {
+                                    text.push_str(" (default)");
+                                }
+                                if !model.efforts.is_empty() {
+                                    text.push_str(&format!(" effort: {}", model.efforts.join("/")));
+                                }
+                                if model.fast == Some(true) {
+                                    text.push_str(" fast");
+                                }
+                                text
+                            })
+                            .collect();
+                        lines.push(format!(
+                            "{place} · {}: {}",
+                            harness.harness,
+                            if models.is_empty() {
+                                format!("models {}", harness.models_status)
+                            } else {
+                                models.join(", ")
+                            }
+                        ));
+                    }
+                }
+                Ok(result_with(structured, lines.join("\n"), false))
+            }
             "spawn_subagent" => {
                 let request = spawn_request(&parent, &arguments)?;
                 let view = self
@@ -225,6 +369,30 @@ impl ToolProvider for SubagentProvider {
                 ensure_parent(&existing, &parent)?;
                 let view = self.manager().cancel(&id).await.map_err(to_tool_error)?;
                 Ok(view_result(&view, "cancelled"))
+            }
+            "follow_up_subagent" => {
+                let id = subagent_id(&arguments)?;
+                let message = arguments
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .ok_or_else(|| {
+                        ToolError::invalid("follow_up_subagent requires a non-empty \"message\"")
+                    })?
+                    .to_owned();
+                let existing = self
+                    .manager()
+                    .get(&id)
+                    .await
+                    .ok_or_else(|| not_found(&id))?;
+                ensure_parent(&existing, &parent)?;
+                let view = self
+                    .manager()
+                    .follow_up(&id, &message, Some(context.admission.clone()))
+                    .await
+                    .map_err(to_tool_error)?;
+                Ok(view_result(&view, "following up"))
             }
             "list_subagents" => {
                 let include_finished = arguments
@@ -281,6 +449,21 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let host = text("host").map(HostId::new);
+    let workspace = text("workspace");
+    if workspace.is_some() && host.is_none() {
+        return Err(ToolError::invalid(
+            "workspace names a folder on another computer; pass host too",
+        ));
+    }
     let isolation = match arguments.get("isolation").and_then(Value::as_str) {
         None | Some("shared") => SubagentIsolation::Shared,
         Some("worktree") => SubagentIsolation::Worktree,
@@ -290,12 +473,20 @@ fn spawn_request(parent: &ThreadId, arguments: &Value) -> Result<SpawnSubagentRe
             )));
         }
     };
+    let fast = match arguments.get("fast") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(fast)) => Some(*fast),
+        Some(_) => return Err(ToolError::invalid("fast must be true or false")),
+    };
     Ok(SpawnSubagentRequest {
         parent_thread: parent.clone(),
         task,
         harness,
-        host: None,
+        host,
+        workspace,
         model,
+        reasoning_effort: text("effort"),
+        fast,
         isolation,
         context: parse_context(arguments.get("context"))?,
         budget: parse_budget(arguments.get("budget"))?,
@@ -470,7 +661,12 @@ fn views_result(views: &[SubagentView]) -> CallToolResult {
 }
 
 fn result_view(view: &SubagentView) -> CallToolResult {
-    let structured = json!({ "subagent": view });
+    // As T3 Code's wait: a timed-out wait says so, and the child keeps going.
+    let structured = json!({
+        "subagent": view,
+        "wait_timed_out": !view.is_terminal(),
+        "result": view.result,
+    });
     let text = match view.result.as_ref() {
         Some(result) if view.state == rein_protocol::SubagentState::Completed => {
             if result.text.trim().is_empty() {
@@ -490,7 +686,8 @@ fn result_view(view: &SubagentView) -> CallToolResult {
             view.subagent_id, view.state
         ),
         None => format!(
-            "{} is still {:?}; call get_subagent_result again to keep waiting",
+            "{} is still {:?}; the wait timed out and it keeps running. Do other work, or call \
+             get_subagent_result again to keep waiting",
             view.subagent_id, view.state
         ),
     };

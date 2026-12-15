@@ -12624,6 +12624,553 @@ keys) is a modifier-only gesture rein's keyboard rule does not allow, so rein de
   chord, the portal's answer and effective chord, the second-launch flag, the PNG encoder); every
   native capture path still needs a device test on macOS, Windows, GNOME and KDE.
 
+## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
+
+**Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
+Amended by [ADR-156](#adr-156-every-harness-subagent-is-tracked-opened-and-asked-for-like-t3-code)
+(the prompt-only tools are on; transcripts, Codex and OpenCode subagents, hover cards).
+
+**Problem.** A thread asked Claude to "have an Opus subagent make" a page. The subagent's `Write`
+came back at once as `claude did not have permission to use Write: Claude requested permissions to
+write to C:\Users\…\index.html, but you haven't granted it yet`, shown as a failed turn with
+"Inspect the thread and retry when ready". The person was never asked. Separately, the Subagents
+tab listed only children rein spawned itself, so Claude's own subagents (the `Agent` tool) never
+appeared there at all.
+
+**What the CLI does** (probed against Claude Code 2.1.346 with a tiny stream-json session; the
+user's own session log confirms the same shape: a foreground `Agent` call with `model: "opus"`
+in `default` mode):
+
+- rein started `claude -p` with no permission-prompt handler. ADR-005 meant to configure an MCP
+  `approval_prompt` tool on the hub, but the hub never exposed one, so in print mode *every*
+  prompt, the root agent's and every subagent's, was auto-denied. The CLI reports the refusal as a
+  `system` frame with subtype `permission_denied` (`tool_name`, `tool_use_id`, `agent_id`,
+  `message`), and the adapter turned that frame into a turn error.
+- With `--permission-prompt-tool stdio` (the SDK control channel the Agent SDK and T3 Code use)
+  the CLI writes `{"type":"control_request","request":{"subtype":"can_use_tool", "tool_name",
+  "input", "tool_use_id", "description", "permission_suggestions", "agent_id"}}` and waits for a
+  `control_response` with the same `request_id`: `{"behavior":"allow","updatedInput":…}` or
+  `{"behavior":"deny","message":…}`. Foreground and background subagents both ask there, named by
+  `agent_id`; the `Agent` tool defaults to background in this CLI. A deny reaches the subagent as an
+  ordinary tool error and it carries on.
+- A Stop (`interrupt`) or `stop_task {task_id}` makes the CLI withdraw open prompts with
+  `{"type":"control_cancel_request","request_id"}`; `stop_task` ends the subagent with a
+  `task_notification` of status `stopped`.
+- A subagent's life is in `system` frames: `task_started` (`task_id` = agent id, the launching
+  `tool_use_id`, `description`, `subagent_type`, `is_backgrounded`, `spawn_depth`, `prompt`),
+  `task_progress` (`description`, `usage.total_tokens`, `usage.tool_uses`), `task_updated`
+  (`patch.status` `completed` / `failed` / `killed`) and `task_notification` (final `status`,
+  `summary`). Its own assistant frames carry `agent_id`, so its model and any nested `Agent` launch
+  can be attributed.
+- With a prompt handler the CLI also offers `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`,
+  which it leaves out without one.
+
+### Decision
+
+**Claude sessions answer prompts over stdio.** The adapter always passes
+`--permission-prompt-tool stdio` (unless `REIN_CLAUDE_PERMISSION_PROMPT_TOOL` names another
+handler) and `--disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode`, so the agent keeps the
+tool set it had. Each `can_use_tool` becomes `HarnessEvent::ApprovalRequested` with
+`native_subagent: Some(agent_id)` when a subagent asks; `respond_approval` writes the answer
+(approve sends the input back unchanged, deny tells the agent the person refused, cancel also
+interrupts). The thread's runtime mode still decides what asks at all: full access
+(`bypassPermissions`) and accept-edits never ask for what they allow. In plan mode the adapter
+refuses a file change itself, without a card, so plan mode still blocks edits.
+
+**A subagent's request is the parent thread's card, and the subagent waits.** The request already
+arrives on the parent's session, so the daemon raises it on the parent thread like any approval;
+`Event::ApprovalRequested` gains an optional `native_subagent` (left out when empty, optional in
+TypeScript) and the card, desktop and phone, says "Asked by subagent “…”". rein's own child-thread
+subagents were already mirrored onto the parent with `subagent_id`; the card now names them too.
+`HarnessEvent::ApprovalWithdrawn` takes a withdrawn card down everywhere (and its parent mirror).
+
+**A denial is never a failed turn.** `permission_denied` no longer becomes an error row: the tool
+row reads Denied with the CLI's reason, which is where that outcome belongs.
+
+**Claude's own subagents are tracked and journaled.** The adapter turns the `task_*` frames into
+`NativeSubagent` views (status `running` / `awaiting_approval` / `completed` / `failed` /
+`stopped`, title, prompt, type, model, background, depth and parent for nesting, timing, tool
+uses, tokens, final report). The daemon journals each change on the thread as
+`native_subagent_updated`, keyed to the turn the subagent started in, so the list survives a
+reload and a daemon restart. `SubagentRequest::StopNativeSubagent { thread_id, task_id }` stops
+one through `stop_task` (Approve scope, like `CancelSubagent`).
+
+**The Subagents tab lists every subagent, the way T3 Code's panel does.** One row type covers
+rein's children and Claude's subagents. Live and waiting rows come first, newest first, each with
+its nested subagents under it; a finished parent of live work stays with the live rows. Finished
+rows fold under "Finished · N", closed by default. A row shows its status, model, elapsed time and
+what it is doing; a waiting row is marked and counted in the tab badge. Selecting a Claude
+subagent shows its task, report and a Stop; selecting rein's child keeps its details and Open
+thread. A harness subagent the stream left running reads as stopped once its session can no longer
+run it (no open turn and no background task with its id), so a restart never leaves one running
+forever. The phone sheet lists the same rows flat, with the same fold.
+
+**Each subagent has one line in the conversation where it was launched.** A Claude subagent's line
+takes the place of the `Agent` tool call that started it; rein's `Delegated` line uses the same
+row. The line shows the status, model and elapsed time, and Open shows the row in the Subagents
+tab.
+
+### Consequences
+
+- Approval-required Claude threads now really ask, for the root agent too, where before every
+  prompt was silently refused. Threads in full access or accept-edits see no new cards for what
+  those modes allow.
+- `AskUserQuestion` and the plan tools stay off for Claude until rein answers them.
+- Left out from T3 Code for now: a Claude subagent's own transcript (T3 opens it as a linked child
+  thread; rein shows its task and final report, and its tool calls stay inside the CLI), workflow
+  groups, and Codex's collab/`spawn_agent` subagents (the Codex stream already shows them as tool
+  rows; they are not yet rows of the tab).
+- The stdio protocol is undocumented outside the SDK. It is the one the SDK and T3 Code depend
+  on; the adapter tests pin the frames this ADR lists.
+
+## ADR-156: Every harness subagent is tracked, opened and asked for like T3 Code
+
+**Status:** Accepted (2026-12-13). Amends ADR-155 and ADR-005.
+
+**Problem.** ADR-155 left gaps against T3 Code: a Claude subagent's own work could not be opened;
+Codex's and OpenCode's subagents never became rows; Claude's `AskUserQuestion` and plan tools were
+switched off; rows had no hover details or stop; and a subagent the session left "running" was only
+corrected by the UI.
+
+**What the harnesses do** (real CLI probes, logs in the implementer's cache):
+
+- **Claude Code 2.1.346.** Each subagent's transcript is written as it works to
+  `<config>/projects/<project>/<session>/subagents/agent-<agent id>.jsonl` (with a `.meta.json`),
+  in the stream's own `assistant` / `user` frame shape, and is kept after the session ends. T3 Code
+  reads the same file through the SDK's `getSubagentMessages`. The live stream only carries a
+  subagent's tool calls; its text needs `--forward-subagent-text`.
+  `AskUserQuestion` asks over `can_use_tool` with `{questions: [{question, header, options:
+  [{label, description}], multiSelect}]}`; the answer is `allow` with `updatedInput` plus
+  `answers: {<question text>: "<answer>"}`, and a free-text answer is taken verbatim.
+  `ExitPlanMode` asks with `{plan, planFilePath}`: `allow` moves the CLI to `default`, and
+  `allow` with `updatedPermissions: [{type: "setMode", mode, destination: "session"}]` moves it to
+  that mode; `deny` with a message keeps it planning and the model revises. `EnterPlanMode` does
+  not ask at all; the CLI reports `system` `status` `permissionMode: "plan"`.
+- **Codex 0.177.3.** `spawn_agent` shows on the parent as a `subAgentActivity` item (`kind:
+  "started"`, `agentThreadId`, `agentPath`, `model`), `kind: "completed"` / `"interrupted"` when the
+  child's turn ends; `wait` and the other collaboration tools are `collabAgentToolCall` items with
+  `agentsStates`. The child thread's own notifications (`turn/*`, `item/*`, deltas, token usage)
+  arrive on the same stdout tagged with the child's `threadId`; rein fed them to the parent's
+  parser, so a child's reply and its `turn/completed` leaked into the parent's turn. The child's
+  rollout (`sessions/YYYY/MM/DD/rollout-*-<thread id>.jsonl`) holds its `item_completed` events;
+  its task prompt is encrypted there.
+- **OpenCode 2.5.1.** The `subagent` tool starts a child session: `session.created` with
+  `parentID`, `experimental.job.updated` `{kind: "subagent", childSessionID, status, title,
+  agent}`, the launch's `session.tool.progress` naming the child, and the child's own events on the
+  same event stream. The parser adopted every `sessionID` it saw, so a subagent could take over the
+  thread's session id. OpenCode keeps no transcript file rein can read.
+- **ACP** has no standard subagent notion; nothing to map.
+
+### Decision
+
+**Claude's `AskUserQuestion` and plan tools are on.** `--disallowedTools` is gone.
+`AskUserQuestion` becomes a `question` card: `ApprovalRequested` (harness and wire) gains
+`questions: Vec<ApprovalQuestion>` (`id`, `header`, `question`, `options` with an `id`, a label
+and a description, `multi_select`; left out when empty). Both ids are opaque: a question is `q1`,
+`q2`, … by its place, and a suggestion is `q1.o1`, `q1.o2`, …. Claude keys its answers by the
+question's own text, which the adapter keeps privately and never sends; a client never keys an
+answer by question text. The card shows each question with its suggestions as buttons and a
+field for the person's own words; a lone single-choice question is answered by one tap. The
+answer rides the existing `option_id`: a JSON object from question id to answer, where a picked
+suggestion is its id (a list for a multiple choice, with the person's own words alongside), or
+plain text for every question (Codex's request for input keeps working that way). The adapter
+maps each question id back to Claude's text and each suggestion id back to Claude's own label,
+for single and multiple choices alike, so a label shown masked on the card still answers with
+what Claude offered; anything else (the person's words, a label or a bare button id from an older
+client) goes as it is. Skip denies it
+and Claude carries on. `ExitPlanMode` becomes a `plan` card that renders the plan's Markdown, with
+**Approve plan** and **Keep planning** plus optional feedback, which goes back in the deny
+message. Approving hands the session back to the thread's own mode through `setMode` (accept-edits
+or full access; plan and approval-required let the CLI's `default` stand). `EnterPlanMode` is
+allowed, as T3 Code allows it, and the thread's mode does not change, as in T3 Code; the next
+prompt puts the thread's mode back when Claude is in plan mode and the thread is not (or the other
+way round). A subagent asking any of these asks on the parent's card, naming it.
+
+**A harness subagent's transcript opens read-only, from the harness's own record.**
+`SubagentRequest::GetNativeSubagentTranscript { thread_id, task_id, harness?, session_id?,
+started_at? }` (View scope) answers `NativeSubagentTranscript { entries: [{item, at}], found,
+truncated }`. The daemon reads, on the thread's computer, Claude's subagent transcript (found by
+session, by the working folder's project, or by the session in any project) through the same
+stream parser, or the Codex child rollout's `item_completed` events. Only ids of letters, digits,
+`-` and `_` are looked up; at most 16 MiB from the end and 600 entries are read. `NativeSubagent`
+gains `harness` and `session_id` so a subagent from an earlier session is still found. The Subagents
+tab opens it in place of the list (T3's side thread), from a row's **Open transcript** and from the
+conversation line's **Open**, using the thread's message and `ToolCard` rendering; it is read again
+every 1.5 s while the subagent works and stays readable after a reload. The phone sheet does the
+same. A file is the robust source: it is live, survives restarts, and needs no extra stream flag;
+the stream-only alternative would have needed `--forward-subagent-text` and journaling every child
+frame in the parent's log.
+
+**Codex and OpenCode subagents are native subagents too.** Each adapter routes a child's
+notifications away from the parent's parser into a tracker that reports `NativeSubagent` views:
+title (Codex's `agentPath`, OpenCode's description), prompt where the stream has it, model, status,
+nesting, activity, tool calls, tokens and the final reply as the report. A child's approval asks on
+the parent's card naming it (OpenCode's reply goes to the child session). Stop interrupts the
+child's turn (Codex `turn/interrupt` on the child thread, OpenCode `/session/<child>/interrupt`).
+Codex transcripts come from the child's rollout; OpenCode has none, and the tab says so.
+
+**Rows behave like T3 Code's.** Each row has a hover card (task, model and harness, status,
+elapsed, tokens and tool calls, what it is doing now, the report) on the row and the conversation
+line, a Stop action on live rows (shown on hover, on keyboard focus and always on touch; one stop
+at a time), indentation that grows to three levels, and list semantics for the live and finished
+groups.
+
+**The daemon writes the final record of an orphaned subagent.** It keeps each thread's working
+native subagents in memory; when the session that ran them is cleared (exit, crash, switch) each
+is written as `stopped` with its finish time in the thread's next append. After a daemon restart,
+a thread whose turn was interrupted reads its journal for subagents still marked working and writes
+them stopped with the interruption.
+
+### Consequences
+
+- Claude threads now get question and plan cards where before those tools did not exist.
+- Codex and OpenCode threads no longer mix a subagent's output into the parent's turn.
+- Left out: workflow groups (T3's workflow rows; rein has no workflows until
+  `chark1es/t3g-workflows`, ADR-152, lands, and the tab will group workflow members then);
+  OpenCode transcripts; a Codex subagent's task text (encrypted in its rollout); per-question
+  previews from T3's question form; opening a transcript in the main pane (rein shows it in the tab).
+- A Claude or Codex version that moves its transcript files shows "no transcript" rather than
+  failing; the adapter tests pin the shapes probed here.
+
+## ADR-157: A subagent can run on another of the account's computers, followed over the peer route
+
+**Status:** Accepted (2026-12-13). Amends ADR-038 and ADR-039; builds on ADR-037 and ADR-115.
+
+**Problem.** rein already ran a subagent on another *harness* (a Claude parent, a Codex child), but
+always on the parent's computer: `spawn_subagent` had no host argument, a request naming another
+host failed with `Unsupported`, and the Delegate dialog showed other hosts disabled. T3 Code lets a
+thread delegate to a linked environment: the child runs as a thread there, and the parent tracks
+it, waits on it, answers its questions and stops it like any other task. rein already keeps every
+computer of the account connected (ADR-115) and lists their threads together, so the missing piece
+was the daemon-to-daemon half.
+
+**Channel.** No second channel. ADR-037's peer-only Noise route `/secure-mcp` already connects the
+account's daemons: each one knows the others from rein-connect (`PeerDirectory`, the same list MCP
+sharing uses), pins their keys, reaches them directly, over the tailnet or through the relay
+(`RelayService::SecureMcp`), and admits only keys registered as peer daemons, resolving the caller's
+machine from its key and never from what it says. The route already dispatches on its first frame
+(MCP grants, MCP tunnel); a third handshake, `{"rein_subagents": "rein-subagents-1"}`, opens the
+subagent conversation, answered `{"ready": …}`. After that it carries small JSON requests
+(`spawn`, `get`, `cancel`, `respond`, `watch`, `follow_up`, `stop_nested`, each answered by `id`)
+and pushes (`updated` with the child's view and the subagents it runs itself, `approvals` with its
+full set of waiting hands, theirs included).
+
+### Decision
+
+**The child is an ordinary thread on the other computer; the parent's daemon keeps the record.**
+`spawn_subagent` (and `SpawnSubagentRequest.host`) names a computer by host id, rein-connect machine
+id or name; the tool's description lists the account's computers. The parent's daemon composes the
+first prompt (a files context is read there, from the parent's workspace, and sent as text within
+the same 128 KiB cap: the other computer never opens a path from this one), records the subagent
+(`SubagentView.remote`: machine id, name, `reachable`, `last_seen`) and asks the other daemon to
+start it under the same `SubagentId`. There the child is a top-level thread (no local parent, so it
+is listed and opens like any thread, and its approvals ask on it as always) whose supervisor record
+carries its `origin`. Repeating a spawn with the same id from the same computer answers with the
+child it already started.
+
+**The computer that runs the child enforces the policy (ADR-039).** It checks the harness is
+installed there, applies its own depth limit to the parent's reported depth, fills and enforces the
+budgets, picks the folder and makes the worktree, and checks the model, effort and fast tier
+against its own harnesses' lists. A computer only ever sees, stops or answers children it asked
+for itself; any other id reads as not found.
+
+**Permissions are inherited (the user's decision).** Every subagent runs in its parent thread's
+permission mode, full access included: rein's own children here and on another computer, and the
+harness's own subagents, which run inside the parent's session under its mode and ask on its card
+with no extra restriction from rein. A child on another computer gets the mode the parent's
+daemon sends in the spawn, which that computer accepts because the request comes from one of the
+account's own daemons, by its key. There is no per-computer limit yet: no setting lets an owner
+cap what other computers' children run with. The code keeps one hook for it
+(`SubagentOptions::peer_mode_ceiling`, always unset), which the target applies as
+`min(parent's mode for that turn, its own limit)` on every run. An earlier draft capped a peer's
+child at accept-edits; that is gone. As in T3 Code, the mode is read when a run starts: changing
+the parent's mode later applies to the runs that start after that, not to running ones. Every run
+takes it afresh, a follow-up's too, so a follow-up asked from a supervised turn never resumes a
+child that once ran with full access at full access.
+
+**A grant travels by identity, and lasts one run there.** The mode sent is the parent thread's
+mode held to the calling turn's grant ceiling (an outside agent's sign-in). The parent's daemon
+checks that grant is still live just before it sends a spawn or a follow-up, and sends nothing
+when it was revoked. Only the grant's client id travels; its token family stays on the parent's
+computer, which is the only one that can check it. The target therefore vouches for it for the run
+it was sent with only: it opens a `peer:` grant family for that run (`ThreadManager::
+open_peer_grant`) and closes it when the run's turn ends. Work that would start later under it
+(an auto-resume after a usage limit, a restart's continuation, anything the child's tools armed)
+meets the closed family at delivery and is refused like a revoked grant's; a run paused on a usage
+limit ends as failed with that reason instead of waiting for a resume that cannot come.
+
+**Work under a vouched grant is admitted only on a fresh confirmation from the parent's computer.**
+With the client id the parent sends an opaque `grant_ref` (a hash of the token family, so the
+family itself still never leaves), and it records in memory which family each remote child's
+current run was sent under. On the target, every prompt write under a `peer:` family first asks the
+parent's computer `confirm_grant {subagent_id, grant_ref}`. That covers the first write of each
+run, a steer into a running turn, any later turn under that grant, and a helper the child starts
+there. The question goes over a session the parent's computer opened, and only while that session
+has a live transport path (`SessionLiveness::attached`), not merely a logical session that may wait
+two minutes to resume. The parent answers from its own grant store. It says yes only if the child
+is one it sent there, has not ended or been stopped, had its current run sent under exactly that
+grant, and the grant is live now (`grant_allows`). Each of these means no: no live path, no answer
+within 5 s, an error, a computer that left the account, and an older computer that sent no
+`grant_ref`. A no closes the family on the target, so nothing later under it runs either. A turn
+already admitted may finish, the same rule as locally. Every admission asks again and a yes is
+never cached, so a reconnect needs a fresh confirmation, and a revoke on the parent's computer is
+heard at the next write. The confirmation is the point that orders the two: a revoke that
+completes on the parent before it answers is refused, and one after it counts as after admission.
+
+Why not push revokes to the target instead: a push (a `revoke` frame from the parent, refs
+remembered on the target, families closed when the session ended) cannot reach a link that is down
+when the grant is revoked, a session waiting out its resume grace, or a chain of computers, and it
+would run a network call while the outside-agent admission gate is held. Asking at admission covers
+all of these at once. The cost is one round trip before each grant-bound write, and a refusal when
+the parent's computer cannot be reached, which then needs a follow-up from there.
+
+The confirmation is the network half of an admission, so it never holds the session lock: it is
+asked before the session is locked (a Stop, or anything else needing the session, never waits on
+another computer), with one 5 s budget across every session to the parent's computer, and only the
+cheap check that the family is still open runs under the lock. A revoke after the answer counts as
+after admission, as above.
+
+**The grant binds the thread, not the call.** A thread a peer's run started (or followed up) under a
+vouched grant is bound to that `peer:` grant for its whole life in this daemon; a helper started
+under it is bound the same way. The binding is memory only, since a peer's run never continues
+after a restart. Every turn on a bound thread runs under the latest such grant, whoever starts it:
+the run itself, the person's own message, a queued one, or a turn the provider starts by itself
+when a background task wakes it. Every tool call on it reads that grant as its admission, between
+turns as well as during one. So the confirmation, no chains and the family's end all hold for work
+nothing in the call names: once the family closed, delegation of any kind is refused with the
+unconfirmed message, and a turn the provider starts by itself is stopped with that message.
+
+A run the parent's computer starts replaces the binding. That computer checks each run it sends
+before it sends it, so a follow-up from it re-binds the thread to the grant it vouches for, or,
+when it carries none (the person on that computer following up), clears the binding: such a run
+is checked there exactly as a spawn without a grant is, and the earlier run's closed family must
+not refuse it. The replacement travels with the message and happens when its turn starts (a
+queued row keeps it), and a start that fails puts the earlier binding back. Turns the provider
+starts, the person's own messages on the child's computer and a helper's turns keep the binding
+as it is.
+
+A steer is a write into a running turn, so it answers to the binding too. A direct steer and a
+queued message sent into the turn check the sender's own grant, with any restriction it carries,
+and the thread's binding: the family must be open and the parent's computer must confirm it,
+before the session lock as for any write. A refusal writes nothing, and a queued message stays
+where it was.
+
+**No chains.** A child running on one computer for another under a vouched grant cannot delegate
+to a third computer: a spawn or a follow-up to another computer under a `peer:` grant is refused
+with a message. Helpers on its own computer are still allowed, and are confirmed like the child.
+So the parent's confirmation always covers every computer the grant's work runs on.
+
+**A family belongs to the run that vouched for it.** Only the run that a peer's spawn or follow-up
+vouched for owns its `peer:` family and closes it when its turn ends. A local helper's run inherits
+the family as its grant but never adopts it, so a helper finishing, or being followed up, does not
+close its parent's grant.
+
+**A peer's run is never continued after a restart.** A child thread with a subagent id and no
+parent here (a run another computer asked for) leaves no restart mark. So neither rein nor the
+person's Continue resumes it, whatever its harness could do. Its record is folded into failed with
+the reason, and the parent's computer sees that on its next `watch`. Whatever a usage limit left
+for it, an armed schedule or a prompt the limit parked, is dropped without running
+(`ThreadManager::discard_resume`): the person's cancel would release a parked prompt to run at once,
+which is right for their own thread and wrong for one whose run has ended. A peer child stopped
+during a usage pause drops it the same way, so nothing starts at the reset; a restart drops it for
+a peer child that already ended. Continuing it takes a follow-up from the parent, which vouches and
+confirms anew. A stop made while the child's computer was out of reach belongs to that run: the
+follow-up starts unstopped (and a rollback puts the flag back), so the parent confirms its grant.
+
+**Every copy of a thread's output that leaves is scrubbed, when its source happens.** Main's
+redactor (ADR-151) cleans a thread family's events before they are journaled or sent. Subagents add
+copies that leave another way, and each is scrubbed by the same family's redactor at the moment its
+source event happens, while that mask is live; only the scrubbed copy is kept for export. A mask
+lasts only while its value does, so a copy scrubbed later, against whatever is masked then, could
+bring back a value whose mask has ended:
+- A hand (approval or question) keeps a scrubbed copy of what it shows (prompt, options, questions,
+  the harness subagent that asked) from the moment it is raised. The approval snapshot another
+  computer follows, including the resync after the parent's computer restarts, is made only from
+  that copy. The harness's own options stay with the hand, only to match an answer's option id, and
+  the adapter keeps its own mapping from ids to Claude's labels; neither is ever exported.
+- A harness subagent that is still working is kept as the record scrubbed when its update came. The
+  stopped record a session's end, a daemon's shutdown or a restart's recovery journals for it is
+  made from that record, or from the journal (scrubbed when written), never from the harness's words.
+- Each text of a harness subagent's record (title, prompt, activity, summary and the rest) is
+  scrubbed once, when its raw value first comes or changes. A harness's tracker repeats the whole
+  task on every update, so a later update carrying the same raw value keeps the scrubbed text,
+  with the mask live then applied on top. The daemon keeps only a keyed fingerprint of each raw
+  value, in memory, never the value. After a restart no fingerprints are left, but no session is
+  either: every task still working is stopped from its journaled record.
+- A harness subagent's transcript is copied as described below.
+
+An id is never masked, so
+nothing secret may be one: Claude's question card names its questions and buttons by place (`q1`,
+`q1.o1`) instead of by their text, and the adapter maps them back to Claude's own keys when it
+answers.
+
+A harness subagent's transcript is served only from a scrubbed copy once its family had a secret.
+Masking the answer alone is not enough: a mask lasts only while its value does (a secret file is
+deleted after a day, a 1Password value is held only while its process runs), and a transcript is
+read again from the harness's file, which still holds the value. So:
+- A family that had a value masked is recorded in the journal (`daemon_secret_families`), when its
+  events are scrubbed with a live mask or its transcript is read with one.
+- That marking is as wide as the mask. A secret from a card belongs to one family, so only that
+  family is marked. A 1Password value is held by a process, not by a thread: an MCP server started
+  with an `op://` reference serves every thread, and its values can reach any of them through its
+  tools. So while any 1Password value is held, every family that emits is marked, even one whose
+  text never held the value. This is not narrowed: a harness subagent's step is in no event rein
+  scrubs, so rein cannot tell which families saw the value.
+- While the family's mask is live, entries are scrubbed and the scrubbed copies are kept in the
+  journal (`daemon_scrubbed_transcripts`, by thread, task and entry, against the offset of the
+  line that last changed the entry). Copies are made as the harness subagent's updates are
+  journaled (one copy at a time per transcript, and always one after the last update), and
+  whenever a client reads it. Nobody has to open the transcript. A copy survives a restart. No
+  secret value is stored.
+- A copy is made only when the mask covers everything written since the entry began: the entry is
+  newer than the last moment a masked value of the family stopped being masked (a file gone, a
+  process ended) and than this daemon's start, since a value masked before then is not known now.
+- Otherwise the kept copy is served, an older one included, and an entry with no copy is withheld:
+  the client gets an empty entry marked `withheld` and says it is hidden because it may hold a
+  secret. A raw entry is never the fallback. Since copies follow the updates, this is rare: a step
+  written after the subagent's last update and before the mask ended (or the daemon stopped). With
+  a 1Password value held, that holds for every family, including one that never had a secret.
+- A family that never had a value masked is shown as written. An entry older than the journal's
+  record of families, or undated, cannot be told apart and counts as one that may hold a secret.
+
+**The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
+agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
+other computers (asked over the peer route with `capabilities`; an unreachable one says why), each
+installed harness and its models with their effort levels, default effort and known fast tier, all
+from the harnesses' own model lists (`HarnessModelService`; no id is hard-coded), plus the mode
+every child runs in. `spawn_subagent` takes the whole target: `harness`, `model`, `effort`, `fast`,
+`host`, `workspace`, `isolation`. Omitted fields keep the documented defaults (the parent's harness;
+on this computer, the parent's model, effort and fast on the parent's harness, else the harness's
+own; on another computer with no model chosen, that computer's own default model, effort and fast);
+the permission mode is never a field. The computer that runs the child checks what the agent named
+(not what it inherited, so a parent's own setting never blocks its child) against its lists and
+refuses a model it does not list, an effort the model does not take, or fast where the
+model is known to lack it, naming what it does offer. `get_subagent_result` waits with a bounded
+timeout and returns the handoff; a timed-out wait says `wait_timed_out` and leaves the child
+running, as T3 Code's wait does. The Delegate dialog keeps its pickers and shows the permission
+mode as inherited from the thread.
+
+**The folder, the way T3 Code picks one.** The project the caller named (`workspace`: a project's
+name, id or path there), else the one project there that is a checkout of the parent's repository
+(the `host/owner/repo` key projects already carry, ADR-134), else the project at the same place
+under home, else a new chat folder there; `workspace: ":new"` asks for a new chat folder outright
+(no project name or path starts with `:`). Only a registered project is ever used; a named folder
+that is not one is refused with the list. Several checkouts of the repository are refused with the
+list too. Worktree isolation applies there and needs a project.
+
+**Following.** One link per computer, opened when something needs it and kept while a child there
+is unfinished or owes a stop. Each update there is pushed; the parent folds it into its record,
+journals `Delegated` on spawn and `SubagentFinished` once, so `get_subagent_result`, the panel and
+the parent's timeline work unchanged. While the link is down (a path dropped, the computer asleep,
+the session given up after a ten-second resume grace) every record there says `reachable: false`
+and keeps the last state reported; the link retries with backoff and at once when the peer list
+changes. Every (re)connection starts with `watch`, the full state of every followed child, so a
+restart of either daemon, or a dropped link, ends in the same state as an unbroken one: a parent
+restart restores the records as out of reach rather than failed; a restart of the child's computer
+ends the child there as failed (it lost its harness session, as for a local child), and the parent
+learns that on the next `watch`. A child the other computer has no record of is failed here.
+
+**Approvals.** The other computer reports the child's waiting hands with every change; the parent's
+daemon raises each on the parent thread's card (`subagent_id` set, `[Subagent]` prefix, an id
+derived from the hand's id there so a resync finds the card it already raised) and takes down the
+ones no longer reported. Answering the card sends the answer there (`respond`), which resolves it on
+the child's own thread too; the card comes down once that computer took it. An answer that cannot
+reach the computer leaves the card up with "can't reach <computer>". The card reads "Asked by
+subagent “…” on <computer>". A hand carries its structured questions and the asking harness
+subagent (ADR-155, ADR-156), so a remote child's question or plan is answered on the parent's card
+with the same buttons, free text and plan as on its own thread.
+
+**Nested subagents.** The child's own subagents follow it to the parent: each `updated` carries
+`nested` (its harness's own subagents, read once from its journal and then kept current from its
+events, and the rein subagents it spawned there), which the parent keeps on
+`SubagentView.remote.native_subagents` and `.subagents`; the tab nests them under the child. A
+nested rein subagent's hand is mirrored onto the child's thread there, so it is reported with the
+child's hands, naming the nested one (`subagent_id` in the hand; on the parent's card it rides
+`native_subagent`, which then names a subagent nested in the remote child), and answering it goes
+through the child's thread. `SubagentRequest::StopNestedSubagent { subagent_id, nested_id }`
+stops one through the child: `stop_nested` there cancels the rein subagent when it is a child of
+that thread, else asks the child's harness to stop its own subagent by task id; the computer only
+does this for a child it started for the asking computer.
+
+**Follow-up.** As in T3 Code, a finished child can be handed another message:
+`SubagentRequest::FollowUpSubagent` from the app and the `follow_up_subagent` tool for the parent
+agent. The child's thread continues with it; the record becomes a new run (working again, its
+budget counted from the follow-up with the tokens already spent as a base, a new result when it
+settles) and the parent's journal gets `SubagentSpawned` and later `SubagentFinished` again, so
+`get_subagent_result`, the panel and the timeline follow it. A worktree child's worktree is
+checked out again on its kept branch; a stopped or over-budget child lost its branch and is
+refused. For a child on another computer the parent marks the record working (kept out of `watch`
+until the answer) and sends `follow_up`; that computer runs it under its own policy. The harness's
+own subagents cannot be resumed through their CLIs' streams, so, as T3 Code does, they stay
+read-only and their details say to message the thread.
+
+**Stop.** Cancel sends `cancel` there and takes the child's final state. If the computer is out of
+reach the record is stopped here at once and owes the stop, which the link sends as soon as that
+computer answers again (T3 Code's owed stop); the parent's view keeps the outcome it saw.
+
+**App.** The Delegate dialog lists the parent's computer and every other connected computer, each
+enabled only while it is online, switched on, on the account (as this one must be) and has a
+harness installed, otherwise with the reason. The computer is picked first: its harnesses and that
+computer's own model list (read from it) follow, so a Claude-only laptop can send to a Codex-only
+desktop. Choosing one offers a picker of that computer's projects
+(the per-computer lists the all-machines sidebar keeps, ADR-134), with "Its checkout of this
+repository" first and "New folder there" last; a new folder turns worktree isolation off.
+Subagents tab rows (desktop and phone) name the computer and wear its account face; an unfinished
+child out of reach reads "Can't reach <computer>". Open thread opens the child on its computer
+(brought to the front, ADR-115). Phone rows offer the desktop's actions for each state (open,
+stop, follow up), and a timeline line that asks for a transcript opens it on the phone too. The
+approval card's heading and folder describe the asker (its harness, computer and folder), not the
+parent; what has not loaded yet is left out.
+
+**Hardening (council round 1).**
+- *Ids and paths.* A peer's subagent id must be canonical (`sa_` and a lower-case hyphenated uuid)
+  before it names anything, and a worktree path is checked to stay inside `<data>/subagents` by
+  its parts and, for what exists, after links resolve. Branches and delegation rows use the random
+  end of the id, never the time-ordered start, so two children started together in one
+  repository get their own branch. The `home_relative` folder hint follows only plain folder
+  names. Projects and computers are matched by exact id (and path) first; a name two of them share
+  is refused with their ids. This computer's own name or machine id as `host` means here, and the
+  capabilities list it by name.
+- *Worktree reuse.* A follow-up reuses, and finalization removes, a worktree only when git has it
+  registered for the child's repository on its branch at the path rein keeps it; anything else
+  there is refused and left as it is.
+- *A follow-up's result* is that run's only: the record keeps the child thread's journal position
+  where the run began, and the answer and usage are read after it, an empty answer included.
+- *Descendants.* A finished child's cleanup takes down only its own requests. A remote child that
+  returns while a rein subagent it started still runs keeps its link and that subagent's approval
+  routes until it ends. A local child's own subagents are listed under it on the root's panel
+  (`SubagentView.nested`, refreshed as they change; a view without it leaves a client's copy as
+  it was), and a grandchild's request is mirrored onto every ancestor up to the root, naming its
+  asker and harness subagent. Each copy points at the owning cue, so an answer on any of them
+  reaches the session that asked and every copy comes down.
+- *Codex and OpenCode stops.* A child stopped or finished while it asks withdraws its own open
+  approvals (`ApprovalWithdrawn`); its siblings' stay.
+- *Option decisions.* An approval option carries its decision, so a harness's Deny and Cancel
+  options deny and cancel rather than approve; Codex reads a decline or cancel option as one even
+  from an older client.
+
+### Consequences
+
+- The peer route now starts work, not only shares tools. That is why the receiving side uses only
+  registered projects, owns budgets, depth and the model check, applies its owner's mode limit, and
+  checks the peer is still on the account before every request; a computer removed from the
+  account loses the session at once.
+- A full-access parent's child on another computer runs with full access there too. That is the
+  user's choice: the account's own daemons trust each other's requests the way one daemon trusts
+  its own threads. No computer can yet set a lower limit for other computers' children.
+- Grant-bound work on another computer stops at the end of the run it was sent with; continuing it
+  takes a follow-up from the parent, whose daemon checks the grant again.
+- Every grant-bound write on another computer waits for one round trip to the parent's computer,
+  and is refused when that computer cannot be reached in 5 s, even when the grant is still live;
+  the parent's follow-up starts it again. An older computer that sends no `grant_ref`, or does not
+  answer `confirm_grant`, has its grant-bound work refused: both computers need this version.
+- Grant-bound work does not chain: a child under another computer's grant delegates only to
+  helpers on its own computer.
+- Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
+  enforced there only.
+- The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process
+  two-daemon tests over direct sockets.
+
 ## ADR-158: A thread's dev servers are listed by the daemon and opened on any device through a preview tunnel
 
 **Status:** Accepted (2026-12-13). Amends ADR-110 (the Preview tab) and ADR-007 (binary frames).

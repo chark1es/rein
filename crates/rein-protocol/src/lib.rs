@@ -94,16 +94,16 @@ pub use browser::{
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
-    ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
-    DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,
-    HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
-    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
-    RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, SuggestedPrompt,
-    THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter, ThreadGroup, ThreadGroupRef,
-    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
-    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
-    ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
-    context_fill_percent, default_snooze_presets, queue_page,
+    ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion,
+    ApprovalQuestionOption, DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting,
+    DroppedSettingKind, ForkRef, HarnessKind, HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES,
+    MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES,
+    QueuedMessage, RestartInterruption, RuntimeMode, SettledOverride, SnoozePresetDay,
+    SnoozePresetSetting, SuggestedPrompt, THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter,
+    ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey,
+    ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
+    ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage,
+    WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
@@ -233,9 +233,10 @@ pub use skills::{
 };
 pub use subagents::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MAX_WALL_TIME_SECS,
-    SpawnSubagentRequest, SubagentBudget, SubagentContext, SubagentContextKind, SubagentCredential,
-    SubagentFileChange, SubagentIsolation, SubagentProgress, SubagentRequest, SubagentResult,
-    SubagentState, SubagentView,
+    NEW_FOLDER_WORKSPACE, NativeSubagent, NativeSubagentStatus, NativeSubagentTranscript,
+    NativeTranscriptEntry, SpawnSubagentRequest, SubagentBudget, SubagentContext,
+    SubagentContextKind, SubagentCredential, SubagentFileChange, SubagentIsolation, SubagentNested,
+    SubagentProgress, SubagentRemote, SubagentRequest, SubagentResult, SubagentState, SubagentView,
 };
 pub use terminal::{
     CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, TerminalExit, TerminalExitNotice, TerminalInfo,

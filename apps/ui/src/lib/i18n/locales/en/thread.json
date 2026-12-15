@@ -164,12 +164,16 @@
     "label": "Approval request",
     "theHost": "the host",
     "agent": "Agent",
+    "fromSubagent": "Asked by subagent “{{name}}”",
+    "fromSubagentUnnamed": "Asked by a subagent",
+    "fromSubagentOn": "Asked by subagent “{{name}}” on {{computer}}",
+    "fromSubagentUnnamedOn": "Asked by a subagent on {{computer}}",
     "wants": {
       "command": "{{harness}} on {{host}} wants to run a command",
       "file_change": "{{harness}} on {{host}} wants to change a file",
       "permission": "{{harness}} on {{host}} wants to use a permission",
-      "plan": "{{harness}} on {{host}} wants to review a plan",
-      "question": "{{harness}} on {{host}} wants to answer a question",
+      "plan": "{{harness}} on {{host}} finished a plan for you to review",
+      "question": "{{harness}} on {{host}} has a question for you",
       "commandShort": "{{harness}} on {{host}} wants to run"
     },
     "more_one": "+{{count, number}} more",
@@ -181,6 +185,14 @@
     "deny": "Deny",
     "approve": "Approve",
     "approving": "Approving…",
+    "ownAnswer": "Or answer in your own words",
+    "typeAnswer": "Type your answer",
+    "answerTo": "Answer to: {{question}}",
+    "planFeedback": "What should change? (optional)",
+    "skip": "Skip",
+    "keepPlanning": "Keep planning",
+    "sendAnswer": "Send answer",
+    "approvePlan": "Approve plan",
     "phone": {
       "details": "Details",
       "review": "Review",
@@ -371,6 +383,29 @@
     "emptyBody": "When {{harness}} hands work to a subagent, it shows here with where it runs, its budget, and what it’s waiting on.",
     "parent": "parent",
     "avatar": "subagent",
+    "finished_one": "Finished · {{count, number}}",
+    "finished_other": "Finished · {{count, number}}",
+    "native": {
+      "status": {
+        "label": "Status",
+        "starting": "Starting",
+        "running": "Running",
+        "waiting": "Needs approval",
+        "scheduled": "Scheduled",
+        "completed": "Done",
+        "failed": "Failed",
+        "stopped": "Stopped"
+      },
+      "toolUses_one": "{{count, number}} tool call",
+      "toolUses_other": "{{count, number}} tool calls",
+      "background": "in the background",
+      "foreground": "in the foreground",
+      "type": "Type",
+      "approvals": "Asked on this thread",
+      "task": "Task",
+      "report": "Report",
+      "stop": "Stop subagent"
+    },
     "details": {
       "runsOn": "Runs on",
       "model": "Model",
@@ -408,7 +443,40 @@
       "delegated": "Delegated to {{harness}}.",
       "delegateFailed": "Could not delegate.",
       "cancelled": "Subagent cancelled.",
-      "cancelFailed": "Could not cancel."
+      "cancelFailed": "Could not cancel.",
+      "stopped": "Subagent stopped.",
+      "stopFailed": "Could not stop the subagent.",
+      "notConnected": "Not connected to {{name}}.",
+      "followUpSent": "Follow-up sent.",
+      "followUpFailed": "Could not send the follow-up."
+    },
+    "stopRow": "Stop {{name}}",
+    "liveLabel": "Working subagents",
+    "finishedLabel": "Finished subagents",
+    "hover": {
+      "now": "Now"
+    },
+    "transcript": {
+      "open": "Open transcript",
+      "label": "Transcript of {{name}}",
+      "back": "Subagents",
+      "loading": "Loading the transcript",
+      "failed": "Couldn’t read the transcript",
+      "starting": "The subagent has not written anything yet.",
+      "missing": "The harness no longer has this subagent’s transcript.",
+      "withheld": "Hidden: this step may hold a secret that is no longer masked.",
+      "truncated": "Older steps are left out.",
+      "empty": "Nothing yet.",
+      "unsupported": "OpenCode does not share its subagents’ transcripts with rein yet. The row keeps its task, progress and report."
+    },
+    "followUp": {
+      "label": "Follow up",
+      "placeholder": "What should it do next?",
+      "send": "Send follow-up",
+      "native": "{{harness}} runs its own subagents inside the thread; to ask for more, message the thread."
+    },
+    "remote": {
+      "unreachable": "Can't reach {{name}}"
     }
   },
   "terminal": {

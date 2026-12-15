@@ -66,6 +66,9 @@ pub const BROADCAST_CAPACITY: usize = 512;
 /// 500 ms window a failed prompt waits for (`DEATH_DETAIL_WAIT`).
 const IDLE_DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
 
+/// The most subagent start turns one thread remembers before starting over.
+const NATIVE_SUBAGENT_TURNS: usize = 512;
+
 /// Environment keys only rein sets on a session: the MCP token that lets the
 /// harness reach rein's tools and the permission wiring. A proxy route never
 /// replaces them.
@@ -470,6 +473,49 @@ const COMPACTION_BATCHES: usize = 25;
 /// At the 250 ms tick that is every 4 seconds.
 const QUIET_RECHECK_TICKS: u64 = 16;
 
+/// The prefix of a grant family another computer of the account vouched for
+/// (ADR-157). Such a family is never one of this computer's sign-ins: it is
+/// live only while [`ThreadManager::open_peer_grant`] holds it open.
+pub const PEER_GRANT_PREFIX: &str = "peer:";
+
+/// Whether `family` is a grant family another computer vouched for.
+pub fn is_peer_grant_family(family: &str) -> bool {
+    family.starts_with(PEER_GRANT_PREFIX)
+}
+
+/// Whether the computer behind a prompt write's grant confirmed it, asked
+/// before the session lock (`true` for a grant that needs no confirmation).
+/// Only [`Inner::confirm_peer_ahead`] makes one, so a write cannot be
+/// admitted without asking.
+#[derive(Clone, Copy, Debug)]
+struct PeerConfirmation(bool);
+
+/// What a steer into a running turn answers to (ADR-157): the grant of
+/// whoever sent it, which keeps its own restrictions, and the thread's peer
+/// binding, so a message typed into a peer's child needs that computer's
+/// open family and fresh confirmation like any other write there.
+#[derive(Clone, Debug, Default)]
+struct SteerGrants {
+    sender: Option<WorkGrant>,
+    bound: Option<WorkGrant>,
+}
+
+impl SteerGrants {
+    fn new(sender: Option<WorkGrant>, bound: Option<WorkGrant>) -> Self {
+        // One family is asked once.
+        let bound = bound.filter(|bound| {
+            sender
+                .as_ref()
+                .is_none_or(|sender| sender.family != bound.family)
+        });
+        Self { sender, bound }
+    }
+
+    fn each(&self) -> impl Iterator<Item = &WorkGrant> {
+        self.sender.iter().chain(self.bound.iter())
+    }
+}
+
 /// Answers whether an outside grant's token family is still live.
 ///
 /// The daemon installs its OAuth store behind this trait, so the thread manager
@@ -596,8 +642,11 @@ impl Drop for WorktreeRollback {
 mod extras;
 mod goals;
 mod groups;
+mod native_scrub;
+mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
 pub(crate) use extras::same_folder;
+pub use native_tails::NativeTranscriptError;
 
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
 /// test can exercise a checkout whose path cannot be carried as UTF-8 without
@@ -817,6 +866,10 @@ struct SendWork {
     /// stale "continue". It goes ahead of a queue left by the restart, which
     /// was waiting for the turn it continues.
     restart_of: Option<TurnId>,
+    /// The run the computer that owns this peer child started (ADR-157): its
+    /// turn replaces the thread's peer binding as it starts. See
+    /// [`StoredQueuedMessage::replaces_binding`].
+    replaces_binding: bool,
     /// This send is a goal's prompt (ADR-144): the goal is stored with it in
     /// the append that accepts it, so a refused send leaves the goal as it
     /// was.
@@ -1091,6 +1144,15 @@ struct Inner {
     /// so a thread family's root is found without locking another record
     /// (ADR-151: secret values are scoped to the family root).
     family_parents: std::sync::Mutex<HashMap<ThreadId, ThreadId>>,
+    /// Thread families already recorded as having had a value masked
+    /// (ADR-157), so the journal is written once per family per run.
+    secret_families: std::sync::Mutex<HashSet<ThreadId>>,
+    /// When this manager opened. A value masked before then is not known
+    /// now, so a copy of text written before it cannot be shown clean.
+    opened_at: std::time::SystemTime,
+    /// The harness subagents' transcripts open here, and the scrubbed copies
+    /// being made of them while their subagents run (ADR-157).
+    native_tails: native_tails::NativeTails,
     /// Client start id → the thread it created, for every thread that has one.
     ///
     /// Filled from the journal at restore and by each create, so a start a
@@ -1117,6 +1179,11 @@ struct Inner {
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
     /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// Answers approvals a subagent on another computer asked (ADR-157).
+    remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
+    /// Asks the computer that vouched for a peer grant whether it still
+    /// stands, right before work under it is admitted (ADR-157).
+    peer_confirmer: std::sync::OnceLock<Arc<dyn PeerGrantConfirmer>>,
     /// What identifies and ends an agent's processes for a force stop
     /// (ADR-140); the machine's own unless a test installs another.
     agent_killer: std::sync::OnceLock<Arc<dyn crate::host_load::kill::AgentKiller>>,
@@ -1191,6 +1258,11 @@ struct Inner {
     settle_hooks_after_restart: AtomicBool,
     /// Checks an outside grant's token family before work it asked for runs.
     grant_authority: std::sync::OnceLock<Arc<dyn GrantAuthority>>,
+    /// Grant families another of the account's computers vouched for, open
+    /// only while the run it sent is going (ADR-157). This computer cannot
+    /// check the other computer's sign-ins, so work under a closed one (a
+    /// resume, a restart's continuation, a queued prompt) is refused.
+    peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
     /// Where an ACP agent's `op://` environment values are read (ADR-151):
@@ -1794,6 +1866,27 @@ struct ThreadRecord {
     handoff_satisfied_by: Option<u64>,
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
+    /// The turn each of the harness's own subagents started in (ADR-155), so
+    /// its later updates stay with that turn. Daemon memory: after a restart
+    /// a late update joins the thread's latest turn.
+    native_subagent_turns: HashMap<String, TurnId>,
+    /// The harness's own subagents still working, as last reported, with
+    /// their turn (ADR-156). When the session ends they cannot outlive it.
+    /// Each is the copy scrubbed when its update came (ADR-157), the one a
+    /// stopped record is made from.
+    native_live: HashMap<String, (TurnId, rein_protocol::NativeSubagent)>,
+    /// Each of those subagents' text, scrubbed once when it first came or
+    /// changed (ADR-157): a later update repeating it keeps that copy.
+    native_scrubs: native_scrub::NativeScrubs,
+    /// Their final `stopped` records, written with the record's next append.
+    native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
+    /// The grant another computer vouched for the work that started this
+    /// thread here (ADR-157), held for the thread's whole life in this
+    /// daemon: every turn on it (the person's, a queued one, one the
+    /// provider starts by itself) runs under it, and every tool call reads it
+    /// as its grant between turns as well as during one. Daemon memory only:
+    /// a peer's run is never continued after a restart.
+    peer_bound: Option<WorkGrant>,
     /// Secret cards this thread shows that are still waiting (ADR-151), by
     /// request id. Each is tracked on its own, so answering one leaves the
     /// others' "Needs input" in place.
@@ -2137,6 +2230,7 @@ struct StartSnapshot {
     transport_report: Option<TransportReport>,
     branch: Option<String>,
     restart: crate::journal::RestartRecord,
+    peer_bound: Option<WorkGrant>,
     goal: Option<rein_protocol::ThreadGoal>,
     goal_controls: Vec<StoredQueuedMessage>,
 }
@@ -2347,14 +2441,17 @@ pub(crate) fn resume_item_id(turn_id: &TurnId) -> String {
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
 /// for a subagent's child thread: its parent hears that the child stopped and
-/// decides, so the child is never continued behind its back.
+/// decides, so the child is never continued behind its back. That includes a
+/// child another computer asked for (ADR-157), which has a subagent id but no
+/// parent here: its run is never continued or resumed after a restart, and
+/// its record ends failed with the reason, which that computer sees.
 fn restart_mark(
     record: &ThreadRecord,
     turn_id: &TurnId,
     cause: crate::journal::RestartCause,
     at: DateTime<Utc>,
 ) -> Option<crate::journal::InterruptedTurn> {
-    if record.meta.parent_thread_id.is_some() {
+    if record.meta.parent_thread_id.is_some() || record.meta.subagent_id.is_some() {
         return None;
     }
     // A continuation that is itself cut short is the same work, one restart
@@ -2411,6 +2508,10 @@ fn automatic_continue_block(
 
 const REVOKED_GRANT_MESSAGE: &str =
     "the outside agent's access was revoked before this turn could run";
+/// Why work another computer vouched for did not run here (ADR-157).
+pub(crate) const PEER_GRANT_UNCONFIRMED_MESSAGE: &str = "the computer that asked for this work did not \
+     confirm its sign-in before it could run: the sign-in was revoked there, or the link to it \
+     dropped";
 /// Where the person re-approves the agent, when they still want the work.
 const REVOKED_GRANT_HINT: &str =
     "Approve the agent again in rein → Settings → Sharing & access, then send the message again";
@@ -3383,12 +3484,116 @@ struct LimitObservation {
     auto_resume: bool,
 }
 
+/// One approval or question waiting on a thread, as a peer daemon following
+/// that thread's subagent shows it on the parent's card (ADR-157).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteApprovalCue {
+    /// The approval id on the thread that asked.
+    pub approval_id: String,
+    /// What kind of hand it is.
+    pub kind: ApprovalKind,
+    /// What the agent wants to do.
+    pub prompt: String,
+    /// Selectable answers, for a question.
+    #[serde(default)]
+    pub options: Vec<rein_protocol::ApprovalOption>,
+    /// The structured questions, when the child's agent asked some
+    /// (ADR-156): the parent's card answers them as it would its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<rein_protocol::ApprovalQuestion>,
+    /// The harness's own subagent inside the child that asked, when one did
+    /// (ADR-155), by its task id on the child's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_subagent: Option<String>,
+    /// The rein subagent nested in the child that asked, when one did: its
+    /// hand is mirrored onto the child's thread and answered through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<SubagentId>,
+}
+
+/// Delivers an answer to a subagent's approval on another computer
+/// (ADR-157). The subagent supervisor implements it over the peer link.
+#[async_trait::async_trait]
+pub trait RemoteApprovalSink: Send + Sync {
+    /// Answers `approval_id` on the computer running `subagent`. An error
+    /// leaves the parent's card up.
+    async fn respond(
+        &self,
+        subagent: &SubagentId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+    ) -> Result<(), ManagerError>;
+}
+
+/// Confirms a grant another computer of the account vouched for (ADR-157).
+///
+/// Work under a `peer:` family is admitted only after the computer that sent
+/// it says, over a live link and right then, that the grant behind it still
+/// stands. That computer answers from its own grant store. The subagent
+/// supervisor implements it over the peer sessions.
+#[async_trait::async_trait]
+pub trait PeerGrantConfirmer: Send + Sync {
+    /// Whether the computer that vouched for `family` confirms it now. A
+    /// link that is down, no answer within a short time, or any error is
+    /// `false`.
+    async fn confirm(&self, family: &str) -> bool;
+}
+
+/// Whether a hand on a child's thread stays when the child's own run ends: a
+/// remote subagent's (its follow resolves it, ADR-157) or one a harness
+/// subagent of the child raised while that subagent still runs (ADR-156),
+/// such as a background Agent that keeps working after the child answered.
+fn outlives_its_child(record: &ThreadRecord, pending: &PendingApproval) -> bool {
+    pending.remote.is_some()
+        || pending
+            .native_subagent
+            .as_ref()
+            .is_some_and(|task| record.native_live.contains_key(task))
+}
+
+/// The parent's id for a hand another computer's subagent raised. It is
+/// derived from that computer's id, so resyncing after a dropped link finds
+/// the card it already raised instead of raising a second one.
+fn remote_cue_id(remote_approval_id: &str) -> String {
+    format!("remote:{remote_approval_id}")
+}
+
+/// The decision an answer makes, read from the option it chose.
+///
+/// An option the harness offered as a denial or a cancel (a Codex "Deny", an
+/// OpenCode "reject", an ACP `reject_*` option) decides so even when the
+/// client sent "approve" with it: an older app sends every option as an
+/// approval. An option with no decision of its own, and a question's option
+/// (its answer text), leave the decision as sent.
+pub(crate) fn decided_by_option(
+    kind: ApprovalKind,
+    options: &[rein_protocol::ApprovalOption],
+    decision: ApprovalDecision,
+    option_id: Option<&str>,
+) -> ApprovalDecision {
+    if decision != ApprovalDecision::Approve || kind == ApprovalKind::Question {
+        return decision;
+    }
+    option_id
+        .and_then(|id| options.iter().find(|option| option.id == id))
+        .and_then(|option| option.decision)
+        .unwrap_or(decision)
+}
+
 struct PendingApproval {
     kind: ApprovalKind,
     /// Whose wait it is: this thread's turn, or a subagent's shown here.
     owner: WaitOwner,
-    /// Where this approval is mirrored when a subagent raised it.
+    /// The other side of the mirror. On the cue that owns the request (its
+    /// harness asked), the copy on the parent; on a copy, the owning cue.
     forward: Option<ForwardedApproval>,
+    /// This cue is a copy of a request another thread's harness owns: an
+    /// answer here travels to `forward`, the owner.
+    mirror: bool,
+    /// On the owning cue, the copies on the ancestors above the parent, so a
+    /// grandchild's request asks on the root too and comes down everywhere.
+    also: Vec<ForwardedApproval>,
     /// The harness's own request id, named only when answering that session.
     ///
     /// Two sessions can raise the same number (`7`); the cue's client-facing
@@ -3402,6 +3607,35 @@ struct PendingApproval {
     /// dropped rather than blocking a switch forever or being restored onto a
     /// session that never asked the question.
     generation: u64,
+    /// The subagent on another computer that asked, when one did (ADR-157):
+    /// `provider_id` is then that computer's approval id, and an answer
+    /// travels there instead of into a session here.
+    remote: Option<SubagentId>,
+    /// The answers it offers, as the harness gave them: what an answer's
+    /// option id is matched against. Never sent anywhere from here.
+    options: Vec<rein_protocol::ApprovalOption>,
+    /// The harness's own subagent that asked, when one did (ADR-155), by its
+    /// task id: what keeps the hand up while that subagent runs.
+    native_subagent: Option<String>,
+    /// What the hand shows, scrubbed once when it was raised, while its
+    /// family's mask was live (ADR-157). The only copy a peer following
+    /// this thread's subagent is sent, whatever is masked later.
+    shown: ShownHand,
+    /// The rein subagent whose hand this is, when a subagent's: the thread's
+    /// own one, or a child mirrored onto it.
+    subagent_id: Option<SubagentId>,
+}
+
+/// What a hand shows another computer (ADR-157): its prompt, answers,
+/// questions and the harness subagent that asked. Made once, scrubbed, when
+/// the hand is raised (see [`Inner::shown_hand`]), so a later export never
+/// depends on the mask that is live then.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ShownHand {
+    prompt: String,
+    options: Vec<rein_protocol::ApprovalOption>,
+    questions: Vec<rein_protocol::ApprovalQuestion>,
+    native_subagent: Option<String>,
 }
 
 /// A mirrored approval that lets the parent inbox and the child session answer
@@ -3426,8 +3660,12 @@ struct ForwardedRequest {
     kind: ApprovalKind,
     prompt: String,
     options: Vec<rein_protocol::ApprovalOption>,
+    /// Structured questions, when the child's agent asked some (ADR-156).
+    questions: Vec<rein_protocol::ApprovalQuestion>,
     /// The child session generation that raised the approval.
     generation: u64,
+    /// The harness's own subagent inside the child that asked, when one did.
+    native_subagent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3875,6 +4113,9 @@ impl Inner {
     fn grant_allows(&self, grant: Option<&WorkGrant>) -> bool {
         match grant {
             None => true,
+            Some(grant) if is_peer_grant_family(&grant.family) => {
+                self.peer_grant_open(&grant.family)
+            }
             Some(grant) => self
                 .grant_authority
                 .get()
@@ -3889,12 +4130,108 @@ impl Inner {
     fn grant_admit(&self, grant: Option<&WorkGrant>) -> Option<Option<GrantWrite>> {
         match grant {
             None => Some(None),
+            Some(grant) if is_peer_grant_family(&grant.family) => self
+                .peer_grant_open(&grant.family)
+                .then(|| Some(GrantWrite::untracked())),
             Some(grant) => self
                 .grant_authority
                 .get()
                 .and_then(|authority| authority.begin_delivery(&grant.family))
                 .map(Some),
         }
+    }
+
+    /// Asks the computer that vouched for a `peer:` grant to confirm it, now
+    /// (ADR-157). Every other grant, and no grant, needs no confirmation.
+    ///
+    /// This is the network half of a prompt write's admission, so it runs
+    /// before the session lock is taken: a Stop, or anything else that needs
+    /// the session, never waits on another computer. A refused or failed
+    /// confirmation closes the family here, so nothing later under it runs
+    /// either; [`Self::grant_admit_confirmed`] then refuses the write under
+    /// the lock. A revoke after this answer counts as after admission, as it
+    /// does for this computer's own grants.
+    async fn confirm_peer_ahead(&self, grant: Option<&WorkGrant>) -> PeerConfirmation {
+        let Some(grant) = grant.filter(|grant| is_peer_grant_family(&grant.family)) else {
+            return PeerConfirmation(true);
+        };
+        if !self.peer_grant_open(&grant.family) {
+            return PeerConfirmation(false);
+        }
+        let confirmed = match self.peer_confirmer.get().cloned() {
+            Some(confirmer) => confirmer.confirm(&grant.family).await,
+            None => false,
+        };
+        if !confirmed {
+            self.peer_grants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&grant.family);
+        }
+        PeerConfirmation(confirmed)
+    }
+
+    /// [`Self::grant_admit`] for a prompt write, under the session lock, once
+    /// [`Self::confirm_peer_ahead`] answered for it.
+    fn grant_admit_confirmed(
+        &self,
+        grant: Option<&WorkGrant>,
+        confirmation: PeerConfirmation,
+    ) -> Option<Option<GrantWrite>> {
+        if !confirmation.0 {
+            return None;
+        }
+        self.grant_admit(grant)
+    }
+
+    /// The message a refused write's turn ends with: a peer grant is refused
+    /// when its computer could not confirm it, which is not always a revoke.
+    fn refused_grant_message(grant: Option<&WorkGrant>) -> &'static str {
+        match grant {
+            Some(grant) if is_peer_grant_family(&grant.family) => PEER_GRANT_UNCONFIRMED_MESSAGE,
+            _ => REVOKED_GRANT_MESSAGE,
+        }
+    }
+
+    /// [`Self::confirm_peer_ahead`] for a steer, which answers to both its
+    /// sender's grant and the thread's peer binding (ADR-157).
+    async fn confirm_steer_ahead(&self, grants: &SteerGrants) -> PeerConfirmation {
+        for grant in grants.each() {
+            if !self.confirm_peer_ahead(Some(grant)).await.0 {
+                return PeerConfirmation(false);
+            }
+        }
+        PeerConfirmation(true)
+    }
+
+    /// The first of a steer's grants this computer no longer allows.
+    fn steer_refused<'a>(&self, grants: &'a SteerGrants) -> Option<&'a WorkGrant> {
+        grants.each().find(|grant| !self.grant_allows(Some(grant)))
+    }
+
+    /// [`Self::grant_admit_confirmed`] for a steer: every one of its grants
+    /// is admitted, or the write is refused with the message of the one that
+    /// was not.
+    fn steer_admit_confirmed(
+        &self,
+        grants: &SteerGrants,
+        confirmation: PeerConfirmation,
+    ) -> Result<Vec<GrantWrite>, &'static str> {
+        let mut tickets = Vec::new();
+        for grant in grants.each() {
+            match self.grant_admit_confirmed(Some(grant), confirmation) {
+                Some(ticket) => tickets.extend(ticket),
+                None => return Err(Self::refused_grant_message(Some(grant))),
+            }
+        }
+        Ok(tickets)
+    }
+
+    fn peer_grant_open(&self, family: &str) -> bool {
+        self.peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(family)
     }
 
     /// Marks a claim's steer write as in flight.
@@ -4281,6 +4618,7 @@ impl ThreadRecord {
             .iter()
             .filter(|(_, pending)| {
                 pending.forward.is_none()
+                    && pending.remote.is_none()
                     && !current.is_some_and(|generation| pending.generation == generation)
             })
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
@@ -4380,6 +4718,7 @@ impl ThreadRecord {
         {
             self.branch = branch;
         }
+        let (ceiling, grant) = self.bind_peer_grant(ceiling, grant);
         let item_id = assistant_item_id(&turn_id);
         let dispatch = Arc::new(TurnDispatch::new_for_work(
             turn_id.clone(),
@@ -4414,6 +4753,69 @@ impl ThreadRecord {
         self.goal_resuming = false;
         self.goal_released_at = None;
         dispatch
+    }
+
+    /// The ceiling and grant a new turn runs under, binding the thread to
+    /// another computer's grant (ADR-157).
+    ///
+    /// A turn that arrives under a `peer:` grant (the run that computer
+    /// vouched for, or a later one it vouched again) binds the thread to it.
+    /// Once bound, every turn runs under the latest such grant, whoever
+    /// started it, held to its ceiling: the binding belongs to the thread,
+    /// not to the call that started a turn.
+    fn bind_peer_grant(
+        &mut self,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> (Option<RuntimeMode>, Option<WorkGrant>) {
+        if let Some(grant) = grant
+            .as_ref()
+            .filter(|grant| is_peer_grant_family(&grant.family))
+        {
+            self.peer_bound = Some(grant.clone());
+            return (ceiling, Some(grant.clone()));
+        }
+        match &self.peer_bound {
+            Some(bound) => {
+                let ceiling = match (ceiling, bound.ceiling) {
+                    (Some(asked), Some(limit)) => Some(asked.clamped_to(limit)),
+                    (asked, limit) => asked.or(limit),
+                };
+                (ceiling, Some(bound.clone()))
+            }
+            None => (ceiling, grant),
+        }
+    }
+
+    /// Replaces the thread's peer binding for a run the computer that owns
+    /// this peer child started (ADR-157): bound to that run's own vouched
+    /// grant, or to none when it carries none. That computer checked the run
+    /// itself, exactly as it checks a spawn without a grant, so the earlier
+    /// run's closed family must not refuse it. Any other turn (one the
+    /// provider starts, the person's on this computer, a helper's) keeps the
+    /// binding as it is.
+    fn replace_peer_binding(&mut self, grant: Option<&WorkGrant>) {
+        self.peer_bound = grant
+            .filter(|grant| is_peer_grant_family(&grant.family))
+            .cloned();
+    }
+
+    /// Starts the turn a queued row becomes, replacing the peer binding first
+    /// when the row is a run the owning computer started.
+    fn begin_queued_turn(
+        &mut self,
+        at: DateTime<Utc>,
+        row: &StoredQueuedMessage,
+    ) -> Arc<TurnDispatch> {
+        if row.replaces_binding {
+            self.replace_peer_binding(row.grant.as_ref());
+        }
+        self.begin_turn_for_work(
+            at,
+            queued_input(&row.message),
+            row.ceiling,
+            row.grant.clone(),
+        )
     }
 
     /// Whether rein pursues the thread's goal itself: active, on rein's loop.
@@ -4471,12 +4873,9 @@ impl ThreadRecord {
             return None;
         }
         let control = self.meta.goal_controls.remove(0);
-        let dispatch = self.begin_turn_for_work(
-            now,
-            queued_input(&control.message),
-            control.ceiling,
-            control.grant.clone(),
-        );
+        // A command keeps the peer binding exactly as any queued row does
+        // (ADR-157): it never carries a binding of its own.
+        let dispatch = self.begin_queued_turn(now, &control);
         // Rein's own next step, as a promotion is: a detached write turns
         // its claim back into the command rather than writing it twice.
         if let Some(active) = self.active.as_mut() {
@@ -4908,6 +5307,7 @@ impl ThreadRecord {
             transport_report: self.transport_report.take(),
             branch: self.branch.clone(),
             restart: self.meta.restart.clone(),
+            peer_bound: self.peer_bound.clone(),
             goal: self.meta.goal.clone(),
             goal_controls: self.meta.goal_controls.clone(),
         }
@@ -4930,6 +5330,7 @@ impl ThreadRecord {
         self.transport_report = snapshot.transport_report;
         self.branch = snapshot.branch;
         self.meta.restart = snapshot.restart;
+        self.peer_bound = snapshot.peer_bound;
         self.meta.goal = snapshot.goal;
         self.meta.goal_controls = snapshot.goal_controls;
     }
@@ -4959,6 +5360,19 @@ impl ThreadRecord {
     /// Unlike [`Self::detach_session`] this leaves the pump alone: the pump
     /// itself calls it when it notices its own transport died, and aborting the
     /// task that is running this code would skip the settlement after it.
+    /// The session that ran the harness's own subagents is gone: each one
+    /// still marked working gets a final `stopped` record (ADR-156), written
+    /// with this record's next append.
+    fn orphan_native_subagents(&mut self, now: DateTime<Utc>) {
+        for (task_id, (turn_id, mut subagent)) in self.native_live.drain() {
+            subagent.status = rein_protocol::NativeSubagentStatus::Stopped;
+            subagent.finished_at.get_or_insert(now);
+            subagent.activity = None;
+            self.native_scrubs.stopped(&task_id, &subagent);
+            self.native_orphans.push((turn_id, subagent));
+        }
+    }
+
     fn clear_session(&mut self, generation: u64) -> Option<SharedSession> {
         match &self.session {
             SessionSlot::Live {
@@ -4969,6 +5383,7 @@ impl ThreadRecord {
                 return None;
             }
         }
+        self.orphan_native_subagents(Utc::now());
         self.advertised_efforts = None;
         self.controls_version = 0;
         self.controls_refresh_queued = Arc::new(AtomicBool::new(false));
@@ -5853,6 +6268,9 @@ enum WaitOwner {
     /// A subagent's hand shown on this parent. It outlives the parent's own
     /// turns and ends only with the subagent's answer or cleanup.
     Subagent(ThreadId),
+    /// A hand a subagent on another computer raised, shown here (ADR-157).
+    /// Like [`Self::Subagent`], it outlives this thread's own turns.
+    RemoteSubagent(SubagentId),
 }
 
 /// What a thread still waits on the person for (ADR-151): the one answer to
@@ -5887,7 +6305,7 @@ impl ThreadRecord {
                     }
                 }
             }
-            WaitOwner::Subagent(_) => {
+            WaitOwner::Subagent(_) | WaitOwner::RemoteSubagent(_) => {
                 if question {
                     waits.question = true;
                     waits.shown_question = true;
@@ -6019,6 +6437,9 @@ impl ThreadManager {
             threads: Mutex::new(HashMap::new()),
             session_processes: std::sync::Mutex::new(HashMap::new()),
             family_parents: std::sync::Mutex::new(HashMap::new()),
+            secret_families: std::sync::Mutex::new(HashSet::new()),
+            opened_at: std::time::SystemTime::now(),
+            native_tails: native_tails::NativeTails::default(),
             start_index: std::sync::Mutex::new(HashMap::new()),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -6029,6 +6450,8 @@ impl ThreadManager {
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
+            remote_approvals: std::sync::OnceLock::new(),
+            peer_confirmer: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
             force_stop_grace: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
@@ -6059,6 +6482,7 @@ impl ThreadManager {
             pull_request_refresh: std::sync::Mutex::new(None),
             settle_hooks_after_restart: AtomicBool::new(true),
             grant_authority: std::sync::OnceLock::new(),
+            peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
             one_password: std::sync::OnceLock::new(),
             title_jobs: std::sync::Mutex::new(HashSet::new()),
@@ -6200,6 +6624,302 @@ impl ThreadManager {
     /// exactly as they were sent.
     pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
         let _ = self.inner.memory.set(source);
+    }
+
+    /// Attaches the link that answers approvals a subagent on another
+    /// computer asked (ADR-157). Called once by daemon assembly.
+    pub fn set_remote_approvals(&self, sink: Arc<dyn RemoteApprovalSink>) {
+        let _ = self.inner.remote_approvals.set(sink);
+    }
+
+    /// Attaches what confirms a peer grant with the computer that vouched
+    /// for it (ADR-157). Without one, work under a peer grant is refused.
+    pub fn set_peer_confirmer(&self, confirmer: Arc<dyn PeerGrantConfirmer>) {
+        let _ = self.inner.peer_confirmer.set(confirmer);
+    }
+
+    /// The approvals and questions waiting on `thread_id`, as a peer following
+    /// its subagent shows them (ADR-157). The hands of the subagents nested in
+    /// it are listed too, naming the nested subagent: they are mirrored onto
+    /// this thread, and answering the mirror here reaches them.
+    pub async fn pending_approval_cues(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<RemoteApprovalCue>, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let record = handle.lock().await;
+        let own = record.meta.subagent_id.as_ref();
+        let cues: Vec<RemoteApprovalCue> = record
+            .pending_approvals
+            .iter()
+            .map(|(approval_id, pending)| RemoteApprovalCue {
+                approval_id: approval_id.clone(),
+                kind: pending.kind,
+                prompt: pending.shown.prompt.clone(),
+                options: pending.shown.options.clone(),
+                questions: pending.shown.questions.clone(),
+                native_subagent: pending.shown.native_subagent.clone(),
+                subagent_id: pending
+                    .subagent_id
+                    .clone()
+                    .filter(|subagent| Some(subagent) != own),
+            })
+            .collect();
+        // Only the copy scrubbed when each hand was raised is sent (ADR-157):
+        // a mask that ended since (a secret file expired, a 1Password
+        // process stopped) cannot bring the harness's words back. It is
+        // scrubbed again with what is masked now, which only takes more out.
+        Ok(self.inner.redact_exported(&record, cues))
+    }
+
+    /// A harness subagent's transcript, read raw from the harness's own
+    /// record, as it may be shown (ADR-157). `touched` is the offset of the
+    /// line that last changed each entry, in order.
+    ///
+    /// In a thread family that never had a value masked, the entries are
+    /// shown as written. Otherwise an entry is shown only from a scrubbed
+    /// copy: one made now, while the family's mask is live and covers
+    /// everything written since the entry began (no masked value stopped
+    /// being masked since, and this daemon was running), is kept in the
+    /// journal and shown; one kept earlier is shown after the mask is gone,
+    /// across restarts too; and an entry with no such copy is withheld,
+    /// never shown raw. A family this journal cannot tell about counts as
+    /// one that had a secret. No secret value is stored.
+    pub async fn scrubbed_native_transcript(
+        &self,
+        thread_id: &ThreadId,
+        transcript: rein_protocol::NativeSubagentTranscript,
+        touched: &[u64],
+    ) -> rein_protocol::NativeSubagentTranscript {
+        self.inner
+            .scrubbed_native_transcript(thread_id, transcript, touched)
+            .await
+    }
+
+    /// Every one of the harness's own subagents `thread_id` has run, the
+    /// newest record of each (ADR-155), oldest first.
+    pub async fn native_subagents(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<rein_protocol::NativeSubagent>, ManagerError> {
+        let events = self
+            .inner
+            .journal
+            .read_native_subagent_updates(thread_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        let mut order: Vec<String> = Vec::new();
+        let mut latest: HashMap<String, rein_protocol::NativeSubagent> = HashMap::new();
+        for wire in events {
+            if let Event::NativeSubagentUpdated { subagent, .. } = wire.event {
+                if !latest.contains_key(&subagent.task_id) {
+                    order.push(subagent.task_id.clone());
+                }
+                latest.insert(subagent.task_id.clone(), subagent);
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|task_id| latest.remove(&task_id))
+            .collect())
+    }
+
+    /// Makes the parent's cards for one subagent on another computer match
+    /// `cues` exactly (ADR-157): a hand that computer reports is raised once,
+    /// and one it no longer reports comes down. Resyncing after a dropped
+    /// link calls this again with the full set, so it is idempotent.
+    pub async fn sync_remote_approvals(
+        &self,
+        parent_thread_id: &ThreadId,
+        subagent: &SubagentId,
+        cues: &[RemoteApprovalCue],
+    ) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(parent_thread_id).await?;
+        let mut record = handle.lock().await;
+        let now = self.now();
+        let mut domain = Vec::new();
+        let mut wire = Vec::new();
+        // Copies on the ancestors to take down, and new hands to mirror up.
+        let mut withdrawn: Vec<ForwardedApproval> = Vec::new();
+        let mut forwards: Vec<ForwardedRequest> = Vec::new();
+        let gone: Vec<(String, ApprovalKind)> = record
+            .pending_approvals
+            .iter()
+            .filter(|(approval_id, pending)| {
+                pending.remote.as_ref() == Some(subagent)
+                    && !cues
+                        .iter()
+                        .any(|cue| remote_cue_id(&cue.approval_id) == **approval_id)
+            })
+            .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
+            .collect();
+        for (approval_id, kind) in gone {
+            if let Some(pending) = record.pending_approvals.remove(&approval_id) {
+                withdrawn.extend(pending.forward.into_iter().chain(pending.also));
+            }
+            domain.push(if kind == ApprovalKind::Question {
+                ThreadEvent::QuestionAnswered {
+                    at: now,
+                    automatic: true,
+                }
+            } else {
+                ThreadEvent::ApprovalResolved { at: now }
+            });
+            wire.push(Event::ApprovalResolved {
+                thread_id: parent_thread_id.clone(),
+                approval_id,
+                option_id: None,
+                by_device: None,
+            });
+        }
+        // When this thread is itself a subagent's, a hand its remote child
+        // raises asks on every ancestor too, as a local child's does: each
+        // copy points back at the cue here, which answers over the peer link.
+        let grandparent = record.meta.parent_thread_id.clone();
+        for cue in cues {
+            let approval_id = remote_cue_id(&cue.approval_id);
+            if record.pending_approvals.contains_key(&approval_id) {
+                continue;
+            }
+            let asker = cue
+                .native_subagent
+                .clone()
+                .or_else(|| cue.subagent_id.as_ref().map(|id| id.as_str().to_owned()));
+            let forward = grandparent.as_ref().map(|grandparent| ForwardedApproval {
+                thread_id: grandparent.clone(),
+                approval_id: approval_cue_id(),
+            });
+            if let Some(copy) = &forward {
+                forwards.push(ForwardedRequest {
+                    parent_thread_id: copy.thread_id.clone(),
+                    parent_approval_id: copy.approval_id.clone(),
+                    child_thread_id: parent_thread_id.clone(),
+                    child_approval_id: approval_id.clone(),
+                    provider_id: cue.approval_id.clone(),
+                    subagent_id: Some(subagent.clone()),
+                    kind: cue.kind,
+                    prompt: cue.prompt.clone(),
+                    options: cue.options.clone(),
+                    questions: cue.questions.clone(),
+                    generation: 0,
+                    native_subagent: asker.clone(),
+                });
+            }
+            // The peer sent its scrubbed copy; this family's mask is
+            // applied too, now, for whoever follows this thread in turn.
+            let shown = self.inner.shown_hand(
+                &record,
+                ShownHand {
+                    prompt: cue.prompt.clone(),
+                    options: cue.options.clone(),
+                    questions: cue.questions.clone(),
+                    native_subagent: cue.native_subagent.clone(),
+                },
+            );
+            record.pending_approvals.insert(
+                approval_id.clone(),
+                PendingApproval {
+                    kind: cue.kind,
+                    // A remote subagent's hand outlives this thread's own
+                    // turns, as a local subagent's does (ADR-151).
+                    owner: WaitOwner::RemoteSubagent(subagent.clone()),
+                    forward,
+                    mirror: false,
+                    also: Vec::new(),
+                    provider_id: cue.approval_id.clone(),
+                    generation: 0,
+                    remote: Some(subagent.clone()),
+                    options: cue.options.clone(),
+                    native_subagent: cue.native_subagent.clone(),
+                    shown,
+                    subagent_id: Some(subagent.clone()),
+                },
+            );
+            domain.push(if cue.kind == ApprovalKind::Question {
+                ThreadEvent::QuestionAsked {
+                    at: now,
+                    first_asked_at: None,
+                }
+            } else {
+                ThreadEvent::ApprovalRequested { at: now }
+            });
+            wire.push(Event::ApprovalRequested {
+                thread_id: parent_thread_id.clone(),
+                turn_id: record.turn_id_for_event(),
+                approval_id,
+                subagent_id: Some(subagent.clone()),
+                // Names the subagent nested in the remote child that asked
+                // (its harness's own by task id, or a rein one by subagent
+                // id); the card finds its title in the child's nested rows.
+                native_subagent: asker,
+                questions: cue.questions.clone(),
+                kind: cue.kind,
+                prompt: format!("[Subagent] {}", cue.prompt),
+                options: cue.options.clone(),
+            });
+        }
+        if wire.is_empty() {
+            return Ok(());
+        }
+        self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        for copy in withdrawn {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
+        for request in forwards {
+            self.inner.forward_approval(request).await;
+        }
+        Ok(())
+    }
+
+    /// Sends an answer to the computer whose subagent asked, then takes the
+    /// parent's card down (ADR-157).
+    #[allow(clippy::too_many_arguments)]
+    async fn respond_remote_approval(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        subagent: &SubagentId,
+        remote_id: &str,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+        by_device: Option<DeviceId>,
+    ) -> Result<(), ManagerError> {
+        let Some(sink) = self.inner.remote_approvals.get().cloned() else {
+            return Err(ManagerError::Unsupported(
+                "this daemon cannot reach other computers".into(),
+            ));
+        };
+        sink.respond(subagent, remote_id, decision, option_id.clone())
+            .await?;
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        let Some(pending) = record.pending_approvals.remove(approval_id) else {
+            // The other computer's update took it down first.
+            return Ok(());
+        };
+        let now = self.now();
+        let domain = vec![if pending.kind == ApprovalKind::Question {
+            ThreadEvent::QuestionAnswered {
+                at: now,
+                automatic: false,
+            }
+        } else {
+            ThreadEvent::ApprovalResolved { at: now }
+        }];
+        let wire = vec![Event::ApprovalResolved {
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.to_owned(),
+            option_id,
+            by_device,
+        }];
+        self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        // Its copies on the ancestors come down with it.
+        for copy in pending.forward.into_iter().chain(pending.also) {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
+        Ok(())
     }
 
     /// Attaches thread worktree creation. Called once by daemon assembly; a
@@ -6399,6 +7119,33 @@ impl ThreadManager {
     /// Names the authority every outside grant is re-checked against.
     pub fn set_grant_authority(&self, authority: Arc<dyn GrantAuthority>) {
         let _ = self.inner.grant_authority.set(authority);
+    }
+
+    /// Opens a grant family another computer of the account vouched for
+    /// (ADR-157): work under it may run until [`Self::close_peer_grant`].
+    /// `family` must start with [`PEER_GRANT_PREFIX`].
+    pub fn open_peer_grant(&self, family: &str) {
+        debug_assert!(is_peer_grant_family(family));
+        self.inner
+            .peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(family.to_owned());
+    }
+
+    /// Closes a family [`Self::open_peer_grant`] opened: anything later
+    /// under it is refused, as a revoked grant's work is.
+    pub fn close_peer_grant(&self, family: &str) {
+        self.inner
+            .peer_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(family);
+    }
+
+    /// Whether a family [`Self::open_peer_grant`] opened is still open.
+    pub fn peer_grant_is_open(&self, family: &str) -> bool {
+        self.inner.peer_grant_open(family)
     }
 
     /// Opens a secret card an agent asked for (ADR-151), bound to the turn
@@ -6622,6 +7369,17 @@ impl ThreadManager {
         self.inner.grant_allows(grant)
     }
 
+    /// [`Self::grant_allows`] for a token family alone: whether work under
+    /// `family` may run now. A computer answers another's confirmation of a
+    /// grant it sent with this (ADR-157).
+    pub fn grant_family_allows(&self, family: &str) -> bool {
+        self.inner.grant_allows(Some(&WorkGrant {
+            client_id: String::new(),
+            family: family.to_owned(),
+            ceiling: None,
+        }))
+    }
+
     /// The metering hub, when one has been attached.
     pub fn meter(&self) -> Option<Arc<MeterHub>> {
         self.inner.meter.get().cloned()
@@ -6733,9 +7491,33 @@ impl ThreadManager {
     /// A tool called inside the turn uses this to bind any work that outlives
     /// the turn (a PR watch) to the grant and its limit.
     pub async fn active_turn_grant(&self, thread_id: &ThreadId) -> Option<WorkGrant> {
-        self.active_turn_admission(thread_id)
-            .await
-            .and_then(|(_, grant)| grant)
+        self.tool_admission(thread_id).await.1
+    }
+
+    /// The running turn, if any, and the grant a tool call on `thread_id` is
+    /// admitted under: the grant another computer bound the thread to
+    /// (ADR-157), between turns as well as during one, else the running
+    /// turn's.
+    pub async fn tool_admission(
+        &self,
+        thread_id: &ThreadId,
+    ) -> (Option<TurnId>, Option<WorkGrant>) {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return (None, None);
+        };
+        let record = handle.lock().await;
+        let turn = record.active.as_ref().map(|active| {
+            (
+                active.dispatch.turn_id.clone(),
+                active.dispatch.grant().cloned(),
+            )
+        });
+        let turn_id = turn.as_ref().map(|(turn_id, _)| turn_id.clone());
+        let grant = record
+            .peer_bound
+            .clone()
+            .or_else(|| turn.and_then(|(_, grant)| grant));
+        (turn_id, grant)
     }
 
     /// The running turn and its outside grant, read under one lock.
@@ -7261,6 +8043,25 @@ impl ThreadManager {
         parent_thread_id: &ThreadId,
         child_thread_id: &ThreadId,
     ) -> Result<(), ManagerError> {
+        // A hand a subagent of the child on another computer raised stays,
+        // with its copies, while that subagent waits: its follow takes it down
+        // (ADR-157). So does one a harness subagent of the child raised while
+        // it still runs (a background Agent outlives the child's answer): it
+        // comes down when that subagent ends or the session is torn down. The
+        // person can still answer either from the root.
+        let kept: std::collections::HashSet<String> = match self.inner.handle(child_thread_id).await
+        {
+            Ok(child) => {
+                let record = child.lock().await;
+                record
+                    .pending_approvals
+                    .iter()
+                    .filter(|(_, pending)| outlives_its_child(&record, pending))
+                    .map(|(approval_id, _)| approval_id.clone())
+                    .collect()
+            }
+            Err(_) => std::collections::HashSet::new(),
+        };
         let parent = self.inner.handle(parent_thread_id).await?;
         {
             let mut record = parent.lock().await;
@@ -7268,10 +8069,10 @@ impl ThreadManager {
                 .pending_approvals
                 .iter()
                 .filter(|(_, pending)| {
-                    pending
-                        .forward
-                        .as_ref()
-                        .is_some_and(|forward| &forward.thread_id == child_thread_id)
+                    pending.forward.as_ref().is_some_and(|forward| {
+                        &forward.thread_id == child_thread_id
+                            && !kept.contains(&forward.approval_id)
+                    })
                 })
                 .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
                 .collect();
@@ -7304,14 +8105,24 @@ impl ThreadManager {
             return Ok(());
         };
         let mut record = child.lock().await;
+        // The child's own requests only: a copy of a request one of its own
+        // subagents asked stays while that subagent runs, and comes down
+        // when it finishes; so does a hand of a subagent it runs on another
+        // computer, which that subagent's follow resolves.
         let pending: Vec<(String, ApprovalKind)> = record
             .pending_approvals
             .iter()
+            .filter(|(_, pending)| !pending.mirror && !outlives_its_child(&record, pending))
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         if pending.is_empty() {
             return Ok(());
         }
+        let copies: Vec<ForwardedApproval> = pending
+            .iter()
+            .filter_map(|(approval_id, _)| record.pending_approvals.get(approval_id))
+            .flat_map(|pending| pending.also.clone())
+            .collect();
         let now = self.now();
         let mut domain = Vec::new();
         let mut wire = Vec::new();
@@ -7333,6 +8144,10 @@ impl ThreadManager {
             });
         }
         self.inner.emit(&mut record, domain, wire).await?;
+        drop(record);
+        for copy in copies {
+            self.inner.withdraw_mirrored_approval(copy).await;
+        }
         Ok(())
     }
 
@@ -7778,6 +8593,11 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_scrubs: Default::default(),
+            native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -8085,6 +8905,11 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_scrubs: Default::default(),
+            native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -8659,6 +9484,11 @@ impl ThreadManager {
             handoff_satisfied_by: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
+            native_subagent_turns: HashMap::new(),
+            native_live: HashMap::new(),
+            native_scrubs: Default::default(),
+            native_orphans: Vec::new(),
+            peer_bound: None,
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
@@ -9398,6 +10228,32 @@ impl ThreadManager {
         .await
     }
 
+    /// [`Self::send_message_for_work`] for a run the computer that owns this
+    /// peer child started (ADR-157): the turn it becomes replaces the thread's
+    /// peer binding as it starts, with `grant` when that run carries a
+    /// vouched one and with none when it carries none.
+    pub async fn send_message_for_peer_run(
+        &self,
+        thread_id: &ThreadId,
+        text: String,
+        ceiling: Option<RuntimeMode>,
+        grant: Option<WorkGrant>,
+    ) -> Result<AcceptedMessage, ManagerError> {
+        self.send_message_with_work(
+            thread_id,
+            text,
+            Vec::new(),
+            SendWork {
+                mode: SendMode::Queue,
+                ceiling,
+                grant,
+                replaces_binding: true,
+                ..SendWork::default()
+            },
+        )
+        .await
+    }
+
     /// Sends a message rein writes on the owner's behalf: a scheduled fire or
     /// a pull-request watch wake. It runs like any message but never ends a
     /// snooze (ADR-056).
@@ -9685,6 +10541,7 @@ impl ThreadManager {
             hold_attachments,
             client_message_id,
             restart_of,
+            replaces_binding,
             goal,
         } = work;
         // The answer this send gives, committed with its accepting append.
@@ -9730,6 +10587,7 @@ impl ThreadManager {
                         record.meta.harness,
                         record.live_session().cloned(),
                         active.dispatch.write_accepted(),
+                        record.peer_bound.clone(),
                     )
                 })
             };
@@ -9739,7 +10597,7 @@ impl ThreadManager {
             // turn that started after its look.
             let observed_turn_id = turn_id.as_ref();
             match (active, observed_turn_id) {
-                (Some((active_turn_id, harness, live, prompt_accepted)), Some(expected)) => {
+                (Some((active_turn_id, harness, live, prompt_accepted, bound)), Some(expected)) => {
                     if expected != &active_turn_id {
                         return Err(ManagerError::Conflict(
                             "that turn already ended; send the message again for the current one"
@@ -9770,6 +10628,10 @@ impl ThreadManager {
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
                     let _in_flight = InFlightClaim::new(&self.inner, &message_id);
+                    // The sender's grant and the thread's peer binding, both
+                    // confirmed before the session lock, as a dispatch is.
+                    let grants = SteerGrants::new(grant.clone(), bound);
+                    let confirmation = self.inner.confirm_steer_ahead(&grants).await;
                     let mut guard = session.lock().await;
                     let direct_claim: Option<(QueuedMessageId, StoredQueuedMessage, u32)>;
                     // The turn may have ended, or this session may have been
@@ -9790,9 +10652,12 @@ impl ThreadManager {
                         // session lock immediately before the adapter can see
                         // the text, exactly as a promoted write does. A family
                         // revoked while the client composed the steer never
-                        // reaches the running turn.
-                        if !self.inner.grant_allows(grant.as_ref()) {
-                            return Err(ManagerError::Conflict(REVOKED_GRANT_MESSAGE.into()));
+                        // reaches the running turn. The thread's peer binding
+                        // is checked the same way.
+                        if let Some(refused) = self.inner.steer_refused(&grants) {
+                            return Err(ManagerError::Conflict(
+                                Inner::refused_grant_message(Some(refused)).into(),
+                            ));
                         }
                         // A direct steer has no queue row, so this claim is its
                         // only durable copy. Write `sending` before the adapter
@@ -9811,6 +10676,7 @@ impl ThreadManager {
                             grant: grant.clone(),
                             item_id: item_id.clone(),
                             automatic,
+                            replaces_binding: false,
                         };
                         let claim_index = record.meta.queued.len() as u32;
                         record.meta.claimed.push(QueuedClaim {
@@ -9841,8 +10707,8 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self.inner.grant_admit(grant.as_ref()) {
-                        Some(write_ticket) => {
+                    let steered = match self.inner.steer_admit_confirmed(&grants, confirmation) {
+                        Ok(write_tickets) => {
                             let steered = guard
                                 .steer(UserInput {
                                     text: text.clone(),
@@ -9850,11 +10716,11 @@ impl ThreadManager {
                                 })
                                 .await
                                 .map_err(steer_failure);
-                            drop(write_ticket);
+                            drop(write_tickets);
                             steered
                         }
-                        None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            REVOKED_GRANT_MESSAGE.into(),
+                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                            refused.into(),
                         ))),
                     };
                     drop(guard);
@@ -10142,6 +11008,7 @@ impl ThreadManager {
                 grant,
                 item_id,
                 automatic,
+                replaces_binding,
             };
             match goal.as_ref() {
                 // A goal's prompt replaces any earlier goal prompt and goes
@@ -10238,6 +11105,7 @@ impl ThreadManager {
                     automatic,
                     hold_attachments,
                     client_message_id: client_message_id.clone(),
+                    replaces_binding,
                     goal,
                     ..SendWork::default()
                 },
@@ -10307,6 +11175,7 @@ impl ThreadManager {
                 grant,
                 item_id,
                 automatic,
+                replaces_binding,
             };
             let previous_handoff = record.meta.handoff_pending;
             match (goal.as_ref(), continuation) {
@@ -10344,12 +11213,7 @@ impl ThreadManager {
                     // stopped in that window would lose the message with no
                     // queue row and no delivery record.
                     let claimed_message = front.clone();
-                    let dispatch = record.begin_turn_for_work(
-                        now,
-                        queued_input(&front.message),
-                        front.ceiling,
-                        front.grant.clone(),
-                    );
+                    let dispatch = record.begin_queued_turn(now, &front);
                     // The queue's own message becomes this turn, exactly as a
                     // settlement's promotion does: it is the daemon moving
                     // work it already held, not the new send that happened to
@@ -10453,6 +11317,9 @@ impl ThreadManager {
         // turn, so it can never exist without the prompt.
         let claim_ceiling = ceiling;
         let claim_grant = grant.clone();
+        if replaces_binding {
+            record.replace_peer_binding(grant.as_ref());
+        }
         let dispatch = record.begin_turn_for_work(
             now,
             UserInput {
@@ -10502,6 +11369,7 @@ impl ThreadManager {
                 // from a claim staged before the append.
                 item_id: None,
                 automatic,
+                replaces_binding,
             },
             index: claim_index,
             turn_id: turn_id.clone(),
@@ -10729,7 +11597,7 @@ impl ThreadManager {
         turn_id: Option<TurnId>,
         steer_only: bool,
     ) -> Result<QueueUpdate, ManagerError> {
-        let (index, active, harness, live, ceiling, grant) = {
+        let (index, active, harness, live, ceiling, grant, bound) = {
             let record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
@@ -10748,6 +11616,7 @@ impl ThreadManager {
                 record.live_session().cloned(),
                 stored.ceiling,
                 stored.grant.clone(),
+                record.peer_bound.clone(),
             )
         };
 
@@ -10789,8 +11658,10 @@ impl ThreadManager {
             // copy could send text the person already replaced, and the append
             // must succeed before the harness sees anything, or a restart could
             // deliver the message a second time.
+            // The row's own grant and the thread's peer binding (ADR-157).
+            let grants = SteerGrants::new(grant.clone(), bound);
             let claimed = self
-                .claim_queued_for_steer(&handle, message_id, index, &active_turn_id, grant.as_ref())
+                .claim_queued_for_steer(&handle, message_id, index, &active_turn_id, &grants)
                 .await?;
             let Some(message) = claimed else {
                 // The turn ended, or its first prompt is not accepted yet,
@@ -10844,6 +11715,8 @@ impl ThreadManager {
             // the adapter has not seen the text.
             #[cfg(test)]
             self.inner.pause_steer_sending().await;
+            // Confirmed before the session lock, as a dispatch is.
+            let confirmation = self.inner.confirm_steer_ahead(&grants).await;
             let steered = {
                 let mut guard = session.lock().await;
                 // The grant is checked again here, under the session lock and
@@ -10863,19 +11736,19 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.grant_admit(grant.as_ref()) {
+                    match self.inner.steer_admit_confirmed(&grants, confirmation) {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
-                        Some(write_ticket) => {
+                        Ok(write_tickets) => {
                             let steered = guard
                                 .steer(queued_input(&message.message))
                                 .await
                                 .map_err(steer_failure);
-                            drop(write_ticket);
+                            drop(write_tickets);
                             steered
                         }
-                        None => Err(SteerFailure::Rejected(ManagerError::Conflict(
-                            REVOKED_GRANT_MESSAGE.into(),
+                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                            refused.into(),
                         ))),
                     }
                 }
@@ -11093,7 +11966,7 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         expected_index: usize,
         turn_id: &TurnId,
-        grant: Option<&WorkGrant>,
+        grants: &SteerGrants,
     ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
         let mut record = handle.lock().await;
         let current = queue_position(&record, message_id)?;
@@ -11111,9 +11984,12 @@ impl ThreadManager {
         }
         // The sender's grant is re-checked under the claim lock: work asked for
         // by a family revoked while it waited never reaches the running turn,
-        // even though the message was accepted while the grant was live.
-        if !self.inner.grant_allows(grant) {
-            return Err(ManagerError::Conflict(REVOKED_GRANT_MESSAGE.into()));
+        // even though the message was accepted while the grant was live. The
+        // thread's peer binding is checked the same way.
+        if let Some(refused) = self.inner.steer_refused(grants) {
+            return Err(ManagerError::Conflict(
+                Inner::refused_grant_message(Some(refused)).into(),
+            ));
         }
         let mut message = record.meta.queued.remove(current);
         // A person choosing Send now or Steer on a row that may already have
@@ -11222,12 +12098,7 @@ impl ThreadManager {
                 let promoted = record.meta.queued.remove(0);
                 record.note_queue_change();
                 let claimed_message = promoted.clone();
-                let dispatch = record.begin_turn_for_work(
-                    now,
-                    queued_input(&promoted.message),
-                    promoted.ceiling,
-                    promoted.grant.clone(),
-                );
+                let dispatch = record.begin_queued_turn(now, &promoted);
                 // Send now promotes a message that already waited in the
                 // queue, so the turn is the daemon's own next step like any
                 // other promotion: a detached write must turn its claim into
@@ -11906,6 +12777,36 @@ impl ThreadManager {
             .await;
     }
 
+    /// Stops one of the subagents a thread's harness runs by itself
+    /// (ADR-155). The rest of the session keeps running; the harness reports
+    /// the subagent stopped through its own stream.
+    pub async fn stop_native_subagent(
+        &self,
+        thread_id: &ThreadId,
+        task_id: &str,
+    ) -> Result<(), ManagerError> {
+        if task_id.trim().is_empty() {
+            return Err(ManagerError::InvalidRequest(
+                "name the subagent to stop".into(),
+            ));
+        }
+        let handle = self.inner.handle(thread_id).await?;
+        let session = handle.lock().await.live_session().cloned();
+        let Some(session) = session else {
+            return Err(ManagerError::Refused {
+                message: format!("thread {thread_id} has no running session"),
+                hint: Some("The subagent already ended with its session.".into()),
+            });
+        };
+        let result = session.lock().await.stop_native_subagent(task_id).await;
+        result.map_err(|error| match error {
+            rein_harness::HarnessError::Unsupported { feature, .. } => {
+                ManagerError::Unsupported(feature)
+            }
+            other => ManagerError::Internal(other.to_string()),
+        })
+    }
+
     /// Answers a pending approval or question.
     ///
     /// Approvals raised by a subagent are mirrored onto its parent. Answering
@@ -11920,33 +12821,83 @@ impl ThreadManager {
         by_device: Option<DeviceId>,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
+        // A subagent on another computer asked: the answer goes there, over
+        // the peer link, and the card comes down once that computer took it
+        // (ADR-157).
+        // A copy of a hand a subagent on another computer raised answers the
+        // cue that owns it, which sends the answer over the peer link.
+        let owner = {
+            let record = handle.lock().await;
+            record
+                .pending_approvals
+                .get(approval_id)
+                .filter(|pending| pending.mirror)
+                .and_then(|pending| pending.forward.clone())
+        };
+        if let Some(owner) = owner
+            && let Ok(owning) = self.inner.handle(&owner.thread_id).await
+            && owning
+                .lock()
+                .await
+                .pending_approvals
+                .get(&owner.approval_id)
+                .is_some_and(|pending| pending.remote.is_some())
+        {
+            return Box::pin(self.respond_approval(
+                &owner.thread_id,
+                &owner.approval_id,
+                decision,
+                option_id,
+                by_device,
+            ))
+            .await;
+        }
+        let (remote, decision) = {
+            let record = handle.lock().await;
+            let pending = record.pending_approvals.get(approval_id);
+            let remote = pending.and_then(|pending| {
+                pending
+                    .remote
+                    .clone()
+                    .map(|subagent| (subagent, pending.provider_id.clone()))
+            });
+            let decision = pending.map_or(decision, |pending| {
+                decided_by_option(
+                    pending.kind,
+                    &pending.options,
+                    decision,
+                    option_id.as_deref(),
+                )
+            });
+            (remote, decision)
+        };
+        if let Some((subagent, remote_id)) = remote {
+            return self
+                .respond_remote_approval(
+                    thread_id,
+                    approval_id,
+                    &subagent,
+                    &remote_id,
+                    decision,
+                    option_id,
+                    by_device,
+                )
+                .await;
+        }
         // Which record owns the live harness session, and which approval ids
         // does each side of the mirror use?
-        let (is_child, target_thread, mirror) = {
+        // The cue that owns the request is answered here; a copy sends the
+        // answer to its owner. Either way every copy comes down after.
+        let (is_owner, target_thread) = {
             let record = handle.lock().await;
             let Some(pending) = record.pending_approvals.get(approval_id) else {
                 return Err(ManagerError::NotFound(format!(
                     "approval {approval_id} is not pending on thread {thread_id}"
                 )));
             };
-            let is_child = record.meta.parent_thread_id.is_some();
-            if is_child {
-                (
-                    true,
-                    thread_id.clone(),
-                    pending
-                        .forward
-                        .as_ref()
-                        .map(|forward| (forward.thread_id.clone(), forward.approval_id.clone())),
-                )
-            } else if let Some(forward) = &pending.forward {
-                (
-                    false,
-                    forward.thread_id.clone(),
-                    Some((thread_id.clone(), approval_id.to_owned())),
-                )
-            } else {
-                (false, thread_id.clone(), None)
+            match (&pending.forward, pending.mirror) {
+                (Some(owner), true) => (false, owner.thread_id.clone()),
+                _ => (true, thread_id.clone()),
             }
         };
         // An answer is routed into the session that asked the question, so it
@@ -11972,14 +12923,14 @@ impl ThreadManager {
             _answers.push(gate.clone().lock_owned().await);
         }
 
-        let (pending, target_approval, target_provider, target_generation) = {
+        let (pending, target_approval, target_provider, target_generation, copies) = {
             let mut record = handle.lock().await;
             let Some(pending) = record.pending_approvals.remove(approval_id) else {
                 return Err(ManagerError::NotFound(format!(
                     "approval {approval_id} is not pending on thread {thread_id}"
                 )));
             };
-            let target_approval = if is_child {
+            let target_approval = if is_owner {
                 approval_id.to_owned()
             } else {
                 pending.forward.as_ref().map_or_else(
@@ -11992,12 +12943,27 @@ impl ThreadManager {
             // provider's own request id and the generation that asked. The
             // parent side of a mirror only forwards, so it reads those from
             // the child's cue here.
-            let (target_provider, target_generation) = if target_thread == *thread_id {
-                (pending.provider_id.clone(), pending.generation)
+            let (target_provider, target_generation, copies) = if target_thread == *thread_id {
+                let copies: Vec<ForwardedApproval> = pending
+                    .forward
+                    .iter()
+                    .cloned()
+                    .chain(pending.also.iter().cloned())
+                    .collect();
+                (pending.provider_id.clone(), pending.generation, copies)
             } else {
                 let target_record = target.lock().await;
                 match target_record.pending_approvals.get(&target_approval) {
-                    Some(child) => (child.provider_id.clone(), child.generation),
+                    Some(child) => (
+                        child.provider_id.clone(),
+                        child.generation,
+                        child
+                            .forward
+                            .iter()
+                            .cloned()
+                            .chain(child.also.iter().cloned())
+                            .collect(),
+                    ),
                     None => {
                         drop(target_record);
                         handle
@@ -12014,7 +12980,13 @@ impl ThreadManager {
                     }
                 }
             };
-            (pending, target_approval, target_provider, target_generation)
+            (
+                pending,
+                target_approval,
+                target_provider,
+                target_generation,
+                copies,
+            )
         };
 
         // Test-only interleaving point: the cue has left the map and the gates
@@ -12092,10 +13064,12 @@ impl ThreadManager {
                 self.inner.emit(&mut target_record, domain, wire).await?;
                 drop(target_record);
 
-                if let Some((mirror_thread, mirror_approval)) = mirror {
-                    let mirror_handle = self.inner.handle(&mirror_thread).await?;
+                for copy in copies {
+                    let Ok(mirror_handle) = self.inner.handle(&copy.thread_id).await else {
+                        continue;
+                    };
                     let mut mirror_record = mirror_handle.lock().await;
-                    mirror_record.pending_approvals.remove(&mirror_approval);
+                    mirror_record.pending_approvals.remove(&copy.approval_id);
                     let domain = if kind == ApprovalKind::Question {
                         vec![ThreadEvent::QuestionAnswered {
                             at: now,
@@ -12105,10 +13079,10 @@ impl ThreadManager {
                         vec![ThreadEvent::ApprovalResolved { at: now }]
                     };
                     let wire = vec![Event::ApprovalResolved {
-                        thread_id: mirror_thread,
-                        approval_id: mirror_approval,
-                        option_id,
-                        by_device,
+                        thread_id: copy.thread_id,
+                        approval_id: copy.approval_id,
+                        option_id: option_id.clone(),
+                        by_device: by_device.clone(),
                     }];
                     let _ = self.inner.emit(&mut mirror_record, domain, wire).await;
                 }
@@ -14300,6 +15274,72 @@ impl ThreadManager {
         Ok(schedule)
     }
 
+    /// Detaches `thread_id`'s live session as a restart does, for tests
+    /// that need a write in flight to fail without its session.
+    #[cfg(test)]
+    pub(crate) async fn detach_session_for_test(&self, thread_id: &ThreadId) -> bool {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return false;
+        };
+        let mut record = handle.lock().await;
+        let Some(generation) = record.session.generation() else {
+            return false;
+        };
+        record.detach_session(generation).is_some()
+    }
+
+    /// Drops what a usage-limit pause holds for `thread_id` without running
+    /// any of it: disarms its schedule and ends a prompt it parked, unsent.
+    ///
+    /// [`Self::cancel_resume`] is the person's cancel, which releases a
+    /// parked prompt to run now. This is for work that must not run at all
+    /// (a run another computer asked for, stopped or cut short by a restart,
+    /// ADR-157): nothing is advanced, and nothing fires at the reset.
+    pub async fn discard_resume(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let Some(meter) = self.meter() else {
+            // No ledger, no schedule; a parked prompt needs one to run.
+            return Ok(());
+        };
+        let handle = self.inner.handle(thread_id).await.ok();
+        // The record lock orders this against a fire claiming its attempt,
+        // as for a cancel.
+        let mut record = match &handle {
+            Some(handle) => Some(handle.lock().await),
+            None => None,
+        };
+        meter
+            .cancel_schedule(thread_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        let mut parked = None;
+        if let Some(record) = record.as_mut() {
+            let was_paused = record.scheduled_limit.is_some() || record.meta.parked.is_some();
+            if record.pending_turn() {
+                parked = record
+                    .active
+                    .as_ref()
+                    .map(|active| (active.turn_id.clone(), Arc::clone(&active.dispatch)));
+            }
+            record.clear_pause();
+            record.limit = None;
+            if was_paused || record.state.usage_paused() {
+                let event = ThreadEvent::LimitAutoResumeSet {
+                    auto_resume: false,
+                    at: self.now(),
+                };
+                if let Err(error) = self.inner.emit(record, vec![event], Vec::new()).await {
+                    tracing::error!(%error, "could not record a discarded resume");
+                }
+            }
+        }
+        drop(record);
+        if let (Some(handle), Some((turn_id, dispatch))) = (handle, parked) {
+            // Never written: it ends here, as a Stop before the send ends it.
+            self.stop_turn(handle, turn_id, dispatch).await?;
+        }
+        Ok(())
+    }
+
     /// Fires a thread's schedule immediately.
     pub async fn resume_now(
         &self,
@@ -14557,6 +15597,15 @@ impl ThreadManager {
                 // still a pump's; each needs the same teardown.
                 for (_, dying) in std::mem::take(&mut record.dying_sessions) {
                     sessions.push(dying.session);
+                }
+                // The harness's own subagents end with the session (a
+                // background task the turn left running too): their stopped
+                // records are written now, or the journal would leave them
+                // working for the next start and every reader.
+                if !record.native_orphans.is_empty()
+                    && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+                {
+                    tracing::warn!(%thread_id, %error, "could not record subagents a stop ended");
                 }
                 (thread_id, sessions)
             };
@@ -15212,6 +16261,147 @@ impl Inner {
             .insert(thread_id.clone(), parent.clone());
     }
 
+    /// Records that `family` had a value masked (ADR-157): from now on a
+    /// harness subagent's transcript in it is served only from scrubbed
+    /// copies. Written once per family per run.
+    async fn note_secret_family(&self, family: &ThreadId) {
+        let new = self
+            .secret_families
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(family.clone());
+        if new && let Err(error) = self.journal.mark_secret_family(family).await {
+            // Not remembered: the next emit tries again.
+            self.secret_families
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(family);
+            tracing::warn!(%error, "could not record that a thread family had a secret");
+        }
+    }
+
+    /// `value` scrubbed of the secret values `record`'s thread family must
+    /// not show, by the rule its events are scrubbed with (ADR-151).
+    fn redact_exported<T>(&self, record: &ThreadRecord, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let Some(redactor) = self.redactor.get() else {
+            return value;
+        };
+        let scope = self.family_root(
+            &record.meta.thread_id,
+            record.meta.parent_thread_id.as_ref(),
+        );
+        redactor.redact_family_value(&scope, value)
+    }
+
+    /// See [`ThreadManager::scrubbed_native_transcript`].
+    async fn scrubbed_native_transcript(
+        &self,
+        thread_id: &ThreadId,
+        mut transcript: rein_protocol::NativeSubagentTranscript,
+        touched: &[u64],
+    ) -> rein_protocol::NativeSubagentTranscript {
+        let Some(redactor) = self.redactor.get() else {
+            return transcript;
+        };
+        let Ok(handle) = self.handle(thread_id).await else {
+            transcript.entries.clear();
+            return transcript;
+        };
+        let scope = {
+            let record = handle.lock().await;
+            self.family_root(
+                &record.meta.thread_id,
+                record.meta.parent_thread_id.as_ref(),
+            )
+        };
+        let live = redactor.masks(&scope);
+        if live {
+            self.note_secret_family(&scope).await;
+        }
+        let family = self.journal.secret_family(&scope).await.unwrap_or(
+            crate::journal::SecretFamilyRecord {
+                marked: true,
+                tracked_since: None,
+            },
+        );
+        // Not known to be clean: the family had a value masked, or the entry
+        // is older than this journal's record of families (or undated).
+        let unknown = |entry: &rein_protocol::NativeTranscriptEntry| {
+            live || family.marked
+                || match (entry.at, family.tracked_since) {
+                    (Some(at), Some(since)) => at < since,
+                    _ => true,
+                }
+        };
+        if !transcript.entries.iter().any(unknown) {
+            return transcript;
+        }
+        let task_id = transcript.task_id.clone();
+        let mut kept: HashMap<String, crate::journal::ScrubbedTranscriptEntry> =
+            match self.journal.scrubbed_transcript(thread_id, &task_id).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| (row.item_id.clone(), row))
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a transcript's scrubbed copies");
+                    HashMap::new()
+                }
+            };
+        // A copy made now is clean for text written after the last value the
+        // family masked stopped being masked, and after this daemon started.
+        let cutoff: DateTime<Utc> = redactor
+            .mask_dropped_at(&scope)
+            .map_or(self.opened_at, |dropped| dropped.max(self.opened_at))
+            .into();
+        let mut made = Vec::new();
+        for (entry, touched) in transcript.entries.iter_mut().zip(touched.iter().copied()) {
+            if !unknown(entry) {
+                continue;
+            }
+            let item_id = native_entry_id(&entry.item).to_owned();
+            let copy = kept.get(&item_id).filter(|copy| copy.touched >= touched);
+            if let Some(copy) = copy {
+                *entry = copy.entry.clone();
+                continue;
+            }
+            if live && entry.at.is_some_and(|at| at > cutoff) {
+                let scrubbed = redactor.redact_family_value(&scope, entry.clone());
+                made.push(crate::journal::ScrubbedTranscriptEntry {
+                    item_id: item_id.clone(),
+                    touched,
+                    entry: scrubbed.clone(),
+                });
+                *entry = scrubbed;
+                continue;
+            }
+            // An older clean copy is still clean; the rest is withheld.
+            *entry = match kept.remove(&item_id) {
+                Some(copy) => copy.entry,
+                None => withheld_native_entry(entry),
+            };
+        }
+        if let Err(error) = self
+            .journal
+            .keep_scrubbed_transcript(thread_id, &task_id, &made)
+            .await
+        {
+            // Shown scrubbed now; with no copy kept, a later read withholds.
+            tracing::warn!(%error, "could not keep a transcript's scrubbed copies");
+        }
+        transcript
+    }
+
+    /// What a hand raised on `record` shows another computer, scrubbed now,
+    /// as it is raised, while the family's mask is live (ADR-157). The copy
+    /// is kept with the hand and is the only one ever exported.
+    fn shown_hand(&self, record: &ThreadRecord, hand: ShownHand) -> ShownHand {
+        self.redact_exported(record, hand)
+    }
+
     /// The top ancestor of `thread_id`'s family: the thread itself when it
     /// has no parent. Secret values are delivered, restored and redacted in
     /// this one scope, however deep the subagents go (ADR-151).
@@ -15244,52 +16434,157 @@ impl Inner {
             .ok_or_else(|| ManagerError::NotFound(format!("thread {thread_id} does not exist")))
     }
 
-    /// Mirrors a child approval onto the parent thread's inbox.
+    /// Mirrors a child approval onto the parent thread's inbox, and onto
+    /// every ancestor above it, so a grandchild's request asks on the root
+    /// too, naming the subagent and the harness subagent that asked.
     ///
-    /// The parent's entry keeps a pointer back to the child so either side can
-    /// answer; see [`ThreadManager::respond_approval`]. A missing parent (the
-    /// parent was deleted, which the current daemon does not do) is ignored so
-    /// the child can still proceed.
+    /// Each copy points back at the owning cue on the child, so an answer on
+    /// any of them reaches the session that asked; see
+    /// [`ThreadManager::respond_approval`]. The owning cue lists the copies
+    /// above its parent, so all of them come down together. A missing parent
+    /// (the parent was deleted, which the current daemon does not do) is
+    /// ignored so the child can still proceed.
     async fn forward_approval(&self, request: ForwardedRequest) {
-        let Ok(parent) = self.handle(&request.parent_thread_id).await else {
+        let owner = ForwardedApproval {
+            thread_id: request.child_thread_id.clone(),
+            approval_id: request.child_approval_id.clone(),
+        };
+        let mut target = request.parent_thread_id.clone();
+        let mut approval_id = request.parent_approval_id.clone();
+        let mut above: Vec<ForwardedApproval> = Vec::new();
+        // A chain longer than any allowed nesting is a loop; stop there.
+        for _ in 0..8 {
+            let Ok(parent) = self.handle(&target).await else {
+                break;
+            };
+            let mut record = parent.lock().await;
+            let shown = self.shown_hand(
+                &record,
+                ShownHand {
+                    prompt: request.prompt.clone(),
+                    options: request.options.clone(),
+                    questions: request.questions.clone(),
+                    native_subagent: request.native_subagent.clone(),
+                },
+            );
+            record.pending_approvals.insert(
+                approval_id.clone(),
+                PendingApproval {
+                    kind: request.kind,
+                    owner: WaitOwner::Subagent(request.child_thread_id.clone()),
+                    forward: Some(owner.clone()),
+                    mirror: true,
+                    also: Vec::new(),
+                    provider_id: request.provider_id.clone(),
+                    // The answer goes to the child's session, so the stamp
+                    // names the child's generation rather than this thread's.
+                    generation: request.generation,
+                    remote: None,
+                    options: request.options.clone(),
+                    native_subagent: request.native_subagent.clone(),
+                    shown,
+                    subagent_id: request.subagent_id.clone(),
+                },
+            );
+            let now = self.now();
+            let domain = if request.kind == ApprovalKind::Question {
+                vec![ThreadEvent::QuestionAsked {
+                    at: now,
+                    first_asked_at: None,
+                }]
+            } else {
+                vec![ThreadEvent::ApprovalRequested { at: now }]
+            };
+            let wire = vec![Event::ApprovalRequested {
+                thread_id: target.clone(),
+                turn_id: record.turn_id_for_event(),
+                approval_id: approval_id.clone(),
+                subagent_id: request.subagent_id.clone(),
+                native_subagent: request.native_subagent.clone(),
+                questions: request.questions.clone(),
+                kind: request.kind,
+                prompt: format!("[Subagent] {}", request.prompt),
+                options: request.options.clone(),
+            }];
+            if let Err(error) = self.emit(&mut record, domain, wire).await {
+                tracing::warn!(%error, "could not mirror a subagent approval onto its parent");
+            }
+            let Some(next) = record.meta.parent_thread_id.clone() else {
+                break;
+            };
+            drop(record);
+            target = next;
+            approval_id = approval_cue_id();
+            above.push(ForwardedApproval {
+                thread_id: target.clone(),
+                approval_id: approval_id.clone(),
+            });
+        }
+        // The last entry names a thread that was never reached when the loop
+        // stopped on a missing one; the owner lists only the copies made.
+        let made: Vec<ForwardedApproval> = {
+            let mut made = Vec::new();
+            for copy in above {
+                let Ok(handle) = self.handle(&copy.thread_id).await else {
+                    continue;
+                };
+                if handle
+                    .lock()
+                    .await
+                    .pending_approvals
+                    .contains_key(&copy.approval_id)
+                {
+                    made.push(copy);
+                }
+            }
+            made
+        };
+        if made.is_empty() {
+            return;
+        }
+        let Ok(child) = self.handle(&owner.thread_id).await else {
             return;
         };
-        let mut record = parent.lock().await;
-        record.pending_approvals.insert(
-            request.parent_approval_id.clone(),
-            PendingApproval {
-                kind: request.kind,
-                owner: WaitOwner::Subagent(request.child_thread_id.clone()),
-                forward: Some(ForwardedApproval {
-                    thread_id: request.child_thread_id.clone(),
-                    approval_id: request.child_approval_id,
-                }),
-                provider_id: request.provider_id,
-                // The answer goes to the child's session, so the stamp names
-                // the child's generation rather than this parent's.
-                generation: request.generation,
-            },
-        );
-        let now = self.now();
-        let domain = if request.kind == ApprovalKind::Question {
-            vec![ThreadEvent::QuestionAsked {
-                at: now,
-                first_asked_at: None,
-            }]
-        } else {
-            vec![ThreadEvent::ApprovalRequested { at: now }]
+        let mut record = child.lock().await;
+        match record.pending_approvals.get_mut(&owner.approval_id) {
+            Some(pending) => pending.also = made,
+            None => {
+                // Answered or withdrawn meanwhile: its copies come down too.
+                drop(record);
+                for copy in made {
+                    self.withdraw_mirrored_approval(copy).await;
+                }
+            }
+        }
+    }
+
+    /// Takes down the parent's copy of a child approval the child's harness
+    /// withdrew.
+    async fn withdraw_mirrored_approval(&self, mirror: ForwardedApproval) {
+        let Ok(handle) = self.handle(&mirror.thread_id).await else {
+            return;
         };
-        let wire = vec![Event::ApprovalRequested {
-            thread_id: request.parent_thread_id,
-            turn_id: record.turn_id_for_event(),
-            approval_id: request.parent_approval_id,
-            subagent_id: request.subagent_id,
-            kind: request.kind,
-            prompt: format!("[Subagent] {}", request.prompt),
-            options: request.options,
+        let mut record = handle.lock().await;
+        let Some(pending) = record.pending_approvals.remove(&mirror.approval_id) else {
+            return;
+        };
+        let now = self.now();
+        let domain = vec![if pending.kind == ApprovalKind::Question {
+            ThreadEvent::QuestionAnswered {
+                at: now,
+                automatic: true,
+            }
+        } else {
+            ThreadEvent::ApprovalResolved { at: now }
+        }];
+        let wire = vec![Event::ApprovalResolved {
+            thread_id: mirror.thread_id,
+            approval_id: mirror.approval_id,
+            option_id: None,
+            by_device: None,
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
-            tracing::warn!(%error, "could not mirror a subagent approval onto its parent");
+            tracing::warn!(%error, "could not take down a withdrawn subagent approval");
         }
     }
 
@@ -15448,12 +16743,31 @@ impl Inner {
         // or a client through the transcript of its thread family, and a
         // 1Password value a running process holds never does anywhere
         // (ADR-151).
+        // Subagents whose session ended are written as stopped first, so the
+        // journal never leaves one working forever (ADR-156). They join the
+        // batch before it is scrubbed, like every other journaled event.
+        if !record.native_orphans.is_empty() {
+            let thread_id = record.meta.thread_id.clone();
+            let orphans: Vec<Event> = record
+                .native_orphans
+                .drain(..)
+                .map(|(turn_id, subagent)| Event::NativeSubagentUpdated {
+                    thread_id: thread_id.clone(),
+                    turn_id,
+                    subagent,
+                })
+                .collect();
+            wire.splice(0..0, orphans);
+        }
         if let Some(redactor) = self.redactor.get() {
             let scope = self.family_root(
                 &record.meta.thread_id,
                 record.meta.parent_thread_id.as_ref(),
             );
             redactor.redact_transcript(&scope, &mut wire);
+            if redactor.masks(&scope) {
+                self.note_secret_family(&scope).await;
+            }
         }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
@@ -16257,6 +17571,11 @@ impl Inner {
                 handoff_satisfied_by: None,
                 pump: None,
                 pending_approvals: BTreeMap::new(),
+                native_subagent_turns: HashMap::new(),
+                native_live: HashMap::new(),
+                native_scrubs: Default::default(),
+                native_orphans: Vec::new(),
+                peer_bound: None,
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
                 last_published: None,
@@ -16335,6 +17654,31 @@ impl Inner {
                         tracing::warn!(%error, "could not read an imported thread's timestamps");
                     }
                 }
+            }
+
+            // The harness's own subagents of the session the daemon lost ended
+            // with it (ADR-156), whatever phase the thread was in: a background
+            // task outlives the turn that started it, and its last record must
+            // not say it is still working. Their stopped records go out with
+            // the next append below, or on their own.
+            match self
+                .journal
+                .read_native_subagent_updates(&record.meta.thread_id)
+                .await
+            {
+                Ok(events) => {
+                    record.native_live = live_native_subagents(&events);
+                    record.orphan_native_subagents(self.now());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not find subagents a restart stopped");
+                }
+            }
+            if !record.native_orphans.is_empty()
+                && !record.state.phase.is_active()
+                && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%error, "could not record subagents a restart stopped");
             }
 
             // Whether the turn the restart cut short was waiting on the person,
@@ -16820,12 +18164,7 @@ impl Inner {
             let promoted = record.meta.queued.remove(position);
             record.note_queue_change();
             let claimed_message = promoted.clone();
-            let next = record.begin_turn_for_work(
-                now,
-                queued_input(&promoted.message),
-                promoted.ceiling,
-                promoted.grant.clone(),
-            );
+            let next = record.begin_queued_turn(now, &promoted);
 
             // This turn is the daemon's next step, not a person's Send: if the
             // transport it inherits dies before it runs, it goes back to the
@@ -17372,7 +18711,7 @@ impl Inner {
             // and only then fail the turn.
             if !self.grant_allows(turn.grant()) {
                 let end = TurnEnd::failed(
-                    REVOKED_GRANT_MESSAGE.into(),
+                    Self::refused_grant_message(turn.grant()).into(),
                     Some(REVOKED_GRANT_HINT.into()),
                     false,
                 );
@@ -19072,6 +20411,9 @@ impl Inner {
                 .await;
             }
         }
+        // Another computer's grant is confirmed before the session is locked
+        // (ADR-157): a slow or half-gone computer never holds up a Stop.
+        let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
         let generation = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
@@ -19144,7 +20486,7 @@ impl Inner {
         // The ticket is held across the write, so a revoke that starts now
         // waits for this prompt and nothing under the grant reaches the agent
         // after it returns.
-        let Some(write_ticket) = self.grant_admit(dispatch.grant()) else {
+        let Some(write_ticket) = self.grant_admit_confirmed(dispatch.grant(), confirmation) else {
             drop(guard);
             self.refuse_revoked_delivery(handle, &dispatch).await;
             return;
@@ -19394,7 +20736,7 @@ impl Inner {
                 .await;
         }
         let end = TurnEnd::failed(
-            REVOKED_GRANT_MESSAGE.into(),
+            Self::refused_grant_message(dispatch.grant()).into(),
             Some(REVOKED_GRANT_HINT.into()),
             false,
         );
@@ -19457,7 +20799,7 @@ impl Inner {
                     .await;
             }
             let end = TurnEnd::failed(
-                REVOKED_GRANT_MESSAGE.into(),
+                Self::refused_grant_message(dispatch.grant()).into(),
                 Some(REVOKED_GRANT_HINT.into()),
                 false,
             );
@@ -20550,6 +21892,12 @@ impl Inner {
             let mut detached: Option<SharedSession> = None;
             let mut settled = false;
             let mut forward_approval: Option<ForwardedRequest> = None;
+            // The harness subagents whose updates this batch journals: their
+            // transcripts are copied while the family's mask is live.
+            let mut native_copies: Vec<String> = Vec::new();
+            // The other side of a withdrawn mirrored approval, to take down
+            // once this record is unlocked.
+            let mut withdrawn_mirror: Vec<ForwardedApproval> = Vec::new();
             // Set when this pump has detached its own dead session and must
             // end once the event is applied: the session it holds keeps its
             // stream from ever ending.
@@ -20720,6 +22068,25 @@ impl Inner {
                             started_at: now,
                             harness: Some(record.meta.harness),
                         });
+                        // A thread bound to another computer's grant runs
+                        // nothing of its own once that grant closed here
+                        // (ADR-157): the turn is stopped and says why. Its
+                        // tool calls are refused meanwhile, as they read the
+                        // same closed grant.
+                        if !self.grant_allows(dispatch.grant()) {
+                            wire.push(Event::Error {
+                                thread_id: Some(thread_id.clone()),
+                                message: Self::refused_grant_message(dispatch.grant()).into(),
+                                hint: None,
+                                retryable: false,
+                            });
+                            let session = Arc::clone(&session);
+                            tokio::spawn(async move {
+                                if let Err(error) = session.lock().await.interrupt().await {
+                                    tracing::debug!(%error, "could not stop a refused turn");
+                                }
+                            });
+                        }
                     }
                 }
                 // Turned into a completion of the provider's own turn, or
@@ -20894,6 +22261,8 @@ impl Inner {
                     kind,
                     prompt,
                     options,
+                    native_subagent,
+                    questions,
                 } => {
                     let turn_id = record.turn_id_for_event();
                     let parent_thread_id = record.meta.parent_thread_id.clone();
@@ -20913,14 +22282,32 @@ impl Inner {
                     let owner = WaitOwner::Turn(
                         record.active.as_ref().map(|active| active.turn_id.clone()),
                     );
+                    // Scrubbed now, while the family's mask is live: the
+                    // copy a peer is sent later, after the mask may be gone.
+                    let shown = self.shown_hand(
+                        &record,
+                        ShownHand {
+                            prompt: prompt.clone(),
+                            options: options.clone(),
+                            questions: questions.clone(),
+                            native_subagent: native_subagent.clone(),
+                        },
+                    );
                     record.pending_approvals.insert(
                         cue_id.clone(),
                         PendingApproval {
                             kind,
                             owner,
                             forward: mirror.as_ref().map(|(forward, _)| forward.clone()),
+                            mirror: false,
+                            also: Vec::new(),
                             provider_id: provider_id.clone(),
                             generation,
+                            remote: None,
+                            options: options.clone(),
+                            native_subagent: native_subagent.clone(),
+                            shown,
+                            subagent_id: subagent_id.clone(),
                         },
                     );
                     if kind == ApprovalKind::Question {
@@ -20931,11 +22318,14 @@ impl Inner {
                     } else {
                         domain.push(ThreadEvent::ApprovalRequested { at: now });
                     }
+                    let forwarded_native = native_subagent.clone();
                     wire.push(Event::ApprovalRequested {
                         thread_id: thread_id.clone(),
                         turn_id,
                         approval_id: cue_id.clone(),
                         subagent_id,
+                        native_subagent,
+                        questions: questions.clone(),
                         kind,
                         prompt: prompt.clone(),
                         options: options.clone(),
@@ -20953,9 +22343,93 @@ impl Inner {
                             kind,
                             prompt,
                             options,
+                            questions,
                             generation,
+                            native_subagent: forwarded_native,
                         });
                     }
+                }
+                HarnessEvent::ApprovalWithdrawn { approval_id } => {
+                    // The harness took its question back (a Stop, or the
+                    // subagent that asked was stopped): the card comes down
+                    // everywhere, and an answer can no longer reach anything.
+                    let cue = record
+                        .pending_approvals
+                        .iter()
+                        .find(|(_, pending)| {
+                            pending.provider_id == approval_id
+                                && pending.generation == generation
+                                && !pending.mirror
+                        })
+                        .map(|(cue, _)| cue.clone());
+                    if let Some(cue) = cue
+                        && let Some(pending) = record.pending_approvals.remove(&cue)
+                    {
+                        domain.push(if pending.kind == ApprovalKind::Question {
+                            ThreadEvent::QuestionAnswered {
+                                at: now,
+                                automatic: true,
+                            }
+                        } else {
+                            ThreadEvent::ApprovalResolved { at: now }
+                        });
+                        wire.push(Event::ApprovalResolved {
+                            thread_id: thread_id.clone(),
+                            approval_id: cue,
+                            option_id: None,
+                            by_device: None,
+                        });
+                        withdrawn_mirror =
+                            pending.forward.into_iter().chain(pending.also).collect();
+                    }
+                }
+                HarnessEvent::NativeSubagent { subagent } => {
+                    // One of the harness's own subagents (ADR-155). Every
+                    // change is journaled with the turn it started in, so the
+                    // Subagents tab and the timeline list it after a reload.
+                    let turn_id = match record.native_subagent_turns.get(&subagent.task_id) {
+                        Some(turn_id) => turn_id.clone(),
+                        None => {
+                            let turn_id = record.turn_id_for_event();
+                            if record.native_subagent_turns.len() >= NATIVE_SUBAGENT_TURNS {
+                                record.native_subagent_turns.clear();
+                            }
+                            record
+                                .native_subagent_turns
+                                .insert(subagent.task_id.clone(), turn_id.clone());
+                            turn_id
+                        }
+                    };
+                    if let Some(active) = record.active.as_mut() {
+                        active.saw_work = true;
+                    }
+                    // Scrubbed now, while the family's mask is live: the
+                    // stopped record a shutdown or a restart writes later is
+                    // made from this copy, never from the harness's words
+                    // scrubbed against whatever is masked then (ADR-157).
+                    // The harness repeats the whole task on every update, so
+                    // a text it already sent keeps the copy scrubbed when it
+                    // first came, even if that mask has ended since.
+                    let task_id = subagent.task_id.clone();
+                    if !native_copies.contains(&task_id) {
+                        native_copies.push(task_id.clone());
+                    }
+                    let mut scrubs = std::mem::take(&mut record.native_scrubs);
+                    let subagent =
+                        scrubs.scrub(*subagent, |raw| self.redact_exported(&record, raw));
+                    record.native_scrubs = scrubs;
+                    if subagent.status.is_terminal() {
+                        record.native_live.remove(&task_id);
+                    } else {
+                        record
+                            .native_live
+                            .insert(task_id, (turn_id.clone(), subagent.clone()));
+                    }
+                    wire.push(Event::NativeSubagentUpdated {
+                        thread_id: thread_id.clone(),
+                        turn_id,
+                        subagent,
+                    });
                 }
                 HarnessEvent::Usage { usage } => {
                     if let Some(active) = record.active.as_mut() {
@@ -21396,10 +22870,17 @@ impl Inner {
             if let Err(error) = self.emit(&mut record, domain, wire).await {
                 tracing::error!(thread_id = %thread_id, %error, "failed to append harness event");
             }
+            // Copied now, as the update is journaled, not when someone first
+            // reads it: a step nobody opened before the mask ended is still
+            // shown, from this copy (ADR-157).
+            self.copy_native_transcripts(&record, native_copies);
             drop(record);
 
             if let Some(forwarded) = forward_approval {
                 self.forward_approval(forwarded).await;
+            }
+            for mirror in withdrawn_mirror {
+                self.withdraw_mirrored_approval(mirror).await;
             }
             if let Some(session) = detached {
                 // The record is unlocked: shutting a session down while holding
@@ -22802,6 +24283,7 @@ impl Inner {
                     grant,
                     item_id: None,
                     automatic: true,
+                    replaces_binding: false,
                 },
             );
             record.note_queue_change();
@@ -23974,6 +25456,27 @@ fn normalize_effort(effort: Option<String>) -> Option<String> {
 }
 
 /// A human label for one permission mode, used in refusals.
+/// The harness's own subagents a thread's journal still shows working: the
+/// newest record of each, when it is not a final one (ADR-156).
+fn live_native_subagents(
+    events: &[crate::journal::WireEvent],
+) -> HashMap<String, (TurnId, rein_protocol::NativeSubagent)> {
+    let mut latest: HashMap<String, (TurnId, rein_protocol::NativeSubagent)> = HashMap::new();
+    for wire in events {
+        if let Event::NativeSubagentUpdated {
+            turn_id, subagent, ..
+        } = &wire.event
+        {
+            latest.insert(
+                subagent.task_id.clone(),
+                (turn_id.clone(), subagent.clone()),
+            );
+        }
+    }
+    latest.retain(|_, (_, subagent)| !subagent.status.is_terminal());
+    latest
+}
+
 fn runtime_mode_label(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "approval required",
@@ -24135,6 +25638,36 @@ fn queue_update(thread_id: &ThreadId, record: &ThreadRecord, seq: u64) -> QueueU
 }
 
 /// The harness input for one queued message.
+/// The item id of a harness subagent's transcript entry.
+fn native_entry_id(item: &Item) -> &str {
+    match item {
+        Item::Message { item_id, .. }
+        | Item::ToolCall { item_id, .. }
+        | Item::Delegated { item_id, .. } => item_id,
+    }
+}
+
+/// `entry` withheld (ADR-157): its id, kind of speaker and time, nothing it
+/// said or ran.
+fn withheld_native_entry(
+    entry: &rein_protocol::NativeTranscriptEntry,
+) -> rein_protocol::NativeTranscriptEntry {
+    let role = match &entry.item {
+        Item::Message { role, .. } => *role,
+        _ => MessageRole::Assistant,
+    };
+    rein_protocol::NativeTranscriptEntry {
+        item: Item::Message {
+            item_id: native_entry_id(&entry.item).to_owned(),
+            role,
+            text: String::new(),
+            attachments: Vec::new(),
+        },
+        at: entry.at,
+        withheld: true,
+    }
+}
+
 fn queued_input(message: &QueuedMessage) -> UserInput {
     UserInput {
         text: message.text.clone(),
@@ -24377,7 +25910,7 @@ pub type HarnessEventStream = futures::stream::BoxStream<'static, HarnessEvent>;
 
 /// Expands a leading `~` to the daemon user's home, so `~/code/api` from a
 /// client means the same folder it does in a shell on the host.
-fn expand_home(path: &str) -> String {
+pub(crate) fn expand_home(path: &str) -> String {
     let trimmed = path.trim();
     let Some(home) = dirs::home_dir() else {
         return trimmed.to_owned();
@@ -24489,6 +26022,7 @@ mod tests {
     mod goals;
     mod groups;
     mod lifecycle;
+    mod peer_grants;
     mod restart_resume;
     mod secrets;
     mod suggestions;
@@ -28047,6 +29581,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 });
         }
         let refused = manager
@@ -28075,6 +29610,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 },
                 index: 0,
                 turn_id: created.turn_id.clone(),
@@ -31387,6 +32923,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests?".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         });
         harness_events.emit(HarnessEvent::TransportClosed {
             message: "agy exited (exit status: 0)".into(),
@@ -44887,6 +46425,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 });
         }
 
@@ -45296,7 +46835,13 @@ mod tests {
             .await
             .expect("handle");
         manager
-            .claim_queued_for_steer(&handle, &message_id, 0, &created.turn_id, None)
+            .claim_queued_for_steer(
+                &handle,
+                &message_id,
+                0,
+                &created.turn_id,
+                &SteerGrants::default(),
+            )
             .await
             .expect("claim")
             .expect("the running turn accepts the claim");
@@ -47626,6 +49171,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -47818,6 +49364,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -47899,6 +49446,7 @@ mod tests {
                 grant: None,
                 item_id: None,
                 automatic: false,
+                replaces_binding: false,
             },
             index: 0,
             turn_id: TurnId::new_uuid_v7(),
@@ -47968,7 +49516,13 @@ mod tests {
             .await
             .expect("handle");
         let claimed = manager
-            .claim_queued_for_steer(&handle, &message_id, 0, &created.turn_id, None)
+            .claim_queued_for_steer(
+                &handle,
+                &message_id,
+                0,
+                &created.turn_id,
+                &SteerGrants::default(),
+            )
             .await
             .expect("claim")
             .expect("the running turn is still taking messages");
@@ -52347,8 +53901,15 @@ mod tests {
                     kind: ApprovalKind::Command,
                     owner: WaitOwner::Turn(None),
                     forward: None,
+                    mirror: false,
+                    also: Vec::new(),
                     provider_id: "7".into(),
                     generation: 0,
+                    remote: None,
+                    options: Vec::new(),
+                    native_subagent: None,
+                    shown: ShownHand::default(),
+                    subagent_id: None,
                 },
             );
             record.scheduled_limit = Some(ScheduledLimit {
@@ -52378,6 +53939,7 @@ mod tests {
                     grant: None,
                     item_id: None,
                     automatic: false,
+                    replaces_binding: false,
                 },
                 index: 0,
                 turn_id: second.turn_id.clone(),
@@ -52793,6 +54355,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
+            nested: None,
         };
         let usage = Usage {
             input_tokens: 20,
@@ -56746,6 +58310,7 @@ mod tests {
             grant: None,
             item_id: None,
             automatic: false,
+            replaces_binding: false,
         });
         let refusal = manager
             .switch_thread_harness(&created.thread_id, switch_request(HarnessKind::Codex))
@@ -56798,8 +58363,15 @@ mod tests {
                 kind: ApprovalKind::Command,
                 owner: WaitOwner::Turn(None),
                 forward: None,
+                mirror: false,
+                also: Vec::new(),
                 provider_id: "approval_1".into(),
                 generation,
+                remote: None,
+                options: Vec::new(),
+                native_subagent: None,
+                shown: ShownHand::default(),
+                subagent_id: None,
             },
         );
         let refusal = manager
@@ -57634,6 +59206,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -57694,6 +59268,442 @@ mod tests {
         );
         manager.shutdown().await;
     }
+    /// A harness subagent still marked working when its session dies is
+    /// written as stopped by the daemon, not left for the UI to guess
+    /// (ADR-156).
+    #[tokio::test]
+    async fn a_subagent_left_working_when_its_session_ends_is_recorded_stopped() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let completed = vec![HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        }];
+        // The second turn runs until the test ends its session.
+        let harness = FakeHarness::with_session_scripts(vec![completed, Vec::new()]);
+        let (harness, injector) = harness.with_event_injector();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        wait_for_idle(&manager, &created.thread_id).await;
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send");
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(rein_protocol::NativeSubagent {
+                task_id: "bg1".into(),
+                tool_call_id: None,
+                title: "Background research".into(),
+                prompt: None,
+                agent_type: None,
+                model: None,
+                status: rein_protocol::NativeSubagentStatus::Running,
+                background: true,
+                depth: 1,
+                parent_task_id: None,
+                started_at: Utc::now(),
+                finished_at: None,
+                activity: Some("Reading".into()),
+                tool_uses: 0,
+                tokens: 0,
+                summary: None,
+                harness: Some(HarnessKind::ClaudeCode),
+                session_id: Some("sess".into()),
+            }),
+        });
+        loop {
+            if let Event::NativeSubagentUpdated { subagent, .. } =
+                next_event(&mut events).await.event
+            {
+                assert_eq!(
+                    subagent.status,
+                    rein_protocol::NativeSubagentStatus::Running
+                );
+                break;
+            }
+        }
+        // The CLI dies under the running turn, its subagent with it.
+        injector.close_transport();
+        injector.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
+        });
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::NativeSubagentUpdated { subagent, .. } =
+                    next_event(&mut events).await.event
+                {
+                    return subagent;
+                }
+            }
+        })
+        .await
+        .expect("a final record for the subagent");
+        assert_eq!(stopped.task_id, "bg1");
+        assert_eq!(stopped.status, rein_protocol::NativeSubagentStatus::Stopped);
+        assert!(stopped.finished_at.is_some());
+        assert!(stopped.activity.is_none());
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        assert!(handle.lock().await.native_live.is_empty());
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn the_journal_names_the_subagents_still_working() {
+        let view = |task: &str, status| rein_protocol::NativeSubagent {
+            task_id: task.into(),
+            tool_call_id: None,
+            title: task.into(),
+            prompt: None,
+            agent_type: None,
+            model: None,
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: None,
+            session_id: None,
+        };
+        let wire = |seq, subagent| crate::journal::WireEvent {
+            seq,
+            thread_id: ThreadId::new("th"),
+            event: Event::NativeSubagentUpdated {
+                thread_id: ThreadId::new("th"),
+                turn_id: TurnId::new("turn_1"),
+                subagent,
+            },
+        };
+        use rein_protocol::NativeSubagentStatus::{AwaitingApproval, Completed, Running};
+        let live = live_native_subagents(&[
+            wire(1, view("done", Running)),
+            wire(2, view("waiting", AwaitingApproval)),
+            wire(3, view("done", Completed)),
+            wire(4, view("working", Running)),
+        ]);
+        let mut names: Vec<_> = live.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["waiting", "working"]);
+    }
+
+    /// An older app sends every option as "approve". A Deny or Cancel option
+    /// still decides as itself; a question's option (its answer) never does.
+    #[test]
+    fn an_option_decides_as_itself_whatever_an_older_app_sent() {
+        use rein_protocol::ApprovalOption;
+        let option = |id: &str, decision| ApprovalOption {
+            id: id.into(),
+            label: id.into(),
+            decision,
+        };
+        let options = [
+            option("accept", Some(ApprovalDecision::Approve)),
+            option("decline", Some(ApprovalDecision::Deny)),
+            option("cancel", Some(ApprovalDecision::Cancel)),
+            option("named", None),
+        ];
+        let decide = |kind, decision, id| decided_by_option(kind, &options, decision, id);
+        use ApprovalDecision::{Approve, Cancel, Deny};
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("decline")),
+            Deny
+        );
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("cancel")),
+            Cancel
+        );
+        assert_eq!(
+            decide(ApprovalKind::FileChange, Approve, Some("accept")),
+            Approve
+        );
+        // No decision of its own, an unknown id or none: as sent.
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("named")),
+            Approve
+        );
+        assert_eq!(
+            decide(ApprovalKind::Command, Approve, Some("other")),
+            Approve
+        );
+        assert_eq!(decide(ApprovalKind::Command, Approve, None), Approve);
+        // A denial stays one, whatever option came with it.
+        assert_eq!(decide(ApprovalKind::Command, Deny, Some("accept")), Deny);
+        // A question's option is its answer text.
+        assert_eq!(
+            decide(ApprovalKind::Question, Approve, Some("decline")),
+            Approve
+        );
+    }
+
+    /// The answer an older app sends ("approve" with the Deny option) reaches
+    /// the session that asked as a denial.
+    #[tokio::test]
+    async fn an_older_apps_approve_with_a_deny_option_reaches_the_harness_as_a_denial() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (codex, answers) = FakeHarness::new().with_approval_answers();
+        let (codex, injector) = codex.with_event_injector();
+        let manager =
+            open_switch_manager(codex, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-c".into(),
+            kind: ApprovalKind::Command,
+            prompt: "rm -rf build".into(),
+            options: vec![
+                rein_protocol::ApprovalOption {
+                    id: "accept".into(),
+                    label: "Approve".into(),
+                    decision: Some(ApprovalDecision::Approve),
+                },
+                rein_protocol::ApprovalOption {
+                    id: "decline".into(),
+                    label: "Deny".into(),
+                    decision: Some(ApprovalDecision::Deny),
+                },
+            ],
+            native_subagent: None,
+            questions: Vec::new(),
+        });
+        let cue = approval_cue(&handle, "req-c").await;
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some("decline".into()),
+                None,
+            )
+            .await
+            .expect("answered");
+        assert_eq!(
+            answers.get(),
+            [(
+                "req-c".to_owned(),
+                ApprovalDecision::Deny,
+                Some("decline".to_owned())
+            )]
+        );
+        manager.shutdown().await;
+    }
+
+    /// Claude's `AskUserQuestion` reaches every client with its questions,
+    /// and the person's answer text reaches the session that asked (ADR-156).
+    #[tokio::test]
+    async fn a_question_card_carries_its_questions_and_the_answer_reaches_the_harness() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (claude, injector) = FakeHarness::new().with_event_injector();
+        let manager =
+            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        let question = rein_protocol::ApprovalQuestion {
+            id: "Which color?".into(),
+            header: Some("Color".into()),
+            question: "Which color?".into(),
+            options: vec![rein_protocol::ApprovalQuestionOption {
+                id: None,
+                label: "Red".into(),
+                description: None,
+            }],
+            multi_select: false,
+        };
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-q".into(),
+            kind: ApprovalKind::Question,
+            prompt: "Color: Which color?".into(),
+            options: Vec::new(),
+            native_subagent: None,
+            questions: vec![question.clone()],
+        });
+        let cue = approval_cue(&handle, "req-q").await;
+        loop {
+            if let Event::ApprovalRequested {
+                approval_id,
+                questions,
+                ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                assert_eq!(questions, vec![question]);
+                break;
+            }
+        }
+        let answer = r#"{"Which color?":"dark green"}"#;
+        manager
+            .respond_approval(
+                &created.thread_id,
+                &cue,
+                ApprovalDecision::Approve,
+                Some(answer.into()),
+                None,
+            )
+            .await
+            .expect("answered");
+        // The daemon resolves the card only once the harness took the answer.
+        loop {
+            if let Event::ApprovalResolved {
+                approval_id,
+                option_id,
+                ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                assert_eq!(option_id.as_deref(), Some(answer));
+                break;
+            }
+        }
+        manager.shutdown().await;
+    }
+
+    /// One of the harness's own subagents asks on its parent thread's card,
+    /// naming itself; its views are journaled so a reload lists it; and a
+    /// prompt the harness withdraws takes the card down (ADR-155).
+    #[tokio::test]
+    async fn a_native_subagent_prompt_names_it_and_a_withdrawal_takes_the_card_down() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let (claude, injector) = FakeHarness::new().with_event_injector();
+        let manager =
+            open_switch_manager(claude, FakeHarness::new().with_kind(HarnessKind::Codex)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+
+        let started_at = Utc::now();
+        let view = |status| rein_protocol::NativeSubagent {
+            task_id: "a1".into(),
+            tool_call_id: Some("toolu_A".into()),
+            title: "Build landing page".into(),
+            prompt: Some("Build it".into()),
+            agent_type: Some("general-purpose".into()),
+            model: Some("claude-opus-5-5".into()),
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at,
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: Some(HarnessKind::ClaudeCode),
+            session_id: None,
+        };
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(view(rein_protocol::NativeSubagentStatus::AwaitingApproval)),
+        });
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "req-1".into(),
+            kind: ApprovalKind::FileChange,
+            prompt: "Write /w/index.html".into(),
+            options: Vec::new(),
+            native_subagent: Some("a1".into()),
+            questions: Vec::new(),
+        });
+        let cue = approval_cue(&handle, "req-1").await;
+        loop {
+            if let Event::ApprovalRequested {
+                approval_id,
+                native_subagent,
+                ..
+            } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                assert_eq!(native_subagent.as_deref(), Some("a1"));
+                break;
+            }
+        }
+
+        injector.emit(HarnessEvent::ApprovalWithdrawn {
+            approval_id: "req-1".into(),
+        });
+        loop {
+            if let Event::ApprovalResolved { approval_id, .. } = next_event(&mut events).await.event
+            {
+                assert_eq!(approval_id, cue);
+                break;
+            }
+        }
+        assert!(handle.lock().await.pending_approvals.is_empty());
+
+        injector.emit(HarnessEvent::NativeSubagent {
+            subagent: Box::new(view(rein_protocol::NativeSubagentStatus::Stopped)),
+        });
+        let journaled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = manager
+                    .get_thread(&created.thread_id, 0)
+                    .await
+                    .expect("snapshot");
+                let views: Vec<_> = snapshot
+                    .events
+                    .into_iter()
+                    .filter_map(|wire| match wire.event {
+                        Event::NativeSubagentUpdated {
+                            subagent, turn_id, ..
+                        } => Some((subagent.status, turn_id)),
+                        _ => None,
+                    })
+                    .collect();
+                if views.len() == 2 {
+                    return views;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both views were journaled");
+        assert_eq!(journaled[1].0, rein_protocol::NativeSubagentStatus::Stopped);
+        assert_eq!(
+            journaled[0].1, journaled[1].1,
+            "every update stays with the turn the subagent started in"
+        );
+        manager.shutdown().await;
+    }
 
     /// A Stop and an approval answer on the same thread never deadlock.
     ///
@@ -57710,6 +59720,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         };
         let manager = Arc::new(
             open_test_manager(FakeHarness::with_events(vec![approval]), host.clone()).await,
@@ -57830,6 +59842,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         });
         let cue = approval_cue(&handle, "approval_1").await;
 
@@ -58065,6 +60079,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         });
         let old_cue = approval_cue(&handle, "7").await;
         assert!(old_cue.starts_with("ap_"), "the cue is daemon-minted");
@@ -58102,6 +60118,8 @@ mod tests {
             kind: ApprovalKind::Command,
             prompt: "run the tests again".into(),
             options: Vec::new(),
+            native_subagent: None,
+            questions: Vec::new(),
         });
         let new_cue = approval_cue(&handle, "7").await;
         assert_ne!(old_cue, new_cue, "each cue has its own client-facing id");

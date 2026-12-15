@@ -156,6 +156,10 @@ pub struct DaemonBuilder {
     shell_detector: Option<crate::terminal::ShellDetector>,
     /// Which home folder's skill folders the skill service manages.
     skills_home: SkillsHome,
+    /// Claude Code's and Codex's own folders, where imports and the
+    /// harnesses' own subagent transcripts are read; tests point them at a
+    /// sandbox. `None` resolves them from the home folder.
+    harness_homes: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// Which skill folders a daemon manages (ADR-130).
@@ -197,7 +201,20 @@ impl DaemonBuilder {
             linear_endpoint: None,
             shell_detector: None,
             skills_home: SkillsHome::Sandbox,
+            harness_homes: None,
         }
+    }
+
+    /// Reads Claude Code's and Codex's own folders at `claude` and `codex`
+    /// (imports, and the harnesses' own subagent transcripts), not the home
+    /// folder's.
+    pub fn with_harness_homes(
+        mut self,
+        claude: std::path::PathBuf,
+        codex: std::path::PathBuf,
+    ) -> Self {
+        self.harness_homes = Some((claude, codex));
+        self
     }
 
     /// Chooses which skill folders the daemon manages. The default is a
@@ -645,13 +662,35 @@ impl DaemonBuilder {
         );
         // Imports read the harnesses' own transcripts and turn selected
         // conversations into ordinary threads on this daemon.
-        let import = Arc::new(crate::import::ImportService::open(
-            Arc::clone(&journal),
-            Arc::clone(&projects),
-            Arc::clone(&manager),
-            hosts.local_id().clone(),
-            dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
-        ));
+        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let import = Arc::new(match self.harness_homes.clone() {
+            Some((claude, codex)) => crate::import::ImportService::with_homes(
+                Arc::clone(&journal),
+                Arc::clone(&projects),
+                Arc::clone(&manager),
+                hosts.local_id().clone(),
+                home,
+                claude,
+                codex,
+            ),
+            None => crate::import::ImportService::open(
+                Arc::clone(&journal),
+                Arc::clone(&projects),
+                Arc::clone(&manager),
+                hosts.local_id().clone(),
+                home,
+            ),
+        });
+        // A harness subagent's transcript is read where the import reads
+        // that harness's conversations (ADR-156).
+        manager.set_harness_homes(
+            [
+                rein_protocol::HarnessKind::ClaudeCode,
+                rein_protocol::HarnessKind::Codex,
+            ]
+            .into_iter()
+            .filter_map(|kind| Some((kind, import.harness_home(kind)?.to_path_buf()))),
+        );
         let pr_links = crate::pr_links::PrLinkService::new(
             Arc::clone(&journal),
             Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge))),
@@ -725,6 +764,7 @@ impl DaemonBuilder {
         // start (ADR-090).
         let connect_client = Arc::clone(&connect);
         let owner_client = Arc::clone(&connect);
+        let here_client = Arc::clone(&connect);
 
         // The skill registry lives beside the journal and is shared by every
         // client of this daemon. Skills always get the connect client, signed
@@ -998,6 +1038,16 @@ impl DaemonBuilder {
         );
         mcp.hub()
             .register_provider(Arc::new(SubagentProvider::new(Arc::clone(&subagents))));
+        // A subagent can run on another of the account's computers, and
+        // theirs here (ADR-157): this side picks the child's folder from its
+        // projects and serves peers on `/secure-mcp`.
+        subagents.set_projects(Arc::clone(&projects));
+        let here_hosts = Arc::clone(&hosts);
+        subagents.set_here(crate::subagents::Here {
+            name: Arc::new(move || here_hosts.computer_name()),
+            machine_id: Arc::new(move || here_client.machine_id()),
+        });
+        mcp.set_subagent_peers(crate::subagents::PeerSubagents::new((*subagents).clone()));
         subagents.start();
 
         // Worktrees rein made, plus the ones threads and their harnesses use.
@@ -1061,6 +1111,7 @@ impl DaemonBuilder {
         manager.set_reported_efforts(
             Arc::clone(&harness_models) as Arc<dyn crate::threads::ReportedEfforts>
         );
+        subagents.set_models(Arc::clone(&harness_models));
         // How long an agent process may sit idle before it is ended and
         // resumed on the next message (ADR-123).
         manager.set_idle_session_timeout(crate::config::idle_session_timeout(
@@ -1273,13 +1324,10 @@ impl rein_mcp::provider::ToolAdmissionSource for ThreadToolAdmission {
         let Some(thread_id) = &scope.thread_id else {
             return rein_mcp::provider::ToolAdmission::default();
         };
-        match self.0.active_turn_admission(thread_id).await {
-            Some((turn_id, grant)) => rein_mcp::provider::ToolAdmission {
-                turn_id: Some(turn_id),
-                grant,
-            },
-            None => rein_mcp::provider::ToolAdmission::default(),
-        }
+        // A thread another computer's work started reads that computer's
+        // grant between turns too (ADR-157).
+        let (turn_id, grant) = self.0.tool_admission(thread_id).await;
+        rein_mcp::provider::ToolAdmission { turn_id, grant }
     }
 }
 
@@ -1351,6 +1399,11 @@ impl Daemon {
     /// The host id this daemon reports for its own machine.
     pub fn local_host(&self) -> rein_protocol::HostId {
         self.hosts.local_id().clone()
+    }
+
+    /// Registered projects (tests and diagnostics).
+    pub fn projects(&self) -> Arc<crate::projects::ProjectService> {
+        Arc::clone(&self.projects)
     }
 
     /// Subagent supervisor handle (tests and diagnostics).
@@ -1498,6 +1551,13 @@ impl Daemon {
                 service.options().identity.clone(),
                 Some(Arc::clone(&self.relay_dialer)),
             );
+            // The same peers, key and relay carry subagents to the account's
+            // other computers (ADR-157).
+            self.subagents.attach_peers(crate::subagents::RemoteDial {
+                peers: self.mcp.peers(),
+                identity: service.options().identity.clone(),
+                relay: Some(Arc::clone(&self.relay_dialer)),
+            });
         }
 
         let hosts = Arc::clone(&self.hosts);

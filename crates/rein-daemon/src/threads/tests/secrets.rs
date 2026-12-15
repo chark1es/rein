@@ -381,6 +381,8 @@ async fn an_answer_leaves_the_other_wait_open_in_either_order() {
                 kind: ApprovalKind::Question,
                 prompt: "Which branch?".into(),
                 options: Vec::new(),
+                native_subagent: None,
+                questions: Vec::new(),
             })
             .await;
         let _child_cue =
@@ -714,6 +716,8 @@ async fn forwarded_waits_a_restart_cut_short_leave_a_finished_parent_finished() 
                 kind,
                 prompt: "Go on?".into(),
                 options: Vec::new(),
+                native_subagent: None,
+                questions: Vec::new(),
             })
             .await;
         let parent_handle = manager.inner.handle(&parent).await.expect("parent");
@@ -929,5 +933,607 @@ async fn a_snooze_over_a_shown_card_survives_the_turn_ending_and_a_timeout() {
     let replayed = apply_all(ThreadState::new(meta.created_at), &domain);
     assert!(snoozed(&replayed), "the replay woke the snooze");
     gate.release();
+    manager.shutdown().await;
+}
+
+/// GPT P0 r7: Claude's tracker repeats a task's title and prompt with every
+/// update. After the mask ends, a progress frame and the completion keep the
+/// copy of that text scrubbed when it first came, in the live record, the
+/// wire and the journal; the new activity and summary are shown as written.
+#[tokio::test]
+async fn a_native_tasks_repeated_text_stays_scrubbed_after_its_mask_ends() {
+    let secret = ["nt", &"Q7w".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager.inner.handle(&thread).await.expect("handle");
+
+    let mut parser = rein_harness::ClaudeStreamParser::new();
+    let mut parse = |frame: serde_json::Value| {
+        parser
+            .push_line(&frame.to_string())
+            .into_iter()
+            .find(|event| matches!(event, HarnessEvent::NativeSubagent { .. }))
+            .expect("a native subagent update")
+    };
+    let stored = || async {
+        let journaled = journal.read_wire_since(&thread, 0).await.expect("journal");
+        serde_json::to_string(&journaled.iter().map(|wire| &wire.event).collect::<Vec<_>>())
+            .expect("json")
+    };
+    let wait_for = |needle: &'static str| {
+        let stored = &stored;
+        async move {
+            let started = std::time::Instant::now();
+            loop {
+                let now = stored().await;
+                if now.contains(needle) {
+                    return now;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "no {needle}: {now}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "description": format!("deploy {secret}"),
+        "subagent_type": "general-purpose",
+        "is_backgrounded": true,
+        "spawn_depth": 1,
+        "task_type": "local_agent",
+        "prompt": format!("deploy with {secret}"),
+    })));
+    let first = wait_for("[redacted]").await;
+    assert!(!first.contains(&secret), "{first}");
+
+    // The process holding the value ends, then the task reports progress.
+    drop(held);
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_progress",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "description": "checking status",
+        "usage": {"total_tokens": 300, "tool_uses": 1},
+    })));
+    let progressed = wait_for("checking status").await;
+    assert!(
+        !progressed.contains(&secret),
+        "the progress showed it: {progressed}"
+    );
+    {
+        let record = handle.lock().await;
+        let (_, live) = record.native_live.get("a1").expect("still working");
+        let live = serde_json::to_string(live).expect("json");
+        assert!(!live.contains(&secret), "the live record kept it: {live}");
+        assert!(live.contains("[redacted]"), "{live}");
+    }
+
+    // It completes; its title and prompt come once more with the summary.
+    injector.emit(parse(serde_json::json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "a1",
+        "tool_use_id": "toolu_A",
+        "status": "completed",
+        "summary": "all green",
+        "usage": {"total_tokens": 500, "tool_uses": 2},
+    })));
+    let completed = wait_for("all green").await;
+    assert!(
+        !completed.contains(&secret),
+        "the completion showed it: {completed}"
+    );
+    let replay = manager.get_thread(&thread, 0).await.expect("replay");
+    let replayed = serde_json::to_string(
+        &replay
+            .events
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    assert!(!replayed.contains(&secret), "the replay showed it");
+    manager.shutdown().await;
+}
+
+/// GPT P0 r4: every copy of a thread's output that leaves by another way
+/// than its events is scrubbed like them. A hand another computer follows
+/// (its prompt, buttons, questions and the asking subagent) and the stopped
+/// record a session's end journals for a harness's own subagent never carry
+/// a masked value, and neither does the replay; the hand kept here still
+/// has the harness's own words, so it can be answered.
+#[tokio::test]
+async fn every_exported_copy_of_a_thread_is_scrubbed() {
+    let secret = ["ex", &"P4z".repeat(9)].concat();
+    let _held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager.inner.handle(&thread).await.expect("handle");
+
+    // A background subagent of the harness's own, echoing the value.
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            task_id: "a1".into(),
+            tool_call_id: Some("toolu_A".into()),
+            title: format!("deploy {secret}"),
+            prompt: Some(format!("deploy with {secret}")),
+            agent_type: Some("general-purpose".into()),
+            model: None,
+            status: rein_protocol::NativeSubagentStatus::Running,
+            background: true,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: Some(format!("running deploy --key {secret}")),
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: Some(HarnessKind::ClaudeCode),
+            session_id: None,
+        }),
+    });
+    // It asks a question about the value.
+    let asked = format!("Which key, {secret}?");
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "req-1".into(),
+        kind: ApprovalKind::Question,
+        prompt: asked.clone(),
+        options: vec![rein_protocol::ApprovalOption {
+            id: "q1.o1".into(),
+            label: secret.clone(),
+            decision: None,
+        }],
+        native_subagent: Some("a1".into()),
+        questions: vec![rein_protocol::ApprovalQuestion {
+            id: "q1".into(),
+            header: None,
+            question: asked.clone(),
+            options: vec![rein_protocol::ApprovalQuestionOption {
+                id: None,
+                label: secret.clone(),
+                description: Some(format!("the {secret} one")),
+            }],
+            multi_select: false,
+        }],
+    });
+    let _cue = approval_cue(&handle, "req-1").await;
+
+    // What another computer following this thread is sent.
+    let cues = manager.pending_approval_cues(&thread).await.expect("cues");
+    assert_eq!(cues.len(), 1, "{cues:?}");
+    assert_eq!(cues[0].questions[0].id, "q1");
+    let shown = serde_json::to_string(&cues).expect("json");
+    assert!(!shown.contains(&secret), "a peer would see it: {shown}");
+    assert!(shown.contains("[redacted]"), "{shown}");
+    // The hand kept here answers by the harness's own options; what it
+    // shows was scrubbed as it was raised.
+    {
+        let record = handle.lock().await;
+        let pending = record.pending_approvals.values().next().expect("the hand");
+        assert_eq!(pending.options[0].label, secret, "the harness's answers");
+        assert!(
+            !pending.shown.prompt.contains(&secret),
+            "{:?}",
+            pending.shown
+        );
+        assert!(
+            pending.shown.prompt.contains("[redacted]"),
+            "{:?}",
+            pending.shown
+        );
+    }
+
+    // The session ends while the subagent still works: its stopped record
+    // is journaled with the next append.
+    {
+        let mut record = handle.lock().await;
+        let generation = record.session.generation().expect("a live session");
+        assert!(record.detach_session(generation).is_some());
+        manager
+            .inner
+            .emit(&mut record, Vec::new(), Vec::new())
+            .await
+            .expect("append");
+    }
+    let journaled = journal.read_wire_since(&thread, 0).await.expect("journal");
+    assert!(
+        journaled.iter().any(|wire| matches!(
+            &wire.event,
+            Event::NativeSubagentUpdated { subagent, .. }
+                if subagent.status == rein_protocol::NativeSubagentStatus::Stopped
+        )),
+        "the stopped record was journaled"
+    );
+    let stored =
+        serde_json::to_string(&journaled.iter().map(|wire| &wire.event).collect::<Vec<_>>())
+            .expect("json");
+    assert!(!stored.contains(&secret), "the journal kept it: {stored}");
+    // And a client replaying the thread reads the same.
+    let replay = manager.get_thread(&thread, 0).await.expect("replay");
+    let replayed = serde_json::to_string(
+        &replay
+            .events
+            .iter()
+            .map(|wire| &wire.event)
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    assert!(!replayed.contains(&secret), "the replay showed it");
+    manager.shutdown().await;
+}
+
+/// A Claude subagent transcript file under `home` for task `agent_tx` of
+/// session `sess-tx`, and how to append a line to it written at `at`.
+struct TranscriptFile {
+    home: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl TranscriptFile {
+    fn new(home: &std::path::Path) -> Self {
+        let folder = home
+            .join("projects")
+            .join("some-project")
+            .join("sess-tx")
+            .join("subagents");
+        std::fs::create_dir_all(&folder).expect("folder");
+        Self {
+            home: home.to_path_buf(),
+            path: folder.join("agent-agent_tx.jsonl"),
+        }
+    }
+
+    /// Appends one assistant line saying `text`, written at `at`.
+    fn say(&self, n: usize, text: &str, at: DateTime<Utc>) {
+        self.line(n, serde_json::json!([{"type": "text", "text": text}]), at);
+    }
+
+    /// Appends one assistant line running `command`, written at `at`.
+    fn run(&self, n: usize, command: &str, at: DateTime<Utc>) {
+        self.line(
+            n,
+            serde_json::json!([{"type": "tool_use", "id": format!("toolu_{n}"),
+                                "name": "Bash", "input": {"command": command}}]),
+            at,
+        );
+    }
+
+    fn line(&self, n: usize, content: serde_json::Value, at: DateTime<Utc>) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "type": "assistant",
+            "agentId": "agent_tx",
+            "isSidechain": true,
+            "message": {"role": "assistant", "id": format!("msg_{n}"), "content": content},
+            "timestamp": at.to_rfc3339(),
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .expect("transcript");
+        writeln!(file, "{line}").expect("write");
+    }
+
+    /// Reads it the way the transcript endpoint does: the harness's own
+    /// file, then the manager's scrubbed answer.
+    async fn read(
+        &self,
+        manager: &ThreadManager,
+        thread: &ThreadId,
+    ) -> rein_protocol::NativeSubagentTranscript {
+        let mut tail = rein_harness::native_transcript::TranscriptTail::open(
+            &self.home,
+            &rein_harness::native_transcript::TranscriptLookup {
+                harness: HarnessKind::ClaudeCode,
+                task_id: "agent_tx",
+                session_id: Some("sess-tx"),
+                workspace: None,
+                started_at: None,
+            },
+        )
+        .expect("the file");
+        tail.advance().expect("read");
+        let (transcript, touched) = tail.answer_touched(None);
+        manager
+            .scrubbed_native_transcript(thread, transcript, &touched)
+            .await
+    }
+}
+
+/// What a transcript answer shows, as one string.
+fn shown(transcript: &rein_protocol::NativeSubagentTranscript) -> String {
+    serde_json::to_string(transcript).expect("json")
+}
+
+/// GPT P0 r5: a harness subagent's transcript is only ever served from a
+/// scrubbed copy once its family had a secret. What was read while the
+/// family's mask was live stays scrubbed after the mask is gone (the secret
+/// file expired and was deleted, or the 1Password process ended) and after
+/// a restart; what was never read while it was live is withheld, never
+/// shown raw.
+#[tokio::test]
+async fn a_transcript_stays_scrubbed_after_its_mask_is_gone() {
+    for case in ["file", "process"] {
+        let secret = ["tx", case, &"K9v".repeat(9)].concat();
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let data = tempfile::tempdir().expect("data");
+        let homes = tempfile::tempdir().expect("homes");
+        let host = HostId::new("host_test");
+        let journal_path = data.path().join("journal.db");
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), Arc::clone(&journal))
+                .await;
+        let service = SecretRequests::open(data.path()).expect("service");
+        let redactor = Arc::new(crate::mcp_server::Redactor::new());
+        redactor.set_delivered(service.delivered());
+        manager.set_redactor(Arc::clone(&redactor));
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "deploy it"))
+            .await
+            .expect("create");
+        let thread = created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        // The family's mask: a secret file delivered to it, or a value a
+        // 1Password process holds.
+        let mut held = None;
+        if case == "file" {
+            let _answer = service.register(
+                &thread,
+                None,
+                thread.clone(),
+                "sr_tx",
+                &[rein_protocol::SecretRequestField {
+                    name: "token".into(),
+                    label: "Token".into(),
+                    placeholder: None,
+                    secret: true,
+                }],
+            );
+            service
+                .answer(
+                    &thread,
+                    "sr_tx",
+                    rein_protocol::SecretAnswer::Save {
+                        values: rein_protocol::SecretValues(
+                            [("token".to_owned(), secret.clone())].into_iter().collect(),
+                        ),
+                    },
+                )
+                .expect("delivered");
+        } else {
+            held = rein_mcp::references::live_values()
+                .hold(vec![zeroize::Zeroizing::new(secret.clone())]);
+            assert!(held.is_some());
+        }
+        assert!(redactor.masks(&thread));
+
+        // Read while the mask is live: scrubbed, and the copy is kept.
+        let file = TranscriptFile::new(homes.path());
+        let soon = Utc::now() + chrono::TimeDelta::seconds(1);
+        file.say(1, &format!("the key is {secret}"), soon);
+        let first = file.read(&manager, &thread).await;
+        assert!(!shown(&first).contains(&secret), "{case}: {first:?}");
+        assert!(shown(&first).contains("[redacted]"), "{case}: {first:?}");
+        // Written while the mask is live, but never read before it goes.
+        file.run(2, &format!("deploy --key {secret}"), Utc::now());
+
+        // The mask goes.
+        if case == "file" {
+            service.expire_now_for_test();
+            service.sweep();
+        } else {
+            drop(held.take());
+        }
+        let after = file.read(&manager, &thread).await;
+        let text = shown(&after);
+        assert!(
+            !text.contains(&secret),
+            "{case}: shown after the mask: {text}"
+        );
+        assert!(text.contains("[redacted]"), "{case}: the kept copy: {text}");
+        assert_eq!(after.entries.len(), 2, "{case}: {after:?}");
+        assert!(after.entries[1].withheld, "{case}: {after:?}");
+        manager.shutdown().await;
+        drop(manager);
+        drop(journal);
+
+        // And after a restart.
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, Arc::clone(&journal)).await;
+        let restarted = SecretRequests::open(data.path()).expect("service");
+        let redactor = Arc::new(crate::mcp_server::Redactor::new());
+        redactor.set_delivered(restarted.delivered());
+        manager.set_redactor(redactor);
+        let again = file.read(&manager, &thread).await;
+        let text = shown(&again);
+        assert!(
+            !text.contains(&secret),
+            "{case}: shown after a restart: {text}"
+        );
+        assert!(text.contains("[redacted]"), "{case}: {text}");
+        assert!(again.entries[1].withheld, "{case}: {again:?}");
+        manager.shutdown().await;
+    }
+}
+
+/// A family that never had a secret is shown as written.
+#[tokio::test]
+async fn a_transcript_of_a_family_with_no_secret_is_shown_as_written() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let homes = tempfile::tempdir().expect("homes");
+    let host = HostId::new("host_test");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "explore"))
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let file = TranscriptFile::new(homes.path());
+    let text = "nothing secret here, just the plan";
+    file.say(1, text, Utc::now() + chrono::TimeDelta::seconds(1));
+    let read = file.read(&manager, &created.thread_id).await;
+    if rein_mcp::references::live_values().is_empty() {
+        assert!(shown(&read).contains(text), "{read:?}");
+        assert!(!read.entries[0].withheld);
+    }
+    manager.shutdown().await;
+}
+
+/// Opus P2 r6, documented: a 1Password value is held by a process, not by a
+/// thread (an MCP server started with an `op://` reference serves every
+/// thread), so while one is held every family that emits is marked as
+/// having had a secret, even one whose text never held it. Marking cannot be
+/// narrowed: the value can reach any thread through that server's tools,
+/// and a harness subagent's step is in no event rein scrubs.
+///
+/// What keeps such a family readable is that its subagent's steps are copied
+/// while the value is held, as each update is journaled: after the value
+/// ends and a restart, those steps are shown as written. Only a step that
+/// was never copied while it was held is hidden.
+#[tokio::test]
+async fn a_family_with_no_secret_under_a_held_1password_value_keeps_its_copied_steps() {
+    let unrelated = ["op", &"W3n".repeat(9)].concat();
+    let held = rein_mcp::references::live_values()
+        .hold(vec![zeroize::Zeroizing::new(unrelated.clone())])
+        .expect("held");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let data = tempfile::tempdir().expect("data");
+    let homes = tempfile::tempdir().expect("homes");
+    let host = HostId::new("host_test");
+    let journal_path = data.path().join("journal.db");
+    let journal: Arc<dyn Journal> =
+        Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+    let (claude, injector) = FakeHarness::new().with_event_injector();
+    let manager = open_test_manager_with_journal(claude, host.clone(), Arc::clone(&journal)).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    manager.set_harness_homes([(HarnessKind::ClaudeCode, homes.path().to_path_buf())]);
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "plan it"))
+        .await
+        .expect("create");
+    let thread = created.thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    let running = rein_protocol::NativeSubagent {
+        task_id: "agent_tx".into(),
+        tool_call_id: None,
+        title: "Plan".into(),
+        prompt: None,
+        agent_type: None,
+        model: None,
+        status: rein_protocol::NativeSubagentStatus::Running,
+        background: true,
+        depth: 1,
+        parent_task_id: None,
+        started_at: Utc::now(),
+        finished_at: None,
+        activity: None,
+        tool_uses: 0,
+        tokens: 0,
+        summary: None,
+        harness: Some(HarnessKind::ClaudeCode),
+        session_id: Some("sess-tx".into()),
+    };
+    let copied = |at_least: u64| {
+        let manager = &manager;
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while manager.native_copies_made() < at_least {
+                assert!(tokio::time::Instant::now() < deadline, "never copied");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(running.clone()),
+    });
+    copied(1).await;
+    // A step, then an update: it is copied as the update is journaled.
+    let file = TranscriptFile::new(homes.path());
+    let plan = "the plan has nothing secret in it";
+    file.say(1, plan, Utc::now() + chrono::TimeDelta::seconds(1));
+    let made = manager.native_copies_made();
+    injector.emit(HarnessEvent::NativeSubagent {
+        subagent: Box::new(rein_protocol::NativeSubagent {
+            activity: Some("planning".into()),
+            ..running
+        }),
+    });
+    copied(made + 1).await;
+    // A later step, with no update after it before the value ends.
+    file.run(2, "cargo test", Utc::now());
+
+    // The held value marked this family, though its text never held it.
+    assert!(
+        journal.secret_family(&thread).await.expect("family").marked,
+        "a held 1Password value marks every family that emits"
+    );
+
+    drop(held);
+    manager.shutdown().await;
+    drop(manager);
+    drop(journal);
+    let journal: Arc<dyn Journal> =
+        Arc::new(SqliteJournal::open(&journal_path).await.expect("journal"));
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    manager.set_harness_homes([(HarnessKind::ClaudeCode, homes.path().to_path_buf())]);
+    let read = manager
+        .native_transcript(&thread, "agent_tx", None)
+        .await
+        .expect("read");
+    assert_eq!(read.entries.len(), 2, "{read:?}");
+    // The copied step is shown as written.
+    assert!(!read.entries[0].withheld, "{read:?}");
+    assert!(shown(&read).contains(plan), "{read:?}");
+    // The step never copied while the value was held is hidden.
+    assert!(read.entries[1].withheld, "{read:?}");
     manager.shutdown().await;
 }

@@ -67,6 +67,77 @@ pub(super) async fn handle(
             .await
             .map(|subagent| ResponseBody::Subagent { subagent })
             .map_err(SubagentError::into_proto),
+        SubagentRequest::StopNativeSubagent { thread_id, task_id } => conn
+            .state
+            .manager
+            .stop_native_subagent(&thread_id, &task_id)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(crate::threads::ManagerError::into_proto),
+        SubagentRequest::StopNestedSubagent {
+            subagent_id,
+            nested_id,
+        } => conn
+            .state
+            .subagents
+            .stop_nested(&subagent_id, &nested_id)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(SubagentError::into_proto),
+        SubagentRequest::FollowUpSubagent {
+            subagent_id,
+            message,
+        } => conn
+            .state
+            .subagents
+            .follow_up(&subagent_id, &message, None)
+            .await
+            .map(|subagent| ResponseBody::Subagent { subagent })
+            .map_err(SubagentError::into_proto),
+        SubagentRequest::GetNativeSubagentTranscript {
+            thread_id,
+            task_id,
+            after,
+        } => native_transcript(conn, thread_id, task_id, after).await,
+    }
+}
+
+/// Reads one of the harness's own subagents' transcript from the harness's
+/// own record of it on this computer (ADR-156), as a scrubbed copy once its
+/// thread family had a secret (ADR-157).
+///
+/// Only a subagent the thread's journal records is read, and the harness,
+/// session, start and folder come from that record and the thread, never
+/// from the request: a client can only read what the thread ran.
+async fn native_transcript(
+    conn: &Connection,
+    thread_id: rein_protocol::ThreadId,
+    task_id: String,
+    after: Option<u64>,
+) -> Result<ResponseBody, ProtoError> {
+    use crate::threads::NativeTranscriptError;
+    match conn
+        .state
+        .manager
+        .native_transcript(&thread_id, &task_id, after)
+        .await
+    {
+        Ok(transcript) => Ok(ResponseBody::NativeSubagentTranscript { transcript }),
+        Err(NativeTranscriptError::NoThread(thread_id)) => Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::NotFound,
+            format!("thread {thread_id} does not exist"),
+            "Open the thread again from the list.",
+        )),
+        Err(NativeTranscriptError::NotRecorded { thread_id, task_id }) => Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::NotFound,
+            format!("thread {thread_id} ran no subagent {task_id}"),
+            "Open the subagent from the thread's Subagents tab.",
+        )),
+        Err(NativeTranscriptError::Failed(error)) => Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::Internal,
+            format!("reading the transcript failed: {error}"),
+            "Try again.",
+        )),
     }
 }
 

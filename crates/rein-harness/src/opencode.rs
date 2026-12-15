@@ -82,6 +82,7 @@ use crate::{
 
 mod limit;
 mod protocol;
+mod subagents;
 
 pub use protocol::OpenCodeParser;
 
@@ -319,6 +320,7 @@ impl Harness for OpenCodeHarness {
         }
 
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
+        let subagents = Arc::new(Mutex::new(subagents::OpenCodeSubagentTracker::default()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let sse_task = spawn_sse(
@@ -326,6 +328,7 @@ impl Harness for OpenCodeHarness {
             base_url.clone(),
             password.clone(),
             parser.clone(),
+            subagents.clone(),
             events_tx.clone(),
             shutting_down.clone(),
         );
@@ -356,6 +359,7 @@ impl Harness for OpenCodeHarness {
             password,
             pid,
             parser,
+            subagents,
             events_rx: Some(events_rx),
             sse_task: Some(sse_task),
             supervisor: Some(supervisor),
@@ -376,6 +380,9 @@ pub struct OpenCodeSession {
     password: String,
     pid: u32,
     parser: Arc<Mutex<OpenCodeParser>>,
+    /// The session's own subagents (child sessions), kept apart from its
+    /// turn (ADR-156).
+    subagents: Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
     sse_task: Option<tokio::task::JoinHandle<()>>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -554,6 +561,11 @@ impl HarnessSession for OpenCodeSession {
                 harness: self.kind,
                 message: "opencode session has no id".into(),
             })?;
+        // A subagent's permission is answered on its own session.
+        let session_id = lock(&self.subagents)
+            .approval_session(approval_id)
+            .map(str::to_owned)
+            .unwrap_or(session_id);
         let reply = permission_decision(decision, option_id);
         let response = self
             .http
@@ -571,6 +583,33 @@ impl HarnessSession for OpenCodeSession {
                 message: format!("opencode permission reply failed: {error}"),
             })?;
         ensure_success(response, "permission reply", self.kind).await?;
+        // OpenCode confirms with `permission.replied`; until then, remember
+        // which request this was, so only it is retired.
+        lock(&self.subagents).note_replied(approval_id);
+        Ok(())
+    }
+
+    async fn stop_native_subagent(&mut self, task_id: &str) -> Result<(), HarnessError> {
+        self.ensure_open()?;
+        // A subagent is its own session: interrupting it stops it.
+        if !lock(&self.subagents).knows(task_id) {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "stopping a subagent this session did not start".into(),
+            });
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/session/{task_id}/interrupt", self.base_url))
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| HarnessError::Transport {
+                harness: self.kind,
+                message: format!("opencode subagent stop failed: {error}"),
+            })?;
+        ensure_success(response, "subagent stop", self.kind).await?;
         Ok(())
     }
 
@@ -805,11 +844,13 @@ pub fn permissions_for(mode: RuntimeMode) -> Value {
     ])
 }
 
-/// Maps an approval decision to an OpenCode permission reply.
+/// Maps an approval decision to an OpenCode permission reply. The "reject"
+/// option is a denial even when an older client sends it as an approval.
 pub fn permission_decision(decision: ApprovalDecision, option_id: Option<&str>) -> &'static str {
     match decision {
         ApprovalDecision::Approve => match option_id {
             Some("always") => "always",
+            Some("reject") => "reject",
             _ => "once",
         },
         ApprovalDecision::Deny | ApprovalDecision::Cancel => "reject",
@@ -1237,11 +1278,63 @@ impl SseLines {
     }
 }
 
+/// Feeds one SSE line: the session's own events to its parser, a subagent
+/// session's to the subagent tracker (ADR-156). A subagent's permission still
+/// becomes the card, naming the subagent.
+fn route_line(
+    parser: &Arc<Mutex<OpenCodeParser>>,
+    subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
+    line: &str,
+) -> Vec<HarnessEvent> {
+    let payload = line.trim_end_matches('\r').trim();
+    let payload = payload
+        .strip_prefix("data:")
+        .map(str::trim_start)
+        .unwrap_or(payload);
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        return lock(parser).push_line(line);
+    };
+    if !value.is_object() {
+        return lock(parser).push_line(line);
+    }
+    let own = lock(parser).session_id().map(str::to_owned);
+    let route = lock(subagents).route(own.as_deref(), &value, chrono::Utc::now());
+    match route {
+        subagents::Route::Parent(views) => {
+            let mut events = lock(parser).push_value(&value);
+            events.extend(views);
+            events
+        }
+        subagents::Route::Child { mut events, asks } => {
+            if asks {
+                let session = value["data"]["sessionID"].as_str().unwrap_or_default();
+                for mut asked in lock(parser).push_value(&value) {
+                    if let HarnessEvent::ApprovalRequested {
+                        approval_id,
+                        native_subagent,
+                        ..
+                    } = &mut asked
+                    {
+                        let mut tracker = lock(subagents);
+                        if tracker.knows(session) {
+                            *native_subagent = Some(session.to_owned());
+                            events.extend(tracker.note_asked(session, approval_id));
+                        }
+                    }
+                    events.push(asked);
+                }
+            }
+            events
+        }
+    }
+}
+
 fn spawn_sse(
     http: reqwest::Client,
     base_url: String,
     password: String,
     parser: Arc<Mutex<OpenCodeParser>>,
+    subagents: Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
     events_tx: mpsc::Sender<HarnessEvent>,
     shutting_down: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -1286,10 +1379,7 @@ fn spawn_sse(
                             None => break 'stream,
                         };
                         for line in complete {
-                            let events = {
-                                let mut parser = lock(&parser);
-                                parser.push_line(&line)
-                            };
+                            let events = route_line(&parser, &subagents, &line);
                             for event in events {
                                 if events_tx.send(event).await.is_err() {
                                     break 'stream;
@@ -1634,6 +1724,7 @@ mod tests {
             password: "test-password".into(),
             pid: 0,
             parser,
+            subagents: Arc::default(),
             events_rx: None,
             sse_task: None,
             supervisor: None,
@@ -1740,6 +1831,11 @@ mod tests {
     #[test]
     fn approval_options_map_to_opencode_replies() {
         assert_eq!(permission_decision(ApprovalDecision::Approve, None), "once");
+        // An older app sends every option as an approval: "reject" still rejects.
+        assert_eq!(
+            permission_decision(ApprovalDecision::Approve, Some("reject")),
+            "reject"
+        );
         assert_eq!(
             permission_decision(ApprovalDecision::Approve, Some("always")),
             "always"

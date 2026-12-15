@@ -7,21 +7,23 @@
  * through the daemon; nothing here invents progress.
  */
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
-import type {
-  Event,
-  HarnessKind,
-  HostId,
-  SpawnSubagentRequest,
-  SubagentId,
-  SubagentIsolation,
-  SubagentView,
-  ThreadId,
-} from "@/gen";
+import type { Event, HarnessKind, HostId, SubagentId, SubagentView, ThreadId } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, onAppEvent, pushToast } from "@/lib/store/appStore";
+import { getClient, onAppEvent, useApp } from "@/lib/store/appStore";
+
+import {
+  groupSubagents,
+  nativeSubagentsOf,
+  nestedRows,
+  rowFromNative,
+  rowFromView,
+  type SubagentGroups,
+  type SubagentRow,
+  unreachableLabel,
+} from "./subagentRows";
 
 export type SubagentEntry = {
   views: Record<SubagentId, SubagentView>;
@@ -37,6 +39,10 @@ export type SubagentStoreState = {
   cancelling: SubagentId | null;
   delegateOpen: boolean;
   error: string | null;
+  /** A row the timeline asked the panel to show (`sa:…` or `native:…`). */
+  focus: string | null;
+  /** Whether the focused row opens on its transcript (ADR-156). */
+  focusTranscript: boolean;
 };
 
 function emptyEntry(): SubagentEntry {
@@ -72,6 +78,8 @@ export const subagentStore = createStore({
   cancelling: null,
   delegateOpen: false,
   error: null,
+  focus: null,
+  focusTranscript: false,
 });
 
 export function useSubagentStore<T>(selector: (state: SubagentStoreState) => T): T {
@@ -82,22 +90,30 @@ export function useSubagentStore<T>(selector: (state: SubagentStoreState) => T):
   );
 }
 
-function patch(next: Partial<SubagentStoreState>): void {
+/** @internal Shared with the actions module. */
+export function patch(next: Partial<SubagentStoreState>): void {
   subagentStore.setState({ ...subagentStore.getState(), ...next });
 }
 
-function entryFor(state: SubagentStoreState, threadId: ThreadId): SubagentEntry {
+/** @internal */
+export function entryFor(state: SubagentStoreState, threadId: ThreadId): SubagentEntry {
   return state.byThread[threadId] ?? emptyEntry();
 }
 
-function upsert(
+/** @internal */
+export function upsert(
   threadId: ThreadId,
   view: SubagentView,
   options: { selected?: boolean } = {},
 ): void {
   const state = subagentStore.getState();
   const entry = entryFor(state, threadId);
-  const views = { ...entry.views, [view.subagent_id]: view };
+  // An update that carries only the child's own change keeps the nested
+  // rows it had (ADR-157); one that carries them replaces them.
+  const previous = entry.views[view.subagent_id];
+  const next =
+    view.nested === undefined && previous?.nested ? { ...view, nested: previous.nested } : view;
+  const views = { ...entry.views, [view.subagent_id]: next };
   patch({
     byThread: {
       ...state.byThread,
@@ -107,7 +123,8 @@ function upsert(
   });
 }
 
-function remove(threadId: ThreadId, id: SubagentId): void {
+/** @internal */
+export function remove(threadId: ThreadId, id: SubagentId): void {
   const state = subagentStore.getState();
   const entry = entryFor(state, threadId);
   const views = { ...entry.views };
@@ -160,21 +177,42 @@ export function useSubagentViews(threadId: ThreadId): SubagentView[] {
   );
 }
 
+/**
+ * Every subagent of a thread as one list of rows: rein's own and the
+ * harness's own (ADR-155), grouped live-first with finished ones apart.
+ */
+export function useSubagentRows(threadId: ThreadId): SubagentGroups & { rows: SubagentRow[] } {
+  const views = useSubagentViews(threadId);
+  const log = useApp((state) => state.logs[threadId]);
+  const thread = useApp((state) => state.threads[threadId]);
+  return useMemo(() => {
+    const rows = [
+      ...views.flatMap((view) => [rowFromView(view), ...nestedRows(view)]),
+      ...nativeSubagentsOf(log).map((subagent) => rowFromNative(subagent, thread)),
+    ];
+    return { ...groupSubagents(rows), rows };
+  }, [views, log, thread]);
+}
+
+/** The current time, ticking every second while `live` is true. */
+export function useNow(live: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [live]);
+  return now;
+}
+
 /** Header badge shared by the desktop panel and the phone sheet. */
 export function useSubagentCount(threadId: ThreadId): {
   total: number;
   waiting: number;
   loading: boolean;
 } {
-  const total = useSubagentStore(
-    (state) => Object.keys(state.byThread[threadId]?.views ?? {}).length,
-  );
-  const waiting = useSubagentStore(
-    (state) =>
-      Object.values(state.byThread[threadId]?.views ?? {}).filter(
-        (view) => view.state === "awaiting_approval",
-      ).length,
-  );
+  const { total, waiting } = useSubagentRows(threadId);
   const loading = useSubagentStore((state) => state.byThread[threadId]?.loading ?? false);
   return { total, waiting, loading };
 }
@@ -189,6 +227,20 @@ export function useSubagentError(threadId: ThreadId): string | null {
 
 export function selectSubagent(id: SubagentId | null): void {
   patch({ selected: id });
+}
+
+/**
+ * Opens the Subagents tab on one row (`sa:<id>` or `native:<task id>`), the
+ * way a subagent line in the timeline does.
+ */
+export function focusSubagent(key: string, transcript = false): void {
+  patch({ focus: key, focusTranscript: transcript });
+  window.dispatchEvent(new CustomEvent("rein:subagents"));
+}
+
+/** The panel took the focused row. */
+export function clearSubagentFocus(): void {
+  patch({ focus: null, focusTranscript: false });
 }
 
 export function openDelegate(): void {
@@ -253,94 +305,211 @@ export async function loadSubagents(threadId: ThreadId, force = false): Promise<
   }
 }
 
-export type SpawnInput = {
-  parentThread: ThreadId;
-  task: string;
+/**
+ * Which subagent raised an approval, for the card that asks the person
+ * (ADR-155): `undefined` when the thread's own agent asks, `null` when a
+ * subagent asks whose name is not known here, else its title.
+ */
+export function useApprovalAsker(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): string | null | undefined {
+  const reinTask = useSubagentStore((state) =>
+    approval?.subagentId
+      ? findView(state.byThread[threadId]?.views, approval.subagentId)?.task
+      : undefined,
+  );
+  const nativeTitle = useApp((state) => {
+    const taskId = approval?.nativeSubagent;
+    if (!taskId) return undefined;
+    for (const turn of state.logs[threadId]?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.kind === "native_subagent" && item.subagent.task_id === taskId) {
+          return item.subagent.title;
+        }
+      }
+    }
+    return undefined;
+  });
+  // A subagent nested in a child on another computer asked (ADR-157): the
+  // child's record names it among the subagents that computer reported.
+  const nestedTitle = useSubagentStore((state) => {
+    if (!approval?.subagentId || !approval.nativeSubagent) return undefined;
+    const view = findView(state.byThread[threadId]?.views, approval.subagentId);
+    const remote = view?.remote ?? view?.nested;
+    if (!remote) return undefined;
+    return (
+      remote.native_subagents?.find((nested) => nested.task_id === approval.nativeSubagent)
+        ?.title ??
+      remote.subagents?.find((nested) => nested.subagent_id === approval.nativeSubagent)?.task
+    );
+  });
+  if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
+  return nestedTitle ?? reinTask ?? nativeTitle ?? null;
+}
+
+/** One subagent of `views` by id: a child, or one nested in a child. */
+function findView(
+  views: Record<SubagentId, SubagentView> | undefined,
+  id: SubagentId,
+): SubagentView | undefined {
+  if (!views) return undefined;
+  const own = views[id];
+  if (own) return own;
+  for (const view of Object.values(views)) {
+    const nested = (view.remote ?? view.nested)?.subagents?.find(
+      (child) => child.subagent_id === id,
+    );
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * Where the asker of an approval runs, for the card's heading and folder
+ * (ADR-157): its harness, its computer and its folder, not the parent's.
+ * `undefined` when the thread's own agent asks. A field is `null` while it
+ * is not known here yet, and the card leaves it out rather than show the
+ * parent's. `sameSession` is set for one of the thread's own harness
+ * subagents, which runs in the thread's session, computer and folder.
+ */
+export type AskerPlace = {
   harness: HarnessKind | null;
   host: HostId | null;
-  model: string | null;
-  isolation: SubagentIsolation;
-  maxTurns: number | null;
-  maxWallTimeSecs: number | null;
-  maxTokens: number | null;
-  contextSummary: string | null;
+  computer: string | null;
+  workspace: string | null;
+  sameSession: boolean;
 };
 
-/** Spawns a child and folds the returned view into the panel. */
-export async function spawnSubagent(input: SpawnInput): Promise<boolean> {
-  const task = input.task.trim();
-  if (!task) return false;
-  patch({ spawning: true, error: null });
-  const request: SpawnSubagentRequest = {
-    parent_thread: input.parentThread,
-    task,
-    harness: input.harness,
-    host: input.host,
-    model: input.model?.trim() ? input.model.trim() : null,
-    isolation: input.isolation,
-    context: input.contextSummary?.trim()
-      ? { kind: "summary", summary: input.contextSummary.trim() }
-      : { kind: "none" },
-    budget: {
-      max_turns: input.maxTurns,
-      max_wall_time_secs: input.maxWallTimeSecs,
-      max_tokens: input.maxTokens,
-    },
-  };
-  try {
-    const response = await getClient().request({
-      type: "subagent",
-      request: { type: "spawn_subagent", request },
-    });
-    if (response.type !== "subagent") return false;
-    upsert(input.parentThread, response.subagent, { selected: true });
-    pushToast({
-      variant: "success",
-      title: i18n.t("thread:subagents.toasts.delegated", {
-        harness: harnessLabel(response.subagent.harness),
-      }),
-    });
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.delegateFailed"),
-      description: message,
-    });
-    return false;
-  } finally {
-    patch({ spawning: false });
-  }
-}
-
-/** Cancels a child and updates its row from the daemon's answer. */
-export async function cancelSubagent(view: SubagentView): Promise<void> {
-  patch({ cancelling: view.subagent_id, error: null });
-  try {
-    const response = await getClient().request({
-      type: "subagent",
-      request: { type: "cancel_subagent", subagent_id: view.subagent_id },
-    });
-    if (response.type === "subagent") {
-      upsert(response.subagent.parent_thread_id, response.subagent);
+export function useApprovalAskerPlace(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): AskerPlace | undefined {
+  const view = useSubagentStore((state) =>
+    approval?.subagentId
+      ? findView(state.byThread[threadId]?.views, approval.subagentId)
+      : undefined,
+  );
+  const ownNative = useApp((state) => {
+    const taskId = approval?.nativeSubagent;
+    if (!taskId || approval?.subagentId) return undefined;
+    for (const turn of state.logs[threadId]?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.kind === "native_subagent" && item.subagent.task_id === taskId) {
+          return item.subagent;
+        }
+      }
     }
-    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.cancelled") });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    patch({ error: message });
-    pushToast({
-      variant: "error",
-      title: i18n.t("thread:subagents.toasts.cancelFailed"),
-      description: message,
-    });
-  } finally {
-    patch({ cancelling: null });
+    return undefined;
+  });
+  if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
+  if (!approval.subagentId) {
+    return {
+      harness: ownNative?.harness ?? null,
+      host: null,
+      computer: null,
+      workspace: null,
+      sameSession: true,
+    };
   }
+  if (!view) {
+    return { harness: null, host: null, computer: null, workspace: null, sameSession: false };
+  }
+  const place: AskerPlace = {
+    harness: view.harness,
+    host: view.host,
+    computer: view.remote?.machine_name ?? null,
+    workspace: view.workspace_path || null,
+    sameSession: false,
+  };
+  // A subagent nested in the child asked: its own harness and folder.
+  const lists = view.remote ?? view.nested;
+  const nestedId = approval.nativeSubagent;
+  if (lists && nestedId) {
+    const native = lists.native_subagents?.find((nested) => nested.task_id === nestedId);
+    if (native) return { ...place, harness: native.harness ?? view.harness };
+    const child = lists.subagents?.find((nested) => nested.subagent_id === nestedId);
+    if (child) {
+      return { ...place, harness: child.harness, workspace: child.workspace_path || null };
+    }
+  }
+  return place;
 }
 
-/** Forgets a finished row locally; the daemon keeps its record. */
-export function dismissSubagent(threadId: ThreadId, id: SubagentId): void {
-  remove(threadId, id);
+/**
+ * The heading words and folder of an approval card: the asker's harness,
+ * computer and folder, the thread's own when its own agent asks, and
+ * generic words for what is not known yet.
+ */
+export function useApprovalPlaceText(
+  thread: { harness: HarnessKind; host: HostId; workspace_path: string } | undefined,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+  threadId: ThreadId,
+): { harness: string; host: string; workspace: string | null } {
+  const place = useApprovalAskerPlace(threadId, approval);
+  const hosts = useApp((state) => state.hosts);
+  const own = place === undefined || place.sameSession;
+  const harnessKind = place?.harness ?? (own ? thread?.harness : null);
+  const hostId = own ? thread?.host : place?.host;
+  const host =
+    (own ? null : place?.computer) ??
+    (hostId ? (hosts[hostId]?.name ?? hostId) : null) ??
+    i18n.t("thread:approval.theHost");
+  return {
+    harness: harnessKind ? harnessLabel(harnessKind) : i18n.t("thread:approval.agent"),
+    host,
+    workspace: own ? (thread?.workspace_path ?? null) : (place?.workspace ?? null),
+  };
 }
+
+/**
+ * The line that names who asked an approval on the parent's card: the
+ * subagent, and the computer it runs on when that is another one (ADR-157).
+ * `undefined` when the thread's own agent asks.
+ */
+export function useApprovalAskerLine(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null; nativeSubagent?: string | null } | undefined,
+): string | undefined {
+  const asker = useApprovalAsker(threadId, approval);
+  const computer = useSubagentStore((state) =>
+    approval?.subagentId
+      ? state.byThread[threadId]?.views[approval.subagentId]?.remote?.machine_name
+      : undefined,
+  );
+  if (asker === undefined) return undefined;
+  if (computer) {
+    return asker
+      ? i18n.t("thread:approval.fromSubagentOn", { name: asker, computer })
+      : i18n.t("thread:approval.fromSubagentUnnamedOn", { computer });
+  }
+  return asker
+    ? i18n.t("thread:approval.fromSubagent", { name: asker })
+    : i18n.t("thread:approval.fromSubagentUnnamed");
+}
+
+/**
+ * "Can't reach <computer>" while the subagent that asked runs on another
+ * computer the parent's daemon cannot reach now (ADR-157): an answer would
+ * not get there, so the card says so.
+ */
+export function useApprovalUnreachable(
+  threadId: ThreadId,
+  approval: { subagentId?: SubagentId | null } | undefined,
+): string | null {
+  const view = useSubagentStore((state) =>
+    approval?.subagentId ? state.byThread[threadId]?.views[approval.subagentId] : undefined,
+  );
+  return view ? unreachableLabel(view) : null;
+}
+
+/** A mirrored approval's prompt without the daemon's `[Subagent]` tag. */
+export function approvalPromptText(approval: {
+  prompt: string;
+  subagentId?: SubagentId | null;
+}): string {
+  return approval.subagentId ? approval.prompt.replace(/^\[Subagent\]\s*/, "") : approval.prompt;
+}
+
+// The actions and the transcript reader load with the screens that use them
+// (the Subagents tab, the phone sheet, the Delegate dialog), not at startup.

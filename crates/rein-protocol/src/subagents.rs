@@ -226,6 +226,60 @@ pub struct SubagentView {
     pub finished_at: Option<DateTime<Utc>>,
     /// Result, once the child finished.
     pub result: Option<SubagentResult>,
+    /// The other computer the child runs on, when it is not this daemon's
+    /// (ADR-157). Absent for a child on the parent's own computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote: Option<SubagentRemote>,
+    /// What a child on this computer runs itself (ADR-157): its harness's
+    /// own subagents and the rein subagents it started, so the parent's tab
+    /// nests them under it. Absent when it runs none, and on a view that
+    /// only carries the child's own change (a client keeps what it had). A
+    /// child on another computer reports these in `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub nested: Option<SubagentNested>,
+}
+
+/// The subagents a child on this computer runs itself (ADR-157).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentNested {
+    /// Its harness's own subagents, the newest record of each.
+    #[serde(default)]
+    pub native_subagents: Vec<NativeSubagent>,
+    /// The rein subagents it started, newest first.
+    #[serde(default)]
+    pub subagents: Vec<SubagentView>,
+}
+
+/// The computer a subagent runs on when it is not its parent's (ADR-157).
+///
+/// The parent's daemon keeps the record and follows the child over the
+/// peer link; the child thread itself lives on that computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubagentRemote {
+    /// The rein-connect machine id of that computer, when it has one.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// That computer's name.
+    pub machine_name: String,
+    /// Whether the parent's daemon can reach it now. While it cannot, the
+    /// view keeps the last state that computer reported.
+    pub reachable: bool,
+    /// When the parent's daemon last heard from it about this subagent.
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
+    /// The child's own harness subagents on that computer, as it last
+    /// reported them, so the parent's tab nests them under the child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<NativeSubagent>>")]
+    pub native_subagents: Vec<NativeSubagent>,
+    /// The rein subagents the child started itself, as that computer last
+    /// reported them. Stopping one, or answering its approvals, goes through
+    /// the child's record (`StopNestedSubagent`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<SubagentView>>")]
+    pub subagents: Vec<SubagentView>,
 }
 
 impl SubagentView {
@@ -233,6 +287,136 @@ impl SubagentView {
     pub fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
+}
+
+/// Where a harness's own subagent is in its life (ADR-155).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeSubagentStatus {
+    /// The subagent is working.
+    Running,
+    /// The subagent is blocked on a permission the parent thread's approval
+    /// card is showing.
+    AwaitingApproval,
+    /// The subagent finished and reported back.
+    Completed,
+    /// The subagent ended with an error.
+    Failed,
+    /// The subagent was stopped before it finished.
+    Stopped,
+}
+
+impl NativeSubagentStatus {
+    /// Whether no further work will happen for this subagent.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Stopped)
+    }
+}
+
+/// A subagent the harness ran by itself (Claude Code's `Agent` tool), as the
+/// harness's own stream reported it (ADR-155).
+///
+/// rein does not start or own these: they live inside the parent thread's
+/// harness session. Each change is journaled on the parent thread, so the
+/// Subagents tab lists past ones after a reload or a daemon restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NativeSubagent {
+    /// The harness's id for the subagent (Claude's agent/task id).
+    pub task_id: String,
+    /// The tool call that launched it, when the harness named one.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// The harness's short description of the task.
+    pub title: String,
+    /// The task prompt the subagent received, shortened.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The harness's agent type (`general-purpose`, `Explore`, ...).
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    /// The model it runs on, once known.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Current status.
+    pub status: NativeSubagentStatus,
+    /// Whether it runs in the background (the parent's turn does not wait).
+    #[serde(default)]
+    pub background: bool,
+    /// Nesting depth: 1 for a subagent of the thread's own agent.
+    pub depth: u32,
+    /// The subagent that launched this one, when it is nested.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    /// When it started.
+    pub started_at: DateTime<Utc>,
+    /// When it reached a terminal status.
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    /// What it is doing now, as the harness last said.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// Tool calls it made so far.
+    #[serde(default)]
+    pub tool_uses: u32,
+    /// Tokens it used so far.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub tokens: u64,
+    /// Its final report, shortened, once it finished.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// The harness that runs it (ADR-156). A thread can change harness, so
+    /// each subagent names its own; older records leave it out.
+    #[serde(default)]
+    #[ts(optional, as = "Option<HarnessKind>")]
+    pub harness: Option<HarnessKind>,
+    /// The harness session it ran in, which is where its transcript lives
+    /// (ADR-156): Claude's session id, or the parent's Codex thread id.
+    #[serde(default)]
+    #[ts(optional, as = "Option<String>")]
+    pub session_id: Option<String>,
+}
+
+/// One entry of a harness's own subagent's transcript (ADR-156): a message
+/// or a tool call, as a thread shows them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct NativeTranscriptEntry {
+    /// The message or tool call.
+    pub item: crate::Item,
+    /// When the harness wrote it, when it said.
+    #[serde(default)]
+    pub at: Option<DateTime<Utc>>,
+    /// Left out because it may hold a secret this computer no longer masks
+    /// (ADR-157). `item` is then an empty message under the entry's id: a
+    /// client shows that the entry is hidden and why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub withheld: bool,
+}
+
+/// What a harness's own subagent did, read from the harness's own record of
+/// it (ADR-156).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct NativeSubagentTranscript {
+    /// The subagent.
+    pub task_id: String,
+    /// Its messages and tool calls, oldest first.
+    pub entries: Vec<NativeTranscriptEntry>,
+    /// Whether the harness's record of it was found. `false` means it was
+    /// never written (yet) or has been cleaned up by the harness.
+    pub found: bool,
+    /// Whether older entries were left out to keep the answer small.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Where this read stopped. Passed back as `after`, the next read
+    /// carries only what changed since.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cursor: u64,
+    /// Whether `entries` are only those changed after the request's `after`
+    /// (merge them by item id into what was read before) rather than all.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// A request to spawn a child thread.
@@ -245,14 +429,45 @@ pub struct SpawnSubagentRequest {
     /// Harness to run; defaults to the parent's harness.
     #[serde(default)]
     pub harness: Option<HarnessKind>,
-    /// Host to run on; only the local host is supported today.
+    /// Computer to run on: this daemon's host (the default), or another
+    /// computer on the same account by its host id, machine id or name
+    /// (ADR-157).
     #[serde(default)]
     pub host: Option<HostId>,
+    /// On another computer, the folder the child runs in there: a project's
+    /// path, name or id on that computer, or [`NEW_FOLDER_WORKSPACE`] for a
+    /// new folder there. Without it the child runs in that computer's
+    /// checkout of the parent's repository, else in a new folder there.
+    /// Refused for a child on the parent's own computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<String>,
     /// Model slug. Absent or blank uses the parent's model on the parent's
     /// harness, and the harness's own default on another harness; `default` is
     /// the harness's own default, as for a thread.
+    ///
+    /// On another computer (`host`), absent, blank and `default` all mean
+    /// that computer's own default model for the harness, never the
+    /// parent's, even on the parent's harness: the two computers' model
+    /// lists need not match. The effort and fast tier are then not inherited
+    /// either (see below).
     #[serde(default)]
     pub model: Option<String>,
+    /// Reasoning effort, one of the model's levels. Absent: the parent's on
+    /// the parent's harness, else the harness's own default. On another
+    /// computer with no model named (absent, blank or `default`), absent
+    /// means that computer's default for the harness, not the parent's. A
+    /// level given here is always used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+    /// The harness's fast tier. Absent: the parent's on the parent's harness,
+    /// else off. On another computer with no model named (absent, blank or
+    /// `default`), absent means off, not the parent's. A value given here is
+    /// always used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fast: Option<bool>,
     /// Shared workspace or isolated worktree.
     #[serde(default)]
     pub isolation: SubagentIsolation,
@@ -295,7 +510,53 @@ pub enum SubagentRequest {
         /// Fields of the new child.
         request: SpawnSubagentRequest,
     },
+    /// Stop a subagent the thread's harness runs by itself (ADR-155).
+    StopNativeSubagent {
+        /// Thread whose harness session runs it.
+        thread_id: ThreadId,
+        /// The harness's id for the subagent.
+        task_id: String,
+    },
+    /// Stop a subagent nested in one of the parent's subagents: the child's
+    /// own harness subagent (by its task id) or a rein subagent the child
+    /// started (by its subagent id). For a child on another computer the
+    /// request travels there, and that computer decides (ADR-157).
+    StopNestedSubagent {
+        /// The parent's subagent the nested one runs in.
+        subagent_id: SubagentId,
+        /// The nested subagent: a harness task id or a rein subagent id.
+        nested_id: String,
+    },
+    /// Hand a finished subagent a follow-up message (T3 Code's follow-up):
+    /// its thread continues with a new turn and the record follows it again,
+    /// with a fresh budget, here or on the child's computer.
+    FollowUpSubagent {
+        /// The finished subagent.
+        subagent_id: SubagentId,
+        /// The message the child receives.
+        message: String,
+    },
+    /// Read what one of the harness's own subagents did (ADR-156), from the
+    /// harness's own record of it on the thread's computer.
+    ///
+    /// Only a subagent the thread's journal records is read, and where to
+    /// look (harness, session, start) comes from that record.
+    GetNativeSubagentTranscript {
+        /// Thread whose harness ran it.
+        thread_id: ThreadId,
+        /// The harness's id for the subagent.
+        task_id: String,
+        /// The `cursor` of the last answer: only what changed since is sent.
+        #[serde(default)]
+        #[ts(optional, as = "Option<u32>")]
+        after: Option<u64>,
+    },
 }
+
+/// The `workspace` that asks another computer for a new folder in its chats
+/// folder rather than one of its projects (ADR-157). A project's name or
+/// path never starts with `:`.
+pub const NEW_FOLDER_WORKSPACE: &str = ":new";
 
 /// Default turn cap when the caller does not set one.
 pub const DEFAULT_MAX_TURNS: u32 = 20;

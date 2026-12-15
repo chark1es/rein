@@ -3,6 +3,7 @@ import type { AgentState } from "./AgentState";
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalKind } from "./ApprovalKind";
 import type { ApprovalOption } from "./ApprovalOption";
+import type { ApprovalQuestion } from "./ApprovalQuestion";
 import type { DeviceId } from "./DeviceId";
 import type { ForgeChecks } from "./ForgeChecks";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
@@ -20,6 +21,7 @@ import type { McpShareApproval } from "./McpShareApproval";
 import type { McpSyncStatus } from "./McpSyncStatus";
 import type { MemoryChangeReason } from "./MemoryChangeReason";
 import type { MemoryId } from "./MemoryId";
+import type { NativeSubagent } from "./NativeSubagent";
 import type { PlanStep } from "./PlanStep";
 import type { SecretRequest } from "./SecretRequest";
 import type { SecretRequestStatus } from "./SecretRequestStatus";
@@ -170,6 +172,11 @@ approval_id: string,
  */
 subagent_id: SubagentId | null, 
 /**
+ * The harness's own subagent that raised the hand, when one did
+ * (ADR-155): its [`crate::NativeSubagent::task_id`] on this thread.
+ */
+native_subagent?: string, 
+/**
  * What kind of hand is raised.
  */
 kind: ApprovalKind, 
@@ -180,7 +187,12 @@ prompt: string,
 /**
  * Selectable answers, when the hand is a question.
  */
-options: Array<ApprovalOption>, } | { "type": "approval_resolved", 
+options: Array<ApprovalOption>, 
+/**
+ * The questions themselves, when the agent asked structured ones
+ * (ADR-156). Empty for every other hand.
+ */
+questions?: Array<ApprovalQuestion>, } | { "type": "approval_resolved", 
 /**
  * Thread.
  */
@@ -520,7 +532,19 @@ parent_thread_id: ThreadId,
 /**
  * Final view, including the result.
  */
-subagent: SubagentView, } | { "type": "secret_requested", 
+subagent: SubagentView, } | { "type": "native_subagent_updated", 
+/**
+ * Thread whose harness runs it.
+ */
+thread_id: ThreadId, 
+/**
+ * Turn it started in.
+ */
+turn_id: TurnId, 
+/**
+ * Current view.
+ */
+subagent: NativeSubagent, } | { "type": "secret_requested", 
 /**
  * Thread.
  */

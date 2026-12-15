@@ -522,6 +522,56 @@ pub struct ApprovalOption {
     pub id: String,
     /// Human label shown on the standby bar.
     pub label: String,
+    /// The decision choosing this option is: a harness's "Deny" or "Cancel"
+    /// option is sent as that, never as an approval. Absent for an option
+    /// that only names an answer (a question's), which approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decision: Option<ApprovalDecision>,
+}
+
+/// One question an agent asks the person (Claude's `AskUserQuestion`,
+/// ADR-156).
+///
+/// A [`ApprovalKind::Question`] hand may carry several. The answer goes back
+/// as the approval's `option_id`: a JSON object from each question's
+/// [`Self::id`] to the picked suggestion's [`ApprovalQuestionOption::id`]
+/// (its label when it has no id), or the person's own words; an array for a
+/// multiple choice. A plain string answers every question with the same
+/// text. Both ids are opaque (`q1`, `q1.o1`): the adapter maps them back to
+/// the agent's own text privately, so a masked question or label still
+/// answers correctly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ApprovalQuestion {
+    /// The key the answer is sent back under.
+    pub id: String,
+    /// A short tag for the question ("Color"), when the agent gave one.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// The question itself.
+    pub question: String,
+    /// Suggested answers. The person may answer in their own words instead.
+    #[serde(default)]
+    pub options: Vec<ApprovalQuestionOption>,
+    /// Whether more than one option may be picked.
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// One suggested answer to an [`ApprovalQuestion`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ApprovalQuestionOption {
+    /// The opaque id an answer names this suggestion by (`q1.o1`), when the
+    /// adapter gave one. The label may be masked where it is shown; the
+    /// adapter maps the id back to the agent's own label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    /// The suggestion as shown, and the answer sent back when it has no id.
+    pub label: String,
+    /// What picking it means, when the agent said.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// A subscribed event topic.

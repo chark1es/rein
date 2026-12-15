@@ -7,7 +7,9 @@ import type { SubagentContext } from "./SubagentContext";
 import type { SubagentCredential } from "./SubagentCredential";
 import type { SubagentId } from "./SubagentId";
 import type { SubagentIsolation } from "./SubagentIsolation";
+import type { SubagentNested } from "./SubagentNested";
 import type { SubagentProgress } from "./SubagentProgress";
+import type { SubagentRemote } from "./SubagentRemote";
 import type { SubagentResult } from "./SubagentResult";
 import type { SubagentState } from "./SubagentState";
 import type { ThreadId } from "./ThreadId";
@@ -99,4 +101,17 @@ finished_at: string | null,
 /**
  * Result, once the child finished.
  */
-result: SubagentResult | null, };
+result: SubagentResult | null, 
+/**
+ * The other computer the child runs on, when it is not this daemon's
+ * (ADR-157). Absent for a child on the parent's own computer.
+ */
+remote?: SubagentRemote, 
+/**
+ * What a child on this computer runs itself (ADR-157): its harness's
+ * own subagents and the rein subagents it started, so the parent's tab
+ * nests them under it. Absent when it runs none, and on a view that
+ * only carries the child's own change (a client keeps what it had). A
+ * child on another computer reports these in `remote`.
+ */
+nested?: SubagentNested, };

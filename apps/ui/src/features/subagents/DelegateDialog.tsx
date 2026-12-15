@@ -20,16 +20,36 @@ import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessSt
 import { modelSuggestions } from "@/features/models/ModelField";
 import { isNativeList, modelToSend, useModelChoice } from "@/features/models/modelChoice";
 import { catalogKey, useHarnessModels, useModels } from "@/features/models/modelStore";
-import type { HarnessKind, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
+import { useProjects } from "@/features/projects/store";
+import type { HarnessKind, HarnessModel, HostId, SubagentIsolation, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS, HARNESS_SLUGS } from "@/lib/entities";
-import { hostEnabled } from "@/lib/host-switch";
-import { detectedHarnesses, isModelPlaceholder } from "@/lib/models";
+import { detectedHarnesses, HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
-import { localOnlyHostOptions } from "@/lib/thread-hosts";
 
-import { closeDelegate, spawnSubagent, useSubagentStore } from "./subagentStore";
+import {
+  type ComputerModels,
+  computerModels,
+  computerOptions,
+  delegateComputers,
+  FOLDER_AUTO,
+  folderOptions,
+  NEW_FOLDER_WORKSPACE,
+} from "./remoteSubagents";
+import { spawnSubagent } from "./subagentActions";
+import { closeDelegate, useSubagentStore } from "./subagentStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
+
+/**
+ * The spawn request's model. Here, none for a blank field or the placeholder:
+ * the daemon resolves it. On another computer the placeholder is sent as the
+ * explicit `default`, so that computer's harness runs its own default and the
+ * request says so; it never falls back to the parent's model.
+ */
+export function sentModel(model: string, remote: boolean): string | null {
+  if (!isModelPlaceholder(model)) return model;
+  return remote ? HARNESS_DEFAULT_MODEL : null;
+}
 
 /**
  * The model a delegated child inherits, if any.
@@ -39,17 +59,20 @@ const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravi
  * means nothing to Claude Code, so a child on another harness gets `null` and
  * starts on the model that harness reports as its default (else its first),
  * following the list until the person picks; never a model rein names.
+ *
+ * On another computer (`offered` is its list for the harness, `null` until it
+ * arrives) the parent's model carries over only if that computer offers it:
+ * the same harness there may run other models, and the child would be
+ * refused. Otherwise the child starts on that computer's own default.
  */
-/** The spawn request's model: none for a blank field or the placeholder. */
-function sentModel(model: string): string | null {
-  return isModelPlaceholder(model) ? null : model;
-}
-
 export function inheritedModel(
   parent: { harness: HarnessKind; model: string },
   harness: HarnessKind,
+  offered?: readonly HarnessModel[] | null,
 ): string | null {
-  return parent.harness === harness ? parent.model : null;
+  if (parent.harness !== harness) return null;
+  if (offered === undefined) return parent.model;
+  return offered?.some((entry) => entry.id === parent.model) ? parent.model : null;
 }
 
 function parseCount(value: string): number | null {
@@ -63,17 +86,26 @@ function parseCount(value: string): number | null {
  * Delegate form.
  *
  * Defaults follow the parent thread: same host and harness, the parent's model,
- * and an isolated worktree so the child cannot edit the parent's tree. Other
- * hosts are shown but disabled until cross-host delegation exists, so the form
- * never offers a spawn the daemon will reject. Blank limits mean the daemon's
- * defaults, which are not "unlimited".
+ * and an isolated worktree so the child cannot edit the parent's tree. You
+ * pick the computer first (ADR-157): every other connected computer is
+ * offered, enabled while it is online, switched on, on the account and has
+ * at least one harness; otherwise it shows why not, so the form never offers
+ * a spawn the daemons will refuse. The harness and model lists then come
+ * from the chosen computer, and the parent's model carries over only if that
+ * computer offers it. Blank limits mean the running computer's defaults,
+ * which are not "unlimited".
  */
 export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useSubagentStore((state) => state.delegateOpen);
   const spawning = useSubagentStore((state) => state.spawning);
   const hosts = useApp((state) => state.hosts);
+  const focus = useApp((state) => state.focus);
+  const elsewhere = useApp((state) => state.elsewhere);
+  const machines = useApp((state) => state.machines);
+  const daemonMachineId = useApp((state) => state.daemonMachineId);
   const [task, setTask] = useState("");
+  const [folder, setFolder] = useState<string>(FOLDER_AUTO);
   const [harness, setHarness] = useState<HarnessKind>(
     thread.harness === "acp" ? "claude_code" : thread.harness,
   );
@@ -92,13 +124,39 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     [harnessRows],
   );
 
-  const onlineHosts = useMemo(
-    () =>
-      Object.values(hosts)
-        .filter((candidate) => candidate.online && hostEnabled(candidate))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [hosts],
+  const computers = useMemo(
+    () => delegateComputers(thread.host, { hosts, focus, elsewhere, machines, daemonMachineId }),
+    [thread.host, hosts, focus, elsewhere, machines, daemonMachineId],
   );
+  const target = computers.find((computer) => computer.hostId === host);
+  const remote = target !== undefined && !target.local;
+  // That computer's projects, as the all-machines sidebar already keeps them
+  // (ADR-134): one list per connected computer.
+  const targetProjects = useProjects((value) =>
+    target?.machine ? value.byMachine[target.machine] : undefined,
+  );
+  const folders = remote ? folderOptions(targetProjects?.projects ?? [], target.hostId) : [];
+  // On another computer, its own model list for the harness, not this one's.
+  const targetMachine = remote ? target.machine : null;
+  const [remoteCatalog, setRemoteCatalog] = useState<ComputerModels | null>(null);
+  const remoteModels = remoteCatalog?.models ?? null;
+  useEffect(() => {
+    setRemoteCatalog(null);
+    if (!targetMachine) return;
+    let current = true;
+    void computerModels(targetMachine, harness).then((models) => {
+      if (current) setRemoteCatalog(models);
+    });
+    return () => {
+      current = false;
+    };
+  }, [targetMachine, harness]);
+  const listedModels = remote ? (remoteModels ?? []) : detected;
+  const newFolder = remote && folder === NEW_FOLDER_WORKSPACE;
+  // A worktree needs a project there; a new folder is not one.
+  useEffect(() => {
+    if (newFolder && isolation === "worktree") setIsolation("shared");
+  }, [newFolder, isolation]);
 
   /**
    * Stable facts about the parent, for the seed.
@@ -123,8 +181,13 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   } = useModelChoice(
     harness,
     null,
-    [open ? "open" : "closed", parentThreadId, parentModel, harness].join("\u0000"),
-    inheritedModel({ harness: parentHarness, model: parentModel }, harness),
+    [open ? "open" : "closed", parentThreadId, parentModel, harness, host].join("\u0000"),
+    inheritedModel(
+      { harness: parentHarness, model: parentModel },
+      harness,
+      remote ? remoteModels : undefined,
+    ),
+    remote ? (remoteModels ?? []) : null,
   );
 
   useEffect(() => {
@@ -137,6 +200,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
     seeded.current = seed;
     const nextHarness: HarnessKind = parentHarness === "acp" ? "claude_code" : parentHarness;
     setTask("");
+    setFolder(FOLDER_AUTO);
     setHarness(nextHarness);
     setHost(parentHost);
     setIsolation("worktree");
@@ -154,9 +218,21 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
       task,
       harness,
       host: host || null,
+      workspace: remote && folder !== FOLDER_AUTO ? folder : null,
       // Untouched, the child gets no model and the daemon resolves it (the
-      // parent's on its harness, else the harness's own configuration).
-      model: sentModel(modelToSend(model, modelPicked, isNativeList(catalog))),
+      // parent's on its harness, else the harness's own configuration). On
+      // another computer it is sent as that computer's own default, unless
+      // that computer's list is a proxy catalogue, which has no default.
+      model: sentModel(
+        modelToSend(
+          model,
+          modelPicked,
+          // That computer's own list decides: a proxy catalogue there sends
+          // the model shown, as one here does.
+          remote ? remoteCatalog?.source.kind !== "proxy" : isNativeList(catalog),
+        ),
+        remote,
+      ),
       isolation,
       maxTurns: parseCount(maxTurns),
       maxWallTimeSecs: minutes === null ? null : minutes * 60,
@@ -169,7 +245,10 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   // Only an installed harness can run the child. A child has no configured
   // agent instance, so the bare ACP kind is not startable here (it is not in
   // HARNESSES).
-  const harnessChoices = detectedHarnesses(HARNESSES, installed, hosts[host]?.harnesses);
+  // On another computer, what that computer has installed decides.
+  const harnessChoices = remote
+    ? HARNESSES.filter((option) => target.harnesses?.includes(option) ?? true)
+    : detectedHarnesses(HARNESSES, installed, hosts[host]?.harnesses);
   const harnessReady = harnessChoices.includes(harness);
   const firstChoice = harnessChoices[0];
   // The parent's harness may not be installed any more: move to one that is.
@@ -216,18 +295,19 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={host}
                 placeholder={t("fields.noOnlineHosts")}
                 block
-                options={localOnlyHostOptions(
-                  onlineHosts,
-                  thread.host,
-                  t("delegate.hostLocalOnly"),
-                )}
+                options={computerOptions(computers)}
                 onChange={(next) => {
                   setHost(next);
-                  const options = detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses);
+                  setFolder(FOLDER_AUTO);
+                  // The harness list follows the computer: keep the harness
+                  // when it has it, else take its first.
+                  const chosen = computers.find((computer) => computer.hostId === next);
+                  const options =
+                    next === thread.host || !chosen
+                      ? detectedHarnesses(HARNESSES, installed, hosts[next]?.harnesses)
+                      : HARNESSES.filter((option) => chosen.harnesses?.includes(option) ?? true);
                   const fallback = options[0];
-                  if (fallback && !options.includes(harness)) {
-                    setHarness(fallback);
-                  }
+                  if (fallback && !options.includes(harness)) setHarness(fallback);
                 }}
               />
             </div>
@@ -266,8 +346,8 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={model}
                 onValueChange={setModel}
                 suggestions={modelSuggestions(
-                  detected.map((candidate) => candidate.id),
-                  detected,
+                  listedModels.map((candidate) => candidate.id),
+                  listedModels,
                 )}
                 showLabel={t("common:showSuggestions")}
                 mono
@@ -286,7 +366,14 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 value={isolation}
                 block
                 options={[
-                  { value: "worktree", label: t("delegate.isolated") },
+                  newFolder
+                    ? {
+                        value: "worktree",
+                        label: t("delegate.isolated"),
+                        disabled: true,
+                        hint: t("delegate.worktreeNeedsProject"),
+                      }
+                    : { value: "worktree", label: t("delegate.isolated") },
                   { value: "shared", label: t("delegate.shared") },
                 ]}
                 onChange={setIsolation}
@@ -342,6 +429,37 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 onChange={(event) => setSummary(event.target.value)}
               />
             </div>
+          </div>
+
+          {remote ? (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="delegate-folder" className="text-xs text-muted-foreground">
+                {t("delegate.folder", { computer: target.name })}
+              </label>
+              {target.machine !== null && !targetProjects?.loaded ? (
+                <LoadingState label={t("delegate.folderLoading", { computer: target.name })}>
+                  <Skeleton shape="block" className="w-full" height={30} />
+                </LoadingState>
+              ) : (
+                <ChipSelect
+                  id="delegate-folder"
+                  label={t("delegate.folder", { computer: target.name })}
+                  value={folder}
+                  block
+                  options={folders}
+                  onChange={setFolder}
+                />
+              )}
+            </div>
+          ) : null}
+
+          <div className="flex flex-col gap-1" data-delegate-permissions>
+            <span className="text-xs text-muted-foreground">{t("delegate.permissions")}</span>
+            <span className="text-sm">
+              {t("delegate.permissionsInherited", {
+                mode: t(`common:permissionModes.${thread.runtime_mode}`),
+              })}
+            </span>
           </div>
 
           <p className="text-xs leading-[16px] text-muted-foreground">{t("delegate.note")}</p>

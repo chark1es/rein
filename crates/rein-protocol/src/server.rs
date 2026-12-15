@@ -1336,6 +1336,11 @@ pub enum ResponseBody {
         /// The current schedule, or `None` when none remains.
         schedule: Option<crate::usage::ResumeSchedule>,
     },
+    /// One of the harness's own subagents' transcript (ADR-156).
+    NativeSubagentTranscript {
+        /// What it did.
+        transcript: crate::NativeSubagentTranscript,
+    },
     /// Subagent children of one parent (or the whole daemon).
     Subagents {
         /// Matching subagents, newest first.
@@ -1942,12 +1947,22 @@ pub enum Event {
         /// approval id; this names the child so the UI can attribute it.
         #[serde(default)]
         subagent_id: Option<SubagentId>,
+        /// The harness's own subagent that raised the hand, when one did
+        /// (ADR-155): its [`crate::NativeSubagent::task_id`] on this thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        native_subagent: Option<String>,
         /// What kind of hand is raised.
         kind: ApprovalKind,
         /// What the harness wants to do.
         prompt: String,
         /// Selectable answers, when the hand is a question.
         options: Vec<ApprovalOption>,
+        /// The questions themselves, when the agent asked structured ones
+        /// (ADR-156). Empty for every other hand.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::ApprovalQuestion>>", optional)]
+        questions: Vec<crate::ApprovalQuestion>,
     },
     /// An approval or question was answered.
     ///
@@ -2302,6 +2317,20 @@ pub enum Event {
         parent_thread_id: ThreadId,
         /// Final view, including the result.
         subagent: SubagentView,
+    },
+    /// A subagent the thread's harness runs by itself started or changed
+    /// (ADR-155).
+    ///
+    /// Durable: written to the thread's log, so the Subagents tab lists past
+    /// subagents after a reload. Each carries the whole current view, which
+    /// replaces the one with the same `task_id`.
+    NativeSubagentUpdated {
+        /// Thread whose harness runs it.
+        thread_id: ThreadId,
+        /// Turn it started in.
+        turn_id: TurnId,
+        /// Current view.
+        subagent: crate::NativeSubagent,
     },
     /// An agent asked for a secret in a private card (ADR-151).
     ///

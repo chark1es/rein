@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import type { SubagentView } from "@/gen";
+import type { NativeSubagentTranscript, NativeTranscriptEntry, SubagentView } from "@/gen";
 
 const harness = vi.hoisted(() => ({
   listeners: [] as Array<(payload: { event: unknown }) => void>,
@@ -17,12 +17,11 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: harness.toast,
 }));
 
+import { cancelSubagent, mergeTranscript, spawnSubagent } from "./subagentActions";
 import {
-  cancelSubagent,
   getSubagentEntry,
   initializeSubagents,
   loadSubagents,
-  spawnSubagent,
   subagentStore,
 } from "./subagentStore";
 
@@ -223,5 +222,62 @@ describe("live subagent store", () => {
     expect(subagentStore.getState().error).toBe("not cancellable");
     expect(subagentStore.getState().cancelling).toBeNull();
     expect(harness.toast).toHaveBeenLastCalledWith(expect.objectContaining({ variant: "error" }));
+  });
+});
+
+describe("an open transcript", () => {
+  const message = (id: string, text: string): NativeTranscriptEntry => ({
+    item: { kind: "message", item_id: id, role: "assistant", text, attachments: [] },
+    at: null,
+  });
+  const answer = (
+    entries: NativeTranscriptEntry[],
+    partial: boolean,
+    cursor: number,
+  ): NativeSubagentTranscript => ({
+    task_id: "a1",
+    entries,
+    found: true,
+    truncated: false,
+    cursor,
+    partial,
+  });
+
+  it("folds the entries changed after its cursor into what it read", () => {
+    const first = answer([message("m1", "Reading"), message("m2", "Half")], false, 10);
+    const next = mergeTranscript(
+      first,
+      answer([message("m2", "Half and the rest"), message("m3", "Done")], true, 20),
+    );
+    expect(next.entries.map((entry) => entry.item.kind === "message" && entry.item.text)).toEqual([
+      "Reading",
+      "Half and the rest",
+      "Done",
+    ]);
+    expect(next.cursor).toBe(20);
+    expect(next.partial).toBe(false);
+    // Nothing new keeps what it had and moves the cursor.
+    expect(mergeTranscript(next, answer([], true, 21)).entries).toHaveLength(3);
+    // A full answer replaces it.
+    expect(mergeTranscript(next, answer([message("x", "Fresh")], false, 5)).entries).toHaveLength(
+      1,
+    );
+  });
+});
+
+describe("a child's nested rows", () => {
+  it("are kept when an update carries only the child's own change", () => {
+    initializeSubagents();
+    const emit = (subagent: SubagentView) => {
+      for (const listener of harness.listeners) {
+        listener({ event: { type: "subagent_updated", parent_thread_id: "thr_root", subagent } });
+      }
+    };
+    const nested = { native_subagents: [], subagents: [view({ subagent_id: "sa_grand" })] };
+    emit(view({ subagent_id: "sa_holder", parent_thread_id: "thr_root", nested }));
+    emit(view({ subagent_id: "sa_holder", parent_thread_id: "thr_root", state: "completed" }));
+    const kept = getSubagentEntry("thr_root").views.sa_holder;
+    expect(kept?.state).toBe("completed");
+    expect(kept?.nested?.subagents.map((child) => child.subagent_id)).toEqual(["sa_grand"]);
   });
 });

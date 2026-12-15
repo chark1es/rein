@@ -23,15 +23,46 @@ task: string,
  */
 harness: HarnessKind | null, 
 /**
- * Host to run on; only the local host is supported today.
+ * Computer to run on: this daemon's host (the default), or another
+ * computer on the same account by its host id, machine id or name
+ * (ADR-157).
  */
 host: HostId | null, 
+/**
+ * On another computer, the folder the child runs in there: a project's
+ * path, name or id on that computer, or [`NEW_FOLDER_WORKSPACE`] for a
+ * new folder there. Without it the child runs in that computer's
+ * checkout of the parent's repository, else in a new folder there.
+ * Refused for a child on the parent's own computer.
+ */
+workspace?: string, 
 /**
  * Model slug. Absent or blank uses the parent's model on the parent's
  * harness, and the harness's own default on another harness; `default` is
  * the harness's own default, as for a thread.
+ *
+ * On another computer (`host`), absent, blank and `default` all mean
+ * that computer's own default model for the harness, never the
+ * parent's, even on the parent's harness: the two computers' model
+ * lists need not match. The effort and fast tier are then not inherited
+ * either (see below).
  */
 model: string | null, 
+/**
+ * Reasoning effort, one of the model's levels. Absent: the parent's on
+ * the parent's harness, else the harness's own default. On another
+ * computer with no model named (absent, blank or `default`), absent
+ * means that computer's default for the harness, not the parent's. A
+ * level given here is always used.
+ */
+reasoning_effort?: string, 
+/**
+ * The harness's fast tier. Absent: the parent's on the parent's harness,
+ * else off. On another computer with no model named (absent, blank or
+ * `default`), absent means off, not the parent's. A value given here is
+ * always used.
+ */
+fast?: boolean, 
 /**
  * Shared workspace or isolated worktree.
  */

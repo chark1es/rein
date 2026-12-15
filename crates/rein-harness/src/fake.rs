@@ -497,6 +497,8 @@ pub struct FakeHarness {
     rewind_specs: Option<Arc<Mutex<Vec<Option<SessionRewind>>>>>,
     /// The prompt id every tagged send carried, when a test asked.
     tagged_prompts: Option<TaggedPrompts>,
+    /// Every approval answer that reached a session, when a test asked.
+    approval_answers: Option<ApprovalAnswers>,
 }
 
 /// A shared count of prompts a fake session was asked to write.
@@ -1041,6 +1043,7 @@ impl Default for FakeHarness {
             rewind_method: RewindMethod::Handoff,
             rewind_specs: None,
             tagged_prompts: None,
+            approval_answers: None,
             models: FakeModels::default(),
         }
     }
@@ -1922,6 +1925,13 @@ impl FakeHarness {
         (self, prompts)
     }
 
+    /// Records every approval answer that reaches a session.
+    pub fn with_approval_answers(mut self) -> (Self, ApprovalAnswers) {
+        let answers = ApprovalAnswers::default();
+        self.approval_answers = Some(answers.clone());
+        (self, answers)
+    }
+
     /// Hands the test a handle on a live session's event stream.
     pub fn with_event_injector(mut self) -> (Self, EventInjector) {
         let injector = EventInjector::default();
@@ -1951,6 +1961,23 @@ pub struct TaggedPrompts(Arc<Mutex<Vec<Option<String>>>>);
 impl TaggedPrompts {
     /// Every prompt id, oldest send first.
     pub fn get(&self) -> Vec<Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// One approval answer a session received: approval id, decision and option.
+pub type ApprovalAnswer = (String, ApprovalDecision, Option<String>);
+
+/// The approval answers sessions received.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalAnswers(Arc<Mutex<Vec<ApprovalAnswer>>>);
+
+impl ApprovalAnswers {
+    /// Every answer, oldest first.
+    pub fn get(&self) -> Vec<ApprovalAnswer> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2410,6 +2437,7 @@ impl Harness for FakeHarness {
             immediate_stream_end: self.immediate_stream_end,
             generic_death_gate: self.generic_death_gate.clone(),
             tagged_prompts: self.tagged_prompts.clone(),
+            approval_answers: self.approval_answers.clone(),
             native_sessions: self.native_sessions.clone(),
             deferred_fork,
             deferred_fork_failure,
@@ -2536,6 +2564,8 @@ pub struct FakeSession {
     generic_death_gate: Option<Gate>,
     /// Where tagged prompt ids are recorded, when a test asked for them.
     tagged_prompts: Option<TaggedPrompts>,
+    /// Where approval answers are recorded, when a test asked for them.
+    approval_answers: Option<ApprovalAnswers>,
     /// The provider conversations this fake kept, when a test asked for them.
     native_sessions: Option<NativeSessions>,
     /// A native fork's copy and session id, reported when the first prompt
@@ -3108,6 +3138,17 @@ impl HarnessSession for FakeSession {
         decision: ApprovalDecision,
         option_id: Option<&str>,
     ) -> Result<(), HarnessError> {
+        if let Some(answers) = &self.approval_answers {
+            answers
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((
+                    approval_id.to_owned(),
+                    decision,
+                    option_id.map(str::to_owned),
+                ));
+        }
         self.emit(HarnessEvent::TextDelta {
             text: match option_id {
                 Some(option) => {

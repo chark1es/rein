@@ -93,6 +93,7 @@ import type { MemoryStats } from "./MemoryStats";
 import type { MemoryThreadView } from "./MemoryThreadView";
 import type { MessageImage } from "./MessageImage";
 import type { ModelMergeChange } from "./ModelMergeChange";
+import type { NativeSubagentTranscript } from "./NativeSubagentTranscript";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
 import type { OutsideAgentView } from "./OutsideAgentView";
@@ -1181,7 +1182,11 @@ scopes: Array<PairScope>, } | { "type": "resume_changed",
 /**
  * The current schedule, or `None` when none remains.
  */
-schedule: ResumeSchedule | null, } | { "type": "subagents", 
+schedule: ResumeSchedule | null, } | { "type": "native_subagent_transcript", 
+/**
+ * What it did.
+ */
+transcript: NativeSubagentTranscript, } | { "type": "subagents", 
 /**
  * Matching subagents, newest first.
  */

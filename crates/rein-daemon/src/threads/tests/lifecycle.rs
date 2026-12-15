@@ -137,7 +137,10 @@ async fn settle_is_refused_while_an_approval_waits() {
         options: vec![ApprovalOption {
             id: "go".into(),
             label: "Go".into(),
+            decision: None,
         }],
+        native_subagent: None,
+        questions: Vec::new(),
     }]);
     let manager = open_test_manager(harness, host.clone()).await;
     let created = manager
@@ -878,6 +881,7 @@ fn queued_row(text: &str, automatic: bool) -> crate::journal::StoredQueuedMessag
         grant: None,
         item_id: None,
         automatic,
+        replaces_binding: false,
     }
 }
 

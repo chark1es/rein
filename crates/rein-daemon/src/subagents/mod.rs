@@ -17,11 +17,18 @@
 //! The parent agent reaches the same operations through the `rein__…` MCP tools
 //! in [`provider`], scoped by the session token to its own thread.
 
+mod capabilities;
+mod follow;
+mod followup;
 pub mod provider;
+mod serve;
 mod store;
+pub mod wire;
 pub mod worktree;
 
+pub use follow::RemoteDial;
 pub use provider::SubagentProvider;
+pub use serve::PeerSubagents;
 use store::{StoredRecord, SubagentStore};
 
 use std::collections::HashMap;
@@ -59,6 +66,10 @@ pub struct SubagentOptions {
     pub default_budget: SubagentBudget,
     /// Wall-clock refresh interval.
     pub tick_interval: Duration,
+    /// The most a child another computer asks for may run with here, when
+    /// this computer's owner set a limit (ADR-039). `None` lets a peer's
+    /// child run in its parent's mode, as every child does.
+    pub peer_mode_ceiling: Option<rein_protocol::RuntimeMode>,
 }
 
 impl Default for SubagentOptions {
@@ -71,6 +82,7 @@ impl Default for SubagentOptions {
                 max_tokens: Some(DEFAULT_MAX_TOKENS),
             },
             tick_interval: DEFAULT_TICK,
+            peer_mode_ceiling: None,
         }
     }
 }
@@ -172,6 +184,53 @@ struct Inner {
     events: broadcast::Sender<SubagentEvent>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
+    /// Registered projects, for picking a peer's child's folder (ADR-157).
+    projects: std::sync::OnceLock<Arc<crate::projects::ProjectService>>,
+    /// The links to other computers this daemon's subagents run on
+    /// (ADR-157).
+    followers: follow::Followers,
+    /// The harnesses' model lists, which a target is checked against and
+    /// the capabilities tool reports.
+    models: std::sync::OnceLock<Arc<crate::harness_models::HarnessModelService>>,
+    /// This computer's own name and machine id, which a spawn's `host` may
+    /// use for it.
+    here: std::sync::OnceLock<Here>,
+    /// Each local child thread's own harness subagents, read from its journal
+    /// once and then kept current from its events, for the nested rows.
+    /// Bounded ([`NativesCache`]): an entry it drops is read again.
+    natives: Mutex<NativesCache>,
+    /// On the child's computer, each grant family vouched for another
+    /// computer's run, with what that computer is asked to confirm before
+    /// work under it is admitted (ADR-157).
+    peer_vouches: std::sync::Mutex<HashMap<String, serve::PeerVouch>>,
+    /// The live sessions each computer of the account opened to this one,
+    /// over which a vouched grant is confirmed (ADR-157). A session that
+    /// ended leaves a dead entry, pruned on the next registration.
+    peer_channels:
+        std::sync::Mutex<HashMap<rein_protocol::HostId, Vec<std::sync::Weak<serve::PeerChannel>>>>,
+    /// Threads whose subagents changed: the child that holds them is sent
+    /// again with its nested rows (the watcher drains it).
+    holders: tokio::sync::mpsc::UnboundedSender<ThreadId>,
+    holders_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ThreadId>>>,
+}
+
+/// How this computer is named, the way the account's other computers see it.
+#[derive(Clone)]
+pub struct Here {
+    /// Its name, as the sidebar shows it, read each time (ADR-141: a
+    /// computer can be renamed while the daemon runs).
+    pub name: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Its rein-connect machine id, once signed in.
+    pub machine_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+/// The computer that asked for a child running here (ADR-157).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteOrigin {
+    /// Its host id, as its authenticated daemon key names it.
+    pub machine: rein_protocol::HostId,
+    /// Its name, for this computer's log and thread.
+    pub machine_name: String,
 }
 
 #[derive(Clone)]
@@ -192,6 +251,30 @@ struct Record {
     paused: Duration,
     /// Start of the pause in progress.
     paused_since: Option<Instant>,
+    /// The computer whose thread asked for this child, when the child runs
+    /// here for another computer (ADR-157). Its parent thread is not here.
+    origin: Option<RemoteOrigin>,
+    /// This side stopped a child on another computer that has not confirmed
+    /// the stop yet; the link sends it again once that computer answers.
+    stop_owed: bool,
+    /// The child thread's tokens before its current run: a follow-up starts
+    /// a new run whose budget counts only what it uses.
+    token_base: u64,
+    /// When the current run began (Unix ms), when a follow-up began it after
+    /// the record was created. Restores the run's clock after a restart.
+    run_since: Option<i64>,
+    /// The grant family another computer vouched for this run (ADR-157),
+    /// open while the run lasts. Never stored: after a restart this
+    /// computer cannot vouch for it, so later work under it is refused.
+    run_grant: Option<String>,
+    /// On the parent's computer, the grant family the child's current run on
+    /// another computer was sent under (only its [`wire::grant_ref`]
+    /// travels), so that computer's confirmation asks after this grant
+    /// (ADR-157). Never stored: after a restart here, nothing is confirmed.
+    sent_family: Option<String>,
+    /// The child thread's last journal sequence before the current run,
+    /// when a follow-up began it: the run's answer and usage come after it.
+    run_from: Option<u64>,
 }
 
 impl Record {
@@ -221,6 +304,11 @@ impl Record {
             paused_since_ms: self
                 .paused_since
                 .map(|since| (Utc::now() - since.elapsed()).timestamp_millis()),
+            origin: self.origin.clone(),
+            stop_owed: self.stop_owed,
+            token_base: self.token_base,
+            run_since_ms: self.run_since,
+            run_from_seq: self.run_from,
         }
     }
 }
@@ -268,7 +356,8 @@ impl SubagentManager {
         options: SubagentOptions,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
-        Self {
+        let (holders, holders_rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = Self {
             inner: Arc::new(Inner {
                 threads,
                 catalog,
@@ -280,8 +369,43 @@ impl SubagentManager {
                 events,
                 watcher: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
+                projects: std::sync::OnceLock::new(),
+                followers: follow::Followers::default(),
+                models: std::sync::OnceLock::new(),
+                here: std::sync::OnceLock::new(),
+                natives: Mutex::new(NativesCache::default()),
+                peer_vouches: std::sync::Mutex::new(HashMap::new()),
+                peer_channels: std::sync::Mutex::new(HashMap::new()),
+                holders,
+                holders_rx: std::sync::Mutex::new(Some(holders_rx)),
             }),
-        }
+        };
+        // Work another computer vouched for is admitted only once that
+        // computer confirms it over a live session (ADR-157).
+        manager
+            .inner
+            .threads
+            .set_peer_confirmer(Arc::new(serve::GrantConfirm::new(&manager.inner)));
+        manager
+    }
+
+    /// Lets the supervisor read the harnesses' model lists: a spawn's model,
+    /// effort and fast tier are checked against them, and the capabilities
+    /// tool lists them.
+    pub fn set_models(&self, models: Arc<crate::harness_models::HarnessModelService>) {
+        let _ = self.inner.models.set(models);
+    }
+
+    /// Names this computer: a spawn whose `host` is its name or machine id
+    /// runs here, and the capabilities list it by name.
+    pub fn set_here(&self, here: Here) {
+        let _ = self.inner.here.set(here);
+    }
+
+    /// Lets a peer's child run in one of this computer's projects
+    /// (ADR-157). Called once by daemon assembly.
+    pub fn set_projects(&self, projects: Arc<crate::projects::ProjectService>) {
+        let _ = self.inner.projects.set(projects);
     }
 
     /// Subscribes to live progress updates.
@@ -301,6 +425,12 @@ impl SubagentManager {
         }
         let weak = Arc::downgrade(&self.inner);
         let tick_interval = self.inner.options.tick_interval;
+        let mut holders = self
+            .inner
+            .holders_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let handle = tokio::spawn(async move {
             let Some(inner) = weak.upgrade() else {
                 return;
@@ -322,6 +452,12 @@ impl SubagentManager {
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
                     _ = ticker.tick() => inner.tick().await,
+                    Some(thread) = async {
+                        match holders.as_mut() {
+                            Some(holders) => holders.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => inner.resend_holder(&thread).await,
                 }
             }
         });
@@ -341,6 +477,7 @@ impl SubagentManager {
         {
             handle.abort();
         }
+        self.inner.followers.stop();
         // Flush the live map: a terminal card may have become visible before
         // its background write landed, and a record written as still running
         // would be folded into `Failed` by the next daemon's restore.
@@ -356,16 +493,12 @@ impl SubagentManager {
         &self,
         request: rein_protocol::SpawnSubagentRequest,
     ) -> Result<SubagentView, SubagentError> {
-        let admission = self
+        let (turn_id, grant) = self
             .inner
             .threads
-            .active_turn_admission(&request.parent_thread)
-            .await
-            .map(|(turn_id, grant)| rein_mcp::provider::ToolAdmission {
-                turn_id: Some(turn_id),
-                grant,
-            })
-            .unwrap_or_default();
+            .tool_admission(&request.parent_thread)
+            .await;
+        let admission = rein_mcp::provider::ToolAdmission { turn_id, grant };
         self.spawn_admitted(request, admission).await
     }
 
@@ -398,17 +531,25 @@ impl SubagentManager {
                 view
             })
             .collect();
+        drop(records);
         views.sort_by_key(|view| std::cmp::Reverse(view.created_at));
-        views
+        let mut filled = Vec::with_capacity(views.len());
+        for view in views {
+            filled.push(self.inner.with_nested(view).await);
+        }
+        filled
     }
 
     /// Fetches one subagent.
     pub async fn get(&self, subagent_id: &SubagentId) -> Option<SubagentView> {
-        let records = self.inner.records.lock().await;
-        let record = records.get(subagent_id.as_str())?;
-        let mut view = record.view.clone();
-        view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
-        Some(view)
+        let view = {
+            let records = self.inner.records.lock().await;
+            let record = records.get(subagent_id.as_str())?;
+            let mut view = record.view.clone();
+            view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
+            view
+        };
+        Some(self.inner.with_nested(view).await)
     }
 
     /// The repository stored for every subagent that runs in a worktree,
@@ -444,6 +585,15 @@ impl SubagentManager {
 
     /// Cancels a child, interrupting its turn and deleting its worktree branch.
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
+        let remote = {
+            let records = self.inner.records.lock().await;
+            records
+                .get(subagent_id.as_str())
+                .is_some_and(|record| record.view.remote.is_some())
+        };
+        if remote {
+            return self.inner.cancel_remote(subagent_id).await;
+        }
         let (child, terminal) = {
             let mut records = self.inner.records.lock().await;
             let record = records
@@ -465,6 +615,12 @@ impl SubagentManager {
         }
 
         if let Some(child) = child {
+            // A stop during a usage pause: the pause's schedule and any
+            // prompt it parked are dropped, not released, so nothing of the
+            // stopped run starts at the reset.
+            if let Err(error) = self.inner.threads.discard_resume(&child).await {
+                tracing::warn!(%error, "could not drop a stopped child's resume");
+            }
             if self.inner.threads.interrupt(&child).await.is_err() {
                 self.inner
                     .finalize(subagent_id.as_str(), TurnStatus::Interrupted)
@@ -495,9 +651,140 @@ impl SubagentManager {
     }
 }
 
+/// How many local children's harness subagents [`NativesCache`] keeps.
+const NATIVES_CACHE_MAX: usize = 128;
+
+/// The local children's harness subagents, kept for the nested rows.
+///
+/// A long-lived daemon touches every past child once (`list` reads each
+/// child's journal the first time), so the cache is bounded: past
+/// [`NATIVES_CACHE_MAX`] threads it drops the oldest entry with no subagent
+/// still working, else the oldest. A dropped entry is read from the journal
+/// again when it is next needed, so nothing is lost.
+#[derive(Default)]
+struct NativesCache {
+    entries: HashMap<ThreadId, Vec<rein_protocol::NativeSubagent>>,
+    /// Insertion order, oldest first.
+    order: std::collections::VecDeque<ThreadId>,
+}
+
+impl NativesCache {
+    fn get(&self, thread: &ThreadId) -> Option<&Vec<rein_protocol::NativeSubagent>> {
+        self.entries.get(thread)
+    }
+
+    fn get_mut(&mut self, thread: &ThreadId) -> Option<&mut Vec<rein_protocol::NativeSubagent>> {
+        self.entries.get_mut(thread)
+    }
+
+    /// Keeps `natives` for `thread` unless it is already kept; returns the kept list.
+    fn insert(
+        &mut self,
+        thread: ThreadId,
+        natives: Vec<rein_protocol::NativeSubagent>,
+    ) -> Vec<rein_protocol::NativeSubagent> {
+        if let Some(kept) = self.entries.get(&thread) {
+            return kept.clone();
+        }
+        self.entries.insert(thread.clone(), natives.clone());
+        self.order.push_back(thread);
+        while self.entries.len() > NATIVES_CACHE_MAX {
+            let settled = self.order.iter().position(|key| {
+                self.entries
+                    .get(key)
+                    .is_none_or(|list| list.iter().all(|native| native.status.is_terminal()))
+            });
+            let Some(evicted) = self.order.remove(settled.unwrap_or(0)) else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+        natives
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl Inner {
     fn broadcast(&self, view: SubagentView) {
+        // The child this one runs under, when it is a local child's own,
+        // is sent again with its nested rows.
+        let _ = self.holders.send(view.parent_thread_id.clone());
         let _ = self.events.send(SubagentEvent::Updated(view));
+    }
+
+    /// What the local child thread `child` runs itself, when anything.
+    async fn local_nested(&self, child: &ThreadId) -> Option<rein_protocol::SubagentNested> {
+        let cached = self.natives.lock().await.get(child).cloned();
+        let native_subagents = match cached {
+            Some(natives) => natives,
+            None => {
+                let natives = self
+                    .threads
+                    .native_subagents(child)
+                    .await
+                    .unwrap_or_default();
+                self.natives.lock().await.insert(child.clone(), natives)
+            }
+        };
+        let now = Instant::now();
+        let mut subagents: Vec<SubagentView> = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .filter(|record| &record.view.parent_thread_id == child)
+                .map(|record| {
+                    let mut view = record.view.clone();
+                    view.progress.elapsed_ms = record.elapsed(now).as_millis() as u64;
+                    view
+                })
+                .collect()
+        };
+        subagents.sort_by_key(|view| std::cmp::Reverse(view.created_at));
+        (!native_subagents.is_empty() || !subagents.is_empty()).then_some(
+            rein_protocol::SubagentNested {
+                native_subagents,
+                subagents,
+            },
+        )
+    }
+
+    /// `view` with the subagents its local child runs itself.
+    async fn with_nested(&self, mut view: SubagentView) -> SubagentView {
+        if view.remote.is_none()
+            && let Some(child) = &view.child_thread_id
+        {
+            view.nested = self.local_nested(child).await;
+        }
+        view
+    }
+
+    /// Sends the local child that runs in `thread` again, with its nested
+    /// rows, after one of them changed.
+    async fn resend_holder(&self, thread: &ThreadId) {
+        let holder = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .find(|record| {
+                    record.view.remote.is_none()
+                        && record.view.child_thread_id.as_ref() == Some(thread)
+                })
+                .map(|record| {
+                    let mut view = record.view.clone();
+                    view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
+                    view
+                })
+        };
+        if let Some(view) = holder {
+            let view = self.with_nested(view).await;
+            if view.nested.is_some() {
+                self.broadcast(view);
+            }
+        }
     }
 
     /// Writes one record through to SQLite, logging rather than failing the
@@ -553,7 +840,11 @@ impl Inner {
         let now_ms = Utc::now().timestamp_millis();
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
-            let elapsed = (now_ms - stored.view.created_at.timestamp_millis()).max(0) as u64;
+            // A follow-up started a new run, and its clock, after creation.
+            let since = stored
+                .run_since_ms
+                .unwrap_or_else(|| stored.view.created_at.timestamp_millis());
+            let elapsed = (now_ms - since).max(0) as u64;
             let created = now
                 .checked_sub(Duration::from_millis(elapsed))
                 .unwrap_or(now);
@@ -574,9 +865,35 @@ impl Inner {
                 worktree: stored.worktree,
                 paused: Duration::from_millis(stored.paused_ms),
                 paused_since,
+                origin: stored.origin,
+                stop_owed: stored.stop_owed,
+                token_base: stored.token_base,
+                run_since: stored.run_since_ms,
+                run_grant: None,
+                sent_family: None,
+                run_from: stored.run_from_seq,
             };
-            if !record.view.is_terminal() {
+            if let Some(remote) = record.view.remote.as_mut() {
+                // A child on another computer kept running there while this
+                // daemon was down: it is followed again once the link is up,
+                // and until then it reads as out of reach, not failed.
+                remote.reachable = false;
+            } else if record.view.is_terminal() {
+                // A peer's child that ended (stopped, say) during a usage
+                // pause may still have its schedule or parked prompt: it never
+                // runs again here.
+                if record.origin.is_some()
+                    && let Some(child) = &record.view.child_thread_id
+                {
+                    self.discard_peer_resume(child).await;
+                }
+            } else {
+                // A run another computer asked for is never continued after a
+                // restart, not even a usage limit's resume (ADR-157): it ends
+                // failed here, and that computer reads why on its next watch.
+                let peer = record.origin.is_some();
                 let scheduled = match record.view.child_thread_id.as_ref() {
+                    Some(_) if peer => false,
                     Some(child) => self
                         .threads
                         .thread_summary(child)
@@ -589,11 +906,23 @@ impl Inner {
                     record.view.agent_state = AgentState::Scheduled;
                 } else {
                     let child = record.view.child_thread_id.clone();
-                    let mut result = self.collect_result(child.as_ref()).await;
-                    result.error = Some(
-                        "the daemon restarted while the subagent was running; the child thread kept its transcript"
+                    let mut result = self.collect_result(child.as_ref(), record.run_from).await;
+                    result.error = Some(match &record.origin {
+                        Some(origin) => format!(
+                            "the daemon on this computer restarted while the subagent ran for {}; \
+                             a run another computer asked for is not continued after a restart, \
+                             so follow it up from {} to carry on",
+                            origin.machine_name, origin.machine_name
+                        ),
+                        None => "the daemon restarted while the subagent was running; the child \
+                                 thread kept its transcript"
                             .into(),
-                    );
+                    });
+                    if peer && let Some(child) = &child {
+                        // A usage limit may have armed a resume for it, or
+                        // parked its prompt: both are dropped, never run.
+                        self.discard_peer_resume(child).await;
+                    }
                     record.view.state = SubagentState::Failed;
                     record.view.agent_state = AgentState::Error;
                     record.view.result = Some(result);
@@ -609,6 +938,13 @@ impl Inner {
         drop(records);
         for record in &restored {
             self.persist(record).await;
+        }
+    }
+
+    /// Drops a peer child's usage pause without running anything it held.
+    async fn discard_peer_resume(&self, child: &ThreadId) {
+        if let Err(error) = self.threads.discard_resume(child).await {
+            tracing::warn!(%error, "could not drop a peer child's resume");
         }
     }
 
@@ -658,6 +994,45 @@ impl Inner {
         // `acp` kind is not startable. Reject before a thread row or worktree
         // exists instead of failing later in `create_thread`.
         reject_bare_acp(harness)?;
+
+        // A thread bound to another computer's grant delegates nothing once
+        // that grant closed here, not even to a helper on this computer
+        // (ADR-157): the binding holds between turns as well.
+        if is_peer_grant(admission.grant.as_ref())
+            && !self.threads.grant_allows(admission.grant.as_ref())
+        {
+            return Err(SubagentError::Conflict(
+                crate::threads::PEER_GRANT_UNCONFIRMED_MESSAGE.into(),
+            ));
+        }
+        // This computer named by its name or machine id is here.
+        let mut request = request;
+        if let Some(host) = &request.host
+            && self.is_here(host, &parent.host)?
+        {
+            request.host = None;
+        }
+        // Another computer runs the child itself and decides what it may run
+        // there (ADR-157); this side only checks what it can see.
+        if let Some(host) = &request.host
+            && host != &parent.host
+        {
+            // No chains: work vouched for by another computer stays on this
+            // one, so that computer's confirmation covers all of it.
+            if is_peer_grant(admission.grant.as_ref()) {
+                return Err(SubagentError::Conflict(NO_CHAINS.into()));
+            }
+            return self
+                .spawn_remote(request, parent, depth, harness, admission)
+                .await;
+        }
+        if request.workspace.is_some() {
+            return Err(SubagentError::Invalid(
+                "workspace names a folder on another computer; a child on this computer \
+                 runs in this thread's workspace"
+                    .into(),
+            ));
+        }
         if self.catalog.get(harness).is_none() {
             let available: Vec<&str> = self
                 .catalog
@@ -675,19 +1050,19 @@ impl Inner {
             )));
         }
 
-        // TODO(remote-hosts): let the target daemon create the child and relay
-        // its events back. This phase only delegates on the local host, so an
-        // explicit remote request fails before any thread row exists.
-        if let Some(host) = &request.host
-            && host != &parent.host
-        {
-            return Err(SubagentError::Unsupported(format!(
-                "running a subagent on host {host} is not implemented; \
-                 this phase delegates on the local host only"
-            )));
-        }
+        let chosen = capabilities::Chosen::of(&request);
         let host = request.host.unwrap_or(parent.host.clone());
-        let model = child_model(request.model, &parent.model, harness == parent.harness);
+        let same_harness = harness == parent.harness;
+        let model = child_model(request.model, &parent.model, same_harness);
+        let (reasoning_effort, fast) = child_options(
+            request.reasoning_effort,
+            request.fast,
+            (&parent.reasoning_effort, parent.fast),
+            same_harness,
+        );
+        // What the parent chose must be something this computer runs.
+        self.check_target(harness, &model, chosen, reasoning_effort.as_deref(), fast)
+            .await?;
         let prompt = compose_prompt(&task, &request.context, &parent.workspace_path)?;
         let budget = resolve_budget(&request.budget, &self.options.default_budget);
 
@@ -699,7 +1074,8 @@ impl Inner {
             SubagentIsolation::Worktree => {
                 let workspace = PathBuf::from(&parent.workspace_path);
                 let branch = format!("rein/sa-{}", short_id(subagent_id.as_str()));
-                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str());
+                let dest = worktree::worktree_path(&self.data_dir, subagent_id.as_str())
+                    .map_err(SubagentError::Invalid)?;
                 // Every probe and `git worktree add` shells out and blocks, so
                 // they run off the async runtime.
                 let workspace_text = parent.workspace_path.clone();
@@ -771,6 +1147,8 @@ impl Inner {
             started_at: None,
             finished_at: None,
             result: None,
+            remote: None,
+            nested: None,
         };
         {
             let mut records = self.records.lock().await;
@@ -789,6 +1167,13 @@ impl Inner {
                     worktree: worktree_dir,
                     paused: Duration::ZERO,
                     paused_since: None,
+                    origin: None,
+                    stop_owed: false,
+                    token_base: 0,
+                    run_since: None,
+                    run_grant: None,
+                    sent_family: None,
+                    run_from: None,
                 },
             );
         }
@@ -801,9 +1186,7 @@ impl Inner {
         // not a way out from under a supervised grant, and the child's first
         // dispatch re-checks the family like any other work that starts later.
         let ceiling = grant.as_ref().and_then(|grant| grant.ceiling);
-        let runtime_mode = ceiling.map_or(parent.runtime_mode, |ceiling| {
-            parent.runtime_mode.clamped_to(ceiling)
-        });
+        let runtime_mode = inherited_mode(parent.runtime_mode, grant.as_ref());
         let created = self
             .threads
             .create_thread_for_work(
@@ -819,8 +1202,8 @@ impl Inner {
                     prompt,
                     attachments: Vec::new(),
                     runtime_mode,
-                    reasoning_effort: parent.reasoning_effort,
-                    fast: parent.fast,
+                    reasoning_effort,
+                    fast,
                     worktree: None,
                     start_from_origin: false,
                     chat: false,
@@ -838,11 +1221,12 @@ impl Inner {
                 let _ = self.store.remove(subagent_id.as_str()).await;
                 if let Some(record) = record
                     && let (Some(repo), Some(worktree)) = (record.repo, record.worktree)
+                    && let Some(branch) = record.view.branch
                 {
-                    let branch = record.view.branch;
                     // Shells out to git; keep it off the runtime.
+                    let data_dir = self.data_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        worktree::remove(&repo, &worktree, branch.as_deref());
+                        let _ = worktree::remove(&data_dir, &repo, &worktree, &branch, true);
                     })
                     .await;
                 }
@@ -913,8 +1297,57 @@ impl Inner {
         Ok(view)
     }
 
+    /// Whether `host` names this computer: its host id or machine id, or its
+    /// name when no other computer of the account has that name too.
+    fn is_here(
+        &self,
+        host: &rein_protocol::HostId,
+        local: &rein_protocol::HostId,
+    ) -> Result<bool, SubagentError> {
+        let wanted = host.as_str().trim();
+        if wanted == local.as_str() || wanted == self.threads.local_host().as_str() {
+            return Ok(true);
+        }
+        let Some(here) = self.here.get() else {
+            return Ok(false);
+        };
+        if (here.machine_id)().as_deref() == Some(wanted) {
+            return Ok(true);
+        }
+        if !(here.name)().trim().eq_ignore_ascii_case(wanted) {
+            return Ok(false);
+        }
+        let others: Vec<String> = self
+            .followers
+            .peers()
+            .into_iter()
+            .filter(|peer| peer.name.eq_ignore_ascii_case(wanted))
+            .map(|peer| peer.host.as_str().to_owned())
+            .collect();
+        if others.is_empty() {
+            return Ok(true);
+        }
+        Err(SubagentError::Invalid(format!(
+            "several computers on this account are named {wanted}: {} (this one), {}; name one \
+             by its host id",
+            local,
+            others.join(", ")
+        )))
+    }
+
     /// Number of parent links above `thread`.
     async fn depth_of(&self, thread: &ThreadId) -> u32 {
+        // A child's record knows its depth, also when its parent is on
+        // another computer and no parent link leads there (ADR-157).
+        {
+            let records = self.records.lock().await;
+            if let Some(record) = records
+                .values()
+                .find(|record| record.view.child_thread_id.as_ref() == Some(thread))
+            {
+                return record.view.depth;
+            }
+        }
         let mut depth = 0;
         let mut current = thread.clone();
         let limit = self.options.max_depth.saturating_add(2);
@@ -933,6 +1366,35 @@ impl Inner {
 
     async fn handle_wire(&self, event: WireEvent) {
         match event.event {
+            Event::NativeSubagentUpdated {
+                thread_id,
+                subagent,
+                ..
+            } => {
+                let local = {
+                    let records = self.records.lock().await;
+                    records.values().any(|record| {
+                        record.view.remote.is_none()
+                            && record.view.child_thread_id.as_ref() == Some(&thread_id)
+                    })
+                };
+                if !local {
+                    return;
+                }
+                {
+                    let mut natives = self.natives.lock().await;
+                    if let Some(list) = natives.get_mut(&thread_id) {
+                        match list
+                            .iter_mut()
+                            .find(|known| known.task_id == subagent.task_id)
+                        {
+                            Some(known) => *known = subagent,
+                            None => list.push(subagent),
+                        }
+                    }
+                }
+                self.resend_holder(&thread_id).await;
+            }
             Event::TurnStarted { thread_id, .. } => {
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;
@@ -976,7 +1438,10 @@ impl Inner {
                         return;
                     }
                     record.view.agent_state = summary.agent_state;
-                    record.view.progress.tokens = summary.usage.total_tokens();
+                    record.view.progress.tokens = summary
+                        .usage
+                        .total_tokens()
+                        .saturating_sub(record.token_base);
                     record.view.state = match summary.agent_state {
                         AgentState::AwaitingApproval => SubagentState::AwaitingApproval,
                         AgentState::Scheduled => SubagentState::Scheduled,
@@ -1064,13 +1529,23 @@ impl Inner {
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;
                 };
-                {
+                let vouched = {
                     let mut records = self.records.lock().await;
-                    if let Some(record) = records.get_mut(&id) {
-                        record.turns_completed = record.turns_completed.saturating_add(1);
-                        record.view.progress.turns_completed = record.turns_completed;
+                    match records.get_mut(&id) {
+                        Some(record) => {
+                            record.turns_completed = record.turns_completed.saturating_add(1);
+                            record.view.progress.turns_completed = record.turns_completed;
+                            record.run_grant.take()
+                        }
+                        None => None,
                     }
-                }
+                };
+                // The run another computer vouched for is over: nothing after
+                // it may run under that computer's grant here (ADR-157).
+                let vouched = vouched.is_some_and(|family| {
+                    self.threads.close_peer_grant(&family);
+                    true
+                });
                 self.refresh_tokens_for(&id).await;
                 // A turn that ends because a usage limit fired is not the end
                 // of the child: the thread's auto-resume schedule will start a
@@ -1085,6 +1560,19 @@ impl Inner {
                     .thread_summary(&thread_id)
                     .await
                     .is_some_and(|summary| summary.agent_state == AgentState::Scheduled);
+                if scheduled && vouched {
+                    // Its resume would be refused at delivery; say why now
+                    // rather than leave the parent waiting on it.
+                    {
+                        let mut records = self.records.lock().await;
+                        if let Some(record) = records.get_mut(&id) {
+                            record.last_error = Some(PEER_GRANT_PAUSED.into());
+                        }
+                    }
+                    self.persist_id(&id).await;
+                    self.finalize(&id, TurnStatus::Failed).await;
+                    return;
+                }
                 if scheduled {
                     self.update_state(&id, SubagentState::Scheduled, AgentState::Scheduled)
                         .await;
@@ -1160,6 +1648,7 @@ impl Inner {
         let tokens = self.threads.metered_tokens(&child).await?;
         let mut records = self.records.lock().await;
         let record = records.get_mut(id)?;
+        let tokens = tokens.saturating_sub(record.token_base);
         record.view.progress.tokens = record.view.progress.tokens.max(tokens);
         let max = record.view.budget.max_tokens?;
         (record.view.progress.tokens > max && record.budget_error.is_none()).then(|| {
@@ -1177,7 +1666,9 @@ impl Inner {
             let records = self.records.lock().await;
             records
                 .iter()
-                .filter(|(_, record)| !record.view.is_terminal())
+                // A child on another computer is metered and held to its
+                // budget there (ADR-157).
+                .filter(|(_, record)| !record.view.is_terminal() && record.view.remote.is_none())
                 .map(|(id, record)| (id.clone(), record.view.child_thread_id.clone()))
                 .collect()
         };
@@ -1202,6 +1693,7 @@ impl Inner {
                     continue;
                 }
                 if let Some(tokens) = tokens {
+                    let tokens = tokens.saturating_sub(record.token_base);
                     record.view.progress.tokens = record.view.progress.tokens.max(tokens);
                     if let Some(max) = record.view.budget.max_tokens
                         && record.view.progress.tokens > max
@@ -1245,7 +1737,7 @@ impl Inner {
 
     /// Folds a terminal turn into a result and cleans up the workspace.
     async fn finalize(&self, id: &str, status: TurnStatus) {
-        let (view, repo, worktree, parent, should_finalize) = {
+        let (view, repo, worktree, parent, run_from, should_finalize) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.get_mut(id) else {
                 return;
@@ -1254,11 +1746,15 @@ impl Inner {
                 return;
             }
             record.finalizing = true;
+            if let Some(family) = record.run_grant.take() {
+                self.threads.close_peer_grant(&family);
+            }
             (
                 record.view.clone(),
                 record.repo.clone(),
                 record.worktree.clone(),
                 record.view.parent_thread_id.clone(),
+                record.run_from,
                 true,
             )
         };
@@ -1284,20 +1780,33 @@ impl Inner {
             }
         };
 
-        let mut result = self.collect_result(view.child_thread_id.as_ref()).await;
+        let mut result = self
+            .collect_result(view.child_thread_id.as_ref(), run_from)
+            .await;
         if let Some(repo) = &repo
             && let Some(worktree) = &worktree
+            && let Some(branch) = &view.branch
         {
             let delete_branch = matches!(
                 state,
                 SubagentState::Cancelled | SubagentState::BudgetExceeded
             );
-            let (repo, worktree) = (repo.clone(), worktree.clone());
-            let branch = delete_branch.then(|| view.branch.clone()).flatten();
-            // Both shell out to git; keep them off the runtime.
+            let (repo, worktree, branch) = (repo.clone(), worktree.clone(), branch.clone());
+            let data_dir = self.data_dir.clone();
+            // Both shell out to git; keep them off the runtime. Only the
+            // child's own checkout is read and removed, on whatever branch
+            // the child left it.
             result.files_changed = tokio::task::spawn_blocking(move || {
-                let changes = worktree::changes(&worktree);
-                worktree::remove(&repo, &worktree, branch.as_deref());
+                let changes = if worktree::verify(&data_dir, &repo, &worktree).is_ok() {
+                    worktree::changes(&worktree)
+                } else {
+                    Vec::new()
+                };
+                if let Err(reason) =
+                    worktree::remove(&data_dir, &repo, &worktree, &branch, delete_branch)
+                {
+                    tracing::warn!(worktree = %worktree.display(), %reason, "left a subagent checkout in place");
+                }
                 changes
             })
             .await
@@ -1332,6 +1841,20 @@ impl Inner {
             record.view.clone()
         };
 
+        let origin = {
+            let records = self.records.lock().await;
+            records.get(id).and_then(|record| record.origin.clone())
+        };
+        if origin.is_some() {
+            // The parent is on the computer that asked; it hears of the end
+            // over the peer link. Only the child's own hands come down here.
+            if let Some(child) = &view.child_thread_id {
+                let _ = self.threads.clear_approvals_for_child(child, child).await;
+            }
+            self.persist_id(id).await;
+            self.broadcast(final_view);
+            return;
+        }
         if let Some(child) = &view.child_thread_id {
             let _ = self.threads.clear_approvals_for_child(&parent, child).await;
         }
@@ -1341,7 +1864,7 @@ impl Inner {
                 &parent,
                 vec![Event::SubagentFinished {
                     parent_thread_id: parent.clone(),
-                    subagent: final_view,
+                    subagent: final_view.clone(),
                 }],
             )
             .await
@@ -1349,21 +1872,46 @@ impl Inner {
             tracing::warn!(%error, "could not append the subagent finish row");
         }
         self.persist_id(id).await;
+        // The finish row reaches the parent's own thread; the end must also
+        // reach whoever follows from further up: the ancestors' panels (the
+        // child that holds this one is sent again with it in its nested
+        // rows) and a peer computer following that child. Nothing else may
+        // come along to carry it once the last update has drained.
+        self.broadcast(final_view);
     }
 
-    async fn collect_result(&self, child: Option<&ThreadId>) -> SubagentResult {
+    /// The child's answer and usage for its current run: the whole thread's
+    /// for the first run, only what came after `run_from` for a follow-up's,
+    /// so a run that only used tools answers with nothing rather than the
+    /// run before's text.
+    async fn collect_result(
+        &self,
+        child: Option<&ThreadId>,
+        run_from: Option<u64>,
+    ) -> SubagentResult {
         let Some(child) = child else {
             return SubagentResult::default();
         };
-        let Ok(snapshot) = self.threads.get_thread(child, 0).await else {
+        let Ok(snapshot) = self.threads.get_thread(child, run_from.unwrap_or(0)).await else {
             return SubagentResult::default();
         };
-        let mut result = SubagentResult {
-            usage: snapshot.summary.usage.clone(),
-            ..SubagentResult::default()
+        let usage = match run_from {
+            None => snapshot.summary.usage.clone(),
+            Some(_) => {
+                let mut usage = rein_protocol::Usage::default();
+                for wire in &snapshot.events {
+                    if let Event::TurnCompleted { usage: turn, .. } = &wire.event {
+                        usage.merge(turn);
+                    }
+                }
+                usage
+            }
         };
-        result.text = latest_reply(snapshot.events.into_iter().map(|event| event.event));
-        result
+        SubagentResult {
+            usage,
+            text: latest_reply(snapshot.events.into_iter().map(|event| event.event)),
+            ..SubagentResult::default()
+        }
     }
 }
 
@@ -1404,6 +1952,52 @@ pub(crate) fn latest_reply(events: impl IntoIterator<Item = Event>) -> String {
             .join("\n\n"),
     }
 }
+
+/// The mode a child runs in for one of its parent's turns: the parent
+/// thread's mode now, held to that turn's grant ceiling (ADR-157). Every run
+/// takes it afresh, a follow-up's too, so a child never keeps a mode its
+/// parent no longer has.
+fn inherited_mode(
+    parent_mode: rein_protocol::RuntimeMode,
+    grant: Option<&rein_protocol::WorkGrant>,
+) -> rein_protocol::RuntimeMode {
+    match grant.and_then(|grant| grant.ceiling) {
+        Some(ceiling) => parent_mode.clamped_to(ceiling),
+        None => parent_mode,
+    }
+}
+
+/// A new grant family for one run a peer computer vouched for (ADR-157).
+fn peer_grant_family(origin: &RemoteOrigin, subagent: &SubagentId) -> String {
+    format!(
+        "{}{}:{}:{}",
+        crate::threads::PEER_GRANT_PREFIX,
+        origin.machine,
+        subagent,
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// Why a child running here for another computer under that computer's
+/// sign-in cannot send work on to a third (ADR-157).
+const NO_CHAINS: &str = "this subagent runs here for another computer under that computer's \
+     sign-in, so it cannot send work on to another computer; run the helper on this computer, \
+     or delegate from the computer that asked";
+
+/// Whether `grant` is a sign-in another computer vouched for here.
+fn is_peer_grant(grant: Option<&rein_protocol::WorkGrant>) -> bool {
+    grant.is_some_and(|grant| crate::threads::is_peer_grant_family(&grant.family))
+}
+
+/// The refusal for work whose grant was revoked before it was sent.
+const REVOKED_GRANT: &str = "the sign-in that asked for this work was revoked, so nothing was \
+     sent; sign in again and retry";
+
+/// Why a child another computer asked for stops at a usage limit instead of
+/// resuming by itself.
+const PEER_GRANT_PAUSED: &str = "paused on a usage limit; this computer cannot re-check the \
+     other computer's sign-in that asked for the work, so it does not resume it by itself. \
+     Follow it up from the parent once the limit resets";
 
 /// Whether a new child at `depth` fits the daemon's nesting policy.
 fn depth_allowed(depth: u32, max_depth: u32) -> bool {
@@ -1513,12 +2107,11 @@ fn compose_prompt(
 }
 
 fn short_id(id: &str) -> String {
-    id.rsplit_once('_')
-        .map(|(_, suffix)| suffix)
-        .unwrap_or(id)
-        .chars()
-        .take(8)
-        .collect()
+    // The random end of the uuid, never its start: a v7 uuid starts with
+    // the time, so two children made in the same minute would share it.
+    let suffix = id.rsplit_once('_').map_or(id, |(_, suffix)| suffix);
+    let hex: Vec<char> = suffix.chars().filter(char::is_ascii_hexdigit).collect();
+    hex[hex.len().saturating_sub(12)..].iter().collect()
 }
 
 /// The model a child runs.
@@ -1528,6 +2121,37 @@ fn short_id(id: &str) -> String {
 /// configuration), not the parent's model. An absent or blank model inherits
 /// the parent's only on the parent's harness; a model id from one harness means
 /// nothing to another, so a child on a different harness runs its default.
+/// A child's effort and fast tier: what the caller named, else the parent's
+/// while the child keeps its harness (another harness's levels are its own),
+/// else the harness's defaults.
+fn child_options(
+    effort: Option<String>,
+    fast: Option<bool>,
+    parent: (&Option<String>, bool),
+    same_harness: bool,
+) -> (Option<String>, bool) {
+    let effort = effort
+        .map(|effort| effort.trim().to_owned())
+        .filter(|effort| !effort.is_empty())
+        .or_else(|| same_harness.then(|| parent.0.clone()).flatten());
+    let fast = fast.unwrap_or(same_harness && parent.1);
+    (effort, fast)
+}
+
+/// The model a client sends for "the harness's own default": the delegate
+/// dialog sends it until a person picks a model (`HARNESS_DEFAULT_MODEL` in
+/// the UI).
+pub(crate) const HARNESS_DEFAULT_MODEL: &str = "default";
+
+/// Whether `model` names a model of its own: not omitted, not blank, and
+/// not the [`HARNESS_DEFAULT_MODEL`] sentinel, which asks for the harness's
+/// default exactly as an omitted model does.
+fn names_a_model(model: Option<&str>) -> bool {
+    model
+        .map(str::trim)
+        .is_some_and(|model| !model.is_empty() && model != HARNESS_DEFAULT_MODEL)
+}
+
 fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> String {
     requested
         .map(|model| model.trim().to_owned())
@@ -1536,7 +2160,7 @@ fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> S
             if same_harness {
                 parent.to_owned()
             } else {
-                "default".to_owned()
+                HARNESS_DEFAULT_MODEL.to_owned()
             }
         })
 }
@@ -1544,6 +2168,49 @@ fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nested-rows cache stays bounded, dropping finished threads first.
+    #[test]
+    fn the_natives_cache_is_bounded_and_keeps_working_threads() {
+        let native = |status| rein_protocol::NativeSubagent {
+            task_id: "agent_1".into(),
+            tool_call_id: None,
+            title: "work".into(),
+            prompt: None,
+            agent_type: None,
+            model: None,
+            status,
+            background: false,
+            depth: 1,
+            parent_task_id: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            summary: None,
+            harness: None,
+            session_id: None,
+        };
+        let mut cache = NativesCache::default();
+        // The oldest entry still has a subagent working.
+        cache.insert(
+            ThreadId::new("th_live"),
+            vec![native(rein_protocol::NativeSubagentStatus::Running)],
+        );
+        for index in 0..NATIVES_CACHE_MAX * 2 {
+            cache.insert(
+                ThreadId::new(format!("th_{index}")),
+                vec![native(rein_protocol::NativeSubagentStatus::Completed)],
+            );
+            assert!(cache.len() <= NATIVES_CACHE_MAX);
+        }
+        assert!(cache.get(&ThreadId::new("th_live")).is_some());
+        assert!(cache.get(&ThreadId::new("th_0")).is_none());
+        let last = ThreadId::new(format!("th_{}", NATIVES_CACHE_MAX * 2 - 1));
+        assert!(cache.get(&last).is_some());
+        assert_eq!(cache.order.len(), cache.len());
+    }
 
     #[test]
     fn a_child_answer_is_its_whole_latest_turn_in_order() {
@@ -1688,7 +2355,10 @@ mod tests {
             task: "look into it".into(),
             harness: Some(harness),
             host: None,
+            workspace: None,
             model: Some("child-model".into()),
+            reasoning_effort: None,
+            fast: None,
             isolation: SubagentIsolation::Shared,
             context: Default::default(),
             budget: Default::default(),
@@ -1727,6 +2397,12 @@ mod tests {
     #[test]
     fn a_child_on_another_harness_runs_its_default_not_the_parents_model() {
         assert_eq!(child_model(None, "opus", false), "default");
+        // GPT P1 r5: the sentinel the untouched dialog sends names no model.
+        assert!(!names_a_model(None));
+        assert!(!names_a_model(Some(" ")));
+        assert!(!names_a_model(Some("default")));
+        assert!(!names_a_model(Some(" default ")));
+        assert!(names_a_model(Some("gpt-a")));
         assert_eq!(child_model(Some(" ".into()), "opus", false), "default");
         assert_eq!(child_model(Some("gpt-x".into()), "opus", false), "gpt-x");
     }
@@ -1768,6 +2444,13 @@ mod tests {
     #[test]
     fn short_ids_come_from_the_uuid_suffix() {
         assert_eq!(short_id("sa_0192ab"), "0192ab");
+        assert_eq!(
+            short_id("sa_0192ab3c-1d2e-7f00-8a1b-2c3d4e5f6a7b"),
+            "2c3d4e5f6a7b"
+        );
+        // Two ids made in the same instant differ in their short form.
+        let (first, second) = (SubagentId::new_uuid_v7(), SubagentId::new_uuid_v7());
+        assert_ne!(short_id(first.as_str()), short_id(second.as_str()));
     }
 
     #[test]
