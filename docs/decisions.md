@@ -11088,6 +11088,25 @@ and Clear.
   "Goal cleared") with the prompt behind Show prompt, so the turn number fits a phone. While one
   of the goal's turns runs, the chip names it ("turn 4 of 20") instead of counting finished turns.
 
+**Round 3 fixes: every goal control is matched to its goal id.**
+
+- *One halt path.* `/goal pause`, a clear rein sends nothing for, and the person's Stop with no
+  turn running all go through one halt under the record lock: the goal changes, its queued
+  prompts go, and a usage-limit resume that is the goal's is cancelled (ledger first, then the
+  record). The resume is the goal's only while that goal, by id, is the thread's and active. A
+  Stop after a Codex goal hit a limit therefore leaves nothing to fire at the reset or after a
+  restart. Settle keeps its own cancel, which ends every resume.
+- *Clearing a goal Claude no longer pursues.* No `/goal clear` is sent for a goal Claude dropped
+  after an error, or for a met one. For a goal Claude still holds but that isn't the work under
+  way (Claude paused it for the person), the clear is queued ahead of the queue without the
+  ordinary send, which would release and cancel a resume a later message armed. Claude hears it
+  before the next turn. Only an idle thread with nothing armed sends it at once.
+- *Claude's answers belong to the command they answer.* A native goal report counts only for the
+  goal named by the running turn's prompt. A `/goal clear` (`item_goalctl_<goal>_…`) answers for
+  its own goal, or for none once it's cleared, and a goal's own prompt answers only while that
+  goal is the thread's. A "Goal cleared" or "No goal set" for a goal a newer one replaced never
+  erases the newer one or drops its queued prompt.
+
 ## ADR-145: Thread groups live on their threads and merge by id across computers
 
 **Status:** Accepted (2026-12-13). Labs, off by default, one switch per computer.

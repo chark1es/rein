@@ -105,8 +105,11 @@ packages/api pass`) and the agent keeps working across turns until the goal is m
 - While the agent works, sending `/goal …` doesn't queue: the send button says what the command
   does and whether it stops the running turn, and the queue or steer shortcut never stops it.
 - `/goal clear` on Claude Code reaches Claude even while it works, before anything you queued.
-- `/goal pause` and `/goal clear` also cancel an automatic resume waiting out a usage limit, and
-  cancelling that resume yourself pauses the goal.
+- `/goal pause`, `/goal clear` and stopping a goal that waits out a usage limit also cancel its
+  automatic resume, and cancelling that resume yourself pauses the goal. A resume a later message
+  armed isn't the goal's, so clearing an old goal leaves it alone.
+- Clearing a Claude Code goal that Claude already dropped sends Claude nothing. Claude's answer
+  to an older `/goal clear` never removes a goal you set after it.
 - If rein can't reach the thread's computer to check, your `/goal …` stays in the box with a
   message; it is never sent to the agent as words.
 
