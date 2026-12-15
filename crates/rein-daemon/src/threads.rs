@@ -24892,6 +24892,17 @@ mod tests {
             wire: &[Event],
             item_id: &str,
         ) -> Result<Vec<u64>, crate::journal::JournalError> {
+            // A settlement that promotes the next prompt is written here.
+            if self.fail_next_settlements.load(Ordering::SeqCst) > 0
+                && domain
+                    .iter()
+                    .any(|event| matches!(event, ThreadEvent::TurnCompleted { .. }))
+            {
+                self.fail_next_settlements.fetch_sub(1, Ordering::SeqCst);
+                return Err(crate::journal::JournalError::Io(std::io::Error::other(
+                    "injected settlement write failure",
+                )));
+            }
             if self.fail_next_appends.load(Ordering::SeqCst) > 0 {
                 self.fail_next_appends.fetch_sub(1, Ordering::SeqCst);
                 return Err(crate::journal::JournalError::Io(std::io::Error::other(
