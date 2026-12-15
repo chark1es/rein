@@ -2138,6 +2138,20 @@ fn child_options(
     (effort, fast)
 }
 
+/// The model a client sends for "the harness's own default": the delegate
+/// dialog sends it until a person picks a model (`HARNESS_DEFAULT_MODEL` in
+/// the UI).
+pub(crate) const HARNESS_DEFAULT_MODEL: &str = "default";
+
+/// Whether `model` names a model of its own: not omitted, not blank, and
+/// not the [`HARNESS_DEFAULT_MODEL`] sentinel, which asks for the harness's
+/// default exactly as an omitted model does.
+fn names_a_model(model: Option<&str>) -> bool {
+    model
+        .map(str::trim)
+        .is_some_and(|model| !model.is_empty() && model != HARNESS_DEFAULT_MODEL)
+}
+
 fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> String {
     requested
         .map(|model| model.trim().to_owned())
@@ -2146,7 +2160,7 @@ fn child_model(requested: Option<String>, parent: &str, same_harness: bool) -> S
             if same_harness {
                 parent.to_owned()
             } else {
-                "default".to_owned()
+                HARNESS_DEFAULT_MODEL.to_owned()
             }
         })
 }
@@ -2383,6 +2397,12 @@ mod tests {
     #[test]
     fn a_child_on_another_harness_runs_its_default_not_the_parents_model() {
         assert_eq!(child_model(None, "opus", false), "default");
+        // GPT P1 r5: the sentinel the untouched dialog sends names no model.
+        assert!(!names_a_model(None));
+        assert!(!names_a_model(Some(" ")));
+        assert!(!names_a_model(Some("default")));
+        assert!(!names_a_model(Some(" default ")));
+        assert!(names_a_model(Some("gpt-a")));
         assert_eq!(child_model(Some(" ".into()), "opus", false), "default");
         assert_eq!(child_model(Some("gpt-x".into()), "opus", false), "gpt-x");
     }

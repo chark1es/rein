@@ -331,7 +331,7 @@ pub(super) fn check_target(
         return Ok(());
     }
     let model = model.trim();
-    let named = !model.is_empty() && model != "default";
+    let named = super::names_a_model(Some(model));
     let entry = if named && chosen.model {
         match listed.models.iter().find(|entry| entry.id == model) {
             Some(entry) => Some(entry),

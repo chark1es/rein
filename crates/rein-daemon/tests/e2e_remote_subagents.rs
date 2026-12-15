@@ -824,28 +824,50 @@ async fn a_remote_child_with_no_model_runs_on_that_computers_default() {
         .await
         .expect("create parent")
         .thread_id;
-    let view = b
-        .subagents
-        .spawn(spawn_on(&parent, "Studio", HarnessKind::Codex, "port it"))
-        .await
-        .expect("spawn on Studio");
-    let id = view.subagent_id.clone();
-    let child = view.child_thread_id.clone().expect("child thread");
-    let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
-        view.is_terminal()
-    })
-    .await;
-    assert_eq!(done.state, SubagentState::Completed, "{done:?}");
-    let meta = a
-        .manager
-        .thread_meta(&child)
-        .await
-        .expect("the child there");
-    assert_eq!(meta.model, "default", "Studio's own default");
-    // The parent's effort and speed were for its own model: the child takes
-    // Studio's defaults for its default model instead.
-    assert_eq!(meta.reasoning_effort, None, "{meta:?}");
-    assert!(!meta.fast, "{meta:?}");
+    // GPT P1 r5: an omitted model and the `default` the untouched delegate
+    // dialog sends are the same request; an effort or speed chosen
+    // explicitly still goes through with either.
+    let cases: [(Option<&str>, Option<&str>, Option<bool>, Option<&str>, bool); 4] = [
+        (None, None, None, None, false),
+        (Some("default"), None, None, None, false),
+        (
+            Some("default"),
+            Some("high"),
+            Some(true),
+            Some("high"),
+            true,
+        ),
+        (None, Some("low"), None, Some("low"), false),
+    ];
+    for (model, effort, fast, want_effort, want_fast) in cases {
+        let mut request = spawn_on(&parent, "Studio", HarnessKind::Codex, "port it");
+        request.model = model.map(str::to_owned);
+        request.reasoning_effort = effort.map(str::to_owned);
+        request.fast = fast;
+        let view = b.subagents.spawn(request).await.expect("spawn on Studio");
+        let id = view.subagent_id.clone();
+        let child = view.child_thread_id.clone().expect("child thread");
+        let done = wait_for(&b.subagents, &id, "the child's answer", |view| {
+            view.is_terminal()
+        })
+        .await;
+        assert_eq!(done.state, SubagentState::Completed, "{model:?}: {done:?}");
+        let meta = a
+            .manager
+            .thread_meta(&child)
+            .await
+            .expect("the child there");
+        assert_eq!(meta.model, "default", "Studio's own default ({model:?})");
+        // The parent's effort and speed were for its own model: the child
+        // takes Studio's defaults for its default model instead, unless one
+        // was chosen for this child.
+        assert_eq!(
+            meta.reasoning_effort.as_deref(),
+            want_effort,
+            "{model:?} {effort:?}: {meta:?}"
+        );
+        assert_eq!(meta.fast, want_fast, "{model:?} {fast:?}: {meta:?}");
+    }
     let started = models.get();
     assert!(!started.is_empty(), "Studio's Codex started a session");
     assert!(
