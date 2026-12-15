@@ -668,11 +668,14 @@ impl ClaudeStreamParser {
                 let questions = ask_questions(&input);
                 let options = match questions.as_slice() {
                     // One question: its suggestions are the card's buttons.
+                    // Each button's id is its place too, for the same
+                    // reason as the question's.
                     [only] if !only.multi_select => only
                         .options
                         .iter()
-                        .map(|option| ApprovalOption {
-                            id: option.label.clone(),
+                        .enumerate()
+                        .map(|(index, option)| ApprovalOption {
+                            id: option_id(&only.id, index),
                             label: option.label.clone(),
                             decision: None,
                         })
@@ -1390,8 +1393,44 @@ const MAX_QUESTION_OPTIONS: usize = 16;
 
 /// Reads `AskUserQuestion`'s questions (probed against 2.1.346:
 /// `{questions: [{question, header, options: [{label, description}],
-/// multiSelect}]}`). The answer goes back keyed by the question's text.
+/// multiSelect}]}`), as the card shows them.
 fn ask_questions(input: &Value) -> Vec<rein_protocol::ApprovalQuestion> {
+    ask_questions_keyed(input)
+        .into_iter()
+        .map(|(_, question)| question)
+        .collect()
+}
+
+/// The id the card gives the question at `index`: an opaque position, never
+/// the question's text. Claude keys an answer by the text, which may hold a
+/// value the transcript masks, and an id is never masked, so the text stays
+/// in the adapter and only this travels.
+fn question_id(index: usize) -> String {
+    format!("q{}", index + 1)
+}
+
+/// The id of the button for `question`'s suggestion at `index`.
+fn option_id(question: &str, index: usize) -> String {
+    format!("{question}.o{}", index + 1)
+}
+
+/// The suggestion of `question` an answer names by its button's id, if it
+/// does: the answer Claude gets is the suggestion's own text.
+pub(crate) fn picked_option<'a>(
+    question: &'a rein_protocol::ApprovalQuestion,
+    answer: &str,
+) -> Option<&'a str> {
+    question
+        .options
+        .iter()
+        .enumerate()
+        .find(|(index, _)| option_id(&question.id, *index) == answer)
+        .map(|(_, option)| option.label.as_str())
+}
+
+/// [`ask_questions`], each with the key Claude reads its answer back under
+/// (the question's own text), in the card's order.
+pub(crate) fn ask_questions_keyed(input: &Value) -> Vec<(String, rein_protocol::ApprovalQuestion)> {
     let text = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
@@ -1406,7 +1445,7 @@ fn ask_questions(input: &Value) -> Vec<rein_protocol::ApprovalQuestion> {
             questions
                 .iter()
                 .filter_map(|question| {
-                    let id = question.get("question").and_then(Value::as_str)?;
+                    let key = question.get("question").and_then(Value::as_str)?;
                     let options = question
                         .get("options")
                         .and_then(Value::as_array)
@@ -1423,19 +1462,27 @@ fn ask_questions(input: &Value) -> Vec<rein_protocol::ApprovalQuestion> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    Some(rein_protocol::ApprovalQuestion {
-                        id: id.to_owned(),
-                        header: text(question.get("header")),
-                        question: id.trim().to_owned(),
-                        options,
-                        multi_select: question
-                            .get("multiSelect")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    })
+                    Some((
+                        key.to_owned(),
+                        rein_protocol::ApprovalQuestion {
+                            id: String::new(),
+                            header: text(question.get("header")),
+                            question: key.trim().to_owned(),
+                            options,
+                            multi_select: question
+                                .get("multiSelect")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                    ))
                 })
-                .filter(|question| !question.question.is_empty())
+                .filter(|(_, question)| !question.question.is_empty())
                 .take(MAX_QUESTIONS)
+                .enumerate()
+                .map(|(index, (key, mut question))| {
+                    question.id = question_id(index);
+                    (key, question)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -2172,7 +2219,9 @@ mod tests {
             ["Red", "Blue"]
         );
         assert_eq!(questions.len(), 1);
-        assert_eq!(questions[0].id, "Which color do you prefer for the file?");
+        // The id is the question's place, never its text.
+        assert_eq!(questions[0].id, "q1");
+        assert_eq!(questions[0].question, "Which color do you prefer for the file?");
         assert_eq!(questions[0].header.as_deref(), Some("Color"));
         assert_eq!(
             questions[0].options[0].description.as_deref(),

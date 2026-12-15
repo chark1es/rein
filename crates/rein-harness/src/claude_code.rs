@@ -1477,26 +1477,25 @@ fn permission_answer(
 }
 
 /// The `answers` map `AskUserQuestion` takes back: each question's text to
-/// the person's answer. The card sends a JSON object from question to answer
-/// (an array for a multiple choice, joined as Claude Code joins it); plain
-/// text answers every question. `None` when nothing was answered.
+/// the person's answer. The card sends a JSON object from each question's id
+/// to its answer (an array for a multiple choice, joined as Claude Code joins
+/// it); plain text answers every question. `None` when nothing was answered.
 fn question_answers(input: &serde_json::Value, answer: Option<&str>) -> Option<serde_json::Value> {
     let answer = answer?;
-    let questions: Vec<&str> = input
-        .get("questions")
-        .and_then(serde_json::Value::as_array)
-        .map(|questions| {
-            questions
-                .iter()
-                .filter_map(|question| question.get("question").and_then(serde_json::Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
+    // The card names each question by its place (`q1`, `q2`); Claude reads
+    // the answer back under the question's own text. Only the adapter maps
+    // one to the other, so the text never travels as an id.
+    let questions = protocol::ask_questions_keyed(input);
+    // A button names its suggestion by id; Claude gets the suggestion.
+    let answer = match questions.as_slice() {
+        [(_, only)] => protocol::picked_option(only, answer).unwrap_or(answer),
+        _ => answer,
+    };
     let mut answers = serde_json::Map::new();
     match serde_json::from_str::<serde_json::Value>(answer) {
         Ok(serde_json::Value::Object(given)) => {
-            for question in &questions {
-                let text = match given.get(*question) {
+            for (key, question) in &questions {
+                let text = match given.get(&question.id) {
                     Some(serde_json::Value::String(text)) => text.trim().to_owned(),
                     Some(serde_json::Value::Array(parts)) => parts
                         .iter()
@@ -1508,13 +1507,13 @@ fn question_answers(input: &serde_json::Value, answer: Option<&str>) -> Option<s
                     _ => String::new(),
                 };
                 if !text.is_empty() {
-                    answers.insert((*question).to_owned(), json!(text));
+                    answers.insert(key.clone(), json!(text));
                 }
             }
         }
         _ => {
-            for question in &questions {
-                answers.insert((*question).to_owned(), json!(answer));
+            for (key, _) in &questions {
+                answers.insert(key.clone(), json!(answer));
             }
         }
     }
@@ -2733,7 +2732,8 @@ done
         );
 
         // An answer per question, a multiple choice joined as Claude joins it.
-        let per_question = r#"{"Color?":"blue","Name?":["a.txt","b.txt"]}"#;
+        // The card names the questions by place; Claude gets its own keys.
+        let per_question = r#"{"q1":"blue","q2":["a.txt","b.txt"]}"#;
         let answer = permission_answer(
             "q",
             ApprovalDecision::Approve,
@@ -2757,6 +2757,36 @@ done
             );
             assert_eq!(reply["response"]["response"]["behavior"], "deny");
         }
+    }
+
+    #[test]
+    fn a_question_holding_a_secret_is_answered_under_its_own_text() {
+        // The card only ever saw `q1`; Claude still gets its own key back.
+        let input = json!({ "questions": [
+            { "question": "Use the key sk-live-123 for the upload?", "options": [{ "label": "yes" }] }
+        ]});
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", input, Some(r#"{"q1":"yes"}"#)),
+        );
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"],
+            json!({ "Use the key sk-live-123 for the upload?": "yes" })
+        );
+        // A button is named by its place too, and answers with its text.
+        let input = json!({ "questions": [
+            { "question": "Which key?", "options": [{ "label": "sk-live-123" }, { "label": "none" }] }
+        ]});
+        let answer = permission_answer(
+            "q",
+            ApprovalDecision::Approve,
+            &ask("AskUserQuestion", input, Some("q1.o1")),
+        );
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"],
+            json!({ "Which key?": "sk-live-123" })
+        );
     }
 
     #[test]
