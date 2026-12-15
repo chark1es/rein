@@ -13,6 +13,7 @@ import type enMemory from "./locales/en/memory.json";
 import type enPairing from "./locales/en/pairing.json";
 import type enPreview from "./locales/en/preview.json";
 import type enPullRequests from "./locales/en/pullRequests.json";
+import type enSecrets from "./locales/en/secrets.json";
 import type enSettings from "./locales/en/settings.json";
 import type enShell from "./locales/en/shell.json";
 import type enSidebar from "./locales/en/sidebar.json";
@@ -40,6 +41,7 @@ declare module "i18next" {
       pairing: typeof enPairing;
       preview: typeof enPreview;
       pullRequests: typeof enPullRequests;
+      secrets: typeof enSecrets;
       settings: typeof enSettings;
       shell: typeof enShell;
       sidebar: typeof enSidebar;

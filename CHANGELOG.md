@@ -20,6 +20,20 @@ All notable changes to rein are recorded here. The format follows
   enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. A rein
   service you set up there on another port or data folder is restarted as you set it up, and
   demo mode opens no tunnel. Linux and macOS computers. See docs/computers.md (ADR-142).
+- **1Password references and private secret cards.** Write `op://vault/item/field` instead of a
+  token in an MCP server's environment variables or headers, or an ACP agent's environment: your
+  computer reads it with the 1Password CLI when that process starts and never stores the value.
+  It works with the 1Password app, a service account or a Connect server. **Settings → Secrets**
+  shows whether `op` is installed and signed in, and tests a reference. When an agent needs a
+  value only you have, it now asks in a private card in its thread, on any of your devices:
+  what you type travels end-to-end encrypted to a private file on that computer for a day, and
+  never into the thread, its history or the logs. If the agent prints a masked value, even split
+  across pieces or inside a tool's arguments, its thread family shows `[redacted]`; other threads
+  are left alone. A computer whose secret folder is not private keeps running with cards off, and
+  Settings → Secrets says why. The thread shows **Needs
+  input** while it waits, until the last card or question it waits on is answered, and a
+  subagent's card shows on its parent too, through a restart, a snooze and your phone's alerts. See
+  [docs/secrets.md](docs/secrets.md) (ADR-151).
 - **Watch and drive a computer's emulators, phones and Simulators beside a thread (Labs).** Turn on
   **Settings → Labs → Devices** for a computer, and its threads get a **Device** tab: pick an
   Android emulator, a plugged-in Android phone or an iOS Simulator, start or stop it, and see its
@@ -88,7 +102,6 @@ All notable changes to rein are recorded here. The format follows
   only ends processes it can confirm are that agent's, and only the agent you chose. On Linux,
   every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
   your other programs when memory runs out. See docs/load-warnings.md.
-
 - **Rename a computer once, and every device shows it.** Choose the pencil on a computer's row in
   **Settings → Hosts**, or **Rename …** in the hosts menu, or run `reind name "Big box"` on the
   computer. The sidebar, the hosts menu and Settings show the new name on all your devices at once.

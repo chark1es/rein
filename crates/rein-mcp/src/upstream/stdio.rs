@@ -77,7 +77,10 @@ pub async fn connect(
         events,
     ));
     if let Some(stderr) = stderr {
-        tokio::spawn(read_stderr(stderr, name.to_owned()));
+        // 1Password values in the environment stay scrubbed from what the
+        // child prints for as long as the reader runs (ADR-151).
+        let held = crate::references::live_values().hold_present(env.values());
+        tokio::spawn(read_stderr(stderr, name.to_owned(), held));
     }
 
     let upstream = Arc::new(StdioUpstream {
@@ -327,19 +330,54 @@ fn emit_list_changed(events: &broadcast::Sender<UpstreamEvent>, name: &str, meth
     }
 }
 
-async fn read_stderr(stderr: tokio::process::ChildStderr, name: String) {
+/// One stderr line as it is logged: never a held 1Password value.
+fn stderr_line(line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line);
+    crate::references::live_values().redact(&line).into_owned()
+}
+
+async fn read_stderr(
+    stderr: tokio::process::ChildStderr,
+    name: String,
+    _held: Option<crate::references::LiveGuard>,
+) {
     // Only logged, so a line is capped far lower than a message.
     let mut reader = BufReader::new(stderr);
     let mut buffer = Vec::new();
     loop {
         match super::read_bounded_line(&mut reader, &mut buffer, 16 * 1024).await {
             Ok(super::BoundedLine::Line) => {
-                tracing::debug!(server = %name, "mcp stderr: {}", String::from_utf8_lossy(&buffer));
+                tracing::debug!(server = %name, "mcp stderr: {}", stderr_line(&buffer));
             }
             Ok(super::BoundedLine::TooLong) => {
                 tracing::debug!(server = %name, "mcp stderr: (a line too long to log)");
             }
             Ok(super::BoundedLine::End) | Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-151: a server that prints its 1Password value on stderr never
+    /// puts it in a log line, for as long as the reader holds it.
+    #[test]
+    fn stderr_lines_lose_held_1password_values() {
+        let secret = ["opv", &"Lp3".repeat(8)].concat();
+        let env = BTreeMap::from([("TOKEN".to_owned(), secret.clone())]);
+        let guard = crate::references::live_values()
+            .hold(vec![zeroize::Zeroizing::new(secret.clone())])
+            .expect("held");
+        // The reader holds the value again from the child's environment ...
+        let held = crate::references::live_values().hold_present(env.values());
+        assert!(held.is_some());
+        drop(guard);
+        let line = format!("auth failed for {secret}");
+        assert_eq!(stderr_line(line.as_bytes()), "auth failed for [redacted]");
+        // ... and lets it go when it stops.
+        drop(held);
+        assert_eq!(stderr_line(line.as_bytes()), line);
     }
 }

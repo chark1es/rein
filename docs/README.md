@@ -85,6 +85,8 @@ in the [root README](../README.md).
 - [skills.md](skills.md): the skill registry and how each harness receives skills.
 - [cliproxyapi.md](cliproxyapi.md): putting CLIProxyAPI in front of harnesses.
 - [acp.md](acp.md): running any Agent Client Protocol command as a harness.
+- [secrets.md](secrets.md): 1Password `op://` references in MCP and agent settings, and private
+  secret cards agents open in a thread.
 - [outside-agents.md](outside-agents.md): tools for agents rein runs, and OAuth access for agents
   it did not start.
 - [research/cliproxyapi.md](research/cliproxyapi.md) and

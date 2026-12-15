@@ -501,6 +501,11 @@ impl DaemonBuilder {
         let machine_appearance = Arc::new(crate::machine_appearance::MachineAppearanceStore::open(
             &self.config.data_dir,
         ));
+        // Secret cards and the owner-only files they deliver (ADR-151).
+        // A folder that cannot be opened safely turns secret cards off on
+        // this computer, and Settings → Secrets says why; the daemon starts.
+        let secret_requests =
+            crate::secret_requests::SecretRequests::open_or_unavailable(&self.config.data_dir);
 
         // Scheduled tasks share the journal so the timer, secrets and run
         // history survive a restart. The runner starts once the worktree
@@ -891,6 +896,9 @@ impl DaemonBuilder {
         let redactor = Arc::new(crate::mcp_server::Redactor::new());
         // Titles are cleaned at the source, before the 80-character cut.
         manager.set_redactor(Arc::clone(&redactor));
+        // A value an agent got from a secret card is removed from the
+        // transcript and from outside reads (ADR-151).
+        redactor.set_delivered(secret_requests.delivered());
         // A thread waits on its scheduled wake-ups (ADR-078).
         manager.set_wakeup_source(Arc::clone(&schedules) as Arc<dyn crate::threads::WakeupSource>);
         mcp.hub().register_provider(Arc::new(
@@ -902,7 +910,8 @@ impl DaemonBuilder {
                 Arc::clone(&redactor),
                 hosts.local_id().clone(),
             )
-            .with_schedules(Arc::clone(&schedules)),
+            .with_schedules(Arc::clone(&schedules))
+            .with_secret_requests(Arc::clone(&secret_requests)),
         ));
 
         // Outside agents connect through OAuth to `/mcp`; they never
@@ -1104,6 +1113,7 @@ impl DaemonBuilder {
             rewind_settings,
             git_settings,
             machine_appearance,
+            secret_requests,
             hosts,
             terminals,
             blobs,
@@ -1148,6 +1158,7 @@ pub struct Daemon {
     rewind_settings: Arc<crate::rewind::RewindSettingsStore>,
     git_settings: Arc<crate::git_settings::GitSettingsStore>,
     machine_appearance: Arc<crate::machine_appearance::MachineAppearanceStore>,
+    secret_requests: Arc<crate::secret_requests::SecretRequests>,
     hosts: Arc<HostInventory>,
     terminals: Arc<TerminalManager>,
     blobs: Arc<BlobStore>,
@@ -1484,6 +1495,7 @@ impl Daemon {
             rewind_settings: Arc::clone(&self.rewind_settings),
             git_settings: Arc::clone(&self.git_settings),
             machine_appearance: Arc::clone(&self.machine_appearance),
+            secret_requests: Arc::clone(&self.secret_requests),
             hosts,
             computer_names: Arc::clone(&computer_names),
             terminals: Arc::clone(&self.terminals),
@@ -1580,6 +1592,17 @@ impl Daemon {
         // Marks every five minutes this daemon runs, so a client can tell a
         // machine that is usually on from one that is often offline (ADR-115).
         remote_tasks.push(tokio::spawn(Arc::clone(&uptime).run()));
+        // A secret card's file lasts a day (ADR-151).
+        remote_tasks.push(tokio::spawn({
+            let secret_requests = Arc::clone(&self.secret_requests);
+            async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    ticker.tick().await;
+                    secret_requests.sweep();
+                }
+            }
+        }));
         // Guest links expire after 24 hours. Sweeping keeps their waiting
         // files from outliving them even when nobody opens the page again.
         remote_tasks.push(tokio::spawn({

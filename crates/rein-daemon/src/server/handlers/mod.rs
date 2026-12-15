@@ -37,6 +37,7 @@ pub(super) mod projects;
 pub(super) mod proxy;
 pub(super) mod relay_status;
 pub(super) mod schedules;
+pub(super) mod secrets;
 pub(super) mod skills;
 pub(super) mod subagents;
 pub(super) mod text_generation;
@@ -128,6 +129,7 @@ declare_services! {
     Devices => devices,
     HostLoad => host_load,
     MachineAppearance => machine_appearance,
+    Secrets => secrets,
 }
 
 /// Spawns every registered service's forwarder for one connection.
