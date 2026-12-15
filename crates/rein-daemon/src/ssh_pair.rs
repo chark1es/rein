@@ -220,17 +220,80 @@ pub fn outdated_answer(version: Option<&str>, active_turns: Option<usize>) -> se
     })
 }
 
-/// Where the daemon `pair --ssh` pairs with answers: the registered
-/// service's own endpoint, read from its unit, plist or task the way `reind
-/// update` reads it (a service on a custom `--bind` included), else this
-/// command's bind.
-pub(crate) fn daemon_endpoint(target: &UpdateTarget) -> SocketAddr {
+/// The daemon `pair --ssh` pairs with: the registered service's own endpoint
+/// and data directory, read from its unit, plist or task the way `reind
+/// update` reads them (a service on a custom `--bind` or data directory
+/// included), else this command's bind and data directory. The offer is
+/// written where that daemon watches, under that daemon's own key.
+pub(crate) fn daemon_for(target: &UpdateTarget, config: &Config) -> (SocketAddr, Config) {
     match &target.registered {
-        RegisteredTarget::Runs { health, .. } => *health,
+        RegisteredTarget::Runs {
+            health, data_dir, ..
+        } => {
+            let mut config = config.clone();
+            if let Some(data_dir) = data_dir {
+                config.data_dir = data_dir.clone();
+            }
+            (*health, config)
+        }
         RegisteredTarget::NotInstalled | RegisteredTarget::Unverified { .. } => {
-            target.standalone_health
+            (target.standalone_health, config.clone())
         }
     }
+}
+
+/// How one `pair --ssh` ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Paired {
+    /// The pairing was minted.
+    Offer(SshPairingOffer),
+    /// No daemon answered in time.
+    NotRunning,
+    /// The daemon that answers is older than this reind.
+    Outdated {
+        version: Option<String>,
+        active_turns: Option<usize>,
+    },
+    /// `--upgrade` left a busy (or unknown) daemon as it was.
+    Busy { problem: String, replaced: bool },
+}
+
+/// `pair --ssh`, with the service read by `resolve` and, for `--upgrade`, the
+/// daemon brought onto this reind through `upgrade_with` first. A daemon
+/// started or restarted is then read again, so the pairing waits for, and is
+/// written for, the endpoint and data directory the service runs with now.
+pub(crate) async fn pair_flow<H: UpgradeHost>(
+    config: &Config,
+    label: Option<String>,
+    scopes: &[PairScope],
+    wait: Duration,
+    upgrade_with: Option<&mut H>,
+    resolve: impl Fn() -> UpdateTarget,
+    arm_wait: Duration,
+) -> Result<Paired> {
+    let mut target = resolve();
+    if let Some(host) = upgrade_with {
+        match upgrade(host, &target, crate::version()).await? {
+            Upgraded::Busy { problem, replaced } => {
+                return Ok(Paired::Busy { problem, replaced });
+            }
+            Upgraded::Current => host.discard_staged(),
+            Upgraded::Started | Upgraded::Restarted => target = resolve(),
+        }
+    }
+    let (addr, config) = daemon_for(&target, config);
+    let Some(running) = wait_until_running(addr, wait).await else {
+        return Ok(Paired::NotRunning);
+    };
+    if daemon_outdated(running.version.as_deref(), crate::version()) {
+        return Ok(Paired::Outdated {
+            version: running.version,
+            active_turns: running.active_turns,
+        });
+    }
+    let offer = mint(&config, addr, label, scopes)?;
+    tokio::time::sleep(arm_wait).await;
+    Ok(Paired::Offer(offer))
 }
 
 /// `reind pair --ssh`: prints the offer; or `{"error":"not_running"}` and
@@ -251,34 +314,42 @@ pub async fn pair_command(
     wait: Duration,
     upgrade_to: Option<UpgradeRequest>,
 ) -> Result<()> {
-    let target = UpdateTarget::resolve(config);
-    let addr = daemon_endpoint(&target);
-    if let Some(request) = upgrade_to {
-        let mut host = SystemHost::new(request)?;
-        match upgrade(&mut host, &target, crate::version()).await? {
-            Upgraded::Busy { problem, replaced } => {
-                println!("{}", busy_answer(&problem, replaced));
-                std::process::exit(DAEMON_BUSY_EXIT);
-            }
-            Upgraded::Current => host.discard_staged(),
-            Upgraded::Started | Upgraded::Restarted => {}
+    let resolve = || UpdateTarget::resolve(config);
+    let mut host = match upgrade_to {
+        Some(request) => Some(SystemHost::new(request, &resolve())?),
+        None => None,
+    };
+    match pair_flow(
+        config,
+        label,
+        scopes,
+        wait,
+        host.as_mut(),
+        resolve,
+        ARM_WAIT,
+    )
+    .await?
+    {
+        Paired::Offer(offer) => {
+            println!("{}", serde_json::to_string(&offer)?);
+            Ok(())
+        }
+        Paired::NotRunning => {
+            println!("{}", serde_json::json!({ "error": "not_running" }));
+            std::process::exit(NOT_RUNNING_EXIT);
+        }
+        Paired::Outdated {
+            version,
+            active_turns,
+        } => {
+            println!("{}", outdated_answer(version.as_deref(), active_turns));
+            std::process::exit(DAEMON_OUTDATED_EXIT);
+        }
+        Paired::Busy { problem, replaced } => {
+            println!("{}", busy_answer(&problem, replaced));
+            std::process::exit(DAEMON_BUSY_EXIT);
         }
     }
-    let Some(running) = wait_until_running(addr, wait).await else {
-        println!("{}", serde_json::json!({ "error": "not_running" }));
-        std::process::exit(NOT_RUNNING_EXIT);
-    };
-    if daemon_outdated(running.version.as_deref(), crate::version()) {
-        println!(
-            "{}",
-            outdated_answer(running.version.as_deref(), running.active_turns)
-        );
-        std::process::exit(DAEMON_OUTDATED_EXIT);
-    }
-    let offer = mint(config, addr, label, scopes)?;
-    tokio::time::sleep(ARM_WAIT).await;
-    println!("{}", serde_json::to_string(&offer)?);
-    Ok(())
 }
 
 /// What `pair --ssh --upgrade` prints when the daemon must not restart.
@@ -322,18 +393,34 @@ pub enum Upgraded {
     },
 }
 
+/// How the daemon starts again on the new binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relaunch {
+    /// Through the registered service as it is registered: the binary its
+    /// unit, plist or task runs was replaced in place, and only `service
+    /// restart` runs, so its arguments and environment (a custom bind or data
+    /// directory included) stay exactly as they were.
+    Service,
+    /// No service is registered: `service install` sets one up, or, where no
+    /// service manager runs, the background daemon is started on this binary.
+    Install,
+}
+
 /// The steps [`upgrade`] takes on the host; a test fakes them.
 pub(crate) trait UpgradeHost {
     /// Whether the service manager reports the registered service active.
     fn service_active(&self) -> bool;
     /// The daemon at `addr`, as `reind update` reads it.
     async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState;
-    /// Moves the staged binary into place; nothing when none is staged.
+    /// Moves the staged binary into place, and onto the registered service's
+    /// own path when that is another file; nothing when both already are it.
     fn install(&mut self) -> Result<()>;
     /// Starts the daemon on the installed binary.
-    fn start(&mut self) -> Result<()>;
+    fn start(&mut self, how: Relaunch) -> Result<()>;
     /// Restarts the running daemon onto the installed binary.
-    fn restart(&mut self) -> Result<()>;
+    fn restart(&mut self, how: Relaunch) -> Result<()>;
+    /// Drops a staged copy that will not be used: a current daemon answers.
+    fn discard_staged(&mut self);
 }
 
 /// What one look at the daemon allows.
@@ -397,6 +484,11 @@ pub(crate) async fn upgrade(
         Step::Start | Step::Restart => {}
     }
     host.install()?;
+    let how = if registered {
+        Relaunch::Service
+    } else {
+        Relaunch::Install
+    };
     // Right before the start or restart.
     let active = registered && host.service_active();
     match step_for(&host.probe(addr, active).await, this) {
@@ -406,11 +498,11 @@ pub(crate) async fn upgrade(
             replaced: true,
         }),
         Step::Start => {
-            host.start()?;
+            host.start(how)?;
             Ok(Upgraded::Started)
         }
         Step::Restart => {
-            host.restart()?;
+            host.restart(how)?;
             Ok(Upgraded::Restarted)
         }
     }
@@ -422,35 +514,41 @@ struct SystemHost {
     this: std::path::PathBuf,
     /// Where it goes, when it is a staged copy.
     install_to: Option<std::path::PathBuf>,
-    /// The binary the daemon runs on once it starts again.
+    /// The binary this reind becomes once moved: `install_to`, else itself.
     binary: std::path::PathBuf,
+    /// The binary the registered service runs, when one is registered. The
+    /// daemon starts again on that path, so the new binary is put there too.
+    service_binary: Option<std::path::PathBuf>,
 }
 
 impl SystemHost {
-    fn new(request: UpgradeRequest) -> Result<Self> {
+    fn new(request: UpgradeRequest, target: &UpdateTarget) -> Result<Self> {
         let this = std::env::current_exe().context("find this reind")?;
         let binary = request.install_to.clone().unwrap_or_else(|| this.clone());
+        let service_binary = match &target.registered {
+            RegisteredTarget::Runs { binary, .. } => Some(binary.clone()),
+            RegisteredTarget::NotInstalled | RegisteredTarget::Unverified { .. } => None,
+        };
         Ok(Self {
             this,
             install_to: request.install_to,
             binary,
+            service_binary,
         })
     }
 
-    /// Deletes a staged copy that will not be used: a current daemon runs.
-    fn discard_staged(&self) {
-        if self.install_to.is_some() {
-            let _ = std::fs::remove_file(&self.this);
-        }
+    /// The binary the daemon runs once it starts again.
+    fn run_binary(&self) -> &Path {
+        self.service_binary.as_deref().unwrap_or(&self.binary)
     }
 
-    /// Runs `script` with `sh`, this binary as `$1`, and the logs in `~/.rein`.
-    fn sh(&self, script: &str) -> Result<()> {
+    /// Runs `script` with `sh`, `binary` as `$1`, and the logs in `~/.rein`.
+    fn sh(&self, script: &str, binary: &Path) -> Result<()> {
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
             .arg("sh")
-            .arg(&self.binary)
+            .arg(binary)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -478,6 +576,42 @@ const RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
     pkill -x -f \"$1 serve\" >/dev/null 2>&1; sleep 1\n\
     nohup \"$1\" serve >>\"$HOME/.rein/reind.log\" 2>&1 </dev/null &\n";
 
+/// Starts (or restarts) the registered service as it is registered, never
+/// rewriting its unit, plist or task: `$1` is the binary it runs, already
+/// replaced.
+const SERVICE_RESTART_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
+    exec \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1\n";
+
+/// Starts the registered service that is stopped, as it is registered. A
+/// service manager that cannot start it as it is (a launch agent that is not
+/// loaded) gets `service install` instead, as before; the pairing then reads
+/// the service again for where its daemon answers.
+const SERVICE_START_SCRIPT: &str = "mkdir -p \"$HOME/.rein\"\n\
+    if \"$1\" service restart >>\"$HOME/.rein/service-install.log\" 2>&1; then exit 0; fi\n\
+    exec \"$1\" service install >>\"$HOME/.rein/service-install.log\" 2>&1\n";
+
+/// Puts `from` at `to` in one rename, through a copy beside `to`, keeping
+/// `from`'s permissions.
+fn replace_binary(from: &Path, to: &Path) -> Result<()> {
+    let name = to
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "reind".to_owned());
+    let temporary = to.with_file_name(format!(".{name}.rein-upgrade"));
+    std::fs::copy(from, &temporary).with_context(|| {
+        format!(
+            "copy {} beside {}, the binary the rein service runs",
+            from.display(),
+            to.display()
+        )
+    })?;
+    if let Err(error) = std::fs::rename(&temporary, to) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("replace {}", to.display()));
+    }
+    Ok(())
+}
+
 impl UpgradeHost for SystemHost {
     fn service_active(&self) -> bool {
         crate::service::is_active()
@@ -488,23 +622,42 @@ impl UpgradeHost for SystemHost {
     }
 
     fn install(&mut self) -> Result<()> {
-        let Some(to) = &self.install_to else {
-            return Ok(());
-        };
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+        if let Some(to) = &self.install_to {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            std::fs::rename(&self.this, to)
+                .with_context(|| format!("move {} to {}", self.this.display(), to.display()))?;
         }
-        std::fs::rename(&self.this, to)
-            .with_context(|| format!("move {} to {}", self.this.display(), to.display()))
+        // The registered service keeps its own binary path, and with it its
+        // unit, arguments and environment: the new reind is put there too.
+        if let Some(service) = &self.service_binary
+            && !crate::service::same_binary(service, &self.binary)
+        {
+            replace_binary(&self.binary, service)?;
+        }
+        Ok(())
     }
 
-    fn start(&mut self) -> Result<()> {
-        self.sh(START_SCRIPT)
+    fn start(&mut self, how: Relaunch) -> Result<()> {
+        match how {
+            Relaunch::Service => self.sh(SERVICE_START_SCRIPT, self.run_binary()),
+            Relaunch::Install => self.sh(START_SCRIPT, self.run_binary()),
+        }
     }
 
-    fn restart(&mut self) -> Result<()> {
-        self.sh(RESTART_SCRIPT)
+    fn restart(&mut self, how: Relaunch) -> Result<()> {
+        match how {
+            Relaunch::Service => self.sh(SERVICE_RESTART_SCRIPT, self.run_binary()),
+            Relaunch::Install => self.sh(RESTART_SCRIPT, self.run_binary()),
+        }
+    }
+
+    fn discard_staged(&mut self) {
+        if self.install_to.is_some() {
+            let _ = std::fs::remove_file(&self.this);
+        }
     }
 }
 
@@ -788,6 +941,7 @@ mod tests {
         active: bool,
         probed: Vec<(SocketAddr, bool)>,
         steps: Vec<&'static str>,
+        relaunched: Vec<Relaunch>,
     }
 
     impl FakeHost {
@@ -818,14 +972,20 @@ mod tests {
             Ok(())
         }
 
-        fn start(&mut self) -> Result<()> {
+        fn start(&mut self, how: Relaunch) -> Result<()> {
             self.steps.push("start");
+            self.relaunched.push(how);
             Ok(())
         }
 
-        fn restart(&mut self) -> Result<()> {
+        fn restart(&mut self, how: Relaunch) -> Result<()> {
             self.steps.push("restart");
+            self.relaunched.push(how);
             Ok(())
+        }
+
+        fn discard_staged(&mut self) {
+            self.steps.push("discard");
         }
     }
 
@@ -841,6 +1001,7 @@ mod tests {
             registered: RegisteredTarget::Runs {
                 binary: "/home/me/.rein/bin/reind".into(),
                 health: health.parse().unwrap(),
+                data_dir: None,
             },
             // The command's own bind, which must not be the one probed.
             standalone_health: "127.0.0.1:47800".parse().unwrap(),
@@ -922,6 +1083,26 @@ mod tests {
             Upgraded::Restarted
         );
         assert_eq!(host.steps, ["probe", "install", "probe", "restart"]);
+        assert_eq!(
+            host.relaunched,
+            [Relaunch::Service],
+            "a registered service restarts as registered, never reinstalled"
+        );
+
+        let standalone = UpdateTarget {
+            registered: RegisteredTarget::NotInstalled,
+            standalone_health: "127.0.0.1:47800".parse().unwrap(),
+        };
+        let mut host = FakeHost::answering(
+            [running("2.6.0", Some(0)), running("2.6.0", Some(0))],
+            false,
+        );
+        upgrade(&mut host, &standalone, "2.7.0").await.unwrap();
+        assert_eq!(
+            host.relaunched,
+            [Relaunch::Install],
+            "no service: set one up"
+        );
     }
 
     #[tokio::test]
@@ -952,8 +1133,9 @@ mod tests {
             [("127.0.0.1:48123".parse().unwrap(), true)],
             "the unit's bind, not the command's"
         );
+        let login = Config::default();
         assert_eq!(
-            daemon_endpoint(&target),
+            daemon_for(&target, &login).0,
             "127.0.0.1:48123".parse().unwrap(),
             "and the pairing is minted for it"
         );
@@ -962,7 +1144,7 @@ mod tests {
             standalone_health: "127.0.0.1:47811".parse().unwrap(),
         };
         assert_eq!(
-            daemon_endpoint(&standalone),
+            daemon_for(&standalone, &login).0,
             "127.0.0.1:47811".parse().unwrap()
         );
     }
@@ -1000,5 +1182,259 @@ mod tests {
                 "replaced": true,
             })
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The service's own bind and data directory, end to end (ADR-142)
+    // -----------------------------------------------------------------------
+
+    /// A daemon's `/healthz` on loopback: its version, idle, or a 503 once it
+    /// no longer listens there (`None`).
+    async fn fake_daemon(
+        version: Option<&str>,
+    ) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(version.map(str::to_owned)));
+        let serving = std::sync::Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let current = serving.lock().unwrap().clone();
+                let response = match current {
+                    Some(version) => {
+                        let body = serde_json::json!({
+                            "status": "ok",
+                            "version": version,
+                            "active_turns": 0,
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    None => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
+                             connection: close\r\n\r\n"
+                        .to_owned(),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (addr, state)
+    }
+
+    /// The person's unit, written by `reind service install` and then edited
+    /// in place to a custom bind: its daemon on `addr`, its data in `data_dir`.
+    fn write_unit(fragment: &Path, binary: &Path, addr: SocketAddr, data_dir: &Path) {
+        let rendered = crate::service::render_systemd_unit(binary, data_dir)
+            .replace("127.0.0.1:47800", &addr.to_string());
+        assert!(
+            rendered.contains(&format!("REIN_BIND={addr}")),
+            "{rendered}"
+        );
+        std::fs::create_dir_all(fragment.parent().unwrap()).unwrap();
+        std::fs::write(fragment, rendered).unwrap();
+    }
+
+    /// The service as `reind update` and `pair --ssh` read it, from the unit
+    /// on disk (no service manager answers here).
+    fn resolve_unit(fragment: &Path, home: &Path) -> UpdateTarget {
+        let run = |_: &crate::service::CommandSpec| -> Result<crate::service::CommandOutput> {
+            bail!("no systemctl in this test")
+        };
+        UpdateTarget {
+            registered: crate::service::systemd_target_from(fragment, home, &run),
+            // The SSH login's own default, which is not where the service runs.
+            standalone_health: "127.0.0.1:47800".parse().unwrap(),
+        }
+    }
+
+    /// A host whose registered service is the unit at `fragment`: restarting
+    /// it brings its daemon back on this reind wherever the unit then says.
+    /// `Relaunch::Install` renders the unit again from the template, as
+    /// `reind service install` does.
+    struct UnitHost {
+        fragment: std::path::PathBuf,
+        home: std::path::PathBuf,
+        binary: std::path::PathBuf,
+        listens: SocketAddr,
+        version: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        relaunched: Vec<Relaunch>,
+    }
+
+    impl UnitHost {
+        fn relaunch(&mut self, how: Relaunch) {
+            self.relaunched.push(how);
+            if how == Relaunch::Install {
+                let data_dir = match resolve_unit(&self.fragment, &self.home).registered {
+                    RegisteredTarget::Runs { data_dir, .. } => data_dir.unwrap(),
+                    other => panic!("{other:?}"),
+                };
+                std::fs::write(
+                    &self.fragment,
+                    crate::service::render_systemd_unit(&self.binary, &data_dir),
+                )
+                .unwrap();
+            }
+            let now = daemon_for(
+                &resolve_unit(&self.fragment, &self.home),
+                &Config::default(),
+            )
+            .0;
+            *self.version.lock().unwrap() =
+                (now == self.listens).then(|| crate::version().to_owned());
+        }
+    }
+
+    impl UpgradeHost for UnitHost {
+        fn service_active(&self) -> bool {
+            true
+        }
+
+        async fn probe(&mut self, addr: SocketAddr, service_active: bool) -> DaemonState {
+            update::daemon_state(addr, service_active).await
+        }
+
+        fn install(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn start(&mut self, how: Relaunch) -> Result<()> {
+            self.relaunch(how);
+            Ok(())
+        }
+
+        fn restart(&mut self, how: Relaunch) -> Result<()> {
+            self.relaunch(how);
+            Ok(())
+        }
+
+        fn discard_staged(&mut self) {}
+    }
+
+    /// The service's unit, with its data folder and a login default apart.
+    struct Service {
+        home: tempfile::TempDir,
+        fragment: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        login: Config,
+    }
+
+    fn service_with_own_data_dir(addr: SocketAddr) -> Service {
+        let home = tempfile::tempdir().unwrap();
+        let fragment = home.path().join(".config/systemd/user/rein.service");
+        let data_dir = home.path().join("srv/rein");
+        write_unit(
+            &fragment,
+            &home.path().join(".rein/bin/reind"),
+            addr,
+            &data_dir,
+        );
+        let login = Config {
+            data_dir: home.path().join(".local/share/rein"),
+            ..Config::default()
+        };
+        Service {
+            home,
+            fragment,
+            data_dir,
+            login,
+        }
+    }
+
+    fn noise_key_in(data_dir: &Path) -> String {
+        let identity =
+            rein_transport::keys::load_or_create(&rein_transport::keys::FileKeyStore::new(
+                Config::with_data_dir(data_dir).transport_identity_path(),
+            ))
+            .unwrap();
+        hex::encode(identity.public().noise_public)
+    }
+
+    fn assert_minted_where_the_service_runs(service: &Service, offer: &SshPairingOffer) {
+        assert!(
+            crate::remote::pairing::read_direct_pairing(&service.data_dir)
+                .unwrap()
+                .is_some(),
+            "the offer is in the folder the running daemon watches"
+        );
+        assert!(
+            crate::remote::pairing::read_direct_pairing(&service.login.data_dir)
+                .unwrap()
+                .is_none(),
+            "never in the SSH login's default folder"
+        );
+        assert_eq!(
+            offer.daemon_key,
+            noise_key_in(&service.data_dir),
+            "under the running daemon's own key"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_upgrade_keeps_the_custom_bind_and_pairs_where_the_service_runs() {
+        let (addr, version) = fake_daemon(Some("0.0.1")).await;
+        let service = service_with_own_data_dir(addr);
+        let unit_before = std::fs::read_to_string(&service.fragment).unwrap();
+        let mut host = UnitHost {
+            fragment: service.fragment.clone(),
+            home: service.home.path().to_path_buf(),
+            binary: service.home.path().join(".rein/bin/reind"),
+            listens: addr,
+            version,
+            relaunched: Vec::new(),
+        };
+        let (fragment, home) = (service.fragment.clone(), service.home.path().to_path_buf());
+        let paired = pair_flow(
+            &service.login,
+            Some("box".into()),
+            &PairScope::ALL,
+            Duration::from_secs(5),
+            Some(&mut host),
+            || resolve_unit(&fragment, &home),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(host.relaunched, [Relaunch::Service]);
+        assert_eq!(
+            std::fs::read_to_string(&service.fragment).unwrap(),
+            unit_before,
+            "the unit, its bind and its data folder are as the person left them"
+        );
+        let Paired::Offer(offer) = paired else {
+            panic!("the restarted daemon answers on its custom port: {paired:?}");
+        };
+        assert_eq!(offer.port, addr.port());
+        assert_minted_where_the_service_runs(&service, &offer);
+    }
+
+    #[tokio::test]
+    async fn a_current_service_is_paired_in_its_own_data_folder() {
+        let (addr, _version) = fake_daemon(Some(crate::version())).await;
+        let service = service_with_own_data_dir(addr);
+        let (fragment, home) = (service.fragment.clone(), service.home.path().to_path_buf());
+        let paired = pair_flow::<UnitHost>(
+            &service.login,
+            None,
+            &PairScope::ALL,
+            Duration::from_secs(5),
+            None,
+            || resolve_unit(&fragment, &home),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let Paired::Offer(offer) = paired else {
+            panic!("{paired:?}");
+        };
+        assert_eq!(offer.port, addr.port());
+        assert_minted_where_the_service_runs(&service, &offer);
     }
 }

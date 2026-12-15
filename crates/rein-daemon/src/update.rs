@@ -3297,6 +3297,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: busy.addr,
+                        data_dir: None,
                     },
                     idle.addr,
                 ),
@@ -3341,6 +3342,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: busy.addr,
+                        data_dir: None,
                     },
                     idle.addr,
                 ),
@@ -3380,6 +3382,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3429,6 +3432,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3504,6 +3508,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3554,6 +3559,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3590,6 +3596,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3635,6 +3642,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3677,6 +3685,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3720,6 +3729,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3914,6 +3924,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
@@ -3980,6 +3991,7 @@ mod tests {
                     crate::service::RegisteredTarget::Runs {
                         binary: current.clone(),
                         health: service.addr,
+                        data_dir: None,
                     },
                     service.addr,
                 ),
