@@ -334,8 +334,9 @@ describe("hosting over a real connection", () => {
     await vi.waitFor(() => {
       const socket = daemon.live();
       expect(socket && socket !== before).toBe(true);
-      expect(daemon.sent.some((sent) => sent.socket === socket && sent.request.type === "host"))
-        .toBe(true);
+      expect(
+        daemon.sent.some((sent) => sent.socket === socket && sent.request.type === "host"),
+      ).toBe(true);
     });
     // A call on the new connection before the computer took this app as its
     // host again touches nothing.
@@ -362,9 +363,7 @@ describe("hosting over a real connection", () => {
     const statuses = await hosting(daemon);
     for (let i = 0; i < 12; i += 1) {
       const callId = daemon.call("t1", OPEN_OP);
-      await vi.waitFor(() =>
-        expect(daemon.replies.at(-1)?.callId).toBe(callId),
-      );
+      await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(callId));
       expect(daemon.replies.at(-1)?.result).toMatchObject({ result: "ok" });
       await dropAndRehost(daemon);
     }
@@ -383,7 +382,7 @@ describe("hosting over a real connection", () => {
     const statuses = await hosting(daemon);
     const callId = daemon.call("t1", OPEN_OP);
     await vi.waitFor(() => expect(daemon.replies.at(-1)?.callId).toBe(callId));
-    const tab = (daemon.replies.at(-1)?.result as { tab?: string }).tab;
+    const tab = (daemon.replies.at(-1)?.result as { tab?: string } | undefined)?.tab;
     // Every path is down for a moment; the encrypted session stays.
     daemon.live()?.status("degraded");
     daemon.live()?.status("online");
