@@ -17,6 +17,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::mpsc;
+use std::time::Instant;
 
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRange, CFRetained,
@@ -27,7 +28,7 @@ use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 
-use super::reader::{self, Ax, AxElement, Failed, Identity, Lookup, Observation, Unread};
+use super::reader::{self, Ax, AxElement, Failed, Identity, Lookup, Observation, OneWalk, Unread};
 use super::select::{self, Bounds, WindowRow};
 use super::text::{self, TextCollector};
 use super::{
@@ -50,6 +51,13 @@ unsafe extern "C" {
         element: *const c_void,
         attribute: *const c_void,
         value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: *const c_void,
+        attribute: *const c_void,
+        index: isize,
+        max_values: isize,
+        values: *mut *const c_void,
     ) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(
         element: *const c_void,
@@ -410,13 +418,50 @@ fn elements(element: &CFType, name: &str) -> Lookup<Vec<CFRetained<CFType>>> {
     Ok(Some(out))
 }
 
-/// The characters a text area shows now, never its whole buffer.
-fn visible_string(element: &CFType) -> Option<String> {
+/// Child `index` of an AX element alone, never the whole list: one
+/// `AXUIElementCopyAttributeValues` for one value. None past the end or on
+/// a failure.
+fn child_at(element: &CFType, index: usize) -> Option<CFRetained<CFType>> {
+    let attribute = CFString::from_static_str("AXChildren");
+    let attribute_raw: *const CFString = &*attribute;
+    let element_raw: *const CFType = element;
+    let mut values: *const c_void = std::ptr::null();
+    // SAFETY: a live element and attribute; on success `values` is a +1
+    // array, owned below.
+    let error = unsafe {
+        AXUIElementCopyAttributeValues(
+            element_raw.cast(),
+            attribute_raw.cast(),
+            isize::try_from(index).ok()?,
+            1,
+            &mut values,
+        )
+    };
+    if error != 0 {
+        return None;
+    }
+    // SAFETY: the copy rule gives us the reference.
+    let values = unsafe { CFRetained::<CFType>::from_raw(NonNull::new(values as *mut CFType)?) };
+    let array = values.downcast_ref::<CFArray>()?;
+    if array.count() < 1 {
+        return None;
+    }
+    // SAFETY: an array of AX elements, alive while we retain the first.
+    let child = unsafe { array.value_at_index(0) } as *mut CFType;
+    NonNull::new(child).map(|child| unsafe { CFRetained::retain(child) })
+}
+
+/// The characters a text area shows now, never its whole buffer; nothing
+/// more is asked once `deadline` passed.
+fn visible_string(element: &CFType, deadline: Instant) -> Option<String> {
     let empty = CFRange {
         location: 0,
         length: 0,
     };
     let range: CFRange = ax_value(element, "AXVisibleCharacterRange", AX_VALUE_CF_RANGE, empty)?;
+    if Instant::now() >= deadline {
+        return None;
+    }
     // SAFETY: AXValueCreate copies the range; the result is +1, owned below.
     let parameter = unsafe {
         let raw = AXValueCreate(AX_VALUE_CF_RANGE, (&range as *const CFRange).cast());
@@ -461,17 +506,12 @@ impl AxElement for Element {
         lookup_string(&self.0, attribute).ok().flatten()
     }
 
-    fn visible_string(&self) -> Option<String> {
-        visible_string(&self.0)
+    fn visible_string(&self, deadline: Instant) -> Option<String> {
+        visible_string(&self.0, deadline)
     }
 
-    fn children(&self, limit: usize) -> Vec<Self> {
-        let mut children = elements(&self.0, "AXChildren")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        children.truncate(limit);
-        children.into_iter().map(Element).collect()
+    fn child(&self, index: usize) -> Option<Self> {
+        child_at(&self.0, index).map(Element)
     }
 }
 
@@ -494,16 +534,19 @@ impl reader::Window for FocusedWindow {
         let title = lookup_string(&self.window, "AXTitle")
             .ok()?
             .and_then(|title| reader::normalize_title(&title));
-        let mut same_title = 0;
-        for other in elements(&self.app, "AXWindows").ok()?.unwrap_or_default() {
-            if window_number(&other) == Some(number) {
-                continue;
-            }
-            let other_title = lookup_string(&other, "AXTitle").ok()?;
-            if title.is_some() && other_title.and_then(|t| reader::normalize_title(&t)) == title {
-                same_title += 1;
-            }
-        }
+        // The app's other windows' titles. A list AX could not give (an
+        // error, or no AXWindows at all) fails the observation: it is never
+        // read as "no other window has this title".
+        let others = elements(&self.app, "AXWindows").map(|windows| {
+            windows.map(|windows| {
+                windows
+                    .iter()
+                    .filter(|other| window_number(other) != Some(number))
+                    .map(|other| lookup_string(other, "AXTitle"))
+                    .collect()
+            })
+        });
+        let same_title = reader::same_title_count(title.as_deref(), others)?;
         Some(Observation {
             identity: Identity {
                 pid: i64::from(element_pid(&self.window)?),
@@ -520,6 +563,9 @@ impl reader::Window for FocusedWindow {
     }
 }
 
+/// The one app-text walk this computer runs at a time.
+static AX_WALK: OneWalk = OneWalk::new();
+
 fn app_text(captured: Identity) -> TextOutcome {
     if accessibility() != Permission::Granted {
         return TextOutcome::NotPermitted;
@@ -527,10 +573,19 @@ fn app_text(captured: Identity) -> TextOutcome {
     let Ok(pid) = i32::try_from(captured.pid) else {
         return TextOutcome::Unavailable;
     };
+    // One walk at a time: a slow app's walk that outlived the last wait
+    // keeps this one from starting a second beside it.
+    let Some(walking) = AX_WALK.begin() else {
+        diagnostics::info(
+            "window capture: the last capture's app text is still being read; no app text",
+        );
+        return TextOutcome::Unavailable;
+    };
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("rein-capture-ax".to_owned())
         .spawn(move || {
+            let _walking = walking;
             // SAFETY: plain AX calls; each returned object is owned below.
             let app = unsafe {
                 let system = AXUIElementCreateSystemWide();

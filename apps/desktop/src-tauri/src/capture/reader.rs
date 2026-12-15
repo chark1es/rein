@@ -19,9 +19,19 @@
 //!   classification failed or timed out, gives nothing, and neither does
 //!   anything under it. A whole value is read only from a control positively
 //!   identified as a short field; a document gives only what it shows.
+//!
+//! The walk keeps to its deadline: children are fetched and classified one
+//! at a time, as the walk reaches them, and the deadline is checked between
+//! native calls, so a long list of slow elements stops the walk when the
+//! wait for it ends ([`walk`]). One walk runs at a time per platform
+//! ([`OneWalk`]).
 
 // Linux has no app-text reader; macOS and Windows each use their own half.
 #![allow(dead_code)]
+
+use std::cell::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use super::text::{AppText, TextCollector};
 
@@ -52,55 +62,105 @@ pub enum Kind {
     Other,
 }
 
-/// The walker's view of one element.
+/// The walker's view of one element. Making one asks the OS nothing more;
+/// each method below is its own native call or calls, made only when the
+/// walk gets there.
+///
+/// `kind` and `labels` make several calls each and ask `collector` between
+/// them whether the walk may go on ([`TextCollector::alive`]); `visible`
+/// stops its calls at `deadline`.
 pub trait Node: Sized {
-    fn kind(&self) -> Kind;
+    /// Classifies the element (asked once by the walk). A classification
+    /// cut short by the deadline is [`Kind::Unknown`].
+    fn kind(&self, collector: &mut TextCollector) -> Kind;
     /// Names, titles and descriptions; read only once `kind` allows it.
-    fn labels(&self) -> Vec<String>;
+    fn labels(&self, collector: &mut TextCollector) -> Vec<String>;
     /// A [`Kind::Field`]'s whole value.
     fn value(&self) -> Option<String>;
-    /// What a [`Kind::Document`] shows, at most `room` characters.
-    fn visible(&self, room: usize) -> Vec<String>;
-    /// At most `limit` children, in order.
-    fn children(&self, limit: usize) -> Vec<Self>;
+    /// What a [`Kind::Document`] shows, at most `room` characters, asking
+    /// nothing more once `deadline` passed.
+    fn visible(&self, room: usize, deadline: Instant) -> Vec<String>;
+    /// The first child; None when there is none or it could not be read.
+    fn first_child(&self) -> Option<Self>;
+    /// The child after `previous`, which is child `index - 1`; None at the
+    /// end or when it could not be read.
+    fn next_child(&self, previous: &Self, index: usize) -> Option<Self>;
 }
 
 /// Walks `node` and what is under it into `collector`, classifying each
-/// element before reading it.
+/// element before reading it. Each child is fetched and classified only when
+/// the walk reaches it, and the deadline is checked before every native
+/// call, so nothing is asked of the app once the wait for the text is over.
 pub fn walk<N: Node>(node: &N, depth: usize, collector: &mut TextCollector) {
     if !collector.visit() {
         return;
     }
-    let kind = node.kind();
+    let kind = node.kind(collector);
     if matches!(kind, Kind::Secure | Kind::Unknown) {
         // Nothing of it, and nothing under it: a secure field's children
         // are its label and its characters.
         return;
     }
-    for label in node.labels() {
+    if !collector.alive() {
+        return;
+    }
+    for label in node.labels(collector) {
         collector.push(&label);
     }
     match kind {
-        Kind::Document => {
-            for shown in node.visible(collector.room()) {
+        Kind::Document if collector.alive() => {
+            for shown in node.visible(collector.room(), collector.deadline()) {
                 collector.push(&shown);
             }
         }
-        Kind::Field => {
+        Kind::Field if collector.alive() => {
             if let Some(value) = node.value() {
                 collector.push(&value);
             }
         }
-        Kind::Other | Kind::Secure | Kind::Unknown => {}
+        _ => {}
     }
-    if depth >= super::text::MAX_DEPTH || collector.done() {
+    if depth >= super::text::MAX_DEPTH || !collector.alive() {
         return;
     }
-    for child in node.children(collector.nodes_left()) {
-        if collector.done() {
+    let mut index = 0;
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        walk(&current, depth + 1, collector);
+        if !collector.alive() {
             return;
         }
-        walk(&child, depth + 1, collector);
+        index += 1;
+        child = node.next_child(&current, index);
+    }
+}
+
+/// At most one app-text walk at a time, per platform: a capture that comes
+/// while the last one's walk is still running (a slow app past its wait)
+/// reads no app text rather than start a second walk beside it.
+pub struct OneWalk(AtomicBool);
+
+/// The running walk's hold on its [`OneWalk`]; the next may start once it
+/// is dropped (the walk ended, however it ended).
+pub struct Walking(&'static OneWalk);
+
+impl OneWalk {
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// The hold for a new walk, or None while another is running.
+    pub fn begin(&'static self) -> Option<Walking> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Walking(self))
+    }
+}
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
     }
 }
 
@@ -138,48 +198,63 @@ pub trait AxElement: Sized {
     /// A string attribute (`AXTitle`, `AXDescription`, `AXValue`); a failed
     /// lookup is `None`.
     fn string(&self, attribute: &str) -> Option<String>;
-    /// `AXStringForRange` over `AXVisibleCharacterRange`.
-    fn visible_string(&self) -> Option<String>;
-    /// At most `limit` children, in order.
-    fn children(&self, limit: usize) -> Vec<Self>;
+    /// `AXStringForRange` over `AXVisibleCharacterRange`; asks nothing
+    /// more once `deadline` passed.
+    fn visible_string(&self, deadline: Instant) -> Option<String>;
+    /// Child `index` alone (`AXUIElementCopyAttributeValues` for one value),
+    /// never the whole list; None past the end or on a failure.
+    fn child(&self, index: usize) -> Option<Self>;
 }
 
-/// An [`AxElement`] as the walker sees it, classified once.
+/// An [`AxElement`] as the walker sees it, classified once, when the walk
+/// first asks.
 pub struct Ax<E> {
     element: E,
-    role: Lookup<String>,
-    kind: Kind,
+    classified: OnceCell<(Lookup<String>, Kind)>,
 }
 
 impl<E: AxElement> Ax<E> {
     pub fn new(element: E) -> Self {
-        let role = element.role();
-        // The subrole is asked only once the role is known.
-        let kind = match &role {
-            Ok(Some(_)) => classify_ax(&role, &element.subrole()),
-            _ => Kind::Unknown,
-        };
         Self {
             element,
-            role,
-            kind,
+            classified: OnceCell::new(),
         }
+    }
+
+    fn classify(&self, collector: &mut TextCollector) -> (Lookup<String>, Kind) {
+        let role = self.element.role();
+        // The subrole is asked only once the role is known, and only
+        // while the walk may go on.
+        let kind = match &role {
+            Ok(Some(_)) if collector.alive() => classify_ax(&role, &self.element.subrole()),
+            _ => Kind::Unknown,
+        };
+        (role, kind)
     }
 }
 
 impl<E: AxElement> Node for Ax<E> {
-    fn kind(&self) -> Kind {
-        self.kind
+    fn kind(&self, collector: &mut TextCollector) -> Kind {
+        if let Some((_, kind)) = self.classified.get() {
+            return *kind;
+        }
+        let classified = self.classify(collector);
+        self.classified.get_or_init(|| classified).1
     }
 
-    fn labels(&self) -> Vec<String> {
-        let mut labels: Vec<String> = ["AXTitle", "AXDescription"]
-            .into_iter()
-            .filter_map(|name| self.element.string(name))
-            .collect();
+    fn labels(&self, collector: &mut TextCollector) -> Vec<String> {
+        let mut labels = Vec::new();
+        for name in ["AXTitle", "AXDescription"] {
+            if !collector.alive() {
+                return labels;
+            }
+            labels.extend(self.element.string(name));
+        }
         // Static text has no title: its value is its label, as a UI
         // Automation element's name is.
-        if matches!(&self.role, Ok(Some(role)) if role == AX_STATIC_TEXT) {
+        let is_static =
+            matches!(self.classified.get(), Some((Ok(Some(role)), _)) if role == AX_STATIC_TEXT);
+        if is_static && collector.alive() {
             labels.extend(self.element.string("AXValue"));
         }
         labels
@@ -189,16 +264,16 @@ impl<E: AxElement> Node for Ax<E> {
         self.element.string("AXValue")
     }
 
-    fn visible(&self, _room: usize) -> Vec<String> {
-        self.element.visible_string().into_iter().collect()
+    fn visible(&self, _room: usize, deadline: Instant) -> Vec<String> {
+        self.element.visible_string(deadline).into_iter().collect()
     }
 
-    fn children(&self, limit: usize) -> Vec<Self> {
-        self.element
-            .children(limit)
-            .into_iter()
-            .map(Ax::new)
-            .collect()
+    fn first_child(&self) -> Option<Self> {
+        self.element.child(0).map(Ax::new)
+    }
+
+    fn next_child(&self, _previous: &Self, index: usize) -> Option<Self> {
+        self.element.child(index).map(Ax::new)
     }
 }
 
@@ -243,43 +318,50 @@ pub trait UiaElement: Sized {
     fn name(&self) -> Option<String>;
     /// ValuePattern's value.
     fn value(&self) -> Option<String>;
-    /// TextPattern's visible ranges, at most `room` characters each.
-    fn visible_ranges(&self, room: usize) -> Vec<String>;
-    /// At most `limit` children, in order.
-    fn children(&self, limit: usize) -> Vec<Self>;
+    /// TextPattern's visible ranges, at most `room` characters each; asks
+    /// nothing more once `deadline` passed.
+    fn visible_ranges(&self, room: usize, deadline: Instant) -> Vec<String>;
+    /// The first child (`GetFirstChildElement`); None when there is none or
+    /// on a failure.
+    fn first_child(&self) -> Option<Self>;
+    /// The next sibling (`GetNextSiblingElement`); None at the end or on a
+    /// failure.
+    fn next_sibling(&self) -> Option<Self>;
 }
 
-/// A [`UiaElement`] as the walker sees it, classified once.
+/// A [`UiaElement`] as the walker sees it, classified when the walk asks.
 pub struct Uia<E> {
     element: E,
-    kind: Kind,
 }
 
 impl<E: UiaElement> Uia<E> {
     pub fn new(element: E) -> Self {
-        // Asked in order and only as far as needed: a password field is not
-        // asked anything else.
-        let password = element.is_password();
-        let kind = if password != Ok(Some(false)) {
-            classify_uia(&password, &Ok(None), &Ok(None))
-        } else {
-            let document = element.has_text_pattern();
-            if document != Ok(None) {
-                classify_uia(&password, &document, &Ok(None))
-            } else {
-                classify_uia(&password, &document, &element.control_type())
-            }
-        };
-        Self { element, kind }
+        Self { element }
     }
 }
 
 impl<E: UiaElement> Node for Uia<E> {
-    fn kind(&self) -> Kind {
-        self.kind
+    fn kind(&self, collector: &mut TextCollector) -> Kind {
+        // Asked in order and only as far as needed: a password field is not
+        // asked anything else, and nothing is asked once the walk is over.
+        let password = self.element.is_password();
+        if password != Ok(Some(false)) {
+            return classify_uia(&password, &Ok(None), &Ok(None));
+        }
+        if !collector.alive() {
+            return Kind::Unknown;
+        }
+        let document = self.element.has_text_pattern();
+        if document != Ok(None) {
+            return classify_uia(&password, &document, &Ok(None));
+        }
+        if !collector.alive() {
+            return Kind::Unknown;
+        }
+        classify_uia(&password, &document, &self.element.control_type())
     }
 
-    fn labels(&self) -> Vec<String> {
+    fn labels(&self, _collector: &mut TextCollector) -> Vec<String> {
         self.element.name().into_iter().collect()
     }
 
@@ -287,16 +369,16 @@ impl<E: UiaElement> Node for Uia<E> {
         self.element.value()
     }
 
-    fn visible(&self, room: usize) -> Vec<String> {
-        self.element.visible_ranges(room)
+    fn visible(&self, room: usize, deadline: Instant) -> Vec<String> {
+        self.element.visible_ranges(room, deadline)
     }
 
-    fn children(&self, limit: usize) -> Vec<Self> {
-        self.element
-            .children(limit)
-            .into_iter()
-            .map(Uia::new)
-            .collect()
+    fn first_child(&self) -> Option<Self> {
+        self.element.first_child().map(Uia::new)
+    }
+
+    fn next_child(&self, previous: &Self, _index: usize) -> Option<Self> {
+        previous.element.next_sibling().map(Uia::new)
     }
 }
 
@@ -342,6 +424,24 @@ pub fn normalize_title(raw: &str) -> Option<String> {
         out.push_str(&word);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// How many of the app's other windows bear `title`, from their titles as
+/// the OS listed them. None when the list could not be read, or one of its
+/// titles could not: an unavailable list is a failed observation, never "no
+/// duplicates". With no title there is nothing to compare (and
+/// [`same_window`] refuses a window without one).
+pub fn same_title_count(title: Option<&str>, others: Lookup<Vec<Lookup<String>>>) -> Option<usize> {
+    let Some(title) = title else {
+        return Some(0);
+    };
+    let mut found = 0;
+    for other in others.ok()?? {
+        if other.ok()?.as_deref().and_then(normalize_title).as_deref() == Some(title) {
+            found += 1;
+        }
+    }
+    Some(found)
 }
 
 /// Whether text read from the window `seen` describes may sit beside the
@@ -448,7 +548,7 @@ mod tests {
             self.value = Some(value.to_owned());
             self
         }
-        fn child(mut self, child: FakeAx) -> Self {
+        fn with_child(mut self, child: FakeAx) -> Self {
             self.children.push(child);
             self
         }
@@ -474,11 +574,11 @@ mod tests {
                 _ => None,
             }
         }
-        fn visible_string(&self) -> Option<String> {
+        fn visible_string(&self, _deadline: Instant) -> Option<String> {
             self.read(&self.visible)
         }
-        fn children(&self, limit: usize) -> Vec<Self> {
-            self.children.iter().take(limit).cloned().collect()
+        fn child(&self, index: usize) -> Option<Self> {
+            self.children.get(index).cloned()
         }
     }
 
@@ -493,13 +593,13 @@ mod tests {
         let reads = Reads::default();
         let root = FakeAx::new(&reads, Ok(Some("AXWindow")))
             .title("Notes")
-            .child(
+            .with_child(
                 FakeAx::new(&reads, Err(Failed))
                     .title("Password")
                     .value("hunter2")
-                    .child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("inner")),
+                    .with_child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("inner")),
             )
-            .child(FakeAx::new(&reads, Ok(None)).value("no role"));
+            .with_child(FakeAx::new(&reads, Ok(None)).value("no role"));
         assert_eq!(walk_ax(root), "Notes");
         assert_eq!(*reads.borrow(), vec!["Notes".to_owned()]);
     }
@@ -509,7 +609,7 @@ mod tests {
         let reads = Reads::default();
         let mut field = FakeAx::new(&reads, Ok(Some("AXTextField"))).value("hunter2");
         field.subrole = Err(Failed);
-        let root = FakeAx::new(&reads, Ok(Some("AXWindow"))).child(field);
+        let root = FakeAx::new(&reads, Ok(Some("AXWindow"))).with_child(field);
         assert_eq!(walk_ax(root), "");
         assert!(reads.borrow().is_empty());
     }
@@ -520,15 +620,15 @@ mod tests {
         let mut by_subrole = FakeAx::new(&reads, Ok(Some("AXTextField")))
             .title("Password")
             .value("hunter2")
-            .child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("Password label"));
+            .with_child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("Password label"));
         by_subrole.subrole = Ok(Some(AX_SECURE.to_owned()));
         let by_role = FakeAx::new(&reads, Ok(Some(AX_SECURE)))
             .title("PIN")
-            .child(FakeAx::new(&reads, Ok(Some("AXButton"))).title("Show PIN"));
+            .with_child(FakeAx::new(&reads, Ok(Some("AXButton"))).title("Show PIN"));
         let root = FakeAx::new(&reads, Ok(Some("AXWindow")))
             .title("Sign in")
-            .child(by_subrole)
-            .child(by_role);
+            .with_child(by_subrole)
+            .with_child(by_role);
         assert_eq!(walk_ax(root), "Sign in");
         assert_eq!(*reads.borrow(), vec!["Sign in".to_owned()]);
     }
@@ -539,10 +639,10 @@ mod tests {
         let mut area = FakeAx::new(&reads, Ok(Some(AX_TEXT_AREA))).value("whole buffer");
         area.visible = Some("shown lines".to_owned());
         let root = FakeAx::new(&reads, Ok(Some("AXWindow")))
-            .child(FakeAx::new(&reads, Ok(Some("AXTextField"))).value("search"))
-            .child(FakeAx::new(&reads, Ok(Some("AXSlider"))).value("42"))
-            .child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("Hello"))
-            .child(area);
+            .with_child(FakeAx::new(&reads, Ok(Some("AXTextField"))).value("search"))
+            .with_child(FakeAx::new(&reads, Ok(Some("AXSlider"))).value("42"))
+            .with_child(FakeAx::new(&reads, Ok(Some("AXStaticText"))).value("Hello"))
+            .with_child(area);
         assert_eq!(walk_ax(root), "search\nHello\nshown lines");
         assert!(!reads.borrow().contains(&"whole buffer".to_owned()));
         assert!(!reads.borrow().contains(&"42".to_owned()));
@@ -557,6 +657,8 @@ mod tests {
         value: Option<String>,
         visible: Vec<String>,
         children: Vec<FakeUia>,
+        /// Its parent's children and its place among them, once fetched.
+        siblings: Option<(Rc<Vec<FakeUia>>, usize)>,
         reads: Reads,
     }
 
@@ -570,6 +672,7 @@ mod tests {
                 value: None,
                 visible: Vec::new(),
                 children: Vec::new(),
+                siblings: None,
                 reads: reads.clone(),
             }
         }
@@ -581,7 +684,7 @@ mod tests {
             self.value = Some(value.to_owned());
             self
         }
-        fn child(mut self, child: FakeUia) -> Self {
+        fn with_child(mut self, child: FakeUia) -> Self {
             self.children.push(child);
             self
         }
@@ -609,12 +712,21 @@ mod tests {
         fn value(&self) -> Option<String> {
             self.read(&self.value)
         }
-        fn visible_ranges(&self, _room: usize) -> Vec<String> {
+        fn visible_ranges(&self, _room: usize, _deadline: Instant) -> Vec<String> {
             self.reads.borrow_mut().extend(self.visible.clone());
             self.visible.clone()
         }
-        fn children(&self, limit: usize) -> Vec<Self> {
-            self.children.iter().take(limit).cloned().collect()
+        fn first_child(&self) -> Option<Self> {
+            let all = Rc::new(self.children.clone());
+            let mut first = all.first()?.clone();
+            first.siblings = Some((all, 0));
+            Some(first)
+        }
+        fn next_sibling(&self) -> Option<Self> {
+            let (all, at) = self.siblings.as_ref()?;
+            let mut next = all.get(at + 1)?.clone();
+            next.siblings = Some((all.clone(), at + 1));
+            Some(next)
         }
     }
 
@@ -634,7 +746,7 @@ mod tests {
             .name("Editor")
             .value("the whole buffer, scrollback and all");
         editor.text_pattern = Err(Failed);
-        let root = FakeUia::new(&reads, WINDOW).name("Code").child(editor);
+        let root = FakeUia::new(&reads, WINDOW).name("Code").with_child(editor);
         assert_eq!(walk_uia(root), "Code");
         assert_eq!(*reads.borrow(), vec!["Code".to_owned()]);
     }
@@ -645,17 +757,17 @@ mod tests {
         let mut secret = FakeUia::new(&reads, UIA_EDIT)
             .name("Password")
             .value("hunter2")
-            .child(FakeUia::new(&reads, TEXT).name("Password hint: dog"));
+            .with_child(FakeUia::new(&reads, TEXT).name("Password hint: dog"));
         secret.password = Ok(Some(true));
         let mut unsure = FakeUia::new(&reads, UIA_EDIT)
             .name("PIN")
             .value("1234")
-            .child(FakeUia::new(&reads, TEXT).name("PIN hint"));
+            .with_child(FakeUia::new(&reads, TEXT).name("PIN hint"));
         unsure.password = Err(Failed);
         let root = FakeUia::new(&reads, WINDOW)
             .name("Sign in")
-            .child(secret)
-            .child(unsure);
+            .with_child(secret)
+            .with_child(unsure);
         assert_eq!(walk_uia(root), "Sign in");
         assert_eq!(*reads.borrow(), vec!["Sign in".to_owned()]);
     }
@@ -665,7 +777,7 @@ mod tests {
         let reads = Reads::default();
         let mut odd = FakeUia::new(&reads, UIA_EDIT).name("Odd").value("value");
         odd.control = Err(Failed);
-        let root = FakeUia::new(&reads, WINDOW).child(odd);
+        let root = FakeUia::new(&reads, WINDOW).with_child(odd);
         assert_eq!(walk_uia(root), "");
         assert!(reads.borrow().is_empty());
     }
@@ -677,16 +789,237 @@ mod tests {
         document.text_pattern = Ok(Some(()));
         document.visible = vec!["visible line".to_owned()];
         let root = FakeUia::new(&reads, WINDOW)
-            .child(
+            .with_child(
                 FakeUia::new(&reads, UIA_EDIT)
                     .name("To")
                     .value("ann@example.com"),
             )
-            .child(FakeUia::new(&reads, 50_015).name("Volume").value("80"))
-            .child(document);
+            .with_child(FakeUia::new(&reads, 50_015).name("Volume").value("80"))
+            .with_child(document);
         assert_eq!(walk_uia(root), "To\nann@example.com\nVolume\nvisible line");
         assert!(!reads.borrow().contains(&"whole document".to_owned()));
         assert!(!reads.borrow().contains(&"80".to_owned()));
+    }
+
+    // -- The deadline -------------------------------------------------------
+
+    /// Every native call a fake reader got, in order.
+    type Calls = Rc<RefCell<Vec<String>>>;
+
+    /// A deadline the first child's first call uses up.
+    const BUDGET: Duration = Duration::from_millis(30);
+    const SLOW: Duration = Duration::from_millis(80);
+
+    /// An AX element that records each call; `slow` sleeps through the
+    /// budget on its role lookup.
+    #[derive(Clone)]
+    struct CountingAx {
+        name: String,
+        role: &'static str,
+        slow: bool,
+        children: usize,
+        calls: Calls,
+    }
+
+    impl CountingAx {
+        fn note(&self, call: &str) {
+            self.calls
+                .borrow_mut()
+                .push(format!("{}:{call}", self.name));
+        }
+    }
+
+    impl AxElement for CountingAx {
+        fn role(&self) -> Lookup<String> {
+            self.note("role");
+            if self.slow {
+                std::thread::sleep(SLOW);
+            }
+            Ok(Some(self.role.to_owned()))
+        }
+        fn subrole(&self) -> Lookup<String> {
+            self.note("subrole");
+            Ok(None)
+        }
+        fn string(&self, attribute: &str) -> Option<String> {
+            self.note(attribute);
+            Some(format!("{} {attribute}", self.name))
+        }
+        fn visible_string(&self, _deadline: Instant) -> Option<String> {
+            self.note("visible");
+            None
+        }
+        fn child(&self, index: usize) -> Option<Self> {
+            self.note(&format!("child {index}"));
+            (index < self.children).then(|| CountingAx {
+                name: format!("{}.{index}", self.name),
+                role: "AXStaticText",
+                slow: self.name == "root" && index == 0,
+                children: 0,
+                calls: self.calls.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_ax_walk_asks_nothing_more_once_the_first_child_used_up_the_budget() {
+        let calls = Calls::default();
+        let root = CountingAx {
+            name: "root".to_owned(),
+            role: "AXWindow",
+            slow: false,
+            children: 5_000,
+            calls: calls.clone(),
+        };
+        let mut collector = TextCollector::new(10_000, 10_000, Instant::now() + BUDGET);
+        walk(&Ax::new(root), 0, &mut collector);
+        let text = collector.finish();
+        assert!(text.timed_out);
+        let calls = calls.borrow();
+        let slow = calls.iter().position(|call| call == "root.0:role").unwrap();
+        // Nothing after the call that ran past the deadline: not its subrole
+        // or labels, no sibling fetched, none classified.
+        assert_eq!(calls.len(), slow + 1, "calls after the deadline: {calls:?}");
+        assert_eq!(
+            calls.iter().filter(|call| call.contains("child")).count(),
+            1
+        );
+    }
+
+    /// A UI Automation element that records each call; the first child
+    /// sleeps through the budget on its password lookup.
+    #[derive(Clone)]
+    struct CountingUia {
+        name: String,
+        index: usize,
+        slow: bool,
+        siblings: usize,
+        children: usize,
+        calls: Calls,
+    }
+
+    impl CountingUia {
+        fn note(&self, call: &str) {
+            self.calls
+                .borrow_mut()
+                .push(format!("{}:{call}", self.name));
+        }
+        fn sibling(&self, index: usize) -> Self {
+            CountingUia {
+                name: format!("child {index}"),
+                index,
+                slow: index == 0,
+                siblings: self.children.max(self.siblings),
+                children: 0,
+                calls: self.calls.clone(),
+            }
+        }
+    }
+
+    impl UiaElement for CountingUia {
+        fn is_password(&self) -> Lookup<bool> {
+            self.note("password");
+            if self.slow {
+                std::thread::sleep(SLOW);
+            }
+            Ok(Some(false))
+        }
+        fn has_text_pattern(&self) -> Lookup<()> {
+            self.note("text pattern");
+            Ok(None)
+        }
+        fn control_type(&self) -> Lookup<i32> {
+            self.note("control type");
+            Ok(Some(TEXT))
+        }
+        fn name(&self) -> Option<String> {
+            self.note("name");
+            Some(self.name.clone())
+        }
+        fn value(&self) -> Option<String> {
+            self.note("value");
+            None
+        }
+        fn visible_ranges(&self, _room: usize, _deadline: Instant) -> Vec<String> {
+            self.note("visible");
+            Vec::new()
+        }
+        fn first_child(&self) -> Option<Self> {
+            self.note("first child");
+            (self.children > 0).then(|| self.sibling(0))
+        }
+        fn next_sibling(&self) -> Option<Self> {
+            self.note("next sibling");
+            (self.index + 1 < self.siblings).then(|| self.sibling(self.index + 1))
+        }
+    }
+
+    #[test]
+    fn a_uia_walk_asks_nothing_more_once_the_first_child_used_up_the_budget() {
+        let calls = Calls::default();
+        let root = CountingUia {
+            name: "root".to_owned(),
+            index: 0,
+            slow: false,
+            siblings: 1,
+            children: 5_000,
+            calls: calls.clone(),
+        };
+        let mut collector = TextCollector::new(10_000, 10_000, Instant::now() + BUDGET);
+        walk(&Uia::new(root), 0, &mut collector);
+        assert!(collector.finish().timed_out);
+        let calls = calls.borrow();
+        let slow = calls
+            .iter()
+            .position(|call| call == "child 0:password")
+            .unwrap();
+        assert_eq!(calls.len(), slow + 1, "calls after the deadline: {calls:?}");
+        assert!(!calls.iter().any(|call| call.contains("next sibling")));
+    }
+
+    #[test]
+    fn only_one_walk_runs_at_a_time() {
+        static ONE: OneWalk = OneWalk::new();
+        let first = ONE.begin().expect("the first walk starts");
+        // A second capture while the first walk still runs reads no text.
+        assert!(ONE.begin().is_none());
+        assert!(ONE.begin().is_none());
+        drop(first);
+        // Once it ended, however it ended, the next one may start.
+        let again = ONE.begin();
+        assert!(again.is_some());
+        drop(again);
+        let moved = ONE.begin().unwrap();
+        std::thread::spawn(move || drop(moved)).join().unwrap();
+        assert!(ONE.begin().is_some());
+    }
+
+    #[test]
+    fn an_unavailable_window_list_is_a_failed_observation_not_no_duplicates() {
+        let title = Some("Mail — Inbox");
+        // Read, and no other window bears the title.
+        assert_eq!(same_title_count(title, Ok(Some(Vec::new()))), Some(0));
+        assert_eq!(
+            same_title_count(
+                title,
+                Ok(Some(vec![Ok(Some("Notes".to_owned())), Ok(None)]))
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            same_title_count(
+                title,
+                Ok(Some(vec![Ok(Some(" Mail \u{200B}— Inbox".to_owned()))]))
+            ),
+            Some(1)
+        );
+        // Not read: the list failed, is missing, or one title failed.
+        assert_eq!(same_title_count(title, Err(Failed)), None);
+        assert_eq!(same_title_count(title, Ok(None)), None);
+        assert_eq!(
+            same_title_count(title, Ok(Some(vec![Ok(None), Err(Failed)]))),
+            None
+        );
     }
 
     // -- The window -------------------------------------------------------
@@ -748,7 +1081,7 @@ mod tests {
     fn tree(reads: &Reads) -> FakeUia {
         FakeUia::new(reads, WINDOW)
             .name("Inbox")
-            .child(FakeUia::new(reads, TEXT).name("Private message"))
+            .with_child(FakeUia::new(reads, TEXT).name("Private message"))
     }
 
     #[test]

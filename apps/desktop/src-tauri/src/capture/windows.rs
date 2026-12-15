@@ -42,7 +42,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::image::{self, Rect};
-use super::reader::{Identity, Observation, normalize_title};
+use super::reader::{
+    Failed, Identity, Lookup, Observation, OneWalk, normalize_title, same_title_count,
+};
 use super::select::{self, Bounds, Foreground};
 use super::text;
 use super::{
@@ -106,40 +108,37 @@ fn owner_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Counts the app's other visible top-level windows with `title`.
-fn windows_titled(hwnd: HWND, pid: u32, title: &str) -> usize {
-    struct Search<'a> {
+/// The titles of the app's other visible top-level windows. `Err` when the
+/// enumeration failed: that is a failed observation, never "no other
+/// window" (`reader::same_title_count`).
+fn other_titles(hwnd: HWND, pid: u32) -> Lookup<Vec<Lookup<String>>> {
+    struct Search {
         hwnd: HWND,
         pid: u32,
-        title: &'a str,
-        found: usize,
+        titles: Vec<Lookup<String>>,
     }
     unsafe extern "system" fn each(window: HWND, data: LPARAM) -> i32 {
         // SAFETY: `data` is the `Search` below, alive for the whole call.
-        let search = unsafe { &mut *(data as *mut Search<'_>) };
+        let search = unsafe { &mut *(data as *mut Search) };
         // SAFETY: plain queries of a window handle Windows just gave us.
         let visible = unsafe { IsWindowVisible(window) } != 0;
-        if window != search.hwnd
-            && visible
-            && owner_pid(window) == search.pid
-            && raw_title(window)
-                .and_then(|raw| normalize_title(&raw))
-                .as_deref()
-                == Some(search.title)
-        {
-            search.found += 1;
+        if window != search.hwnd && visible && owner_pid(window) == search.pid {
+            search.titles.push(Ok(raw_title(window)));
         }
         1
     }
     let mut search = Search {
         hwnd,
         pid,
-        title,
-        found: 0,
+        titles: Vec::new(),
     };
-    // SAFETY: the callback reads `search` only during this call.
-    unsafe { EnumWindows(Some(each), (&mut search as *mut Search<'_>) as LPARAM) };
-    search.found
+    // SAFETY: the callback reads `search` only during this call. The
+    // callback never stops the enumeration, so 0 means it failed.
+    let enumerated = unsafe { EnumWindows(Some(each), (&mut search as *mut Search) as LPARAM) };
+    if enumerated == 0 {
+        return Err(Failed);
+    }
+    Ok(Some(search.titles))
 }
 
 /// Who the window is now, for `reader::same_window`. None when it is gone
@@ -152,9 +151,10 @@ fn observe(hwnd: HWND) -> Option<Observation> {
     let pid = owner_pid(hwnd);
     let (window, _) = bounds(hwnd)?;
     let title = raw_title(hwnd).and_then(|raw| normalize_title(&raw));
-    let same_title = title
-        .as_deref()
-        .map_or(0, |title| windows_titled(hwnd, pid, title));
+    let same_title = match title {
+        Some(_) => same_title_count(title.as_deref(), other_titles(hwnd, pid))?,
+        None => 0,
+    };
     Some(Observation {
         identity: Identity {
             pid: i64::from(pid),
@@ -407,11 +407,23 @@ pub fn capture(include_text: bool) -> Result<RawCapture, CaptureError> {
     })
 }
 
+/// The one app-text walk this computer runs at a time.
+static UIA_WALK: OneWalk = OneWalk::new();
+
 fn app_text(hwnd: isize, captured: Identity) -> TextOutcome {
+    // One walk at a time: a slow app's walk that outlived the last wait
+    // keeps this one from starting a second beside it.
+    let Some(walking) = UIA_WALK.begin() else {
+        diagnostics::info(
+            "window capture: the last capture's app text is still being read; no app text",
+        );
+        return TextOutcome::Unavailable;
+    };
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("rein-capture-uia".to_owned())
         .spawn(move || {
+            let _walking = walking;
             let _ = sender.send(uia::read(hwnd, &captured));
         });
     if spawned.is_err() {
@@ -442,6 +454,8 @@ mod uia {
         UIA_TextPatternId, UIA_ValuePatternId,
     };
     use windows::core::{HRESULT, Interface};
+
+    use std::time::Instant;
 
     use super::super::reader::{
         self, Failed, Identity, Lookup, Observation, Uia, UiaElement, Unread,
@@ -511,7 +525,7 @@ mod uia {
             }
         }
 
-        fn visible_ranges(&self, room: usize) -> Vec<String> {
+        fn visible_ranges(&self, room: usize, deadline: Instant) -> Vec<String> {
             let Ok(Some(document)) = self.text_pattern() else {
                 return Vec::new();
             };
@@ -523,6 +537,9 @@ mod uia {
                     return out;
                 };
                 for index in 0..ranges.Length().unwrap_or(0) {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     if let Ok(body) = ranges
                         .GetElement(index)
                         .and_then(|range| range.GetText(room))
@@ -534,24 +551,22 @@ mod uia {
             out
         }
 
-        fn children(&self, limit: usize) -> Vec<Self> {
-            let mut out = Vec::new();
-            // SAFETY: COM calls on live interfaces; the walk stops at the
-            // first failure.
-            unsafe {
-                let mut child = self.walker.GetFirstChildElement(&self.element).ok();
-                while let Some(current) = child {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    child = self.walker.GetNextSiblingElement(&current).ok();
-                    out.push(Element {
-                        element: current,
-                        walker: self.walker.clone(),
-                    });
-                }
-            }
-            out
+        fn first_child(&self) -> Option<Self> {
+            // SAFETY: a COM call on live interfaces; a failure ends the list.
+            let element = unsafe { self.walker.GetFirstChildElement(&self.element) }.ok()?;
+            Some(Element {
+                element,
+                walker: self.walker.clone(),
+            })
+        }
+
+        fn next_sibling(&self) -> Option<Self> {
+            // SAFETY: a COM call on live interfaces; a failure ends the list.
+            let element = unsafe { self.walker.GetNextSiblingElement(&self.element) }.ok()?;
+            Some(Element {
+                element,
+                walker: self.walker.clone(),
+            })
         }
     }
 

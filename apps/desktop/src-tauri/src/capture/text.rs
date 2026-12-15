@@ -76,18 +76,28 @@ impl TextCollector {
         self.max_chars.saturating_sub(self.chars)
     }
 
-    /// How many more nodes the walk may visit.
-    pub fn nodes_left(&self) -> usize {
-        self.max_nodes.saturating_sub(self.nodes)
+    /// When the walk must stop, for readers that loop over native calls.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
-    /// Counts one node; false when the walk must stop before reading it.
-    pub fn visit(&mut self) -> bool {
+    /// Whether the walk may make its next accessibility call: no budget ran
+    /// out and the deadline has not passed. Asked between native calls, so
+    /// a slow app never keeps the walk going past its deadline.
+    pub fn alive(&mut self) -> bool {
         if self.done() {
             return false;
         }
         if Instant::now() >= self.deadline {
             self.out.timed_out = true;
+            return false;
+        }
+        true
+    }
+
+    /// Counts one node; false when the walk must stop before reading it.
+    pub fn visit(&mut self) -> bool {
+        if !self.alive() {
             return false;
         }
         if self.nodes >= self.max_nodes {
