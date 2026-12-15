@@ -23,6 +23,7 @@ import {
   type SshForwardState,
   type SshShell,
   sshShell,
+  syncSshForwards,
 } from "@/lib/platform/sshShell";
 
 /**
@@ -93,8 +94,12 @@ export function noteSshComputerRemoved(id: string): void {
 
 let started = false;
 
-/** Reads the list once and follows the forwards. The desktop only. */
+/**
+ * Starts the shell's forwards (or, in demo mode, stops them), then reads the
+ * list once and follows the forwards. The desktop only.
+ */
 export function startSshComputers(): void {
+  syncSshForwards();
   if (started) return;
   const shell = sshShell();
   if (!shell) return;

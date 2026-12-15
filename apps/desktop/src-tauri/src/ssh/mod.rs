@@ -19,6 +19,7 @@ pub mod hostkeys;
 pub mod ledger;
 pub mod probe;
 pub mod runner;
+pub mod session;
 pub mod store;
 pub mod target;
 
@@ -48,7 +49,8 @@ pub const FORWARD_EVENT: &str = "rein://ssh-forward";
 /// the person and waiting for their answer.
 #[derive(Default)]
 pub struct SshState {
-    forwards: Mutex<HashMap<String, Forward>>,
+    /// None until the normal session asks for them (`ssh_forwards_run`).
+    forwards: Mutex<session::Forwards>,
     pending_keys: Mutex<HashMap<String, (String, Vec<String>)>>,
     /// One add (or pair again) at a time; a second is refused, not queued.
     busy: Mutex<bool>,
@@ -57,12 +59,9 @@ pub struct SshState {
 }
 
 impl SshState {
-    /// Stops every forward; the app is quitting.
+    /// Stops every forward: the app is quitting, or entered demo mode.
     pub fn stop_all(&self) {
-        let forwards: Vec<Forward> = lock(&self.forwards)
-            .drain()
-            .map(|(_, forward)| forward)
-            .collect();
+        let forwards = lock(&self.forwards).take_all();
         for forward in forwards {
             forward.stop();
         }
@@ -158,12 +157,12 @@ struct ForwardChange {
     forward: ForwardState,
 }
 
-/// Starts keeping `computer`'s forward up. Its port moving (the kept one was
-/// taken) is written back, and every change goes to the view.
-fn start_forward(app: &AppHandle, computer: &SshComputer) {
+/// A forward for `computer`, kept up from now on. Its port moving (the kept
+/// one was taken) is written back, and every change goes to the view.
+fn new_forward(app: &AppHandle, computer: &SshComputer) -> Option<Forward> {
     let Ok(target) = SshTarget::parse(&computer.target) else {
         diagnostics::warn("ignoring an SSH computer whose stored address is not valid");
-        return;
+        return None;
     };
     let ssh = match ssh_for(app) {
         Ok(ssh) => ssh,
@@ -172,7 +171,7 @@ fn start_forward(app: &AppHandle, computer: &SshComputer) {
                 "could not set up SSH forwards: {}",
                 failure.detail
             ));
-            return;
+            return None;
         }
     };
     let remote_host = computer.remote_host.clone();
@@ -208,24 +207,46 @@ fn start_forward(app: &AppHandle, computer: &SshComputer) {
             },
         );
     });
-    let started = Forward::start(computer.local_port, command_for, listener);
+    Some(Forward::start(computer.local_port, command_for, listener))
+}
+
+/// Starts keeping `computer`'s forward up, replacing one it had.
+fn start_forward(app: &AppHandle, computer: &SshComputer) {
+    let Some(started) = new_forward(app, computer) else {
+        return;
+    };
     let previous = lock(&app.state::<SshState>().forwards).insert(computer.id.clone(), started);
     if let Some(previous) = previous {
         previous.stop();
     }
 }
 
-/// Starts the forward of every computer added over SSH. Runs once, at
-/// startup, off the main thread.
-pub fn start_all(app: &AppHandle) {
-    let computers = load_store(app);
-    if computers.is_empty() {
-        return;
-    }
-    diagnostics::info(&format!("starting {} SSH forward(s)", computers.len()));
-    for computer in &computers {
-        start_forward(app, computer);
-    }
+/// The normal desktop session asks for the forwards of every computer added
+/// over SSH, once the view knows it is not the demo. Nothing starts them
+/// before (ADR-142); asking again keeps the ones running.
+#[tauri::command]
+pub async fn ssh_forwards_run(app: AppHandle) -> Result<(), Failure> {
+    blocking(move || {
+        let computers = load_store(&app);
+        let state = app.state::<SshState>();
+        let started = lock(&state.forwards).run(&computers, |computer| new_forward(&app, computer));
+        if started > 0 {
+            diagnostics::info(&format!("started {started} SSH forward(s)"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Demo mode or the dev mock: every forward stops, so no `ssh` runs to the
+/// person's hosts behind it (ADR-142).
+#[tauri::command]
+pub async fn ssh_forwards_stop(app: AppHandle) -> Result<(), Failure> {
+    blocking(move || {
+        app.state::<SshState>().stop_all();
+        Ok(())
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(

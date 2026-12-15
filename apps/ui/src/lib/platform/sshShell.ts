@@ -150,6 +150,30 @@ export function nativeSshAllowed(): boolean {
   return !readBootConfig().mock;
 }
 
+let forwardsSynced = false;
+
+/**
+ * Tells the desktop shell, once per page, whether this session keeps the
+ * forwards of the computers added over SSH up. The shell starts none on its
+ * own: the desktop app asks for them here, and demo mode or the dev mock
+ * stops them all, so no `ssh` reaches the person's hosts behind a demo
+ * (ADR-142). Nothing elsewhere: the phone, the hosted web app and a browser
+ * page have no shell to tell.
+ */
+export function syncSshForwards(): void {
+  if (forwardsSynced || override || secretShell() !== "desktop") return;
+  const shell = tauriInternals();
+  if (!shell) return;
+  forwardsSynced = true;
+  const command = nativeSshAllowed() ? "ssh_forwards_run" : "ssh_forwards_stop";
+  void shell.invoke<void>(command).catch(() => undefined);
+}
+
+/** Test hook. */
+export function resetSshForwardsSyncForTests(): void {
+  forwardsSynced = false;
+}
+
 /** The desktop shell's SSH commands, or `null` where there are none. */
 export function sshShell(): SshShell | null {
   if (override) return override;

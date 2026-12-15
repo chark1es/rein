@@ -227,6 +227,8 @@ pub fn run() {
             window_chrome::window_press,
             window_chrome::window_touch_move,
             ssh::ssh_check,
+            ssh::ssh_forwards_run,
+            ssh::ssh_forwards_stop,
             ssh::ssh_trust_host_key,
             ssh::ssh_add,
             ssh::ssh_pair_again,
@@ -346,9 +348,9 @@ pub fn run() {
 
             updates::spawn_background_checks(handle.clone());
 
-            // The forwards of computers added over SSH (ADR-142) come up
-            // beside the local daemon; each keeps itself up from here.
-            ssh::start_all(&handle);
+            // The forwards of computers added over SSH (ADR-142) start only
+            // when the normal session asks (`ssh_forwards_run`), never in
+            // demo mode.
 
             tauri::async_runtime::spawn(async move {
                 daemon::bootstrap(handle).await;
