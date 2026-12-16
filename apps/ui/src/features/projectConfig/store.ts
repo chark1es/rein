@@ -74,8 +74,32 @@ export function getProjectConfigState(): State {
   return state;
 }
 
-export function configKey(host: string, path: string): string {
-  return `${host}\u0000${path}`;
+/** A number per client, so two computers' folders never share an entry. */
+const clientIds = new WeakMap<ReinClient, number>();
+let nextClientId = 1;
+
+function clientId(client: ReinClient): number {
+  let id = clientIds.get(client);
+  if (id === undefined) {
+    id = nextClientId++;
+    clientIds.set(client, id);
+  }
+  return id;
+}
+
+/**
+ * The entry for `path` on `host` as read through `client`: two computers can
+ * have the same host id (the same WSL distro) and the same folder, so the
+ * computer is part of the key (ADR-159).
+ */
+export function configKey(host: string, path: string, client: ReinClient = getClient()): string {
+  return `${clientId(client)}\u0000${host}\u0000${path}`;
+}
+
+/** The host and folder an entry's key names. */
+export function configKeyParts(key: string): { host: string; path: string } | null {
+  const [, host, path] = key.split("\u0000");
+  return host && path ? { host, path } : null;
 }
 
 /** Whether the daemon in front reads `rein.json` at all. */
@@ -93,19 +117,20 @@ function bump(key: string): number {
 }
 
 function putEntry(host: string, path: string, entry: ConfigEntry): void {
-  bump(configKey(host, path));
-  set((current) => ({ entries: { ...current.entries, [configKey(host, path)]: entry } }));
+  const key = configKey(host, path, entry.client);
+  bump(key);
+  set((current) => ({ entries: { ...current.entries, [key]: entry } }));
 }
 
 /** Keeps a view the daemon answered with; for this feature's lazily loaded parts. */
 export function putView(view: ProjectConfigView, client: ReinClient, asked?: string): void {
   const entry = { view, loading: false, error: null, client };
-  bump(configKey(view.host, view.path));
-  if (asked) bump(configKey(view.host, asked));
+  bump(configKey(view.host, view.path, client));
+  if (asked) bump(configKey(view.host, asked, client));
   set((current) => {
-    const entries = { ...current.entries, [configKey(view.host, view.path)]: entry };
+    const entries = { ...current.entries, [configKey(view.host, view.path, client)]: entry };
     // The daemon answers with the canonical folder; keep the asked one too.
-    if (asked && asked !== view.path) entries[configKey(view.host, asked)] = entry;
+    if (asked && asked !== view.path) entries[configKey(view.host, asked, client)] = entry;
     return { entries };
   });
 }
@@ -123,7 +148,7 @@ export function loadProjectConfig(
   client: ReinClient = getClient(),
 ): Promise<void> {
   if (!client.projectConfig) return Promise.resolve();
-  const key = configKey(host, path);
+  const key = configKey(host, path, client);
   let inFlight = reading.get(client);
   if (!inFlight) {
     inFlight = new Map();
@@ -174,7 +199,7 @@ export function useProjectConfig(
   const online = on !== null || frontOnline;
   const supported = online && client.projectConfig;
   const entry = useProjectConfigState((current) =>
-    host && path ? current.entries[configKey(host, path)] : undefined,
+    host && path ? current.entries[configKey(host, path, client)] : undefined,
   );
   const current = entry && entry.client === client ? entry : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `client` and `refreshKey` are triggers

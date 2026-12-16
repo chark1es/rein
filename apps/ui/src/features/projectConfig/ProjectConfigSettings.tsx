@@ -21,6 +21,7 @@ import { tildePath } from "@/lib/format";
 import { getClient, sliceFor } from "@/lib/store/appStore";
 import { useProjects } from "../projects/store";
 import {
+  configKeyParts,
   failure,
   getProjectConfigState,
   loadProjectConfig,
@@ -81,8 +82,8 @@ export const projectDefaultsResource: ScopedResource<ProjectConfigDefaults> = {
     });
     for (const [entryKey, entry] of Object.entries(getProjectConfigState().entries)) {
       if (entry.client !== client) continue;
-      const [entryHost, path] = entryKey.split("\u0000");
-      if (entryHost && path) void loadProjectConfig(entryHost, path, client);
+      const parts = configKeyParts(entryKey);
+      if (parts) void loadProjectConfig(parts.host, parts.path, client);
     }
     return reply.defaults;
   },

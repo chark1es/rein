@@ -108,7 +108,7 @@ export async function runProjectAction(
     // anything else (a pairing without terminal access) keeps its own words.
     if (proto.code === "conflict" || proto.code === "forbidden") {
       await loadProjectConfig(view.host, view.path);
-      const fresh = getProjectConfigState().entries[configKey(view.host, view.path)];
+      const fresh = getProjectConfigState().entries[configKey(view.host, view.path, client)];
       const now = fresh?.client === client ? fresh.view : null;
       if (now && (now.hash !== view.hash || now.trust !== view.trust)) {
         openReview({ host: view.host, path: view.path, runAfter: action.name }, threadId);

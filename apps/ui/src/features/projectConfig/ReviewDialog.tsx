@@ -168,7 +168,8 @@ export function ProjectConfigReviewDialog() {
     setBusy(false);
     if (!approved) return;
     closeReview();
-    const fresh = getProjectConfigState().entries[configKey(view.host, view.path)]?.view;
+    const fresh =
+      getProjectConfigState().entries[configKey(view.host, view.path, reviewing.client)]?.view;
     if (runAfter && reviewing.threadId && fresh) {
       void runProjectAction(reviewing.threadId, fresh, runAfter);
     }
