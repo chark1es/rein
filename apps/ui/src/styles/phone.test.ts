@@ -185,3 +185,27 @@ describe("the phone draft", () => {
     expect(rule(css, ".q-sub-row > .t")).toMatch(/grid-row: 1/);
   });
 });
+
+describe("the phone thread composer (ADR-165)", () => {
+  /** Every rule whose selector names a phone composer part. */
+  function composerRules(): { selector: string; body: string }[] {
+    return Array.from(code(phone).matchAll(/([^{}]+)\{([^{}]*)\}/g))
+      .map((match) => ({ selector: (match[1] ?? "").trim(), body: match[2] ?? "" }))
+      .filter((found) => /\.q-ph-(pill|row|text|tools|plus|enhance|send)/.test(found.selector));
+  }
+
+  it("mirrors in right-to-left text: no physical left or right", () => {
+    const rules = composerRules();
+    expect(rules.length).toBeGreaterThan(10);
+    for (const { selector, body } of rules) {
+      expect(body, selector).not.toMatch(
+        /(^|[\s;])(left|right|(padding|margin|border)-(left|right)[\w-]*)\s*:/,
+      );
+      // Four values with different sides set left and right apart.
+      for (const shorthand of body.matchAll(/(?:^|[\s;])(padding|margin)\s*:\s*([^;]+);/g)) {
+        const sides = (shorthand[2] ?? "").trim().split(/\s+/);
+        if (sides.length === 4) expect(sides[1], `${selector} ${shorthand[1]}`).toBe(sides[3]);
+      }
+    }
+  });
+});

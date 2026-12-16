@@ -558,7 +558,8 @@
     padding: 10px 14px 4px;
   }
   .q-ph-pill > .q-edit-bar {
-    padding: 4px 8px 0 16px;
+    padding-block: 4px 0;
+    padding-inline: 16px 8px;
   }
   /* One row: + | text | model, mic, send. Every control is a 44 px target
      and sits on the last line while a ghost suggestion wraps. */
