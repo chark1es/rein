@@ -2505,6 +2505,32 @@ pub enum ClientRequest {
         /// Thread to retitle.
         thread_id: ThreadId,
     },
+    /// List matching projects on trusted peers (ADR-176).
+    ThreadMoveOptions {
+        /// Conversation to move.
+        thread_id: ThreadId,
+    },
+    /// Move after the current turn, or immediately when idle.
+    MoveThreadToComputer {
+        /// Conversation to move.
+        thread_id: ThreadId,
+        /// Account machine id.
+        computer: HostId,
+        /// Registered project there.
+        project_id: String,
+    },
+    /// Keep a pending conversation here.
+    CancelThreadMove {
+        /// Conversation to keep.
+        thread_id: ThreadId,
+        /// Attempt shown to the caller.
+        move_id: String,
+    },
+    /// Enable or disable sending and receiving on this computer.
+    SetThreadMovesEnabled {
+        /// Whether to allow new moves.
+        enabled: bool,
+    },
     /// Move a thread to another project on the same host (ADR-112).
     ///
     /// The conversation moves; files stay where they are. The next turn starts
@@ -3030,6 +3056,7 @@ impl ClientRequest {
             | Self::PinGroupMember { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
+            | Self::ThreadMoveOptions { .. } | Self::MoveThreadToComputer { .. } | Self::CancelThreadMove { .. } | Self::SetThreadMovesEnabled { .. }
             | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }

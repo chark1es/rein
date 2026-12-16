@@ -30,6 +30,11 @@ fn editable_by_default() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerFrame {
+    /// This computer's Labs switch changed (ADR-176).
+    ThreadMovesChanged {
+        /// Whether new moves are allowed.
+        enabled: bool,
+    },
     /// Reply to one [`crate::ClientFrame`].
     Response {
         /// The `id` from the request being answered.
@@ -504,6 +509,10 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         thread_groups: Option<bool>,
+        /// This computer's Labs switch. Absent on older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_moves: Option<bool>,
         /// The name this computer goes by on every device (ADR-141): the one a
         /// person gave it, or else its host name. Present from a daemon that
         /// answers `SetComputerName`; an older daemon omits it, and a client
@@ -1619,6 +1628,14 @@ pub enum ResponseBody {
     ThreadMoved {
         /// The thread in its new place.
         summary: ThreadSummary,
+    },
+    /// The computers the source daemon can move to.
+    ThreadMoveOptions {
+        /// Matching projects and peers needing an update or opt-in.
+        targets: Vec<crate::MoveTarget>,
+        /// Why the source cannot be moved.
+        #[serde(default)]
+        reason: Option<crate::MoveFailure>,
     },
     /// Sharing state for one thread (ADR-044).
     GuestSharing {

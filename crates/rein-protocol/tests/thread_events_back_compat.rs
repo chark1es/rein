@@ -212,3 +212,13 @@ fn snooze_options_are_tagged_and_optional() {
     );
     assert!(parsed.is_valid());
 }
+
+#[test]
+fn moving_a_thread_uses_a_registered_project_and_an_explicit_computer() {
+    let request = serde_json::json!({
+        "type":"move_thread_to_computer", "thread_id":"th_1",
+        "computer":"studio", "project_id":"p1"
+    });
+    let parsed: ClientRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+}
