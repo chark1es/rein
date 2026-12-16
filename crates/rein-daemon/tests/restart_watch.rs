@@ -87,7 +87,14 @@ impl Install {
             .arg(self.path("host-update-handover.json"))
             .arg("--ack")
             .arg(ack)
-            .args(["--timeout-secs", "30", "--", "--data-dir", "/srv/rein", "serve"])
+            .args([
+                "--timeout-secs",
+                "30",
+                "--",
+                "--data-dir",
+                "/srv/rein",
+                "serve",
+            ])
             .env("REIN_DATA_DIR", self.path("data"))
             .env("REIN_LOG", "warn");
         command
@@ -161,8 +168,7 @@ fn the_watcher_puts_the_previous_reind_back_and_starts_it_when_the_update_dies()
         "the previous reind is back at the install path"
     );
     let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(install.path("host-update.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(install.path("host-update.json")).unwrap()).unwrap();
     assert_eq!(record["targetVersion"], "99.0.0");
     assert_eq!(record["fromVersion"], env!("CARGO_PKG_VERSION"));
     let status = daemon.wait().unwrap();
@@ -232,7 +238,10 @@ fn a_watcher_that_ends_before_it_watches_fails_its_launcher() {
     // It cannot write its acknowledgement, and ends.
     let begun = Instant::now();
     let status = install
-        .watcher_acking_in(daemon.id(), &install.path("missing/host-update-watcher.json"))
+        .watcher_acking_in(
+            daemon.id(),
+            &install.path("missing/host-update-watcher.json"),
+        )
         .status()
         .unwrap();
     assert!(!status.success(), "the launcher reports the failure");

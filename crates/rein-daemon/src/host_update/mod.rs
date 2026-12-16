@@ -1098,7 +1098,10 @@ mod tests {
         assert!(installs.admit().is_err(), "closed while it installs");
         fake.commit_release.notify_one();
         loop {
-            if matches!(next(&mut events).await.state, HostUpdateStage::Failed { .. }) {
+            if matches!(
+                next(&mut events).await.state,
+                HostUpdateStage::Failed { .. }
+            ) {
                 break;
             }
         }

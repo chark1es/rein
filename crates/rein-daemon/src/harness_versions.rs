@@ -817,10 +817,7 @@ impl HarnessVersionService {
                     UpdateEnd {
                         outcome: HarnessUpdateOutcome::Failed,
                         reason,
-                        message: explain(
-                            reason,
-                            format!("{name} went from {from} back to {to}."),
-                        ),
+                        message: explain(reason, format!("{name} went from {from} back to {to}.")),
                         from_version: Some(from),
                         to_version: Some(to),
                     }
@@ -2107,7 +2104,10 @@ mod tests {
     }
 
     /// [`moving`], with an answer that can move the detected version.
-    fn moving_by(path: &str, answer: impl FnOnce(Arc<StdMutex<Option<String>>>) -> Answer) -> Moving {
+    fn moving_by(
+        path: &str,
+        answer: impl FnOnce(Arc<StdMutex<Option<String>>>) -> Answer,
+    ) -> Moving {
         let version = Arc::new(StdMutex::new(Some("0.168.0".to_string())));
         let answer = answer(Arc::clone(&version));
         let catalog = StaticHarnessCatalog::with(Arc::new(MovableHarness {

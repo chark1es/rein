@@ -376,7 +376,11 @@ pub fn await_ready(
         if watched.exited() {
             return after_exit(stopped, &serving);
         }
-        let limit = if started { limits.started } else { limits.ready };
+        let limit = if started {
+            limits.started
+        } else {
+            limits.ready
+        };
         if begun.elapsed() >= limit {
             return Verdict::TimedOut;
         }
@@ -720,9 +724,7 @@ pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
         };
         // Only a watched update is started: the watcher said it watches at
         // the commit, and must still be there.
-        let watched = handoff
-            .watcher
-            .is_some_and(|pid| !PidWatched(pid).exited());
+        let watched = handoff.watcher.is_some_and(|pid| !PidWatched(pid).exited());
         if !watched {
             previous("the restart watcher is gone");
         }
@@ -737,7 +739,9 @@ pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
                 kind: HandoverKind::Exec,
             },
         ) {
-            previous(&format!("could not hand over to the restart watcher: {error}"));
+            previous(&format!(
+                "could not hand over to the restart watcher: {error}"
+            ));
         }
         let error = std::process::Command::new(&handoff.current)
             .args(&args)
@@ -915,7 +919,11 @@ pub fn start_watcher(handoff: &Handoff) -> anyhow::Result<Option<u32>> {
 }
 
 #[cfg(unix)]
-fn start_watcher_within(handoff: &Handoff, args: &[OsString], wait: Duration) -> anyhow::Result<u32> {
+fn start_watcher_within(
+    handoff: &Handoff,
+    args: &[OsString],
+    wait: Duration,
+) -> anyhow::Result<u32> {
     for stale in [&handoff.handover, &handoff.ack, &handoff.ready] {
         let _ = std::fs::remove_file(stale);
     }
