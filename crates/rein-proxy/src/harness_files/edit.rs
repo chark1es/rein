@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, value};
 
 pub(super) type Prints = BTreeMap<String, String>;
+const BASE: &str = "/providers/rein-cliproxy/settings/baseURL";
+const API_KEY: &str = "/providers/rein-cliproxy/settings/apiKey";
 const MODELS: &str = "/providers/rein-cliproxy/models";
 
 pub(super) enum File {
@@ -95,19 +97,34 @@ impl File {
                 ("/rein-cliproxy/type", Some(json!("api"))),
                 ("/rein-cliproxy/key", secret),
             ],
-            Self::OpenConfig => vec![
-                ("/providers/rein-cliproxy/name", Some(json!("CLIProxyAPI"))),
-                (
-                    "/providers/rein-cliproxy/package",
-                    Some(json!("@ai-sdk/openai-compatible")),
-                ),
-                (
-                    "/providers/rein-cliproxy/settings/baseURL",
-                    Some(json!(crate::openai_base(&base))),
-                ),
-                ("/providers/rein-cliproxy/settings/apiKey", secret),
-                (MODELS, route.map(|r| Value::Object(r.models.clone()))),
-            ],
+            Self::OpenConfig => {
+                let endpoint = json!(crate::openai_base(&base));
+                // Unknown is not an empty catalogue. Retain known models only
+                // for the same effective endpoint and key.
+                let same =
+                    doc.pointer(BASE) == Some(&endpoint) && doc.pointer(API_KEY) == secret.as_ref();
+                let models = route
+                    .and_then(|r| r.models.clone())
+                    .map(Value::Object)
+                    .or_else(|| {
+                        if same {
+                            doc.pointer(MODELS).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| json!({}));
+                vec![
+                    ("/providers/rein-cliproxy/name", Some(json!("CLIProxyAPI"))),
+                    (
+                        "/providers/rein-cliproxy/package",
+                        Some(json!("@ai-sdk/openai-compatible")),
+                    ),
+                    (BASE, Some(endpoint)),
+                    (API_KEY, secret),
+                    (MODELS, Some(models)),
+                ]
+            }
             Self::CodexConfig => unreachable!(),
         };
         for (path, routed) in fields {
@@ -147,10 +164,12 @@ pub(super) fn refresh(
     last: &mut Prints,
 ) -> Result<String, EditError> {
     let mut doc = File::OpenConfig.json(Some(current))?;
-    let field = doc.pointer_mut(MODELS).ok_or(EditError::Changed)?;
-    if last.get(MODELS) != Some(&fingerprint(Some(field))) {
-        return Err(EditError::Changed);
+    for path in [BASE, API_KEY, MODELS] {
+        if last.get(path) != Some(&fingerprint(doc.pointer(path))) {
+            return Err(EditError::Changed);
+        }
     }
+    let field = doc.pointer_mut(MODELS).ok_or(EditError::Changed)?;
     *field = models;
     last.insert(MODELS.into(), fingerprint(Some(field)));
     pretty(&doc)

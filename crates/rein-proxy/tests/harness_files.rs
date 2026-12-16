@@ -769,3 +769,107 @@ async fn metadata_failure_after_file_edits_rolls_back_the_route_and_backup() {
     let service = open(home, &secrets);
     assert!(service.routed(kind).is_none());
 }
+
+async fn routed_catalog(
+    home: &Path,
+    secrets: &Arc<MemorySecretStore>,
+) -> (
+    ProxyService,
+    rein_protocol::ProxyProfileId,
+    wiremock::MockServer,
+) {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let service = open(home, secrets);
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"id":"first-model","owned_by":"vendor"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut draft = profile("first");
+    draft.management_key = None;
+    draft.base_url = server.uri();
+    let id = service.add_profile(draft).await.unwrap().id;
+    service
+        .set_harness_override(&id, HarnessKind::Opencode, true, None)
+        .await
+        .unwrap();
+    service.models(&id, None).await.unwrap();
+    service.catalogs_persisted().await;
+    (service, id, server)
+}
+
+#[tokio::test]
+async fn rename_and_missing_cache_keep_opencode_models_through_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let (service, id, _server) = routed_catalog(home, &secrets).await;
+    service
+        .update_profile(
+            &id,
+            ProxyProfilePatch {
+                name: Some("renamed".into()),
+                ..ProxyProfilePatch::empty()
+            },
+        )
+        .await
+        .unwrap();
+    service.catalogs_persisted().await;
+    drop(service);
+    let service = open(home, &secrets);
+    assert_eq!(service.model_ids(&id, None), ["first-model"]);
+    assert!(read(home, OPEN_CONFIG).contains("first-model"));
+    service.invalidate(&id);
+    service.catalogs_persisted().await;
+    drop(service);
+    let _service = open(home, &secrets);
+    assert!(read(home, OPEN_CONFIG).contains("first-model"));
+}
+
+#[tokio::test]
+async fn an_endpoint_or_secret_change_never_reuses_old_models_even_with_a_stale_disk_cache() {
+    for patch in [
+        ProxyProfilePatch {
+            base_url: Some("https://second.example".into()),
+            ..ProxyProfilePatch::empty()
+        },
+        ProxyProfilePatch {
+            api_key: profile("second").api_key,
+            ..ProxyProfilePatch::empty()
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let (service, id, _server) = routed_catalog(home, &secrets).await;
+        let cache = read(home, "proxy/proxy-models.json");
+        service.update_profile(&id, patch).await.unwrap();
+        assert!(!read(home, OPEN_CONFIG).contains("first-model"));
+        service.catalogs_persisted().await;
+        drop(service);
+        write(home, "proxy/proxy-models.json", &cache);
+        let service = open(home, &secrets);
+        assert!(service.cached_models(&id, None).is_none());
+        assert!(!read(home, OPEN_CONFIG).contains("first-model"));
+    }
+}
+
+#[tokio::test]
+async fn successful_catalog_reads_survive_unsafe_or_externally_edited_opencode_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let (service, id, _server) = routed_catalog(home, &secrets).await;
+    let mut config = json_file(home, OPEN_CONFIG);
+    config["providers"]["rein-cliproxy"]["models"] = json!({"custom":{}});
+    for text in [config.to_string(), "{// note\n}".to_owned()] {
+        write(home, OPEN_CONFIG, &text);
+        let catalog = service.models(&id, None).await.unwrap();
+        assert_eq!(catalog.models[0].id, "first-model");
+        assert!(read(home, OPEN_CONFIG) == text);
+    }
+    service.catalogs_persisted().await;
+}

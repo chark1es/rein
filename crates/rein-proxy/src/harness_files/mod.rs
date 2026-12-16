@@ -51,7 +51,7 @@ struct Backup {
 struct Route<'a> {
     base: &'a str,
     secret: String,
-    models: Map<String, Value>,
+    models: Option<Map<String, Value>>,
 }
 
 fn model_entries(catalog: &ProxyModelCatalog) -> Map<String, Value> {
@@ -240,12 +240,10 @@ impl HarnessFiles {
                 self.catalogs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .catalogs
-                    .get(&(id.to_owned(), Some(key)))
+                    .for_route(id, key, base, &secret)
                     .map(model_entries)
-                    .unwrap_or_default()
             } else {
-                Map::new()
+                None
             };
             Route {
                 base,

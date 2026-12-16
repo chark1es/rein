@@ -48,11 +48,39 @@ type ModelsResult = Result<ProxyModelCatalog, ProxyError>;
 /// different models for different keys.
 type CatalogKey = (String, Option<String>);
 
+/// A key id can keep its name across rotation, and a profile can move.
+/// Bind the snapshot to the endpoint and credential that produced it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedCatalog {
+    #[serde(flatten)]
+    catalog: ProxyModelCatalog,
+    #[serde(default)]
+    source: String,
+}
+
+fn catalog_source(base: &str, secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(crate::root_base(base));
+    digest.update([0]);
+    digest.update(secret);
+    hex::encode(digest.finalize())
+}
+
+fn profile_source(profile: &ResolvedProfile, key: Option<&str>) -> Option<String> {
+    let secret = match (key, profile.access_key(key)) {
+        (None, None) => "",
+        (Some(id), Some(access)) if id == access.id => access.secret.as_deref()?,
+        _ => return None,
+    };
+    Some(catalog_source(&profile.base_url, secret))
+}
+
 /// Catalogues and the reads that refresh them, under one lock.
 #[derive(Default)]
 pub(crate) struct CatalogState {
     /// Last catalogue per profile and key.
-    pub(crate) catalogs: HashMap<CatalogKey, ProxyModelCatalog>,
+    catalogs: HashMap<CatalogKey, CachedCatalog>,
     /// Bumped by every [`ProxyService::invalidate`]; a read only lands in the
     /// cache when its profile's generation is unchanged since it started.
     generations: HashMap<String, u64>,
@@ -61,6 +89,17 @@ pub(crate) struct CatalogState {
 }
 
 impl CatalogState {
+    pub(crate) fn for_route(
+        &self,
+        id: &str,
+        key: String,
+        base: &str,
+        secret: &str,
+    ) -> Option<&ProxyModelCatalog> {
+        let entry = self.catalogs.get(&(id.to_owned(), Some(key)))?;
+        (entry.source == catalog_source(base, secret)).then_some(&entry.catalog)
+    }
+
     fn generation(&self, id: &str) -> u64 {
         self.generations.get(id).copied().unwrap_or(0)
     }
@@ -362,7 +401,7 @@ impl ProxyService {
     ) -> Result<ProxyProfile, ProxyError> {
         let _edit = self.profiles_gate.write().await;
         let profile = self.store.update(id, patch)?;
-        self.invalidate(id);
+        self.invalidate_except(id, Some(&profile));
         let public = self.profile(&profile.id)?;
         self.emit_profiles();
         Ok(public)
@@ -552,6 +591,9 @@ impl ProxyService {
         };
         match list_models(&self.http, &profile, key.1.as_deref()).await {
             Ok(catalog) => {
+                // Keep the generation check and native model refresh together.
+                // A profile edit cannot switch endpoints between the two.
+                let _hold = self.hold_profiles().await;
                 // A profile removed while its read was in flight is not
                 // resurrected; removal also bumps the generation.
                 let exists = self.store.contains(id);
@@ -560,13 +602,22 @@ impl ProxyService {
                     if !exists || state.generation(id.as_str()) != generation {
                         return Read::Stale(Ok(catalog));
                     }
-                    state.catalogs.insert(key.clone(), catalog.clone());
+                    let Some(source) = profile_source(&profile, key.1.as_deref()) else {
+                        return Read::Stale(Ok(catalog));
+                    };
+                    state.catalogs.insert(
+                        key.clone(),
+                        CachedCatalog {
+                            catalog: catalog.clone(),
+                            source,
+                        },
+                    );
                     self.persist_catalogs(&state);
                 }
                 // A custom OpenCode provider lists its models explicitly.
                 // Refresh under the store's gate, after dropping the cache lock.
-                if let Err(error) = self.store.refresh_opencode_models(&catalog) {
-                    return Read::Current(Err(error));
+                if self.store.refresh_opencode_models(&catalog).is_err() {
+                    tracing::warn!("Could not refresh the OpenCode model list on disk");
                 }
                 let _ = self.events.send(ProxyEvent::ModelsChanged {
                     profile_id: id.clone(),
@@ -718,17 +769,23 @@ impl ProxyService {
 
     /// Drops cached capabilities and catalogue for one profile, on disk too.
     ///
-    /// Called when the profile is edited or removed: its old catalogue may
-    /// describe a different proxy. A read already in flight for it will not
-    /// be cached.
+    /// A read already in flight for it will not be cached.
     pub fn invalidate(&self, id: &ProxyProfileId) {
+        self.invalidate_except(id, None);
+    }
+
+    fn invalidate_except(&self, id: &ProxyProfileId, current: Option<&ResolvedProfile>) {
         self.forget_capabilities(id);
         let mut state = self.catalog_state();
         *state.generations.entry(id.as_str().to_owned()).or_default() += 1;
         let before = state.catalogs.len();
-        state
-            .catalogs
-            .retain(|(profile, _), _| profile != id.as_str());
+        state.catalogs.retain(|(profile, key), entry| {
+            profile != id.as_str()
+                || current
+                    .and_then(|p| profile_source(p, key.as_deref()))
+                    .as_ref()
+                    == Some(&entry.source)
+        });
         if state.catalogs.len() != before {
             self.persist_catalogs(&state);
         }
@@ -751,10 +808,13 @@ impl ProxyService {
         access_key: Option<&str>,
     ) -> Option<ProxyModelCatalog> {
         let key = self.store.effective_key(id, access_key)?;
+        if access_key.is_some() && key.as_deref() != access_key {
+            return None;
+        }
         self.catalog_state()
             .catalogs
             .get(&(id.as_str().to_owned(), key))
-            .cloned()
+            .map(|entry| entry.catalog.clone())
     }
 
     /// Cached model ids for pickers.
@@ -788,8 +848,9 @@ impl ProxyService {
     /// is a cache: a failed write is logged and the in-memory catalogue
     /// stays authoritative for this run.
     fn persist_catalogs(&self, state: &CatalogState) {
-        let mut entries: Vec<ProxyModelCatalog> = state.catalogs.values().cloned().collect();
+        let mut entries: Vec<CachedCatalog> = state.catalogs.values().cloned().collect();
         entries.sort_by(|left, right| {
+            let (left, right) = (&left.catalog, &right.catalog);
             (&left.profile_id, &left.access_key).cmp(&(&right.profile_id, &right.access_key))
         });
         self.catalog_file.submit(&CatalogFile {
@@ -831,7 +892,7 @@ struct CatalogFile {
     catalogs: BTreeMap<String, ProxyModelCatalog>,
     /// One catalogue per profile and access key.
     #[serde(default)]
-    entries: Vec<ProxyModelCatalog>,
+    entries: Vec<CachedCatalog>,
 }
 
 /// Loads the last catalogues, keeping only those whose profile and access
@@ -839,7 +900,7 @@ struct CatalogFile {
 ///
 /// A catalogue from before access keys was read with the profile's only
 /// key, which is now its first; it is kept as that key's.
-fn load_catalogs(path: &Path, store: &ProfileStore) -> HashMap<CatalogKey, ProxyModelCatalog> {
+fn load_catalogs(path: &Path, store: &ProfileStore) -> HashMap<CatalogKey, CachedCatalog> {
     let file: CatalogFile = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             tracing::warn!(%error, "ignoring an unreadable proxy model catalogue");
@@ -851,13 +912,27 @@ fn load_catalogs(path: &Path, store: &ProfileStore) -> HashMap<CatalogKey, Proxy
         let profile = ProxyProfileId::new(id);
         catalog.access_key = store.effective_key(&profile, None)?;
         catalog.profile_id = profile;
-        Some(catalog)
+        Some(CachedCatalog {
+            catalog,
+            source: String::new(),
+        })
     });
     let mut catalogs = HashMap::new();
-    for catalog in legacy.chain(file.entries) {
-        let key = catalog.access_key.clone();
-        if store.effective_key(&catalog.profile_id, key.as_deref()) == Some(key.clone()) {
-            catalogs.insert((catalog.profile_id.as_str().to_owned(), key), catalog);
+    let mut profiles = HashMap::new();
+    for mut entry in legacy.chain(file.entries) {
+        let id = &entry.catalog.profile_id;
+        let key = entry.catalog.access_key.clone();
+        let profile = profiles.entry(id.clone()).or_insert_with(|| store.get(id));
+        let Some(source) = profile
+            .as_ref()
+            .and_then(|p| profile_source(p, key.as_deref()))
+        else {
+            continue;
+        };
+        // Pre-fingerprint snapshots inherit their profile's current source.
+        if entry.source.is_empty() || entry.source == source {
+            entry.source = source;
+            catalogs.insert((id.as_str().to_owned(), key), entry);
         }
     }
     catalogs
