@@ -4,7 +4,11 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
-import { useComputerSetting, useScopedSettings } from "@/features/settingsScope/resource";
+import {
+  type ScopedSettings,
+  useComputerSetting,
+  useScopedSettings,
+} from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import {
   EachComputer,
@@ -12,7 +16,7 @@ import {
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
-import type { TrackedWorktree } from "@/gen";
+import type { TrackedWorktree, WorktreeSettings as WorktreeSettingsValue } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 
@@ -112,15 +116,25 @@ export function WorktreeSettings() {
 
 /** The branch prefix on every computer in scope, Mixed while they differ. */
 function BranchPrefixSetting() {
-  const { t } = useTranslation(["settings", "common"]);
   const scoped = useScopedSettings(worktreeSettingsResource);
+  // A draft belongs to the computers it was typed for: another scope starts afresh.
+  return (
+    <BranchPrefixForm
+      key={scoped.writable.map((computer) => computer.key).join("\u0000")}
+      scoped={scoped}
+    />
+  );
+}
+
+function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsValue> }) {
+  const { t } = useTranslation(["settings", "common"]);
   const saved = scoped.value?.branch_prefix ?? null;
   const mixed = scoped.mixed((value) => value.branch_prefix);
-  const shown = mixed ? "" : (saved ?? "");
-  const [prefix, setPrefix] = useState(shown);
-  useEffect(() => setPrefix(shown), [shown]);
+  // `null` until typed in: an empty prefix is a real choice, not "untouched".
+  const [draft, setDraft] = useState<string | null>(null);
   if (scoped.writable.length === 0) return null;
-  const dirty = saved !== null && (mixed ? prefix !== "" : prefix !== saved);
+  const shown = draft ?? (mixed ? "" : (saved ?? ""));
+  const dirty = saved !== null && draft !== null && (mixed || draft !== saved);
   return (
     <div className="q-group">
       <div className="q-group-head">
@@ -136,15 +150,15 @@ function BranchPrefixSetting() {
           <div className="s">{t("worktrees.branchPrefixHint")}</div>
         </div>
         <div className="ctl">
-          {mixed && prefix === "" ? <MixedLabel /> : null}
+          {mixed && draft === null ? <MixedLabel /> : null}
           <input
             id="worktree-branch-prefix"
             className="q-input q-mono"
-            value={prefix}
+            value={shown}
             disabled={saved === null || scoped.saving}
             placeholder={mixed ? "" : "rein/"}
             spellCheck={false}
-            onChange={(event) => setPrefix(event.target.value)}
+            onChange={(event) => setDraft(event.target.value)}
           />
         </div>
       </div>
@@ -163,7 +177,10 @@ function BranchPrefixSetting() {
           type="button"
           className="q-btn primary"
           disabled={saved === null || scoped.saving || !dirty}
-          onClick={() => void scoped.save({ branch_prefix: prefix })}
+          onClick={() => {
+            if (draft === null) return;
+            void scoped.save({ branch_prefix: draft }).then(() => setDraft(null));
+          }}
         >
           {scoped.saving ? t("common:saving") : t("common:save")}
         </button>

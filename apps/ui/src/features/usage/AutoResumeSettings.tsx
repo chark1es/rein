@@ -110,10 +110,13 @@ export function AutoResumeSettings() {
   );
 }
 
+type PolicyField = keyof AutoResumePolicy;
+
 function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy> }) {
   const { t } = useTranslation(["settings", "common"]);
   const { value: policy, saving, error, mixed } = scoped;
   const [draft, setDraft] = useState<ScopedAutoResumePolicy | null>(null);
+  const [edited, setEdited] = useState<ReadonlySet<PolicyField>>(() => new Set());
 
   useEffect(() => {
     if (policy && !draft) setDraft(policy);
@@ -135,11 +138,17 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
     );
   }
 
-  const patch = (next: Partial<AutoResumePolicy>) => setDraft({ ...draft, ...next });
-  const { observed: _observed, ...sent } = draft;
+  const patch = (next: Partial<AutoResumePolicy>) => {
+    setDraft({ ...draft, ...next });
+    setEdited((fields) => new Set([...fields, ...(Object.keys(next) as PolicyField[])]));
+  };
+  // Only the fields changed here are sent: each computer keeps its own value
+  // of every other field, even one shown as Mixed (ADR-159).
+  const sent: Partial<AutoResumePolicy> = Object.fromEntries(
+    [...edited].map((field) => [field, draft[field]]),
+  );
   // A field the computers disagree on, and the draft has not touched.
-  const differs = (field: keyof AutoResumePolicy) =>
-    mixed((value) => value[field]) && draft[field] === policy[field];
+  const differs = (field: PolicyField) => mixed((value) => value[field]) && !edited.has(field);
 
   return (
     <div className="q-form">
@@ -251,17 +260,20 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => setDraft(policy)}
-            disabled={saving}
+            onClick={() => {
+              setDraft(policy);
+              setEdited(new Set());
+            }}
+            disabled={saving || edited.size === 0}
           >
             {t("common:reset")}
           </button>
           <button
             type="button"
             className="q-btn primary"
-            disabled={saving}
+            disabled={saving || edited.size === 0}
             onClick={() => {
-              void scoped.save(sent);
+              void scoped.save(sent).then(() => setEdited(new Set()));
             }}
           >
             {saving ? t("common:saving") : t("resume.savePolicy")}

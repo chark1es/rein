@@ -338,7 +338,11 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
     render(<AutoResumeSettings />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Save policy" }));
+    // Save sends what was changed here; nothing changed, nothing to save.
+    fireEvent.change(await screen.findByRole("spinbutton", { name: /jitter/i }), {
+      target: { value: "30" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(sets(orion, "set_auto_resume_policy")).toHaveLength(1));
     expect(atlas.sent).toEqual([]);
     expect(fake.getClient).not.toHaveBeenCalled();
@@ -349,11 +353,16 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     const orion = daemon("orion", lifecycle({}));
     render(<AutoResumeSettings />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Save policy" }));
+    // Save sends what was changed here; nothing changed, nothing to save.
+    fireEvent.change(await screen.findByRole("spinbutton", { name: /jitter/i }), {
+      target: { value: "30" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(sets(orion, "set_auto_resume_policy")).toHaveLength(1));
     expect(sets(atlas, "set_auto_resume_policy")).toHaveLength(1);
     // The count read with the policy is never sent back.
     expect(sets(orion, "set_auto_resume_policy")[0]?.policy).not.toHaveProperty("observed");
+    expect(sets(orion, "set_auto_resume_policy")[0]?.policy).toMatchObject({ jitter_ms: 30_000 });
   });
 });
 
@@ -485,5 +494,61 @@ describe("a harness store for another computer", () => {
     // Update frames and front changes are the front's: this store ignores them.
     store.ensureHarnessEvents();
     expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("a form of several fields under All computers", () => {
+  it("sends only the field changed, so each computer keeps its own prompt", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    await orion.request({
+      type: "set_auto_resume_policy",
+      policy: { ...POLICY, prompt: "orion's own prompt" },
+    });
+    orion.sent.length = 0;
+    render(<AutoResumeSettings />);
+
+    const jitter = await screen.findByRole("spinbutton", { name: /jitter/i });
+    fireEvent.change(jitter, { target: { value: "45" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+
+    await waitFor(() => expect(sets(orion, "set_auto_resume_policy")).toHaveLength(1));
+    expect(sets(orion, "set_auto_resume_policy")[0]?.policy).toMatchObject({
+      jitter_ms: 45_000,
+      prompt: "orion's own prompt",
+    });
+    expect(sets(atlas, "set_auto_resume_policy")[0]?.policy).toMatchObject({
+      jitter_ms: 45_000,
+      prompt: POLICY.prompt,
+    });
+  });
+
+  it("clears a Mixed branch prefix to empty on every computer", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<WorktreeSettings />);
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    await waitFor(() => expect(screen.getAllByText("Mixed").length).toBeGreaterThan(0));
+    fireEvent.change(prefix, { target: { value: "x" } });
+    fireEvent.change(prefix, { target: { value: "" } });
+    const group = prefix.closest(".q-group") as HTMLElement;
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toMatchObject({ branch_prefix: "" });
+    expect(sets(atlas, "set_worktree_settings")[0]?.settings).toMatchObject({ branch_prefix: "" });
+  });
+
+  it("drops an unsaved prefix when the scope moves to another computer", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "atlas", name: "atlas" }));
+    render(<WorktreeSettings />);
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    await waitFor(() => expect(prefix.value).toBe("rein/"));
+    fireEvent.change(prefix, { target: { value: "typed-for-atlas/" } });
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("Branch prefix") as HTMLInputElement).value).toBe("orion/"),
+    );
   });
 });
