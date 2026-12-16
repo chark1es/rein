@@ -49,6 +49,10 @@ continue_after_restart?: boolean,
  */
 thread_groups?: boolean, 
 /**
+ * Allow this computer to send and receive threads (Labs, ADR-176).
+ */
+thread_moves?: boolean, 
+/**
  * Suggest next prompt (ADR-143, T3 Code's setting of the same name):
  * after a Claude Code or Codex turn completes, the harness predicts the
  * person's next message and the empty composer offers it. On by default.

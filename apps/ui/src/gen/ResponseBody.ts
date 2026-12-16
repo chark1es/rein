@@ -93,6 +93,8 @@ import type { MemoryStats } from "./MemoryStats";
 import type { MemoryThreadView } from "./MemoryThreadView";
 import type { MessageImage } from "./MessageImage";
 import type { ModelMergeChange } from "./ModelMergeChange";
+import type { MoveFailure } from "./MoveFailure";
+import type { MoveTarget } from "./MoveTarget";
 import type { NativeSubagentTranscript } from "./NativeSubagentTranscript";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
@@ -404,6 +406,10 @@ host_load?: HostLoad,
  * groups and cannot join one.
  */
 thread_groups?: boolean, 
+/**
+ * This computer's Labs switch. Absent on older daemons.
+ */
+thread_moves?: boolean, 
 /**
  * The name this computer goes by on every device (ADR-141): the one a
  * person gave it, or else its host name. Present from a daemon that
@@ -1418,7 +1424,15 @@ summary: ThreadSummary, } | { "type": "thread_moved",
 /**
  * The thread in its new place.
  */
-summary: ThreadSummary, } | { "type": "guest_sharing", 
+summary: ThreadSummary, } | { "type": "thread_move_options", 
+/**
+ * Matching projects and peers needing an update or opt-in.
+ */
+targets: Array<MoveTarget>, 
+/**
+ * Why the source cannot be moved.
+ */
+reason: MoveFailure | null, } | { "type": "guest_sharing", 
 /**
  * Whether links are on and the thread's live link, if any.
  */

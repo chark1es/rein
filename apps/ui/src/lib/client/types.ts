@@ -86,6 +86,7 @@ export type ReadyInfo = {
    * (or absent) from an older daemon, whose threads cannot be in a group.
    */
   threadGroups?: boolean | null;
+  threadMoves?: boolean | null;
   /**
    * Whether the machine is usually on (ADR-115), from its `hello`: `false`
    * for one that is often offline (a laptop that sleeps), `null` while the

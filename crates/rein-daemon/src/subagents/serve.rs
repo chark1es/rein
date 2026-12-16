@@ -506,6 +506,7 @@ async fn answer(
     params: Value,
 ) -> Result<Value, SubagentError> {
     let state = match method {
+        "thread_move" => return manager.inner.answer_move(origin, params).await,
         "spawn" => {
             let spawn: RemoteSpawn = decode(params)?;
             let state = manager.inner.spawn_for_peer(origin, spawn).await?;

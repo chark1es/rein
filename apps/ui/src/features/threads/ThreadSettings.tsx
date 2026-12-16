@@ -23,6 +23,9 @@ import type { RuntimeMode } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
 import {
+  clientFor,
+  getState,
+  patchMachine,
   restartContinueSupported,
   threadLifecycleSupported,
   threadPullRequestSettleSupported,
@@ -455,6 +458,64 @@ export function GroupByProjectSetting() {
       </div>
       <p className="q-field-note">{t("labs.groupByProjectNote")}</p>
       <ThreadGroupsSetting />
+    </div>
+  );
+}
+
+/** This computer opts in separately as a sender and receiver (ADR-176). */
+export function ThreadMovesSetting() {
+  const { t } = useTranslation("settings");
+  const enabled = useApp((state) => state.threadMoves);
+  const computer = useApp((state) =>
+    state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
+  );
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function save(next: boolean) {
+    const key = getState().focus;
+    setSaving(true);
+    setFailed(false);
+    try {
+      const response = await clientFor(key)?.request({
+        type: "set_thread_moves_enabled",
+        enabled: next,
+      });
+      if (response?.type !== "thread_lifecycle_settings") {
+        setFailed(true);
+        return;
+      }
+      patchMachine(key, () => ({ threadMoves: response.settings.thread_moves ?? next }));
+    } catch {
+      setFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="q-group">
+      <h2>{t("labs.threadMovesHeading")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("labs.threadMoves")}</div>
+          <div className="s">{t("labs.threadMovesHint", { computer })}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            aria-label={t("labs.threadMoves")}
+            checked={enabled === true}
+            disabled={enabled == null || saving}
+            onCheckedChange={() => void save(!enabled)}
+          />
+        </div>
+      </div>
+      {enabled === null ? (
+        <p className="q-field-note">{t("labs.threadMovesOlder", { computer })}</p>
+      ) : null}
+      {failed ? (
+        <p role="alert" className="q-field-note">
+          {t("errors.didNotStick")}
+        </p>
+      ) : null}
     </div>
   );
 }

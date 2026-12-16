@@ -20,6 +20,7 @@
 mod capabilities;
 mod follow;
 mod followup;
+mod moves;
 pub mod provider;
 mod serve;
 mod store;
@@ -172,6 +173,7 @@ pub struct SubagentManager {
 }
 
 struct Inner {
+    moves: moves::IncomingMoves,
     threads: Arc<ThreadManager>,
     catalog: Arc<dyn HarnessCatalog>,
     data_dir: PathBuf,
@@ -365,6 +367,7 @@ impl SubagentManager {
                 data_dir,
                 store,
                 options,
+                moves: Default::default(),
                 records: Mutex::new(HashMap::new()),
                 persist_lock: Mutex::new(()),
                 events,

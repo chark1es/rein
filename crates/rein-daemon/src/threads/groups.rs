@@ -135,6 +135,7 @@ impl ThreadManager {
         }
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -219,7 +220,7 @@ impl ThreadManager {
             .group
             .as_ref()
             .is_some_and(|group| group.id == group_id);
-        if record.closed || !member || record.state.pinned() == pinned {
+        if record.closed || record.move_closed() || !member || record.state.pinned() == pinned {
             return Ok(record.summary(&self.inner.options.settings, now));
         }
         let domain = if pinned {
@@ -251,7 +252,7 @@ impl ThreadManager {
         let mut failure = None;
         for handle in handles {
             let mut record = handle.lock().await;
-            if record.closed {
+            if record.closed || record.move_closed() {
                 continue;
             }
             let Some(current) = record
@@ -315,6 +316,7 @@ impl ThreadManager {
             let now = self.group_now();
             let (group, source_joins) = fork_group(&record.meta, now)?;
             if source_joins {
+                record.check_move_open().ok()?;
                 record.meta.group = Some(membership(None, group.clone(), now));
                 if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
                     record.meta.group = None;

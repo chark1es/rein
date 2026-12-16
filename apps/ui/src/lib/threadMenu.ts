@@ -9,6 +9,12 @@ import type { ThreadSummary } from "@/gen";
 import { isSettled, isSnoozed, isWorking } from "@/lib/inbox";
 import { canSnooze } from "@/lib/snooze";
 
+/** A move has already taken its copy of the pin and group. */
+export function moveClosed(thread: ThreadSummary): boolean {
+  const state = thread.computer_move?.phase.state;
+  return state === "departing" || state === "departed";
+}
+
 export type ThreadMenuModel = {
   pin: "pin" | "unpin";
   settle: "settle" | "unsettle";

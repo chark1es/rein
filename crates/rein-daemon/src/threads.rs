@@ -643,6 +643,7 @@ mod context;
 mod extras;
 mod goals;
 mod groups;
+pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -757,15 +758,7 @@ pub struct ForkedThread {
 }
 
 /// One saved message of a conversation being imported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportedThreadMessage {
-    /// Who authored it.
-    pub role: rein_protocol::MessageRole,
-    /// Text, already redacted.
-    pub text: String,
-    /// When it was written in the source conversation.
-    pub at: DateTime<Utc>,
-}
+pub use crate::journal::ImportedMessage as ImportedThreadMessage;
 
 /// A thread built from a saved conversation instead of a first prompt.
 #[derive(Clone, Debug)]
@@ -4273,6 +4266,7 @@ impl ThreadRecord {
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
         ThreadSummary {
+            computer_move: self.meta.moves.outgoing.clone(),
             thread_id: self.meta.thread_id.clone(),
             parent_thread_id: self.meta.parent_thread_id.clone(),
             host: self.meta.host.clone(),
@@ -4287,17 +4281,7 @@ impl ThreadRecord {
             chat: self.meta.chat,
             start_id: self.meta.start_id.clone(),
             workspace_path: self.meta.workspace_path.clone(),
-            project_path: self
-                .meta
-                .imported
-                .as_ref()
-                .and_then(|imported| imported.project_path.clone())
-                .or_else(|| {
-                    self.meta
-                        .forked_from
-                        .as_ref()
-                        .and_then(|forked| forked.project_path.clone())
-                }),
+            project_path: self.meta.project_path(),
             forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
                 thread_id: forked.thread_id.clone(),
                 turn_id: forked.turn_id.clone(),
@@ -4577,7 +4561,9 @@ impl ThreadRecord {
     /// A fork has its own heading; an import, and a thread that switched
     /// harness, carry the imported shape.
     fn handoff_kind(&self) -> crate::handoff::HandoffKind {
-        if self.meta.forked_from.is_some() {
+        if self.meta.moves.project.is_some() && self.meta.switch_generation == 0 {
+            crate::handoff::HandoffKind::Moved
+        } else if self.meta.forked_from.is_some() {
             crate::handoff::HandoffKind::Forked
         } else {
             crate::handoff::HandoffKind::Imported
@@ -4675,6 +4661,12 @@ impl ThreadRecord {
     /// yet. It is not "running" but it is still work the old harness owns, so
     /// only a parked prompt or a session startup describes it; both are refused.
     fn switch_refusal(&self) -> Option<(&'static str, &'static str)> {
+        if self.move_closed() {
+            return Some((
+                "This thread is moving or has moved.",
+                "Open it on the other computer.",
+            ));
+        }
         let parked = self.meta.parked.is_some();
         crate::provider_switch::refusal(
             self.active.is_some() && !parked,
@@ -8626,6 +8618,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -8846,7 +8839,6 @@ impl ThreadManager {
         let source_path = request.source_path.clone();
         let claim_path = source_path.clone();
         let source_key = request.source_key.clone();
-        let branch = crate::fs::git::branch(std::path::Path::new(&workspace_path));
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
             parent_thread_id: None,
@@ -8899,8 +8891,34 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
-        let mut state = ThreadState::new(created_at);
+        self.commit_history(
+            meta,
+            request.messages,
+            last_active,
+            source_key,
+            claim_path,
+            false,
+        )
+        .await
+    }
+
+    /// The source claim, transcript, settings and placement are one journal
+    /// transaction for both local imports and computer moves.
+    async fn commit_history(
+        &self,
+        meta: ThreadMeta,
+        messages: Vec<crate::journal::ImportedMessage>,
+        last_active: DateTime<Utc>,
+        source_key: String,
+        claim_path: String,
+        pinned: bool,
+    ) -> Result<bool, ManagerError> {
+        let now = self.now();
+        let thread_id = meta.thread_id.clone();
+        let branch = crate::fs::git::branch(Path::new(&meta.workspace_path));
+        let mut state = ThreadState::new(meta.created_at);
         state.last_activity = last_active;
         state.last_event_at = last_active;
         state.phase = rein_core::Phase::Completed {
@@ -8913,18 +8931,29 @@ impl ThreadManager {
         // importer does the same). Both facts are stored events, so a restart
         // keeps them. rein places it, not the person, so the settle is
         // `auto` and the summary never reports a move by hand.
-        let import_domain = vec![
-            ThreadEvent::Settled {
-                settled_at: last_active,
-                auto: true,
-                migrated: false,
-                at: now,
-            },
-            ThreadEvent::Visited { at: now },
-        ];
+        let import_domain = if meta.moves.project.is_some() {
+            let mut events = vec![ThreadEvent::Visited { at: now }];
+            if pinned {
+                events.push(ThreadEvent::Pinned {
+                    order_key: None,
+                    at: now,
+                });
+            }
+            events
+        } else {
+            vec![
+                ThreadEvent::Settled {
+                    settled_at: last_active,
+                    auto: true,
+                    migrated: false,
+                    at: now,
+                },
+                ThreadEvent::Visited { at: now },
+            ]
+        };
         let state = apply_all(state, &import_domain);
-        let mut wire = Vec::with_capacity(request.messages.len() + 1);
-        for message in &request.messages {
+        let mut wire = Vec::with_capacity(messages.len() + 1);
+        for message in &messages {
             let turn_id = TurnId::new_uuid_v7();
             let role = match message.role {
                 MessageRole::User => "user",
@@ -9040,12 +9069,12 @@ impl ThreadManager {
         let Some(seqs) = seqs else {
             return Ok(false);
         };
-        self.inner.broadcast(&thread_id, &wire, &seqs);
         self.inner
             .threads
             .lock()
             .await
             .insert(thread_id.as_str().to_owned(), handle);
+        self.inner.broadcast(&thread_id, &wire, &seqs);
         Ok(true)
     }
 
@@ -9207,15 +9236,7 @@ impl ThreadManager {
             ));
         };
         let last_active = item_times.last().copied().unwrap_or(created_at);
-        let project_path = meta
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.project_path.clone())
-            .or_else(|| {
-                meta.forked_from
-                    .as_ref()
-                    .and_then(|forked| forked.project_path.clone())
-            });
+        let project_path = meta.project_path();
         // A native fork copies the provider's own conversation, including the
         // tool work rein never journaled. How far it can reach is the adapter's
         // own fact: Claude Code copies the whole session, so only its newest
@@ -9311,6 +9332,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -9686,6 +9708,7 @@ impl ThreadManager {
         }
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         record.meta.title = title.to_owned();
         record.meta.title_source = TitleSource::Renamed;
         // A regenerated title still being written lost to this name.
@@ -9714,6 +9737,7 @@ impl ThreadManager {
         let _rewind = self.inner.rewind_lock.lock().await;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -10635,7 +10659,8 @@ impl ThreadManager {
 
         if mode == SendMode::Steer {
             let active = {
-                let record = handle.lock().await;
+                let mut record = handle.lock().await;
+                self.before_move_send(&mut record).await?;
                 if record.closed {
                     return Err(ManagerError::NotFound(format!(
                         "thread {thread_id} is closed"
@@ -11015,6 +11040,7 @@ impl ThreadManager {
         }
 
         let mut record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -11139,6 +11165,7 @@ impl ThreadManager {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -13408,6 +13435,7 @@ impl ThreadManager {
     pub async fn unpin_thread(&self, thread_id: &ThreadId) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Ok(record.summary(&self.inner.options.settings, self.now()));
         }
@@ -13427,6 +13455,7 @@ impl ThreadManager {
         check_order_key(&order_key)?;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Err(ManagerError::Conflict(format!(
                 "thread {thread_id} is not pinned"
@@ -13515,6 +13544,7 @@ impl ThreadManager {
         let summary = {
             let handle = self.inner.handle(thread_id).await?;
             let mut record = handle.lock().await;
+            record.check_move_open()?;
             let now = self.now();
             let state = &record.state;
             let mut domain = Vec::new();
@@ -13587,7 +13617,7 @@ impl ThreadManager {
                 continue;
             };
             let mut record = handle.lock().await;
-            if !section.holds(&record.state) {
+            if record.move_closed() || !section.holds(&record.state) {
                 continue;
             }
             let at = self.now();
@@ -13807,6 +13837,12 @@ impl ThreadManager {
     ) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        if domain
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Pinned { .. }))
+        {
+            record.check_move_open()?;
+        }
         self.inner
             .emit(&mut record, domain, Vec::new())
             .await
@@ -14179,6 +14215,7 @@ impl ThreadManager {
             levels_unknown,
         ) = {
             let record = handle.lock().await;
+            record.check_move_open()?;
             (
                 record.meta.harness,
                 ThreadSettings::of(&record.meta),
@@ -17739,13 +17776,28 @@ impl Inner {
             // adapter never demonstrably took goes back to the queue; a
             // delivered one is dropped so the restart cannot send it twice.
             let recovered = record.recover_claimed_messages();
+            // Nothing was allowed to publish on the peer before confirming.
+            if !record.meta.moves.confirming
+                && let Some(attempt) = record.meta.moves.outgoing.as_mut()
+                && matches!(
+                    attempt.phase,
+                    rein_protocol::MovePhase::Pending | rein_protocol::MovePhase::Departing
+                )
+            {
+                attempt.phase = rein_protocol::MovePhase::Failed {
+                    reason: rein_protocol::MoveFailure::Interrupted,
+                };
+                self.emit(&mut record, vec![], vec![]).await?;
+            }
 
             // An imported or forked conversation that never ran shows its
             // agent as finished, and the sidebar sorts it by the newest
             // message it contains, not by the moment rein wrote the thread.
             // Its placement (Settled for an import, Active for a fork) is a
             // stored event, so nothing else is restored here.
-            if (record.meta.imported.is_some() || record.meta.forked_from.is_some())
+            if (record.meta.imported.is_some()
+                || record.meta.forked_from.is_some()
+                || record.meta.moves.project.is_some())
                 && record.state.turn_count == 0
                 && !record.state.phase.is_active()
             {
@@ -26339,6 +26391,7 @@ mod tests {
     mod goals;
     mod groups;
     mod lifecycle;
+    mod moves;
     mod peer_grants;
     mod restart_resume;
     mod secrets;

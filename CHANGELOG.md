@@ -5,6 +5,13 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Move a thread to another computer** from its menu and continue with the conversation,
+  local commits and uncommitted changes. Turn on [thread moves](docs/thread-move.md) in Labs
+  on both computers first. rein checks that the other computer can run the harness
+  before moving the thread.
+
 ### Changed
 
 - **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
