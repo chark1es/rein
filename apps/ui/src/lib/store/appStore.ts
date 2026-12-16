@@ -407,6 +407,7 @@ export type AppState = {
    * ADR-145): `null` for an older daemon, whose threads have no groups.
    */
   threadGroups: boolean | null;
+  threadMoves: boolean | null;
   /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
@@ -472,6 +473,7 @@ export const SLICE_KEYS = [
   "threadLifecycle",
   "continueAfterRestart",
   "threadGroups",
+  "threadMoves",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -554,6 +556,7 @@ function createInitialState(): AppState {
     threadLifecycle: 1,
     continueAfterRestart: null,
     threadGroups: null,
+    threadMoves: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -2286,6 +2289,18 @@ function wireClient(app: ReinClient): void {
       setState({ ...state, threadGroups: enabled });
     }
   });
+  app.onThreadMovesChanged?.((enabled) => {
+    if (app !== client) {
+      patchBackground(app, (slice) =>
+        slice.threadMoves === null ? null : { threadMoves: enabled },
+      );
+      return;
+    }
+    const state = getState();
+    if (state.threadMoves !== null && state.threadMoves !== enabled) {
+      setState({ ...state, threadMoves: enabled });
+    }
+  });
   // Another device changed this computer's colour (ADR-150).
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
@@ -2400,6 +2415,7 @@ function readyFields(
     threadLifecycle: info.threadLifecycle,
     continueAfterRestart: info.continueAfterRestart ?? null,
     threadGroups: info.threadGroups ?? null,
+    threadMoves: info.threadMoves ?? null,
     daemonMachineId: info.daemonMachineId,
   };
 }
@@ -6127,6 +6143,8 @@ export async function sendMessage(
   threadId = own;
   const slice = sliceFor(machine);
   if (!slice) return "failed";
+  const phase = slice.threads[threadId]?.computer_move?.phase.state;
+  if (phase === "departing" || phase === "departed") return "failed";
   const waitingAhead = waitingIn(machine, threadId);
   if (waitingAhead >= OUTBOX_MAX_PER_THREAD) {
     // The outbox is bounded; the composer keeps this draft.
