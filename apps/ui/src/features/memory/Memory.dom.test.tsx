@@ -19,7 +19,8 @@ vi.mock("@/lib/store/appStore", () => ({
     selector({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
 }));
 
-vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
+const screenSize = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }));
 
 import { MemoryPage } from "./MemoryPage";
 import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
@@ -63,6 +64,7 @@ async function turnOn(): Promise<void> {
 }
 
 beforeEach(() => {
+  screenSize.phone = false;
   resetMemoryStoreForTests();
   navigate.mockReset();
   useBackend();
@@ -170,6 +172,35 @@ describe("the Memory page", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save memory" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByText("Deploy")).toBeTruthy();
+  });
+});
+
+describe("the Memory page on a phone", () => {
+  beforeEach(() => {
+    screenSize.phone = true;
+  });
+
+  it("is pushed from Settings → Memory and goes back there", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("button", { name: "Memory settings" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/memory",
+    });
+  });
+
+  it("goes back to the list from a memory's detail", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_pref" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Memory" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "memory",
+      path: "/memory",
+    });
   });
 });
 

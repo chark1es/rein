@@ -1,5 +1,4 @@
 import {
-  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   ChevronLeftIcon,
   GitPullRequestIcon,
@@ -12,7 +11,6 @@ import { useTranslation } from "react-i18next";
 
 import { PhoneSelectBar } from "@/components/inbox/BulkThreadActions";
 import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
-import { useMemoryOn } from "@/features/memory/store";
 import { useSelectMode } from "@/features/threads/selection";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
@@ -24,7 +22,8 @@ import { everyThreadScoped } from "@/lib/store/machines";
 /**
  * The phone's tab bar. Each tab uses the name its destination has in the
  * sidebar, so a place is called the same everywhere; only pull requests get a
- * shorter name here, to fit five tabs on a phone.
+ * shorter name here, to fit five tabs on a phone. MCP servers, Skills and
+ * Memory open from the Settings tab, with no tab of their own (ADR-160).
  */
 const TABS = [
   { key: "inbox", labelKey: "inbox", icon: InboxIcon, route: { kind: "inbox" } as Route },
@@ -39,12 +38,6 @@ const TABS = [
     labelKey: "footer.usage",
     icon: ChartNoAxesColumnIcon,
     route: { kind: "placeholder", surface: "usage", path: "/usage" } as Route,
-  },
-  {
-    key: "memory",
-    labelKey: "footer.memory",
-    icon: BookMarkedIcon,
-    route: { kind: "placeholder", surface: "memory", path: "/memory" } as Route,
   },
   {
     key: "pairing",
@@ -73,6 +66,7 @@ function active(route: Route, key: string): boolean {
     return (
       route.kind === "placeholder" &&
       (route.surface === "library" ||
+        route.surface === "memory" ||
         (route.surface === "settings" &&
           route.path !== "/settings/hosts" &&
           route.path !== "/settings/devices"))
@@ -92,8 +86,6 @@ function PhoneTabs() {
   // Every connected computer's threads (ADR-115).
   const threads = useApp((state) => everyThreadScoped(state));
   const approvals = useMcp((state) => state.approvals);
-  // Memory is a Labs feature; its tab shows only while it is on.
-  const memoryOn = useMemoryOn();
   const now = useNow();
   const needsYou =
     Object.values(threads).filter(
@@ -102,7 +94,7 @@ function PhoneTabs() {
 
   return (
     <nav className="q-ph-tabbar" aria-label={t("phoneNav.label")}>
-      {TABS.filter((tab) => tab.key !== "memory" || memoryOn).map((tab) => (
+      {TABS.map((tab) => (
         <button
           key={tab.key}
           type="button"

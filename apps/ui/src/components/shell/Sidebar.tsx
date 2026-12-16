@@ -2,7 +2,6 @@ import type { TFunction } from "i18next";
 import type { LucideIcon } from "lucide-react";
 import {
   BlocksIcon,
-  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -59,7 +58,7 @@ import {
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
-import { useMemory, useMemoryOn } from "@/features/memory/store";
+import { useMemory } from "@/features/memory/store";
 import {
   ProjectActions,
   ProjectGroupSection,
@@ -109,6 +108,7 @@ import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } f
 import type { CommandId } from "@/lib/keybindings";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
+import { isSettingsRoute } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import {
   getState,
@@ -551,8 +551,11 @@ function HostsMenuContent({
 
 const NO_SKILLS: never[] = [];
 
-/** MCP servers and skills live under Settings, so the library has no button of its own. */
-type Destination = "pr" | "issues" | "usage" | "memory" | "settings";
+/**
+ * MCP servers, skills and memory live under Settings, so none has a button of
+ * its own (ADR-160).
+ */
+type Destination = "pr" | "issues" | "usage" | "settings";
 
 /** Each destination's name is `sidebar:footer.<key>`. */
 const DESTINATIONS: Array<{
@@ -580,11 +583,6 @@ const DESTINATIONS: Array<{
     command: "nav.usage",
   },
   {
-    key: "memory",
-    icon: BookMarkedIcon,
-    path: "/memory",
-  },
-  {
     key: "settings",
     icon: SettingsIcon,
     path: settingsPath("general"),
@@ -610,8 +608,6 @@ function SidebarFooter({
   const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const noComputer = useApp((state) => state.noComputer);
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
-  // Memory is a Labs feature: its button appears only while it is on.
-  const memoryOn = useMemoryOn();
 
   return (
     <div className="q-side-ft">
@@ -647,7 +643,7 @@ function SidebarFooter({
         />
       </Menu>
       <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
-      {DESTINATIONS.filter((item) => item.key !== "memory" || memoryOn).map((item) => (
+      {DESTINATIONS.map((item) => (
         <Tip
           key={item.key}
           label={t(`footer.${item.key}`)}
@@ -668,9 +664,7 @@ function SidebarFooter({
                       ? "issues"
                       : item.key === "usage"
                         ? "usage"
-                        : item.key === "memory"
-                          ? "memory"
-                          : "settings",
+                        : "settings",
                 path: item.path,
               })
             }
@@ -816,11 +810,9 @@ function ThreadsSidebar() {
           ? "issues"
           : route.surface === "usage"
             ? "usage"
-            : route.surface === "memory"
-              ? "memory"
-              : route.surface === "settings"
-                ? "settings"
-                : null
+            : route.surface === "settings"
+              ? "settings"
+              : null
       : null;
 
   return (
@@ -1021,7 +1013,13 @@ function SettingsSidebar() {
     route.kind === "placeholder" && route.path.startsWith("/library/workflows");
   const workflowsOn = useWorkflowsOn();
   const workflowAsks = useWorkflows((state) => state.asks.length);
-  const section = route.kind === "placeholder" ? (route.path.split("/")[2] ?? "hosts") : "hosts";
+  // The memory pages (`/memory`, `/memory/<id>`) are Settings → Memory's (ADR-160).
+  const section =
+    route.kind !== "placeholder"
+      ? "hosts"
+      : route.surface === "memory"
+        ? "memory"
+        : (route.path.split("/")[2] ?? "hosts");
   const destination: Destination = "settings";
   const anyOnline = rows.some((row) => row.online);
   const [query, setQuery] = useState("");
@@ -1349,9 +1347,7 @@ function unreachableHostLine(
 
 export function Sidebar() {
   const route = useApp((state) => state.ui.route);
-  const settingsMode =
-    route.kind === "hosts" ||
-    (route.kind === "placeholder" && (route.surface === "settings" || route.surface === "library"));
+  const settingsMode = isSettingsRoute(route);
   return settingsMode ? <SettingsSidebar /> : <ThreadsSidebar />;
 }
 

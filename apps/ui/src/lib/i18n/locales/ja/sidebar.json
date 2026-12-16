@@ -38,8 +38,7 @@
     "pr": "プルリクエスト",
     "issues": "Issue",
     "usage": "使用量",
-    "settings": "設定",
-    "memory": "メモリ"
+    "settings": "設定"
   },
   "status": {
     "connecting": "接続中…",
