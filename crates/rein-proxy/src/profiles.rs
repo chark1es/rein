@@ -758,15 +758,20 @@ impl ProfileStore {
         state: &StoredState,
         kind: HarnessKind,
         changes: &mut crate::harness_files::Changes,
+        fallback: bool,
     ) -> Result<(), ProxyError> {
         let Some(files) = &self.files else {
             return Ok(());
         };
-        let target = file_route(state, kind)
-            .map(|(id, base, key)| {
-                let secret = self
-                    .secrets
-                    .get(&key_secret(id, &key))
+        files.plan(
+            changes,
+            self.path.parent().expect("profile directory"),
+            kind,
+            file_route(state, kind),
+            fallback,
+            |id, key| {
+                self.secrets
+                    .get(&key_secret(id, key))
                     .ok()
                     .flatten()
                     .ok_or_else(|| {
@@ -775,22 +780,15 @@ impl ProfileStore {
                             format!("Cannot read the access key for {}.", kind.slug()),
                         )
                         .with_hint("Unlock the keychain or replace the access key and try again.")
-                    })?;
-                Ok((id, base, key, secret))
-            })
-            .transpose()?;
-        files.plan(
-            changes,
-            self.path.parent().expect("profile directory"),
-            kind,
-            target,
+                    })
+            },
         )
     }
 
     pub(crate) fn sync_files(&self, kind: HarnessKind) -> Result<(), ProxyError> {
         let state = self.write();
         let mut changes = crate::harness_files::Changes::default();
-        self.plan_files(&state, kind, &mut changes)?;
+        self.plan_files(&state, kind, &mut changes, false)?;
         changes.apply(|| Ok(())).map(drop)
     }
 
@@ -828,8 +826,18 @@ impl ProfileStore {
                 let rotated = target.as_ref().is_some_and(|(id, _, key)| {
                     writes.iter().any(|(name, _)| *name == key_secret(id, key))
                 });
-                if rotated || force == Some(kind) || target != file_route(old, kind) {
-                    self.plan_files(next, kind, &mut changes)?;
+                let previous = file_route(old, kind);
+                if rotated || force == Some(kind) || target != previous {
+                    // A removed or disabled winner may hand off to another
+                    // profile. Its off switch must still work after a login.
+                    let fallback = target.is_some()
+                        && previous.is_some_and(|(id, _, _)| {
+                            !next
+                                .profiles
+                                .iter()
+                                .any(|p| p.id == id && harness(&p.harnesses, kind.slug()).enabled)
+                        });
+                    self.plan_files(next, kind, &mut changes, fallback)?;
                 }
             }
         }
@@ -1274,7 +1282,7 @@ impl ProfileStore {
             &next,
             &[],
             WriteOrder::KeysFirst,
-            Some(harness_kind),
+            enabled.then_some(harness_kind),
         )?;
         *state = next;
         drop(state);

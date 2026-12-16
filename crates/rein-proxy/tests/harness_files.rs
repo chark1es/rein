@@ -1059,3 +1059,88 @@ async fn claude_replacement_key_does_not_inherit_the_previous_endpoint() {
 async fn codex_replacement_key_does_not_inherit_the_previous_endpoint() {
     check_conflicting_restore(HarnessKind::Codex, false).await;
 }
+
+async fn disable_after_outside_login(winner_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let kind = HarnessKind::Codex;
+    let fallback = service.add_profile(profile("fallback")).await.unwrap().id;
+    let winner = service.add_profile(profile("winner")).await.unwrap().id;
+    for id in [&fallback, &winner] {
+        service
+            .set_harness_override(id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    assert!(read(home, CODEX_CONFIG).contains("winner.example"));
+    let login = json!({"auth_mode":"chatgpt","tokens":{"account_id":"external"}});
+    write(home, CODEX_AUTH, &login.to_string());
+    let (first, second) = if winner_first {
+        (&winner, &fallback)
+    } else {
+        (&fallback, &winner)
+    };
+    service
+        .set_harness_override(first, kind, false, None)
+        .await
+        .unwrap();
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(json_file(home, CODEX_AUTH) == login);
+    assert!(
+        !service
+            .profile(first)
+            .unwrap()
+            .harnesses
+            .iter()
+            .find(|h| h.harness == kind)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        service
+            .profile(second)
+            .unwrap()
+            .harnesses
+            .iter()
+            .find(|h| h.harness == kind)
+            .unwrap()
+            .enabled
+    );
+    if winner_first {
+        assert!(!home.join(CODEX_CONFIG).exists());
+    } else {
+        assert!(read(home, CODEX_CONFIG).contains("winner.example"));
+    }
+    service
+        .set_harness_override(second, kind, false, None)
+        .await
+        .unwrap();
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(service.routed(kind).is_none());
+    assert!(json_file(home, CODEX_AUTH) == login);
+    assert!(!home.join(CODEX_CONFIG).exists());
+    service
+        .set_harness_override(&winner, kind, true, None)
+        .await
+        .unwrap();
+    assert!(read(home, CODEX_CONFIG).contains("winner.example"));
+    service
+        .set_harness_override(&winner, kind, false, None)
+        .await
+        .unwrap();
+    assert!(json_file(home, CODEX_AUTH) == login);
+}
+
+#[tokio::test]
+async fn disabling_fallback_after_outside_login_leaves_winning_route_alone() {
+    disable_after_outside_login(false).await;
+}
+
+#[tokio::test]
+async fn disabling_winner_after_outside_login_keeps_fallback_out_of_files_across_restart() {
+    disable_after_outside_login(true).await;
+}

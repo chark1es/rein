@@ -89,6 +89,22 @@ impl File {
         Ok(keys.iter().any(|key| changed(key)).then_some(SignInChanged))
     }
 
+    // Other managed settings (e.g. OpenCode models) can block applying a
+    // fallback without affecting the safety of the original login.
+    pub(super) fn settings_changed(
+        &self,
+        current: Option<&str>,
+        last: &Prints,
+    ) -> Result<bool, EditError> {
+        if matches!(self, Self::CodexConfig | Self::CodexAuth) {
+            return Ok(false); // already checked by conflict
+        }
+        let doc = self.json(current)?;
+        Ok(last
+            .iter()
+            .any(|(key, saved)| *saved != fingerprint(doc.pointer(key))))
+    }
+
     pub(super) fn render(
         &self,
         current: Option<&str>,

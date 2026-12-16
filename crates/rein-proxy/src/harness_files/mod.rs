@@ -21,6 +21,10 @@ pub(crate) const KINDS: [HarnessKind; 3] = [
     HarnessKind::Opencode,
 ];
 
+// Keep startup from adopting a new login while a fallback still routes
+// rein sessions. Turning off the last keyed route clears the marker.
+const PAUSED: &str = r#"{"paused":true}"#;
+
 type Directory = Result<PathBuf, rein_harness::HomeError>;
 
 /// The harness directories used by one daemon. WSL daemons use their own
@@ -197,7 +201,9 @@ impl HarnessFiles {
         changes: &mut Changes,
         dir: &Path,
         kind: HarnessKind,
-        target: Option<(&str, &str, String, String)>,
+        target: Option<(&str, &str, String)>,
+        fallback: bool,
+        secret: impl FnOnce(&str, &str) -> Result<String, ProxyError>,
     ) -> Result<(), ProxyError> {
         let files = match kind {
             HarnessKind::ClaudeCode => vec![(
@@ -229,6 +235,17 @@ impl HarnessFiles {
         let backup_path = dir.join(format!("{}-original.json", kind.slug()));
         let saved =
             read(&backup_path).map_err(|_| failure(kind, "cannot read the sign-in backup"))?;
+        if saved.as_deref() == Some(PAUSED) {
+            if target.is_none() {
+                changes.retire(kind, &backup_path, saved, self.restrict);
+            } else if !fallback {
+                return Err(
+                    failure(kind, "found a sign-in or setting that changed outside rein")
+                        .with_hint("Turn routing off on every profile before turning it back on."),
+                );
+            }
+            return Ok(());
+        }
         let paths: Vec<_> = files.iter().map(|(_, path)| path.clone()).collect();
         let active = saved
             .as_deref()
@@ -277,24 +294,9 @@ impl HarnessFiles {
         if kind == HarnessKind::Opencode {
             check_plain_json(&files[1].1)?;
         }
-        let route = target.map(|(id, base, key, secret)| {
-            let models = if kind == HarnessKind::Opencode {
-                self.catalogs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .for_route(id, key, base, &secret)
-                    .map(model_entries)
-            } else {
-                None
-            };
-            Route {
-                base,
-                secret,
-                models,
-            }
-        });
+        let mut pause = false;
         let mut recovery = None;
-        if route.is_none() {
+        if target.is_none() || (fallback && active.is_some()) {
             // Inspect the endpoint first so the result names a changed
             // destination even when the credential was also replaced.
             for (i, (file, _)) in files.iter().enumerate().rev() {
@@ -304,10 +306,37 @@ impl HarnessFiles {
                 {
                     self.save_recovery(changes, dir, kind, &backup, reason)?;
                     recovery = Some(reason);
+                    pause = fallback;
                     break;
+                }
+                if fallback
+                    && file
+                        .settings_changed(current[i].as_deref(), &backup.last[i])
+                        .map_err(|error| edit_error(kind, file, error))?
+                {
+                    pause = true;
                 }
             }
         }
+        let route = if let Some((id, base, key)) = target.filter(|_| !pause) {
+            let secret = secret(id, &key)?;
+            let models = if kind == HarnessKind::Opencode {
+                self.catalogs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .for_route(id, key, base, &secret)
+                    .map(model_entries)
+            } else {
+                None
+            };
+            Some(Route {
+                base,
+                secret,
+                models,
+            })
+        } else {
+            None
+        };
         // Switch Codex to the proxy key before redirecting requests. Undo in
         // reverse order so the personal login never points at the proxy.
         let mut order: Vec<_> = (0..files.len()).collect();
@@ -336,7 +365,15 @@ impl HarnessFiles {
         for (path, before, after) in edits {
             changes.push(kind, path, before, after, self.restrict);
         }
-        if route.is_none() {
+        if pause {
+            changes.push(
+                kind,
+                &backup_path,
+                saved,
+                Some(PAUSED.into()),
+                self.restrict,
+            );
+        } else if route.is_none() {
             changes.retire(kind, &backup_path, saved, self.restrict);
         }
         Ok(())
