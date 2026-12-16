@@ -25,6 +25,11 @@ export function localizeThreadError(
   ) {
     return { message: t("turn.errors.contextBusy"), hint: null };
   }
+  if (
+    message === "The context is full. Answer or dismiss the pending request before trying again."
+  ) {
+    return { message: t("turn.errors.contextApproval"), hint: null };
+  }
   // crates/rein-daemon/src/threads.rs `routed_without_model`.
   const routed = /^This harness now routes through (.+); choose one of its models$/.exec(message);
   if (routed) {

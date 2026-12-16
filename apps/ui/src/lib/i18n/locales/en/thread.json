@@ -101,6 +101,7 @@
     "retryable": "The turn can be retried from the composer.",
     "errors": {
       "contextTooLarge": "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+      "contextApproval": "The context is full. Answer or dismiss the pending request before trying again.",
       "contextBusy": "The context is full. Let background work finish or stop it before trying again.",
       "routedWithoutModel": "This harness now routes through {{profile}}; choose one of its models.",
       "routedWithoutModelHint": "Pick a model from the thread's model picker, then send again."
