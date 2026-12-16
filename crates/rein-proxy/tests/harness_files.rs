@@ -1,86 +1,437 @@
-//! Exercise the same profile edits the daemon makes, in an isolated home.
-use rein_protocol::{HarnessKind, ProxyProfileDraft};
-use rein_proxy::{DEFAULT_CAPABILITY_TTL, MemorySecretStore, ProxyService, harness_kinds};
-use std::sync::Arc;
+//! Exercise daemon profile edits in an isolated home.
+use std::{fs, path::Path, sync::Arc};
+
+use rein_protocol::{HarnessKind, ProxyProfileDraft, ProxyProfilePatch};
+use rein_proxy::{
+    DEFAULT_CAPABILITY_TTL, HarnessFiles, MemorySecretStore, ProxyService, harness_kinds,
+};
+use serde_json::{Value, json};
+
+const CODEX_AUTH: &str = ".codex/auth.json";
+const CODEX_CONFIG: &str = ".codex/config.toml";
+const CLAUDE: &str = ".claude/settings.json";
+const OPEN_AUTH: &str = ".local/share/opencode/auth.json";
+const OPEN_CONFIG: &str = ".config/opencode/opencode.json";
+const FILES: [&str; 5] = [CODEX_AUTH, CODEX_CONFIG, CLAUDE, OPEN_AUTH, OPEN_CONFIG];
+
+fn open(home: &Path, secrets: &Arc<MemorySecretStore>) -> ProxyService {
+    ProxyService::open_with_files(
+        home.join("proxy"),
+        secrets.clone(),
+        DEFAULT_CAPABILITY_TTL,
+        HarnessFiles::at(home),
+    )
+    .unwrap()
+}
+
+fn profile(name: &str) -> ProxyProfileDraft {
+    ProxyProfileDraft {
+        name: name.into(),
+        base_url: format!("https://{name}.example/v1"),
+        api_key: Some(format!("{name}-{}", std::process::id())),
+        management_key: Some(format!("admin-{}", std::process::id())),
+        access_keys: vec![],
+        default: true,
+    }
+}
+
+fn write(home: &Path, file: &str, data: &str) {
+    let path = home.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+
+fn read(home: &Path, file: &str) -> String {
+    fs::read_to_string(home.join(file)).unwrap()
+}
+fn json_file(home: &Path, file: &str) -> Value {
+    serde_json::from_str(&read(home, file)).unwrap()
+}
+
+fn check(home: &Path, name: &str) {
+    let key = profile(name).api_key.unwrap();
+    let root = format!("https://{name}.example");
+    let auth = json_file(home, CODEX_AUTH);
+    assert!(auth["OPENAI_API_KEY"] == key);
+    assert_eq!(auth["auth_mode"], "apikey");
+    assert!(auth.get("tokens").is_none());
+    let config = read(home, CODEX_CONFIG)
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(config["model_provider"].as_str(), Some("openai"));
+    assert_eq!(config["cli_auth_credentials_store"].as_str(), Some("file"));
+    assert_eq!(
+        config["openai_base_url"].as_str().unwrap(),
+        format!("{root}/v1")
+    );
+    let claude = json_file(home, CLAUDE);
+    assert!(claude["env"]["ANTHROPIC_AUTH_TOKEN"] == key);
+    assert_eq!(claude["env"]["ANTHROPIC_BASE_URL"], root);
+    assert!(claude["env"].get("ANTHROPIC_API_KEY").is_none());
+    let auth = json_file(home, OPEN_AUTH);
+    assert!(auth["rein-cliproxy"]["key"] == key);
+    assert_eq!(auth["rein-cliproxy"]["type"], "api");
+    let config = json_file(home, OPEN_CONFIG);
+    let settings = &config["providers"]["rein-cliproxy"]["settings"];
+    assert!(settings["apiKey"] == key);
+    assert_eq!(settings["baseURL"], format!("{root}/v1"));
+    for path in FILES {
+        assert!(!read(home, path).contains(&profile(name).management_key.unwrap()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(home.join(path)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn routing_is_visible_to_tools_outside_rein() {
-    let home = tempfile::tempdir().unwrap();
-    if std::env::var_os("REIN_TEST_HOME").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "routing_is_visible_to_tools_outside_rein",
-                "--nocapture",
-            ])
-            .env("REIN_TEST_HOME", home.path())
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .env_remove("CODEX_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let home = std::path::PathBuf::from(std::env::var_os("REIN_TEST_HOME").unwrap());
-    let dir = home.join("proxy");
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
     let secrets = Arc::new(MemorySecretStore::new());
-    let service = ProxyService::open(&dir, secrets.clone(), DEFAULT_CAPABILITY_TTL).unwrap();
-    let key = format!("local-{}", std::process::id());
-    let profile = service
-        .add_profile(ProxyProfileDraft {
-            name: "local".into(),
-            base_url: "https://proxy.example/v1".into(),
-            management_key: None,
-            api_key: Some(key.clone()),
-            access_keys: Vec::new(),
-            default: true,
-        })
-        .await
-        .unwrap();
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
     for kind in harness_kinds() {
         service
-            .set_harness_override(&profile.id, kind, true, None)
+            .set_harness_override(&id, kind, true, None)
             .await
             .unwrap();
         assert!(service.override_for(kind, "default").is_some());
     }
-    for path in [
-        ".codex/auth.json",
-        ".codex/config.toml",
-        ".claude/settings.json",
-        ".claude/.credentials.json",
-        ".local/share/opencode/auth.json",
-        ".config/opencode/opencode.json",
-        ".config/opencode/opencode.jsonc",
-        ".gemini/antigravity-cli/settings.json",
-        ".gemini/settings.json",
-        "proxy/proxy-profiles.json",
-        "proxy/proxy-access-keys.json",
-    ] {
-        eprintln!("{path}: {}", home.join(path).exists());
+    check(home, "local");
+    assert!(!home.join(".gemini").exists());
+    assert!(!home.join(".claude/.credentials.json").exists());
+    for kind in harness_kinds() {
+        service
+            .set_harness_override(&id, kind, false, None)
+            .await
+            .unwrap();
     }
-    let files = [
-        ".codex/auth.json",
-        ".codex/config.toml",
-        ".claude/settings.json",
-        ".local/share/opencode/auth.json",
-        ".config/opencode/opencode.json",
+    for file in FILES {
+        assert!(!home.join(file).exists());
+    }
+}
+
+#[tokio::test]
+async fn repeated_edits_and_restart_restore_the_first_sign_in_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let originals = [
+        r#"{"auth_mode":"chatgpt","tokens":{"account_id":"personal"},"other":true}"#,
+        "# keep this\nmodel_provider = 'personal'\n[features]\nother = true\n",
+        r#"{"env":{"ANTHROPIC_API_KEY":"personal","other":"on"},"permissions":{"deny":[]}}"#,
+        r#"{"other":{"type":"api","key":"personal"}}"#,
+        r#"{"providers":{"other":{"name":"Own"}},"theme":"own"}"#,
     ];
-    let missing: Vec<_> = files
-        .into_iter()
-        .filter(|file| !home.join(file).exists())
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "routing only reached child processes, missing {missing:?}"
+    for (file, data) in FILES.into_iter().zip(originals) {
+        write(home, file, data);
+    }
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("first")).await.unwrap().id;
+    for kind in harness_kinds() {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    check(home, "first");
+    assert_eq!(json_file(home, CODEX_AUTH)["other"], true);
+    assert!(read(home, CODEX_CONFIG).contains("# keep this"));
+    assert_eq!(json_file(home, CLAUDE)["env"]["other"], "on");
+    assert_eq!(json_file(home, OPEN_AUTH)["other"]["type"], "api");
+    assert_eq!(
+        json_file(home, OPEN_CONFIG)["providers"]["other"]["name"],
+        "Own"
     );
-    let auth: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(home.join(".codex/auth.json")).unwrap()).unwrap();
-    assert!(auth["OPENAI_API_KEY"] == key);
-    assert_eq!(auth["auth_mode"], "apikey");
+    let before = FILES.map(|file| read(home, file));
+    drop(service);
+    let service = open(home, &secrets);
+    for kind in harness_kinds() {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    assert!(before == FILES.map(|file| read(home, file)));
+    let next = profile("second");
+    service
+        .update_profile(
+            &id,
+            ProxyProfilePatch {
+                base_url: Some(next.base_url),
+                api_key: next.api_key,
+                ..ProxyProfilePatch::empty()
+            },
+        )
+        .await
+        .unwrap();
+    check(home, "second");
+    service.remove_profile(&id).await.unwrap();
+    for (file, data) in FILES.into_iter().zip(originals) {
+        assert!(read(home, file) == data, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_files_reject_the_whole_edit_without_exposing_their_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let id = service.add_profile(profile("first")).await.unwrap().id;
+    let corrupt = format!("{{invalid-{}", std::process::id());
+    write(home, CODEX_CONFIG, &corrupt);
+    let err = service
+        .set_harness_override(&id, HarnessKind::Codex, true, None)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("Codex"));
+    assert!(!format!("{err:?}").contains(&corrupt));
+    assert!(!home.join(CODEX_AUTH).exists());
+    assert_eq!(read(home, CODEX_CONFIG), corrupt);
+    assert!(service.routed(HarnessKind::Codex).is_none());
+    write(home, CODEX_CONFIG, "");
+    for kind in harness_kinds() {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    let before = read(home, CLAUDE);
+    write(home, OPEN_AUTH, "[]");
+    let err = service.remove_profile(&id).await.unwrap_err();
+    assert!(err.message.contains("OpenCode"));
+    assert!(read(home, CLAUDE) == before);
+    assert_eq!(read(home, OPEN_AUTH), "[]");
     assert!(service.routed(HarnessKind::Codex).is_some());
+}
+
+#[tokio::test]
+async fn changes_to_unrelated_settings_during_routing_survive_restoration() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let id = service.add_profile(profile("first")).await.unwrap().id;
+    for kind in harness_kinds() {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    for file in [CLAUDE, CODEX_AUTH, OPEN_AUTH, OPEN_CONFIG] {
+        let mut value = json_file(home, file);
+        value["later"] = json!({"keep":true});
+        write(home, file, &value.to_string());
+    }
+    write(
+        home,
+        CODEX_CONFIG,
+        &format!("{}\nnew = true\n", read(home, CODEX_CONFIG)),
+    );
+    service.remove_profile(&id).await.unwrap();
+    for file in [CLAUDE, CODEX_AUTH, OPEN_AUTH, OPEN_CONFIG] {
+        assert!(
+            json_file(home, file) == json!({"later":{"keep":true}}),
+            "{file}"
+        );
+    }
+    assert_eq!(read(home, CODEX_CONFIG).trim(), "new = true");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn does_not_follow_links_in_a_harness_directory_or_an_auth_file() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let id = service.add_profile(profile("first")).await.unwrap().id;
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), home.join(".codex")).unwrap();
+    write(outside.path(), "test", "{}");
+    fs::create_dir(home.join(".claude")).unwrap();
+    symlink(outside.path().join("test"), home.join(CLAUDE)).unwrap();
+    for kind in [HarnessKind::Codex, HarnessKind::ClaudeCode] {
+        assert!(
+            service
+                .set_harness_override(&id, kind, true, None)
+                .await
+                .is_err()
+        );
+    }
+    assert!(!outside.path().join("auth.json").exists());
+    assert_eq!(read(outside.path(), "test"), "{}");
+}
+
+#[tokio::test]
+async fn only_the_winning_profile_and_selected_key_reach_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let first = service.add_profile(profile("first")).await.unwrap();
+    let kind = HarnessKind::Codex;
+    service
+        .set_harness_override(&first.id, kind, true, None)
+        .await
+        .unwrap();
+    let mut next = profile("second");
+    let alternate = profile("alternate").api_key.unwrap();
+    next.access_keys = vec![
+        rein_protocol::ProxyAccessKeyDraft {
+            label: "primary".into(),
+            key: next.api_key.take().unwrap(),
+        },
+        rein_protocol::ProxyAccessKeyDraft {
+            label: "alternative".into(),
+            key: alternate.clone(),
+        },
+    ];
+    let second = service.add_profile(next).await.unwrap();
+    let chosen = second.access_keys[1].id.clone();
+    service
+        .set_harness_override(&second.id, kind, true, Some(chosen.clone()))
+        .await
+        .unwrap();
+    assert!(json_file(home, CODEX_AUTH)["OPENAI_API_KEY"] == alternate);
+    service
+        .update_profile(
+            &second.id,
+            ProxyProfilePatch {
+                remove_access_keys: vec![chosen],
+                ..ProxyProfilePatch::empty()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(json_file(home, CODEX_AUTH)["OPENAI_API_KEY"] == profile("second").api_key.unwrap());
+    service.remove_profile(&second.id).await.unwrap();
+    assert!(json_file(home, CODEX_AUTH)["OPENAI_API_KEY"] == profile("first").api_key.unwrap());
+    assert!(read(home, CODEX_CONFIG).contains("first.example/v1"));
+    service
+        .update_profile(
+            &first.id,
+            ProxyProfilePatch {
+                clear_api_key: true,
+                ..ProxyProfilePatch::empty()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!home.join(CODEX_AUTH).exists());
+    assert!(!home.join(CODEX_CONFIG).exists());
+    assert!(service.routed(kind).is_some());
+}
+
+#[tokio::test]
+async fn opencode_gets_the_selected_keys_catalogue_even_after_enable() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"id":"test-model","owned_by":"vendor"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut draft = profile("first");
+    draft.management_key = None;
+    draft.base_url = server.uri();
+    let id = service.add_profile(draft).await.unwrap().id;
+    service
+        .set_harness_override(&id, HarnessKind::Opencode, true, None)
+        .await
+        .unwrap();
+    service.models(&id, None).await.unwrap();
+    assert_eq!(
+        json_file(home, OPEN_CONFIG)["providers"]["rein-cliproxy"]["models"],
+        json!({"test-model":{}})
+    );
+}
+
+#[tokio::test]
+async fn a_write_failure_restores_earlier_changes_and_aborts_the_toggle() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let files = HarnessFiles::new(
+        home,
+        |_| None,
+        |file| {
+            static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if file.parent().unwrap().ends_with(".codex")
+                && WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    let service = ProxyService::open_with_files(
+        home.join("proxy"),
+        Arc::new(MemorySecretStore::new()),
+        DEFAULT_CAPABILITY_TTL,
+        files,
+    )
+    .unwrap();
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(home, CODEX_AUTH, r#"{ "tokens": {} }"#);
+    let old = read(home, CODEX_AUTH);
+    let err = service
+        .set_harness_override(&id, HarnessKind::Codex, true, None)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("Codex"));
+    assert!(read(home, CODEX_AUTH) == old);
+    assert!(!home.join(CODEX_CONFIG).exists());
+    assert!(!home.join("proxy/codex-original.json").exists());
+    assert!(service.routed(HarnessKind::Codex).is_none());
+}
+
+#[tokio::test]
+async fn only_explicit_absolute_harness_directories_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let files = HarnessFiles::new(
+        home,
+        |key| match key {
+            "CODEX_HOME" => Some(home.join("custom").into_os_string()),
+            "CLAUDE_CONFIG_DIR" => Some("../other".into()),
+            "XDG_CONFIG_HOME" => Some(home.join("settings").into_os_string()),
+            "XDG_DATA_HOME" => Some(home.join("data").into_os_string()),
+            _ => None,
+        },
+        |_| Ok(()),
+    );
+    let service = ProxyService::open_with_files(
+        home.join("proxy"),
+        Arc::new(MemorySecretStore::new()),
+        DEFAULT_CAPABILITY_TTL,
+        files,
+    )
+    .unwrap();
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    for kind in [HarnessKind::Codex, HarnessKind::Opencode] {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    assert!(
+        service
+            .set_harness_override(&id, HarnessKind::ClaudeCode, true, None)
+            .await
+            .is_err()
+    );
+    assert!(home.join("custom/auth.json").is_file());
+    assert!(home.join("settings/opencode/opencode.json").is_file());
+    assert!(home.join("data/opencode/auth.json").is_file());
+    for file in FILES {
+        assert!(!home.join(file).exists());
+    }
 }

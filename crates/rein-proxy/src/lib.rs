@@ -15,6 +15,7 @@
 mod account_limits;
 mod error;
 mod failover;
+mod harness_files;
 mod limits;
 mod models;
 mod overrides;
@@ -28,6 +29,7 @@ mod snapshot;
 pub use account_limits::read_account_limits;
 pub use error::{ProxyError, ProxyErrorKind};
 pub use failover::{eligible_failovers, pick_failover};
+pub use harness_files::HarnessFiles;
 pub use limits::read_limits;
 pub use models::list_models;
 pub use overrides::{

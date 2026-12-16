@@ -3637,6 +3637,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml_edit 0.22.27",
  "tracing",
  "url",
  "wiremock",

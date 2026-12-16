@@ -50,9 +50,9 @@ type CatalogKey = (String, Option<String>);
 
 /// Catalogues and the reads that refresh them, under one lock.
 #[derive(Default)]
-struct CatalogState {
+pub(crate) struct CatalogState {
     /// Last catalogue per profile and key.
-    catalogs: HashMap<CatalogKey, ProxyModelCatalog>,
+    pub(crate) catalogs: HashMap<CatalogKey, ProxyModelCatalog>,
     /// Bumped by every [`ProxyService::invalidate`]; a read only lands in the
     /// cache when its profile's generation is unchanged since it started.
     generations: HashMap<String, u64>,
@@ -209,7 +209,7 @@ pub struct ProxyService {
     catalog_file: SnapshotWriter,
     http: Client,
     capabilities: Mutex<HashMap<String, ProxyCapabilities>>,
-    catalogs: Mutex<CatalogState>,
+    catalogs: Arc<Mutex<CatalogState>>,
     read_tokens: AtomicU64,
     ttl: Duration,
     events: broadcast::Sender<ProxyEvent>,
@@ -244,9 +244,45 @@ impl ProxyService {
         secrets: Arc<dyn SecretStore>,
         ttl: Duration,
     ) -> Result<Self, ProxyError> {
-        let store = Arc::new(ProfileStore::open(&dir, secrets)?);
-        let catalog_path = dir.as_ref().join(CATALOG_FILE);
+        Self::build(dir.as_ref(), secrets, ttl, None)
+    }
+
+    /// Opens a daemon service with native sign-in files in the specified home.
+    /// Embedders and tests that call `open` never change the user's files.
+    pub fn open_with_files(
+        dir: impl AsRef<Path>,
+        secrets: Arc<dyn SecretStore>,
+        ttl: Duration,
+        files: crate::HarnessFiles,
+    ) -> Result<Self, ProxyError> {
+        Self::build(dir.as_ref(), secrets, ttl, Some(files))
+    }
+
+    fn build(
+        dir: &Path,
+        secrets: Arc<dyn SecretStore>,
+        ttl: Duration,
+        files: Option<crate::HarnessFiles>,
+    ) -> Result<Self, ProxyError> {
+        let mut store = ProfileStore::open(dir, secrets)?;
+        let catalog_path = dir.join(CATALOG_FILE);
         let catalogs = load_catalogs(&catalog_path, &store);
+        let catalogs = Arc::new(Mutex::new(CatalogState {
+            catalogs,
+            ..CatalogState::default()
+        }));
+        if let Some(mut files) = files {
+            files.catalogs = Arc::clone(&catalogs);
+            store.files = Some(files);
+            // A bad file must never prevent starting the daemon or restoring
+            // other harnesses. An explicit retry reports the same error.
+            for kind in crate::harness_files::KINDS {
+                if let Err(error) = store.sync_files(kind) {
+                    tracing::warn!(%error, "could not reconcile proxy routing");
+                }
+            }
+        }
+        let store = Arc::new(store);
         let http = Client::builder()
             .timeout(HTTP_TIMEOUT)
             .user_agent(concat!("rein-proxy/", env!("CARGO_PKG_VERSION")))
@@ -258,10 +294,7 @@ impl ProxyService {
             catalog_file: SnapshotWriter::new(catalog_path),
             http,
             capabilities: Mutex::new(HashMap::new()),
-            catalogs: Mutex::new(CatalogState {
-                catalogs,
-                ..CatalogState::default()
-            }),
+            catalogs,
             read_tokens: AtomicU64::new(0),
             ttl,
             events,
@@ -530,6 +563,14 @@ impl ProxyService {
                     state.catalogs.insert(key.clone(), catalog.clone());
                     self.persist_catalogs(&state);
                 }
+                // A custom OpenCode provider lists its models explicitly.
+                // Refresh under the store's gate, after dropping the cache lock.
+                if self.store.files.is_some()
+                    && self.routed_profile(HarnessKind::Opencode).as_ref() == Some(id)
+                    && let Err(error) = self.store.sync_files(HarnessKind::Opencode)
+                {
+                    return Read::Current(Err(error));
+                }
                 let _ = self.events.send(ProxyEvent::ModelsChanged {
                     profile_id: id.clone(),
                     catalog: catalog.clone(),
@@ -540,9 +581,10 @@ impl ProxyService {
                 // A failure against settings that were edited (or removed)
                 // mid-read says nothing about the profile as it is now: the
                 // caller reads again instead of reporting the old URL's error.
+                let exists = self.store.contains(id);
                 {
                     let state = self.catalog_state();
-                    if !self.store.contains(id) || state.generation(id.as_str()) != generation {
+                    if !exists || state.generation(id.as_str()) != generation {
                         return Read::Stale(Err(error));
                     }
                 }
