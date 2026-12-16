@@ -194,6 +194,28 @@ describe("the phone thread composer (ADR-165)", () => {
       .filter((found) => /\.q-ph-(pill|row|text|tools|plus|enhance|send)/.test(found.selector));
   }
 
+  /** A declaration's pixel value in a rule's body (0 when it has none). */
+  function px(body: string, property: string): number {
+    const found = body.match(new RegExp(`(?:^|[\\s;])${property}\\s*:\\s*(-?[\\d.]+)px`));
+    return found ? Number(found[1]) : 0;
+  }
+
+  it("leaves the text at least 40% of the one row at 320 px", () => {
+    const css = code(phone);
+    // The pill sits 12 px from the screen's edges (16 px of dock, -4 px of
+    // margin) inside a 1 px hairline.
+    expect(px(rule(css, ".q-ph-pill"), "margin-inline")).toBe(-4);
+    const row = 320 - 2 * 12 - 2;
+    const target = px(rule(css, ".q-ph-row .q-ibtn"), "width");
+    const model = px(rule(css, ".q-ph-pill:not([data-expanded]) .q-ph-tools .q-model"), "width");
+    const send = px(rule(css, ".q-ph-tools .q-send,\n  .q-ph-tools .q-send.ready"), "width");
+    const padding = px(rule(css, ".q-ph-row"), "padding-inline") * 2;
+    // Attach and the microphone are icon buttons; the model and Send are fixed.
+    expect(model).toBeGreaterThan(0);
+    const text = row - padding - 2 * target - model - send;
+    expect(text / row).toBeGreaterThanOrEqual(0.4);
+  });
+
   it("mirrors in right-to-left text: no physical left or right", () => {
     const rules = composerRules();
     expect(rules.length).toBeGreaterThan(10);

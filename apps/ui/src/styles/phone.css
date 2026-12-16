@@ -569,7 +569,6 @@
     grid-template-areas: "plus text tools";
     align-items: end;
     min-width: 0;
-    padding-inline: 2px;
   }
   /* Wrapped text: the text takes the whole width, the controls a row under it. */
   .q-ph-pill[data-expanded] .q-ph-row {
@@ -683,6 +682,18 @@
   .q-ph-tools .q-model > svg:first-of-type {
     width: 16px;
     height: 16px;
+  }
+  /* In the one row the model is a 44 px target like its neighbours (T3's is
+     a bare circle): its logo and a small chevron, so the text keeps 40% of
+     the row at 320 px. */
+  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model {
+    width: 44px;
+    padding-inline: 0;
+    gap: 2px;
+  }
+  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model > .lucide-chevron-down {
+    width: 10px;
+    height: 10px;
   }
   /* Send: a 30 px circle in a 44 px target, always there; faint until there
      is something to send. Stop takes the same slot in ink, not red: red
