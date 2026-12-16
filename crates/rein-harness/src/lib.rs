@@ -771,6 +771,15 @@ pub trait HarnessSession: Send {
     /// adapter when a session-level switch is not supported.
     fn kind(&self) -> HarnessKind;
 
+    /// Seeds a fresh session with attributed historical messages. Only a definite
+    /// lack of support may return false and allow the caller to inline the text.
+    async fn inject_history(
+        &mut self,
+        _history: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        Ok(false)
+    }
+
     /// Sends a user message to the harness, starting the thread's next turn.
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError>;
 
