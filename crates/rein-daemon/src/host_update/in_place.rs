@@ -617,8 +617,20 @@ pub fn recover(handoff: &Handoff, args: &[OsString], may_start: &dyn Fn() -> boo
     }
 }
 
+/// Whether the watched process `pid` said itself that it was told to stop
+/// before it served (its [`Stage::Stopped`] note). With the previous
+/// version's note (it went back itself) the install path no longer holds
+/// the update, and keeping it changes nothing either.
+fn stopped_itself(handoff: &Handoff, pid: u32) -> bool {
+    read_note::<ReadyNote>(&handoff.ready).is_some_and(|note| {
+        note.pid == pid && handoff.expects(&note.version) && note.stage == Stage::Stopped
+    })
+}
+
 /// Follows a restarted daemon until it serves, and recovers when it does
-/// not. `None` when it serves.
+/// not. `None` when it serves. A stop the update itself took keeps it
+/// installed and starts nothing; any other stop puts the previous version
+/// back and starts nothing; a crash or silence puts it back and starts it.
 pub fn follow(
     handoff: &Handoff,
     watched: &mut dyn Watched,
@@ -636,6 +648,16 @@ pub fn follow(
             // It may have got the stop too: let it end on its own first.
             watched.ask_to_stop();
             watched.end_within(STOP_GRACE);
+            if stopped_itself(handoff, watched.pid()) {
+                // Its own stop, not a failed start: it passed the check and
+                // may have migrated the data folder, so it stays installed
+                // for the next start, as on Windows. Nothing is started.
+                tracing::info!(
+                    target_version = %handoff.target_version,
+                    "the updated reind was told to stop before it served; it stays installed"
+                );
+                return Some(Recovery::Failed);
+            }
             Some(recover(handoff, args, &|| false))
         }
         Verdict::Exited => {
@@ -1464,6 +1486,46 @@ mod tests {
             !install.dir.path().join("old-started").exists(),
             "nothing started"
         );
+    }
+
+    /// Opus r4 P2-2: an update told to stop before it served (it may have
+    /// migrated the data folder by then) says so and is kept for the next
+    /// start, as on Windows; nothing is started. A stop it never took
+    /// itself still puts the previous version back.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_took_a_stop_itself_stays_installed() {
+        let said_stopped = "printf '{\"pid\":%s,\"version\":\"2.0.0\",\"stage\":\"stopped\"}' $$ > \"$REIN_RESTART_READY\"";
+        // It says so and ends while the watcher waits.
+        let (install, handoff) = Install::new(&format!("{said_stopped}\nexit 0"));
+        let mut watched = install.start_new(&handoff);
+        assert_eq!(
+            follow(&handoff, &mut watched, &[], within(10_000), &|| false),
+            Some(Recovery::Failed),
+            "nothing started"
+        );
+        verify(&handoff.current, "2.0.0").expect("the update stays installed");
+        assert!(!install.dir.path().join("old-started").exists());
+
+        // The stop reached both: the watcher first, the update's note after.
+        let (install, handoff) = Install::new(&format!("sleep 0.3\n{said_stopped}\nexit 0"));
+        let mut watched = install.start_new(&handoff);
+        assert_eq!(
+            follow(&handoff, &mut watched, &[], within(10_000), &|| true),
+            Some(Recovery::Failed)
+        );
+        verify(&handoff.current, "2.0.0").expect("the update stays installed");
+        assert!(!install.dir.path().join("old-started").exists());
+
+        // A stop the update never said it took: the previous version goes back.
+        let (install, handoff) = Install::new("sleep 0.3\nexit 0");
+        let mut watched = install.start_new(&handoff);
+        assert_eq!(
+            follow(&handoff, &mut watched, &[], within(10_000), &|| true),
+            Some(Recovery::Failed)
+        );
+        verify(&handoff.current, "1.0.0").expect("the previous version is back");
+        assert!(!install.dir.path().join("old-started").exists());
     }
 
     /// Giving back never undoes another install: once the install path holds

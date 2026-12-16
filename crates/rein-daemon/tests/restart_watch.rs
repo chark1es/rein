@@ -307,10 +307,12 @@ fn catches(pid: u32, signal: i32) -> bool {
         .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
 }
 
-/// Opus r3 P2-2: the updated reind is told to stop while it still waits
-/// for its data folder (a long first start), and only it is (`kill <pid>`).
-/// It says it stopped, and the watcher takes that as a stop: the previous
-/// version goes back and nothing is started on the newer data folder.
+/// Opus r3 P2-2 / r4 P2-2: the updated reind is told to stop before it
+/// serves (here while it still waits for its data folder; later it may be
+/// migrating it), and only it is (`kill <pid>`). It says it stopped, and the
+/// watcher takes that as a stop, not a failed start: nothing is started,
+/// and the update stays installed for the next start, so the previous
+/// version never runs on a data folder the update may have migrated.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stop_sent_only_to_the_update_before_it_serves_starts_nothing() {
@@ -373,8 +375,8 @@ fn a_stop_sent_only_to_the_update_before_it_serves_starts_nothing() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(install.relaunched(), None, "nothing started after the stop");
     assert!(
-        install.installed() == install.previous,
-        "the update went back"
+        install.installed() == install.update,
+        "the update stays installed"
     );
     drop(lock);
 }
