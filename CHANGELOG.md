@@ -3,6 +3,16 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
+  stays a single row (attach, text, model, microphone, Send) until your text wraps, then puts the
+  text on top with the controls under it. Send is always there; with an empty box while the agent
+  works, the same button stops the turn. Hold Send to choose Queue or Steer, and type a space in
+  an empty box to take the suggested prompt.
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over

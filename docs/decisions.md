@@ -13298,3 +13298,67 @@ origin, never the app's) and has no top-navigation grant.
   or page.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
+
+## ADR-160: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
+
+**Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
+
+**Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
+The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
+square-cornered box, under a hairline across the dock. It had no model control and no Stop, and its
+send button vanished whenever the box was empty, so the one place the phone's thumb rests could not
+stop a turn or change the model, and its layout shifted as text came and went.
+
+### Decision
+
+- **One pill.** The composer is one rounded surface (radius 27) on `bg-raised` with the composer
+  hairline and a soft floating shadow (`--composer-float`), 12 px from the screen's edges. The dock
+  loses its top hairline; a 16 px fade from transparent to the page sits over the stream's own
+  bottom padding, so the last message stays fully readable above it.
+- **Two layouts, chosen by the text.** While the text fits one line, and while the box is empty,
+  it is one row of 44 px targets: attach, the box, the model as its harness's logo, the microphone,
+  Send. Once the text is taller than a line and a half, the text takes the full width (up to four
+  lines, then it scrolls) over a toolbar row. The rule reads the text's measured height, never
+  focus, and collapses only when the text, laid out on one line, is at least 8 px narrower than the
+  one-row slot it was measured in, so the two layouts cannot trade places at the boundary. As a
+  last guard, a text that just expanded the row never collapses it by itself. The layouts are one
+  grid, so the box is never remounted and keeps focus, selection and IME state.
+- **Send is always in its slot**, a 30 px circle in a 44 px target: faint when there is nothing to
+  send, the accent when there is, with the queue, steer, goal or save glyph the desktop button
+  shows.
+- **Stop takes the send slot** while the box is empty (no text, files or chips), no queued message
+  is open for editing, and the header would offer Stop: one predicate, `canStopTurn`, now answers
+  for both (working, the connection not stale, the computer reachable, and a wait Stop can end).
+  It calls the same `interruptThread`. It is an ink circle with a square, not T3's red: in rein red
+  means failure or an unreachable computer (DESIGN.md).
+- **Hold Send for the other follow-up.** While a turn runs on a harness that can steer and the
+  daemon is in reach, Send sits in the shared menu's context trigger: a long press, a right-click or
+  the context-menu key opens **Queue** and **Steer** with the current default marked, and the
+  choice sends through the same path as the opposite chord. A plain tap still does the default.
+- **Space takes a suggestion.** In the phone's empty box with a suggestion offered, a typed space
+  fills in the suggestion instead (T3's mobile rule); the **Use suggestion** pill stays.
+
+### Kept rein's own
+
+- **The model control is the thread's own picker** (`ThreadControls` and `ModelSelector`, which
+  gains an icon-only trigger whose accessible name is still the model), so no provider or model
+  logic is duplicated.
+- **The permission mode** goes in the toolbar row as its glyph only: at 360 px and 320 px it fits
+  beside the model, which truncates first, without moving Send. It is not in the one row, where it
+  would take the text's room.
+- **Enhance prompt** is rein-only and goes in the toolbar row, beside attach. In the one row it
+  would leave the text a third of a 360 px pill, under T3's 40% minimum. A one-line reply therefore
+  cannot be rewritten on a phone; after a rewrite the toolbar row stays until the next edit so its
+  Undo stays in reach.
+- Goals, the `@`/`/` sheet above the composer, the outbox while a computer reconnects, the disabled
+  reasons and Enter's behaviour are unchanged. The desktop composer and the new-thread draft are
+  untouched.
+
+### Consequences
+
+- The phone can stop a turn and change the model or permission mode from the composer, without
+  the thread menu or a keyboard chord.
+- All the phone composer's rules live in `phone.css`, inside the phone breakpoint; the old
+  `.q-ph-comp` rules in `quiet.css` are gone.
+- A long press depends on the shared menu's context trigger on each platform's webview; iOS and
+  Android need a device check.
