@@ -13816,14 +13816,32 @@ must keep writing it, or a restart in place onto it rolls back.
 
 A **stop signal** (SIGTERM, Ctrl+C) that arrives at any point after the restart was asked for,
 during the shutdown included, makes the daemon exit instead of starting the new binary: the person
-asked it to stop. One listener runs from "reind ready" to the end of the process, and the flag is
-read again right before the handover. On Unix the daemon then writes the stop note, and its watcher
-puts the previous binary back and starts nothing; on Windows nothing watches yet, and the next
-start runs the installed binary. A stop during the handoff (step 3) reaches the watcher too. **A
-stop always wins** over the watched process ending: Ctrl+C reaches the watcher and the daemon
-together and the daemon may end first, so an end is only taken as a failure once no stop arrived
-within half a second, and the stop flag is read again right before anything is started. A process
-that got the stop has five seconds to end by itself before it is killed.
+asked it to stop. **The stop is kept for good** in the shared restart signal, and the stop,
+publishing a restart in place and writing the handover note are taken under one lock: a commit
+worker that finishes its check after a stop never asks for the restart, puts the previous binary
+back and leaves the watcher the stop note; a stop that lands after the `exec` note overwrites it
+with the stop note. One listener runs from "reind ready" to the end of the process. `restart()`
+decides in one pure function, stop first: stopped → write the stop note and exit 0; watcher gone →
+put the previous binary back; else `exec`. The fallback reads the stop again after putting the
+previous binary back and exits instead of `exec`ing it. On Unix the watcher then puts the previous
+binary back and starts nothing; on Windows nothing watches yet, and the next start runs the
+installed binary. A stop during the handoff (step 3) reaches the watcher too. **A stop always
+wins** over the watched process ending: Ctrl+C reaches the watcher and the daemon together and the
+daemon may end first, so an end is only taken as a failure once no stop arrived within half a
+second, and the stop flag is read again right before anything is started. A process that got the
+stop has five seconds to end by itself before it is killed. **The new daemon listens for a stop from
+its first moments**, before it takes the data folder: a stop that reaches only the new image during
+a long first start (`kill <pid>`, `killall reind`, a unit with `KillMode=process`) writes
+`stage: "stopped"` to the ready note, and the watcher takes that as a stop, not a crash, so it never
+starts the previous version onto a schema the new one may have migrated.
+
+The watcher is checked as a process, not a PID: its acknowledgement carries its start time where
+Linux reports one, and `restart()` compares both. The `--detach` launcher gives up on its watcher
+after 6 seconds, well inside the commit's 10, so a watcher that starts late is never left behind a
+commit that gave up; and a watcher whose acknowledgement was replaced (a retry's) reads it again
+under the update lock before it puts anything back, so it never undoes a retry's install. A
+watcher whose daemon inherited an ignored SIGHUP (`nohup reind`) ignores hangups too, so closing
+the terminal never stops a healthy update.
 
 A daemon restarted in place on Windows from a console comes back detached from it: its window
 no longer shows it and Ctrl+C there no longer stops it. A child still alive after an `exec` is a
@@ -13852,6 +13870,14 @@ commit that loses never reopens what the winner closed. New installs and updates
 "restarting to update" meanwhile. The harness list says how many installs and updates run or wait
 on the machine (`installs_running`, whoever started them), for a client about to restart it.
 
+**The desktop app's own restart holds installs the same way.** Installing the app's update stops
+its daemon, so the app takes the same count-and-close step first: `HoldInstallsForRestart
+{hold_id}` (admin) closes admission when nothing runs or waits and answers `InstallHold {held,
+installs_running}`; it is refused, with the count, otherwise. Closing is counted, so a hold never
+reopens what a host update's commit closed, nor the reverse. The app releases the hold with
+`ReleaseInstallHold` when the restart did not happen (the shell reported a failure); a page that
+went away leaves it to end by itself after a minute.
+
 **An update aims at what is installed now.** Once an update holds the machine's slot it detects
 the CLI again, works out its update method again, and reads the registry for that install's
 package (not a cached listing, and not another OpenCode package line). It pins only a version
@@ -13874,7 +13900,8 @@ unresolvable link there is Homebrew's.
 and a stable `reason` code (permission denied, password prompt, Homebrew as root, Homebrew behind
 npm, Yarn 2+, pnpm without a global bin, pnpm bin not on `PATH`, pnpm release age, registry
 unreachable, newest version unknown, downgraded, timed out, turn running, not runnable). Only a
-version that moved forward is `updated`: one that went backwards is `failed` (`downgraded`). A run
+version that moved forward is `updated`, by the same comparison as the update check (`0.168` read
+after `0.168.0` is the same release): one that went backwards is `failed` (`downgraded`). A run
 that exited 0 but left the version unchanged while a newer one exists is `still_outdated`
 (Homebrew trailing npm says so), and so is one whose newest version rein could not read
 (`latest_unknown`: nothing proves it current); a CLI gone after the command is `not_found`. The
@@ -13891,9 +13918,10 @@ from here.
 - Nothing in the normal update and install paths asks the person to type a command. What remains
   manual says why in plain words: Homebrew under root, an unclaimed CLI on a machine with no npm, a
   desktop bundle the app updates, an older daemon.
-- A protocol change with no new request: new `HarnessUpdateMethod` variants and fields that older
-  views and daemons ignore or omit. An older view shows a pnpm, Yarn or Homebrew row's command
-  rather than Update now.
+- A protocol change with two new requests, `HoldInstallsForRestart` and `ReleaseInstallHold`
+  (admin), which an older daemon refuses (the app then leaves its restart to the person), and new
+  `HarnessUpdateMethod` variants and fields that older views and daemons ignore or omit. An older
+  view shows a pnpm, Yarn or Homebrew row's command rather than Update now.
 - The SSH add-computer flow's "Update reind on that computer" stays: it appears only when this app
   is offline and cannot fetch a release to install over SSH, which it otherwise does itself.
 - The readiness handshake, the watcher's rollback and the stop rules are tested with real
@@ -13915,10 +13943,17 @@ running. It is kept to the machines eligible when it started (and names a machin
 answered then even if it answers later), and checks the account again after this app's loopback
 lookup and before opening or sending anything: leaving the account withdraws every update not yet
 committed and answers an open question no, sends nothing more, and does not restart this app. It
-restarts this app by itself only when nothing needs reading and nothing runs on this app's own
-machine, asked of that machine right at the end (`installs_running`, as well as this app's own
-runs); otherwise the summary stays with a "Restart to update" button, since the restart would close
-it and stop that work. Its per-machine results, only this run's, come back to the surface that
+restarts this app by itself only when nothing needs reading (no agent problem, no machine unheard,
+nothing still running, and no machine whose rein update failed in this batch, including one whose
+session could not open) and nothing runs on this app's own machine. That machine is asked right at
+the end (`installs_running`, and this app's own runs, read again once the count arrives, so a start
+frame that came first counts). The restart itself then counts this computer's turns and takes the
+install hold above, so nothing can start between the last check and stopping rein; a daemon that
+cannot hold (too old, no answer) leaves the restart to the person. Otherwise the summary stays with
+a "Restart to update" button and a line saying what on this computer keeps it waiting (an agent
+install running, that rein could not tell, or running threads), since the restart would close it
+and stop that work. The button checks again: anything still running opens the restart question,
+which names the turns or the agent installs it would stop. Its per-machine results, only this run's, come back to the surface that
 started it (the machines table lists each agent it did not update and why), and each
 run's log is kept apart from the live sessions, a bounded number of runs, until dismissed or the
 account is left, so the sidebar pill opens a log after the page that streamed it is gone.
@@ -13929,6 +13964,8 @@ it is (`GetHarnessSetup`): still running (wait again, a bounded number of times)
 (done), or neither (lost track). A list read that shows the harness installed, and a reconnect of
 the same session, ask the same, one question per install at a time: once the machine said it still
 runs, only the recheck timer asks again (an installer can put its executable in place before it
-finishes), and the reconcile's own list read asks nothing. A machine that moved behind the front
+finishes), and the reconcile's own list read asks nothing. An answer of "still running" is never
+taken for done: past the last recheck the row is left unresolved with Check again, and the
+install's own `finished`, when it comes, still lands on it. A machine that moved behind the front
 keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
