@@ -4551,7 +4551,12 @@ impl ThreadRecord {
         )
         .ok()?;
         let budget = crate::handoff::budget_from_env().saturating_sub(input.text.len());
-        crate::handoff::select(kind, &messages, room.min(budget))
+        crate::handoff::select(
+            kind,
+            &messages,
+            room.min(budget),
+            self.meta.harness == HarnessKind::Codex,
+        )
     }
 
     /// Which origin supplies this thread's handoff.

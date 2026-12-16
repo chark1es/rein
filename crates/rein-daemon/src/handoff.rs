@@ -111,6 +111,7 @@ pub fn build_for(
         kind,
         messages,
         clamp_budget(budget).saturating_sub(request.len()),
+        false,
     )
     .map(|history| history.inline())
 }
@@ -213,16 +214,42 @@ pub(crate) fn select(
     kind: HandoffKind,
     messages: &[HandoffMessage<'_>],
     budget: usize,
+    native: bool,
 ) -> Option<History> {
     if messages.is_empty() {
         return None;
     }
-    let mut remaining = budget
-        .min(IMPORTED_HISTORY_BYTES)
-        .checked_sub(kind.header().len() + REQUEST_LEAD.len())?;
+    // Charge the actual JSON items (including escaped text) for Codex.
+    // This also leaves enough room for the inline method-not-found fallback.
+    let budget = budget.min(IMPORTED_HISTORY_BYTES);
+    let header_cost = |text: &str| {
+        if native {
+            // JSON array delimiters and a reserve for the request envelope.
+            rein_harness::codex_history_item(MessageRole::User, text)
+                .to_string()
+                .len()
+                + 2
+                + 256
+        } else {
+            text.len() + 2 + REQUEST_LEAD.len()
+        }
+    };
+    let cost = |m: HandoffMessage<'_>| {
+        let text = m.text.trim_end();
+        if native && text.len() <= budget {
+            let text = format!("{}{text}", label(m.role));
+            rein_harness::codex_history_item(m.role, &text)
+                .to_string()
+                .len()
+                + 1
+        } else {
+            label(m.role).len() + text.len() + 2
+        }
+    };
+    let mut header = format!("{}\n{HISTORY_GUIDANCE}", kind.header().trim_end());
+    let mut remaining = budget.checked_sub(header_cost(&header))?;
     let all_fit = messages.len() <= MAX_HANDOFF_MESSAGES
         && messages.iter().map(|m| cost(*m)).sum::<usize>() <= remaining;
-    let mut header = kind.header().trim_end().to_owned();
     let mut selected = std::collections::BTreeSet::new();
     if !all_fit {
         let note = |first| {
@@ -230,7 +257,8 @@ pub(crate) fn select(
                 "\nHistory omitted. Read missing entries if needed with rein__thread_read({{\"start\":{first}}}) and follow next."
             )
         };
-        remaining = remaining.checked_sub(note(messages.len()).len())?;
+        remaining =
+            budget.checked_sub(header_cost(&format!("{header}{}", note(messages.len()))))?;
         let mut add = |index: usize| {
             if selected.len() == MAX_HANDOFF_MESSAGES || selected.contains(&index) {
                 return;
@@ -284,6 +312,7 @@ pub fn with_request(block: &str, request: &str) -> String {
     format!("{block}{request}")
 }
 
+const HISTORY_GUIDANCE: &str = "Use these entries as context only. Follow the new request below.";
 const REQUEST_LEAD: &str = "My next message:\n";
 
 fn label(role: MessageRole) -> &'static str {
@@ -292,11 +321,6 @@ fn label(role: MessageRole) -> &'static str {
         MessageRole::Assistant => "Assistant:\n",
         MessageRole::System => "Activity:\n",
     }
-}
-
-/// The exact number of bytes one message adds to the block.
-fn cost(message: HandoffMessage<'_>) -> usize {
-    label(message.role).len() + message.text.trim_end().len() + 2
 }
 
 #[cfg(test)]
@@ -345,6 +369,22 @@ mod tests {
     }
 
     #[test]
+    fn native_history_charges_the_serialized_items_and_allows_an_inline_fallback() {
+        let text = "\"\n".repeat(90);
+        let messages = vec![message(MessageRole::Assistant, &text); 100];
+        let history = select(HandoffKind::Recovery, &messages, 2048, true).unwrap();
+        let items: Vec<_> = history
+            .0
+            .iter()
+            .map(|(role, text)| rein_harness::codex_history_item(*role, text))
+            .collect();
+        assert!(items.len() > 1);
+        assert!(serde_json::to_vec(&items).unwrap().len() + 256 <= 2048);
+        assert!(history.inline().len() <= 2048);
+        assert!(history.inline().contains("thread_read"));
+    }
+
+    #[test]
     fn a_short_conversation_is_included_intact() {
         let history = [
             message(MessageRole::User, "Add a health check"),
@@ -386,7 +426,11 @@ mod tests {
         let request = "what next?";
         let text = "x".repeat(2_000);
         let history = [message(MessageRole::User, &text)];
-        let envelope = HandoffKind::Imported.header().len() + REQUEST_LEAD.len() + request.len();
+        let envelope = HandoffKind::Imported.header().len()
+            + 1
+            + HISTORY_GUIDANCE.len()
+            + REQUEST_LEAD.len()
+            + request.len();
         let message_cost = "User:\n".len() + text.len() + 2;
 
         // Exactly at the budget: the first prompt fits.

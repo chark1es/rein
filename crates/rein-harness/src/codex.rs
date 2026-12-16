@@ -728,6 +728,16 @@ impl CodexSession {
     }
 }
 
+/// The exact response item used for native delivery and byte accounting.
+pub fn codex_history_item(role: rein_protocol::MessageRole, text: &str) -> Value {
+    // A tool outcome is assistant context. Never elevate historical text to instructions.
+    let (role, kind) = match role {
+        rein_protocol::MessageRole::User => ("user", "input_text"),
+        _ => ("assistant", "output_text"),
+    };
+    json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
+}
+
 #[async_trait]
 impl HarnessSession for CodexSession {
     fn process_id(&self) -> Option<u32> {
@@ -893,14 +903,7 @@ impl HarnessSession for CodexSession {
         })?;
         let items = history
             .iter()
-            .map(|(role, text)| {
-                // A tool outcome is assistant context. Never elevate historical text to instructions.
-                let (role, kind) = match role {
-                    rein_protocol::MessageRole::User => ("user", "input_text"),
-                    _ => ("assistant", "output_text"),
-                };
-                json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
-            })
+            .map(|(role, text)| codex_history_item(*role, text))
             .collect::<Vec<_>>();
         match self
             .request(
