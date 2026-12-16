@@ -487,8 +487,8 @@ A tracked worktree has one of three origins:
 
 Its status is `active` while a subagent is not finished or a thread that used
 it is busy: a turn is in flight (from the moment it begins until it completes,
-whatever the agent state says, because a failed or denied tool call reports
-`Error` while the turn keeps running), pinned or never-run (the Working tab
+whatever the agent state says, because a harness error reports `Error` while
+the turn keeps running), pinned or never-run (the Working tab
 with an idle agent), or its agent state is queued, scheduled, thinking,
 searching, reading, editing, running a tool, awaiting approval or rate-limited.
 Done, failed and unreachable threads are not busy on their own, even inside the

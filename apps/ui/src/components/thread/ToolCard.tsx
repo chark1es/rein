@@ -34,7 +34,6 @@ import { setBounded } from "@/lib/boundedMap";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { toolFindKey } from "@/lib/threadFind";
-import { cn } from "@/lib/utils";
 import { inputFields, type ToolKind, toolKind, toolLabel, toolSummary } from "./toolPresentation";
 
 const KIND_ICON: Record<ToolKind, LucideIcon> = {
@@ -115,7 +114,9 @@ function KindIcon({ name }: { name: string }) {
 /**
  * The right-hand meta: the status word when the call failed, was denied or is
  * still running, then its diff or result stats, then a slow call's time. A
- * failure always says so, even when it also has stats or took a while.
+ * failure always says so, even when it also has stats or took a while, but
+ * quietly: as in T3, a failed call is a result the agent reads and carries on
+ * from, not an error of the thread.
  */
 function ToolMeta({ toolCall }: { toolCall: ToolCall }) {
   const { t } = useTranslation("thread");
@@ -138,7 +139,7 @@ function ToolMeta({ toolCall }: { toolCall: ToolCall }) {
   // Under a second reads "0 sec", so a quick call shows no time.
   if (elapsed !== null && elapsed >= 1000) parts.push(formatDuration(elapsed));
   return (
-    <span className={cn("m q-num", failed && "q-danger")}>
+    <span className="m q-num">
       {parts.map((part, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: the parts are a fixed, ordered list
         <Fragment key={index}>
@@ -306,11 +307,12 @@ export function ToolCard({
         id={rowId}
         className="q-tool"
         data-running={toolCall.status === "running" ? "" : undefined}
+        data-failed={failed ? "" : undefined}
         aria-expanded={open}
         aria-controls={open ? detailId : undefined}
         onClick={toggle}
       >
-        <span className={cn("st", failed && "q-danger")}>
+        <span className="st">
           <KindIcon name={toolCall.name} />
         </span>
         <span className="lbl">
@@ -408,7 +410,7 @@ export function ToolGroup({
           <span className="cnt">{t("tool.calls", { count: calls.length })}</span>
           <span className="tgt kinds">{breakdown(calls)}</span>
         </span>
-        <span className={cn("m", failed > 0 && "q-danger")}>
+        <span className="m">
           {running
             ? t("tool.runningNow", { tool: toolLabel(running.name) })
             : failed > 0

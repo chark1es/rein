@@ -10,8 +10,7 @@ use rein_harness::{FakeHarness, Harness, HarnessEvent};
 use rein_protocol::{
     AgentState, HarnessKind, HostId, RuntimeMode, ScheduleRun, ScheduleRunOutcome, SubagentBudget,
     SubagentContext, SubagentCredential, SubagentId, SubagentIsolation, SubagentState,
-    SubagentView, ThreadId, ToolCall, ToolCallStatus, TrackedWorktree, WorktreeAccess,
-    WorktreeOrigin, WorktreeStatus,
+    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeStatus,
 };
 use serde_json::json;
 
@@ -1687,31 +1686,21 @@ async fn a_moved_harness_worktree_stays_listed_and_is_cleared_by_registration() 
     );
 }
 
-/// A harness whose first tool call fails and whose turn never completes, so
-/// the thread sits at `AgentState::Error` with its turn still in flight.
-fn failing_tool_call() -> FakeHarness {
-    FakeHarness::with_events(vec![HarnessEvent::ToolCall {
-        tool_call: ToolCall {
-            tool_call_id: "tool-error".into(),
-            name: "Bash".into(),
-            status: ToolCallStatus::Failed,
-            summary: "exit 1".into(),
-            input: None,
-            output: None,
-            started_at: Utc::now(),
-            completed_at: Some(Utc::now()),
-            stats: None,
-            mcp_app: None,
-        },
+/// A harness that reports an error mid-turn and never completes the turn, so
+/// the thread sits at `AgentState::Error` with its turn still in flight. (A
+/// failed tool call no longer does this: it is a result the agent reads.)
+fn erroring_turn() -> FakeHarness {
+    FakeHarness::with_events(vec![HarnessEvent::Error {
+        message: "the agent reported an error".into(),
+        retryable: true,
     }])
 }
 
 #[tokio::test]
-async fn a_failed_tool_call_during_a_turn_keeps_the_worktree_busy() {
+async fn an_error_during_a_turn_keeps_the_worktree_busy() {
     let fixture = Fixture::new();
     let linked = fixture.add_worktree("wt-error", "error-branch");
-    let (tracker, threads, _subagents) =
-        managers(&fixture, vec![Arc::new(failing_tool_call())]).await;
+    let (tracker, threads, _subagents) = managers(&fixture, vec![Arc::new(erroring_turn())]).await;
     let thread = start_thread(&threads, &linked, "hit the error").await;
 
     let mut title = None;
@@ -1719,7 +1708,7 @@ async fn a_failed_tool_call_during_a_turn_keeps_the_worktree_busy() {
         if let Some(summary) = threads.thread_summary(&thread).await
             && summary.agent_state == AgentState::Error
         {
-            // A failed tool call does not end the turn: the state is Error but
+            // A mid-turn error does not end the turn: the state is Error but
             // the thread is still able to write.
             assert!(
                 threads.turn_in_flight(&thread).await,

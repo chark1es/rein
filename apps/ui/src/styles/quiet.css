@@ -2557,7 +2557,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* ── Tool calls ──────────────────────────────────────────────────────────
    T3 Code's work log: each call is one quiet line (kind icon, the tool's
    name as words, what it worked on, what came of it). A finished call has
-   no status glyph; a failed one turns its icon red and says so. */
+   no status glyph; a failed one tints its icon faintly red and says so. */
 .q-tools {
   margin: 4px 0 14px;
 }
@@ -2624,11 +2624,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   color: var(--fg-3);
   flex: none;
 }
-/* A failed or denied call: its icon and its meta take the danger colour over
-   the quiet defaults above, and the meta always names the failure. */
-.q-tool .st.q-danger,
-.q-tool .m.q-danger {
-  color: var(--danger);
+/* A failed or denied call is a result the agent reads and carries on from,
+   as in T3, so it stays quiet: only its icon takes a faint danger tint, and
+   the meta names the failure in the usual meta colour. A real error of the
+   turn keeps its own loud row. */
+.q-tool[data-failed] .st {
+  color: color-mix(in srgb, var(--danger) 60%, transparent);
 }
 .q-tool .add {
   color: var(--add-tx);

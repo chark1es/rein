@@ -12,6 +12,14 @@ All notable changes to rein are recorded here. The format follows
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
   way back to Memory settings. Links from threads work as before.
 
+### Fixed
+
+- **A failed tool call no longer marks the thread failed, like T3 Code.** When a command exits
+  non-zero, a search finds nothing or a call is denied, the agent reads the result and carries on,
+  so the thread keeps showing that it is working instead of turning red as Failed (and counting
+  as needing you) until the turn ends. The tool's row still says it failed, quietly, with a faint
+  tint on its icon. Only an error of the turn itself shows the thread as failed.
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over
