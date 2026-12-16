@@ -135,10 +135,6 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
       const client = new ReinClient({
         url: "ws://127.0.0.1:1/ws",
         transportFactory: () => new DelayedMockTransport(oneWayMs),
-        cursorSeed: async () => {
-          await new Promise((r) => setTimeout(r, 5));
-          return { journalId: "journal-bench-1", seq: 0 };
-        },
         device: {
           device_id: "dev_bench",
           name: "Bench",
@@ -146,15 +142,18 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
           app_version: "2.7.0",
         },
       });
-      await new Promise<void>((resolve, reject) => {
-        client.onReady(() => {
-          client
-            .request({ type: "list_threads", filter: {} })
-            .then(() => resolve())
-            .catch(reject);
-        });
-        client.start();
-      });
+      client.seedCursor(
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ journalId: "journal-bench-1", seq: 0 }), 5),
+        ),
+      );
+      client.start();
+      await Promise.all([
+        new Promise<void>((resolve) => {
+          client.onReady(() => resolve());
+        }),
+        client.request({ type: "list_threads", filter: {} }, { pipelineAfterHello: true }),
+      ]);
       initialSamples.push(performance.now() - t0);
       client.stop();
     }
@@ -188,15 +187,14 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
       });
 
       const t0 = performance.now();
-      await new Promise<void>((resolve, reject) => {
-        onNextReady = () => {
-          client
-            .request({ type: "list_threads", filter: {} })
-            .then(() => resolve())
-            .catch(reject);
-        };
-        currentTransport?.dropNow();
+      const readyAgain = new Promise<void>((resolve) => {
+        onNextReady = resolve;
       });
+      currentTransport?.dropNow();
+      await Promise.all([
+        readyAgain,
+        client.request({ type: "list_threads", filter: {} }, { pipelineAfterHello: true }),
+      ]);
       reconnectSamples.push(performance.now() - t0);
       client.stop();
     }

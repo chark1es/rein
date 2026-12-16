@@ -245,14 +245,24 @@ export function syncMachines(): void {
 
   // The desktop's own daemon is on the account too. Until it names itself on
   // a first start, the account's machines wait a moment, so it is never
-  // reached twice.
+  // reached twice. Once its hello already answered with `daemonMachineId: null`
+  // (it is not signed in to Connect), do not stall account computers for 4 s
+  // (ADR-163).
   const own = ownMachineId();
-  if (local && own === null && hasLocalDaemon() && !waitedForOwn) {
+  const localAnswered =
+    app.focus === LOCAL_MACHINE
+      ? app.connection.status === "online"
+      : app.elsewhere[LOCAL_MACHINE]?.connection.status === "online";
+  if (local && own === null && hasLocalDaemon() && !waitedForOwn && !localAnswered) {
     ownTimer ??= setTimeout(() => {
       waitedForOwn = true;
       syncMachines();
     }, OWN_MACHINE_WAIT_MS);
     return;
+  }
+  if (ownTimer !== null && (own !== null || localAnswered)) {
+    clearTimeout(ownTimer);
+    ownTimer = null;
   }
 
   const signedIn = remote.user !== null;

@@ -610,18 +610,23 @@ export class SecureTransport implements Transport {
   // Boot
   // ---------------------------------------------------------------------
 
+  private prefetchedRelayMint: Promise<string | null> | null = null;
+
   private async run(): Promise<void> {
     const handlers = this.handlers;
     if (!handlers) return;
 
     try {
       markColdStart();
-      await loadTransportWasm();
+      const wasmPromise = loadTransportWasm();
+      const admitPromise =
+        this.options.remote && this.options.admit && !this.restartedFresh
+          ? this.options.admit()
+          : Promise.resolve(true);
+      const [, admitted] = await Promise.all([wasmPromise, admitPromise]);
       if (this.closedByUs) return;
 
       if (this.options.remote && this.options.admit && !this.restartedFresh) {
-        const admitted = await this.options.admit();
-        if (this.closedByUs) return;
         if (!admitted) {
           this.finishClose(4403, "This machine is switched off.", true, {
             kind: "relayHostDisabled",
@@ -630,6 +635,21 @@ export class SecureTransport implements Transport {
         }
         // Connect's first answer arrives while the paths are dialed.
         this.confirmInBackground();
+      }
+
+      // Overlap relay URL minting with async secret-storage reads when a remote
+      // machine already advertises a relay path (ADR-163).
+      if (this.options.remote && this.options.mintRelayUrl) {
+        const latest = this.options.remote.latestPaths?.() ?? null;
+        const candidatePaths = latest && latest.length > 0 ? latest : this.options.remote.paths;
+        if (candidatePaths.some((path) => path.kind === "relay")) {
+          const mint = this.options.mintRelayUrl;
+          const prefetched = mint();
+          // Attach a noop catch so a failed mint before `dialRelay` consumes it
+          // never surfaces as an unhandled rejection.
+          void prefetched.catch(() => undefined);
+          this.prefetchedRelayMint = prefetched;
+        }
       }
 
       const resolved = await this.resolveConfig();
@@ -728,8 +748,10 @@ export class SecureTransport implements Transport {
       return this.resolveRemote(this.options.remote);
     }
 
-    const storedPin = await readJson<PairingPin>(PIN_KEY);
-    const pending = await readJson<PendingPairing>(PENDING_KEY);
+    const [storedPin, pending] = await Promise.all([
+      readJson<PairingPin>(PIN_KEY),
+      readJson<PendingPairing>(PENDING_KEY),
+    ]);
     let pin = storedPin;
     let psk = pending?.psk;
 
@@ -800,9 +822,12 @@ export class SecureTransport implements Transport {
       paths.push({ kind: "relay", endpoint: normalizeSecureUrl(relay) });
     }
 
-    const session = this.freshSession ? null : await readJson<StoredSession>(SESSION_KEY);
+    const [session, identity] = await Promise.all([
+      this.freshSession ? Promise.resolve(null) : readJson<StoredSession>(SESSION_KEY),
+      ensureDeviceIdentity(),
+    ]);
     return {
-      identity: await ensureDeviceIdentity(),
+      identity,
       daemonPublic: pin.daemonPublic,
       psk,
       sessionId: session?.sessionId ?? "00".repeat(16),
@@ -828,11 +853,15 @@ export class SecureTransport implements Transport {
     if (paths.length === 0) return null;
 
     this.sessionKey = remote.sessionKey ?? SESSION_KEY;
-    const session = this.freshSession ? null : await readJson<StoredSession>(this.sessionKey);
-    const psk = (await remote.pendingPsk?.()) ?? undefined;
+    const [session, rawPsk, identity] = await Promise.all([
+      this.freshSession ? Promise.resolve(null) : readJson<StoredSession>(this.sessionKey),
+      remote.pendingPsk ? remote.pendingPsk() : Promise.resolve(null),
+      remote.identity ? remote.identity() : ensureDeviceIdentity(),
+    ]);
+    const psk = rawPsk ?? undefined;
     this.pairingWithPsk = psk !== undefined;
     return {
-      identity: remote.identity ? await remote.identity() : await ensureDeviceIdentity(),
+      identity,
       daemonPublic: remote.daemonPublic,
       psk,
       sessionId: session?.sessionId ?? "00".repeat(16),
@@ -916,10 +945,12 @@ export class SecureTransport implements Transport {
 
   /** Mints a relay URL, recording why it failed. `null` means no relay now. */
   private async mintRelay(index: number): Promise<string | null> {
+    const prefetched = this.prefetchedRelayMint;
+    this.prefetchedRelayMint = null;
     const mint = this.options.mintRelayUrl;
-    if (!mint) return null;
+    if (!prefetched && !mint) return null;
     try {
-      return await mint();
+      return await (prefetched ?? (mint ? mint() : Promise.resolve(null)));
     } catch (error) {
       if (error instanceof RelayMintError) {
         this.pathFailures[index] =
