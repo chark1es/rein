@@ -90,7 +90,7 @@ pub use fake::{
     test_spec,
 };
 pub use goals::NativeGoalReport;
-pub use homes::{HomeError, harness_home, home_variable, resolve_home};
+pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,

@@ -13,10 +13,13 @@ futures.workspace = true
 rein-harness.workspace = true
 rein-protocol.workspace = true
 hex.workspace = true
+indexmap = { version = "2", features = ["serde"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
+toml_edit = "0.22.27"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
@@ -24,6 +27,5 @@ url.workspace = true
 
 [dev-dependencies]
 rein-harness.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true

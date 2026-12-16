@@ -205,14 +205,16 @@ fn antigravity_recipe(target: &ProxyTarget<'_>, model: String) -> HarnessOverrid
     }
 }
 
-/// Where the harness keeps its own credential, which an override leaves alone.
+/// Default sign-in and configuration paths shown in the routing preview.
 #[must_use]
 pub fn config_path(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::ClaudeCode => "~/.claude/settings.json",
-        HarnessKind::Codex => "~/.codex/config.toml",
-        HarnessKind::Opencode => "~/.config/opencode/opencode.jsonc",
-        HarnessKind::Antigravity => "~/.gemini/settings.json",
+        HarnessKind::Codex => "~/.codex/auth.json · ~/.codex/config.toml",
+        HarnessKind::Opencode => {
+            "~/.local/share/opencode/auth.json · ~/.config/opencode/opencode.json"
+        }
+        HarnessKind::Antigravity => "~/.gemini/antigravity-cli/settings.json",
         HarnessKind::Acp => "the agent's own configuration",
     }
 }

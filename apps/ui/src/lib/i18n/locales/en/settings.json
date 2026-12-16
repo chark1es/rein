@@ -1224,7 +1224,7 @@
     },
     "harness": {
       "title": "Per-harness override",
-      "hint": "Off means the harness keeps its own credential. Nothing changes for a harness you don't turn on.",
+      "hint": "With an access key, rein updates the sign-in files that Codex, Claude Code and OpenCode share with other tools on this computer. Turn routing off to restore the previous sign-in. Antigravity and keyless routes apply only to sessions rein starts.",
       "routed": "Routed",
       "own": "Own credential",
       "routeLabel": "Route {{harness}} through CLIProxyAPI",

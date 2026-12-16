@@ -154,6 +154,8 @@ pub struct DaemonBuilder {
     linear_endpoint: Option<String>,
     /// Replaces terminal shell detection; tests gate it.
     shell_detector: Option<crate::terminal::ShellDetector>,
+    /// Only serve opts into writing the current user's harness sign-ins.
+    proxy_files: Option<rein_proxy::HarnessFiles>,
     /// Which home folder's skill folders the skill service manages.
     skills_home: SkillsHome,
     /// Claude Code's and Codex's own folders, where imports and the
@@ -200,6 +202,7 @@ impl DaemonBuilder {
             detect_title_agents: true,
             linear_endpoint: None,
             shell_detector: None,
+            proxy_files: None,
             skills_home: SkillsHome::Sandbox,
             harness_homes: None,
         }
@@ -543,14 +546,16 @@ impl DaemonBuilder {
 
         // Profiles and their keys are daemon-global; sessions pick them up
         // through `ThreadManager::set_proxy` at start time (ADR-015).
+        let secrets = Arc::new(crate::secrets::DaemonSecretStore::open(
+            self.config.proxy_secret_dir(),
+        )?);
+        let dir = self.config.proxy_dir();
+        let ttl = rein_proxy::DEFAULT_CAPABILITY_TTL;
         let proxy = Arc::new(
-            rein_proxy::ProxyService::open(
-                self.config.proxy_dir(),
-                Arc::new(crate::secrets::DaemonSecretStore::open(
-                    self.config.proxy_secret_dir(),
-                )?),
-                rein_proxy::DEFAULT_CAPABILITY_TTL,
-            )
+            match self.proxy_files {
+                Some(files) => rein_proxy::ProxyService::open_with_files(dir, secrets, ttl, files),
+                None => rein_proxy::ProxyService::open(dir, secrets, ttl),
+            }
             .map_err(|error| anyhow::anyhow!("open CLIProxyAPI profiles: {error}"))?,
         );
         manager.set_proxy(Arc::clone(&proxy));
@@ -2426,10 +2431,23 @@ async fn watch_direct_pairing(
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     rein_harness::resources::initialize();
     // The one place a daemon manages the person's own skill folders.
-    let daemon = DaemonBuilder::new(config)
-        .with_skills_home(SkillsHome::User)
-        .build()
-        .await?;
+    let mut builder = DaemonBuilder::new(config).with_skills_home(SkillsHome::User);
+    builder.proxy_files = dirs::home_dir().map(|home| {
+        rein_proxy::HarnessFiles::new(
+            &home,
+            |name| std::env::var_os(name),
+            |path| {
+                #[cfg(windows)]
+                return crate::secret_requests::windows_acl::restrict(path, false);
+                #[cfg(not(windows))]
+                {
+                    let _ = path;
+                    Ok(())
+                }
+            },
+        )
+    });
+    let daemon = builder.build().await?;
     // A tool allocation can fail while its harness stays alive. Surface
     // that event on the owning thread without changing the turn lifecycle.
     let manager = Arc::downgrade(&daemon.manager());
