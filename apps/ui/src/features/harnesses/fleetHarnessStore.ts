@@ -489,6 +489,12 @@ class Controller {
    * put its executable in place before it finishes).
    */
   private readonly rechecking = new Set<HarnessKind>();
+  /**
+   * Installs the machine still said ran past every recheck, whose end this
+   * app never heard: Check again asks the machine about them once more
+   * (ADR-161). A real finish, a new start or a settled answer ends it.
+   */
+  private readonly unresolved = new Set<HarnessKind>();
 
   constructor(
     readonly key: string,
@@ -761,6 +767,17 @@ class Controller {
     if (timer) clearTimeout(timer);
     this.installWaits.delete(harness);
     this.rechecking.delete(harness);
+    this.unresolved.delete(harness);
+  }
+
+  /**
+   * Check again: asks the machine once about installs left unresolved, even
+   * though this app no longer shows them running. One question at a time
+   * each, as for every reconcile.
+   */
+  recheckUnresolved(): Promise<void> {
+    if (this.unresolved.size === 0) return Promise.resolve();
+    return this.reconcileInstalls([...this.unresolved]);
   }
 
   /**
@@ -770,7 +787,9 @@ class Controller {
    */
   async reconcileInstalls(harnesses: HarnessKind[], rechecks = 0): Promise<void> {
     const waiting = harnesses.filter(
-      (harness) => this.entry()?.installing[harness] === true && !this.reconciling.has(harness),
+      (harness) =>
+        (this.entry()?.installing[harness] === true || this.unresolved.has(harness)) &&
+        !this.reconciling.has(harness),
     );
     if (waiting.length === 0) return;
     for (const harness of waiting) this.reconciling.add(harness);
@@ -801,7 +820,7 @@ class Controller {
     const installing = { ...entry.installing };
     const results = { ...entry.results };
     for (const harness of waiting) {
-      if (installing[harness] !== true) continue;
+      if (installing[harness] !== true && !this.unresolved.has(harness)) continue;
       const info = setup?.find((candidate) => candidate.harness === harness);
       if (info?.running === "install" && rechecks > 0) {
         this.waitForInstall(harness, rechecks - 1, INSTALL_RECHECK_MS);
@@ -815,11 +834,20 @@ class Controller {
         // the row; Check again asks afresh (ADR-161).
         installing[harness] = false;
         results[harness] = installStillRunning();
-        this.keep((machine) =>
-          logFinished(machine, harness, "install", results[harness] as HarnessResult),
-        );
+        // Asked again by Check again: the log already says so.
+        if (!this.unresolved.has(harness)) {
+          this.keep((machine) =>
+            logFinished(machine, harness, "install", results[harness] as HarnessResult),
+          );
+        }
+        this.unresolved.add(harness);
         continue;
       }
+      if (this.unresolved.has(harness) && setup === null) {
+        // No answer to Check again: it stays unresolved.
+        continue;
+      }
+      this.unresolved.delete(harness);
       const row = entry.rows.find((candidate) => candidate.harness === harness);
       const installed = info ? info.installed : row?.installed != null;
       const version = info?.version ?? row?.installed ?? null;
@@ -1257,6 +1285,7 @@ class Controller {
     for (const timer of this.installWaits.values()) clearTimeout(timer);
     this.installWaits.clear();
     this.rechecking.clear();
+    this.unresolved.clear();
     for (const stop of this.stops.splice(0)) stop();
     this.session.close();
     if (controllers.get(this.key) === this) controllers.delete(this.key);
@@ -1427,9 +1456,13 @@ export function retryMachine(key: string): void {
  * Reads one machine's versions again: Check again. A machine with no
  * controller now (its first attempt could not reach it) is tried again.
  */
-export function loadMachine(key: string): Promise<boolean> {
+export async function loadMachine(key: string): Promise<boolean> {
   const controller = controllers.get(key);
-  if (controller) return controller.load();
+  if (controller) {
+    const read = await controller.load();
+    await controller.recheckUnresolved();
+    return read;
+  }
   retryMachine(key);
   return Promise.resolve(false);
 }

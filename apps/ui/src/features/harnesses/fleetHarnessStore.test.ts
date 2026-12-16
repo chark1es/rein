@@ -2184,6 +2184,17 @@ describe("Update all reports this run only (ADR-161)", () => {
 });
 
 describe("an install the machine still runs (ADR-161)", () => {
+  /** Runs the bounded wait and both rechecks of an install that keeps running. */
+  async function settleUnresolved(asked: () => number) {
+    await vi.advanceTimersByTimeAsync(UPDATE_STEP_MS);
+    await until(() => asked() === 1);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await until(() => asked() === 2);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await until(() => asked() === 3);
+    await until(() => machine("orion")?.installing.codex === false);
+  }
+
   it("is asked about once until its recheck comes, whatever Check again reads", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const missing: HarnessVersionInfo = {
@@ -2236,6 +2247,78 @@ describe("an install the machine still runs (ADR-161)", () => {
       () => machine("orion")?.results.codex?.message === "The installer exited with code 1.",
     );
     expect(machine("orion")?.results.codex?.ok).toBe(false);
+  });
+
+  /**
+   * GPT r4 P2-2: past every recheck the row is left unresolved, and its
+   * `finished` never comes. Check again asks the machine about it once
+   * more, though this app no longer shows it running, and a settled answer
+   * replaces the unresolved line.
+   */
+  it("is asked about again by Check again once the rechecks are used up", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const missing: HarnessVersionInfo = {
+      ...row("codex", false),
+      installed: null,
+      install: { kind: "available", command: "curl … | sh" },
+    };
+    const orion = new FakeHost([missing]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "codex");
+    orion.setupRunning.add("codex");
+    const asked = () => orion.sent.filter((body) => body.type === "get_harness_setup").length;
+    // The bounded wait asks first, then two rechecks.
+    await settleUnresolved(asked);
+    const exhausted = asked();
+    expect(machine("orion")?.results.codex?.message).toBe(
+      "The machine still reports this install running. Check again to see how it went.",
+    );
+
+    // Still running: two Check agains together ask once, and it stays.
+    await Promise.all([loadMachine("orion"), loadMachine("orion")]);
+    expect(asked()).toBe(exhausted + 1);
+    expect(machine("orion")?.results.codex?.message).toBe(
+      "The machine still reports this install running. Check again to see how it went.",
+    );
+
+    // It ended there with no executable, and its end was lost.
+    orion.setupRunning.delete("codex");
+    await loadMachine("orion");
+    expect(asked()).toBe(exhausted + 2);
+    expect(machine("orion")?.results.codex).toEqual({
+      ok: false,
+      interrupted: true,
+      message:
+        "Lost track of this install when the connection dropped. Check again to see how it went.",
+    });
+    // Settled: Check again reads the versions and asks nothing more.
+    await loadMachine("orion");
+    expect(asked()).toBe(exhausted + 2);
+  });
+
+  it("asks Check again about an unresolved install that is installed now", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const missing: HarnessVersionInfo = {
+      ...row("codex", false),
+      installed: null,
+      install: { kind: "available", command: "curl … | sh" },
+    };
+    const orion = new FakeHost([missing]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "codex");
+    orion.setupRunning.add("codex");
+    await settleUnresolved(
+      () => orion.sent.filter((body) => body.type === "get_harness_setup").length,
+    );
+    orion.rows = [row("codex", false)];
+    orion.setupRunning.delete("codex");
+    await loadMachine("orion");
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    expect(machine("orion")?.results.codex?.interrupted).toBeUndefined();
   });
 });
 
