@@ -44,6 +44,29 @@ const SUPERVISION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// replaced after it ran out.
 pub const BEGIN_TIMEOUT: Duration = super::COMMIT_TIMEOUT;
 
+/// Whether `binary` is the daemon a desktop app bundles: inside a macOS
+/// `.app` bundle, or beside the app's own executable (`rein`, `rein.exe`) as
+/// Tauri places its sidecar in the Windows and Linux installs (ADR-161).
+///
+/// Such a binary belongs to the app's installer and updater: replacing it in
+/// place would break the macOS bundle's signature ("rein is damaged") and
+/// leave the app and its daemon on different versions. It is refused whether
+/// or not the app started this daemon.
+pub fn desktop_bundle(binary: &Path) -> bool {
+    let in_app_bundle = binary
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].ends_with(".app") && pair[1] == "Contents");
+    let beside_the_app = binary.parent().is_some_and(|dir| {
+        ["rein", "rein.exe"]
+            .iter()
+            .any(|app| dir.join(app).is_file())
+    });
+    in_app_bundle || beside_the_app
+}
+
 /// The method for a standalone daemon, from what is known at startup.
 ///
 /// Every signed build updates itself (ADR-161): one its service starts again
@@ -270,7 +293,13 @@ impl StandaloneBackend {
         } else {
             Supervision::NotStarted
         };
-        let capability = decide(releases.is_some() && current.is_some(), supervision);
+        let capability = if current.as_deref().is_some_and(desktop_bundle) {
+            // A desktop app's daemon started some other way (a terminal, a
+            // hand-written unit): only the app updates it.
+            Capability::blocked(SelfUpdateBlock::DesktopNotAttached)
+        } else {
+            decide(releases.is_some() && current.is_some(), supervision)
+        };
         tracing::info!(
             method = ?capability.method,
             blocked = ?capability.blocked,
@@ -332,6 +361,14 @@ impl Installer for ServiceInstaller {
             .mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = in_place::restart_mode(supervision);
+        if desktop_bundle(current) {
+            return Err((
+                HostUpdateFailure::Unavailable {
+                    blocked: Some(SelfUpdateBlock::DesktopNotAttached),
+                },
+                Some("this reind belongs to the rein app installed here".to_owned()),
+            ));
+        }
         let install_failed =
             |error: anyhow::Error| (HostUpdateFailure::InstallFailed, Some(format!("{error:#}")));
         let lock = update::UpdateLock::acquire(current).map_err(install_failed)?;
@@ -598,6 +635,32 @@ mod tests {
                 Some(SelfUpdateBlock::DevBuild)
             );
         }
+    }
+
+    /// A bundled daemon never replaces itself, whatever started it.
+    #[test]
+    fn a_desktop_bundles_daemon_is_never_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = dir.path().join("rein.app/Contents/MacOS");
+        std::fs::create_dir_all(&mac).unwrap();
+        assert!(desktop_bundle(&mac.join("reind")));
+
+        let windows = dir.path().join("Program Files/rein");
+        std::fs::create_dir_all(&windows).unwrap();
+        std::fs::write(windows.join("rein.exe"), b"app").unwrap();
+        assert!(desktop_bundle(&windows.join("reind.exe")));
+
+        let linux = dir.path().join("usr/bin");
+        std::fs::create_dir_all(&linux).unwrap();
+        std::fs::write(linux.join("rein"), b"app").unwrap();
+        assert!(desktop_bundle(&linux.join("reind")));
+
+        let standalone = dir.path().join("home/me/.local/bin");
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(standalone.join("rein-connect"), b"other").unwrap();
+        assert!(!desktop_bundle(&standalone.join("reind")));
+        // A folder merely named like a bundle is not one.
+        assert!(!desktop_bundle(Path::new("/opt/my.app/reind")));
     }
 
     struct FakeReleases {
