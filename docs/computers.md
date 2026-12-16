@@ -81,6 +81,20 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+## Settings for each computer
+
+Settings pages that belong to your computers (Threads, Auto-resume, Secrets and the others under
+Machines) start with **Settings for [All computers ▾]**, as in T3 Code (ADR-159). Under **All
+computers**, the default, a change is saved on every connected computer at once, so they stay the
+same; a setting your computers disagree on reads **Mixed** until you change it, and a computer that
+is not connected keeps its own value and is named under the menu. Choose one computer in the menu
+to see and change only its settings; the rest of the app keeps using the computer it was using. If
+that computer disconnects, the page says so and offers nothing to change until it is back. A
+computer that refuses a change is named, and the others keep it. Pages that each computer keeps
+for itself (its harnesses, schedules, secrets) ask which computer to show; some of them can show
+only the computer in use for now and offer to switch to the one you chose. The menu resets to All
+computers when you leave Settings.
+
 ## Adding a computer over SSH
 
 The desktop app can add a computer you already reach with `ssh` (ADR-142). Open **Settings →

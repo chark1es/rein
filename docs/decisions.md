@@ -13298,3 +13298,80 @@ origin, never the app's) and has no top-navigation grant.
   or page.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
+
+## ADR-159: Settings edits all connected computers at once, or one, like T3 Code's settings scope
+
+**Status:** Accepted (2026-12-15). Builds on ADR-115 (every computer at once) and ADR-057 (enabled
+hosts).
+
+**Problem.** "Similar to T3 Code, make it so there are also settings per enabled host", then "All
+computers should be the default. Any changes made should auto sync." Every connected computer
+already had its own client (`clientFor`) and connection fields (`sliceFor`), but each Settings page
+read and wrote only the computer in front through `getClient()`. Changing another computer's
+settings meant making it the computer in front for the whole app.
+
+### Decision
+
+**One scope for Settings, as T3 Code's "Applying settings for …".** A line at the top of every
+computer-backed page reads "Settings for [All computers ▾]". The menu lists **All computers** (the
+default), then each connected computer by face and name, marking the one in use and listing an
+offline one disabled. It shows only while two or more computers are connected (or while a chosen
+computer is out of reach); with one there is nothing to choose. The scope lives in
+`features/settingsScope/scope.ts`, not in the URL: it is kept while moving between Settings pages
+and goes back to All computers when Settings is left (the page unmounts). Choosing a computer
+never changes the computer in front.
+
+**Resolution never widens.** Under All computers, the targets are the connected computers that
+are online; the others are named in one line ("buildbox is not connected and keeps its own
+settings") and keep their values, as in T3. A chosen computer that disconnects or is switched off
+resolves to *unreachable*: no targets, a line saying it cannot be read or changed until it
+reconnects, and no form drawn, so there is no control left that could write to another computer.
+
+**Settings edited together** (`resource.ts`). A computer setting with a `get_…`/`set_…` pair is a
+`ScopedResource`: read per computer through that computer's own client and cached per computer,
+so switching the scope never shows one computer's values under another's name. The page shows
+the representative's values (the computer in front when it is a target, else the first target);
+a control the targets disagree on reads **Mixed** (a switch reads off, and turning it on writes on
+to all; a day count reads empty; a picker keeps the representative's choice beside the word). A
+change is written to every target in parallel, each on top of that computer's own value, so a
+change to one field never copies the others across. A write shows at once and stays shown until
+its computer answers; the answer replaces it, a refusal drops it on that computer only, and one
+notice names the computers that refused while the others keep the change. An answer always lands
+on the computer the write was sent to. A target whose daemon is too old for the requests is left
+out and named, and the page's existing "update rein on this computer" text shows when none can.
+
+**Pages each computer keeps for itself.** Where the contents are a computer's own (its harnesses,
+schedules, secrets), there is nothing to edit together: under All computers the page asks which
+computer to show. With one chosen, the page reads and writes that computer, remounted so nothing
+carries across (Secrets so far). Pages whose stores still read only the computer in front say so
+plainly for another computer ("This page shows the computer in use, atlas") with a **Use orion**
+button, instead of showing atlas's contents under orion's name.
+
+**Page classification** (`SCOPED_SECTIONS` in `SettingsPage.tsx`, pinned by a test):
+
+| Page | Kind |
+| --- | --- |
+| Threads (auto-settle, restarts, suggestions, snooze options) | together |
+| Auto-resume (policy, account-limit checks) | together |
+| Secrets | each computer, follows the scope |
+| Harnesses, Projects, Scheduled tasks, Forges, Sharing & access | each computer, the computer in use only for now |
+| Worktrees (location is a path on that computer; the list is its own), Providers (CLIProxyAPI and text generators are per computer lists), Source control, Memory | each computer, the computer in use only for now |
+| General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker |
+
+The Threads page also holds this device's own groups (new-thread permissions, sidebar, rows);
+they ignore the scope. Under an unreachable scope the whole page waits, those groups included.
+
+**No protocol change.** Every request already exists per computer; the client picks which
+computer's client sends it. A computer older than a page's requests answers as it does today, and
+the page names it as needing an update.
+
+### Consequences
+
+- The menus' snooze options and the app's own thread-settings copy still come from the computer
+  in front; a scoped write that lands there also updates that copy.
+- Follow-ups: move the remaining per-computer stores (harnesses, projects, schedules, forges,
+  access, worktrees, providers, memory, source control) onto the scope's client so a chosen
+  computer is shown without bringing it to the front, and edit their shared fields (the worktree
+  branch prefix, say) together. The old front-only resume store functions
+  (`setAutoResumePolicy`, `setAccountLimitsInterval`) are now used only by their tests.
+- Phone and the hosted web app use the same line and menu; the menu opens as a sheet on the phone.
