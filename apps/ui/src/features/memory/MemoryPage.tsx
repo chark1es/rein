@@ -80,10 +80,13 @@ export function MemoryPage({ path }: { path: string }) {
 
 /**
  * The phone list's back control: it returns to Settings → Memory, the page
- * the list opens from (ADR-160).
+ * the list opens from (ADR-160). Until this computer says it has memory that
+ * page may not exist, so it returns to Settings itself.
  */
 function MemorySettingsBack() {
   const { t } = useTranslation("memory");
+  const supported = useMemory((state) => state.supported);
+  if (supported !== true) return <PhoneSettingsBack />;
   return (
     <PhoneBackButton
       label={t("backToSettings")}
@@ -102,8 +105,7 @@ function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) 
     <main className="q-main" aria-label={t("title")}>
       {isPhone ? (
         <div className="q-ph-nav">
-          {/* A daemon without memory has no Settings → Memory page to return to. */}
-          {kind === "unsupported" ? <PhoneSettingsBack /> : <MemorySettingsBack />}
+          <MemorySettingsBack />
           <span className="ttl" />
           <span />
         </div>

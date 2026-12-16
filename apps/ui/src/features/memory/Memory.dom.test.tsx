@@ -193,15 +193,12 @@ describe("the Memory page on a phone", () => {
     });
   });
 
-  it("keeps the back control while its settings are still loading", async () => {
+  it("goes back to Settings while it is unknown whether this computer has memory", async () => {
     setMemoryRequesterForTests(() => new Promise<ResponseBody>(() => {}));
     render(<MemoryPage path="/memory" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Memory settings" }));
-    expect(navigate).toHaveBeenCalledWith({
-      kind: "placeholder",
-      surface: "settings",
-      path: "/settings/memory",
-    });
+    expect(screen.queryByRole("button", { name: "Memory settings" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Back to Settings" }));
+    expect(navigate).toHaveBeenCalledWith(SETTINGS_ROUTE);
   });
 
   it("goes back to Settings itself on a daemon without memory", async () => {

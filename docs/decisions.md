@@ -13318,14 +13318,15 @@ sidebar beside them.
   from the bottom of the page (under Storage) to the top, above the settings, since it is now the
   main way there (a thread's memory panel still links to it). The ⌘K
   "Memory" row stays as a search result (still only while memory is on) and opens the same page.
-  Thread links, the memory notification and deep links are unchanged.
+  Thread links and deep links are unchanged.
 - **The memory pages are Settings pages.** `isSettingsRoute` in `lib/router.ts` names every route
   that belongs to Settings: its sections, Hosts, the tools library and the memory routes. It
   decides both that the desktop shows the Settings sidebar and that Esc closes the page (an open
   editor or dialog takes Esc first, as on any other Settings page). On `/memory` and
   `/memory/<id>` the Settings sidebar marks **Memory** as the current section. On a phone the
   Settings tab is lit, the list is a pushed screen whose back control ("‹ Memory settings")
-  returns to Settings → Memory, and a memory's detail still goes back to the list. The back
+  returns to Settings → Memory (to Settings itself until the computer says it has memory, since
+  that page is hidden otherwise), and a memory's detail still goes back to the list. The back
   control names Memory *settings* because the list's own title, and the detail's back control,
   are already "Memory".
 - **The URLs stay `/memory` and `/memory/<id>`.** Moving them under `/settings/memory/...` would

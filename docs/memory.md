@@ -136,7 +136,8 @@ button or phone tab of its own: like MCP servers and Skills it lives under Setti
 ([ADR-160](decisions.md#adr-160-memory-has-no-button-of-its-own-it-lives-under-settings-like-mcp-servers-and-skills)).
 On the desktop the Settings sidebar stays beside it with Memory marked, and Esc closes it like any
 Settings page; on a phone it opens from the Settings tab, and its back control returns to Memory
-settings. Links from a thread or a notification open the same page. Views: **In use**,
+settings (to Settings itself while the computer hasn't said it has memory). Links from a thread
+and deep links open the same page. Views: **In use**,
 **Suggested**, **Needs review** (an agent reported it wrong or outdated) and **Archived**; filters
 by scope and kind; search. A memory's page shows where it is visible, who wrote it, the thread it
 came from, when it changed, how often it was sent and its full revision history, with Edit, Pin,

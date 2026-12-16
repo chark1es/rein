@@ -10,7 +10,7 @@ All notable changes to rein are recorded here. The format follows
 - **Memory lives in Settings.** Memory (Labs) no longer has a button in the sidebar footer or a tab
   on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
-  way back to Memory settings. Links from threads and notifications work as before.
+  way back to Memory settings. Links from threads work as before.
 
 ## 2.7.0 — 2026-12-15
 
