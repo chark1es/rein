@@ -70,6 +70,15 @@ impl DataDirLock {
         } else {
             std::time::Duration::ZERO
         };
+        Self::acquire_waiting(data_dir, wait)
+    }
+
+    /// Takes the lock, trying again for up to `wait` while another process
+    /// holds it.
+    fn acquire_waiting(
+        data_dir: &std::path::Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Self> {
         let deadline = std::time::Instant::now() + wait;
         loop {
             match Self::try_acquire(data_dir) {
@@ -2508,16 +2517,40 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     // stop is graceful (a signal before the listener would kill it outright).
     let shutdown = crate::supervisor::ShutdownSignal::install();
     tracing::info!(addr = %bound.local_addr(), "reind ready");
+    // A restart in place hands over only once this daemon serves (ADR-161).
+    crate::host_update::in_place::announce_ready();
     let stop = Arc::clone(&restart);
+    // A stop signal, even one that arrives while an update's restart is
+    // already shutting the daemon down, means stop: never start the new
+    // binary after it (ADR-161).
+    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&signalled);
     bound
         .serve(async move {
             tokio::select! {
-                () = shutdown.recv() => {}
-                () = stop.wait() => tracing::info!("stopping to start the updated reind"),
+                () = shutdown.recv() => {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                () = stop.wait() => {
+                    tracing::info!("stopping to start the updated reind");
+                    // Listened for again for the rest of the shutdown.
+                    let again = crate::supervisor::ShutdownSignal::install();
+                    tokio::spawn(async move {
+                        again.recv().await;
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
             }
         })
         .await?;
-    if restart.requested() {
+    let exit = after_serve(
+        restart.requested(),
+        signalled.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    if exit == AfterServe::Exit && restart.requested() {
+        tracing::info!("stopped during an update; the next start runs the installed reind");
+    }
+    if exit == AfterServe::Restart {
         rein_harness::resources::shutdown();
         // This exit skips `main`'s own: end the git trees still running
         // first, as it would (ADR-099).
@@ -2527,14 +2560,36 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
         // Nothing would start this daemon again: it starts the new binary
         // itself (ADR-161).
-        if let Some(current) = restart.in_place() {
-            tracing::info!(path = %current.display(), "restarting in place on the updated reind");
-            crate::host_update::in_place::restart(&current);
+        if let Some(handoff) = restart.in_place() {
+            tracing::info!(
+                path = %handoff.current.display(),
+                "restarting in place on the updated reind"
+            );
+            crate::host_update::in_place::restart(&handoff);
         }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }
     Ok(())
+}
+
+/// What `serve` does once its shutdown is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterServe {
+    /// Return: the process exits normally.
+    Exit,
+    /// Start the updated binary (the service, or in place).
+    Restart,
+}
+
+/// A stop signal wins over an update's restart, whenever it arrived: the
+/// person asked the daemon to stop (ADR-161).
+fn after_serve(restart_requested: bool, stop_signalled: bool) -> AfterServe {
+    if restart_requested && !stop_signalled {
+        AfterServe::Restart
+    } else {
+        AfterServe::Exit
+    }
 }
 
 /// The thread manager as the load sampler's list of agents (ADR-140).
@@ -2550,6 +2605,33 @@ impl crate::host_load::AgentSource for ManagerAgents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_signal_wins_over_an_update_restart() {
+        assert_eq!(after_serve(true, false), AfterServe::Restart);
+        assert_eq!(after_serve(true, true), AfterServe::Exit);
+        assert_eq!(after_serve(false, true), AfterServe::Exit);
+        assert_eq!(after_serve(false, false), AfterServe::Exit);
+    }
+
+    /// A daemon taking over from one restarting in place waits for its
+    /// data-folder lock; any other start fails at once.
+    #[test]
+    fn a_handed_over_start_waits_for_the_data_folder_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DataDirLock::acquire_waiting(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert!(
+            DataDirLock::acquire_waiting(dir.path(), std::time::Duration::ZERO).is_err(),
+            "a plain start fails at once"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        DataDirLock::acquire_waiting(dir.path(), std::time::Duration::from_secs(10))
+            .expect("the handed-over start gets it once released");
+        release.join().unwrap();
+    }
 
     fn bound(addr: &str) -> (SocketAddr, server::ListenerKind) {
         let addr: SocketAddr = addr.parse().expect("address");

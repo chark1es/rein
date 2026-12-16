@@ -65,6 +65,11 @@ pub struct Cli {
 pub enum Command {
     /// Start the daemon and listen for clients.
     Serve,
+    /// Watch a daemon restarting in place after a remote update, and put
+    /// the previous version back when it does not start (ADR-161). Started
+    /// by the daemon itself.
+    #[command(name = "__restart-watch", hide = true)]
+    RestartWatch(crate::host_update::in_place::WatchArgs),
     /// Print the local access token, optionally rotating it first.
     Token {
         /// Replace the token before printing it.

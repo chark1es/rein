@@ -160,7 +160,8 @@ pub fn read_not_applied(path: &Path, running: &str) -> Option<String> {
     version
 }
 
-fn write_record(path: &Path, record: &InstallRecord) -> std::io::Result<()> {
+/// Writes the install record.
+pub(crate) fn write_record(path: &Path, record: &InstallRecord) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -459,6 +460,7 @@ impl Backend for StandaloneBackend {
             target_version: prepared.version.clone(),
         };
         let path = self.record.clone();
+        let ready = self.record.with_file_name(in_place::READY_FILE);
         let current = self.current.clone();
         let installer = Arc::clone(&self.installer);
         let restart = Arc::clone(&self.restart);
@@ -528,7 +530,14 @@ impl Backend for StandaloneBackend {
                         "installed reind {}; restarting in place",
                         prepared.version
                     );
-                    restart.request_in_place(current.clone());
+                    restart.request_in_place(in_place::Handoff {
+                        current: current.clone(),
+                        target_version: prepared.version.clone(),
+                        from_version: record.from_version.clone(),
+                        target_sha256: update::sha256_hex(&prepared.binary),
+                        record: path.clone(),
+                        ready,
+                    });
                 }
             }
             Ok(prepared.version)
@@ -859,7 +868,13 @@ mod tests {
             vec!["replace".to_string(), format!("verify {}", newer())]
         );
         assert!(restart.requested());
-        assert_eq!(restart.in_place(), Some(dir.path().join("reind")));
+        let handoff = restart.in_place().expect("a restart in place");
+        assert_eq!(handoff.current, dir.path().join("reind"));
+        assert_eq!(handoff.target_version, newer());
+        assert_eq!(handoff.from_version, crate::version());
+        assert_eq!(handoff.record, dir.path().join(RECORD_FILE));
+        assert_eq!(handoff.ready, dir.path().join(in_place::READY_FILE));
+        assert_eq!(handoff.target_sha256.len(), 64);
         assert!(
             dir.path().join(RECORD_FILE).exists(),
             "the record says what to expect"

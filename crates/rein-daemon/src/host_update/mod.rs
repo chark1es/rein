@@ -177,7 +177,7 @@ impl ActiveTurns for crate::threads::ThreadManager {
 #[derive(Default)]
 pub struct RestartSignal {
     requested: AtomicBool,
-    in_place: Mutex<Option<std::path::PathBuf>>,
+    in_place: Mutex<Option<in_place::Handoff>>,
     notify: Notify,
 }
 
@@ -189,18 +189,18 @@ impl RestartSignal {
         self.notify.notify_one();
     }
 
-    /// Asks for a restart in place on the binary at `current`
+    /// Asks for a restart in place on the binary `handoff` names
     /// ([`in_place::restart`]).
-    pub fn request_in_place(&self, current: std::path::PathBuf) {
+    pub fn request_in_place(&self, handoff: in_place::Handoff) {
         *self
             .in_place
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(current);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handoff);
         self.request();
     }
 
-    /// The binary a restart in place runs, when one was asked for.
-    pub fn in_place(&self) -> Option<std::path::PathBuf> {
+    /// The restart in place asked for, if one was.
+    pub fn in_place(&self) -> Option<in_place::Handoff> {
         self.in_place
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -584,6 +584,9 @@ pub struct LaunchEnv {
     /// Started to take over from a daemon that is exiting
     /// ([`in_place::HANDOFF_ENV`]): the data-folder lock waits for it.
     pub handoff: bool,
+    /// Started by a restart in place: the file to say it serves in
+    /// ([`in_place::READY_ENV`]).
+    pub ready_file: Option<std::path::PathBuf>,
 }
 
 /// The variable the desktop app sets when it holds the daemon's stdin and
@@ -595,7 +598,7 @@ pub const DESKTOP_CONTROL_STDIO: &str = "stdio";
 
 static LAUNCH: OnceLock<LaunchEnv> = OnceLock::new();
 
-/// Reads the launch variables once and removes the two rein sets, so the
+/// Reads the launch variables once and removes the ones rein sets, so the
 /// harnesses this daemon starts do not inherit them. With the desktop app's
 /// control channel, it also takes stdin away from every future child.
 ///
@@ -609,12 +612,14 @@ pub unsafe fn capture_launch_env() {
         windows_launcher: read(crate::service::WINDOWS_LAUNCHER_ENV),
         launchd_job: read("XPC_SERVICE_NAME"),
         handoff: read(in_place::HANDOFF_ENV).is_some(),
+        ready_file: read(in_place::READY_ENV).map(std::path::PathBuf::from),
     };
     // SAFETY: the caller guarantees no other thread reads the environment.
     unsafe {
         std::env::remove_var(DESKTOP_CONTROL_ENV);
         std::env::remove_var(crate::service::WINDOWS_LAUNCHER_ENV);
         std::env::remove_var(in_place::HANDOFF_ENV);
+        std::env::remove_var(in_place::READY_ENV);
     }
     if env.desktop_control {
         // The channel's stdin moves to a handle only its reader holds, and
