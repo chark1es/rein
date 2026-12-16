@@ -13387,7 +13387,9 @@ front and goes behind, but a new connection (switched off and on, reconnected, p
 the computer a new, empty store bound to the new client, and the last store sends nothing more.
 Settings' scope decides what a Settings page reads, waits for, plans and starts; an Update all
 already queued or running, or started by the app, keeps its machines until it ends, each still
-checked for reach and permission before its turn. A value that is a path
+checked for reach and permission before its turn: a machine with an install running or queued is
+pinned (connected, its queue kept) until its queue drains and every install has finished, and a run
+holds its machines until its summary is read. A value that is a path
 on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
 computer. Switching the app's computer is never how another computer's settings are edited: the
 "use it for the app" notice of the first pass is gone.
