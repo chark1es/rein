@@ -12,6 +12,7 @@ import { useSyncExternalStore } from "react";
 
 import type { RuntimeMode } from "@/gen";
 import type { ShelfSection } from "@/lib/inbox";
+import { isRuntimeMode } from "@/lib/runtimeMode";
 
 export type ThreadSettings = {
   /** Permission mode a new thread starts on. */
@@ -40,8 +41,6 @@ export const THREAD_SETTINGS_DEFAULTS: ThreadSettings = {
 
 const STORAGE_KEY = "rein.threads";
 
-const MODES: RuntimeMode[] = ["approval_required", "auto_accept_edits", "plan", "full_access"];
-
 function flag(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
@@ -58,8 +57,8 @@ export function coerceThreadSettings(value: unknown): ThreadSettings {
       ? (candidate.openSections as Partial<Record<ShelfSection, unknown>>)
       : {};
   return {
-    defaultPermissionMode: MODES.includes(candidate.defaultPermissionMode as RuntimeMode)
-      ? (candidate.defaultPermissionMode as RuntimeMode)
+    defaultPermissionMode: isRuntimeMode(candidate.defaultPermissionMode)
+      ? candidate.defaultPermissionMode
       : defaults.defaultPermissionMode,
     workingSection: flag(candidate.workingSection, defaults.workingSection),
     confirmUnpin: flag(candidate.confirmUnpin, defaults.confirmUnpin),
@@ -72,13 +71,13 @@ export function coerceThreadSettings(value: unknown): ThreadSettings {
   };
 }
 
-function read(): ThreadSettings {
+function read(fallback?: ThreadSettings): ThreadSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return coerceThreadSettings(null);
     return coerceThreadSettings(JSON.parse(raw) as unknown);
   } catch {
-    return coerceThreadSettings(null);
+    return fallback ?? coerceThreadSettings(null);
   }
 }
 
@@ -86,12 +85,17 @@ let current: ThreadSettings = typeof window === "undefined" ? coerceThreadSettin
 
 const listeners = new Set<() => void>();
 
+// A second window can save a default before its storage event gets here.
+// Merge against the latest copy, unless this window has an unsaved change.
+let unsaved = false;
 function update(patch: Partial<ThreadSettings>): void {
-  current = { ...current, ...patch };
+  current = { ...(unsaved ? current : read(current)), ...patch };
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+    unsaved = false;
   } catch {
     // Non-fatal: the choice still applies for this session.
+    unsaved = true;
   }
   for (const listener of listeners) listener();
 }
@@ -120,10 +124,17 @@ export function toggleSection(section: ShelfSection): void {
   update({ openSections: { ...current.openSections, [section]: !current.openSections[section] } });
 }
 
-/** Re-reads storage; tests use it after seeding `localStorage`. */
+/** Read the latest value even when several storage events are queued. */
 export function reloadThreadSettings(): void {
-  current = read();
+  current = read(current);
+  unsaved = false;
   for (const listener of listeners) listener();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === STORAGE_KEY || event.key === null) reloadThreadSettings();
+  });
 }
 
 export function useThreadSettings(): ThreadSettings {

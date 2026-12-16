@@ -5,9 +5,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   getThreadSettings,
   reloadThreadSettings,
-  toggleSection,
   setDefaultPermissionMode,
   THREAD_SETTINGS_DEFAULTS,
+  toggleSection,
 } from "@/features/threads/settings";
 
 describe("thread settings", () => {
@@ -27,7 +27,10 @@ describe("thread settings", () => {
 
   it("keeps another window's default when the sidebar changes just before reload", () => {
     setDefaultPermissionMode("approval_required");
-    window.localStorage.setItem("rein.threads", JSON.stringify({defaultPermissionMode:"full_access"}));
+    window.localStorage.setItem(
+      "rein.threads",
+      JSON.stringify({ defaultPermissionMode: "full_access" }),
+    );
     toggleSection("working");
     reloadThreadSettings();
     expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
@@ -37,9 +40,11 @@ describe("thread settings", () => {
   it("picks up a new default from another window", () => {
     setDefaultPermissionMode("approval_required");
     const key = "rein.threads";
-    const newValue = JSON.stringify({defaultPermissionMode:"full_access"});
+    const newValue = JSON.stringify({ defaultPermissionMode: "full_access" });
     window.localStorage.setItem(key, newValue);
-    window.dispatchEvent(new StorageEvent("storage", {key, newValue, storageArea: window.localStorage}));
+    window.dispatchEvent(
+      new StorageEvent("storage", { key, newValue, storageArea: window.localStorage }),
+    );
     expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
   });
 });
