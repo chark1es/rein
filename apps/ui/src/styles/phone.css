@@ -527,6 +527,11 @@
     position: relative;
     border-top: 0;
   }
+  /* The stream ends at least the fade's height above the dock, so the last
+     message is never under it. */
+  .q-stream:has(+ .q-dock) {
+    padding-bottom: 16px;
+  }
   .q-dock::before {
     content: "";
     position: absolute;
@@ -589,6 +594,14 @@
     align-items: center;
     justify-content: flex-end;
     min-width: 0;
+  }
+  /* Only the model gives way (its name truncates); Send, the mic and the
+     rest keep their 44 px. */
+  .q-ph-tools > * {
+    flex: none;
+  }
+  .q-ph-tools > .q-tctrls {
+    flex: 0 1 auto;
   }
   .q-ph-row .q-ibtn {
     width: 44px;
