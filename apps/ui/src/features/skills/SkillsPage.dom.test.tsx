@@ -466,9 +466,9 @@ describe("selecting installed skills", () => {
     const writes = await show("beta", delayed);
     fireEvent.click(checkbox("Select alpha"));
     fireEvent.click(checkbox("Select beta"));
-    fireEvent.click(button("Delete"));
+    fireEvent.click(button("Remove"));
     const dialog = await screen.findByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     expect(writes).toHaveLength(2);
     cleanup();
     await act(async () => {
@@ -557,18 +557,18 @@ describe("selecting installed skills", () => {
   it("confirms a bounded list by name, leaves cancellation alone and keeps only failed rows selected", async () => {
     const writes = await show("beta");
     fireEvent.click(checkbox("Select all visible skills"));
-    fireEvent.click(button("Delete"));
+    fireEvent.click(button("Remove"));
     const confirm = await screen.findByRole("alertdialog");
-    expect(confirm.textContent).toContain("Delete 6 skills?");
+    expect(confirm.textContent).toContain("Remove 6 skills?");
     expect(confirm.textContent).toContain("alpha");
     expect(confirm.textContent).toContain("1 more");
     expect(confirm.textContent).not.toContain("release");
     fireEvent.click(button("Cancel"));
     expect(writes).toHaveLength(0);
-    fireEvent.click(button("Delete"));
+    fireEvent.click(button("Remove"));
     const dialog = await screen.findByRole("alertdialog");
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     });
     expect(writes).toEqual(
       names.map((name) => ({ type: "skills_remove", host: "atlas", skill_id: `id-${name}` })),
@@ -576,7 +576,7 @@ describe("selecting installed skills", () => {
     expect(screen.getByText("1 selected")).toBeTruthy();
     expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("true");
     const report = screen.getByRole("alert");
-    expect(report.textContent).toContain("5 deleted");
+    expect(report.textContent).toContain("5 removed");
     expect(report.textContent).toContain("1 failed");
     expect(report.textContent).toContain("beta — Folder in use.");
     fireEvent.click(button("Clear selection"));

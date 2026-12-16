@@ -13475,7 +13475,7 @@ Running the existing optimistic actions together could also undo a successful ch
 when a neighbouring action failed and restored its earlier inventory.
 
 **Decision.** The Skills list keeps a selection of registry IDs for one computer and filter.
-Only visible matches count. Delete asks once with a count and a short list of names. On a phone,
+Only visible matches count. Remove asks once with a count and a short list of names. On a phone,
 Select makes row taps change the selection and shows each switch's state as text.
 
 A batch uses the same local daemon as a single switch or removal. Up to four existing
@@ -13485,5 +13485,7 @@ replies cannot update the new computer's list. Account sync carries changes as u
 
 **Consequences.** No wire change is needed. Each result stands on its own. The client applies
 confirmed changes together, coalesces inventory refreshes during the batch and leaves failed
-skills selected with their reasons. Per-harness choices, version comparisons and decisions about
-individual folders stay in their existing views.
+skills selected with their reasons. The store keeps those failures per computer until the person
+clears the selection or tries again, even if they leave Skills before the replies arrive.
+Per-harness choices, version comparisons and decisions about individual folders stay in their
+existing views.

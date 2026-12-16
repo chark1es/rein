@@ -22,7 +22,7 @@ Open **Settings → Tools → Skills**. Type part of a name or description in
   all are selected to clear the checks.
 - Choose **Enable** or **Disable** to change every harness for the selected
   skills. To change one harness, open the skill's details instead.
-- **Delete** shows the count and up to five names before you confirm. It
+- **Remove** shows the count and up to five names before you confirm. It
   follows the same [removal rules](#how-removal-works) as removing one skill.
 
 Each action runs on the connected computer. If you have

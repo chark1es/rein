@@ -30,7 +30,7 @@ const NAME_LIMIT = 5;
 const resultKey = {
   enable: "skills.bulk.enabled",
   disable: "skills.bulk.disabled",
-  delete: "skills.bulk.deleted",
+  remove: "skills.bulk.removed",
 } as const;
 
 function SkillRow({
@@ -312,7 +312,7 @@ export function InstalledSkills({
                 disabled={busy || pending}
                 onClick={() => setConfirm(true)}
               >
-                {t("common:delete")}
+                {t("common:remove")}
               </Button>
             </div>
           ) : !isPhone ? (
@@ -342,11 +342,11 @@ export function InstalledSkills({
         onOpenChange={setConfirm}
         title={t("skills.bulk.confirm", { count })}
         description={joinSentences([
-          t("skills.bulk.deleteBody", { names: formatList(names) }),
+          t("skills.bulk.removeBody", { names: formatList(names) }),
           t("dialogs:skills.details.removeBody"),
         ])}
-        confirmLabel={t("common:delete")}
-        onConfirm={() => void run("delete")}
+        confirmLabel={t("common:remove")}
+        onConfirm={() => void run("remove")}
       />
     </>
   );

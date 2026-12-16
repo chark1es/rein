@@ -556,8 +556,8 @@ describe("bulk changes", () => {
       return { type: "skill_conflicts", conflicts: [] };
     });
     await loadSkills();
-    const batch = changeSkills("delete", ["0", "1", "2", "0", "3"]);
-    expect(await changeSkills("delete", ["0"])).toBeNull();
+    const batch = changeSkills("remove", ["0", "1", "2", "0", "3"]);
+    expect(await changeSkills("remove", ["0"])).toBeNull();
     const result = await batch;
     expect(result?.failures).toMatchObject([
       { id: "2", name: "skill-2", error: { message: "Read-only folder." } },
@@ -604,14 +604,14 @@ describe("bulk changes", () => {
       return { type: "skill_conflicts", conflicts: [] };
     });
     await loadSkills();
-    await changeSkills("delete", ["1"]);
+    await changeSkills("remove", ["1"]);
     expect(getSkillsState().bulkReports.get("atlas")?.failures[0]?.id).toBe("1");
     refuse = false;
-    await changeSkills("delete", ["1"]);
+    await changeSkills("remove", ["1"]);
     expect(getSkillsState().bulkReports.has("atlas")).toBe(false);
   });
 
-  it("does not let an older refresh put a deleted row back", async () => {
+  it("does not let an older refresh put a removed row back", async () => {
     let reads = 0;
     let finishRefresh: (reply: ResponseBody) => void = () => {};
     setSkillsRequesterForTests(async (request) => {
@@ -628,7 +628,7 @@ describe("bulk changes", () => {
     });
     await loadSkills();
     const old = loadSkills({ force: true });
-    await changeSkills("delete", ["0"]);
+    await changeSkills("remove", ["0"]);
     finishRefresh({ type: "skills", inventory: inventory(rows) });
     await old;
     expect(reads).toBe(3);
@@ -655,7 +655,7 @@ describe("bulk changes", () => {
     });
     await loadSkills();
     const batch = changeSkills(
-      "delete",
+      "remove",
       rows.map((s) => s.id),
     );
     store.setState({ ...getState(), localHostId: "orion" });

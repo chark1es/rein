@@ -232,14 +232,14 @@
       "clear": "選択を解除",
       "enable": "有効にする",
       "disable": "無効にする",
-      "deleteBody": "{{names}} をレジストリとすべての harness から削除します。このアカウントと同期しているコンピューターからも削除されます。",
+      "removeBody": "{{names}} をレジストリとすべての harness から削除します。このアカウントと同期しているコンピューターからも削除されます。",
       "reason": "{{name}} — {{reason}}",
       "selected_other": "{{count, number}} 件を選択中",
       "confirm_other": "スキルを {{count, number}} 件削除しますか？",
       "more_other": "ほか {{count, number}} 件",
       "enabled_other": "{{count, number}} 件を有効化",
       "disabled_other": "{{count, number}} 件を無効化",
-      "deleted_other": "{{count, number}} 件を削除",
+      "removed_other": "{{count, number}} 件を削除",
       "failed_other": "{{count, number}} 件失敗"
     },
     "installed": {

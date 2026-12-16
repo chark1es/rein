@@ -367,7 +367,7 @@ async function requestSkillSwitch(
   return reply.skill;
 }
 
-export type SkillAction = "enable" | "disable" | "delete";
+export type SkillAction = "enable" | "disable" | "remove";
 export type SkillChangeResult = {
   action: SkillAction;
   succeeded: number;
@@ -416,7 +416,7 @@ export async function changeSkills(
     for (const { id, name } of queue) {
       if (!current()) return;
       try {
-        if (action === "delete") {
+        if (action === "remove") {
           await requestSkillRemoval(target, id);
           changes.set(id, null);
         } else {
