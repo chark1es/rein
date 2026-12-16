@@ -165,11 +165,13 @@ reind name --reset       # use the host name again
 
 `reind name` works whether or not rein is running; a running computer picks the name up within
 two seconds. Every device shows the new name at once: the sidebar's folder headers and row chips,
-the hosts menu and Settings. Leaving the name empty in the dialog gives the computer its host
-name back.
+the hosts menu and Settings. Press **Enter** or use the save button. In both the dialog and
+Settings → Devices, clearing the field or entering only spaces restores the host name. If saving
+fails, rein shows the error and puts the previous name back in the field.
 
 The computer keeps its name. While this device is connected to it, a rename goes to the computer,
-which tells your other devices and rein-connect. A computer that is out of reach is renamed on
+which tells your other devices and rein-connect. Refreshing the list while rein-connect catches
+up keeps the name the connected computer gave you. A computer that is out of reach is renamed on
 rein-connect, and takes the name the next time it connects. If it was also renamed on the computer
 itself meanwhile (with `reind name`), the computer's name wins, and signing the computer in again
 never undoes either. A computer running an older rein can still be renamed through rein-connect,
