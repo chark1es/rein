@@ -89,6 +89,7 @@ impl EventSink {
 /// A test-only failure a fake session reports instead of answering a prompt.
 #[derive(Clone, Debug)]
 enum SendFailure {
+    Protocol(String),
     /// An ordinary transport failure. Its text is never parsed for a limit.
     Transport(String),
     /// A definite pre-write refusal, as an adapter reports for a closed writer
@@ -1801,6 +1802,16 @@ impl FakeHarness {
         self
     }
 
+    /// Refuses subsequent prompts on each session with a provider error.
+    pub fn with_protocol_failure_after(
+        mut self,
+        ok_sends: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        self.send_failure_after = Some((ok_sends, SendFailure::Protocol(message.into())));
+        self
+    }
+
     /// Lets the first `ok_sends` prompts succeed, then refuses every later send
     /// with the definite pre-write error `NotSent` and `message`.
     ///
@@ -2813,6 +2824,10 @@ impl HarnessSession for FakeSession {
                 self.health.close();
             }
             return Err(match failure {
+                SendFailure::Protocol(message) => HarnessError::Protocol {
+                    harness: self.kind,
+                    message,
+                },
                 SendFailure::Transport(message) => HarnessError::Transport {
                     harness: self.kind,
                     message,

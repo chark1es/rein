@@ -151,3 +151,45 @@ async fn context_overflow_respects_capacity_and_background_tasks() {
         manager.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn context_overflow_on_write_reuses_earlier_turns_and_ignores_transport_text() {
+    for protocol in [true, false] {
+        let host = HostId::new("host_write");
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeHarness::new();
+        let fake = if protocol {
+            fake.with_protocol_failure_after(1, "context_length_exceeded")
+        } else {
+            fake.with_send_failure_after(1, "context_length_exceeded")
+        };
+        let (fake, starts) = fake.with_session_starts();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "initial brief"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let sent = manager
+            .send_message(&created.thread_id, "follow-up".into(), vec![])
+            .await
+            .unwrap();
+        let status = settled_turn(&mut events, &sent.turn_id).await;
+        if protocol {
+            assert_eq!(status, TurnStatus::Completed);
+            assert_eq!(starts.get().len(), 2);
+            let written = prompts.get();
+            let retry = written.last().unwrap();
+            assert!(retry.contains("User:\ninitial brief"));
+            assert!(retry.contains("Assistant:\necho: initial brief"));
+            assert_eq!(retry.matches("follow-up").count(), 1);
+            assert!(retry.ends_with("follow-up"));
+        } else {
+            assert_eq!(status, TurnStatus::Failed);
+            assert_eq!(starts.get().len(), 1);
+        }
+        manager.shutdown().await;
+    }
+}
