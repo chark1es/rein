@@ -6,6 +6,7 @@ import type {
   DeviceInfo,
   DeviceStreamEnd,
   Event,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   HostLoad,
   HostUpdateEvent,
@@ -906,6 +907,7 @@ export class ReinClient {
   private readonly readyListeners = new Set<(info: ReadyInfo) => void>();
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
+  private readonly harnessSetupListeners = new Set<(event: HarnessSetupEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   private readonly threadMovesListeners = new Set<(enabled: boolean) => void>();
@@ -1255,6 +1257,16 @@ export class ReinClient {
   onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void {
     this.harnessListeners.add(listener);
     return () => this.harnessListeners.delete(listener);
+  }
+
+  /**
+   * Harness install and sign-in progress of this connection's machine
+   * (ADR-116), in front or not: Settings → Harnesses installs missing
+   * agents on other machines over clients of their own (ADR-161).
+   */
+  onHarnessSetupEvent(listener: (event: HarnessSetupEvent) => void): () => void {
+    this.harnessSetupListeners.add(listener);
+    return () => this.harnessSetupListeners.delete(listener);
   }
 
   /**
@@ -2197,6 +2209,7 @@ export class ReinClient {
     // A harness install or sign-in moved on (ADR-116); a reconnecting view
     // re-reads the setup state instead of replaying these.
     if (frame.kind === "harness_setup_event") {
+      for (const listener of this.harnessSetupListeners) listener(frame.event);
       emitHarnessSetupFrame(this, frame.event);
       return;
     }

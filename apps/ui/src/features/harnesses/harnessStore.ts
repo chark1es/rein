@@ -12,6 +12,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
+import { ensureHarnessActivity } from "./harnessActivity";
 
 export type HarnessResult = {
   ok: boolean;
@@ -108,11 +109,41 @@ export function useHarnesses<T>(selector: (value: HarnessState) => T): T {
   );
 }
 
+/**
+ * Update methods rein runs itself (ADR-043, ADR-161). A method a newer daemon
+ * adds is not runnable here until this view knows it.
+ */
+const RUNNABLE_METHODS: ReadonlySet<HarnessVersionInfo["method"]["kind"]> = new Set([
+  "self_update",
+  "npm",
+  "bun",
+  "pnpm",
+  "yarn",
+  "homebrew",
+]);
+
+/** Whether rein can run this harness's update method itself. */
+export function harnessRunnable(row: HarnessVersionInfo): boolean {
+  return RUNNABLE_METHODS.has(row.method.kind);
+}
+
 /** Whether rein can run this harness's update itself (Update now). */
 export function harnessUpdatable(row: HarnessVersionInfo): boolean {
-  const runnable =
-    row.method.kind === "self_update" || row.method.kind === "npm" || row.method.kind === "bun";
-  return row.update_available && runnable;
+  return row.update_available && harnessRunnable(row);
+}
+
+/**
+ * Whether a missing harness can be installed from here (ADR-161):
+ * `available` when its machine runs a vendor installer for it, `unknown`
+ * when it knows none, `older` when its daemon predates the offer and must be
+ * updated first. `null` for a harness that is installed.
+ */
+export function harnessInstallOffer(
+  row: HarnessVersionInfo,
+): "available" | "unknown" | "older" | null {
+  if (row.installed !== null || row.version_timed_out === true) return null;
+  if (!row.install) return "older";
+  return row.install.kind === "available" ? "available" : "unknown";
 }
 
 /** Harnesses whose installed copy is older than the registry's. */
@@ -163,6 +194,8 @@ function agentsFollowFront(): void {
 
 /** Subscribes to update results once, however many screens ask. */
 export function ensureHarnessEvents(): void {
+  // The sidebar's pill follows a run started from this page too (ADR-161).
+  ensureHarnessActivity();
   if (unsubscribeFrames) return;
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
   // Another computer came to the front (ADR-115): the versions shown are

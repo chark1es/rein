@@ -7,6 +7,10 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import type { AppUpdateBridge, AppUpdateState } from "@/lib/platform/appUpdate";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
+// "Update all" also updates every machine's harnesses (ADR-161); not under test here.
+vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
+  updateHarnessesEverywhere: async () => undefined,
+}));
 vi.mock("@/lib/store/appStore", () => ({
   useApp: <T,>(selector: (state: { serverVersion: string | null }) => T) =>
     selector({ serverVersion: "1.0.0" }),

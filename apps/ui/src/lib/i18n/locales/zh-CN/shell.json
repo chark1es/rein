@@ -716,5 +716,15 @@
     "missedStart": "截取开始时 rein 尚未就绪，无法确定它属于哪个草稿。",
     "draftNotReady": "草稿仍在打开中，请重试。",
     "textTurnedOff": "应用文本已关闭，因此只附加了图片。"
+  },
+  "harnessPill": {
+    "updating": "正在更新 {{harness}}…",
+    "installing": "正在安装 {{harness}}…",
+    "several": "正在更新智能体…",
+    "updated": "{{harness}} 已更新",
+    "installed": "{{harness}} 已安装",
+    "updateFailed": "{{harness}} 更新失败",
+    "installFailed": "{{harness}} 安装失败",
+    "open": "打开 设置 → Harness"
   }
 }

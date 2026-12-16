@@ -6,6 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SelfUpdate } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
+// "Update all" also updates every machine's harnesses (ADR-161); not under test here.
+vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
+  updateHarnessesEverywhere: async () => undefined,
+}));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ connection: { status: "offline" }, serverVersion: null, selfUpdate: null }),
   useApp: () => null,
@@ -112,7 +116,10 @@ describe("HostVersionCell", () => {
         target="2.2.0"
       />,
     );
-    expect(screen.getByText("Update on that machine")).toBeTruthy();
+    // An older daemon; a newer one started by hand updates from here (ADR-161).
+    expect(
+      screen.getByText("Too old to update from here. Run reind update there once"),
+    ).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
   });
 

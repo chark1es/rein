@@ -735,5 +735,15 @@
     "missedStart": "rein wasn't ready when the capture started, so it can't tell which draft it was for.",
     "draftNotReady": "The draft was still opening. Try again.",
     "textTurnedOff": "App text was turned off, so only the picture was attached."
+  },
+  "harnessPill": {
+    "updating": "Updating {{harness}}…",
+    "installing": "Installing {{harness}}…",
+    "several": "Updating agents…",
+    "updated": "{{harness}} updated",
+    "installed": "{{harness}} installed",
+    "updateFailed": "{{harness}} update failed",
+    "installFailed": "{{harness}} install failed",
+    "open": "Open Settings → Harnesses"
   }
 }

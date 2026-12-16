@@ -754,5 +754,15 @@
     "missedStart": "rein no estaba listo cuando empezó la captura, así que no sabe a qué borrador pertenece.",
     "draftNotReady": "El borrador aún se estaba abriendo. Inténtalo de nuevo.",
     "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
+  },
+  "harnessPill": {
+    "updating": "Actualizando {{harness}}…",
+    "installing": "Instalando {{harness}}…",
+    "several": "Actualizando agentes…",
+    "updated": "{{harness}} actualizado",
+    "installed": "{{harness}} instalado",
+    "updateFailed": "La actualización de {{harness}} falló",
+    "installFailed": "La instalación de {{harness}} falló",
+    "open": "Abrir Ajustes → Harnesses"
   }
 }

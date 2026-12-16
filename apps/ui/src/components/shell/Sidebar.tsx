@@ -53,6 +53,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
@@ -964,6 +965,12 @@ function ThreadsSidebar() {
       </div>
 
       <SidebarLoadGate />
+
+      <SidebarHarnessPill
+        onOpen={() =>
+          navigate({ kind: "placeholder", surface: "settings", path: settingsPath("harnesses") })
+        }
+      />
 
       <SidebarUpdatePill />
 

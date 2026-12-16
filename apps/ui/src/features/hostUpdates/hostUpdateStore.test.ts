@@ -76,6 +76,12 @@ vi.mock("@/lib/store/appStore", () => ({
   }),
   useApp: () => null,
 }));
+// "Update all" runs every machine's harness updates after rein (ADR-161).
+vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
+  updateHarnessesEverywhere: async () => {
+    app.order.push("harnesses");
+  },
+}));
 vi.mock("@/features/updates/appUpdateStore", () => ({
   getAppUpdateView: () => ({ update: app.update }),
   holdAppRestart: () => {
@@ -209,6 +215,9 @@ class FakeMachine implements HostSession {
     return () => this.updates.delete(listener);
   }
   onHarnessEvent() {
+    return () => {};
+  }
+  onHarnessSetupEvent() {
     return () => {};
   }
   onReady(listener: (info: ReadyInfo) => void) {
@@ -569,7 +578,8 @@ describe("updating machines", () => {
     vega.restart("2.2.0");
     await all;
     expect(app.order.slice(0, 2).sort()).toEqual(["orion", "vega"]);
-    expect(app.order[2]).toBe("local");
+    // ADR-161: then every machine's harnesses, and this app last.
+    expect(app.order.slice(2)).toEqual(["harnesses", "local"]);
     expect(app.held).toBe(0);
     expect(current.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
   });

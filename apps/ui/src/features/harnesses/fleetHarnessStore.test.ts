@@ -4,6 +4,7 @@ import type {
   ClientFrame,
   ClientRequest,
   HarnessKind,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   HarnessVersionInfo,
   MachineSummary,
@@ -152,6 +153,7 @@ import {
   DAEMON_INSTALL_LIMIT_MS,
   everywherePlan,
   getFleetProviders,
+  installMachineHarness,
   loadMachine,
   providersSkip,
   resetFleetProvidersForTests,
@@ -210,6 +212,7 @@ function snapshot(status: ConnectionSnapshot["status"]): ConnectionSnapshot {
 class FakeHost implements HostSession {
   sent: ClientRequest[] = [];
   events = new Set<(event: HarnessUpdateEvent) => void>();
+  setupEvents = new Set<(event: HarnessSetupEvent) => void>();
   readies = new Set<(info: ReadyInfo) => void>();
   statuses = new Set<(snapshot: ConnectionSnapshot) => void>();
   closed = false;
@@ -222,6 +225,8 @@ class FakeHost implements HostSession {
   hold = false;
   /** The update request is refused with this message. */
   refuse: string | null = null;
+  /** The install request is refused with this message. */
+  refuseInstall: string | null = null;
   /**
    * An older daemon: a harness already updating there is refused with
    * "already updating" (a newer one joins it).
@@ -264,6 +269,16 @@ class FakeHost implements HostSession {
     if (body.type === "list_harness_versions") {
       return { type: "harness_versions", harnesses: this.rows };
     }
+    if (body.type === "install_harness") {
+      if (this.refuseInstall) {
+        throw new ReinRequestError({
+          code: "unsupported",
+          message: this.refuseInstall,
+          hint: null,
+        } as ProtoError);
+      }
+      return { type: "ack" };
+    }
     if (body.type === "update_harness") {
       if (this.oldDaemon && this.installing.has(body.harness)) {
         throw new ReinRequestError({
@@ -293,6 +308,16 @@ class FakeHost implements HostSession {
   onHarnessEvent(listener: (event: HarnessUpdateEvent) => void) {
     this.events.add(listener);
     return () => this.events.delete(listener);
+  }
+  onHarnessSetupEvent(listener: (event: HarnessSetupEvent) => void) {
+    this.setupEvents.add(listener);
+    return () => this.setupEvents.delete(listener);
+  }
+  setup(event: HarnessSetupEvent) {
+    for (const listener of [...this.setupEvents]) listener(event);
+  }
+  installs(): string[] {
+    return this.sent.flatMap((body) => (body.type === "install_harness" ? [body.harness] : []));
   }
   onReady(listener: (info: ReadyInfo) => void) {
     this.readies.add(listener);
@@ -763,6 +788,104 @@ describe("updating on a machine", () => {
     expect(everywherePlan().count).toBe(0);
     orion.setStatus("online");
     expect(machine("orion")?.online).toBe(true);
+  });
+});
+
+describe("installing on a machine (ADR-161)", () => {
+  const missing = (): HarnessVersionInfo => ({
+    ...row("antigravity"),
+    installed: null,
+    update_available: false,
+    install: { kind: "available", command: "curl -fsSL https://example.invalid | sh" },
+  });
+
+  it("installs a missing harness on another machine and follows it to its end", async () => {
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void installMachineHarness("orion", "antigravity");
+    await until(() => orion.installs().length === 1);
+    expect(machine("orion")?.installing.antigravity).toBe(true);
+    expect(machine("orion")?.lastRun.antigravity).toBe("install");
+    orion.setup({ type: "started", harness: "antigravity", step: "install", command: "x" });
+    orion.setup({
+      type: "output",
+      harness: "antigravity",
+      step: "install",
+      stream: "stdout",
+      line: "Installing…",
+    });
+    expect(machine("orion")?.output.antigravity).toEqual(["Installing…"]);
+    const lists = orion.lists();
+    const { install: _offer, ...installed } = missing();
+    orion.rows = [{ ...installed, installed: "1.5.8" }];
+    orion.setup({
+      type: "finished",
+      harness: "antigravity",
+      step: "install",
+      outcome: "done",
+      message: "Installed Antigravity 1.5.8.",
+    });
+    expect(machine("orion")?.installing.antigravity).toBe(false);
+    expect(machine("orion")?.results.antigravity).toEqual({
+      ok: true,
+      message: "Installed Antigravity 1.5.8.",
+    });
+    await until(() => orion.lists() > lists);
+    await until(() => machine("orion")?.rows[0]?.installed === "1.5.8");
+  });
+
+  it("ignores sign-ins, and follows an install another device started", async () => {
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    orion.setup({ type: "started", harness: "antigravity", step: "sign_in", command: "x" });
+    expect(machine("orion")?.installing.antigravity).toBeFalsy();
+    orion.setup({ type: "started", harness: "antigravity", step: "install", command: "x" });
+    expect(machine("orion")?.installing.antigravity).toBe(true);
+  });
+
+  it("shows the machine's refusal", async () => {
+    const orion = new FakeHost([missing()]);
+    orion.refuseInstall = "rein doesn't know how to install Antigravity here.";
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "antigravity");
+    expect(machine("orion")?.installing.antigravity).toBe(false);
+    expect(machine("orion")?.results.antigravity).toEqual({
+      ok: false,
+      message: "rein doesn't know how to install Antigravity here.",
+    });
+  });
+
+  it("asks nothing of a session without the admin scope", async () => {
+    const orion = new FakeHost([missing()]);
+    orion.allowed = false;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "antigravity");
+    expect(orion.installs()).toEqual([]);
+  });
+
+  it("settles an install it lost track of when the session reconnects", async () => {
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void installMachineHarness("orion", "antigravity");
+    await until(() => orion.installs().length === 1);
+    orion.setStatus("degraded");
+    orion.reconnect();
+    const entry = machine("orion");
+    expect(entry?.installing.antigravity).toBeFalsy();
+    expect(entry?.results.antigravity).toMatchObject({ ok: false, interrupted: true });
+    expect(entry?.results.antigravity?.message).toBe(
+      i18n.t("settings:harnesses.installInterrupted"),
+    );
   });
 });
 

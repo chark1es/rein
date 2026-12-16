@@ -40,6 +40,8 @@ const store = vi.hoisted(() => {
 
 vi.mock("./harnessStore", async (original) => ({
   harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
+  harnessRunnable: (await original<typeof import("./harnessStore")>()).harnessRunnable,
+  harnessInstallOffer: (await original<typeof import("./harnessStore")>()).harnessInstallOffer,
   useHarnessVersions: () => undefined,
   useAcpAgents: () => undefined,
   useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
@@ -81,6 +83,7 @@ const fleet = vi.hoisted(() => ({
   state: { machines: {} as Record<string, unknown>, everywhere: false },
   plan: { count: 0, machineIds: [] as string[], checking: false },
   updateMachineHarness: vi.fn(() => Promise.resolve()),
+  installMachineHarness: vi.fn((_key: string, _harness: string) => Promise.resolve()),
   updateAllOnMachine: vi.fn(() => Promise.resolve()),
   updateEverywhere: vi.fn(() => Promise.resolve()),
   retryMachine: vi.fn(),
@@ -101,6 +104,7 @@ vi.mock("./fleetHarnessStore", async (original) => {
     loadMachine: fleet.loadMachine,
     everywherePlan: () => fleet.plan,
     updateMachineHarness: fleet.updateMachineHarness,
+    installMachineHarness: fleet.installMachineHarness,
     updateAllOnMachine: fleet.updateAllOnMachine,
     updateEverywhere: fleet.updateEverywhere,
     retryMachine: fleet.retryMachine,
@@ -131,6 +135,8 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
   output: {},
   results: {},
   updatingAll: false,
+  installing: {},
+  lastRun: {},
   ...overrides,
 });
 
@@ -219,15 +225,33 @@ describe("harness rows, as T3 Code lists providers", () => {
     installed: "2.1.3",
     latest: "2.4.4",
     update_available: true,
-    method: { kind: "manual", command: "brew upgrade opencode" },
+    method: { kind: "manual", command: "brew upgrade opencode", reason: "homebrew_as_root" },
     path: null,
   };
+  const brew: HarnessVersionInfo = {
+    ...opencode,
+    method: { kind: "homebrew", name: "opencode", cask: false, command: "brew upgrade opencode" },
+  };
+  const pnpm: HarnessVersionInfo = {
+    ...codex,
+    method: { kind: "pnpm", package: "@openai/codex", command: "pnpm add -g @openai/codex@latest" },
+  };
+  const missing = (install: HarnessVersionInfo["install"]): HarnessVersionInfo => ({
+    harness: "antigravity",
+    installed: null,
+    latest: null,
+    update_available: false,
+    method: { kind: "unavailable" },
+    path: null,
+    ...(install === undefined ? {} : { install }),
+  });
 
   afterEach(() => {
     cleanup();
     store.state = { ...store.base };
     fleet.state = { machines: {}, everywhere: false };
     fleet.updateMachineHarness.mockClear();
+    fleet.installMachineHarness.mockClear();
     fleet.updateAllOnMachine.mockClear();
   });
 
@@ -243,8 +267,10 @@ describe("harness rows, as T3 Code lists providers", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
     expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
-    expect(screen.getByText("npm i -g @openai/codex@latest")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy command" })).toBeTruthy();
+    // ADR-161: one action, no "or, update manually" command to copy.
+    expect(screen.queryByText("npm i -g @openai/codex@latest")).toBeNull();
+    expect(screen.queryByText("or, update manually using")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Update now" }));
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "codex");
 
@@ -252,17 +278,95 @@ describe("harness rows, as T3 Code lists providers", () => {
     expect(screen.queryByRole("button", { name: /Claude Code: .*view details/ })).toBeNull();
   });
 
-  it("offers only the command for an install rein won't change", async () => {
+  it("says why it cannot update an install, with the command as a detail", async () => {
     store.state = { ...store.base, rows: [opencode] };
     front();
     render(<HarnessSettings />);
     fireEvent.click(
       screen.getByRole("button", { name: "OpenCode: Update available, view details" }),
     );
-    expect(await screen.findByText("brew upgrade opencode")).toBeTruthy();
+    expect(await screen.findByText(/Homebrew won't run as root/)).toBeTruthy();
+    expect(screen.getByText("Command to run on that machine")).toBeTruthy();
+    expect(screen.getByText("brew upgrade opencode")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
     // Nothing rein can run, so no Update all either.
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
+  });
+
+  /** ADR-161: these were "Run this in a terminal". */
+  it("updates pnpm and Homebrew installs itself", async () => {
+    store.state = { ...store.base, rows: [pnpm, brew] };
+    front();
+    render(<HarnessSettings />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "OpenCode: Update available, view details" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
+    expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "opencode");
+    expect(screen.queryByText("brew upgrade opencode")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Update all" }));
+    expect(fleet.updateAllOnMachine).toHaveBeenCalledWith(THIS_MACHINE);
+  });
+
+  it("installs a missing harness from its row", () => {
+    store.state = {
+      ...store.base,
+      rows: [missing({ kind: "available", command: "curl -fsSL https://example.invalid | sh" })],
+    };
+    front();
+    render(<HarnessSettings />);
+    expect(screen.getByText("Not installed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Install Antigravity" }));
+    expect(fleet.installMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "antigravity");
+  });
+
+  it("keeps Install off without admin, and while the machine reconnects", () => {
+    store.state = { ...store.base, rows: [missing({ kind: "available", command: "x" })] };
+    front({ canUpdate: false });
+    render(<HarnessSettings />);
+    const install = screen.getByRole("button", { name: "Install Antigravity" });
+    expect((install as HTMLButtonElement).disabled).toBe(true);
+    expect(install.getAttribute("title")).toBe("Installing needs admin access on this machine.");
+    cleanup();
+    front({ online: false });
+    render(<HarnessSettings />);
+    expect(
+      (screen.getByRole("button", { name: "Install Antigravity" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("says why there is no Install: no installer here, or an older rein there", () => {
+    store.state = { ...store.base, rows: [missing({ kind: "unknown" })] };
+    front();
+    render(<HarnessSettings />);
+    expect(
+      screen.getByText("Not installed · rein has no installer for it on this machine"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Antigravity" })).toBeNull();
+    cleanup();
+    // An older daemon sends no offer.
+    store.state = { ...store.base, rows: [missing(undefined)] };
+    front();
+    render(<HarnessSettings />);
+    expect(screen.getByText(/too old to install agents from here/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Antigravity" })).toBeNull();
+  });
+
+  it("shows an install's progress and its log", async () => {
+    store.state = { ...store.base, rows: [missing({ kind: "available", command: "x" })] };
+    front({
+      installing: { antigravity: true },
+      lastRun: { antigravity: "install" },
+      output: { antigravity: ["Downloading installer…"] },
+    });
+    render(<HarnessSettings />);
+    expect(screen.getByText("Installing · Downloading installer…")).toBeTruthy();
+    const install = screen.getByRole("button", { name: "Install Antigravity" });
+    expect((install as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "View the Antigravity install log" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Antigravity install log");
+    expect(dialog.textContent).toContain("Downloading installer…");
   });
 
   it("updates every runnable harness from Update all, on the machine in front", () => {
@@ -294,7 +398,7 @@ describe("harness rows, as T3 Code lists providers", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
   });
 
@@ -528,7 +632,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     fireEvent.click(
       within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
     );
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
   });
 
@@ -574,7 +678,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     fireEvent.click(
       within(desk).getByRole("button", { name: "Codex: Update available, view details" }),
     );
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
     expect(fleet.updateAllOnMachine).not.toHaveBeenCalled();
     expect(fleet.updateMachineHarness).not.toHaveBeenCalled();

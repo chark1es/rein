@@ -10,6 +10,7 @@
  */
 
 import { useSyncExternalStore } from "react";
+import { updateHarnessesEverywhere } from "@/features/harnesses/fleetHarnessStore";
 import { machineSkip, machineTrustedNow } from "@/features/remote/machineReach";
 import { getRemoteState, remoteUsesFixtures, shellKind } from "@/features/remote/remoteStore";
 import { isRemovedHere } from "@/features/remote/removedMachines";
@@ -810,9 +811,10 @@ export function updateAllPlan(): {
 
 /**
  * "Update all": every other machine that can be updated from here, together,
- * and then this app's own downloaded update, which restarts it. This app's
- * restart is held meanwhile, so no click restarts it first. A "no" to
- * stopping running work cancels all of it, this app's restart included.
+ * then every machine's harness updates (ADR-161), and then this app's own
+ * downloaded update, which restarts it. This app's restart is held
+ * meanwhile, so no click restarts it first. A "no" to stopping running work
+ * cancels all of it, this app's restart included.
  */
 export async function updateAll(): Promise<BatchOutcome> {
   if (state.batch) return "done";
@@ -825,6 +827,7 @@ export async function updateAll(): Promise<BatchOutcome> {
     // Known before the targets, so this app's machine is never one.
     await resolveThisAppsMachine();
     outcome = await updateMachines(updateAllPlan().targets);
+    if (outcome !== "cancelled") await updateHarnessesEverywhere();
   } finally {
     patch({ batch: false });
     release();

@@ -716,5 +716,15 @@
     "missedStart": "キャプチャ開始時に rein の準備ができておらず、どの下書き用か判断できません。",
     "draftNotReady": "下書きを開いている途中でした。もう一度お試しください。",
     "textTurnedOff": "アプリのテキストがオフになったため、画像だけを添付しました。"
+  },
+  "harnessPill": {
+    "updating": "{{harness}} をアップデート中…",
+    "installing": "{{harness}} をインストール中…",
+    "several": "エージェントをアップデート中…",
+    "updated": "{{harness}} をアップデートしました",
+    "installed": "{{harness}} をインストールしました",
+    "updateFailed": "{{harness}} のアップデートに失敗しました",
+    "installFailed": "{{harness}} のインストールに失敗しました",
+    "open": "設定 → Harness を開く"
   }
 }
