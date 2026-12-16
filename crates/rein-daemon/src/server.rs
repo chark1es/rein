@@ -2237,7 +2237,14 @@ impl Connection {
                             devices: Some(self.state.device_hub.settings().enabled),
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
-                            thread_moves: Some(self.state.manager.thread_moves_enabled().await),
+                            thread_moves: if crate::remote::account_or_admin(
+                                &self.state.devices,
+                                &self.origin,
+                            ) {
+                                Some(self.state.manager.thread_moves_enabled().await)
+                            } else {
+                                None
+                            },
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
@@ -4786,6 +4793,37 @@ mod tests {
             let reply = connection.handle_binary(&tunnel_frame(kind, id));
             assert_refused_and_closed(reply, &mut rx, id).await;
             assert_eq!(connection.local_servers.tunnels.open_count(), 0, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_move_hello_only_advertises_to_authorized_clients() {
+        let (_data, state, _thread) = replay_fixture().await;
+        state.manager.set_thread_moves_enabled(true).await.unwrap();
+        for (key, scopes, expected) in [
+            (
+                [21u8; 32],
+                vec![PairScope::View, PairScope::Approve, PairScope::Files],
+                None,
+            ),
+            ([22u8; 32], PairScope::ALL.to_vec(), Some(true)),
+        ] {
+            state
+                .devices
+                .insert_scoped(format!("device-{}", key[0]), key, scopes)
+                .unwrap();
+            let (mut conn, _rx) = replay_connection(&state, 8);
+            conn.origin = SessionOrigin::secure(key);
+            let frame = serde_json::json!({"id":1,"body":{"type":"hello","protocol_version":PROTOCOL_VERSION,"device":{"device_id":"phone","name":"Phone","platform":"ios","app_version":"1"}}});
+            let text = conn.handle_frame(&frame.to_string()).await.unwrap();
+            let ServerFrame::Response {
+                result: Ok(ResponseBody::Hello { thread_moves, .. }),
+                ..
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("hello rejected: {text}")
+            };
+            assert_eq!(thread_moves, expected);
         }
     }
 

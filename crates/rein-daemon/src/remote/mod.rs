@@ -337,7 +337,7 @@ pub fn authorize_scopes(
     Ok(())
 }
 
-fn account_or_admin(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
+pub(crate) fn account_or_admin(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
     !origin.is_remote()
         || origin
             .device_key
