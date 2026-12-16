@@ -211,7 +211,9 @@ pub fn config_path(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::ClaudeCode => "~/.claude/settings.json",
         HarnessKind::Codex => "~/.codex/auth.json · ~/.codex/config.toml",
-        HarnessKind::Opencode => "~/.config/opencode/opencode.json",
+        HarnessKind::Opencode => {
+            "~/.local/share/opencode/auth.json · ~/.config/opencode/opencode.json"
+        }
         HarnessKind::Antigravity => "~/.gemini/antigravity-cli/settings.json",
         HarnessKind::Acp => "the agent's own configuration",
     }

@@ -28,7 +28,16 @@ it("explains shared sign-ins and announces which harness file prevented a save",
         has_management_key: false,
         has_api_key: true,
         access_keys: [],
-        harnesses: [],
+        harnesses: [
+          {
+            harness: "codex",
+            config_path: "~/.codex/auth.json · ~/.codex/config.toml",
+            enabled: false,
+            verified: true,
+            note: null,
+            preview: [],
+          },
+        ],
         capabilities: null,
       },
     ],
@@ -40,6 +49,11 @@ it("explains shared sign-ins and announces which harness file prevented a save",
   });
   render(<ProxySettings />);
   expect(screen.getByText(/restore the previous sign-in/)).toBeTruthy();
+  const paths = screen.getByTitle("~/.codex/auth.json · ~/.codex/config.toml");
+  expect(Array.from(paths.children, (part) => part.textContent)).toEqual([
+    "~/.codex/auth.json",
+    "~/.codex/config.toml",
+  ]);
   const alert = screen.getByRole("alert");
   expect(alert.textContent).toContain("Codex");
   expect(alert.textContent).toContain("auth.json");

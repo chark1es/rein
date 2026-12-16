@@ -2358,7 +2358,7 @@ function mockCatalogKey(profileId: string, accessKey: string | null): string {
 const MOCK_HARNESS_PATHS: Record<HarnessKind, string> = {
   claude_code: "~/.claude/settings.json",
   codex: "~/.codex/auth.json · ~/.codex/config.toml",
-  opencode: "~/.config/opencode/opencode.json",
+  opencode: "~/.local/share/opencode/auth.json · ~/.config/opencode/opencode.json",
   antigravity: "~/.gemini/antigravity-cli/settings.json",
   acp: "the agent's own configuration",
 };
