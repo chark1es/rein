@@ -13761,18 +13761,32 @@ path is unchanged. Otherwise the order is:
    new binary's `--version` (its startup recovery leaves the install alone while the lock is held)
    and require the target version. A wrong answer puts the previous binary back
    (`rollback_binary`), removes the record and fails the commit with `install_failed`; the old
-   daemon keeps serving. The lock is then released.
+   daemon keeps serving. On Unix the watcher (step 3) is then started, still under the lock and
+   while the old daemon serves, and the **watcher itself** must say it watches (it writes its PID
+   to `host-update-watcher.json`; the launcher in between does not count). A helper that fails to
+   start, exits, or whose watcher ends or stays silent for 10 seconds puts the previous binary back
+   and fails the commit the same way: no update starts unwatched. The lock is then released.
 2. The daemon shuts down as for any restart: listeners closed, every service stopped, the data
    folder's lock dropped last (`BoundDaemon::serve`), git trees ended.
 3. `--version` proves little: a release can print the right version and then reject an argument,
    fail to open its database or hang before binding. So the new daemon must **say it serves**:
-   it is started with `REIN_RESTART_READY` naming a file in the data folder, and once it holds the
-   data folder and its listeners are bound it writes `{pid, version}` there (`announce_ready`,
-   the line after "reind ready"). Until that note arrives, within 90 seconds, code of the
-   *previous* version watches it:
-   - **Unix:** the daemon first starts a watcher from the backup of the binary it runs
-     (`reind.previous __restart-watch`, double-spawned so it is not left a child of the new image),
-     then `exec`s the install path it was started from (captured at startup: on Linux the running
+   it is started with `REIN_RESTART_READY` naming a file in the data folder. Once it holds the data
+   folder it writes `{pid, version, stage: "started"}` there (`announce_started`), and once its
+   listeners are bound `stage: "serving"` (`announce_ready`, the line after "reind ready"). A note
+   counts only for the watched PID and for the target version, or the previous version when the
+   daemon went back to it itself (an old note survives an `exec`, which keeps the PID). Until the
+   serving note arrives code of the *previous* version watches it. The new daemon has 90 seconds to
+   say it started; after that, while it lives, it has 30 minutes to serve, so a slow first start
+   (a database migration on a small machine) is not killed and rolled back onto a migrated
+   schema. One that ends is caught at once either way.
+   - **Unix:** the watcher started at the commit (step 1), from the backup of the binary the daemon
+     runs (`reind.previous __restart-watch`, double-spawned so it is not left a child of the new
+     image), first waits for the daemon's handover: right before its `exec` the daemon checks
+     that the watcher is still there (else it puts the previous binary back and `exec`s that) and
+     writes `{pid, kind: "exec"}` to `host-update-handover.json`, or `kind: "stop"` when it was
+     told to stop instead. The handover may take 10 minutes (the graceful shutdown); a daemon that
+     ends without one has the previous binary put back and started, and one that never hands
+     over has it put back only. The daemon then `exec`s the install path it was started from (captured at startup: on Linux the running
      image's own path names the replaced file) with the same arguments and environment. The PID,
      terminal and parent stay, so a unit tracking the main PID, a tmux pane or a shell job see the
      same process carry on; every descriptor rein opens is close-on-exec, so nothing of the old
@@ -13783,8 +13797,8 @@ path is unchanged. Otherwise the order is:
      `REIN_RESTART_HANDOFF` (its data-folder lock waits up to 30 seconds; the old process released
      it at the end of step 2) and keeps the child's handle: it is the watcher, and exits once the
      note arrives.
-4. No note before the process ends, or within the time: the watcher ends it, takes the update
-   lock, and only while the install path still holds the target (its SHA-256 is compared, so
+4. No serving note before the process ends, or within the time: the watcher ends it (one that
+   already ended is not signalled again), takes the update lock, and only while the install path still holds the target (its SHA-256 is compared, so
    another install is never undone) puts the previous binary back, writes the install record
    again so the old daemon's next `Hello` reports the target as not applied, and starts the old
    daemon with the same arguments.
@@ -13793,17 +13807,23 @@ path is unchanged. Otherwise the order is:
 daemon has no next start, so a marker alone would leave the machine down until someone came to
 it. The watcher is the previous version's own code, so it does not depend on the new release
 behaving. Its limit: under a systemd unit or launchd job with no restart policy, the job's
-processes may be ended together when the new image dies. The watcher then puts the previous
-binary back on its way out (a stop signal before the note makes it roll back and start nothing),
-so the unit's next start runs the old version and reports the failed target, but nothing starts it
-by itself, as its policy says. The ready note is a compatibility contract: every later release
+processes may be ended together when the new image dies. A watcher that gets a stop signal then
+puts the previous binary back and starts nothing, so the unit's next start runs the old version and
+reports the failed target; nothing starts it by itself, as its policy says. A job killed outright
+(SIGKILL of the whole group) gives the watcher no time even for that: the new binary stays
+installed and the unit's next start runs it. The ready note is a compatibility contract: every later release
 must keep writing it, or a restart in place onto it rolls back.
 
 A **stop signal** (SIGTERM, Ctrl+C) that arrives at any point after the restart was asked for,
 during the shutdown included, makes the daemon exit instead of starting the new binary: the person
-asked it to stop. The new binary stays installed only if it passed step 1; the next start runs it.
-A stop during the handoff (step 3) reaches the watcher too, which puts the previous binary back
-and starts nothing.
+asked it to stop. One listener runs from "reind ready" to the end of the process, and the flag is
+read again right before the handover. On Unix the daemon then writes the stop note, and its watcher
+puts the previous binary back and starts nothing; on Windows nothing watches yet, and the next
+start runs the installed binary. A stop during the handoff (step 3) reaches the watcher too. **A
+stop always wins** over the watched process ending: Ctrl+C reaches the watcher and the daemon
+together and the daemon may end first, so an end is only taken as a failure once no stop arrived
+within half a second, and the stop flag is read again right before anything is started. A process
+that got the stop has five seconds to end by itself before it is killed.
 
 A daemon restarted in place on Windows from a console comes back detached from it: its window
 no longer shows it and Ctrl+C there no longer stops it. A child still alive after an `exec` is a
@@ -13811,8 +13831,10 @@ zombie of the new image until it exits (none should be: shutdown ends every tree
 
 **A desktop bundle's daemon never replaces itself.** That daemon is the binary inside a desktop
 app's bundle that the app updates. It is recognised by its path whether or not the app started it
-(`desktop_bundle`): inside a macOS `.app/Contents`, or beside the app's own executable (`rein`,
-`rein.exe`), where Tauri puts its sidecar in the Windows and Linux installs. Such a daemon reports
+(`desktop_bundle`), in the layouts Tauri installs it in: inside a macOS `.app/Contents`, beside
+the app's `rein.exe` on Windows, and beside the app's `rein` in a `usr/bin` folder on Linux (the
+`.deb` installs to `/usr/bin`, an AppImage mounts its own `usr/bin`). A standalone `reind` in a
+folder that holds some other `rein` (`~/.local/bin`) still updates. Such a daemon reports
 `desktop_not_attached` even when started from a terminal or a hand-written unit, and the commit
 refuses it too. Replacing it would break the bundle's signature on macOS ("rein is damaged"),
 leave files the installer owns out of step with its records on Windows, and run a daemon of
@@ -13822,15 +13844,22 @@ table says "Updates with the rein app on that machine". Development builds stay 
 **One admission for installs and updates on a machine.** Vendor installs (`InstallHarness`) and
 harness updates share one `MachineInstalls`: one runs at a time in the order asked (an installer
 may run npm, and two global npm operations at once can corrupt the prefix), and both count as work
-rein's own restart would cut off. A commit counts that work and closes admission in one step, so
-nothing starts between the count and the restart; new installs and updates are refused with
-"restarting to update" until a commit that fails or is refused opens it again.
+rein's own restart would cut off. A commit first claims the machine's one update flight (checking
+again that its preparation is still the current one), then counts that work and closes admission
+in the same step, so nothing starts between the count and the restart. Only the commit that holds
+the flight closes admission, and only it opens it again when it fails or is refused: a second
+commit that loses never reopens what the winner closed. New installs and updates are refused with
+"restarting to update" meanwhile. The harness list says how many installs and updates run or wait
+on the machine (`installs_running`, whoever started them), for a client about to restart it.
 
 **An update aims at what is installed now.** Once an update holds the machine's slot it detects
 the CLI again, works out its update method again, and reads the registry for that install's
 package (not a cached listing, and not another OpenCode package line). It pins only a version
 strictly newer than what is installed; one already current ends as `already_current` without
-running anything. pnpm gets `PNPM_HOME` (inherited, else from the shim's layout: a `pnpm` folder,
+running anything. pnpm runs only towards a newer version rein read itself: pnpm resolves `latest`
+through its own mirror, cache and release age, which can name an older release, so with no
+registry answer it does not run and the update ends with the retryable `latest_unknown` reason.
+pnpm gets `PNPM_HOME` (inherited, else from the shim's layout: a `pnpm` folder,
 or `pnpm/bin`) and, by its probed version, the bin folder its global add checks on `PATH`: the
 home up to pnpm 10, `PNPM_HOME/bin` from pnpm 11. An exact pin under pnpm 11 either installs or
 fails with `NO_MATURE_MATCHING_VERSION`, which is reported as "still needs an update" with the
@@ -13844,11 +13873,14 @@ unresolvable link there is Homebrew's.
 `already_current`, `still_outdated`, `not_found`, `failed`; `ok` is true only for the first two)
 and a stable `reason` code (permission denied, password prompt, Homebrew as root, Homebrew behind
 npm, Yarn 2+, pnpm without a global bin, pnpm bin not on `PATH`, pnpm release age, registry
-unreachable, timed out, turn running, not runnable). A run that exited 0 but left the version
-unchanged while a newer one exists is `still_outdated` (Homebrew trailing npm says so), and a CLI
-gone after the command is `not_found`; neither is ever "updated". The view words the code in its
-own language and keeps the daemon's English sentence under it in the log; the sidebar pill says
-"still needs an update" like T3 Code's.
+unreachable, newest version unknown, downgraded, timed out, turn running, not runnable). Only a
+version that moved forward is `updated`: one that went backwards is `failed` (`downgraded`). A run
+that exited 0 but left the version unchanged while a newer one exists is `still_outdated`
+(Homebrew trailing npm says so), and so is one whose newest version rein could not read
+(`latest_unknown`: nothing proves it current); a CLI gone after the command is `not_found`. The
+view words the code in its own language and keeps the daemon's English sentence under it in the
+log, and shows that sentence instead for a code it does not know (a newer daemon's). The sidebar
+pill says "still needs an update" like T3 Code's, and "is up to date" for `already_current`.
 
 Daemons older than this ADR still report `no_service` and `service_no_restart`; the view says
 "Too old to update from here. Run reind update there once", the one step after which they update
@@ -13878,9 +13910,16 @@ restart. The harness part is one joined run: a second Update all (from Machines,
 About) joins the running one and its machines' queues instead of returning at once; at the 30
 second deadline it runs on the machines that answered and names the rest; it keeps this app's
 restart held until every harness run on its machines has settled, one started from the Harnesses
-page included; it is kept to the machines eligible when it started, sends nothing once the account
-was left or switched, and does not restart this app then. Its per-machine results come back to the
-surface that started it (the machines table lists each agent it did not update and why), and each
+page included, for at most the per-step limit; a machine whose work outlasts it is named as still
+running. It is kept to the machines eligible when it started (and names a machine that had not
+answered then even if it answers later), and checks the account again after this app's loopback
+lookup and before opening or sending anything: leaving the account withdraws every update not yet
+committed and answers an open question no, sends nothing more, and does not restart this app. It
+restarts this app by itself only when nothing needs reading and nothing runs on this app's own
+machine, asked of that machine right at the end (`installs_running`, as well as this app's own
+runs); otherwise the summary stays with a "Restart to update" button, since the restart would close
+it and stop that work. Its per-machine results, only this run's, come back to the surface that
+started it (the machines table lists each agent it did not update and why), and each
 run's log is kept apart from the live sessions, a bounded number of runs, until dismissed or the
 account is left, so the sidebar pill opens a log after the page that streamed it is gone.
 
@@ -13888,5 +13927,8 @@ account is left, so the sidebar pill opens a log after the page that streamed it
 gets a bounded wait (longer than the daemon's own 15-minute limit) and then asks the machine where
 it is (`GetHarnessSetup`): still running (wait again, a bounded number of times), installed
 (done), or neither (lost track). A list read that shows the harness installed, and a reconnect of
-the same session, ask the same. The sidebar pill settles a run whose end it did not hear after the
+the same session, ask the same, one question per install at a time: once the machine said it still
+runs, only the recheck timer asks again (an installer can put its executable in place before it
+finishes), and the reconcile's own list read asks nothing. A machine that moved behind the front
+keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
