@@ -223,6 +223,25 @@
       "settling": "正在处理…",
       "resolve": "解决"
     },
+    "bulk": {
+      "filter": "筛选技能",
+      "noMatch": "没有符合筛选条件的技能。",
+      "select": "选择",
+      "selectOne": "选择 {{name}}",
+      "all": "选择所有可见技能",
+      "clear": "清除选择",
+      "enable": "启用",
+      "disable": "禁用",
+      "deleteBody": "将从注册表和所有 harness 中移除 {{names}}。与此账号同步的电脑也会移除这些技能。",
+      "reason": "{{name}} — {{reason}}",
+      "selected_other": "已选择 {{count, number}} 个",
+      "confirm_other": "删除 {{count, number}} 个技能？",
+      "more_other": "另外 {{count, number}} 个",
+      "enabled_other": "已启用 {{count, number}} 个",
+      "disabled_other": "已禁用 {{count, number}} 个",
+      "deleted_other": "已删除 {{count, number}} 个",
+      "failed_other": "{{count, number}} 个失败"
+    },
     "installed": {
       "title": "技能",
       "aside": "开启：这里的每个 harness 都只加载一次",

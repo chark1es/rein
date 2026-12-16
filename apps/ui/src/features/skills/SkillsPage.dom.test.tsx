@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { HarnessKind, SkillDuplicate, SkillInventory, SkillPlace, SkillSummary } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
@@ -14,12 +14,14 @@ import { resetSkillsStore, setSkillsRequesterForTests } from "./store";
 
 await ensureNamespaces(["dialogs", "library"]);
 
+let phone = false;
+
 beforeAll(() => {
   installPopupStubs();
   Object.defineProperty(window, "matchMedia", {
     writable: true,
     value: (query: string) => ({
-      matches: false,
+      matches: phone && query === "(max-width: 639px)",
       media: query,
       onchange: null,
       addListener: () => undefined,
@@ -32,6 +34,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  phone = false;
   resetSkillsStore();
   store.setState({ ...getState(), localHostId: "atlas" });
 });
@@ -383,5 +386,153 @@ describe("the sync status line", () => {
     expect(items[0]?.textContent).toContain("SKILL.md:6");
     expect(items[1]?.textContent).toContain("release");
     expect(items[1]?.textContent).toContain("notes.md:2");
+  });
+});
+
+describe("selecting installed skills", () => {
+  const names = ["alpha", "beta", "gamma", "omega", "review", "release"];
+  const checkbox = (name: string) => screen.getByRole<HTMLInputElement>("checkbox", { name });
+  const button = (name: string) => screen.getByRole("button", { name });
+  async function show(fail?: string) {
+    const writes: unknown[] = [];
+    let rows = names.map((name) => ({
+      ...npxSkill(true),
+      name,
+      id: `id-${name}`,
+      description: "",
+    }));
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") return { type: "skills", inventory: page(rows) };
+      if (request.type === "skills_conflicts") return { type: "skill_conflicts", conflicts: [] };
+      writes.push(request);
+      if (request.type === "skills_remove" || request.type === "skills_set_on") {
+        if (request.skill_id === `id-${fail}`)
+          throw new ReinRequestError(protoError("conflict", "Folder in use."));
+        const row = rows.find((skill) => skill.id === request.skill_id);
+        if (!row) throw new Error("Unknown skill");
+        if (request.type === "skills_remove") rows = rows.filter((skill) => skill !== row);
+        else {
+          row.installs = npxSkill(request.on).installs;
+          return { type: "skill_added", skill: row };
+        }
+      }
+      return { type: "ack" };
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    return writes;
+  }
+
+  it("enters phone selection explicitly and uses row taps until cleared", async () => {
+    phone = true;
+    const writes = await show();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    fireEvent.click(button("Select"));
+    fireEvent.click(screen.getByText("alpha"));
+    expect(checkbox("Select alpha").checked).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("1 selected")).toBeTruthy();
+    fireEvent.click(button("Clear selection"));
+    expect(button("Select")).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "alpha on this computer" })).toBeTruthy();
+    expect(writes).toEqual([]);
+  });
+
+  it("shows the refused switch and retries just that skill", async () => {
+    const writes = await show("gamma");
+    fireEvent.click(checkbox("Select alpha"));
+    fireEvent.click(checkbox("Select gamma"));
+    await act(async () => {
+      fireEvent.click(button("Disable"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain("1 disabled");
+    expect(checkbox("Select gamma").checked).toBe(true);
+    expect(checkbox("Select alpha").checked).toBe(false);
+    await act(async () => {
+      fireEvent.click(button("Disable"));
+    });
+    expect(writes).toHaveLength(3);
+    expect(writes.at(-1)).toMatchObject({ skill_id: "id-gamma", on: false });
+  });
+
+  it("selects a range in display order, clears on Escape and resets on computer change", async () => {
+    await show();
+    const all = checkbox("Select all visible skills");
+    fireEvent.click(checkbox("Select omega"));
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(checkbox("Select beta"), { shiftKey: true });
+    expect(screen.getByText("3 selected")).toBeTruthy();
+    expect(checkbox("Select gamma").checked).toBe(true);
+    expect(checkbox("Select alpha").checked).toBe(false);
+    expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(false);
+    expect(all.indeterminate).toBe(false);
+    expect(screen.queryByText("Disable")).toBeNull();
+    fireEvent.click(all);
+    await act(async () => {
+      store.setState({ ...getState(), localHostId: "orion" });
+    });
+    expect(checkbox("Select all visible skills").checked).toBe(false);
+    expect(screen.queryByText("Disable")).toBeNull();
+  });
+
+  it.each([
+    ["Enable", true],
+    ["Disable", false],
+  ] as const)("applies %s only to filtered rows", async (label, on) => {
+    const writes = await show();
+    fireEvent.click(checkbox("Select alpha"));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter skills" }), {
+      target: { value: "RE" },
+    });
+    expect(screen.queryByText("Enable")).toBeNull();
+    const all = checkbox("Select all visible skills");
+    fireEvent.click(all);
+    expect(all.checked).toBe(true);
+    expect(screen.getByText("2 selected")).toBeTruthy();
+    fireEvent.click(all);
+    expect(checkbox("Select review").checked).toBe(false);
+    fireEvent.click(all);
+    await act(async () => {
+      fireEvent.click(button(label));
+    });
+    expect(writes).toEqual(
+      ["review", "release"].map((name) => ({
+        type: "skills_set_on",
+        host: "atlas",
+        skill_id: `id-${name}`,
+        on,
+      })),
+    );
+    expect(screen.queryByText("Clear selection")).toBeNull();
+  });
+
+  it("confirms a bounded list by name, leaves cancellation alone and keeps only failed rows selected", async () => {
+    const writes = await show("beta");
+    fireEvent.click(checkbox("Select all visible skills"));
+    fireEvent.click(button("Delete"));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("Delete 6 skills?");
+    expect(confirm.textContent).toContain("alpha");
+    expect(confirm.textContent).toContain("1 more");
+    expect(confirm.textContent).not.toContain("release");
+    fireEvent.click(button("Cancel"));
+    expect(writes).toHaveLength(0);
+    fireEvent.click(button("Delete"));
+    const dialog = await screen.findByRole("alertdialog");
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    });
+    expect(writes).toEqual(
+      names.map((name) => ({ type: "skills_remove", host: "atlas", skill_id: `id-${name}` })),
+    );
+    expect(screen.getByText("1 selected")).toBeTruthy();
+    expect(checkbox("Select beta").checked).toBe(true);
+    const report = screen.getByRole("alert");
+    expect(report.textContent).toContain("5 deleted");
+    expect(report.textContent).toContain("1 failed");
+    expect(report.textContent).toContain("beta — Folder in use.");
+    fireEvent.click(button("Clear selection"));
+    expect(checkbox("Select beta").checked).toBe(false);
   });
 });
