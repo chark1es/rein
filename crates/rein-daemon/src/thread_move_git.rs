@@ -131,7 +131,8 @@ fn validate_snapshot(dir: &Path, head: &str, staged: &str, working: &str) -> Res
                 "--no-renames",
                 "--no-abbrev",
                 "--diff-filter=AMT",
-                "-rz",
+                "-r",
+                "-z",
                 head,
                 tree,
             ]),
@@ -616,13 +617,31 @@ mod tests {
     fn thread_move_preflights_changed_files_even_if_they_compress() {
         let (_tmp, a, _b) = repos();
         fs::create_dir(a.join("nested")).unwrap();
-        for file in ["old", "nested/new\nfile"] {
+        for file in ["old", "nested/new file"] {
             fs::File::create(a.join(file))
                 .unwrap()
                 .set_len(MAX_BYTES as u64 / 2 + 1)
                 .unwrap();
         }
         assert!(matches!(pack(&a, REPO), Err(Failure::Size)));
+    }
+
+    #[test]
+    fn thread_move_checks_committed_and_index_only_pointers() {
+        let (_tmp, a, b) = repos();
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 100\n",
+            "a".repeat(64)
+        );
+        fs::write(a.join("old"), &pointer).unwrap();
+        run(&a, &["add", "old"]).unwrap();
+        fs::write(a.join("old"), "base").unwrap();
+        let (branch, bytes) = pack(&a, REPO).unwrap();
+        assert_eq!(unpack(&b, REPO, &branch, &bytes).err(), Some(Failure::Lfs));
+        fs::write(a.join("old"), pointer).unwrap();
+        commit(&a);
+        let (branch, bytes) = pack(&a, REPO).unwrap();
+        assert_eq!(unpack(&b, REPO, &branch, &bytes).err(), Some(Failure::Lfs));
     }
 
     #[test]
