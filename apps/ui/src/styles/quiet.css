@@ -7405,50 +7405,6 @@ dl.q-tool-io-in {
 .dark .q-ph-li.sel {
   background: color-mix(in oklch, var(--accent-soft) 70%, var(--fill));
 }
-.q-ph-comp {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.q-ph-comp .in {
-  flex: 1;
-  min-width: 0;
-  min-height: 40px;
-  border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  display: flex;
-  align-items: center;
-  padding: 0 6px 0 16px;
-  color: var(--fg-3);
-  font-size: 16px;
-}
-.q-ph-comp .in span {
-  flex: 1;
-}
-.q-ph-comp .in textarea {
-  flex: 1;
-  min-width: 0;
-  height: 22px;
-  max-height: 88px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  resize: none;
-  font-size: 16px;
-  line-height: 22px;
-  color: var(--fg);
-}
-.q-ph-comp .in textarea::placeholder {
-  color: var(--fg-3);
-}
-.q-ph-comp .in .q-comp-in {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-}
-.q-ph-comp .in .q-comp-in textarea {
-  width: 100%;
-}
 .q-comp-sheet {
   bottom: calc(100% + 8px);
   display: flex;
@@ -7490,10 +7446,6 @@ dl.q-tool-io-in {
 }
 .q-comp-sheet .q-comp-menu-empty {
   padding: 12px 16px;
-}
-.q-ph-comp .in .q-send {
-  flex: none;
-  margin-left: 6px;
 }
 .q-ph-composer {
   display: flex;

@@ -454,6 +454,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
+  /** The text that last expanded the row. */
+  const expandedFor = useRef<string | null>(null);
   const layoutPhoneRow = (element: HTMLTextAreaElement) => {
     const { lineHeight, padX, padY } = boxMetrics(element);
     const expanded = phoneExpandedRef.current;
@@ -467,6 +469,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       compactWidth: compactWidth.current,
     });
     if (next === expanded) return;
+    // Belt and braces: a text that just expanded the row never collapses it
+    // again by itself, so a measurement that disagrees between the two
+    // layouts can't make them trade places.
+    if (!next && expandedFor.current === element.value) return;
+    expandedFor.current = next ? element.value : null;
     phoneExpandedRef.current = next;
     setPhoneExpanded(next);
   };

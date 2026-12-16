@@ -75,18 +75,21 @@ export function phoneBoxCap(element: HTMLTextAreaElement): number {
 }
 
 /**
- * The width the box's text takes on one line, without padding: for a moment
- * the box is unwrapped and has no width of its own, so its scroll width is
- * the text's.
+ * The width the box's text takes on one line: for a moment the box is
+ * unwrapped and has no width or padding of its own, so its scroll width is
+ * the text's. (A textarea's scroll width leaves out its end padding, so the
+ * padding can't simply be subtracted.)
  */
 export function unwrappedWidth(element: HTMLTextAreaElement): number {
-  const { whiteSpace, width, minWidth } = element.style;
+  const { whiteSpace, width, minWidth, paddingInline } = element.style;
   element.style.whiteSpace = "pre";
   element.style.width = "0px";
   element.style.minWidth = "0px";
+  element.style.paddingInline = "0px";
   const measured = element.scrollWidth;
   element.style.whiteSpace = whiteSpace;
   element.style.width = width;
   element.style.minWidth = minWidth;
-  return Math.max(0, measured - boxMetrics(element).padX);
+  element.style.paddingInline = paddingInline;
+  return measured;
 }
