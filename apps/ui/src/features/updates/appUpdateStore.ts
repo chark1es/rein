@@ -7,12 +7,17 @@ import {
   type AppUpdateState,
   appUpdateBridge,
 } from "@/lib/platform/appUpdate";
-import { getState as getAppState, getClient } from "@/lib/store/appStore";
+import { store as appStore, getState as getAppState, getClient } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
 import { readyVersion } from "./appUpdateLogic";
 
 const AUTO_KEY = "rein.update.auto";
+/**
+ * The install hold of a restart under way, kept across the relaunch: the
+ * next start gives it back (ADR-161).
+ */
+const HOLD_KEY = "rein.update.restartHold";
 
 export type AppUpdateView = {
   /** The shell can update itself here (desktop only). */
@@ -136,6 +141,7 @@ export async function startAppUpdates(): Promise<void> {
     // A download that finished before this page loaded is not news.
     announced = view.update ? readyVersion(view.update) : null;
     patch({ supported: true });
+    releaseLeftHold();
   } catch {
     // A shell without the updater commands behaves like a web build.
     unlisten?.();
@@ -263,7 +269,7 @@ const HOLD_RENEW_MS = 20_000;
 
 /** A hold on this computer's installs, released when the restart did not happen. */
 type InstallHold =
-  | { held: true; renew: () => void; release: () => void }
+  | { held: true; id: string; renew: () => void; release: () => void }
   | { held: false; running: number | null };
 
 /**
@@ -307,13 +313,65 @@ async function holdLocalInstalls(): Promise<InstallHold> {
     );
     if (response.type !== "install_hold") return { held: false, running: null };
     if (!response.held) return { held: false, running: response.installs_running };
-    return { held: true, renew, release };
+    return { held: true, id: holdId, renew, release };
   } catch {
     // The hold may have landed after the timeout: give it back (it also
     // ends by itself after a minute).
     release();
     return { held: false, running: null };
   }
+}
+
+function rememberHold(id: string | null): void {
+  try {
+    if (id) window.localStorage.setItem(HOLD_KEY, id);
+    else window.localStorage.removeItem(HOLD_KEY);
+  } catch {
+    // Without storage the hold ends by itself after a minute.
+  }
+}
+
+/** How long a hold lasts on the daemon (`RESTART_HOLD_TTL`). */
+const HOLD_TTL_MS = 60_000;
+
+/**
+ * Gives back the install hold the restart before this start took, once this
+ * computer's daemon is connected. The daemon the restart stopped has no hold
+ * any more; one it left running (not this app's own) would refuse installs
+ * until the hold ran out.
+ */
+function releaseLeftHold(): void {
+  let id: string | null = null;
+  try {
+    id = window.localStorage.getItem(HOLD_KEY);
+    window.localStorage.removeItem(HOLD_KEY);
+  } catch {
+    return;
+  }
+  if (!id) return;
+  const holdId = id;
+  let done = false;
+  let stop: () => void = () => undefined;
+  const send = () => {
+    if (done) return;
+    // Another machine on screen: not the daemon that holds it.
+    if (!viewingLocalDaemon()) done = true;
+    else if (getAppState().connection.status === "online") {
+      done = true;
+      getClient()
+        .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+        .catch(() => undefined);
+    }
+    if (done) stop();
+  };
+  send();
+  if (done) return;
+  stop = appStore.subscribe(send);
+  // After that the hold has ended by itself.
+  setTimeout(() => {
+    done = true;
+    stop();
+  }, HOLD_TTL_MS);
 }
 
 /**
@@ -361,9 +419,14 @@ async function restartIfFree(ask: boolean, valid: () => boolean): Promise<Restar
   // The shell may check and download a newer release before it stops reind:
   // the hold is kept until it answers.
   const renewing = setInterval(hold.renew, HOLD_RENEW_MS);
+  // A daemon this app does not own (a service, a cargo install) keeps
+  // running through the restart, and so would the hold: the relaunched app
+  // gives it back.
+  rememberHold(hold.id);
   try {
     await installAppUpdate();
   } finally {
+    rememberHold(null);
     clearInterval(renewing);
     // Still here: the restart did not happen, so installs may start again.
     release();

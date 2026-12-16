@@ -15,8 +15,20 @@ const daemon = vi.hoisted(() => ({
   /** The cached list on screen, which the check must not trust. */
   cached: {} as Record<string, { active_turn_id?: string }>,
   request: vi.fn(),
+  listeners: new Set<() => void>(),
+  /** Changes the connection status, telling the app store's listeners. */
+  connect(status: string) {
+    this.status = status;
+    for (const listener of [...this.listeners]) listener();
+  },
 }));
 vi.mock("@/lib/store/appStore", () => ({
+  store: {
+    subscribe: (listener: () => void) => {
+      daemon.listeners.add(listener);
+      return () => daemon.listeners.delete(listener);
+    },
+  },
   getState: () => ({
     threads: daemon.cached,
     connection: { status: daemon.status },
@@ -133,6 +145,7 @@ beforeEach(() => {
 afterEach(() => {
   daemon.cached = {};
   daemon.status = "online";
+  daemon.listeners.clear();
   platformBridge.current = null;
   boot.remote = false;
 });
@@ -291,6 +304,73 @@ describe("app update store", () => {
     expect(sent("release_install_hold")[0]?.hold_id).toBe(
       sent("hold_installs_for_restart")[0]?.hold_id,
     );
+  });
+
+  /**
+   * Opus r4 nit: the app may sit in front of a daemon it does not own (a
+   * service, a cargo install), which its restart leaves running, hold and
+   * all. The relaunched app gives the hold back once that daemon answers.
+   */
+  it("gives back, after the relaunch, the hold a restart left on the daemon", async () => {
+    const saved = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => saved.get(key) ?? null,
+        setItem: (key: string, value: string) => saved.set(key, value),
+        removeItem: (key: string) => saved.delete(key),
+      },
+    });
+    try {
+      // The shell stops what it owns, installs and relaunches: the page
+      // never hears back.
+      const active = bridge({ install: vi.fn(() => new Promise<AppUpdateState>(() => undefined)) });
+      connectAppUpdateBridgeForTests(active);
+      applyUpdateState(downloaded);
+      void requestAppRestart();
+      await vi.waitFor(() => expect(active.install).toHaveBeenCalled());
+      const holdId = sent("hold_installs_for_restart")[0]?.hold_id;
+      expect(holdId).toBeTruthy();
+      expect(sent("release_install_hold")).toHaveLength(0);
+
+      // The relaunched app, still connecting to the daemon that kept running.
+      resetAppUpdateStoreForTests();
+      daemon.request.mockClear();
+      daemon.status = "connecting";
+      platformBridge.current = bridge();
+      await startAppUpdates();
+      expect(sent("release_install_hold")).toHaveLength(0);
+      daemon.connect("online");
+      expect(sent("release_install_hold")).toEqual([
+        { type: "release_install_hold", hold_id: holdId },
+      ]);
+      // Given back once: a later start has nothing to give back.
+      daemon.connect("online");
+      resetAppUpdateStoreForTests();
+      await startAppUpdates();
+      expect(sent("release_install_hold")).toHaveLength(1);
+      expect(daemon.listeners.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("forgets the hold when the shell answers that the restart did not happen", async () => {
+    const saved = new Map<string, string>();
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => saved.get(key) ?? null,
+        setItem: (key: string, value: string) => saved.set(key, value),
+        removeItem: (key: string) => saved.delete(key),
+      },
+    });
+    try {
+      connectAppUpdateBridgeForTests(bridge());
+      applyUpdateState(downloaded);
+      await requestAppRestart();
+      expect(saved.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("asks, naming the installs it would stop, when the daemon refuses the hold", async () => {
