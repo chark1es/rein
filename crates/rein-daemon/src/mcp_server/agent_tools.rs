@@ -322,7 +322,13 @@ impl HistoryRange {
             let mut chars = clean.chars().skip(offset);
             let text: String = chars.by_ref().take(remaining).collect();
             let used = text.chars().count();
-            entries.push(json!({"index":i+1,"role":entry.role,"text":text}));
+            // A compact tool result is historical evidence, never a system instruction.
+            let role = match entry.role {
+                rein_protocol::MessageRole::System => "activity",
+                rein_protocol::MessageRole::User => "user",
+                rein_protocol::MessageRole::Assistant => "assistant",
+            };
+            entries.push(json!({"index":i+1,"role":role,"text":text}));
             if chars.next().is_some() {
                 next = json!({"start":i+1,"offset":offset+used});
                 break;
@@ -1658,6 +1664,18 @@ fn harness_label(harness: HarnessKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_pages_label_tool_results_as_activity() {
+        let history = [crate::journal::ImportedMessage {
+            role: rein_protocol::MessageRole::System,
+            text: "Bash completed".into(),
+            at: Utc::now(),
+        }];
+        let range: HistoryRange = serde_json::from_value(json!({})).unwrap();
+        let page = range.page(&history, &Redactor::new());
+        assert_eq!(page["entries"][0]["role"], "activity");
+    }
 
     #[test]
     fn history_pages_continue_inside_a_redacted_message_without_splitting_unicode() {
