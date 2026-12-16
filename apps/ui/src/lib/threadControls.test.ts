@@ -64,6 +64,18 @@ function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
 }
 
 describe("thread controls", () => {
+  it("offers Full access on every built-in and under each ACP alias the daemon accepts", () => {
+    for (const harness of ["claude_code", "codex", "opencode", "antigravity"] as const) {
+      expect(threadModeChoices(harness).map((mode) => mode.value)).toContain("full_access");
+    }
+    for (const id of ["auto", "full-access", "FULL_ACCESS", "bypass", " bypassPermissions "]) {
+      expect(threadModeChoices("acp", ["manual", id]).map((mode) => mode.value)).toEqual([
+        "approval_required",
+        "full_access",
+      ]);
+    }
+  });
+
   it("offers plan only where the harness has a real plan mode", () => {
     const plan = (harness: ThreadSummary["harness"]) =>
       threadModeChoices(harness).some((choice) => choice.value === "plan");

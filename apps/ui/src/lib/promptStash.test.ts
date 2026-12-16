@@ -39,6 +39,19 @@ describe("prompt stash", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
+  it("reads only explicit, valid permission choices from saved prompts", () => {
+    const entries = [
+      entry("legacy"),
+      { ...entry("first"), pickedMode: "plan" },
+      { ...entry("second"), pickedMode: "bypass" },
+    ];
+    expect(parseStashes(JSON.stringify({ entries }))).toEqual([
+      entry("legacy"),
+      { ...entry("first"), pickedMode: "plan" },
+      entry("second"),
+    ]);
+  });
+
   it("keeps a second stash beside the first and brings back the newest first", () => {
     const key = stashKey("thread", "h", "thr_1");
     pushStash(key, entry("first", 1));
