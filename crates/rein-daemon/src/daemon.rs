@@ -395,6 +395,9 @@ impl DaemonBuilder {
         // second process on the same directory must not adopt or clear what
         // the first one owns.
         let data_lock = DataDirLock::acquire(&self.config.data_dir)?;
+        // A restart in place waits for a slow start (a migration) from here
+        // while this process lives (ADR-161).
+        crate::host_update::in_place::announce_started();
         // Resolve the daemon-owned setting once: it decides whether the secure
         // transport is exposed on a LAN interface and is persisted so the CLI
         // and the desktop agree.
@@ -2527,23 +2530,25 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let stop = Arc::clone(&restart);
     // A stop signal, even one that arrives while an update's restart is
     // already shutting the daemon down, means stop: never start the new
-    // binary after it (ADR-161).
+    // binary after it (ADR-161). One listener, for the rest of the process:
+    // the flag is read again right before a restart in place hands over.
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = Arc::clone(&signalled);
+    let stop_seen = Arc::new(tokio::sync::Notify::new());
+    {
+        let seen = Arc::clone(&signalled);
+        let stop_seen = Arc::clone(&stop_seen);
+        tokio::spawn(async move {
+            shutdown.recv().await;
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            stop_seen.notify_one();
+        });
+    }
     bound
         .serve(async move {
             tokio::select! {
-                () = shutdown.recv() => {
-                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+                () = stop_seen.notified() => {}
                 () = stop.wait() => {
                     tracing::info!("stopping to start the updated reind");
-                    // Listened for again for the rest of the shutdown.
-                    let again = crate::supervisor::ShutdownSignal::install();
-                    tokio::spawn(async move {
-                        again.recv().await;
-                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                    });
                 }
             }
         })
@@ -2553,7 +2558,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         signalled.load(std::sync::atomic::Ordering::SeqCst),
     );
     if exit == AfterServe::Exit && restart.requested() {
-        tracing::info!("stopped during an update; the next start runs the installed reind");
+        match restart.in_place() {
+            Some(handoff) => crate::host_update::in_place::stand_down(&handoff),
+            None => {
+                tracing::info!("stopped during an update; the next start runs the installed reind");
+            }
+        }
     }
     if exit == AfterServe::Restart {
         rein_harness::resources::shutdown();
@@ -2570,7 +2580,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
                 path = %handoff.current.display(),
                 "restarting in place on the updated reind"
             );
-            crate::host_update::in_place::restart(&handoff);
+            crate::host_update::in_place::restart(&handoff, &|| {
+                signalled.load(std::sync::atomic::Ordering::SeqCst)
+            });
         }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);

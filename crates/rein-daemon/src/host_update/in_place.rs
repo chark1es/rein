@@ -4,26 +4,36 @@
 //! terminal or tmux, a systemd unit or launchd job with no restart policy, an
 //! older Windows task) used to refuse remote updates. It now restarts itself
 //! once its new binary is in place and answers `--version`, and the update
-//! only counts once the new daemon has **proved it is serving**: after it has
-//! taken the data folder and bound its listeners it writes a ready note
-//! ([`announce_ready`]) to the file named by [`READY_ENV`]. Until that note
-//! arrives, within [`READY_TIMEOUT`], something that runs the previous
-//! version's code is watching and can put that version back:
+//! only counts once the new daemon has **proved it is serving**: once it has
+//! taken the data folder it writes a "started" note, and after it has bound
+//! its listeners a "serving" one ([`announce_started`], [`announce_ready`])
+//! to the file named by [`READY_ENV`]. Until the serving note arrives,
+//! something that runs the previous version's code is watching and can put
+//! that version back:
 //!
 //! - **Unix:** the daemon `exec`s the installed binary with the same
 //!   arguments and environment, so it keeps its PID, its terminal and its
 //!   parent (a unit tracking the main PID, a tmux pane, a shell job). Every
 //!   descriptor rein opens is close-on-exec, so the listeners and the
-//!   data-folder lock close with the `exec` itself. Before that it starts a
-//!   watcher from the backup of the binary it is running
-//!   (`reind.previous __restart-watch`, [`watch_main`]). The watcher follows
-//!   the PID: no ready note before the PID ends or the time runs out, and it
-//!   puts the previous binary back and starts it again.
+//!   data-folder lock close with the `exec` itself. The watcher is started
+//!   by the commit, while the old daemon still serves, from the backup of the
+//!   binary it runs (`reind.previous __restart-watch`, [`watch_main`]), and
+//!   the watcher itself (not the launcher in between) must say it watches
+//!   ([`WATCHER_FILE`]) before anything stops: if it does not, the previous
+//!   binary goes back and the old daemon keeps serving. The daemon writes a
+//!   handover note ([`HANDOVER_FILE`]) right before its `exec`, or a stop
+//!   note when it was told to stop instead. The watcher follows the PID: no
+//!   serving note in time after the handover, or the PID gone, and it puts
+//!   the previous binary back and starts it again.
 //! - **Windows:** the old process starts the installed binary as a detached
 //!   child and keeps its handle; the child waits for the data-folder lock
 //!   ([`HANDOFF_ENV`]) the old process gave up at the end of its shutdown.
-//!   The old process is the watcher: on the ready note it exits; otherwise
+//!   The old process is the watcher: on the serving note it exits; otherwise
 //!   it ends the child, puts the previous binary back and starts that.
+//!
+//! A stop (Ctrl+C, the unit stopping) always wins: seen before or with the
+//! end of the watched process, the previous binary goes back and nothing is
+//! started.
 //!
 //! Putting the previous binary back ([`give_back`]) takes the installation's
 //! update lock and only acts while the binary at the install path is still
@@ -53,9 +63,36 @@ pub const READY_ENV: &str = "REIN_RESTART_READY";
 /// The ready note's file, in the data folder.
 pub const READY_FILE: &str = "host-update-ready.json";
 
-/// How long a restarted daemon has to say it serves: its lock wait
-/// ([`HANDOFF_WAIT`]), opening its database and binding, with room to spare.
+/// The handover note's file, in the data folder: the daemon says it is
+/// about to `exec` the update, or that it was stopped instead (Unix).
+pub const HANDOVER_FILE: &str = "host-update-handover.json";
+
+/// The watcher's acknowledgement, in the data folder: it runs and watches.
+pub const WATCHER_FILE: &str = "host-update-watcher.json";
+
+/// How long a restarted daemon has to say it started: its lock wait
+/// ([`HANDOFF_WAIT`]) and opening its data folder, with room to spare.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a daemon that said it started (it holds the data folder, and a
+/// database migration may run) may take to serve while it is still alive.
+/// One that ends meanwhile is still caught at once.
+pub const STARTED_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long the daemon may take from the commit to its handover: the
+/// graceful shutdown after the update was installed.
+pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long the watcher has to say it watches before the commit gives up.
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a watched process that ended gets to have been ended by a stop:
+/// Ctrl+C reaches the watcher and the daemon together, and the daemon may go
+/// first.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a stopped process gets to end by itself before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How long the new binary's `--version` may take before it counts as not
 /// starting.
@@ -103,34 +140,123 @@ pub struct Handoff {
     pub record: PathBuf,
     /// Where the new daemon says it serves ([`READY_FILE`]).
     pub ready: PathBuf,
+    /// Where this daemon says it hands over ([`HANDOVER_FILE`]).
+    pub handover: PathBuf,
+    /// Where the watcher says it watches ([`WATCHER_FILE`]).
+    pub ack: PathBuf,
+    /// The watcher's process id, once it said it watches (Unix).
+    pub watcher: Option<u32>,
 }
 
-/// What a daemon that serves writes to [`READY_ENV`]'s file.
+impl Handoff {
+    /// A handoff whose notes sit beside the install record, in the data
+    /// folder.
+    pub fn new(
+        current: PathBuf,
+        target_version: String,
+        from_version: String,
+        target_sha256: String,
+        record: PathBuf,
+    ) -> Self {
+        Self {
+            ready: record.with_file_name(READY_FILE),
+            handover: record.with_file_name(HANDOVER_FILE),
+            ack: record.with_file_name(WATCHER_FILE),
+            current,
+            target_version,
+            from_version,
+            target_sha256,
+            record,
+            watcher: None,
+        }
+    }
+
+    /// Whether a ready note's version is one this handoff can end with: the
+    /// update, or the previous version when the `exec` failed and the daemon
+    /// went back to it itself.
+    fn expects(&self, version: &str) -> bool {
+        version == self.target_version || version == self.from_version
+    }
+}
+
+/// How far a restarted daemon got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// It holds the data folder; opening it (and any migration) follows.
+    Started,
+    /// Its listeners are bound.
+    #[default]
+    Serving,
+}
+
+/// What a restarted daemon writes to [`READY_ENV`]'s file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyNote {
     /// Its process id.
     pub pid: u32,
     /// The version it runs.
     pub version: String,
+    /// How far it got; a note without one serves.
+    #[serde(default)]
+    pub stage: Stage,
+}
+
+/// What the old daemon does instead of serving on (Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoverKind {
+    /// It is about to `exec` the update.
+    Exec,
+    /// It was told to stop: it exits, and nothing is started.
+    Stop,
+}
+
+/// The old daemon's [`HANDOVER_FILE`] note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverNote {
+    /// Its process id (the `exec` keeps it).
+    pub pid: u32,
+    /// What it does.
+    pub kind: HandoverKind,
+}
+
+/// The watcher's [`WATCHER_FILE`] note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherNote {
+    /// The watcher's own process id.
+    pub pid: u32,
+}
+
+/// Says that this daemon holds its data folder, when it was started to take
+/// over from a restart in place: from here a slow start (a migration) is
+/// waited for while the process lives.
+pub fn announce_started() {
+    announce(Stage::Started);
 }
 
 /// Says that this daemon serves, when it was started to take over from a
 /// restart in place. `serve` calls it once its listeners are bound.
 pub fn announce_ready() {
+    announce(Stage::Serving);
+}
+
+fn announce(stage: Stage) {
     let Some(path) = super::launch_env().ready_file else {
         return;
     };
     let note = ReadyNote {
         pid: std::process::id(),
         version: crate::version().to_owned(),
+        stage,
     };
-    if let Err(error) = write_ready(&path, &note) {
-        tracing::warn!(%error, path = %path.display(), "could not say that the restart finished");
+    if let Err(error) = write_note(&path, &note) {
+        tracing::warn!(%error, path = %path.display(), ?stage, "could not say how far the restart got");
     }
 }
 
 /// Writes `note` to `path` in one step (a whole file or none).
-pub fn write_ready(path: &Path, note: &ReadyNote) -> std::io::Result<()> {
+pub fn write_note<T: Serialize>(path: &Path, note: &T) -> std::io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(
         &temp,
@@ -141,7 +267,7 @@ pub fn write_ready(path: &Path, note: &ReadyNote) -> std::io::Result<()> {
     })
 }
 
-fn read_ready(path: &Path) -> Option<ReadyNote> {
+fn read_note<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
@@ -153,6 +279,34 @@ pub trait Watched {
     fn exited(&mut self) -> bool;
     /// Ends it, and waits briefly for it to go.
     fn end(&mut self);
+    /// Gives it `grace` to end by itself (a stop it got too), then ends it.
+    fn end_within(&mut self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if self.exited() {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        self.end();
+    }
+}
+
+/// How long a watched start may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// To say it started ([`READY_TIMEOUT`]).
+    pub ready: Duration,
+    /// To serve once it said it started ([`STARTED_TIMEOUT`]).
+    pub started: Duration,
+}
+
+impl Limits {
+    /// The limits a real restart uses.
+    pub const DEFAULT: Self = Self {
+        ready: READY_TIMEOUT,
+        started: STARTED_TIMEOUT,
+    };
 }
 
 /// How a watched start ended.
@@ -171,36 +325,118 @@ pub enum Verdict {
     Stopped,
 }
 
-/// Waits for the watched process to say it serves.
-pub fn await_ready(
-    ready: &Path,
-    watched: &mut dyn Watched,
-    timeout: Duration,
-    stopped: &dyn Fn() -> bool,
-) -> Verdict {
-    let deadline = Instant::now() + timeout;
-    let ready_note = |watched: &dyn Watched| {
-        read_ready(ready)
-            .filter(|note| note.pid == watched.pid())
-            .map(|note| Verdict::Ready {
-                version: note.version,
-            })
-    };
+/// After the watched process was seen to end: a stop that arrives within
+/// [`EXIT_GRACE`] (it was likely what ended it) or a note it wrote just
+/// before still decides.
+fn after_exit(stopped: &dyn Fn() -> bool, note: &dyn Fn() -> Option<Verdict>) -> Verdict {
+    let deadline = Instant::now() + EXIT_GRACE;
     loop {
-        if let Some(verdict) = ready_note(watched) {
+        if let Some(verdict) = note() {
             return verdict;
-        }
-        if watched.exited() {
-            // It may have written the note just before it ended.
-            return ready_note(watched).unwrap_or(Verdict::Exited);
         }
         if stopped() {
             return Verdict::Stopped;
         }
         if Instant::now() >= deadline {
+            return Verdict::Exited;
+        }
+        std::thread::sleep(POLL / 4);
+    }
+}
+
+/// Waits for the watched process to say it serves. A stop wins over its end.
+pub fn await_ready(
+    handoff: &Handoff,
+    watched: &mut dyn Watched,
+    limits: Limits,
+    stopped: &dyn Fn() -> bool,
+) -> Verdict {
+    let begun = Instant::now();
+    let pid = watched.pid();
+    let note = || {
+        read_note::<ReadyNote>(&handoff.ready)
+            .filter(|note| note.pid == pid && handoff.expects(&note.version))
+    };
+    let serving = || {
+        note()
+            .filter(|note| note.stage == Stage::Serving)
+            .map(|note| Verdict::Ready {
+                version: note.version,
+            })
+    };
+    let mut started = false;
+    loop {
+        if let Some(verdict) = serving() {
+            return verdict;
+        }
+        if stopped() {
+            return Verdict::Stopped;
+        }
+        started = started || note().is_some();
+        if watched.exited() {
+            return after_exit(stopped, &serving);
+        }
+        let limit = if started { limits.started } else { limits.ready };
+        if begun.elapsed() >= limit {
             return Verdict::TimedOut;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// How the old daemon's part of a handover ended (Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// It is `exec`ing the update.
+    Exec,
+    /// It, or this watcher, was told to stop.
+    Stopped,
+    /// It ended without either.
+    Exited,
+    /// It said nothing within the time.
+    TimedOut,
+}
+
+/// Waits for the old daemon to hand over: from the commit, through its
+/// shutdown, to the moment before its `exec`.
+pub fn await_handover(
+    handoff: &Handoff,
+    watched: &mut dyn Watched,
+    timeout: Duration,
+    stopped: &dyn Fn() -> bool,
+) -> Handover {
+    let deadline = Instant::now() + timeout;
+    let pid = watched.pid();
+    let note = || {
+        read_note::<HandoverNote>(&handoff.handover)
+            .filter(|note| note.pid == pid)
+            .map(|note| match note.kind {
+                HandoverKind::Exec => Verdict::Ready {
+                    version: String::new(),
+                },
+                HandoverKind::Stop => Verdict::Stopped,
+            })
+    };
+    let verdict = loop {
+        if let Some(verdict) = note() {
+            break verdict;
+        }
+        if stopped() {
+            break Verdict::Stopped;
+        }
+        if watched.exited() {
+            break after_exit(stopped, &note);
+        }
+        if Instant::now() >= deadline {
+            break Verdict::TimedOut;
+        }
+        std::thread::sleep(POLL);
+    };
+    match verdict {
+        Verdict::Ready { .. } => Handover::Exec,
+        Verdict::Stopped => Handover::Stopped,
+        Verdict::Exited => Handover::Exited,
+        Verdict::TimedOut => Handover::TimedOut,
     }
 }
 
@@ -259,8 +495,10 @@ pub enum Recovery {
 }
 
 /// After the target did not come up: puts the previous binary back and,
-/// unless `start` is false (a stop was asked for), starts it with `args`.
-pub fn recover(handoff: &Handoff, args: &[OsString], start: bool) -> Recovery {
+/// when `may_start` still says so right before (no stop arrived), starts it
+/// with `args`. An install path that no longer holds the target is someone
+/// else's to start.
+pub fn recover(handoff: &Handoff, args: &[OsString], may_start: &dyn Fn() -> bool) -> Recovery {
     match give_back(handoff) {
         Ok(GaveBack::RolledBack) => tracing::warn!(
             target_version = %handoff.target_version,
@@ -268,14 +506,16 @@ pub fn recover(handoff: &Handoff, args: &[OsString], start: bool) -> Recovery {
             handoff.target_version
         ),
         Ok(GaveBack::NotOurs) => {
-            tracing::warn!("the install path no longer holds the update; leaving it as it is")
+            tracing::warn!("the install path no longer holds the update; leaving it as it is");
+            return Recovery::Failed;
         }
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "could not put the previous reind back");
             return Recovery::Failed;
         }
     }
-    if !start {
+    if !may_start() {
+        tracing::info!("stopped during the update; nothing is started");
         return Recovery::Failed;
     }
     match start_detached(&handoff.current, args, None, false) {
@@ -283,6 +523,38 @@ pub fn recover(handoff: &Handoff, args: &[OsString], start: bool) -> Recovery {
         Err(error) => {
             tracing::error!(%error, "the previous reind did not start");
             Recovery::Failed
+        }
+    }
+}
+
+/// Follows a restarted daemon until it serves, and recovers when it does
+/// not. `None` when it serves.
+pub fn follow(
+    handoff: &Handoff,
+    watched: &mut dyn Watched,
+    args: &[OsString],
+    limits: Limits,
+    stopped: &dyn Fn() -> bool,
+) -> Option<Recovery> {
+    let verdict = await_ready(handoff, watched, limits, stopped);
+    match verdict {
+        Verdict::Ready { version } => {
+            tracing::info!(%version, "the restarted reind is serving");
+            None
+        }
+        Verdict::Stopped => {
+            // It got the stop too: let it end on its own first.
+            watched.end_within(STOP_GRACE);
+            Some(recover(handoff, args, &|| false))
+        }
+        Verdict::Exited => {
+            tracing::error!(?verdict, "the updated reind did not start serving");
+            Some(recover(handoff, args, &|| !stopped()))
+        }
+        Verdict::TimedOut => {
+            tracing::error!(?verdict, "the updated reind did not start serving");
+            watched.end();
+            Some(recover(handoff, args, &|| !stopped()))
         }
     }
 }
@@ -355,7 +627,7 @@ impl Watched for ChildWatched {
     }
 }
 
-/// Another process, by its id (the Unix watcher follows its parent).
+/// Another process, by its id (the Unix watcher follows the daemon).
 #[cfg(unix)]
 pub struct PidWatched(pub u32);
 
@@ -398,54 +670,98 @@ impl Watched for PidWatched {
     }
 }
 
+/// Tells this daemon's watcher that it stopped instead of handing over: the
+/// watcher puts the previous binary back and starts nothing (Unix; on
+/// Windows nothing watches before [`restart`]).
+pub fn stand_down(handoff: &Handoff) {
+    #[cfg(unix)]
+    match write_note(
+        &handoff.handover,
+        &HandoverNote {
+            pid: std::process::id(),
+            kind: HandoverKind::Stop,
+        },
+    ) {
+        Ok(()) => tracing::info!("stopped during an update; the previous version goes back"),
+        Err(error) => {
+            tracing::warn!(%error, "could not tell the restart watcher about the stop");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handoff;
+        tracing::info!("stopped during an update; the next start runs the installed reind");
+    }
+}
+
 /// Restarts this process on the binary the commit installed. Never returns.
 ///
 /// Called by `serve` after its shutdown, unless a stop signal arrived
-/// meanwhile (then the daemon exits and its next start runs the new binary).
-pub fn restart(handoff: &Handoff) -> ! {
+/// meanwhile; `stopped` is asked again right before the handover, and a stop
+/// then ends the process instead ([`stand_down`]).
+pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let _ = std::fs::remove_file(&handoff.ready);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        if let Err(error) = spawn_watcher(handoff, &args) {
-            // Better restarted unwatched than left down: the new binary did
-            // answer `--version`.
-            tracing::warn!(error = %format!("{error:#}"), "could not start the restart watcher");
+        let previous = |why: &str| -> ! {
+            // Put the previous binary back and become it. Its ready note
+            // (its own version) tells a watcher to stand down.
+            tracing::error!("{why}; putting the previous reind back");
+            if give_back(handoff).is_ok() {
+                let error = std::process::Command::new(&handoff.current)
+                    .args(&args)
+                    .env(READY_ENV, &handoff.ready)
+                    .exec();
+                tracing::error!(%error, "the previous reind did not start either");
+            }
+            std::process::exit(crate::service::RESTART_EXIT_CODE);
+        };
+        // Only a watched update is started: the watcher said it watches at
+        // the commit, and must still be there.
+        let watched = handoff
+            .watcher
+            .is_some_and(|pid| !PidWatched(pid).exited());
+        if !watched {
+            previous("the restart watcher is gone");
+        }
+        if stopped() {
+            stand_down(handoff);
+            std::process::exit(0);
+        }
+        if let Err(error) = write_note(
+            &handoff.handover,
+            &HandoverNote {
+                pid: std::process::id(),
+                kind: HandoverKind::Exec,
+            },
+        ) {
+            previous(&format!("could not hand over to the restart watcher: {error}"));
         }
         let error = std::process::Command::new(&handoff.current)
             .args(&args)
             .env(READY_ENV, &handoff.ready)
             .exec();
-        // The `exec` itself failed: put the previous binary back and become
-        // it. Its ready note (its own version) tells the watcher to stand down.
-        tracing::error!(%error, "the updated reind did not start; putting the previous one back");
-        if give_back(handoff).is_ok() {
-            let error = std::process::Command::new(&handoff.current)
-                .args(&args)
-                .env(READY_ENV, &handoff.ready)
-                .exec();
-            tracing::error!(%error, "the previous reind did not start either");
-        }
-        std::process::exit(crate::service::RESTART_EXIT_CODE);
+        previous(&format!("the updated reind did not start: {error}"));
     }
     #[cfg(not(unix))]
     {
+        if stopped() {
+            tracing::info!("stopped during an update; the next start runs the installed reind");
+            std::process::exit(0);
+        }
         let code = match start_detached(&handoff.current, &args, Some(&handoff.ready), true) {
             Ok(child) => {
                 let mut watched = ChildWatched(child);
-                match await_ready(&handoff.ready, &mut watched, READY_TIMEOUT, &|| false) {
-                    Verdict::Ready { .. } => 0,
-                    verdict => {
-                        tracing::error!(?verdict, "the updated reind did not start serving");
-                        watched.end();
-                        recovery_exit(recover(handoff, &args, true))
-                    }
+                match follow(handoff, &mut watched, &args, Limits::DEFAULT, stopped) {
+                    None => 0,
+                    Some(recovery) => recovery_exit(recovery),
                 }
             }
             Err(error) => {
                 tracing::error!(%error, "the updated reind did not start");
-                recovery_exit(recover(handoff, &args, true))
+                recovery_exit(recover(handoff, &args, &|| !stopped()))
             }
         };
         std::process::exit(code);
@@ -463,8 +779,8 @@ fn recovery_exit(recovery: Recovery) -> i32 {
 /// The arguments of [`WATCH_COMMAND`].
 #[derive(Clone, Debug, clap::Args)]
 pub struct WatchArgs {
-    /// Start the watcher as its own process and return once it runs, so it
-    /// is not left a child of the daemon it watches.
+    /// Start the watcher as its own process and return once it says it
+    /// watches, so it is not left a child of the daemon it watches.
     #[arg(long)]
     pub detach: bool,
     /// The daemon's process id.
@@ -488,15 +804,47 @@ pub struct WatchArgs {
     /// The ready note's file.
     #[arg(long)]
     pub ready: PathBuf,
-    /// Seconds to wait for the ready note.
+    /// The handover note's file.
+    #[arg(long)]
+    pub handover: PathBuf,
+    /// Where the watcher says it watches.
+    #[arg(long)]
+    pub ack: PathBuf,
+    /// Seconds to wait for the started note.
     #[arg(long, default_value_t = READY_TIMEOUT.as_secs())]
     pub timeout_secs: u64,
+    /// Seconds to wait for the serving note once it started.
+    #[arg(long, default_value_t = STARTED_TIMEOUT.as_secs())]
+    pub started_timeout_secs: u64,
+    /// Seconds to wait for the handover.
+    #[arg(long, default_value_t = HANDOVER_TIMEOUT.as_secs())]
+    pub handover_timeout_secs: u64,
     /// The daemon's own arguments, to start the previous version with.
     #[arg(last = true)]
     pub args: Vec<OsString>,
 }
 
 impl WatchArgs {
+    #[cfg(any(unix, test))]
+    fn for_handoff(handoff: &Handoff, pid: u32, args: &[OsString]) -> Self {
+        Self {
+            detach: true,
+            pid,
+            current: handoff.current.clone(),
+            target_version: handoff.target_version.clone(),
+            from_version: handoff.from_version.clone(),
+            target_sha256: handoff.target_sha256.clone(),
+            record: handoff.record.clone(),
+            ready: handoff.ready.clone(),
+            handover: handoff.handover.clone(),
+            ack: handoff.ack.clone(),
+            timeout_secs: READY_TIMEOUT.as_secs(),
+            started_timeout_secs: STARTED_TIMEOUT.as_secs(),
+            handover_timeout_secs: HANDOVER_TIMEOUT.as_secs(),
+            args: args.to_vec(),
+        }
+    }
+
     #[cfg(any(unix, test))]
     fn handoff(&self) -> Handoff {
         Handoff {
@@ -506,6 +854,9 @@ impl WatchArgs {
             target_sha256: self.target_sha256.clone(),
             record: self.record.clone(),
             ready: self.ready.clone(),
+            handover: self.handover.clone(),
+            ack: self.ack.clone(),
+            watcher: None,
         }
     }
 
@@ -522,7 +873,17 @@ impl WatchArgs {
             ("--target-sha256", self.target_sha256.clone().into()),
             ("--record", self.record.clone().into()),
             ("--ready", self.ready.clone().into()),
+            ("--handover", self.handover.clone().into()),
+            ("--ack", self.ack.clone().into()),
             ("--timeout-secs", self.timeout_secs.to_string().into()),
+            (
+                "--started-timeout-secs",
+                self.started_timeout_secs.to_string().into(),
+            ),
+            (
+                "--handover-timeout-secs",
+                self.handover_timeout_secs.to_string().into(),
+            ),
         ] {
             args.push(flag.into());
             args.push(value);
@@ -533,54 +894,79 @@ impl WatchArgs {
     }
 }
 
-/// Starts the watcher from the backup of the running binary (the previous
-/// version's code) and waits until it runs.
+/// Starts the watcher for a restart in place, from the backup of the
+/// running binary (the previous version's code), while this daemon still
+/// serves. Returns the watcher's process id once the watcher itself said it
+/// watches; `None` where nothing watches before the restart (Windows).
+///
+/// A failure leaves no watcher behind; the caller puts the previous binary
+/// back and keeps serving.
+pub fn start_watcher(handoff: &Handoff) -> anyhow::Result<Option<u32>> {
+    #[cfg(unix)]
+    {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        start_watcher_within(handoff, &args, ACK_TIMEOUT).map(Some)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handoff;
+        Ok(None)
+    }
+}
+
 #[cfg(unix)]
-fn spawn_watcher(handoff: &Handoff, args: &[OsString]) -> anyhow::Result<()> {
-    let watch = WatchArgs {
-        detach: true,
-        pid: std::process::id(),
-        current: handoff.current.clone(),
-        target_version: handoff.target_version.clone(),
-        from_version: handoff.from_version.clone(),
-        target_sha256: handoff.target_sha256.clone(),
-        record: handoff.record.clone(),
-        ready: handoff.ready.clone(),
-        timeout_secs: READY_TIMEOUT.as_secs(),
-        args: args.to_vec(),
-    };
+fn start_watcher_within(handoff: &Handoff, args: &[OsString], wait: Duration) -> anyhow::Result<u32> {
+    for stale in [&handoff.handover, &handoff.ack, &handoff.ready] {
+        let _ = std::fs::remove_file(stale);
+    }
+    let watch = WatchArgs::for_handoff(handoff, std::process::id(), args);
     let previous = crate::update::previous_binary_path(&handoff.current);
-    let mut child = std::process::Command::new(&previous)
+    let mut launcher = std::process::Command::new(&previous)
         .args(watch.to_args(true))
         .stdin(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("could not run {}", previous.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            anyhow::ensure!(status.success(), "the watcher exited with {status}");
-            return Ok(());
+    let acknowledged = || {
+        read_note::<WatcherNote>(&handoff.ack)
+            .map(|note| note.pid)
+            .filter(|pid| !PidWatched(*pid).exited())
+    };
+    let deadline = Instant::now() + wait;
+    let result = loop {
+        match launcher.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                break Err(anyhow::anyhow!("the restart watcher exited with {status}"));
+            }
+            Ok(Some(_)) => {
+                break acknowledged()
+                    .ok_or_else(|| anyhow::anyhow!("the restart watcher did not say it watches"));
+            }
+            Ok(None) => {}
+            Err(error) => break Err(error).context("could not wait for the restart watcher"),
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("the watcher did not start in time");
+            let _ = launcher.kill();
+            let _ = launcher.wait();
+            break Err(anyhow::anyhow!("the restart watcher did not start in time"));
         }
         std::thread::sleep(Duration::from_millis(20));
+    };
+    if result.is_err() {
+        // A watcher that says so after the commit gave up must not act on
+        // a restart that will not happen.
+        if let Some(note) = read_note::<WatcherNote>(&handoff.ack) {
+            PidWatched(note.pid).end();
+        }
+        let _ = std::fs::remove_file(&handoff.ack);
     }
+    result
 }
 
 /// [`WATCH_COMMAND`]: follows a daemon restarting in place until it says it
 /// serves, and puts the previous version back when it does not.
 pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
     if args.detach {
-        let program = std::env::current_exe().context("could not find the watcher's binary")?;
-        std::process::Command::new(program)
-            .args(args.to_args(false))
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .context("could not start the watcher")?;
-        return Ok(());
+        return launch_watcher(&args);
     }
     #[cfg(unix)]
     {
@@ -590,51 +976,95 @@ pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
 
         // A stop (Ctrl+C in the terminal, the unit stopping) during the
         // handoff ends the update: the previous binary goes back and nothing
-        // is started.
+        // is started. Listened for before saying it watches, for the whole
+        // watch.
         let stopped = Arc::new(AtomicBool::new(false));
         for kind in [
             SignalKind::terminate(),
             SignalKind::interrupt(),
             SignalKind::hangup(),
         ] {
-            if let Ok(mut stream) = signal(kind) {
-                let stopped = Arc::clone(&stopped);
-                tokio::spawn(async move {
-                    stream.recv().await;
-                    stopped.store(true, Ordering::SeqCst);
-                });
-            }
+            let mut stream = signal(kind).context("could not listen for a stop")?;
+            let stopped = Arc::clone(&stopped);
+            tokio::spawn(async move {
+                stream.recv().await;
+                stopped.store(true, Ordering::SeqCst);
+            });
         }
+        let me = std::process::id();
+        write_note(&args.ack, &WatcherNote { pid: me })
+            .with_context(|| format!("could not write {}", args.ack.display()))?;
         let handoff = args.handoff();
-        let timeout = Duration::from_secs(args.timeout_secs);
+        let limits = Limits {
+            ready: Duration::from_secs(args.timeout_secs),
+            started: Duration::from_secs(args.started_timeout_secs),
+        };
+        let handover_timeout = Duration::from_secs(args.handover_timeout_secs);
         let pid = args.pid;
         let daemon_args = args.args.clone();
         tokio::task::spawn_blocking(move || {
+            // Another commit's watcher took over: this one does nothing.
+            let mine = || read_note::<WatcherNote>(&handoff.ack).is_some_and(|note| note.pid == me);
+            let stopped = || stopped.load(Ordering::SeqCst);
             let mut watched = PidWatched(pid);
-            let verdict = await_ready(&handoff.ready, &mut watched, timeout, &|| {
-                stopped.load(Ordering::SeqCst)
-            });
-            match verdict {
-                Verdict::Ready { version } => {
-                    tracing::info!(%version, "the restarted reind is serving");
+            let handover = await_handover(&handoff, &mut watched, handover_timeout, &stopped);
+            if !mine() {
+                return;
+            }
+            match handover {
+                Handover::Exec => {}
+                Handover::Stopped => {
+                    recover(&handoff, &daemon_args, &|| false);
+                    return;
                 }
-                Verdict::Stopped => {
-                    watched.end();
-                    recover(&handoff, &daemon_args, false);
+                Handover::Exited => {
+                    tracing::error!("reind ended during its update without starting it");
+                    recover(&handoff, &daemon_args, &|| !stopped());
+                    return;
                 }
-                Verdict::Exited | Verdict::TimedOut => {
-                    tracing::error!(?verdict, "the updated reind did not start serving");
-                    watched.end();
-                    recover(&handoff, &daemon_args, true);
+                Handover::TimedOut => {
+                    // The old daemon still runs: nothing to start, but the
+                    // update it never started does not stay installed.
+                    tracing::error!("reind did not hand over to its update in time");
+                    let _ = give_back(&handoff);
+                    return;
                 }
             }
+            follow(&handoff, &mut watched, &daemon_args, limits, &stopped);
         })
         .await?;
+        let _ = std::fs::remove_file(&args.ack);
         Ok(())
     }
     #[cfg(not(unix))]
     {
         anyhow::bail!("only Unix restarts in place through a watcher")
+    }
+}
+
+/// `--detach`: starts the real watcher as its own process and returns once
+/// that process says it watches; fails when it ends or stays silent first.
+fn launch_watcher(args: &WatchArgs) -> anyhow::Result<()> {
+    let program = std::env::current_exe().context("could not find the watcher's binary")?;
+    let mut child = std::process::Command::new(program)
+        .args(args.to_args(false))
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .context("could not start the watcher")?;
+    let deadline = Instant::now() + ACK_TIMEOUT;
+    loop {
+        if read_note::<WatcherNote>(&args.ack).is_some_and(|note| note.pid == child.id()) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("the watcher ended before it watched ({status})");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("the watcher did not say it watches in time");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -700,18 +1130,21 @@ mod tests {
     #[test]
     fn the_watcher_gets_every_value_back_and_the_daemon_arguments_verbatim() {
         use clap::Parser as _;
-        let watch = WatchArgs {
-            detach: false,
-            pid: 42,
-            current: "/opt/rein/reind".into(),
-            target_version: "9.9.9".into(),
-            from_version: "9.9.8".into(),
-            target_sha256: "ab".into(),
-            record: "/srv/rein/host-update.json".into(),
-            ready: "/srv/rein/host-update-ready.json".into(),
-            timeout_secs: 7,
-            args: vec!["--data-dir".into(), "/srv/rein".into(), "serve".into()],
-        };
+        let handoff = Handoff::new(
+            "/opt/rein/reind".into(),
+            "9.9.9".into(),
+            "9.9.8".into(),
+            "ab".into(),
+            "/srv/rein/host-update.json".into(),
+        );
+        let mut watch = WatchArgs::for_handoff(
+            &handoff,
+            42,
+            &["--data-dir".into(), "/srv/rein".into(), "serve".into()],
+        );
+        watch.timeout_secs = 7;
+        watch.started_timeout_secs = 8;
+        watch.handover_timeout_secs = 9;
         let mut argv: Vec<OsString> = vec!["reind".into()];
         argv.extend(watch.to_args(true));
         let cli = crate::Cli::try_parse_from(argv).expect("parses");
@@ -719,8 +1152,10 @@ mod tests {
             panic!("not the watcher");
         };
         assert!(parsed.detach);
-        assert_eq!(parsed.handoff(), watch.handoff());
+        assert_eq!(parsed.handoff(), handoff);
         assert_eq!(parsed.timeout_secs, 7);
+        assert_eq!(parsed.started_timeout_secs, 8);
+        assert_eq!(parsed.handover_timeout_secs, 9);
         assert_eq!(parsed.args, watch.args);
     }
 
@@ -754,14 +1189,13 @@ mod tests {
                 std::fs::write(path, body).unwrap();
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let handoff = Handoff {
-                current: current.clone(),
-                target_version: "2.0.0".into(),
-                from_version: "1.0.0".into(),
-                target_sha256: crate::update::sha256_hex(new.as_bytes()),
-                record: dir.path().join(super::super::standalone::RECORD_FILE),
-                ready: dir.path().join(READY_FILE),
-            };
+            let handoff = Handoff::new(
+                current.clone(),
+                "2.0.0".into(),
+                "1.0.0".into(),
+                crate::update::sha256_hex(new.as_bytes()),
+                dir.path().join(super::super::standalone::RECORD_FILE),
+            );
             (Self { dir }, handoff)
         }
 
@@ -800,18 +1234,13 @@ mod tests {
         let (install, handoff) = Install::new("exit 3");
         verify(&handoff.current, "2.0.0").expect("the smoke test passes");
         let mut watched = install.start_new(&handoff);
-        let verdict = await_ready(
-            &handoff.ready,
-            &mut watched,
-            Duration::from_secs(10),
-            &|| false,
-        );
+        let verdict = await_ready(&handoff, &mut watched, within(10_000), &|| false);
         assert_eq!(verdict, Verdict::Exited);
         assert_eq!(
             recover(
                 &handoff,
                 &["--data-dir".into(), "/srv/rein".into(), "serve".into()],
-                true
+                &|| true
             ),
             Recovery::Restarted
         );
@@ -833,16 +1262,11 @@ mod tests {
     fn a_new_binary_that_hangs_before_serving_is_ended_and_rolled_back() {
         let (install, handoff) = Install::new("exec sleep 600");
         let mut watched = install.start_new(&handoff);
-        let verdict = await_ready(
-            &handoff.ready,
-            &mut watched,
-            Duration::from_millis(600),
-            &|| false,
-        );
+        let verdict = await_ready(&handoff, &mut watched, within(600), &|| false);
         assert_eq!(verdict, Verdict::TimedOut);
         watched.end();
         assert!(watched.exited());
-        assert_eq!(recover(&handoff, &[], true), Recovery::Restarted);
+        assert_eq!(recover(&handoff, &[], &|| true), Recovery::Restarted);
         verify(&handoff.current, "1.0.0").expect("the previous version is back");
     }
 
@@ -854,12 +1278,7 @@ mod tests {
             "printf '{\"pid\":%s,\"version\":\"2.0.0\"}' $$ > \"$REIN_RESTART_READY\"\nexec sleep 600",
         );
         let mut watched = install.start_new(&handoff);
-        let verdict = await_ready(
-            &handoff.ready,
-            &mut watched,
-            Duration::from_secs(10),
-            &|| false,
-        );
+        let verdict = await_ready(&handoff, &mut watched, within(10_000), &|| false);
         assert_eq!(
             verdict,
             Verdict::Ready {
@@ -877,15 +1296,10 @@ mod tests {
     fn a_stop_during_the_handoff_rolls_back_and_starts_nothing() {
         let (install, handoff) = Install::new("exec sleep 600");
         let mut watched = install.start_new(&handoff);
-        let verdict = await_ready(
-            &handoff.ready,
-            &mut watched,
-            Duration::from_secs(10),
-            &|| true,
-        );
+        let verdict = await_ready(&handoff, &mut watched, within(10_000), &|| true);
         assert_eq!(verdict, Verdict::Stopped);
         watched.end();
-        assert_eq!(recover(&handoff, &[], false), Recovery::Failed);
+        assert_eq!(recover(&handoff, &[], &|| false), Recovery::Failed);
         verify(&handoff.current, "1.0.0").expect("the previous version is back");
         assert!(
             !install.dir.path().join("old-started").exists(),
@@ -921,6 +1335,304 @@ mod tests {
         watched.end();
         assert!(watched.exited(), "ended, though not reaped yet");
         let _ = child.wait();
+    }
+
+    /// Limits where only the first one matters.
+    fn within(millis: u64) -> Limits {
+        Limits {
+            ready: Duration::from_millis(millis),
+            started: Duration::from_millis(millis),
+        }
+    }
+
+    /// A process as the watcher sees it, with every `end` counted.
+    struct Seen {
+        pid: u32,
+        exited: bool,
+        ends: usize,
+    }
+
+    impl Watched for Seen {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn exited(&mut self) -> bool {
+            self.exited
+        }
+
+        fn end(&mut self) {
+            self.ends += 1;
+            self.exited = true;
+        }
+    }
+
+    fn handoff_in(dir: &Path) -> Handoff {
+        Handoff::new(
+            dir.join("reind"),
+            "2.0.0".into(),
+            "1.0.0".into(),
+            "ab".into(),
+            dir.join(super::super::standalone::RECORD_FILE),
+        )
+    }
+
+    /// Opus r2 nit: a ready note left from an earlier restart carries the
+    /// same PID after an `exec`; only the update's version, or the previous
+    /// version the daemon went back to itself, counts.
+    #[test]
+    fn only_a_ready_note_for_the_update_or_the_previous_version_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let note = |version: &str| ReadyNote {
+            pid: 77,
+            version: version.into(),
+            stage: Stage::Serving,
+        };
+        let mut watched = Seen {
+            pid: 77,
+            exited: false,
+            ends: 0,
+        };
+        write_note(&handoff.ready, &note("0.9.0")).unwrap();
+        assert_eq!(
+            await_ready(&handoff, &mut watched, within(300), &|| false),
+            Verdict::TimedOut
+        );
+        write_note(&handoff.ready, &note("1.0.0")).unwrap();
+        assert_eq!(
+            await_ready(&handoff, &mut watched, within(300), &|| false),
+            Verdict::Ready {
+                version: "1.0.0".into()
+            }
+        );
+        write_note(&handoff.ready, &note("2.0.0")).unwrap();
+        assert_eq!(
+            await_ready(&handoff, &mut watched, within(300), &|| false),
+            Verdict::Ready {
+                version: "2.0.0".into()
+            }
+        );
+    }
+
+    /// Opus r2 nit: once the new daemon holds its data folder (a migration
+    /// may run), it is not killed at the short limit while it lives.
+    #[test]
+    fn a_daemon_that_started_gets_the_longer_limit_while_it_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let limits = Limits {
+            ready: Duration::from_millis(300),
+            started: Duration::from_secs(10),
+        };
+        let mut watched = Seen {
+            pid: 77,
+            exited: false,
+            ends: 0,
+        };
+        write_note(
+            &handoff.ready,
+            &ReadyNote {
+                pid: 77,
+                version: "2.0.0".into(),
+                stage: Stage::Started,
+            },
+        )
+        .unwrap();
+        let ready = handoff.ready.clone();
+        let serves = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            write_note(
+                &ready,
+                &ReadyNote {
+                    pid: 77,
+                    version: "2.0.0".into(),
+                    stage: Stage::Serving,
+                },
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            await_ready(&handoff, &mut watched, limits, &|| false),
+            Verdict::Ready {
+                version: "2.0.0".into()
+            },
+            "waited past the short limit"
+        );
+        serves.join().unwrap();
+
+        // One that started and then ended is still caught at once.
+        std::fs::remove_file(&handoff.ready).unwrap();
+        write_note(
+            &handoff.ready,
+            &ReadyNote {
+                pid: 77,
+                version: "2.0.0".into(),
+                stage: Stage::Started,
+            },
+        )
+        .unwrap();
+        watched.exited = true;
+        let begun = Instant::now();
+        assert_eq!(
+            await_ready(&handoff, &mut watched, limits, &|| false),
+            Verdict::Exited
+        );
+        assert!(begun.elapsed() < Duration::from_secs(5));
+    }
+
+    /// GPT r2 P2-1: Ctrl+C reaches the daemon and the watcher together. When
+    /// the watcher sees the process gone before its own flag is set, the stop
+    /// still wins: nothing is started again.
+    #[test]
+    fn a_stop_that_lands_just_after_the_exit_still_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let begun = Instant::now();
+        let stopped = || begun.elapsed() > Duration::from_millis(150);
+        let mut watched = Seen {
+            pid: 77,
+            exited: true,
+            ends: 0,
+        };
+        assert_eq!(
+            await_ready(&handoff, &mut watched, within(10_000), &stopped),
+            Verdict::Stopped
+        );
+        let begun = Instant::now();
+        let stopped = || begun.elapsed() > Duration::from_millis(150);
+        assert_eq!(
+            await_handover(&handoff, &mut watched, Duration::from_secs(10), &stopped),
+            Handover::Stopped
+        );
+        // A stop and a serving note: the update serves, and is kept.
+        write_note(
+            &handoff.ready,
+            &ReadyNote {
+                pid: 77,
+                version: "2.0.0".into(),
+                stage: Stage::Serving,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            await_ready(&handoff, &mut watched, within(10_000), &|| true),
+            Verdict::Ready { .. }
+        ));
+    }
+
+    /// Opus r2 nit: a process that already ended is not killed again (its
+    /// PID may be someone else's by then).
+    #[test]
+    fn a_process_that_ended_is_not_ended_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let mut watched = Seen {
+            pid: 77,
+            exited: true,
+            ends: 0,
+        };
+        assert_eq!(
+            follow(&handoff, &mut watched, &[], within(10_000), &|| false),
+            Some(Recovery::Failed),
+            "nothing to put back here"
+        );
+        assert_eq!(watched.ends, 0);
+    }
+
+    /// The old daemon's handover: an `exec` note moves on, a stop note means
+    /// stop, and an end with neither is an end.
+    #[test]
+    fn the_handover_follows_the_old_daemons_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let mut alive = Seen {
+            pid: 77,
+            exited: false,
+            ends: 0,
+        };
+        let note = |pid, kind| write_note(&handoff.handover, &HandoverNote { pid, kind }).unwrap();
+        note(78, HandoverKind::Exec);
+        assert_eq!(
+            await_handover(&handoff, &mut alive, Duration::from_millis(300), &|| false),
+            Handover::TimedOut,
+            "another process's note"
+        );
+        note(77, HandoverKind::Exec);
+        assert_eq!(
+            await_handover(&handoff, &mut alive, Duration::from_secs(10), &|| false),
+            Handover::Exec
+        );
+        note(77, HandoverKind::Stop);
+        assert_eq!(
+            await_handover(&handoff, &mut alive, Duration::from_secs(10), &|| false),
+            Handover::Stopped
+        );
+        std::fs::remove_file(&handoff.handover).unwrap();
+        let mut gone = Seen {
+            pid: 77,
+            exited: true,
+            ends: 0,
+        };
+        assert_eq!(
+            await_handover(&handoff, &mut gone, Duration::from_secs(10), &|| false),
+            Handover::Exited
+        );
+    }
+
+    /// GPT r2 P1-3: the commit needs the watcher itself to say it watches.
+    /// A helper that fails, a launcher that returns without its watcher
+    /// saying so, and one that hangs all fail the start; a watcher that says
+    /// so is returned.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_is_watched_only_once_the_watcher_itself_says_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let previous = crate::update::previous_binary_path(&handoff.current);
+        let helper = |body: &str| {
+            std::fs::write(&previous, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let start = |wait_ms| {
+            start_watcher_within(&handoff, &[], Duration::from_millis(wait_ms))
+                .map_err(|error| format!("{error:#}"))
+        };
+
+        helper("exit 1");
+        let error = start(5_000).unwrap_err();
+        assert!(error.contains("exited with"), "{error}");
+
+        // The launcher returns as if its watcher started, but the watcher
+        // ended before it said it watches.
+        helper("exit 0");
+        let error = start(5_000).unwrap_err();
+        assert!(error.contains("did not say it watches"), "{error}");
+
+        helper("exec sleep 600");
+        let error = start(300).unwrap_err();
+        assert!(error.contains("in time"), "{error}");
+
+        // A watcher that says it watches and is still there.
+        helper(
+            "while [ $# -gt 0 ]; do [ \"$1\" = --ack ] && ack=\"$2\"; shift; done\n\
+             sleep 600 &\n\
+             printf '{\"pid\":%s}' $! > \"$ack\"",
+        );
+        let watcher = start(5_000).expect("the watcher said it watches");
+        let mut process = PidWatched(watcher);
+        assert!(!process.exited());
+        process.end();
+
+        // One that said so and then ended does not count.
+        helper(
+            "while [ $# -gt 0 ]; do [ \"$1\" = --ack ] && ack=\"$2\"; shift; done\n\
+             printf '{\"pid\":%s}' $$ > \"$ack\"",
+        );
+        let error = start(5_000).unwrap_err();
+        assert!(error.contains("did not say it watches"), "{error}");
+        assert!(!handoff.ack.exists(), "no acknowledgement is left behind");
     }
 
     /// The smoke test reads the version the binary prints.

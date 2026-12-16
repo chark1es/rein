@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpdateMethod};
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,6 @@ impl Releases for SignedReleases {
     }
 
     async fn binary(&self, release: &ReleaseInfo) -> anyhow::Result<Vec<u8>> {
-        use anyhow::Context as _;
         let assets = update::install_assets(release, update::TARGET_TRIPLE)?;
         let asset = assets.archive_name.clone();
         let archive = self.client.download(assets.archive).await?;
@@ -161,9 +161,17 @@ pub trait Installer: Send + Sync {
         in_place::verify(current, version)
     }
 
-    /// Puts the previous binary back after a failed [`Self::verify`].
+    /// Puts the previous binary back after a failed [`Self::verify`] or
+    /// [`Self::watch`].
     fn rollback(&self, current: &Path) -> anyhow::Result<()> {
         update::rollback_binary(current)
+    }
+
+    /// Starts what puts the previous version back if the new one never
+    /// serves, while this daemon still serves, and returns its process id
+    /// once it said it watches ([`in_place::start_watcher`]).
+    fn watch(&self, handoff: &in_place::Handoff) -> anyhow::Result<Option<u32>> {
+        in_place::start_watcher(handoff)
     }
 }
 
@@ -507,7 +515,6 @@ impl Backend for StandaloneBackend {
             target_version: prepared.version.clone(),
         };
         let path = self.record.clone();
-        let ready = self.record.with_file_name(in_place::READY_FILE);
         let current = self.current.clone();
         let installer = Arc::clone(&self.installer);
         let restart = Arc::clone(&self.restart);
@@ -537,21 +544,39 @@ impl Backend for StandaloneBackend {
             }
             let mode = installer.restart_mode();
             let mut result = installer.replace(&current, &prepared.binary);
+            let mut handoff = in_place::Handoff::new(
+                current.clone(),
+                prepared.version.clone(),
+                record.from_version.clone(),
+                update::sha256_hex(&prepared.binary),
+                path.clone(),
+            );
             // Nothing would bring this machine back from a binary that does
             // not start, so it is run once before the old one stops, still
             // under the lock (its startup recovery then leaves the install
-            // alone). One that does not run is swapped back for the old one.
-            if result.is_ok()
-                && mode == RestartMode::InPlace
-                && let Err(error) = installer.verify(&current, &prepared.version)
-            {
-                let error = error.context("the new reind did not start");
-                result = match installer.rollback(&current) {
-                    Ok(()) => Err(error.context("the previous version was put back")),
-                    Err(rollback) => Err(error.context(format!(
-                        "the previous version could not be put back: {rollback:#}"
-                    ))),
-                };
+            // alone), and the watcher that puts the old one back if it never
+            // serves must say it watches. Either failing swaps the old binary
+            // back, and this daemon keeps serving.
+            if result.is_ok() && mode == RestartMode::InPlace {
+                let checked = installer
+                    .verify(&current, &prepared.version)
+                    .context("the new reind did not start")
+                    .and_then(|()| {
+                        installer
+                            .watch(&handoff)
+                            .context("the restart watcher did not start")
+                    });
+                match checked {
+                    Ok(watcher) => handoff.watcher = watcher,
+                    Err(error) => {
+                        result = match installer.rollback(&current) {
+                            Ok(()) => Err(error.context("the previous version was put back")),
+                            Err(rollback) => Err(error.context(format!(
+                                "the previous version could not be put back: {rollback:#}"
+                            ))),
+                        };
+                    }
+                }
             }
             drop(lock);
             if let Err(error) = result {
@@ -577,14 +602,7 @@ impl Backend for StandaloneBackend {
                         "installed reind {}; restarting in place",
                         prepared.version
                     );
-                    restart.request_in_place(in_place::Handoff {
-                        current: current.clone(),
-                        target_version: prepared.version.clone(),
-                        from_version: record.from_version.clone(),
-                        target_sha256: update::sha256_hex(&prepared.binary),
-                        record: path.clone(),
-                        ready,
-                    });
+                    restart.request_in_place(handoff);
                 }
             }
             Ok(prepared.version)
@@ -880,6 +898,7 @@ mod tests {
     /// what the commit asked of it.
     struct InPlace {
         verify: Result<(), String>,
+        watch: Result<Option<u32>, String>,
         log: Arc<Mutex<Vec<String>>>,
     }
 
@@ -906,11 +925,31 @@ mod tests {
             self.log.lock().unwrap().push("rollback".into());
             Ok(())
         }
+
+        fn watch(&self, handoff: &in_place::Handoff) -> anyhow::Result<Option<u32>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("watch {}", handoff.target_version));
+            self.watch.clone().map_err(anyhow::Error::msg)
+        }
     }
 
     fn in_place_backend(
         dir: &Path,
         verify: Result<(), String>,
+    ) -> (
+        StandaloneBackend,
+        Arc<RestartSignal>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        watched_backend(dir, verify, Ok(Some(4242)))
+    }
+
+    fn watched_backend(
+        dir: &Path,
+        verify: Result<(), String>,
+        watch: Result<Option<u32>, String>,
     ) -> (
         StandaloneBackend,
         Arc<RestartSignal>,
@@ -929,6 +968,7 @@ mod tests {
             dir,
             Arc::new(InPlace {
                 verify,
+                watch,
                 log: Arc::clone(&log),
             }),
             Arc::clone(&restart),
@@ -947,10 +987,17 @@ mod tests {
         assert_eq!(backend.commit("r1", quiet()).await.unwrap(), newer());
         assert_eq!(
             *log.lock().unwrap(),
-            vec!["replace".to_string(), format!("verify {}", newer())]
+            vec![
+                "replace".to_string(),
+                format!("verify {}", newer()),
+                format!("watch {}", newer())
+            ]
         );
         assert!(restart.requested());
         let handoff = restart.in_place().expect("a restart in place");
+        assert_eq!(handoff.watcher, Some(4242), "the watcher said it watches");
+        assert_eq!(handoff.handover, dir.path().join(in_place::HANDOVER_FILE));
+        assert_eq!(handoff.ack, dir.path().join(in_place::WATCHER_FILE));
         assert_eq!(handoff.current, dir.path().join("reind"));
         assert_eq!(handoff.target_version, newer());
         assert_eq!(handoff.from_version, crate::version());
@@ -982,6 +1029,36 @@ mod tests {
             ]
         );
         assert!(!restart.requested(), "the old daemon keeps running");
+        assert!(!dir.path().join(RECORD_FILE).exists());
+    }
+
+    /// GPT r2 P1-3: no watcher, no restart. A watcher that does not say it
+    /// watches puts the previous binary back before anything stops, and the
+    /// old daemon keeps serving.
+    #[tokio::test]
+    async fn a_restart_nothing_would_watch_is_rolled_back_and_the_old_daemon_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, restart, log) = watched_backend(
+            dir.path(),
+            Ok(()),
+            Err("the restart watcher exited with exit status: 1".into()),
+        );
+        backend.prepare("r1", quiet()).await;
+        let (failure, detail) = backend.commit("r1", quiet()).await.unwrap_err();
+        assert_eq!(failure, HostUpdateFailure::InstallFailed);
+        let detail = detail.unwrap();
+        assert!(detail.contains("watcher did not start"), "{detail}");
+        assert!(detail.contains("put back"), "{detail}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "replace".to_string(),
+                format!("verify {}", newer()),
+                format!("watch {}", newer()),
+                "rollback".to_string()
+            ]
+        );
+        assert!(!restart.requested(), "the old daemon keeps serving");
         assert!(!dir.path().join(RECORD_FILE).exists());
     }
 
