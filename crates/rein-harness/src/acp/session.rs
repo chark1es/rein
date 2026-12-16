@@ -1820,8 +1820,11 @@ fn tool_state(kind: &AcpToolKind, status: &ToolCallStatus) -> AgentState {
             AcpToolKind::Think => AgentState::Thinking,
             _ => AgentState::RunningTool,
         },
-        ToolCallStatus::Completed => AgentState::Thinking,
-        ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
+        // A failed or denied call is a result the agent reads, not a failed
+        // turn.
+        ToolCallStatus::Completed | ToolCallStatus::Failed | ToolCallStatus::Denied => {
+            AgentState::Thinking
+        }
     }
 }
 

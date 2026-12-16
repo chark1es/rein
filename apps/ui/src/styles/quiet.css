@@ -2624,11 +2624,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   color: var(--fg-3);
   flex: none;
 }
-/* A failed or denied call: its icon and its meta take the danger colour over
-   the quiet defaults above, and the meta always names the failure. */
-.q-tool .st.q-danger,
-.q-tool .m.q-danger {
-  color: var(--danger);
+/* A failed or denied call is a result the agent reads and carries on from,
+   as in T3, so it stays quiet: only its icon takes a faint danger tint, and
+   the meta names the failure in the usual meta colour. A real error of the
+   turn keeps its own loud row. */
+.q-tool[data-failed] .st {
+  color: color-mix(in oklch, var(--danger) 55%, var(--fg-3));
 }
 .q-tool .add {
   color: var(--add-tx);

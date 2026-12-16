@@ -7627,9 +7627,9 @@ impl ThreadManager {
     /// Whether a turn is in flight for this thread.
     ///
     /// True from the moment `begin_turn` runs until the record completes and
-    /// clears it. This is independent of the agent state: a failed or denied
-    /// tool call sets `AgentState::Error` while the turn keeps running, so a
-    /// caller asking "could this thread still write?" must ask both.
+    /// clears it. This is independent of the agent state: a harness error can
+    /// set `AgentState::Error` while the turn keeps running, so a caller
+    /// asking "could this thread still write?" must ask both.
     pub async fn turn_in_flight(&self, thread_id: &ThreadId) -> bool {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
@@ -22329,10 +22329,15 @@ impl Inner {
                             }
                         }
                     }
+                    // A failed or denied tool call is part of the turn, not a
+                    // failure of the thread: the agent reads the result and
+                    // carries on, as in T3. Only the turn's own outcome (or a
+                    // harness error) can mark the thread failed.
                     let desired = match tool_call.status {
                         ToolCallStatus::Running => AgentState::RunningTool,
-                        ToolCallStatus::Completed => AgentState::Thinking,
-                        ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
+                        ToolCallStatus::Completed
+                        | ToolCallStatus::Failed
+                        | ToolCallStatus::Denied => AgentState::Thinking,
                     };
                     // Under a raised hand the progress stays underneath:
                     // the thread keeps showing that it needs the person.
@@ -45925,6 +45930,79 @@ mod tests {
             if matches!(next_event(events).await.event, Event::MessageDelta { .. }) {
                 return;
             }
+        }
+    }
+
+    /// A failed or denied tool call is a result the agent reads and carries
+    /// on from, as in T3: the thread keeps working, shows no failure and asks
+    /// for nothing while its turn runs. The card itself still says "failed".
+    #[tokio::test]
+    async fn a_failed_or_denied_tool_call_does_not_mark_the_thread_failed() {
+        for status in [ToolCallStatus::Failed, ToolCallStatus::Denied] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let tool = |status| rein_protocol::ToolCall {
+                tool_call_id: "tool-1".into(),
+                name: "Bash".into(),
+                status,
+                summary: "exit 1".into(),
+                input: None,
+                output: Some("grep: no matches".into()),
+                started_at: chrono::Utc::now(),
+                completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
+                stats: None,
+                mcp_app: None,
+            };
+            // The turn never completes, so the summary is read mid-turn.
+            let harness = FakeHarness::with_events(vec![
+                HarnessEvent::ToolCall {
+                    tool_call: tool(ToolCallStatus::Running),
+                },
+                HarnessEvent::ToolCall {
+                    tool_call: tool(status),
+                },
+                HarnessEvent::TextDelta {
+                    text: "that failed, trying another way".into(),
+                },
+            ]);
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let created = manager
+                .create_thread(new_thread(host, workspace.path(), "first"))
+                .await
+                .expect("create");
+
+            let mut saw_card = false;
+            loop {
+                match next_event(&mut events).await.event {
+                    Event::ToolCall { tool_call, .. } if tool_call.status == status => {
+                        saw_card = true;
+                    }
+                    Event::MessageDelta { .. } => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_card, "the {status:?} card is still published");
+
+            let summary = manager
+                .thread_summary(&created.thread_id)
+                .await
+                .expect("summary");
+            assert_eq!(
+                summary.agent_state,
+                AgentState::Thinking,
+                "a {status:?} tool call left the thread at {:?}",
+                summary.agent_state
+            );
+            assert!(
+                !summary.needs_attention,
+                "a {status:?} tool call asked for attention"
+            );
+            assert!(
+                manager.turn_in_flight(&created.thread_id).await,
+                "the turn keeps running"
+            );
+            let _ = manager.interrupt(&created.thread_id).await;
         }
     }
 
