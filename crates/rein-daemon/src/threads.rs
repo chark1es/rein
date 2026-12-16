@@ -22339,15 +22339,13 @@ impl Inner {
                         | ToolCallStatus::Failed
                         | ToolCallStatus::Denied => AgentState::Thinking,
                     };
-                    // A finished call no turn owns (a late result after the
-                    // turn settled) keeps its card but changes nothing else,
-                    // as with late text: a thread that finished must not
-                    // start "thinking" again with nothing running.
-                    let late_result =
-                        tool_call.status != ToolCallStatus::Running && record.active.is_none();
+                    // A call no turn owns (a late update after the turn
+                    // settled) keeps its card but changes nothing else, as
+                    // with late text: a thread that finished must not start
+                    // working again with nothing running.
                     // Under a raised hand the progress stays underneath:
                     // the thread keeps showing that it needs the person.
-                    if !late_result && record.state.shows_progress(desired) {
+                    if record.active.is_some() && record.state.shows_progress(desired) {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: desired,
                             at: now,
@@ -46030,20 +46028,21 @@ mod tests {
         }
     }
 
-    /// A tool result that arrives after its turn settled keeps its card but
-    /// does not set the finished thread "thinking" again.
+    /// Tool updates that arrive after their turn settled (a running report,
+    /// then its failure) keep their cards but do not set the finished thread
+    /// working again.
     #[tokio::test]
     async fn a_late_tool_result_does_not_restart_a_finished_thread() {
         let workspace = tempfile::tempdir().expect("tempdir");
-        let late = rein_protocol::ToolCall {
+        let late = |status| rein_protocol::ToolCall {
             tool_call_id: "tool-late".into(),
             name: "Bash".into(),
-            status: ToolCallStatus::Failed,
+            status,
             summary: "exit 1".into(),
             input: None,
             output: None,
             started_at: chrono::Utc::now(),
-            completed_at: Some(chrono::Utc::now()),
+            completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
             stats: None,
             mcp_app: None,
         };
@@ -46052,7 +46051,12 @@ mod tests {
                 status: TurnStatus::Completed,
                 usage: Usage::default(),
             },
-            HarnessEvent::ToolCall { tool_call: late },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Running),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Failed),
+            },
         ]);
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
@@ -46064,6 +46068,7 @@ mod tests {
         loop {
             if let Event::ToolCall { tool_call, .. } = next_event(&mut events).await.event
                 && tool_call.tool_call_id == "tool-late"
+                && tool_call.status == ToolCallStatus::Failed
             {
                 break;
             }
@@ -46078,6 +46083,10 @@ mod tests {
             AgentState::Done,
             "a late tool result moved the finished thread to {:?}",
             summary.agent_state
+        );
+        assert!(
+            !manager.working_without_grace(&created.thread_id).await,
+            "the finished thread reads as busy"
         );
     }
 
