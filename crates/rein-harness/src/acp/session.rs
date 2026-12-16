@@ -989,7 +989,17 @@ impl HarnessSession for AcpSession {
                     let exit = exit
                         .as_ref()
                         .map(|report| exit_detail(&policy.label, &report.status, &report.stderr));
-                    let mut detail = error.to_string();
+                    let mut detail = match &error {
+                        AcpError::Rpc {
+                            data: Some(data), ..
+                        } if crate::is_context_overflow(&crate::context::provider_error(
+                            data, "",
+                        )) =>
+                        {
+                            "Context window exceeded".to_owned()
+                        }
+                        _ => error.to_string(),
+                    };
                     match &exit {
                         // The exit report is this death's specific account: it
                         // wins over the generic close notice even when its text
@@ -1769,6 +1779,11 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             started_at,
             completed_at,
             stats: call.stats(),
+            is_command: match kind {
+                AcpToolKind::Execute => Some(true),
+                AcpToolKind::Other(_) => None,
+                _ => Some(false),
+            },
             mcp_app: None,
         },
     }
@@ -4491,6 +4506,51 @@ mod tests {
         bridge.abort();
     }
 
+    #[tokio::test]
+    async fn an_acp_context_overflow_in_error_data_reaches_the_daemon() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let agent =
+            tokio::spawn(async move {
+                handshake(&mut reader, &mut writer).await;
+                let prompt = next_frame(&mut reader).await;
+                send_frame(&mut writer, json!({"jsonrpc":"2.0","id":prompt["id"],"error":{
+                "code":-32603, "message":"Bad request","data":{"code":"context_length_exceeded"}
+            }})).await;
+                writer
+            });
+        let mut session = AcpSession::start(
+            &client,
+            &acp_spec(workspace.path()),
+            policy(),
+            workspace.path(),
+        )
+        .await
+        .unwrap()
+        .into_session();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let _writer = agent.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if let HarnessEvent::Error { message, .. } = event {
+                    assert!(crate::is_context_overflow(&message), "{message}");
+                    return;
+                }
+            }
+            panic!("missing ACP refusal");
+        })
+        .await
+        .unwrap();
+        session.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_token_limited_turn_is_not_reported_as_completed() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -4602,6 +4662,23 @@ mod tests {
         assert_eq!(mapped.output_tokens, 2);
         assert_eq!(mapped.cached_input_tokens, 3);
         assert_eq!(mapped.duration_ms, 1200);
+    }
+
+    #[test]
+    fn a_custom_command_title_keeps_its_execute_kind_on_completion() {
+        let shared = Arc::new(Mutex::new(AcpShared::new()));
+        let start = AcpToolCall::from_value(
+            &json!({"toolCallId":"c","kind":"execute","title":"run it","status":"in_progress"}),
+        );
+        tool_event(&start, &shared);
+        let update = AcpToolCall::from_value(
+            &json!({"toolCallId":"c","status":"completed","rawOutput":"tests passed"}),
+        );
+        let HarnessEvent::ToolCall { tool_call } = tool_event(&update, &shared) else {
+            panic!("missing command")
+        };
+        assert_eq!(tool_call.name, "run it");
+        assert_eq!(serde_json::to_value(tool_call).unwrap()["is_command"], true);
     }
 
     #[test]

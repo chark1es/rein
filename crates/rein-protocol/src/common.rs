@@ -1631,6 +1631,12 @@ pub struct ToolCall {
     pub summary: String,
     /// Raw arguments, if safe to show.
     pub input: Option<Value>,
+    /// The adapter recognized a command even when its display name is custom.
+    /// Older journal entries have no kind hint, so readers still recognize
+    /// the standard command names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_command: Option<bool>,
     /// Raw result preview, if safe to show.
     pub output: Option<String>,
     /// When the call started.

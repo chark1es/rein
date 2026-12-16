@@ -148,8 +148,8 @@ history again. The handoff belongs to the next session: a restart, or that
 session dying, starts with the fork's history including the turn that output
 answered. A restart never tries to fork the source again.
 
-A native fork copies the provider's conversation. A handoff is text only: it
-carries the visible messages, not attachments or tool-call state, though the
+A native fork copies the provider's conversation. A [portable handoff](provider-switch.md#what-the-next-session-receives)
+carries visible messages and compact tool outcomes. Earlier attachments and raw tool state stay out, though the
 fork's own transcript still shows them.
 
 ## Lineage

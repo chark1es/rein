@@ -6647,6 +6647,7 @@ mod tests {
                     started_at: Utc::now(),
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             },
@@ -7138,6 +7139,7 @@ mod tests {
             started_at,
             completed_at: Some(started_at),
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {

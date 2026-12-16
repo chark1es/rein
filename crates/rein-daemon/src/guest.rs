@@ -3422,6 +3422,7 @@ mod tests {
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),
             stats: None,
+            is_command: None,
             mcp_app: None,
         }
     }

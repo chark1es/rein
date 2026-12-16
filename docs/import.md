@@ -182,9 +182,9 @@ rows are your own messages (no assistant turn has been written yet).
 
 The budget covers the whole handoff — the header, every message as it is
 serialised, the lead-in and your new request — so the saved history never pushes
-your request past it. The newest messages fill the budget from the end, and once
-one does not fit the handoff stops there rather than skipping it for an older
-one, so the continuation never has a hole where the omitted turns were. The
+your request past it. An entry too large to fit is
+skipped so other messages can still travel. When that happens, the agent gets
+a pointer to the missing history in this thread. The
 history is read from the thread's journaled messages, the one copy rein keeps
 (the imported origin holds only the source facts), so the handoff still works
 after a restart without a second transcript being stored. Once the retry opens a

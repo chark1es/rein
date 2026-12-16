@@ -265,6 +265,9 @@ impl ThreadManager {
             .map_err(|_| MoveFailure::Interrupted)?
             .into_iter()
             .map(|entry| entry.message)
+            // Local handoffs and thread_read include tool outcomes as system
+            // entries. Only the conversation travels to another computer.
+            .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
             .collect();
         Ok((
             meta.workspace_path.clone(),

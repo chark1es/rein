@@ -253,6 +253,56 @@ async fn thread_move_forks_and_side_chats_inherit_the_project() {
 }
 
 #[tokio::test]
+async fn thread_move_exports_conversation_but_keeps_command_history_local() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let harness = FakeHarness::with_events(vec![
+        HarnessEvent::ToolCall {
+            tool_call: rein_protocol::ToolCall {
+                tool_call_id: "cmd".into(),
+                name: "Bash".into(),
+                status: ToolCallStatus::Completed,
+                summary: "cargo test".into(),
+                input: None,
+                output: Some("local command output".into()),
+                started_at: Utc::now(),
+                completed_at: Some(Utc::now()),
+                stats: None,
+                is_command: Some(true),
+                mcp_app: None,
+            },
+        },
+        HarnessEvent::TextDelta {
+            text: "Done.".into(),
+        },
+        HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        },
+    ]);
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host, workspace.path(), "Run the tests"))
+        .await
+        .unwrap()
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager.set_thread_moves_enabled(true).await.unwrap();
+    manager.begin_move(&id, attempt("move")).await.unwrap();
+    let (_, conversation) = manager.export_move(&id).await.unwrap();
+    let local = manager.readable_history(&id).await.unwrap();
+    assert_eq!(local.len(), 3);
+    assert!(local[1].text.contains("local command output"));
+    let exported = serde_json::to_value(conversation).unwrap();
+    let messages = exported["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["text"], "Run the tests");
+    assert_eq!(messages[1]["text"], "Done.");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn thread_move_unconfirmed_harness_never_claims_the_thread() {
     let workspace = tempfile::tempdir().unwrap();
     let host = HostId::new("laptop");
