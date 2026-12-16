@@ -51,14 +51,24 @@ export function OutdatedNote({
   computers,
   unreadable = [],
   readOnly = [],
+  unused = [],
 }: {
   computers: readonly ScopeComputer[];
   unreadable?: readonly ScopeComputer[];
   /** Computers that do not let this device change it: they keep their own. */
   readOnly?: readonly ScopeComputer[];
+  /** Computers that do not use it: they keep their own. */
+  unused?: readonly ScopeComputer[];
 }) {
   const { t } = useTranslation("settings");
-  if (computers.length === 0 && unreadable.length === 0 && readOnly.length === 0) return null;
+  if (
+    computers.length === 0 &&
+    unreadable.length === 0 &&
+    readOnly.length === 0 &&
+    unused.length === 0
+  ) {
+    return null;
+  }
   return (
     <>
       {computers.length > 0 ? (
@@ -82,6 +92,14 @@ export function OutdatedNote({
           {t("scope.readOnly", {
             computers: formatList(readOnly.map((computer) => computer.name)),
             count: readOnly.length,
+          })}
+        </p>
+      ) : null}
+      {unused.length > 0 ? (
+        <p className="q-field-note" role="status">
+          {t("scope.unused", {
+            computers: formatList(unused.map((computer) => computer.name)),
+            count: unused.length,
           })}
         </p>
       ) : null}

@@ -9,12 +9,13 @@ import { Switch } from "@/components/ui/switch";
 import {
   type FieldSpec,
   loadScoped,
+  type ScopedSettings,
   useComputerSetting,
   useScopedSettings,
 } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
-import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
+import { type ScopeComputer, useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type {
   MemoryDeleteScope,
   MemorySettingsUpdate,
@@ -98,8 +99,20 @@ export function MemoryLabsGroup() {
   );
 }
 
-/** Memory settings, where this device may change them (admin scope). */
-const MEMORY_FIELD: FieldSpec<ScopedMemorySettings> = { editable: (value) => value.editable };
+/**
+ * Memory settings, where this device may change them (admin scope) and
+ * memory is on: a computer with memory off is named and keeps its own.
+ */
+const MEMORY_FIELD: FieldSpec<ScopedMemorySettings> = {
+  editable: (value) => value.editable,
+  uses: (value) => value.enabled,
+};
+
+/** The retrieval budgets: only where memory is on and sends memories by itself. */
+const BUDGET_FIELD: FieldSpec<ScopedMemorySettings> = {
+  editable: (value) => value.editable,
+  uses: (value) => value.enabled && value.automatic_retrieval,
+};
 
 /**
  * Settings → Memory (ADR-159). Retrieval, budgets, review and retention are
@@ -110,7 +123,10 @@ export function MemorySettingsForm() {
   const { t } = useTranslation(["memory", "common"]);
   // Only computers that let this device change memory settings are written.
   const scoped = useScopedSettings(memorySettingsResource, MEMORY_FIELD);
+  const budgets = useScopedSettings(memorySettingsResource, BUDGET_FIELD);
   const view = scoped.value;
+  // Memory is off on every computer that answered: the page says so.
+  const allOff = !view && !scoped.loading && scoped.unused.length > 0;
 
   return (
     <div className="q-form">
@@ -127,8 +143,11 @@ export function MemorySettingsForm() {
         computers={scoped.outdated}
         unreadable={scoped.unreadable}
         readOnly={scoped.canEdit ? scoped.readOnly : []}
+        unused={view ? scoped.unused : []}
       />
-      {scoped.writable.length === 0 ? null : !view ? (
+      {scoped.writable.length === 0 ? null : allOff ? (
+        <MemoryOff />
+      ) : !view ? (
         scoped.error ? null : (
           <div className="q-group">
             <SkeletonFields rows={3} control="switch" />
@@ -142,6 +161,8 @@ export function MemorySettingsForm() {
           mixed={scoped.mixed}
           // The page only sends concrete values, never a null "leave as is".
           save={(update) => void scoped.save(update as Partial<ScopedMemorySettings>)}
+          budgets={budgets}
+          memoryOff={scoped.unused}
         />
       )}
       <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
@@ -180,40 +201,58 @@ function OpenMemories() {
   );
 }
 
+/** Memory is off: where to turn it on. */
+function MemoryOff() {
+  const { t } = useTranslation(["memory", "common"]);
+  return (
+    <div className="q-group">
+      <h2>{t("settings.offTitle")}</h2>
+      <p className="desc">{t("settings.offBody")}</p>
+      <Button
+        variant="secondary"
+        onClick={() =>
+          navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
+        }
+      >
+        {t("gate.off.action")}
+      </Button>
+    </div>
+  );
+}
+
 function Loaded({
   settings,
   editable,
   saving,
   mixed,
   save,
+  budgets,
+  memoryOff,
 }: {
   settings: Settings;
   editable: boolean;
   saving: boolean;
   mixed: (pick: (value: ScopedMemorySettings) => unknown) => boolean;
   save: (update: MemorySettingsUpdate) => void;
+  /** The retrieval budgets' own computers: those with automatic retrieval on. */
+  budgets: ScopedSettings<ScopedMemorySettings>;
+  /** Computers with memory off, named once at the top of the page. */
+  memoryOff: readonly ScopeComputer[];
 }) {
   const { t } = useTranslation(["memory", "common"]);
   /** "Mixed" before a control the computers in scope disagree on. */
   const differs = (field: keyof Settings) =>
     mixed((value) => value[field]) ? <MixedLabel /> : null;
+  // The budgets show the values of the computers that use them, and are off
+  // only while none does.
+  const budgetValue = budgets.value ?? settings;
+  const budgetsOn = budgets.targets.length > 0;
+  const budgetDiffers = (field: keyof Settings) =>
+    budgets.mixed((value) => value[field]) ? <MixedLabel /> : null;
+  const saveBudget = (update: MemorySettingsUpdate) =>
+    void budgets.save(update as Partial<ScopedMemorySettings>);
 
-  if (!settings.enabled) {
-    return (
-      <div className="q-group">
-        <h2>{t("settings.offTitle")}</h2>
-        <p className="desc">{t("settings.offBody")}</p>
-        <Button
-          variant="secondary"
-          onClick={() =>
-            navigate({ kind: "placeholder", surface: "settings", path: settingsPath("labs") })
-          }
-        >
-          {t("gate.off.action")}
-        </Button>
-      </div>
-    );
-  }
+  if (!settings.enabled) return <MemoryOff />;
 
   return (
     <>
@@ -241,17 +280,17 @@ function Loaded({
             <div className="s">{t("settings.coreHint")}</div>
           </div>
           <div className="ctl">
-            {differs("core_budget_tokens")}
+            {budgetDiffers("core_budget_tokens")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.core")}
-              value={String(settings.core_budget_tokens)}
-              disabled={!editable || saving || !settings.automatic_retrieval}
-              options={withCurrent(CORE_BUDGETS, settings.core_budget_tokens).map((value) => ({
+              value={String(budgetValue.core_budget_tokens)}
+              disabled={!editable || budgets.saving || !budgetsOn}
+              options={withCurrent(CORE_BUDGETS, budgetValue.core_budget_tokens).map((value) => ({
                 value: String(value),
                 label: t("settings.tokens", { count: value }),
               }))}
-              onChange={(value) => save({ core_budget_tokens: Number(value) })}
+              onChange={(value) => saveBudget({ core_budget_tokens: Number(value) })}
             />
           </div>
         </div>
@@ -261,22 +300,30 @@ function Loaded({
             <div className="s">{t("settings.relevantHint")}</div>
           </div>
           <div className="ctl">
-            {differs("relevant_budget_tokens")}
+            {budgetDiffers("relevant_budget_tokens")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.relevant")}
-              value={String(settings.relevant_budget_tokens)}
-              disabled={!editable || saving || !settings.automatic_retrieval}
-              options={withCurrent(RELEVANT_BUDGETS, settings.relevant_budget_tokens).map(
+              value={String(budgetValue.relevant_budget_tokens)}
+              disabled={!editable || budgets.saving || !budgetsOn}
+              options={withCurrent(RELEVANT_BUDGETS, budgetValue.relevant_budget_tokens).map(
                 (value) => ({
                   value: String(value),
                   label: t("settings.tokens", { count: value }),
                 }),
               )}
-              onChange={(value) => save({ relevant_budget_tokens: Number(value) })}
+              onChange={(value) => saveBudget({ relevant_budget_tokens: Number(value) })}
             />
           </div>
         </div>
+        {budgetsOn ? (
+          <OutdatedNote
+            computers={[]}
+            unused={budgets.unused.filter(
+              (computer) => !memoryOff.some((off) => off.key === computer.key),
+            )}
+          />
+        ) : null}
         <p className="q-field-note">{t("settings.budgetNote")}</p>
       </div>
 

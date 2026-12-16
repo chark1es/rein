@@ -117,6 +117,8 @@ const POLICY: AutoResumePolicy = {
 /** A computer's daemon: answers reads from `stored` and stores what it is sent. */
 /** What each computer keeps for the other pages: its worktree settings and forge accounts. */
 const own = {
+  /** Each computer's memory settings, over the defaults. */
+  memory: {} as Record<string, Record<string, unknown>>,
   /** Each computer's configured ACP agents. */
   acpAgents: {} as Record<string, unknown[]>,
   /** Computers that answer "this device may not change it" (no admin scope). */
@@ -139,6 +141,7 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
     working_retention_days: 7,
     archive_unused_after_days: null,
     review_agent_project_memories: false,
+    ...own.memory[key],
   };
   const client = {
     sent: [] as Sent[],
@@ -331,6 +334,7 @@ beforeEach(() => {
   own.generators = {};
   own.readOnly = new Set();
   own.acpAgents = {};
+  own.memory = {};
   for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
@@ -1069,6 +1073,87 @@ function bringToFront(key: string) {
     notify();
   });
 }
+
+/** One field changed in Memory settings, as the daemon is sent it. */
+function memorySets(client: { sent: Sent[] }) {
+  return sets(client, "memory").filter(
+    (body) => (body.request as { type: string }).type === "set_settings",
+  );
+}
+
+// The same mixed settings, with each computer in front: a control one
+// computer does not use shows for the other, goes to it alone, and the first
+// is named.
+describe("controls only some computers use, under All computers", () => {
+  beforeEach(() => installPopupStubs());
+  afterEach(() => {
+    fake.state.focus = "atlas";
+  });
+
+  for (const front of ["atlas", "orion"]) {
+    it(`writes message instructions only where messages are on, ${front} in front`, async () => {
+      fake.state.focus = front;
+      const off = {
+        mode: "off",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
+      };
+      const agent = { ...off, mode: "coding_agent" };
+      own.textGeneration = {
+        atlas: { ...(own.textGeneration.atlas as object), source_control: off },
+        orion: { ...(own.textGeneration.orion as object), source_control: agent },
+      };
+      const atlas = daemon("atlas", lifecycle({}));
+      const orion = daemon("orion", lifecycle({}));
+      render(<SourceControlSettings />);
+      await screen.findByRole("heading", { name: "Commit & PR messages" });
+      const box = await within(messagesGroup()).findByRole("textbox", { name: /instructions/i });
+      expect(
+        within(messagesGroup()).getAllByText(/atlas doesn.t use this, so it keeps its own/).length,
+      ).toBeGreaterThan(0);
+      expect(
+        within(messagesGroup()).getByRole("combobox", { name: /Coding agent for messages/ }),
+      ).toBeTruthy();
+      fireEvent.change(box, { target: { value: "Use the imperative mood." } });
+      fireEvent.click(within(messagesGroup()).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+      expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+        source_control: { mode: "coding_agent", instructions: "Use the imperative mood." },
+      });
+      expect(sets(atlas, "set_text_generation_settings")).toHaveLength(0);
+    });
+
+    it(`keeps Memory's controls for the computer with memory on, ${front} in front`, async () => {
+      fake.state.focus = front;
+      own.memory = { atlas: { enabled: false } };
+      const atlas = daemon("atlas", lifecycle({}));
+      const orion = daemon("orion", lifecycle({}));
+      render(<MemorySettingsForm />);
+      const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
+      expect(screen.getByText(/atlas doesn.t use this, so it keeps its own/)).toBeTruthy();
+      fireEvent.click(toggle);
+      await waitFor(() => expect(memorySets(orion)).toHaveLength(1));
+      expect(memorySets(atlas)).toHaveLength(0);
+    });
+
+    it(`keeps the budgets for the computer that retrieves on its own, ${front} in front`, async () => {
+      fake.state.focus = front;
+      own.memory = { atlas: { automatic_retrieval: false } };
+      const atlas = daemon("atlas", lifecycle({}));
+      const orion = daemon("orion", lifecycle({}));
+      render(<MemorySettingsForm />);
+      const core = await screen.findByRole("combobox", { name: /Core notes/ });
+      await waitFor(() => expect(core.hasAttribute("disabled")).toBe(false));
+      openChip(core);
+      fireEvent.click(await screen.findByRole("option", { name: /1,200 tokens/ }));
+      await waitFor(() => expect(memorySets(orion)).toHaveLength(1));
+      expect(memorySets(orion)[0]?.request).toMatchObject({ update: { core_budget_tokens: 1200 } });
+      expect(memorySets(atlas)).toHaveLength(0);
+    });
+  }
+});
 
 describe("a computer switched off and on again", () => {
   it("drops the old connection's harness store: a new one reads and acts through the new client", async () => {

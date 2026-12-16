@@ -291,6 +291,14 @@ function SharedModelForm({
     };
   };
 
+  // A dependent field shows while any target uses it, by its own mode or the
+  // one chosen here, whatever the computer in front uses; it is written only
+  // to those, and the rest are named.
+  const usingAgent = targets.filter((computer) => modeOf(computer) === "coding_agent");
+  const usingInstructions = targets.filter((computer) => modeOf(computer) !== "off");
+  const notUsing = (using: readonly ScopeComputer[]) =>
+    targets.filter((computer) => !using.includes(computer));
+
   // Every computer that writes with a generator, by its own mode or the one
   // chosen here, picks its generator: whatever the computer in front uses.
   const onGenerator = targets.filter((computer) => modeOf(computer) === "text_generator");
@@ -354,10 +362,14 @@ function SharedModelForm({
         const mine = current[field];
         const next: Setting = { ...mine };
         if (draft.mode !== undefined) next.mode = draft.mode;
-        if (draft.instructions !== undefined && "instructions" in next) {
+        // A field goes only to a computer that uses it, by the mode it ends
+        // up with: no instructions while Off, no agent unless Coding agent.
+        if (draft.instructions !== undefined && "instructions" in next && next.mode !== "off") {
           (next as { instructions: string | null }).instructions = draft.instructions;
         }
-        if (draft.harness !== undefined && takesAgent(computer)) next.harness = draft.harness;
+        if (draft.harness !== undefined && next.mode === "coding_agent" && takesAgent(computer)) {
+          next.harness = draft.harness;
+        }
         if (next.mode === "text_generator") {
           const picked = picks[computer.key] ?? {};
           if (picked.generator_id !== undefined) next.generator_id = picked.generator_id;
@@ -428,7 +440,7 @@ function SharedModelForm({
           )}
         </div>
       </div>
-      {shown.mode === "coding_agent" ? (
+      {usingAgent.length > 0 ? (
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("sourceControl.modes.coding_agent")}</div>
@@ -475,6 +487,7 @@ function SharedModelForm({
           </div>
         </div>
       ) : null}
+      {usingAgent.length > 0 ? <OutdatedNote computers={[]} unused={notUsing(usingAgent)} /> : null}
       {agentChosen && agentPending ? (
         <p className="q-field-note" role="status">
           {t("sourceControl.agentChecking", { agent: HARNESS_LABELS[agentChosen] })}
@@ -524,7 +537,7 @@ function SharedModelForm({
           ) : null}
         </>
       ) : null}
-      {withInstructions && shown.mode !== "off" ? (
+      {withInstructions && usingInstructions.length > 0 ? (
         <label className="q-field q-field-block">
           <span className="t">{t("sourceControl.instructions")}</span>
           <span className="s">{t("sourceControl.instructionsHint")}</span>
@@ -539,6 +552,9 @@ function SharedModelForm({
             onChange={(event) => setDraft({ ...draft, instructions: event.target.value || null })}
           />
         </label>
+      ) : null}
+      {withInstructions && usingInstructions.length > 0 ? (
+        <OutdatedNote computers={[]} unused={notUsing(usingInstructions)} />
       ) : null}
       <div className="q-savebar">
         <span className="note" role="status">

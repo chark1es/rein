@@ -1903,6 +1903,8 @@
     "unreadable_one": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
     "unreadable_other": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
     "readOnly_one": "{{computers}} doesn’t let this device change this, so it keeps its own.",
-    "readOnly_other": "{{computers}} don’t let this device change this, so they keep their own."
+    "readOnly_other": "{{computers}} don’t let this device change this, so they keep their own.",
+    "unused_one": "{{computers}} doesn’t use this, so it keeps its own.",
+    "unused_other": "{{computers}} don’t use this, so they keep their own."
   }
 }

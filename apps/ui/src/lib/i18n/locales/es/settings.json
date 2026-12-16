@@ -1935,6 +1935,9 @@
     "unreadable_other": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
     "readOnly_one": "{{computers}} no permite que este dispositivo lo cambie, así que conserva el suyo.",
     "readOnly_many": "{{computers}} no permiten que este dispositivo lo cambie, así que conservan el suyo.",
-    "readOnly_other": "{{computers}} no permiten que este dispositivo lo cambie, así que conservan el suyo."
+    "readOnly_other": "{{computers}} no permiten que este dispositivo lo cambie, así que conservan el suyo.",
+    "unused_one": "{{computers}} no usa esto, así que conserva el suyo.",
+    "unused_many": "{{computers}} no usan esto, así que conservan el suyo.",
+    "unused_other": "{{computers}} no usan esto, así que conservan el suyo."
   }
 }
