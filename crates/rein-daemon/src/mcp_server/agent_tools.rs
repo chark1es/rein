@@ -1691,7 +1691,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 14);
+        assert_eq!(TOOL_NAMES.len(), 15);
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"
