@@ -13466,6 +13466,55 @@ sidebar beside them.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
 
+## ADR-171: CLIProxyAPI routing follows the harness's sign-in on this computer
+
+**Status:** Accepted
+
+A terminal or IDE that starts a CLI independently cannot see the environment rein gives its
+own child processes (ADR-015). T3 Code, for example, asks Codex's app-server for the account
+in its Codex home. A routed session in rein could work while that app-server asked for a login.
+
+The production daemon now mirrors the winning profile and selected access key (ADR-058) into
+the native user files for Codex, Claude Code and OpenCode. The admin request still names only
+the profile, harness and key id. The daemon resolves fixed filenames on its own computer.
+A test or embedded service must explicitly supply a home to opt into file writes.
+
+- Codex uses its built-in OpenAI provider and file-based API key. Claude Code reads gateway
+  credentials from settings. OpenCode gets a separate provider and auth entry. OpenCode 2
+  also needs the key in the provider settings for a standalone server.
+- These files necessarily expose the selected client key to other programs running as the
+  user. The daemon keeps its own secret store (ADR-016) and never copies a management key.
+  Keyless routes cannot safely replace a personal credential. Antigravity accepts a Gemini
+  key through the environment only. Both retain their session recipes.
+- The profile store prepares changes for all affected harnesses under the same write lock as
+  the metadata change. An owner-only backup precedes the first edit. Each file is replaced
+  atomically. A failed save rolls back in reverse order. Startup reconciles each harness
+  independently, using the original backup until routing ends. A corrupt file must leave
+  the daemon available to fix other profiles.
+- Record a SHA-256 fingerprint of each managed field and mark absent fields explicitly.
+  On reapply, refuse any changed field. On disable, restore only matching fields and leave
+  deleted files absent. Use original bytes when possible. OpenCode ownership stops at
+  the auth type and key, provider name and package, endpoint, key and model map. Keep other
+  nested settings. Refuse JSONC so a rewrite cannot silently strip comments. A sibling
+  JSONC file blocks applying a route but does not block restoring the plain JSON file.
+- Check the endpoint and sign-in together before restoring Claude Code or either Codex
+  file. On an outside edit to either side, clear matching proxy fields and keep the edit.
+  Save the original in an inactive recovery copy and report the reason in the toggle
+  response and daemon log. OpenCode uses a dedicated provider with no prior login.
+- Disabling a nonwinning profile does not reapply the winner. If outside edits prevent
+  a handoff, remove the proxy fields and keep the fallback for rein sessions. A marker
+  pauses file updates across restarts until the last keyed route is off.
+- On Windows the first adoption stages a restricted replacement even for matching bytes.
+  On Unix check the file mode before skipping an unchanged file.
+- Retire the backup by atomically replacing it with an inactive marker before committing
+  metadata. A failed commit restores the active backup. A leftover marker is inert.
+  Only the daemon’s resolved roots and fixed filenames direct writes. Disable after a
+  folder change sets the original aside for manual recovery without editing either home.
+- Bind cached catalogues to the effective endpoint and access key by digest. Preserve known
+  models while the cache is unavailable on an unchanged route. A view-only refresh may update
+  the managed map and its fingerprint. A file error cannot fail a successful model read.
+  See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
+
 ## ADR-172: MCP servers live in one compact tab with inline details and visible actions
 
 **Status:** Accepted (2026-12-16).

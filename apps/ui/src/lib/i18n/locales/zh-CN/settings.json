@@ -1207,7 +1207,7 @@
     },
     "harness": {
       "title": "按 harness 覆盖",
-      "hint": "关闭表示 harness 使用自己的凭据。未开启的 harness 不会有任何变化。",
+      "hint": "使用访问密钥时，rein 会更新此电脑上 Codex、Claude Code 和 OpenCode 与其他工具共用的登录文件。关闭路由即可恢复原来的登录信息。Antigravity 和无密钥路由仅适用于 rein 启动的会话。",
       "routed": "已路由",
       "own": "自有凭据",
       "routeLabel": "通过 CLIProxyAPI 路由 {{harness}}",
